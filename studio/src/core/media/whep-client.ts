@@ -61,6 +61,7 @@ export function selectWhepSessionLayer(
 
 export async function startWhepPlay(opts: StreamTarget & PlaybackOptions & {
   preferredVideoCodec?: string;
+  signal?: AbortSignal;
   onStateChange?: (state: string) => void;
 }): Promise<WhepPlayerHandle> {
   const { tracks, preferredVideoCodec, onStateChange } = opts;
@@ -85,7 +86,7 @@ export async function startWhepPlay(opts: StreamTarget & PlaybackOptions & {
     await pc.setLocalDescription(offer);
     await waitIceGatheringComplete(pc, 1800);
     return pc.localDescription?.sdp ?? offer.sdp ?? '';
-  }, 'whep');
+  }, 'whep', opts.signal);
   const layerUrl = tracks === 'audio' ? null : resource.layerUrl;
   return {
     pc,

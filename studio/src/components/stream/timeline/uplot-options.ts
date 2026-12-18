@@ -30,8 +30,8 @@ export function buildTimelineUplotOptions(params: {
 }): uPlot.Options {
   const { lens, initSize, latestDataRef, onZoomSelect, onHoverChange } = params;
   const cur = latestDataRef.current;
-  const leftScale = lens === 'transport' ? 'ms' : lens === 'queues' ? 'frames' : 'kbps';
-  const rightScale = lens === 'throughput' ? 'right' : lens === 'transport' ? 'pct' : 'ms';
+  const leftScale = lens === 'protocol' ? 'count' : lens === 'transport' ? 'ms' : lens === 'queues' ? 'frames' : 'kbps';
+  const rightScale = lens === 'protocol' ? 'kbps' : lens === 'throughput' ? 'right' : lens === 'transport' ? 'pct' : 'ms';
 
   return {
     width: initSize.width,
@@ -60,7 +60,7 @@ export function buildTimelineUplotOptions(params: {
         size: 54,
         values: (_, vals) =>
           vals.map((v) =>
-            leftScale === 'kbps'
+            leftScale === 'count' ? Math.round(v).toLocaleString() : leftScale === 'kbps'
               ? v >= 1000
                 ? `${(v / 1000).toFixed(1)}M`
                 : `${Math.round(v)}k`
@@ -72,13 +72,14 @@ export function buildTimelineUplotOptions(params: {
       {
         scale: rightScale,
         side: 1,
+        show: cur.bundle.specs.some((spec) => spec.scale === rightScale),
         stroke: rightScale === 'right' ? '#f59e0b' : rightScale === 'pct' ? '#f43f5e' : '#38bdf8',
         grid: { show: false },
         font: '10px "JetBrains Mono", monospace',
         size: 50,
         values: (_, vals) =>
           vals.map((v) =>
-            rightScale === 'right'
+            rightScale === 'kbps' ? `${Math.round(v)}k` : rightScale === 'right'
               ? `${v.toFixed(0)}fps`
               : rightScale === 'pct'
                 ? `${v.toFixed(1)}%`

@@ -1,4 +1,5 @@
 import mpegts from 'mpegts.js';
+import { readLiveBody } from './live-body';
 import { mediaUrl, type PlaybackOptions, type StreamTarget } from './media-request';
 
 export interface HttpFlvPlayerHandle {
@@ -9,13 +10,13 @@ export interface HttpFlvPlayerHandle {
 export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
   videoElement: HTMLVideoElement;
   onError?: (err: string) => void;
+  onSession?: (key: string) => void;
 }): HttpFlvPlayerHandle {
   const { tracks, videoElement, onError } = opts;
   const url = mediaUrl('httpflv', opts, opts);
 
   if (!mpegts.isSupported()) {
-    onError?.('当前浏览器不支持 MSE / HTTP-FLV 播放');
-    return { url, stop: () => {} };
+    throw new Error('当前浏览器不支持 MSE / HTTP-FLV 播放');
   }
 
   const mediaDataSource: mpegts.MediaDataSource = {
@@ -27,10 +28,37 @@ export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
   if (tracks === 'video') mediaDataSource.hasAudio = false;
 
   const player = mpegts.createPlayer(mediaDataSource, {
+    // Keep response identity on this exact request. A stream-name lookup can
+    // silently bind diagnostics to another player of the same stream.
+    customLoader: class extends mpegts.BaseLoader {
+      private readonly controller = new AbortController();
+      constructor() { super('yams-live'); }
+      open() {
+        let offset = 0;
+        this._status = mpegts.LoaderStatus.kConnecting;
+        const { signal } = this.controller;
+        void readLiveBody(url, signal, (key) => opts.onSession?.(key), (data) => {
+          this._status = mpegts.LoaderStatus.kBuffering;
+          const end = offset + data.byteLength;
+          this.onDataArrival(data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer, offset, end);
+          offset = end;
+        }).then(() => {
+          if (signal.aborted) return;
+          this._status = mpegts.LoaderStatus.kComplete;
+          this.onComplete(0, offset - 1);
+        }).catch(() => {
+          if (signal.aborted) return;
+          this._status = mpegts.LoaderStatus.kError;
+          onError?.('HTTP-FLV 正文读取失败');
+        });
+      }
+      abort() { this.controller.abort(); }
+      destroy() { this.abort(); super.destroy(); }
+    },
     enableWorker: false,
     enableStashBuffer: false,
     lazyLoad: false,
-    liveBufferLatencyChasing: true,
+    liveBufferLatencyChasing: (opts.replayGops ?? 1) <= 1,
     liveBufferLatencyMaxLatency: 1.5,
     liveBufferLatencyMinRemain: 0.3,
   });
@@ -40,8 +68,13 @@ export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
   });
 
   videoElement.autoplay = true;
-  player.attachMediaElement(videoElement);
-  player.load();
+  try {
+    player.attachMediaElement(videoElement);
+    player.load();
+  } catch (error) {
+    player.destroy();
+    throw error;
+  }
   const tryPlay = () => {
     void videoElement.play().catch(() => {});
   };
@@ -60,12 +93,12 @@ export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
         const cur = videoElement.currentTime;
 
         if (cur < start) {
-          videoElement.currentTime = Math.min(end, Math.max(start + 0.01, end - 0.25));
+          videoElement.currentTime = (opts.replayGops ?? 1) > 1 ? start : Math.max(start, end - 0.25);
           stalledTicks = 0;
           void videoElement.play().catch(() => {});
         } else if (end - cur > 0.15 && Math.abs(cur - lastCurrentTime) < 0.001) {
           stalledTicks += 1;
-          if (stalledTicks >= 2) {
+          if (stalledTicks >= 2 && (opts.replayGops ?? 1) <= 1) {
             videoElement.currentTime = Math.max(start + 0.01, end - 0.25);
             stalledTicks = 0;
             void videoElement.play().catch(() => {});
@@ -90,13 +123,14 @@ export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
       if (destroyed) return;
       destroyed = true;
       window.clearInterval(syncTimer);
+      videoElement.removeEventListener('loadedmetadata', tryPlay);
+      videoElement.removeEventListener('canplay', tryPlay);
       try {
         player.pause();
         player.unload();
         player.detachMediaElement();
+      } finally {
         player.destroy();
-      } catch {
-        // ignore
       }
     },
   };

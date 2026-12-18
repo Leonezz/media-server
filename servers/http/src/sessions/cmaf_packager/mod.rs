@@ -16,4 +16,5 @@ pub use dash_stream::{DashChunkedSegmentStream, DashSegmentStream};
 pub use errors::{CmafPackagerError, CmafPackagerResult};
 pub use handle::CmafPackagerHandle;
 pub use manager::CmafPackagerManager;
+pub(crate) use registry::ResolvedWindow;
 pub use window::{CmafCursor, CmafWindow, DashWindowSnapshot};

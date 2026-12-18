@@ -10,12 +10,14 @@ use std::{
 use futures::Stream;
 use thiserror::Error;
 use tokio_util::bytes::Bytes;
+use uuid::Uuid;
 
 use mp4_adapter::live::{
     Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode,
     combine_emitted_chunks,
 };
-use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
+use observability::ObservabilityHub;
+use server_utils::auth::{AuthProtocol, AuthorizedRequest, Grant, PlayIntent};
 use stream_center::{
     errors::StreamCenterError,
     events::{SubscribeRequest, Subscription},
@@ -119,6 +121,7 @@ pub struct HttpFmp4Session {
     config: HttpFmp4SessionConfig,
     center: StreamCenterHandle,
     request: AuthorizedRequest<PlayIntent>,
+    session_id: String,
     obs: HttpFmp4SessionObs,
 }
 
@@ -132,34 +135,59 @@ impl HttpFmp4Session {
             config,
             center,
             request,
-            obs: HttpFmp4SessionObs::noop(),
+            session_id: Uuid::now_v7().to_string(),
+            obs: HttpFmp4SessionObs::default(),
         }
     }
 
-    pub fn with_observability(mut self, obs: HttpFmp4SessionObs) -> Self {
-        self.obs = obs;
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn with_observability(
+        mut self,
+        hub: &ObservabilityHub,
+        shutdown: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Self {
+        self.obs = HttpFmp4SessionObs::register(
+            hub,
+            &self.session_id,
+            shutdown,
+            &self.request.payload().stream,
+        );
         self
     }
 
     pub async fn into_body_stream(mut self) -> HttpFmp4SessionResult<HttpFmp4BodyStream> {
-        let (meta, intent, grant) = self.request.into_parts();
-        let target_key = intent.stream.to_string();
-        if meta.protocol != AuthProtocol::HttpFmp4 || grant.is_expired() {
-            self.obs.close(&target_key, "forbidden");
+        let (
+            meta,
+            intent,
+            Grant {
+                expires_at,
+                attributes,
+                ..
+            },
+        ) = self.request.into_parts();
+        let mut expiry = crate::sessions::GrantDeadline::new(expires_at);
+        if meta.protocol != AuthProtocol::HttpFmp4 {
+            self.obs.close("forbidden");
             return Err(HttpFmp4SessionError::Forbidden);
         }
 
         let options = intent.options;
         let mut request =
             SubscribeRequest::current(PlayProtocol::HTTPFMP4, intent.stream, options.clone());
-        request.endpoint =
-            EndpointInfo::new(Some(self.obs.session_id().to_owned()), meta.peer_addr);
-        request.attributes = grant.attributes.clone();
+        request.endpoint = EndpointInfo::new(Some(self.session_id), meta.peer_addr);
+        request.attributes = attributes;
 
-        let mut subscription = match self.center.subscribe(request).await {
+        let Some(result) = expiry.run(self.center.subscribe(request)).await else {
+            self.obs.close("grant_expired");
+            return Err(HttpFmp4SessionError::Forbidden);
+        };
+        let mut subscription = match result {
             Ok(sub) => sub,
             Err(err) => {
-                self.obs.close(&target_key, "subscribe_failed");
+                self.obs.close("subscribe_failed");
                 return Err(err.into());
             }
         };
@@ -172,34 +200,34 @@ impl HttpFmp4Session {
             &mut subscription,
             &options,
             tokio::time::Instant::now() + self.config.init_timeout(),
-            grant.expired(),
+            &mut expiry,
         )
         .await
         {
-            Ok(tracks) if !grant.is_expired() => tracks,
+            Ok(tracks) if !expiry.is_expired() => tracks,
             Ok(_) | Err(InitialCodecError::Probe(LookaheadError::Interrupted)) => {
-                self.obs.close(&stream_key, "grant_expired");
+                self.obs.close("grant_expired");
                 return Err(HttpFmp4SessionError::Forbidden);
             }
             Err(InitialCodecError::EmptyEof) => {
                 let sid = subscription.publication().stream_id.clone();
-                self.obs.close(&stream_key, "stream_not_found");
+                self.obs.close("stream_not_found");
                 return Err(StreamCenterError::StreamNotFound(sid).into());
             }
             Err(InitialCodecError::InitTimeout) => {
-                self.obs.close(&stream_key, "init_timeout");
+                self.obs.close("init_timeout");
                 return Err(HttpFmp4SessionError::InitTimeout);
             }
             Err(InitialCodecError::Probe(LookaheadError::StreamCenter(e))) => {
-                self.obs.close(&stream_key, "lookahead_failed");
+                self.obs.close("lookahead_failed");
                 return Err(HttpFmp4SessionError::from(e));
             }
             Err(InitialCodecError::Probe(LookaheadError::RequestTooLarge)) => {
-                self.obs.close(&stream_key, "lookahead_overflow");
+                self.obs.close("lookahead_overflow");
                 return Err(HttpFmp4SessionError::LookaheadOverflow);
             }
             Err(InitialCodecError::NoCompatibleTracks) => {
-                self.obs.close(&stream_key, "no_compatible_tracks");
+                self.obs.close("no_compatible_tracks");
                 return Err(HttpFmp4SessionError::NoCompatibleTracks);
             }
         };
@@ -212,15 +240,24 @@ impl HttpFmp4Session {
         }) {
             Ok(eng) => eng,
             Err(err) => {
-                self.obs.close(&stream_key, "mux_init_failed");
+                self.obs.close("mux_init_failed");
                 return Err(err.into());
             }
         };
 
-        self.obs
-            .on_connected(&stream_key, subscription.id(), has_video, has_audio);
+        self.obs.on_connected(
+            subscription.publication(),
+            subscription.id(),
+            has_video,
+            has_audio,
+        );
 
         Ok(HttpFmp4BodyStream {
+            expiry,
+            lifetime: crate::sessions::PlaybackLifetime {
+                expires_at,
+                shutdown: None,
+            },
             flush_due: None,
             first_buffered_at: None,
             engine,
@@ -233,6 +270,8 @@ impl HttpFmp4Session {
 }
 
 pub struct HttpFmp4BodyStream {
+    pub(crate) lifetime: crate::sessions::PlaybackLifetime,
+    expiry: crate::sessions::GrantDeadline,
     flush_due: Option<Pin<Box<tokio::time::Sleep>>>,
     first_buffered_at: Option<tokio::time::Instant>,
     engine: Fmp4StreamMuxEngine,
@@ -247,7 +286,7 @@ impl HttpFmp4BodyStream {
         self.flush_due = None;
         self.first_buffered_at = None;
         if self.subscription.take().is_some() {
-            self.obs.close(&self.stream_key, reason);
+            self.obs.close(reason);
         }
     }
 
@@ -292,6 +331,10 @@ impl Stream for HttpFmp4BodyStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
+        if Pin::new(&mut this.expiry).poll(cx).is_ready() {
+            this.teardown("grant_expired");
+            return Poll::Ready(None);
+        }
         if this.subscription.is_none() {
             return Poll::Ready(None);
         }
@@ -397,8 +440,12 @@ impl Stream for HttpFmp4BodyStream {
 impl Drop for HttpFmp4BodyStream {
     fn drop(&mut self) {
         if self.subscription.is_some() {
-            self.obs.on_channel_closed();
-            self.teardown("client_disconnected");
+            if let Some(reason) = self.lifetime.interrupted() {
+                self.teardown(reason);
+            } else {
+                self.obs.on_channel_closed();
+                self.teardown("client_disconnected");
+            }
         }
     }
 }

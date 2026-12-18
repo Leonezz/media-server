@@ -1,4 +1,4 @@
-import { shortId } from '@/lib/utils';
+import { shortId } from '../../../lib/utils.ts';
 import type {
   EventRecord,
   HttpFlvSessionSnapshot,
@@ -9,7 +9,7 @@ import type {
   SubscriberEndpointSnapshot,
   WebRtcSessionSnapshot,
 } from '@/types/observability';
-import { findFirstEvent, type FirstFrameTiming, type MilestoneStep } from './builders';
+import { findFirstEvent, type FirstFrameTiming, type MilestoneStep } from './builders.ts';
 
 export interface ProtocolMilestoneContext {
   report: NodeReport;

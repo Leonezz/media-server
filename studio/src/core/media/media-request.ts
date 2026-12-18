@@ -1,9 +1,45 @@
-import type { MoqEndpointInfo } from '../../types/common';
+import type { MoqEndpointInfo, ServerProtocolsInfo } from '../../types/common';
 
 export type TrackSelection = 'auto' | 'audio' | 'video';
 export type FlvMode = 'enhanced' | 'standard' | 'enhanced-modex';
-export type PlayProto = 'whep' | 'moq' | 'httpflv';
+/** The same catalogue drives launch controls, URL generation, preview and comparison. */
+export const HTTP_PLAYBACK = {
+  httpflv: { label: 'HTTP-FLV', hint: 'FLV · MSE', replay: true, layer: true, path: (p: string) => `live_stream/v1/${p}.flv` },
+  httpfmp4: { label: 'HTTP-fMP4', hint: '连续分片 · MSE', replay: true, layer: true, path: (p: string) => `fmp4/v1/${p}.mp4` },
+  hls: { label: 'HLS', hint: 'M3U8 · LL-HLS', replay: false, layer: true, path: (p: string) => `hls/v1/${p}/master.m3u8` },
+  dash: { label: 'DASH', hint: 'MPD · CMAF', replay: false, layer: true, path: (p: string) => `dash/v1/${p}/manifest.mpd` },
+} as const;
+export const PLAYBACK = {
+  whep: { label: 'WHEP', hint: 'WebRTC · UDP', replay: true, layer: true, path: (p: string) => `webrtc/v1/whep/${p}` },
+  moq: { label: 'MoQ', hint: 'WebTransport', replay: false, layer: false },
+  ...HTTP_PLAYBACK,
+} as const;
+export type PlayProto = keyof typeof PLAYBACK;
+export const PLAY_PROTOCOLS = Object.keys(PLAYBACK) as PlayProto[];
+
+export function availablePlayback(proto: PlayProto, info: ServerProtocolsInfo | null) {
+  if (!info) return true; // An unavailable management endpoint does not preclude media access.
+  if (proto === 'moq') return info.moq?.enabled === true;
+  return info.http_media?.playback.includes(proto)
+    ?? (proto === 'whep' ? info.webrtc_udp.enabled : info.http.enabled);
+}
 export const MAX_REPLAY_GOPS = 100;
+
+export function compareRequest(params: URLSearchParams) {
+  const protocol = PLAY_PROTOCOLS.find((key) => key === params.get('protocol'));
+  if (!protocol) return null;
+  const tracks = params.get('tracks');
+  const options: PlaybackOptions = { tracks: tracks === 'audio' || tracks === 'video' ? tracks : 'auto' };
+  const layer = params.get('layer');
+  if (PLAYBACK[protocol].layer && tracks !== 'audio' && layer && validLayer(layer)) options.layer = layer;
+  const replay = params.get('replayGops');
+  if (PLAYBACK[protocol].replay && replay && /^\d+$/.test(replay) && Number(replay) <= MAX_REPLAY_GOPS) {
+    options.replayGops = Number(replay);
+  }
+  const flv = params.get('flv');
+  if (protocol === 'httpflv' && (flv === 'standard' || flv === 'enhanced' || flv === 'enhanced-modex')) options.flv = flv;
+  return { protocol, options };
+}
 
 export interface StreamTarget {
   httpBaseUrl: string;
@@ -42,6 +78,25 @@ export function streamPath(app: string, stream: string): string {
   return `${encodeURIComponent(app)}/${encodeURIComponent(stream)}`;
 }
 
+export function streamHref(app: string, stream: string) {
+  return `/streams/${streamPath(app, stream)}`;
+}
+
+export function parseStreamKey(key: string) {
+  const parts = key.split('/');
+  if (parts.length !== 2 || !parts.every(validSegment)) return null;
+  return { app: parts[0], stream: parts[1] };
+}
+
+// Decode path segments exactly once, including literal "%2F" in a stream name.
+export function currentStreamRoute(pathname: string) {
+  const parts = /^\/streams\/([^/]+)\/([^/]+)\/?$/.exec(pathname);
+  if (!parts) return null;
+  try {
+    return parseStreamKey(decodeURIComponent(parts[1]) + '/' + decodeURIComponent(parts[2]));
+  } catch { return null; }
+}
+
 export function moqNamespace({ app, stream }: StreamTarget): string[] {
   if (!validSegment(app) || !validSegment(stream)) throw new Error('应用名或流名无效');
   // MOQT tuples carry the original UTF-8 values, not URL-encoded path segments.
@@ -70,15 +125,19 @@ export function moqTransportUrl(host: string, port: number, path: string): URL |
 }
 
 export function validLayer(value: string): boolean {
-  return value.length > 0 && !/[\s\p{Cc}]/u.test(value);
+  return value.length > 0 && value !== '.' && value !== '..' &&
+    !/[\s\p{Cc}]/u.test(value) && new TextEncoder().encode(value).byteLength <= 256;
 }
 
-export function playbackQuery(options: PlaybackOptions = {}): URLSearchParams {
+export function playbackQuery(options: PlaybackOptions = {}, replay = true): URLSearchParams {
   const { tracks = 'auto', replayGops = 1, layer } = options;
-  if (!Number.isInteger(replayGops) || replayGops < 0 || replayGops > MAX_REPLAY_GOPS) {
-    throw new Error(`GOP 回放数量必须为 0 到 ${MAX_REPLAY_GOPS} 的整数`);
+  const query = new URLSearchParams({ tracks });
+  if (replay) {
+    if (!Number.isInteger(replayGops) || replayGops < 0 || replayGops > MAX_REPLAY_GOPS) {
+      throw new Error(`GOP 回放数量必须为 0 到 ${MAX_REPLAY_GOPS} 的整数`);
+    }
+    query.set('replayGops', String(replayGops));
   }
-  const query = new URLSearchParams({ tracks, replayGops: String(replayGops) });
   if (layer !== undefined) {
     if (!validLayer(layer) || tracks === 'audio') throw new Error('视频层 RID 无效');
     query.set('layer', layer);
@@ -86,8 +145,32 @@ export function playbackQuery(options: PlaybackOptions = {}): URLSearchParams {
   return query;
 }
 
+/** YAMS manifests address only this stream's own playlists and fragments. */
+export function checkAssetUrl(manifest: string, child: string) {
+  const asset = new URL(child, manifest);
+  const base = new URL('.', manifest);
+  const parts = asset.pathname.slice(base.pathname.length).split('/');
+  // An encoded slash is legal inside a layer ID. It must stay in that
+  // component when resolving the child against the requested stream.
+  const encodedSeparator = parts.some((part, i) =>
+    /%2f|%5c/i.test(part) && !(i === 1 && parts[0] === 'layers' && validLayer(decodeURIComponent(part))));
+  if (asset.origin !== base.origin || asset.username || asset.password ||
+      !asset.pathname.startsWith(base.pathname) || asset.hash ||
+      encodedSeparator ||
+      [...asset.searchParams.keys()].some(key => !['tracks', 'layer', '_HLS_msn', '_HLS_part'].includes(key))) {
+    throw new Error('清单子资源超出当前媒体流的范围');
+  }
+  return asset.href;
+}
+
+export function assetRequest(manifest: string, child: string, init: RequestInit): Request {
+  return new Request(checkAssetUrl(manifest, child), {
+    ...init, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+  });
+}
+
 export function mediaUrl(
-  protocol: 'whip' | 'whep' | 'httpflv',
+  protocol: 'whip' | 'cmaf' | Exclude<PlayProto, 'moq'>,
   { httpBaseUrl, app, stream }: StreamTarget,
   options: PlaybackOptions = {},
 ): string {
@@ -96,8 +179,10 @@ export function mediaUrl(
   const path = streamPath(app, stream);
   if (protocol === 'whip') return `${base}/webrtc/v1/whip/${path}`;
 
-  const query = playbackQuery(options);
-  if (protocol === 'whep') return `${base}/webrtc/v1/whep/${path}?${query}`;
-  query.set('flv', options.flv ?? 'enhanced');
-  return `${base}/live_stream/v1/${path}.flv?${query}`;
+  if (protocol === 'cmaf') return `${base}/cmaf/v1/${path}`;
+
+  const descriptor = PLAYBACK[protocol];
+  const query = playbackQuery(options, descriptor.replay);
+  if (protocol === 'httpflv') query.set('flv', options.flv ?? 'enhanced');
+  return `${base}/${descriptor.path(path)}?${query}`;
 }

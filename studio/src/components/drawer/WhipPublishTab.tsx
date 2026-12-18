@@ -6,14 +6,14 @@ import {
   startWhipPublish,
   type WebRtcAudioMode,
   type WebRtcVideoCodecKind,
-  type WhipSessionHandle,
 } from '@/core/media-clients';
 import { ringSeriesStore } from '@/core/ring-series';
-import { createSyntheticTestSource, type SyntheticTestSourceHandle } from '@/core/test-source';
+import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { mediaUrl } from '@/core/media/media-request';
 import {
   parseWhipPreset,
+  publishFromBrowser,
   useBrowserPublishStore,
   type WhipResPreset,
 } from './browser-publish-store';
@@ -57,92 +57,39 @@ export function WhipPublishTab({
   const handleStartWhip = async () => {
     setWhipError(null);
     setWhipBusy(true);
-    let synthHandle: SyntheticTestSourceHandle | null = null;
-    let fileVideoEl: HTMLVideoElement | null = null;
-    let rawStream: MediaStream | null = null;
-
+    const { generation, discoveryRevision } = useStudioStore.getState();
+    const [width, height, fps] = parseWhipPreset(resPreset);
+    const localKey = `local_whip:${app}/${stream}`;
     try {
-      await pubState.stopCurrent();
-      const [width, height, fps] = parseWhipPreset(resPreset);
-
-      if (sourceKind === 'test') {
-        synthHandle = createSyntheticTestSource({
-          width,
-          height,
-          fps,
-          label: `${app}/${stream}`,
+      await publishFromBrowser({
+        app, stream, width, height, fps, sourceKind, localFile, label: '推流中',
+      }, async (mediaStream, onStateChange, signal) => {
+        let publishId: string | undefined;
+        const handle = await startWhipPublish({
+          httpBaseUrl, app, stream, mediaStream, maxBitrateKbps: maxKbps,
+          simulcast, videoCodec, audioMode, onStateChange, signal,
+          onStats: (stats) => {
+            // getStats() can finish after stop, a target change or a same-name republish.
+            const view = useStudioStore.getState();
+            const publisher = useBrowserPublishStore.getState();
+            if (!publishId || publisher.sessionId !== publishId ||
+                generation !== view.generation || discoveryRevision !== view.discoveryRevision) return;
+            publisher.setPublish({ localStats: stats });
+            ringSeriesStore.bindInstance(localKey, publishId);
+            const tsSec = stats.sampledAtMs / 1000;
+            ringSeriesStore.record(localKey, tsSec, {
+              video_kbps: stats.videoBitrateKbps,
+              target_kbps: stats.targetBitrateKbps,
+              bwe_kbps: stats.availableOutgoingBitrateKbps,
+              encode_fps: stats.encodeFps,
+              capture_fps: stats.captureFps,
+            });
+          },
         });
-        rawStream = synthHandle.stream;
-      } else if (sourceKind === 'camera') {
-        rawStream = await navigator.mediaDevices.getUserMedia({
-          video: { width, height, frameRate: fps },
-          audio: true,
-        });
-      } else if (sourceKind === 'screen') {
-        rawStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: fps },
-          audio: true,
-        });
-      } else {
-        if (!localFile) throw new Error('请先选择本地 MP4 / WebM 视频文件');
-        fileVideoEl = document.createElement('video');
-        fileVideoEl.src = URL.createObjectURL(localFile);
-        fileVideoEl.loop = true;
-        fileVideoEl.muted = true;
-        await fileVideoEl.play();
-        rawStream = (fileVideoEl as any).captureStream
-          ? (fileVideoEl as any).captureStream(fps)
-          : (fileVideoEl as any).mozCaptureStream(fps);
-      }
-
-      if (!rawStream) throw new Error('无法获取媒体流');
-
-      const whipHandle: WhipSessionHandle = await startWhipPublish({
-        httpBaseUrl,
-        app,
-        stream,
-        mediaStream: rawStream,
-        maxBitrateKbps: maxKbps,
-        simulcast,
-        videoCodec,
-        audioMode,
-        onStateChange: (st) => {
-          useBrowserPublishStore.getState().setPublish({ stateLabel: st });
-        },
-        onStats: (stats) => {
-          useBrowserPublishStore.getState().setPublish({ localStats: stats });
-          const tsSec = stats.sampledAtMs / 1000;
-          ringSeriesStore.record(`local_whip:${app}/${stream}`, tsSec, {
-            video_kbps: stats.videoBitrateKbps,
-            target_kbps: stats.targetBitrateKbps,
-            bwe_kbps: stats.availableOutgoingBitrateKbps,
-            encode_fps: stats.encodeFps,
-            capture_fps: stats.captureFps,
-          });
-        },
-      });
-
-      pubState.setPublish({
-        active: true,
-        app,
-        stream,
-        stateLabel: '推流中',
-        sessionId: whipHandle.sessionId,
-        previewStream: rawStream,
-        setMaxBitrateFn: whipHandle.setMaxBitrateKbps,
-        stopFn: async () => {
-          await whipHandle.stop();
-          synthHandle?.stop();
-          if (fileVideoEl) {
-            fileVideoEl.pause();
-            URL.revokeObjectURL(fileVideoEl.src);
-          }
-          for (const t of rawStream?.getTracks() ?? []) t.stop();
-        },
+        publishId = handle.sessionId;
+        return handle;
       });
     } catch (err) {
-      synthHandle?.stop();
-      for (const t of rawStream?.getTracks() ?? []) t.stop();
       setWhipError(err instanceof Error ? err.message : String(err));
     } finally {
       setWhipBusy(false);

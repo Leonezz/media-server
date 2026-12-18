@@ -4,7 +4,7 @@ use codec_common::{
     audio::{AudioConfig, AudioFormat},
     video::VideoConfig,
 };
-pub use media_core::MediaFrame;
+pub use media_core::{CodedVideoTiming, MediaFrame};
 
 /// Cache retention never determines whether an existing decoder can consume a frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

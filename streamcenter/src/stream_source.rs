@@ -50,8 +50,8 @@ pub enum PlayProtocol {
     RTMP,
     HTTPFLV,
     HTTPFMP4,
-    HLS,
-    DASH,
+    /// Internal subscriber feeding one CMAF window shared by HLS and DASH.
+    CmafPackager,
     RTSP,
     WebRTC,
     MoQ,

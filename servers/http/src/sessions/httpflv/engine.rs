@@ -64,7 +64,6 @@ pub struct FlvStreamMuxEngine {
     has_audio_sequence_header: bool,
     first_video_frame_flushed: bool,
     first_audio_frame_flushed: bool,
-    pending_has_coded_video: bool,
     pending_ingested_at: Option<Instant>,
 }
 
@@ -92,7 +91,6 @@ impl FlvStreamMuxEngine {
             has_audio_sequence_header: !config.has_audio,
             first_video_frame_flushed: false,
             first_audio_frame_flushed: false,
-            pending_has_coded_video: false,
             pending_ingested_at: None,
         })
     }
@@ -112,7 +110,7 @@ impl FlvStreamMuxEngine {
     pub fn push_frame(
         &mut self,
         mut frame: MediaFrame,
-        obs: &HttpFlvSessionObs,
+        obs: &mut HttpFlvSessionObs,
         now: Instant,
     ) -> HttpFlvSessionResult<Option<Bytes>> {
         // Recheck codecs here too. A publisher can replace a decoder after
@@ -163,18 +161,14 @@ impl FlvStreamMuxEngine {
             return Ok(None);
         }
 
-        obs.on_frame_observed(&frame);
-        let (ingested_at, is_video_seq, is_audio_seq, is_video, is_audio, is_coded_video) =
-            HttpFlvSessionObs::inspect_frame_meta(&frame);
-
-        let is_coded_audio = matches!(frame, MediaFrame::Audio { .. });
-        self.write_flv_tag(frame)?;
-        obs.on_tag_written(is_video_seq, is_audio_seq, is_video, is_audio);
-        self.pending_has_coded_video |= is_coded_video;
-        if let Some(t0) = ingested_at {
+        self.write_flv_tag(&frame)?;
+        obs.on_tag_written(&frame, now);
+        if let Some(t0) = frame.ingested_at() {
             self.pending_ingested_at = Some(t0);
         }
 
+        let is_coded_video = matches!(frame, MediaFrame::Video { .. });
+        let is_coded_audio = matches!(frame, MediaFrame::Audio { .. });
         let force_initial_flush = (!self.first_video_frame_flushed && is_coded_video)
             || (!self.first_audio_frame_flushed && is_coded_audio);
         if !force_initial_flush && self.buf.len() < self.config.chunk_size {
@@ -183,34 +177,25 @@ impl FlvStreamMuxEngine {
         self.first_video_frame_flushed |= is_coded_video;
         self.first_audio_frame_flushed |= is_coded_audio;
 
-        let chunk = self.buf.split().freeze();
+        let chunk = self.flush_trailing(obs, now);
         self.buf.reserve(self.config.chunk_size);
-        let has_coded_video = std::mem::take(&mut self.pending_has_coded_video);
-        let chunk_ingested_at = self.pending_ingested_at.take();
-        obs.on_chunk_flushed_at(now, chunk.len() as u64, chunk_ingested_at, has_coded_video);
-        Ok(Some(chunk))
+        Ok(chunk)
     }
 
-    /// Flush any trailing buffered FLV tag bytes when the upstream stream closes cleanly.
+    /// Capacity, timer and EOF flushes all deliver already committed tags.
     pub fn flush_trailing(&mut self, obs: &HttpFlvSessionObs, now: Instant) -> Option<Bytes> {
         if self.buf.is_empty() {
             return None;
         }
         let chunk = self.buf.split().freeze();
-        let has_coded_video = std::mem::take(&mut self.pending_has_coded_video);
-        let chunk_ingested_at = self.pending_ingested_at.take();
-        if has_coded_video || chunk_ingested_at.is_some() {
-            obs.on_chunk_flushed_at(now, chunk.len() as u64, chunk_ingested_at, has_coded_video);
-        } else {
-            obs.on_trailing_bytes_flushed_at(now, chunk.len() as u64);
-        }
+        obs.on_chunk_flushed_at(now, chunk.len() as u64, self.pending_ingested_at.take());
         Some(chunk)
     }
 
-    fn write_flv_tag(&mut self, frame: MediaFrame) -> HttpFlvSessionResult<()> {
+    fn write_flv_tag(&mut self, frame: &MediaFrame) -> HttpFlvSessionResult<()> {
         let tag = self
             .flv_mux
-            .mux(&frame, self.config.mode == FlvMode::EnhancedModex)?;
+            .mux(frame, self.config.mode == FlvMode::EnhancedModex)?;
         let mut writer = ByteWriter::new(&mut self.buf);
         let tag_start = writer.len();
         tag.encode(&mut writer)?;
@@ -222,12 +207,15 @@ impl FlvStreamMuxEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use codec_common::{
         FrameType, MediaFrameTimestamp,
         audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
         video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
     };
     use codec_vp8::vpcc::VpCodecConfigurationRecord;
+    use observability::ObservabilityHub;
 
     use super::*;
 
@@ -265,7 +253,7 @@ mod tests {
     #[test]
     fn gates_early_frames_flushes_first_video_immediately_and_coalesces_subsequent_chunks() {
         let t0 = Instant::now();
-        let obs = HttpFlvSessionObs::noop();
+        let mut obs = HttpFlvSessionObs::default();
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
             chunk_size: 4096,
             has_video: true,
@@ -280,7 +268,7 @@ mod tests {
         // Coded frame before any sequence header is gated
         assert!(
             engine
-                .push_frame(make_vp8_video_frame(0, false), &obs, t0)
+                .push_frame(make_vp8_video_frame(0, false), &mut obs, t0)
                 .unwrap()
                 .is_none()
         );
@@ -289,7 +277,7 @@ mod tests {
         // VideoConfig is buffered (< 4096 bytes) until first coded video frame arrives
         assert!(
             engine
-                .push_frame(make_vp8_config_frame(), &obs, t0)
+                .push_frame(make_vp8_config_frame(), &mut obs, t0)
                 .unwrap()
                 .is_none()
         );
@@ -297,7 +285,7 @@ mod tests {
 
         // First coded video frame forces immediate TTFF flush even when < 4096 bytes!
         let first_chunk = engine
-            .push_frame(make_vp8_video_frame(33, true), &obs, t0)
+            .push_frame(make_vp8_video_frame(33, true), &mut obs, t0)
             .unwrap()
             .expect("first coded video frame must flush immediately");
         assert_eq!(&first_chunk[..3], b"FLV");
@@ -305,7 +293,7 @@ mod tests {
         // Second small video frame stays buffered until chunk_size or trailing flush
         assert!(
             engine
-                .push_frame(make_vp8_video_frame(66, false), &obs, t0)
+                .push_frame(make_vp8_video_frame(66, false), &mut obs, t0)
                 .unwrap()
                 .is_none()
         );
@@ -320,7 +308,7 @@ mod tests {
     #[test]
     fn standard_flv_drops_enhanced_video_and_audio_after_decoder_changes() {
         let t0 = Instant::now();
-        let obs = HttpFlvSessionObs::noop();
+        let mut obs = HttpFlvSessionObs::default();
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
             chunk_size: 4096,
             has_video: true,
@@ -330,13 +318,13 @@ mod tests {
         .unwrap();
         assert!(
             engine
-                .push_frame(make_vp8_config_frame(), &obs, t0)
+                .push_frame(make_vp8_config_frame(), &mut obs, t0)
                 .unwrap()
                 .is_none()
         );
         assert!(
             engine
-                .push_frame(make_vp8_video_frame(0, true), &obs, t0)
+                .push_frame(make_vp8_video_frame(0, true), &mut obs, t0)
                 .unwrap()
                 .is_none()
         );
@@ -362,21 +350,133 @@ mod tests {
             payload: Bytes::from_static(&[0xF8, 0x01, 0x02]),
         };
 
-        assert!(engine.push_frame(opus_cfg, &obs, t0).unwrap().is_none());
-        assert!(engine.push_frame(opus_pkt, &obs, t0).unwrap().is_none());
+        assert!(engine.push_frame(opus_cfg, &mut obs, t0).unwrap().is_none());
+        assert!(engine.push_frame(opus_pkt, &mut obs, t0).unwrap().is_none());
         // Still only the 13-byte FLV header (no Enhanced Audio Opus tags written!)
         assert_eq!(engine.pending_len(), 13);
     }
 
+    fn observed_video() -> (FlvStreamMuxEngine, HttpFlvSessionObs) {
+        let obs = HttpFlvSessionObs::register(
+            &ObservabilityHub::with_defaults(),
+            "video",
+            None,
+            &stream_types::StreamIdentifier::new("live".into(), "test".into()).unwrap(),
+            4096,
+        );
+        let engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
+        (engine, obs)
+    }
+
+    #[test]
+    fn configuration_and_a_single_sample_do_not_establish_video_cadence() {
+        let (mut engine, mut obs) = observed_video();
+        let now = Instant::now();
+        let mut next_config = make_vp8_config_frame();
+        next_config.set_decode_timestamp_ms(40);
+        let mut sequence_end = make_vp8_video_frame(80, false);
+        if let MediaFrame::Video { frame_info, .. } = &mut sequence_end {
+            frame_info.frame_type = FrameType::SequenceEnd;
+        }
+        for frame in [
+            make_vp8_config_frame(),
+            next_config,
+            sequence_end,
+            make_vp8_video_frame(120, true),
+        ] {
+            engine.push_frame(frame, &mut obs, now).unwrap();
+            engine.flush_trailing(&obs, now);
+            let snapshot =
+                serde_json::to_value(obs.inspect_at(now + Duration::from_secs(2))).unwrap();
+            assert!(snapshot.get("delivery_stall").is_none());
+        }
+
+        // A sample that failed muxing cannot be the second clock reading.
+        let mut invalid = make_vp8_video_frame(160, false);
+        if let MediaFrame::Video { frame_info, .. } = &mut invalid {
+            frame_info.codec_id = VideoCodecCommon::VP9;
+        }
+        assert!(engine.push_frame(invalid, &mut obs, now).is_err());
+        let rejected = obs.inspect_at(now);
+        assert_eq!(rejected.video_tags, 4);
+        assert!(rejected.delivery_stall.is_none());
+    }
+
+    #[test]
+    fn sparse_flv_tolerates_normal_gaps_and_a_late_flush_cannot_clear_a_pause() {
+        let (mut engine, mut obs) = observed_video();
+        let t0 = Instant::now();
+        engine
+            .push_frame(make_vp8_config_frame(), &mut obs, t0)
+            .unwrap();
+        for i in 0..5 {
+            let now = t0 + Duration::from_secs(i + 1);
+            engine
+                .push_frame(make_vp8_video_frame(i * 1_000, i == 0), &mut obs, now)
+                .unwrap();
+            if i < 4 {
+                engine.flush_trailing(&obs, now);
+            }
+        }
+        let before = obs
+            .inspect_at(t0 + Duration::from_secs(6))
+            .delivery_stall
+            .unwrap();
+        assert_eq!(before.stall_count, 0);
+        let pause = t0 + Duration::from_secs(9);
+        assert!(engine.flush_trailing(&obs, pause).is_some());
+        engine
+            .push_frame(make_vp8_config_frame(), &mut obs, pause)
+            .unwrap();
+        engine.flush_trailing(&obs, pause);
+        let after = obs.inspect_at(pause).delivery_stall.unwrap();
+        assert_eq!(after.current_freeze_ms, 4_000);
+        assert_eq!(after.stall_count, 1);
+    }
+
+    #[test]
+    fn flv_one_second_fragment_bursts_are_not_repeated_freezes() {
+        let (mut engine, mut obs) = observed_video();
+        let t0 = Instant::now();
+        engine
+            .push_frame(make_vp8_config_frame(), &mut obs, t0)
+            .unwrap();
+        for batch in 0..6 {
+            let now = t0 + Duration::from_secs(batch + 1);
+            for i in 0..25 {
+                let frame = make_vp8_video_frame((batch * 25 + i) * 40, i == 0);
+                engine.push_frame(frame, &mut obs, now).unwrap();
+            }
+            engine.flush_trailing(&obs, now + Duration::from_millis(50));
+            let waiting = obs
+                .inspect_at(now + Duration::from_millis(950))
+                .delivery_stall
+                .unwrap();
+            assert_eq!(waiting.stall_count, 0);
+        }
+        let pause = t0 + Duration::from_secs(10);
+        let frozen = obs.inspect_at(pause).delivery_stall.unwrap();
+        // The last 25 samples already cover 960 ms of this gap.
+        assert_eq!(frozen.current_freeze_ms, 3_040);
+        engine
+            .push_frame(make_vp8_video_frame(6_000, true), &mut obs, pause)
+            .unwrap();
+        let resumed = obs.inspect_at(pause).delivery_stall.unwrap();
+        assert_eq!(resumed.current_freeze_ms, 0);
+        assert_eq!(resumed.stall_count, 1);
+    }
+
     #[test]
     fn timer_trailing_flush_and_audio_crossed_chunk_record_stall_and_latency() {
-        use std::time::Duration;
-
-        use observability::ObservabilityHub;
-
         let t0 = Instant::now();
         let hub = ObservabilityHub::with_defaults();
-        let obs = HttpFlvSessionObs::register(&hub, "live/test".to_owned(), 4096);
+        let mut obs = HttpFlvSessionObs::register(
+            &hub,
+            "test-session",
+            None,
+            &stream_types::StreamIdentifier::new("live".into(), "test".into()).unwrap(),
+            4096,
+        );
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
             chunk_size: 4096,
             has_video: true,
@@ -395,15 +495,15 @@ mod tests {
             config: Box::new(AudioConfig::Opus(OpusConfig::default())),
         };
         engine
-            .push_frame(make_vp8_config_frame(), &obs, t0)
+            .push_frame(make_vp8_config_frame(), &mut obs, t0)
             .unwrap();
-        engine.push_frame(opus_cfg, &obs, t0).unwrap();
+        engine.push_frame(opus_cfg, &mut obs, t0).unwrap();
 
         let mut first_video = make_vp8_video_frame(0, true);
         first_video.set_ingested_at(t0);
         assert!(
             engine
-                .push_frame(first_video, &obs, t0 + Duration::from_millis(5))
+                .push_frame(first_video, &mut obs, t0 + Duration::from_millis(5))
                 .unwrap()
                 .is_some()
         );
@@ -416,7 +516,7 @@ mod tests {
             vf.set_ingested_at(t);
             assert!(
                 engine
-                    .push_frame(vf, &obs, t + Duration::from_millis(2))
+                    .push_frame(vf, &mut obs, t + Duration::from_millis(2))
                     .unwrap()
                     .is_none()
             );
@@ -430,7 +530,7 @@ mod tests {
         let t_v = t + Duration::from_millis(50);
         let mut vf = make_vp8_video_frame(450, false);
         vf.set_ingested_at(t_v);
-        assert!(engine.push_frame(vf, &obs, t_v).unwrap().is_none());
+        assert!(engine.push_frame(vf, &mut obs, t_v).unwrap().is_none());
 
         let mut big_audio = MediaFrame::Audio {
             frame_info: codec_common::audio::AudioFrameInfo::new(
@@ -447,13 +547,13 @@ mod tests {
         big_audio.set_ingested_at(t_a);
         assert!(
             engine
-                .push_frame(big_audio, &obs, t_a + Duration::from_millis(3))
+                .push_frame(big_audio, &mut obs, t_a + Duration::from_millis(3))
                 .unwrap()
                 .is_some()
         );
 
         let report = hub
-            .get_node(Some("httpflv_session"), obs.session_id(), false)
+            .get_node(Some("httpflv_session"), "test-session", false)
             .expect("httpflv session registered");
         let stall = &report.snapshot["delivery_stall"];
         assert_eq!(stall["current_freeze_ms"], 0);

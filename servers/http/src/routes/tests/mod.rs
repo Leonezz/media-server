@@ -39,10 +39,37 @@ use crate::{
     sessions::cmaf_packager::CmafPackagerManager,
 };
 
+const PACKAGER_KIND: &str = "cmaf_packager_session";
+
 mod cmaf_ingest;
 mod dash;
+mod delivery;
 mod hls;
 mod httpfmp4;
+mod packager;
+
+#[derive(Debug)]
+struct ShortGrant;
+impl Authenticator for ShortGrant {
+    fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async {
+            Ok(Identity {
+                subject: server_utils::auth::Subject::Authenticated {
+                    issuer: "test".into(),
+                    id: "u".into(),
+                },
+                expires_at: Some(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(35),
+                ),
+            })
+        })
+    }
+}
+impl AccessPolicy for ShortGrant {
+    fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        Ok(Decision::Allow(Approval::default()))
+    }
+}
 
 fn spawn_center() -> (StreamCenterHandle, tokio::task::JoinHandle<()>) {
     let mut center = StreamCenter::new();
@@ -599,6 +626,157 @@ async fn flv_rejects_incompatible_output_before_response_headers() {
         assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn studio_cors_covers_discovery_streaming_upload_and_webrtc_without_opening_sessions() {
+    let origin = "https://yams.zhuwenq.cc";
+    let auth = AdmissionService::local_development_with_origins(origin).unwrap();
+    let (bus, mut signaling) = channel();
+    let app = router(auth, bus, &StreamCenter::new());
+    for (path, method, header_name) in [
+        ("/rest/v1/hello", "GET", "Authorization"),
+        ("/rest/v1/server-info", "GET", "Authorization"),
+        ("/rest/v1/events/stream", "GET", "Last-Event-ID"),
+        ("/metrics", "GET", "Authorization"),
+        ("/live_stream/v1/live/a.flv", "GET", "Range"),
+        ("/fmp4/v1/live/a.mp4", "GET", "Range"),
+        ("/hls/v1/live/a/master.m3u8", "GET", "Range"),
+        ("/dash/v1/live/a/manifest.mpd", "GET", "Range"),
+        ("/cmaf/v1/live/a", "PUT", "Content-Type"),
+        ("/webrtc/v1/whip/live/a", "POST", "Content-Type"),
+        ("/webrtc/v1/whep/live/a", "POST", "Authorization"),
+        ("/webrtc/v1/resource/a", "PATCH", "If-Match"),
+        ("/webrtc/v1/resource/a/layer", "DELETE", "Authorization"),
+    ] {
+        let mut req = request(Method::OPTIONS, path, Body::empty());
+        let headers = req.headers_mut();
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            method.parse().unwrap(),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+            header_name.parse().unwrap(),
+        );
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+        let h = response.headers();
+        assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+        assert!(
+            h[header::ACCESS_CONTROL_ALLOW_METHODS]
+                .to_str()
+                .unwrap()
+                .split(", ")
+                .any(|v| v == method)
+        );
+        assert!(
+            h[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                .to_str()
+                .unwrap()
+                .split(", ")
+                .any(|v| v == header_name)
+        );
+        assert!(h.get_all(header::VARY).iter().any(|v| v == "Origin"));
+        assert!(!h.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        assert!(!h.contains_key(header::LINK));
+    }
+    drop(app);
+    assert!(signaling.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn preflight_rejects_unknown_methods_and_headers_instead_of_discovering_ice() {
+    let app = router(
+        AdmissionService::local_development(),
+        channel().0,
+        &StreamCenter::new(),
+    );
+    for (method, headers, status) in [
+        (
+            Some("POST"),
+            "content-type, authorization",
+            StatusCode::NO_CONTENT,
+        ),
+        (Some("GET"), "Authorization", StatusCode::FORBIDDEN),
+        (
+            Some("POST"),
+            "Content-Type, X-Not-Allowed",
+            StatusCode::FORBIDDEN,
+        ),
+        (None, "Authorization", StatusCode::FORBIDDEN),
+    ] {
+        let mut req = request(Method::OPTIONS, "/webrtc/v1/whip/live/a", Body::empty());
+        req.headers_mut()
+            .insert(header::ORIGIN, "http://localhost:5173".parse().unwrap());
+        req.headers_mut().insert(
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+            headers.parse().unwrap(),
+        );
+        if let Some(method) = method {
+            req.headers_mut().insert(
+                header::ACCESS_CONTROL_REQUEST_METHOD,
+                method.parse().unwrap(),
+            );
+        }
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key(header::LINK));
+    }
+}
+
+#[tokio::test]
+async fn local_browser_origins_are_checked_before_dispatch_including_simple_requests() {
+    let official = "https://yams.zhuwenq.cc";
+    let auth = AdmissionService::local_development_with_origins(official).unwrap();
+    let app = router(auth, channel().0, &StreamCenter::new());
+    for origin in [official, "http://127.0.0.1:5173", "http://localhost:5173"] {
+        let mut req = request(Method::GET, "/rest/v1/server-info", Body::empty());
+        req.headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            origin
+        );
+    }
+    for origins in [
+        vec!["null"],
+        vec!["https://yams.zhuwenq.cc.evil.example"],
+        vec!["http://yams.zhuwenq.cc"],
+        vec![official, official],
+    ] {
+        for (method, path) in [
+            (Method::GET, "/rest/v1/server-info"),
+            (Method::OPTIONS, "/webrtc/v1/whip/live/test"),
+            (Method::POST, "/cmaf/v1/live/test"),
+        ] {
+            let mut req = request(method, path, Body::empty());
+            for origin in &origins {
+                req.headers_mut()
+                    .append(header::ORIGIN, origin.parse().unwrap());
+            }
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+        }
+    }
+    let response = app
+        .oneshot(request(Method::GET, "/rest/v1/server-info", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
 }
 
 #[tokio::test]

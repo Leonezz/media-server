@@ -34,7 +34,7 @@ use stream_types::{PlaybackOptions, StreamIdentifier};
 
 use crate::sessions::cmaf_packager::{CmafPackagerConfig, CmafPackagerManager, DashSegmentStream};
 
-use super::{cmaf_app, cmaf_router, extract_hls_instance_prefix, request, spawn_center};
+use super::{PACKAGER_KIND, cmaf_router, extract_hls_instance_prefix, request, spawn_center};
 
 #[tokio::test]
 async fn dash_validation_auth_and_missing_stream() {
@@ -371,12 +371,12 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
     assert!(static_mpd.media_presentation_duration.is_some());
 
     // Ensure only one shared CMAF packager node was created across DASH + HLS.
-    let hls_nodes = hub
-        .list_nodes(None, true)
-        .into_iter()
-        .filter(|n| n.meta.kind == "cmaf_packager_session")
-        .count();
-    assert_eq!(hls_nodes, 1);
+    let nodes = hub.list_nodes(Some(PACKAGER_KIND), true);
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].snapshot["delivery"]["hls"]["body_bytes"],
+        hls_text.len()
+    );
 
     packager.shutdown();
     center_task.abort();
@@ -386,7 +386,13 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
 async fn dash_simulcast_manifest_routes_layer_representations() {
     let (handle, center_task) = spawn_center();
     let packager = CmafPackagerManager::default();
-    let app = cmaf_app(&handle, &packager);
+    let hub = ObservabilityHub::with_defaults();
+    let app = cmaf_router(
+        &handle,
+        packager.clone(),
+        AdmissionService::local_development(),
+        hub.clone(),
+    );
 
     let sid = StreamIdentifier::new("live".into(), "dash_sim".into()).unwrap();
     let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid);
@@ -507,6 +513,13 @@ async fn dash_simulcast_manifest_routes_layer_representations() {
 
     for rep in reps {
         let base = rep.base_url.as_deref().unwrap();
+        let id = base.trim_end_matches('/').rsplit('/').next().unwrap();
+        let node = hub.get_node(Some(PACKAGER_KIND), id, false).unwrap();
+        assert_eq!(node.snapshot["publication_id"], pub_handle.id().to_string());
+        assert_eq!(node.snapshot["layer"], rep.id);
+        assert_eq!(node.snapshot["selected_layer"], rep.id);
+        assert_eq!(node.snapshot["tracks"], "auto");
+        assert_eq!(node.snapshot["delivery"]["dash"]["requests"], 0);
         let init_resp = app
             .clone()
             .oneshot(request(
@@ -540,7 +553,13 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
             .build()
             .unwrap(),
     );
-    let app = cmaf_app(&handle, &packager);
+    let hub = ObservabilityHub::with_defaults();
+    let app = cmaf_router(
+        &handle,
+        packager.clone(),
+        AdmissionService::local_development(),
+        hub.clone(),
+    );
 
     let sid = StreamIdentifier::new("live".into(), "ll_spec".into()).unwrap();
     let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid.clone());
@@ -860,6 +879,16 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         .segment_template
         .as_ref()
         .unwrap();
+    let retained = hub
+        .get_node(Some(PACKAGER_KIND), pkg_handle.instance_id(), false)
+        .unwrap();
+    assert_eq!(retained.snapshot["first_msn"], static_tpl.start_number);
+    assert!(static_tpl.start_number > 0);
+    assert_eq!(
+        retained.snapshot["current_msn"],
+        static_tpl.start_number + static_tpl.timeline.len() as u64
+    );
+    assert_eq!(retained.snapshot["ended"], true);
     let first_t = static_tpl.timeline[0].t.unwrap();
     assert!(first_t > 0, "expected evicted window with first_t > 0");
     assert_eq!(static_tpl.presentation_time_offset, Some(first_t));

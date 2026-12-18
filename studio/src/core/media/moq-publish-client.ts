@@ -1,4 +1,4 @@
-import { moqNamespace, type StreamTarget } from './media-request';
+import { moqNamespace, type StreamTarget } from './media-request.ts';
 import {
   LOC_MICROSECOND_TIMESCALE,
   LOC_PROP_TIMESCALE,
@@ -6,17 +6,18 @@ import {
   LOC_PROP_VIDEO_FRAME_MARKING,
   MSG_PUBLISH_OK,
   MSG_REQUEST_ERROR,
-  MoqStreamReader,
   bytesToBase64,
-  connectMoqSession,
   encodePublishRequest,
   encodeSubgroupHeader,
   encodeSubgroupObject,
   encodeUtf8,
+  requestMoqTrack,
+  startMoqSession,
   tryDecodeVarInt,
+  type MoqSession,
   type MsfCatalogSnapshot,
   type MsfTrackDescriptor,
-} from './moq-wire';
+} from './moq-wire.ts';
 
 export type MoqVideoCodecKind = 'h264' | 'vp8' | 'vp9' | 'av1' | 'hevc';
 export type MoqAudioCodecKind = 'opus' | 'aac' | 'none';
@@ -129,6 +130,8 @@ export interface MoqPublishOptions extends StreamTarget {
   maxBitrateKbps: number;
   videoCodec?: MoqVideoCodecKind;
   audioCodec?: MoqAudioCodecKind;
+  signal?: AbortSignal;
+  onError?: (message: string) => void;
   onStateChange?: (label: string) => void;
 }
 
@@ -143,10 +146,17 @@ const ALIAS_AUDIO = 3;
 // Standard 2-byte ISO/IEC 14496-3 AudioSpecificConfig for AAC-LC (AOT=2), 48kHz (idx=3), Stereo (ch=2)
 const DEFAULT_AAC_LC_48K_STEREO_ASC = new Uint8Array([0x11, 0x90]);
 
-export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPublishHandle> {
+export function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPublishHandle> {
+  return startMoqSession(opts, session => preparePublisher(opts, session));
+}
+
+async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
+  const { signal } = session;
   if (typeof VideoEncoder === 'undefined') {
     throw new Error('当前浏览器不支持 WebCodecs VideoEncoder API');
   }
+  const vTrack = opts.mediaStream.getVideoTracks()[0];
+  if (!vTrack) throw new Error('MoQ 推流需要视频轨道');
 
   const videoCodecKind: MoqVideoCodecKind = opts.videoCodec ?? 'h264';
   const audioCodecKind: MoqAudioCodecKind = opts.audioCodec ?? 'opus';
@@ -173,11 +183,13 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     } catch {
       // try default acceleration below
     }
+    signal.throwIfAborted();
     if (!supported) {
       const swSup = await VideoEncoder.isConfigSupported(baseVideoCfg).catch(() => ({
         supported: false,
         config: undefined,
       }));
+      signal.throwIfAborted();
       if (!swSup.supported) {
         throw new Error(
           `当前浏览器 WebCodecs VideoEncoder 不支持 ${videoCodecKind.toUpperCase()} (${baseVideoCfg.codec}) 编码`,
@@ -199,6 +211,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
       numberOfChannels: 2,
       bitrate: 128000,
     }).catch(() => ({ supported: false }));
+    signal.throwIfAborted();
     if (!aSup.supported) {
       throw new Error(
         `当前浏览器 WebCodecs AudioEncoder 不支持 ${audioCodecKind.toUpperCase()} (${targetAudioCodecStr}) 编码，请切换为 Opus 或无音频`,
@@ -208,29 +221,18 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
 
   opts.onStateChange?.('WebTransport 握手中...');
   const namespace = moqNamespace(opts);
-  const { wt } = await connectMoqSession(opts.httpBaseUrl);
-  let stopped = false;
+  const wt = await session.connect();
+  signal.throwIfAborted();
 
   const announceTrack = async (reqId: number, trackName: string, alias: number) => {
-    const reqStream = await wt.createBidirectionalStream();
-    const w = reqStream.writable.getWriter();
-    await w.write(
-      encodePublishRequest({
-        requestId: reqId,
-        namespace,
-        trackName,
-        trackAlias: alias,
-      }),
-    );
-    w.releaseLock();
-    const r = new MoqStreamReader(reqStream.readable);
-    const resp = await r.readControlFrame();
+    const resp = await requestMoqTrack(wt, signal, reqId, encodePublishRequest({
+      requestId: reqId, namespace, trackName, trackAlias: alias,
+    }));
     if (!resp) {
       throw new Error(`PUBLISH '${trackName}' 未收到服务端响应`);
     }
     if (resp.msgType === MSG_REQUEST_ERROR) {
-      const idVi = tryDecodeVarInt(resp.payload, 0);
-      const codeVi = idVi ? tryDecodeVarInt(resp.payload, idVi.bytesRead) : null;
+      const codeVi = tryDecodeVarInt(resp.payload);
       throw new Error(`PUBLISH '${trackName}' 被拒绝 (code=${codeVi?.value ?? -1})`);
     }
     if (resp.msgType !== MSG_PUBLISH_OK) {
@@ -245,6 +247,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   if (hasAudioTrack) {
     await announceTrack(4, 'audio', ALIAS_AUDIO);
   }
+  signal.throwIfAborted();
 
   let catalogGroupId = 0;
   let lastCatalogB64: string | null = null;
@@ -254,6 +257,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     audioCodecKind === 'aac' ? DEFAULT_AAC_LC_48K_STEREO_ASC : null;
 
   const publishCatalogIfNeeded = async () => {
+    signal.throwIfAborted();
     const tracks: MsfTrackDescriptor[] = [];
     let vCodec = activeVideoCodecStr;
     if (videoCodecKind === 'h264' && latestVideoDesc && latestVideoDesc.length >= 4) {
@@ -315,6 +319,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     lastCatalogB64 = sig;
 
     const uni = await wt.createUnidirectionalStream();
+    signal.throwIfAborted();
     const w = uni.getWriter();
     await w.write(
       encodeSubgroupHeader({
@@ -325,6 +330,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
         endOfGroupOnFin: true,
       }),
     );
+    signal.throwIfAborted();
     await w.write(
       encodeSubgroupObject({
         objectIdDelta: 0,
@@ -349,27 +355,41 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   let lastVideoPtsUs = -1;
   let lastAudioPtsUs: number | null = null;
 
-  let videoSendChain = Promise.resolve();
-  let audioSendChain = Promise.resolve();
-  const enqueueVideoSend = (fn: () => Promise<void>) => {
-    videoSendChain = videoSendChain.then(fn).catch(() => {});
+  // A stalled WebTransport writer must not retain an unbounded chain of encoded frames.
+  const sendQueue = () => {
+    let chain = Promise.resolve();
+    let bytes = 0;
+    let frames = 0;
+    return (chunk: EncodedVideoChunk | EncodedAudioChunk, send: (data: Uint8Array) => Promise<void>) => {
+      const size = chunk.byteLength;
+      if (frames >= 120 || bytes + size > 8 * 1024 * 1024) {
+        session.fail('MoQ 推流发送积压超限');
+        return;
+      }
+      const data = new Uint8Array(size);
+      chunk.copyTo(data);
+      frames++;
+      bytes += size;
+      chain = chain.then(() => send(data)).catch(() => session.fail('MoQ 媒体发送失败')).finally(() => {
+        frames--;
+        bytes -= size;
+      });
+    };
   };
-  const enqueueAudioSend = (fn: () => Promise<void>) => {
-    audioSendChain = audioSendChain.then(fn).catch(() => {});
-  };
+  const enqueueVideoSend = sendQueue();
+  const enqueueAudioSend = sendQueue();
 
   // For VP8 / VP9 / AV1, publish the initial MSF Catalog immediately so audio is never blocked
   // even when VideoEncoder omits out-of-band `decoderConfig.description`.
   if (videoCodecKind === 'vp8' || videoCodecKind === 'vp9' || videoCodecKind === 'av1') {
     await publishCatalogIfNeeded();
+    signal.throwIfAborted();
     catalogReady = true;
   }
 
   const vEncoder = new VideoEncoder({
     output: (chunk, meta) => {
-      if (stopped) return;
-      const buf = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(buf);
+      if (signal.aborted) return;
       const isKey = chunk.type === 'key';
       const ptsUs = Math.max(0, Math.round(chunk.timestamp));
 
@@ -383,8 +403,8 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
       }
       const metaCodec = meta?.decoderConfig?.codec;
 
-      enqueueVideoSend(async () => {
-        if (stopped) return;
+      enqueueVideoSend(chunk, async (buf) => {
+        if (signal.aborted) return;
         if (metaCodec) {
           activeVideoCodecStr = metaCodec;
         }
@@ -393,15 +413,18 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
         }
         if (descBytes || !catalogReady || (isKey && metaCodec)) {
           await publishCatalogIfNeeded();
+          signal.throwIfAborted();
           catalogReady = true;
         }
         if (isKey || videoWriter === null) {
           if (videoWriter) {
-            await videoWriter.close().catch(() => {});
+            await videoWriter.close();
+            signal.throwIfAborted();
           }
           currentVideoGroup += 1;
           videoObjId = 0;
           const uni = await wt.createUnidirectionalStream();
+          signal.throwIfAborted();
           videoWriter = uni.getWriter();
           await videoWriter.write(
             encodeSubgroupHeader({
@@ -424,28 +447,30 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
         });
         props.push({ key: LOC_PROP_TIMESTAMP, varint: ptsUs });
 
+        signal.throwIfAborted();
         await videoWriter.write(
           encodeSubgroupObject({
-            objectIdDelta: videoObjId === 0 ? 0 : 0,
+            objectIdDelta: 0,
             hasProperties: true,
             properties: props,
             payload: buf,
           }),
         );
         videoObjId += 1;
+        session.progress();
       });
     },
-    error: (err) => {
-      console.error('MoQ VideoEncoder error:', err);
-    },
+    error: () => session.fail('MoQ 视频编码失败'),
   });
 
+  signal.addEventListener('abort', () => {
+    if (vEncoder.state !== 'closed') vEncoder.close();
+    void videoWriter?.abort().catch(() => {});
+    void audioWriter?.abort().catch(() => {});
+  }, { once: true });
   vEncoder.configure(selectedVideoCfg);
 
   // Drive video frames via MediaStreamTrackProcessor if available, else Canvas pump
-  let videoPumpTimer: number | null = null;
-  let trackReader: ReadableStreamDefaultReader<VideoFrame> | null = null;
-  const vTrack = opts.mediaStream.getVideoTracks()[0];
   const TrackProcessorCtor = (
     globalThis as unknown as {
       MediaStreamTrackProcessor?: new (init: { track: MediaStreamTrack }) => {
@@ -457,15 +482,17 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   let encodedFrames = 0;
   const gopInterval = Math.max(15, Math.round(opts.fps * 2));
 
-  if (vTrack && TrackProcessorCtor) {
+  if (TrackProcessorCtor) {
     const proc = new TrackProcessorCtor({ track: vTrack });
-    trackReader = proc.readable.getReader();
+    const trackReader = proc.readable.getReader();
+    signal.addEventListener('abort', () => { void trackReader.cancel().catch(() => {}); }, { once: true });
     void (async () => {
       try {
-        while (!stopped) {
-          const { value: frame, done } = await trackReader!.read();
+        while (!signal.aborted) {
+          const { value: frame, done } = await trackReader.read();
           if (done || !frame) break;
-          if (vEncoder.encodeQueueSize < 3) {
+          try {
+            if (signal.aborted || vEncoder.encodeQueueSize >= 3) continue;
             const rawCapturePtsUs = Math.max(
               0,
               Math.round(performance.now() * 1000 - captureOriginPerfUs),
@@ -473,39 +500,49 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
             const capturePtsUs = Math.max(lastVideoPtsUs + 1, rawCapturePtsUs);
             lastVideoPtsUs = capturePtsUs;
             const stamped = new VideoFrame(frame, { timestamp: capturePtsUs });
-            vEncoder.encode(stamped, { keyFrame: encodedFrames % gopInterval === 0 });
-            stamped.close();
+            try { vEncoder.encode(stamped, { keyFrame: encodedFrames % gopInterval === 0 }); }
+            finally { stamped.close(); }
             encodedFrames += 1;
+          } finally {
+            frame.close();
           }
-          frame.close();
         }
+        session.fail('MoQ 视频采集已结束');
       } catch {
-        // stopped
+        session.fail('MoQ 视频采集失败');
       }
     })();
-  } else if (vTrack) {
+  } else {
     const helperVideo = document.createElement('video');
     helperVideo.muted = true;
     helperVideo.playsInline = true;
     helperVideo.srcObject = new MediaStream([vTrack]);
-    await helperVideo.play().catch(() => {});
-    videoPumpTimer = window.setInterval(() => {
-      if (stopped || helperVideo.readyState < 2) return;
+    signal.addEventListener('abort', () => {
+      helperVideo.pause();
+      helperVideo.srcObject = null;
+    }, { once: true });
+    await helperVideo.play();
+    signal.throwIfAborted();
+    const videoPumpTimer = window.setInterval(() => {
+      if (signal.aborted || helperVideo.readyState < 2) return;
       const rawTsUs = Math.max(0, Math.round(performance.now() * 1000 - captureOriginPerfUs));
       const tsUs = Math.max(lastVideoPtsUs + 1, rawTsUs);
       lastVideoPtsUs = tsUs;
-      const vf = new VideoFrame(helperVideo, { timestamp: tsUs });
-      if (vEncoder.encodeQueueSize < 3) {
-        vEncoder.encode(vf, { keyFrame: encodedFrames % gopInterval === 0 });
-        encodedFrames += 1;
+      try {
+        if (vEncoder.encodeQueueSize < 3) {
+          const vf = new VideoFrame(helperVideo, { timestamp: tsUs });
+          try { vEncoder.encode(vf, { keyFrame: encodedFrames % gopInterval === 0 }); }
+          finally { vf.close(); }
+          encodedFrames += 1;
+        }
+      } catch {
+        session.fail('MoQ 视频采集失败');
       }
-      vf.close();
     }, Math.max(15, Math.round(1000 / opts.fps)));
+    signal.addEventListener('abort', () => window.clearInterval(videoPumpTimer), { once: true });
   }
 
   // Optional Opus Audio encoding
-  let aEncoder: AudioEncoder | null = null;
-  let audioTrackReader: ReadableStreamDefaultReader<AudioData> | null = null;
   const aTrack = opts.mediaStream.getAudioTracks()[0];
   const AudioProcCtor = (
     globalThis as unknown as {
@@ -516,11 +553,9 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   ).MediaStreamTrackProcessor;
 
   if (hasAudioTrack && aTrack && AudioProcCtor) {
-    aEncoder = new AudioEncoder({
+    const aEncoder = new AudioEncoder({
       output: (chunk, meta) => {
-        if (stopped) return;
-        const abuf = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(abuf);
+        if (signal.aborted) return;
         let aDescBytes: Uint8Array | null = null;
         const aDesc = meta?.decoderConfig?.description;
         if (aDesc) {
@@ -549,23 +584,26 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
         }
         lastAudioPtsUs = ptsUs;
 
-        enqueueAudioSend(async () => {
-          if (stopped) return;
+        enqueueAudioSend(chunk, async (abuf) => {
+          if (signal.aborted) return;
           if (aDescBytes && aDescBytes.length > 0) {
             latestAudioDesc = aDescBytes;
             if (catalogReady) {
               await publishCatalogIfNeeded();
+              signal.throwIfAborted();
             }
           }
           if (!catalogReady) return;
           const targetGroup = Math.max(0, currentVideoGroup);
           if (audioWriter === null || targetGroup !== audioGroup) {
             if (audioWriter) {
-              await audioWriter.close().catch(() => {});
+              await audioWriter.close();
+              signal.throwIfAborted();
             }
             audioGroup = targetGroup;
             audioObjId = 0;
             const uni = await wt.createUnidirectionalStream();
+            signal.throwIfAborted();
             audioWriter = uni.getWriter();
             await audioWriter.write(
               encodeSubgroupHeader({
@@ -584,6 +622,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
           }
           props.push({ key: LOC_PROP_TIMESTAMP, varint: ptsUs });
 
+          signal.throwIfAborted();
           await audioWriter.write(
             encodeSubgroupObject({
               objectIdDelta: 0,
@@ -595,9 +634,12 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
           audioObjId += 1;
         });
       },
-      error: (err) => console.error('MoQ AudioEncoder error:', err),
+      error: () => session.fail('MoQ 音频编码失败'),
     });
 
+    signal.addEventListener('abort', () => {
+      if (aEncoder.state !== 'closed') aEncoder.close();
+    }, { once: true });
     aEncoder.configure({
       codec: targetAudioCodecStr,
       sampleRate: 48000,
@@ -606,43 +648,22 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     });
 
     const aproc = new AudioProcCtor({ track: aTrack });
-    audioTrackReader = aproc.readable.getReader();
+    const audioTrackReader = aproc.readable.getReader();
+    signal.addEventListener('abort', () => { void audioTrackReader.cancel().catch(() => {}); }, { once: true });
     void (async () => {
       try {
-        while (!stopped) {
-          const { value: ad, done } = await audioTrackReader!.read();
+        while (!signal.aborted) {
+          const { value: ad, done } = await audioTrackReader.read();
           if (done || !ad) break;
-          aEncoder!.encode(ad);
-          ad.close();
+          try { if (!signal.aborted) aEncoder.encode(ad); }
+          finally { ad.close(); }
         }
       } catch {
-        // stopped
+        session.fail('MoQ 音频采集失败');
       }
     })();
   }
 
   opts.onStateChange?.('MoQ 推流中');
-
-  return {
-    stop: async () => {
-      if (stopped) return;
-      stopped = true;
-      if (videoPumpTimer !== null) window.clearInterval(videoPumpTimer);
-      await trackReader?.cancel().catch(() => {});
-      await audioTrackReader?.cancel().catch(() => {});
-      try {
-        if (vEncoder.state !== 'closed') vEncoder.close();
-      } catch {
-        // ignore
-      }
-      try {
-        if (aEncoder && aEncoder.state !== 'closed') aEncoder.close();
-      } catch {
-        // ignore
-      }
-      await videoWriter?.close().catch(() => {});
-      await audioWriter?.close().catch(() => {});
-      wt.close({ closeCode: 0, reason: 'publisher stopped' });
-    },
-  };
+  return {};
 }

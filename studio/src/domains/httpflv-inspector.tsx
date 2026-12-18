@@ -65,7 +65,8 @@ export function HttpFlvSessionInspector({
       </div>
 
       <LatencyCard stats={s.pipeline_latency} />
-      <StallBar label="HTTP-FLV 拉流卡顿" stall={s.delivery_stall} />
+      {s.delivery_stall ? <StallBar label="服务端视频推进停顿" stall={s.delivery_stall} />
+        : <p className="text-xs text-zinc-400">{s.has_video ? '暂无视频节奏样本' : '暂无视频轨道'}</p>}
     </div>
   );
 }

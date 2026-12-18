@@ -11,6 +11,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[derive(Debug, Parser)]
 #[command(
     name = "yams-probe",
+    version,
     about = "YAMS headless multi-layer media stream diagnostic & syntax inspection CLI"
 )]
 struct Cli {

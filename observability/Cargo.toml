@@ -19,6 +19,7 @@ enabled = [
     "dep:uuid",
     "dep:metrics",
     "dep:tokio",
+    "dep:tracing",
 ]
 
 # Built-in Prometheus exposition via metrics-exporter-prometheus
@@ -57,7 +58,7 @@ otlp = [
 
 [dependencies]
 thiserror = { workspace = true }
-tracing = { workspace = true }
+tracing = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 

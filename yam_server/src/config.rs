@@ -43,11 +43,6 @@ pub(crate) struct Service<T> {
     pub config: T,
 }
 
-enum Access {
-    LocalDevelopment,
-    Service(AdmissionService),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TcpEndpoint {
     Http,
@@ -57,7 +52,7 @@ pub enum TcpEndpoint {
 
 pub struct AppConfig {
     pub(crate) listeners: std::collections::BTreeMap<TcpEndpoint, tokio::net::TcpListener>,
-    access: Option<Access>,
+    access: Option<AdmissionService>,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
     pub(crate) rtmp_session: RtmpSessionConfig,
@@ -103,7 +98,7 @@ impl AppConfig {
 
     /// Embedded deployments supply their own credential verifier and policy.
     pub fn with_admission(mut self, service: AdmissionService) -> Self {
-        self.access = Some(Access::Service(service));
+        self.access = Some(service);
         self
     }
 
@@ -152,10 +147,7 @@ impl AppConfig {
                 "configure admission before starting services",
             ));
         };
-        let service = match access {
-            Access::Service(service) => service.clone(),
-            Access::LocalDevelopment => AdmissionService::local_development(),
-        };
+        let service = access.clone();
         for ip in [&self.rtmp_server, &self.rtsp_server, &self.http_server]
             .into_iter()
             .filter(|s| s.enable)
@@ -209,7 +201,18 @@ impl TryFrom<RawAppConfig> for AppConfig {
     fn try_from(raw: RawAppConfig) -> AppResult<Self> {
         let access = match raw.value("access.mode") {
             None => None,
-            Some("local-development") => Some(Access::LocalDevelopment),
+            Some("local-development") => Some(
+                AdmissionService::local_development_with_origins(
+                    raw.value("access.local_browser_origins")
+                        .unwrap_or_default(),
+                )
+                .map_err(|_| {
+                    raw.error(
+                        "access.local_browser_origins",
+                        "expected comma-separated HTTP(S) origins without paths or credentials",
+                    )
+                })?,
+            ),
             Some("public-playback") => {
                 let invalid = || {
                     raw.error(
@@ -233,9 +236,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
                         })
                     })
                     .collect::<AppResult<Vec<_>>>()?;
-                Some(Access::Service(
-                    AdmissionService::public_playback(streams).map_err(|_| invalid())?,
-                ))
+                Some(AdmissionService::public_playback(streams).map_err(|_| invalid())?)
             }
             Some(_) => {
                 return Err(raw.error(
@@ -244,7 +245,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
                 ));
             }
         };
-        let any = IpAddr::V4(if matches!(access, Some(Access::LocalDevelopment)) {
+        let any = IpAddr::V4(if raw.value("access.mode") == Some("local-development") {
             Ipv4Addr::LOCALHOST
         } else {
             Ipv4Addr::UNSPECIFIED

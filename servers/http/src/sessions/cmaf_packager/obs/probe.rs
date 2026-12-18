@@ -1,153 +1,205 @@
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+//! One probe per committed CMAF window, independent of which route opened it.
 
-use uuid::Uuid;
+use std::{collections::BTreeMap, sync::OnceLock};
 
-use observability::{NodeGuard, ObservabilityHub};
-use stream_center::events::SubscriptionId;
+use observability::{EventLevel, NodeGuard, ObservabilityHub};
+use stream_center::events::{PublicationKey, Subscription};
+use stream_types::{PlaybackOptions, TrackSelection};
 
-use super::models::CmafPackagerNode;
+use super::{
+    super::{CmafCursor, CmafPackagerHandle, handle::PackagerExit, window::WindowUpdate},
+    models::{CmafPackagerNode, Progress, SubscriptionInfo},
+};
 
-/// Per-stream CMAF packager observability probe shared across HLS / LL-HLS / DASH / LL-DASH.
-#[derive(Debug)]
+const DOMAIN: &str = "cmaf_packager";
+const ROLE: &str = "package";
+
+/// Shared only by the registry entry and requests bound to that window.
+/// The node holds counters, never a reference back to this lease or the media.
+#[derive(Debug, Default)]
+pub(crate) struct WindowArchive(OnceLock<(NodeGuard<CmafPackagerNode>, &'static str)>);
+
+impl Drop for WindowArchive {
+    fn drop(&mut self) {
+        if let Some((guard, reason)) = self.0.take() {
+            guard.close_with(reason);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct CmafPackagerObs {
-    protocol: &'static str,
-    session_id: String,
-    stream_key: String,
     guard: Option<NodeGuard<CmafPackagerNode>>,
 }
 
 impl CmafPackagerObs {
-    pub fn noop() -> Self {
-        Self {
-            protocol: "cmaf",
-            session_id: Uuid::now_v7().to_string(),
-            stream_key: String::new(),
-            guard: None,
-        }
-    }
-
-    pub fn register(
+    pub(in crate::sessions::cmaf_packager) fn register(
         hub: &ObservabilityHub,
-        protocol: &'static str,
-        stream_key: String,
-        layer: Option<String>,
+        handle: &CmafPackagerHandle,
+        publication: &PublicationKey,
+        options: &PlaybackOptions,
     ) -> Self {
         if !hub.is_active() {
-            return Self::noop();
+            return Self::default();
         }
-        let session_id = Uuid::now_v7().to_string();
-        let mut labels = BTreeMap::new();
-        labels.insert("stream".to_owned(), stream_key.clone());
-        labels.insert("role".to_owned(), "play".to_owned());
-        labels.insert("protocol".to_owned(), protocol.to_owned());
-        if let Some(ref l) = layer {
-            labels.insert("layer".to_owned(), l.clone());
+        let tracks = match options.tracks() {
+            TrackSelection::Auto => "auto",
+            TrackSelection::AudioOnly => "audio",
+            TrackSelection::VideoOnly => "video",
+        };
+        let node = CmafPackagerNode {
+            stream_id: publication.stream_id.to_string(),
+            instance_id: handle.instance_id().to_owned(),
+            publication_id: publication.id.to_string(),
+            layer: options.preferred_layer().map(str::to_owned),
+            tracks,
+            subscription: Default::default(),
+            progress: Default::default(),
+            delivery: handle.delivery.clone(),
+        };
+        let mut labels = BTreeMap::from([
+            ("stream".to_owned(), node.stream_id.clone()),
+            ("protocol".to_owned(), DOMAIN.to_owned()),
+            ("role".to_owned(), ROLE.to_owned()),
+            ("tracks".to_owned(), tracks.to_owned()),
+        ]);
+        if let Some(layer) = &node.layer {
+            labels.insert("layer".to_owned(), layer.clone());
         }
-        let guard = hub.register(
-            &session_id,
-            labels,
-            CmafPackagerNode::new(stream_key.clone(), layer),
-        );
         Self {
-            protocol,
-            session_id,
-            stream_key,
-            guard: Some(guard),
+            guard: Some(hub.register(handle.instance_id(), labels, node)),
         }
     }
 
-    #[inline]
-    pub fn on_hls_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
-        if !hub.is_active() {
-            return;
+    pub fn on_subscribed(&self, subscription: &Subscription) {
+        if let Some(obs) = &self.guard {
+            let _ = obs.subscription.set(SubscriptionInfo {
+                id: subscription.id().to_string(),
+                selected_layer: subscription.selected_layer().map(str::to_owned),
+            });
         }
-        observability::counter!(
-            "yams.hls.requests_total",
-            "status" => status.as_str().to_owned()
-        )
-        .increment(1);
     }
 
-    #[inline]
-    pub fn on_dash_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
-        if !hub.is_active() {
-            return;
-        }
-        observability::counter!(
-            "yams.dash.requests_total",
-            "status" => status.as_str().to_owned()
-        )
-        .increment(1);
-    }
-
-    #[inline]
-    pub fn session_id(&self) -> &str {
-        &self.session_id
-    }
-
-    pub fn on_connected(
-        &self,
-        stream_key: &str,
-        subscribe_id: SubscriptionId,
-        has_video: bool,
-        has_audio: bool,
-    ) {
-        let Some(ref obs) = self.guard else {
-            return;
+    pub fn on_connected(&self, has_video: bool, has_audio: bool) {
+        let Some(obs) = &self.guard else { return };
+        let progress = Progress {
+            tracks: Some((has_video, has_audio)),
+            ..Default::default()
         };
-        obs.subscribe_info
-            .set((subscribe_id.to_string(), has_video, has_audio));
+        obs.progress.set(progress);
         obs.activate(
-            "cmaf_packager",
-            "play",
+            DOMAIN,
+            ROLE,
             "cmaf_packager.disconnected",
-            Some(stream_key),
+            Some(&obs.stream_id),
         );
-        let stream_ref = if self.stream_key.is_empty() {
-            stream_key
-        } else {
-            &self.stream_key
+        emit(obs, EventLevel::Info, "cmaf_packager.connected", progress);
+    }
+
+    pub(in crate::sessions::cmaf_packager) fn on_output(&self, batch: &WindowUpdate) {
+        let cursor = batch.cursor;
+        let Some(obs) = &self.guard else { return };
+        let mut progress = obs.progress.get_cloned().unwrap_or_default();
+        let initialized = !progress.cursor.init_ready && cursor.init_ready;
+        let media_ready = !progress.cursor.media_ready() && cursor.media_ready();
+        progress.cursor = cursor;
+        progress.first_msn = cursor.media_ready().then_some(batch.first_msn);
+        progress.segments = progress.segments.saturating_add(batch.segments);
+        progress.parts = progress.parts.saturating_add(batch.parts);
+        progress.bytes = progress.bytes.saturating_add(batch.bytes);
+        obs.progress.set(progress);
+        if batch.parts != 0 {
+            observability::counter!("yams_cmaf_parts_total").increment(batch.parts);
+        }
+        if batch.bytes != 0 {
+            observability::counter!("yams_cmaf_produced_bytes_total").increment(batch.bytes);
+        }
+        if initialized {
+            emit(obs, EventLevel::Info, "cmaf_packager.init_ready", progress);
+        }
+        if media_ready {
+            emit(obs, EventLevel::Info, "cmaf_packager.media_ready", progress);
+        }
+        if batch.segments != 0 {
+            observability::counter!("yams_cmaf_segments_total").increment(batch.segments);
+            emit(
+                obs,
+                EventLevel::Info,
+                "cmaf_packager.segment_produced",
+                progress,
+            );
+        }
+    }
+
+    pub fn on_ended(&self, cursor: CmafCursor) {
+        let Some(obs) = &self.guard else { return };
+        let mut progress = obs.progress.get_cloned().unwrap_or_default();
+        progress.cursor = cursor;
+        obs.progress.set(progress);
+        emit(obs, EventLevel::Info, "cmaf_packager.ended", progress);
+    }
+
+    pub(in crate::sessions::cmaf_packager) fn close(
+        &mut self,
+        cursor: CmafCursor,
+        exit: PackagerExit,
+        archive: &WindowArchive,
+    ) {
+        let Some(obs) = self.guard.take() else { return };
+        let mut progress = obs.progress.get_cloned().unwrap_or_default();
+        progress.cursor = cursor;
+        let reason = match exit {
+            PackagerExit::Closed(reason) => reason,
+            PackagerExit::Failed(reason) => {
+                progress.failure = Some(reason);
+                reason
+            }
         };
-        observability::obs_event!(
-            obs.events(),
-            Info,
-            "cmaf_packager",
-            "cmaf_packager.connected",
-            node = (self.session_id).to_string(),
-            protocol = (self.protocol).to_string(),
-            stream = (stream_ref).to_string(),
-            subscribe_id = (subscribe_id).to_string(),
-        );
-    }
-
-    #[inline]
-    pub fn on_init_ready(&self, byte_len: usize) {
-        if let Some(ref obs) = self.guard {
-            obs.init_ready.store(true, Ordering::Relaxed);
-            obs.bytes_produced
-                .fetch_add(byte_len as u64, Ordering::Relaxed);
+        obs.progress.set(progress);
+        if progress.failure.is_some() {
+            emit(&obs, EventLevel::Warn, "cmaf_packager.failed", progress);
         }
+        // The worker has finished. A waiting handler may still return an
+        // error status, and a previously issued body may still deliver bytes.
+        let _ = archive.0.set((obs, reason));
     }
+}
 
-    #[inline]
-    pub fn on_part_produced(&self, byte_len: usize) {
-        if let Some(ref obs) = self.guard {
-            obs.parts_produced.inc();
-            obs.bytes_produced
-                .fetch_add(byte_len as u64, Ordering::Relaxed);
-        }
+fn emit(
+    obs: &NodeGuard<CmafPackagerNode>,
+    level: EventLevel,
+    kind: &'static str,
+    progress: Progress,
+) {
+    let events = obs.events();
+    if !events.enabled() {
+        return;
     }
-
-    #[inline]
-    pub fn on_segment_produced(&self) {
-        if let Some(ref obs) = self.guard {
-            obs.segments_produced.inc();
-        }
-    }
-
-    pub fn close(&mut self, _stream_key: &str, reason: &str) {
-        if let Some(guard) = self.guard.take() {
-            guard.close_with(reason);
-        }
-    }
+    let sub = obs.subscription.get();
+    events.emit(
+        level,
+        DOMAIN,
+        kind,
+        serde_json::json!({
+            "stream": obs.stream_id,
+            "protocol": DOMAIN,
+            "role": ROLE,
+            "instance_id": obs.instance_id,
+            "publication_id": obs.publication_id,
+            "subscribe_id": sub.map(|s| &s.id),
+            "layer": obs.layer,
+            "selected_layer": sub.and_then(|s| s.selected_layer.as_deref()),
+            "tracks": obs.tracks,
+            "has_video": progress.tracks.map(|(video, _)| video),
+            "has_audio": progress.tracks.map(|(_, audio)| audio),
+            "first_msn": progress.first_msn,
+            "current_msn": progress.cursor.current_msn,
+            "latest_msn": progress.cursor.latest_msn,
+            "latest_part": progress.cursor.latest_part.map(super::models::CmafPartPosition::from),
+            "segments_produced": progress.segments,
+            "parts_produced": progress.parts,
+            "bytes_produced": progress.bytes,
+            "reason": progress.failure,
+        }),
+    );
 }

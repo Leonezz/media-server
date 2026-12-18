@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { parse } from 'parse5';
+import { landingPage, locales, origin } from '../scripts/landing.mjs';
+import { packageCatalog, repository } from '../scripts/packages.mjs';
+
+const version = '1.3.7';
+const template = await readFile(new URL('../../landing/index.html', import.meta.url), 'utf8');
+
+test('both locales render complete, linked pages without JavaScript', () => {
+  for (const locale of locales) {
+    const html = landingPage(template, locale, null);
+    const elements = [];
+    function collect(node) {
+      if (node.attrs) elements.push({ tag: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) });
+      node.childNodes?.forEach(collect);
+    }
+    collect(parse(html));
+    const url = origin + locale.path;
+    const ids = elements.flatMap(el => el.id ? [el.id] : []);
+    assert.equal(ids.length, new Set(ids).size);
+    assert.equal(elements.find(el => el.tag === 'html').lang, locale.lang);
+    assert.equal(elements.filter(el => el.tag === 'h1').length, 1);
+    assert.equal(elements.find(el => el.name === 'description').content.includes('Analyzer'), true);
+    assert.deepEqual(elements.filter(el => el.rel === 'canonical').map(el => el.href), [url]);
+    assert.equal(elements.find(el => el.property === 'og:url').content, url);
+    assert.deepEqual(Object.fromEntries(elements.filter(el => el.rel === 'alternate').map(el => [el.hreflang, el.href])),
+      { 'zh-Hans': origin, en: origin + 'en/', 'x-default': origin });
+    assert.doesNotMatch(html, / data-en=/);
+    assert.match(html, locale.lang === 'en' ? /Which frame went wrong\?/ : /如何定位异常帧/);
+    assert.match(html, /yam_client --format json pipe -i synthetic/);
+    assert.match(html, /yams-probe doctor --demo/);
+    for (const link of elements.filter(el => el.tag === 'a' && el.href)) {
+      if (link.href.startsWith('#')) assert.ok(ids.includes(link.href.slice(1)), link.href);
+      if (link.hreflang) assert.equal(new URL(link.href, url).href, link.lang === 'en' ? origin + 'en/' : origin);
+      if (link.class?.split(' ').includes('launch')) assert.equal(new URL(link.href, url).href, origin + 'studio/');
+    }
+    const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])['@graph'];
+    const project = graph.find(item => item['@type'] === 'SoftwareSourceCode');
+    assert.equal(project.codeRepository, repository);
+    assert.deepEqual(project.targetProduct.map(p => p.name), ['YAMS Client', 'YAMS Analyzer', 'YAMS Server', 'YAMS Studio']);
+  }
+});
+
+async function fixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'yams-packages-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const out = join(dir, 'pages');
+  await mkdir(out);
+  const sums = [];
+  for (const platform of ['macos-aarch64', 'macos-x86_64', 'linux-aarch64', 'linux-x86_64']) {
+    const names = ['yam_server', 'yam_client', 'yams-probe'].map(bin => `${bin}-v${version}-${platform}.tar.gz`);
+    if (platform !== 'linux-aarch64') names.push(`yams-analyzer-v${version}-${platform}.zip`);
+    const lines = [];
+    for (const name of names) {
+      const bytes = Buffer.from(name);
+      await writeFile(join(dir, name), bytes);
+      lines.push(`${createHash('sha256').update(bytes).digest('hex')}  ${name}`);
+    }
+    await writeFile(join(dir, 'SHA256SUMS-' + platform), lines.join('\n') + '\n');
+    sums.push(...lines);
+  }
+  return { out, dir, sums, env: { YAMS_PACKAGES: dir, YAMS_VERSION: version, YAMS_CHANNEL: 'release' } };
+}
+
+test('local builds need no downloads, previews serve verified gzip bytes and desktop ZIPs', async t => {
+  const { out, env } = await fixture(t);
+  assert.equal(await packageCatalog(out, {}), null);
+  const preview = await packageCatalog(out, { ...env, YAMS_CHANNEL: 'preview' });
+  assert.equal(preview.base, './downloads/');
+  const sums = (await readFile(join(out, 'downloads/SHA256SUMS'), 'utf8')).trimEnd().split('\n');
+  assert.equal(sums.length, 15);
+  for (const products of Object.values(preview.entries)) {
+    for (const { file, sha256 } of Object.values(products)) {
+      assert.match(file, /\.(tgz|zip)$/);
+      const bytes = await readFile(join(out, 'downloads', file));
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256);
+      assert.ok(sums.includes(`${sha256}  ${file}`));
+    }
+  }
+  assert.equal(preview.entries['yams-analyzer']['linux-aarch64'], undefined);
+});
+
+test('a tagged Pages archive and the hosted site pin the same 15 release URLs and digests', async t => {
+  const { dir, out, env, sums } = await fixture(t);
+  const release = await packageCatalog(out, env);
+  assert.equal(release.base, repository + '/releases/download/v1.3.7/');
+  assert.equal(release.entries.yam_client['linux-x86_64'].file, 'yam_client-v1.3.7-linux-x86_64.tar.gz');
+  await assert.rejects(access(join(out, 'downloads')), { code: 'ENOENT' });
+  const production = { ...env, YAMS_CHANNEL: 'published' };
+  await writeFile(join(dir, 'SHA256SUMS'), sums.join('\n') + '\n');
+  await assert.rejects(packageCatalog(out, production), /Missing Pages/);
+  await appendFile(join(dir, 'SHA256SUMS'), `${'ab'.repeat(32)}  yams-pages-v1.3.7.tar.gz\n`);
+  assert.deepEqual(await packageCatalog(out, production), release);
+  for (const locale of locales) {
+    const html = landingPage(template, locale, release);
+    const data = html.match(/<script type="application\/json" id="packages">(.+?)<\/script>/)[1];
+    assert.deepEqual(JSON.parse(data), release);
+  }
+});
+
+test('a mismatched version, corrupt archive, duplicate or missing entry blocks assembly', async t => {
+  const { out, dir, env, sums } = await fixture(t);
+  for (const invalid of ['01.0.0', '1.0.0-rc', '../1.2.3', '2.0.0']) {
+    await assert.rejects(packageCatalog(out, { ...env, YAMS_VERSION: invalid }));
+  }
+  const file = join(dir, 'SHA256SUMS-extra');
+  await writeFile(file, sums[0]);
+  await assert.rejects(packageCatalog(out, env), /duplicate/);
+  await writeFile(file, `${'00'.repeat(32)}  unknown.zip`);
+  await assert.rejects(packageCatalog(out, env), /Unexpected/);
+  await rm(file);
+  await writeFile(join(dir, 'yams-probe-v1.3.7-linux-aarch64.tar.gz'), 'wrong');
+  await assert.rejects(packageCatalog(out, env), /Unverified package yams-probe/);
+  await rm(join(dir, 'SHA256SUMS-macos-aarch64'));
+  await assert.rejects(packageCatalog(out, env), /Missing checksum/);
+});

@@ -243,7 +243,7 @@ impl Introspectable for WebRtcSessionNode {
                     tx_bitrate_kbps: rate_kbps,
                     pipeline_latency: self.pipeline_latency.snapshot(),
                     pli_freeze_recovery: self.pli_freeze_recovery.snapshot(),
-                    delivery_stall: self.delivery_stall.snapshot(now),
+                    delivery_stall: self.delivery_stall.snapshot_if_started(now),
                     available_layers: ls.available_layers,
                     active_layer: ls.active_layer,
                     target_layer: ls.target_layer,

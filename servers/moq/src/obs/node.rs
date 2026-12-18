@@ -89,7 +89,7 @@ impl Introspectable for MoqSessionNode {
             rx_bitrate_kbps,
             tx_bitrate_kbps,
             pipeline_latency: self.pipeline_latency.snapshot(),
-            delivery_stall: self.delivery_stall.snapshot(now),
+            delivery_stall: self.delivery_stall.snapshot_if_started(now),
             tracks: self.tracks.get_cloned().unwrap_or_default(),
         }
     }

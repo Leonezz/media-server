@@ -244,6 +244,10 @@ a=rtpmap:96 VP8/90000\r\n"
     )
     .unwrap();
     whep_engine.start(now).unwrap();
+    let before = hub
+        .get_node(Some("webrtc_session"), "whep-sans-io", false)
+        .unwrap();
+    assert!(before.snapshot["media"].get("delivery_stall").is_none());
 
     let play_stun = make_stun_binding_request(&whep_ufrag, "playUfrag", &whep_pwd);
     whep_engine

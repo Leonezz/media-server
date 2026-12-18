@@ -1,11 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy, SlidersHorizontal } from 'lucide-react';
-import type {
-  NodeReport,
-  RtmpSessionSnapshot,
-  StreamSnapshot,
-  SubscriberEndpointSnapshot,
-} from '@/types/observability';
+import type { NodeReport } from '@/types/observability';
+import { isPackager, parentStreamFor, subscriberFor } from '@/domains/association';
 import { getDomainDescriptor } from '@/domains/registry';
 import { MediaChannelConfigModal } from '@/components/shared/MediaChannelConfigModal';
 import { SessionMilestoneTimeline } from '@/components/shared/SessionMilestoneTimeline';
@@ -30,46 +26,11 @@ export function NodeInspector({
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const streams = useStudioStore((s) => s.streams);
 
-  const parentStream: NodeReport<StreamSnapshot> | null = useMemo(() => {
-    if (!report) return null;
-    if (report.meta.kind === 'stream') {
-      return report as NodeReport<StreamSnapshot>;
-    }
-    const snap = report.snapshot as Record<string, unknown> | null;
-    let streamKey =
-      report.meta.labels?.stream ||
-      (typeof snap?.stream_id === 'string' ? snap.stream_id : undefined);
-    if (!streamKey && report.meta.kind === 'rtmp_session') {
-      const m = (report.snapshot as RtmpSessionSnapshot).mode;
-      if (m.mode === 'publish' || m.mode === 'play') {
-        streamKey = m.stream_id;
-      }
-    }
-    if (streamKey) {
-      const byKey =
-        streams.find((st) => st.meta.key === streamKey && st.lifecycle.state === 'active') ??
-        streams.find((st) => st.meta.key === streamKey);
-      if (byKey) return byKey;
-    }
-    return (
-      streams.find(
-        (st) =>
-          st.snapshot.topology.publisher.session_id === report.meta.key ||
-          st.snapshot.topology.subscribers.some((sub) => sub.session_id === report.meta.key),
-      ) ?? null
-    );
-  }, [report, streams]);
-
-  const subscriberSnap: SubscriberEndpointSnapshot | null = useMemo(() => {
-    if (!report || !parentStream || report.meta.kind === 'stream') return null;
-    const snap = report.snapshot as Record<string, unknown> | null;
-    const subId = typeof snap?.subscribe_id === 'string' ? snap.subscribe_id : undefined;
-    return (
-      parentStream.snapshot.topology.subscribers.find(
-        (sub) => sub.session_id === report.meta.key || (subId && sub.subscribe_id === subId),
-      ) ?? null
-    );
-  }, [parentStream, report]);
+  const parentStream = useMemo(
+    () => report ? parentStreamFor(report, streams) : null,
+    [report, streams],
+  );
+  const subscriberSnap = report && parentStream ? subscriberFor(report, parentStream) : null;
 
   if (!report) {
     return (
@@ -161,7 +122,7 @@ export function NodeInspector({
           {subscriberSnap && (
             <div className="px-3 py-2 rounded-lg bg-zinc-950/90 border border-zinc-800/90 flex flex-wrap items-center justify-between gap-2 text-xs mono-num">
               <div className="flex items-center gap-2">
-                <span className="font-sans font-semibold text-zinc-200">下行发送队列状态</span>
+                <span className="font-sans font-semibold text-zinc-200">{isPackager(subscriberSnap) ? '打包器输入队列' : '下行发送队列状态'}</span>
                 <span
                   className={cn(
                     'px-1.5 py-0.5 rounded text-[11px]',
@@ -223,7 +184,7 @@ export function NodeInspector({
             <div className="space-y-1.5 mono-num text-xs">
               {filteredEvents.map((ev) => (
                 <div
-                  key={ev.seq}
+                  key={`${ev.runtime_id}.${ev.seq}`}
                   className="p-2.5 rounded-md bg-zinc-950/90 border border-zinc-800/80 space-y-1"
                 >
                   <div className="flex items-center justify-between gap-2">

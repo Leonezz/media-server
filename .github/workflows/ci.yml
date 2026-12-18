@@ -10,6 +10,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  studio:
+    name: Studio media playback
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - run: npm ci
+        working-directory: studio
+      - run: npm test && npm run build && npm run build:pages
+        working-directory: studio
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: studio
+      - name: Build local media endpoint
+        run: cargo build -p yams --bin yam_server
+      - name: Check live playback with FFmpeg and Chrome
+        env:
+          STUDIO_CHROME_CHANNEL: chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          npm --prefix studio run test:browser -- --pages
+
   check:
     name: Check
     runs-on: ubuntu-latest
@@ -41,6 +70,9 @@ jobs:
           check_deps webrtc-signaling 'stream-center|webrtc-server|http-server|axum|hyper'
           check_deps rtp-formats 'codec-[a-z0-9-]+|utils|sdp-formats|media-core' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p rtp-formats --no-default-features
+          check_deps observability 'tokio|arc-swap|metrics|tracing|pprof' --no-default-features
+          cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features
+          cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features enabled
           check_deps stream-types 'media-core|stream-center|server-utils|codec-[a-z0-9-]+|http|hyper|tower|tokio'
           check_deps stun-server 'webrtc-proto|turn-client|stream-center|codec-common'
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof'
@@ -80,6 +112,8 @@ jobs:
         uses: taiki-e/install-action@nextest
       - name: Run workspace tests
         run: cargo nextest run --workspace --profile ci
+      - name: Test CPU profile attribution
+        run: cargo nextest run -p observability --features cpu-profiling --profile ci
       - name: Test Analyzer diagnostics
         run: cargo nextest run -p analyzer-gpui -p analyzer-runtime --features analyzer-gpui/diagnostics --profile ci
       - name: Run doc tests

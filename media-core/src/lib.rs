@@ -12,6 +12,14 @@ use codec_common::{
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
 
+/// The timing facts an asynchronous frame receipt can keep without retaining
+/// its payload. Sequence markers and configuration changes are not samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodedVideoTiming {
+    pub dts_ns: u64,
+    pub keyframe: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum MediaFrame {
     VideoConfig {
@@ -280,6 +288,19 @@ impl MediaFrame {
             self,
             MediaFrame::AudioConfig { .. } | MediaFrame::VideoConfig { .. }
         )
+    }
+
+    pub fn coded_video_timing(&self) -> Option<CodedVideoTiming> {
+        let Self::Video { frame_info, .. } = self else {
+            return None;
+        };
+        match frame_info.frame_type {
+            FrameType::KeyFrame | FrameType::CodedFrames => Some(CodedVideoTiming {
+                dts_ns: frame_info.timestamp.dts(),
+                keyframe: self.is_video_key_frame(),
+            }),
+            FrameType::SequenceStart | FrameType::SequenceEnd => None,
+        }
     }
 
     #[inline]

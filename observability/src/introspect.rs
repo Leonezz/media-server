@@ -545,7 +545,7 @@ mod imp {
         #[inline(always)]
         pub fn close_with(self, _reason: impl Into<String>) {}
         pub fn events(&self) -> crate::EventSink {
-            crate::EventSink::default()
+            crate::EventSink
         }
         pub fn on_close(&self, _: &'static str, _: &'static str, _: serde_json::Value) {}
         pub fn activate(&self, _: &'static str, _: &'static str, _: &'static str, _: Option<&str>) {

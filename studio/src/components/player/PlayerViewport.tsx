@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Square } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
-import type { PlaybackOptions, PlayProto } from '@/core/media/media-request';
+import { PLAYBACK, type PlaybackOptions, type PlayProto } from '@/core/media/media-request';
 import { useStudioStore } from '@/core/store';
 import type { WebRtcSessionSnapshot } from '@/types/observability';
 import {
   getOrCreateSession,
-  getParkingContainer,
+  mountPreview,
   selectPersistentWhepLayer,
   startPersistentSession,
   stopPersistentSession,
@@ -42,16 +42,18 @@ export function PlayerViewport({
   onStateChange,
 }: PlayerViewportProps) {
   const slotRef = useRef<HTMLDivElement | null>(null);
+  const generation = useStudioStore((s) => s.generation);
+  const revision = useStudioStore((s) => s.discoveryRevision);
   const sess = useMemo(
     () => getOrCreateSession(httpBaseUrl, protocol, app, stream),
-    [httpBaseUrl, app, protocol, stream],
+    [httpBaseUrl, app, protocol, stream, generation, revision],
   );
   const [snap, setSnap] = useState<ViewportSnapshot>(() => sess.state);
 
   // Read the existing selection from telemetry. A DELETE used as a query
   // would reset an explicitly requested RID to automatic selection.
   const media = useStudioStore((state) => {
-    const handle = sess.whepHandle;
+    const handle = sess.handle?.whep;
     if (!handle?.hasSimulcast) return undefined;
     const node = state.sessions.find((node) => node.meta.key === handle.sessionId);
     const snapshot = node?.snapshot as WebRtcSessionSnapshot | undefined;
@@ -62,28 +64,8 @@ export function PlayerViewport({
 
   // Subscribe to persistent session updates & mount/park its <video> element without stopping playback
   useEffect(() => {
-    const sync = () => setSnap({ ...sess.state });
-    sess.listeners.add(sync);
-    sync();
-
     const slot = slotRef.current;
-    if (slot && sess.videoEl.parentElement !== slot) {
-      slot.appendChild(sess.videoEl);
-      if (sess.state.playing && sess.videoEl.paused) {
-        void sess.videoEl.play().catch(() => {});
-      }
-    }
-
-    return () => {
-      sess.listeners.delete(sync);
-      const parking = getParkingContainer();
-      if (sess.videoEl.parentElement !== parking) {
-        parking.appendChild(sess.videoEl);
-        if (sess.state.playing && sess.videoEl.paused) {
-          void sess.videoEl.play().catch(() => {});
-        }
-      }
-    };
+    if (slot) return mountPreview(sess, slot, () => setSnap(sess.state));
   }, [sess]);
 
   useEffect(() => {
@@ -95,15 +77,8 @@ export function PlayerViewport({
   }, [onStateChange, protocol, snap]);
 
   useEffect(() => {
-    if (autoStartNonce > 0 && autoStartNonce !== sess.lastPlayNonce) {
-      sess.lastPlayNonce = autoStartNonce;
-      if (!unsupportedHint) {
-        void startPersistentSession(sess, {
-          httpBaseUrl,
-          playback,
-          preferredVideoCodec,
-        });
-      }
+    if (!unsupportedHint && useStudioStore.getState().takePlayRequest(autoStartNonce)) {
+      void startPersistentSession(sess, { playback, preferredVideoCodec });
     }
   }, [
     autoStartNonce,
@@ -116,12 +91,11 @@ export function PlayerViewport({
 
   const vuPctL = Math.max(0, Math.min(100, ((snap.vu[0] + 60) / 60) * 100));
   const vuPctR = Math.max(0, Math.min(100, ((snap.vu[1] + 60) / 60) * 100));
-  const protoTitle =
-    protocol === 'whep' ? 'WHEP' : protocol === 'moq' ? 'MoQ (WT)' : 'HTTP-FLV';
+  const protoTitle = PLAYBACK[protocol].label;
 
   return (
     <div className="space-y-1.5 min-w-0">
-      <div className="relative rounded-md overflow-hidden border border-zinc-800 bg-black w-full h-[146px] flex items-center justify-center">
+      <div className="relative rounded-md overflow-hidden border border-zinc-800 bg-black w-full h-[clamp(110px,13vh,146px)] flex items-center justify-center">
         <div
           ref={slotRef}
           className={cn(
@@ -219,7 +193,6 @@ export function PlayerViewport({
               disabled={snap.connecting || Boolean(unsupportedHint)}
               onClick={() =>
                 void startPersistentSession(sess, {
-                  httpBaseUrl,
                   playback,
                   preferredVideoCodec,
                 })
@@ -231,7 +204,7 @@ export function PlayerViewport({
           </div>
         )}
 
-        {snap.playing && (
+        {(snap.playing || snap.connecting) && (
           <button
             onClick={() => void stopPersistentSession(sess)}
             title="停止该路播放"
@@ -243,23 +216,23 @@ export function PlayerViewport({
         )}
 
         {snap.playing && showHud && (
-          <div className="absolute top-1.5 right-1.5 px-2 py-1 rounded bg-black/75 backdrop-blur-xs border border-zinc-700/80 text-[10px] mono-num space-y-0.5 leading-tight text-zinc-200 pointer-events-none">
+          <div className="absolute bottom-1.5 left-1.5 px-1.5 py-1 rounded bg-black/75 backdrop-blur-xs border border-zinc-700/80 text-[10px] mono-num space-y-0.5 leading-tight text-zinc-200 pointer-events-none">
             <div>
-              {snap.resLabel} @ {snap.renderFps.toFixed(1)} fps
+              {snap.resLabel} {snap.renderFps != null && `@ ${snap.renderFps.toFixed(1)} fps`}
             </div>
             <div>
-              首帧 TTFF:{' '}
+              {snap.startLabel}{' '}
               <span className="text-emerald-400">
                 {snap.ttffMs !== null ? `${snap.ttffMs} ms` : '…'}
               </span>
             </div>
             <div>
-              缓冲: {snap.bufferMs} ms · 丢帧: {snap.dropped}
+              缓冲 {snap.bufferMs != null ? `${snap.bufferMs}ms` : '—'} · 丢 {snap.dropped ?? '—'}
             </div>
           </div>
         )}
 
-        {snap.playing && protocol === 'whep' && (
+        {snap.playing && protocol === 'whep' && !showHud && (
           <div className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 border border-zinc-800/80 flex items-center gap-1.5 text-[9px] mono-num text-zinc-400 pointer-events-none">
             <span>L</span>
             <div className="w-10 h-1 rounded bg-zinc-800 overflow-hidden">

@@ -68,7 +68,8 @@ pub enum RtmpModeSnapshot {
         video_fps_tx: f64,
         audio_fps_tx: f64,
         pipeline_latency: LatencyStats,
-        delivery_stall: StallStats,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery_stall: Option<StallStats>,
     },
 }
 

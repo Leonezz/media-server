@@ -25,6 +25,10 @@ pub struct AppCli {
     #[arg(long, value_name = "HTTP_PORT")]
     pub http_port: Option<u16>,
 
+    /// Additional trusted web origins for local-development, separated by commas
+    #[arg(long, value_name = "ORIGINS")]
+    pub local_browser_origins: Option<String>,
+
     /// Override HTTP-fMP4 fragment mode (`low-latency` or `every-keyframe`)
     #[arg(long, value_name = "MODE")]
     pub fmp4_fragment_mode: Option<String>,

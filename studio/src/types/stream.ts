@@ -86,6 +86,7 @@ export interface GopSyncSnapshot {
 }
 
 export interface StreamSnapshot {
+  publication_id: string;
   app: string;
   stream_name: string;
   video_fps: number;
@@ -97,7 +98,7 @@ export interface StreamSnapshot {
   first_video_frame_ms?: number;
   first_keyframe_ms?: number;
   first_audio_frame_ms?: number;
-  ingest_stall: StallStats;
+  ingest_stall?: StallStats;
   topology: StreamTopologySnapshot;
   video_config?: VideoConfigSnapshot;
   audio_config?: AudioConfigSnapshot;

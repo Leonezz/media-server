@@ -5,13 +5,12 @@ import {
   startMoqPublish,
   type MoqAudioCodecKind,
   type MoqCodecSupport,
-  type MoqPublishHandle,
   type MoqVideoCodecKind,
 } from '@/core/media-clients';
-import { createSyntheticTestSource, type SyntheticTestSourceHandle } from '@/core/test-source';
 import { cn } from '@/lib/utils';
 import {
   parseWhipPreset,
+  publishFromBrowser,
   useBrowserPublishStore,
   type WhipResPreset,
 } from './browser-publish-store';
@@ -69,86 +68,16 @@ export function MoqPublishTab({
   const handleStartMoq = async () => {
     setMoqError(null);
     setMoqBusy(true);
-    let synthHandle: SyntheticTestSourceHandle | null = null;
-    let fileVideoEl: HTMLVideoElement | null = null;
-    let rawStream: MediaStream | null = null;
-
+    const [width, height, fps] = parseWhipPreset(resPreset);
     try {
-      await pubState.stopCurrent();
-      const [width, height, fps] = parseWhipPreset(resPreset);
-
-      if (sourceKind === 'test') {
-        synthHandle = createSyntheticTestSource({
-          width,
-          height,
-          fps,
-          label: `${app}/${stream}`,
-        });
-        rawStream = synthHandle.stream;
-      } else if (sourceKind === 'camera') {
-        rawStream = await navigator.mediaDevices.getUserMedia({
-          video: { width, height, frameRate: fps },
-          audio: true,
-        });
-      } else if (sourceKind === 'screen') {
-        rawStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: fps },
-          audio: true,
-        });
-      } else {
-        if (!localFile) throw new Error('请先选择本地 MP4 / WebM 视频文件');
-        fileVideoEl = document.createElement('video');
-        fileVideoEl.src = URL.createObjectURL(localFile);
-        fileVideoEl.loop = true;
-        fileVideoEl.muted = true;
-        await fileVideoEl.play();
-        const cap = fileVideoEl as HTMLVideoElement & {
-          captureStream?: (fps?: number) => MediaStream;
-          mozCaptureStream?: (fps?: number) => MediaStream;
-        };
-        rawStream = cap.captureStream ? cap.captureStream(fps) : (cap.mozCaptureStream?.(fps) ?? null);
-      }
-
-      if (!rawStream) throw new Error('无法获取媒体流');
-
-      const moqHandle: MoqPublishHandle = await startMoqPublish({
-        httpBaseUrl,
-        app,
-        stream,
-        mediaStream: rawStream,
-        width,
-        height,
-        fps,
-        maxBitrateKbps: maxKbps,
-        videoCodec,
-        audioCodec,
-        onStateChange: (st) => {
-          useBrowserPublishStore.getState().setPublish({ stateLabel: st });
-        },
-      });
-
-      pubState.setPublish({
-        active: true,
-        app,
-        stream,
-        stateLabel: 'MoQ 推流中',
-        sessionId: null,
-        previewStream: rawStream,
-        localStats: null,
-        setMaxBitrateFn: null,
-        stopFn: async () => {
-          await moqHandle.stop();
-          synthHandle?.stop();
-          if (fileVideoEl) {
-            fileVideoEl.pause();
-            URL.revokeObjectURL(fileVideoEl.src);
-          }
-          for (const t of rawStream?.getTracks() ?? []) t.stop();
-        },
-      });
+      await publishFromBrowser({
+        app, stream, width, height, fps, sourceKind, localFile, label: 'MoQ 推流中',
+      }, (mediaStream, onStateChange, signal, fail) => startMoqPublish({
+        signal, onError: (message) => { if (!signal.aborted) { setMoqError(message); fail(message); } },
+        httpBaseUrl, app, stream, mediaStream, width, height, fps,
+        maxBitrateKbps: maxKbps, videoCodec, audioCodec, onStateChange,
+      }));
     } catch (err) {
-      synthHandle?.stop();
-      for (const t of rawStream?.getTracks() ?? []) t.stop();
       setMoqError(err instanceof Error ? err.message : String(err));
     } finally {
       setMoqBusy(false);

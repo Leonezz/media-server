@@ -12,6 +12,7 @@ use moq_formats::{
 use quinn_proto::{Dir, StreamId};
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use utils::net::BrowserOrigins;
 use wire_codec::{ByteReader, ByteWriter};
 
 /// Endpoint role in a Media over QUIC connection.
@@ -98,6 +99,7 @@ pub struct UnderlayFramingEngine {
     role: MoqEndpointRole,
     kind: MoqUnderlayKind,
     expected_wt_path_prefix: String,
+    browser_origins: BrowserOrigins,
     client_authority: String,
     client_path: String,
     negotiated_version: MoqtVersion,
@@ -115,6 +117,11 @@ pub struct UnderlayFramingEngine {
 }
 
 impl UnderlayFramingEngine {
+    pub(crate) fn with_browser_origins(mut self, origins: BrowserOrigins) -> Self {
+        self.browser_origins = origins;
+        self
+    }
+
     /// Construct a server-role underlay engine from the negotiated TLS ALPN.
     pub fn from_alpn(
         alpn: &[u8],
@@ -125,6 +132,7 @@ impl UnderlayFramingEngine {
             role: MoqEndpointRole::Server,
             kind,
             expected_wt_path_prefix: expected_wt_path_prefix.into(),
+            browser_origins: BrowserOrigins::Any,
             client_authority: String::new(),
             client_path: String::new(),
             negotiated_version: version,
@@ -159,6 +167,7 @@ impl UnderlayFramingEngine {
             role: MoqEndpointRole::Client,
             kind,
             expected_wt_path_prefix: String::new(),
+            browser_origins: BrowserOrigins::Any,
             client_authority: authority.into(),
             client_path: normalized_path,
             negotiated_version: version,
@@ -643,6 +652,17 @@ impl UnderlayFramingEngine {
         match H3Frame::try_decode(buf) {
             Ok(Some(H3Frame::Headers(hdrs))) => {
                 self.pending_bi.remove(&stream_id);
+                let origins = hdrs
+                    .iter()
+                    .filter(|h| h.name.eq_ignore_ascii_case("origin"))
+                    .map(|h| h.value.as_bytes());
+                if !self.browser_origins.allows_request(origins) {
+                    poll.actions.push(UnderlayAction::CloseConnection {
+                        code: 0x010B,
+                        reason: "WebTransport origin denied".to_owned(),
+                    });
+                    return;
+                }
                 match WebTransportConnectRequest::from_headers(&hdrs) {
                     Ok(req) => {
                         if !req.path.starts_with(&self.expected_wt_path_prefix) && req.path != "/" {
@@ -873,6 +893,50 @@ mod tests {
     use quinn_proto::Side;
 
     use super::*;
+
+    #[test]
+    fn webtransport_rejects_untrusted_origins_before_ready_or_accept() {
+        use moq_formats::webtransport::qpack::HeaderField;
+        use wire_codec::WireEncode;
+
+        let allowed = "https://yams.zhuwenq.cc";
+        for (origins, accepted) in [
+            (vec![], true),
+            (vec![allowed], true),
+            (vec![allowed, allowed], false),
+            (vec!["null"], false),
+            (vec![""], false),
+            (vec!["https://yams.zhuwenq.cc.evil.example"], false),
+        ] {
+            let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq")
+                .unwrap()
+                .with_browser_origins(BrowserOrigins::Only([allowed.to_owned()].into()));
+            let _init = server.on_connection_established();
+            let mut headers = vec![
+                HeaderField::new(":method", "CONNECT"),
+                HeaderField::new(":protocol", "webtransport"),
+                HeaderField::new(":scheme", "https"),
+                HeaderField::new(":authority", "localhost:4443"),
+                HeaderField::new(":path", "/moq"),
+            ];
+            headers.extend(origins.into_iter().map(|v| HeaderField::new("origin", v)));
+            let bytes = H3Frame::Headers(headers).encode_to_bytes().unwrap();
+            let poll =
+                server.handle_stream_data(StreamId::new(Side::Client, Dir::Bi, 0), &bytes, false);
+            if accepted {
+                assert!(matches!(
+                    poll.events.as_slice(),
+                    [UnderlayEvent::SessionReady { .. }]
+                ));
+            } else {
+                assert!(poll.events.is_empty());
+                assert!(matches!(
+                    poll.actions.as_slice(),
+                    [UnderlayAction::CloseConnection { .. }]
+                ));
+            }
+        }
+    }
 
     #[test]
     fn early_webtransport_child_streams_preserve_fin_until_connect_completes() {

@@ -11,10 +11,12 @@ use std::{
 };
 
 use futures::Stream;
+use observability::ObservabilityHub;
 use tokio_util::bytes::Bytes;
+use uuid::Uuid;
 
 use server_utils::{
-    auth::{AuthProtocol, AuthorizedRequest, PlayIntent},
+    auth::{AuthProtocol, AuthorizedRequest, Grant, PlayIntent},
     params::FlvMode,
 };
 use stream_center::{
@@ -44,6 +46,7 @@ pub struct HttpFlvSession {
     config: HttpFlvSessionConfig,
     center: StreamCenterHandle,
     request: AuthorizedRequest<PlayIntent>,
+    session_id: String,
     obs: HttpFlvSessionObs,
 }
 
@@ -57,32 +60,58 @@ impl HttpFlvSession {
             config,
             center,
             request,
-            obs: HttpFlvSessionObs::noop(),
+            session_id: Uuid::now_v7().to_string(),
+            obs: HttpFlvSessionObs::default(),
         }
     }
 
-    pub fn with_observability(mut self, obs: HttpFlvSessionObs) -> Self {
-        self.obs = obs;
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn with_observability(
+        mut self,
+        hub: &ObservabilityHub,
+        shutdown: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Self {
+        self.obs = HttpFlvSessionObs::register(
+            hub,
+            &self.session_id,
+            shutdown,
+            &self.request.payload().stream,
+            self.config.chunk_size,
+        );
         self
     }
 
     pub async fn into_body_stream(mut self) -> HttpFlvSessionResult<HttpFlvBodyStream> {
-        let (meta, intent, grant) = self.request.into_parts();
-        let target_key = intent.stream.to_string();
-        if meta.protocol != AuthProtocol::HttpFlv || grant.is_expired() {
-            self.obs.close(&target_key, "forbidden");
+        let (
+            meta,
+            intent,
+            Grant {
+                expires_at,
+                attributes,
+                ..
+            },
+        ) = self.request.into_parts();
+        let mut expiry = crate::sessions::GrantDeadline::new(expires_at);
+        if meta.protocol != AuthProtocol::HttpFlv {
+            self.obs.close("forbidden");
             return Err(HttpFlvSessionError::Forbidden);
         }
         let options = intent.options;
         let mut request =
             SubscribeRequest::current(PlayProtocol::HTTPFLV, intent.stream, options.clone());
-        request.endpoint =
-            EndpointInfo::new(Some(self.obs.session_id().to_owned()), meta.peer_addr);
-        request.attributes = grant.attributes.clone();
-        let mut subscription = match self.center.subscribe(request).await {
+        request.endpoint = EndpointInfo::new(Some(self.session_id), meta.peer_addr);
+        request.attributes = attributes;
+        let Some(result) = expiry.run(self.center.subscribe(request)).await else {
+            self.obs.close("grant_expired");
+            return Err(HttpFlvSessionError::Forbidden);
+        };
+        let mut subscription = match result {
             Ok(sub) => sub,
             Err(err) => {
-                self.obs.close(&target_key, "subscribe_failed");
+                self.obs.close("subscribe_failed");
                 return Err(err.into());
             }
         };
@@ -98,26 +127,26 @@ impl HttpFlvSession {
         if mode == FlvMode::Standard {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
             match probe
-                .complete(&mut subscription, Some(deadline), grant.expired())
+                .complete(&mut subscription, Some(deadline), &mut expiry)
                 .await
             {
                 Ok(()) => {}
                 Err(LookaheadError::Interrupted) => {
-                    self.obs.close(&stream_key, "grant_expired");
+                    self.obs.close("grant_expired");
                     return Err(HttpFlvSessionError::Forbidden);
                 }
                 Err(LookaheadError::StreamCenter(e)) => {
-                    self.obs.close(&stream_key, "lookahead_failed");
+                    self.obs.close("lookahead_failed");
                     return Err(HttpFlvSessionError::from(e));
                 }
                 Err(LookaheadError::RequestTooLarge) => {
-                    self.obs.close(&stream_key, "lookahead_overflow");
+                    self.obs.close("lookahead_overflow");
                     return Err(stream_center::errors::StreamCenterError::Busy.into());
                 }
             }
         }
-        if grant.is_expired() {
-            self.obs.close(&stream_key, "grant_expired");
+        if expiry.is_expired() {
+            self.obs.close("grant_expired");
             return Err(HttpFlvSessionError::Forbidden);
         }
         // Enhanced FLV can start on a quiet stream before the first headers.
@@ -132,7 +161,7 @@ impl HttpFlvSession {
                 .map_or(allow_unknown, |codec| supports_video(mode, codec));
         let pending = probe.pending;
         if options.negotiate(has_audio, has_video).is_err() {
-            self.obs.close(&stream_key, "no_compatible_tracks");
+            self.obs.close("no_compatible_tracks");
             return Err(HttpFlvSessionError::NoCompatibleTracks);
         }
         let plan = FlvStreamMuxConfig {
@@ -144,12 +173,12 @@ impl HttpFlvSession {
         let engine = match FlvStreamMuxEngine::new(plan) {
             Ok(eng) => eng,
             Err(err) => {
-                self.obs.close(&stream_key, "mux_init_failed");
+                self.obs.close("mux_init_failed");
                 return Err(err);
             }
         };
         self.obs.on_connected(
-            &stream_key,
+            subscription.publication(),
             subscription.id(),
             plan.has_video,
             plan.has_audio,
@@ -157,6 +186,11 @@ impl HttpFlvSession {
         );
 
         Ok(HttpFlvBodyStream {
+            expiry,
+            lifetime: crate::sessions::PlaybackLifetime {
+                expires_at,
+                shutdown: None,
+            },
             flush_due: None,
             engine,
             pending,
@@ -168,6 +202,8 @@ impl HttpFlvSession {
 }
 
 pub struct HttpFlvBodyStream {
+    pub(crate) lifetime: crate::sessions::PlaybackLifetime,
+    expiry: crate::sessions::GrantDeadline,
     flush_due: Option<Pin<Box<tokio::time::Sleep>>>,
     engine: FlvStreamMuxEngine,
     subscription: Option<Subscription>,
@@ -179,7 +215,7 @@ pub struct HttpFlvBodyStream {
 impl HttpFlvBodyStream {
     fn teardown(&mut self, reason: &'static str) {
         if self.subscription.take().is_some() {
-            self.obs.close(&self.stream_key, reason);
+            self.obs.close(reason);
         }
     }
 }
@@ -189,6 +225,10 @@ impl Stream for HttpFlvBodyStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
+        if Pin::new(&mut this.expiry).poll(cx).is_ready() {
+            this.teardown("grant_expired");
+            return Poll::Ready(None);
+        }
         let Some(subscription) = &mut this.subscription else {
             return Poll::Ready(None);
         };
@@ -209,7 +249,7 @@ impl Stream for HttpFlvBodyStream {
             match next {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(frame))) => {
-                    match this.engine.push_frame(frame, &this.obs, Instant::now()) {
+                    match this.engine.push_frame(frame, &mut this.obs, Instant::now()) {
                         Ok(Some(chunk)) => {
                             this.flush_due = None;
                             return Poll::Ready(Some(Ok(chunk)));
@@ -254,8 +294,12 @@ impl Stream for HttpFlvBodyStream {
 impl Drop for HttpFlvBodyStream {
     fn drop(&mut self) {
         if self.subscription.is_some() {
-            self.obs.on_channel_closed();
-            self.teardown("client_disconnected");
+            if let Some(reason) = self.lifetime.interrupted() {
+                self.teardown(reason);
+            } else {
+                self.obs.on_channel_closed();
+                self.teardown("client_disconnected");
+            }
         }
     }
 }

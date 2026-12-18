@@ -5,6 +5,7 @@ import {
   InteractiveSeriesChart,
   type InlineSeriesDef,
 } from '@/components/shared/TelemetryWidgets';
+import { hosted } from '@/core/hosted';
 import { cn } from '@/lib/utils';
 import { PALETTE, PROMQL_PRESETS, type ParsedMetricFamily } from './prom-utils';
 
@@ -34,7 +35,7 @@ export function PrometheusTab({
   httpPort: number;
 }) {
   const [promViewMode, setPromViewMode] = useState<'workbench' | 'visual' | 'raw' | 'config'>(
-    'workbench',
+    hosted ? 'visual' : 'workbench',
   );
   const [promQl, setPromQl] = useState(PROMQL_PRESETS[0].expr);
   const [promRangeMin, setPromRangeMin] = useState<15 | 60 | 360>(60);
@@ -142,7 +143,7 @@ scrape_configs:
                 ['raw', 'OpenMetrics 原文'],
                 ['config', '抓取配置模板'],
               ] as const
-            ).map(([k, label]) => (
+            ).filter(([key]) => !hosted || key === 'visual' || key === 'raw').map(([k, label]) => (
               <button
                 key={k}
                 onClick={() => setPromViewMode(k)}

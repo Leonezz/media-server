@@ -4,8 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use observability::{NodeGuard, ObservabilityHub};
+use observability::{NodeGuard, ObservabilityHub, VideoProgress};
 use quinn_proto::ConnectionStats;
+use stream_center::gop::CodedVideoTiming;
 
 use crate::engine::underlay_engine::MoqUnderlayKind;
 
@@ -15,7 +16,6 @@ use super::{
 };
 
 const STATS_THROTTLE: Duration = Duration::from_millis(250);
-const STALL_THRESHOLD_MS: u64 = 250;
 
 pub struct MoqSessionObs {
     session_id: String,
@@ -128,9 +128,23 @@ impl MoqSessionObs {
         observability::counter!("yams_moq_media_bytes_total","direction"=>"rx")
             .increment(bytes as u64);
     }
-    pub fn on_media_sent(&self, now: Instant, bytes: usize, ingested_at: Option<Instant>) {
+    pub fn on_media_sent(
+        &self,
+        now: Instant,
+        bytes: usize,
+        ingested_at: Option<Instant>,
+        video: Option<CodedVideoTiming>,
+        progress: &mut VideoProgress,
+    ) {
         self.guard.tx_rate.add_at(bytes as u64, now);
-        self.guard.delivery_stall.beat_at(now, STALL_THRESHOLD_MS);
+        if let Some(video) = video {
+            progress.observe_at(
+                now,
+                video.dts_ns,
+                video.keyframe,
+                &self.guard.delivery_stall,
+            );
+        }
         if let Some(ing) = ingested_at {
             self.guard
                 .pipeline_latency
@@ -191,5 +205,37 @@ impl MoqSessionObs {
 
     pub fn close(self, reason: &str) {
         self.guard.close_with(reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_audio_object_is_not_video_progress() {
+        let hub = ObservabilityHub::with_defaults();
+        let obs = MoqSessionObs::register(
+            &hub,
+            "audio".into(),
+            MoqUnderlayKind::WebTransport,
+            "h3".into(),
+            "test".into(),
+            "127.0.0.1:9000".parse().unwrap(),
+        );
+        let mut progress = VideoProgress::default();
+        let now = Instant::now();
+        obs.on_media_sent(now, 80, None, None, &mut progress);
+        let report = hub.get_node(Some("moq_session"), "audio", false).unwrap();
+        assert!(report.snapshot.get("delivery_stall").is_none());
+        for i in 0..2 {
+            let sample = CodedVideoTiming {
+                dts_ns: i * 40_000_000,
+                keyframe: i == 0,
+            };
+            obs.on_media_sent(now, 50, None, Some(sample), &mut progress);
+        }
+        let report = hub.get_node(Some("moq_session"), "audio", false).unwrap();
+        assert_eq!(report.snapshot["delivery_stall"]["stall_count"], 0);
     }
 }

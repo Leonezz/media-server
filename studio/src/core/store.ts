@@ -11,6 +11,7 @@ import type {
 } from '@/types/observability';
 import type { ServerTarget } from './api-client';
 import { ringSeriesStore } from './ring-series.ts';
+import { hosted } from './hosted.ts';
 
 const STORAGE_KEY = 'yams_studio_targets_v1';
 
@@ -21,6 +22,7 @@ const DEFAULT_TARGET: ServerTarget = {
 };
 
 function loadSavedTargets(): { targets: ServerTarget[]; activeId: string } {
+  if (hosted) return { targets: [DEFAULT_TARGET], activeId: DEFAULT_TARGET.id };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { targets: [DEFAULT_TARGET], activeId: DEFAULT_TARGET.id };
@@ -39,6 +41,7 @@ function loadSavedTargets(): { targets: ServerTarget[]; activeId: string } {
 }
 
 function saveTargets(targets: ServerTarget[], activeId: string) {
+  if (hosted) return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ targets, activeId }));
   } catch {
@@ -52,7 +55,7 @@ export interface DrawerContext {
   open: boolean;
   app: string;
   stream: string;
-  initialMode: 'whip' | 'moq' | 'play' | 'cli';
+  initialMode: 'whip' | 'moq' | 'cmaf' | 'play' | 'cli';
 }
 
 export interface StudioState {
@@ -106,9 +109,11 @@ export interface StudioState {
   openDrawer: (opts?: Partial<Omit<DrawerContext, 'open'>>) => void;
   closeDrawer: () => void;
   requestStreamPlay: (req: Omit<PlayRequest, 'httpBaseUrl'>) => void;
+  takePlayRequest: (nonce: number) => boolean;
 }
 
 const initialTargets = loadSavedTargets();
+let playNonce = 0;
 
 function resetView(current: StudioState) {
   ringSeriesStore.clear();
@@ -116,7 +121,7 @@ function resetView(current: StudioState) {
     generation: current.generation + 1, accessDenied: false, eventGap: false, managementToken: '', eventCursor: null,
     serverInfo: null, serverReachable: false, sseStatus: 'connecting' as const,
     streams: [], sessions: [], overview: null, events: [], lastError: null,
-    selectedNodeKey: null,
+    selectedNodeKey: null, activePlayerRequest: null, drawer: { ...current.drawer, open: false },
   };
 }
 
@@ -201,7 +206,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const next = applyPage(state, generation, expected, page);
       if (next === state) return state;
       if (page.status === 'reset') {
-        return { ...next, serverInfo: null, discoveryRevision: state.discoveryRevision + 1, streams: [], sessions: [], overview: null, selectedNodeKey: null, eventGap: false };
+        return { ...next, serverInfo: null, activePlayerRequest: null, discoveryRevision: state.discoveryRevision + 1, streams: [], sessions: [], overview: null, selectedNodeKey: null, eventGap: false };
       }
       return { ...next, eventGap: state.eventGap || page.status === 'gap' };
     }),
@@ -225,10 +230,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       drawer: { ...state.drawer, open: false },
     })),
 
+  takePlayRequest: (nonce) => {
+    const intent = get().activePlayerRequest;
+    if (!intent || nonce <= 0 || intent.nonce !== nonce) return false;
+    // Preserve explicit playback options for manual reconnect, never restart on remount.
+    set({ activePlayerRequest: { ...intent, nonce: 0 } });
+    return true;
+  },
+
   requestStreamPlay: (req) =>
     set(({ targets, activeTargetId }) => {
       const target = targets.find((item) => item.id === activeTargetId) ?? targets[0];
       const httpBaseUrl = target.httpBaseUrl.replace(/\/+$/, '');
-      return { activePlayerRequest: { ...req, httpBaseUrl, nonce: Date.now() } };
+      return { activePlayerRequest: { ...req, httpBaseUrl, nonce: ++playNonce } };
     }),
 }));

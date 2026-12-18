@@ -45,7 +45,18 @@ function gitWorktreeWatchFix(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), gitWorktreeWatchFix()],
+  plugins: [
+    react(), tailwindcss(), gitWorktreeWatchFix(),
+    {
+      name: 'yams-site-icon',
+      transformIndexHtml() {
+        // Studio can be served at / or a nested Pages path. Reuse the site's
+        // mark without serving the parent directory through the dev server.
+        const svg = fs.readFileSync(path.join(__dirname, '../landing/yams.svg'), 'base64');
+        return [{ tag: 'link', attrs: { rel: 'icon', href: `data:image/svg+xml;base64,${svg}` } }];
+      },
+    },
+  ],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),

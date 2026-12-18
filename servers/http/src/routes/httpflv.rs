@@ -1,47 +1,36 @@
-use axum::{
-    body::Body,
-    extract::State,
-    http::header,
-    response::{IntoResponse, Response},
-};
+use axum::{Extension, extract::State, response::Response};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     errors::HttpServerResult,
     server::HttpServerContext,
-    sessions::httpflv::{
-        obs::HttpFlvSessionObs,
-        session::{HttpFlvSession, HttpFlvSessionConfig},
-    },
+    sessions::httpflv::session::{HttpFlvSession, HttpFlvSessionConfig},
 };
 
-use super::media::Flv;
+use super::media::{Flv, live_response};
 
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
+    shutdown: Option<Extension<CancellationToken>>,
     Flv(request, mode): Flv,
 ) -> HttpServerResult<Response> {
-    use futures::StreamExt;
-    let grant = request.grant().clone();
-    let chunk_size = 4_096;
-    let obs = HttpFlvSessionObs::register(
-        &ctx.observability,
-        request.payload().stream.to_string(),
-        chunk_size,
-    );
-    let body = HttpFlvSession::new(
-        HttpFlvSessionConfig { chunk_size, mode },
+    let shutdown = shutdown.map(|Extension(stop)| stop);
+    let session = HttpFlvSession::new(
+        HttpFlvSessionConfig {
+            chunk_size: 4096,
+            mode,
+        },
         ctx.stream_center,
         request,
     )
-    .with_observability(obs)
-    .into_body_stream()
-    .await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "video/x-flv"),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        Body::from_stream(body.take_until(async move { grant.expired().await })),
-    )
-        .into_response())
+    .with_observability(&ctx.observability, shutdown.as_ref());
+    let session_id = session.session_id().to_owned();
+    let mut body = session.into_body_stream().await?;
+    body.lifetime.shutdown = shutdown;
+    Ok(live_response(
+        "video/x-flv",
+        session_id,
+        body.lifetime.clone(),
+        body,
+    ))
 }

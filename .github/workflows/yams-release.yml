@@ -1,17 +1,15 @@
-name: YAMS server and client release
+name: YAMS release
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - .github/workflows/yams-release.yml
-  workflow_dispatch:
+      - .github/workflows/yams-packages.yml
+      - analyzer/gpui/packaging/**
+      - studio/scripts/packages.mjs
   push:
-    # Branch previews also work when a stacked PR has no test merge ref.
-    # GitHub does not apply path filters to tags.
-    branches: ["**"]
     tags: ["v[0-9]*"]
-    paths:
-      - .github/workflows/yams-release.yml
 
 permissions:
   contents: read
@@ -20,174 +18,135 @@ concurrency:
   group: yams-release-${{ github.ref }}
   cancel-in-progress: false
 
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  prepare:
-    # Same-repository branches already have a push run.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && !github.event.deleted) ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
+  packages:
+    if: github.event_name != 'push' || !github.event.deleted
+    uses: ./.github/workflows/yams-packages.yml
+    # Preview runs and website builds never receive release credentials.
+    secrets:
+      ANALYZER_UPDATE_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.ANALYZER_UPDATE_PRIVATE_KEY || '' }}
+      ANALYZER_MAC_CERTIFICATE_BASE64: ${{ github.event_name == 'push' && secrets.ANALYZER_MAC_CERTIFICATE_BASE64 || '' }}
+      ANALYZER_MAC_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.ANALYZER_MAC_CERTIFICATE_PASSWORD || '' }}
+      ANALYZER_NOTARY_KEY_BASE64: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_KEY_BASE64 || '' }}
+      ANALYZER_NOTARY_KEY_ID: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_KEY_ID || '' }}
+      ANALYZER_NOTARY_ISSUER: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_ISSUER || '' }}
+
+  assemble:
     runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: version
-        name: Set the build version for both CLIs and protocol metadata
-        run: |
-          python3 - <<'PY'
-          import os, re, tomllib
-          from pathlib import Path
-
-          path = Path("Cargo.toml")
-          source = path.read_text()
-          manifest = tomllib.loads(source)
-          package = manifest["workspace"]["package"]
-          tag_push = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "tag"
-          tag = os.environ["GITHUB_REF_NAME"] if tag_push else "v" + package["version"]
-          if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
-              raise SystemExit("Expected vMAJOR.MINOR.PATCH")
-          version = tag[1:]
-          # Stamp only the disposable build manifest, including CARGO_PKG_VERSION.
-          package["version"] = version
-          before, section, rest = source.partition("[workspace.package]")
-          updated = before + section + re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{version}"', rest, count=1)
-          if tomllib.loads(updated) != manifest:
-              raise SystemExit("Could not set workspace.package.version")
-          path.write_text(updated)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"version={version}", file=output)
-          PY
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-        with:
-          toolchain: nightly
-      - name: Resolve the same dependencies for all platforms
-        run: cargo generate-lockfile
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: yams-manifests
-          path: |
-            Cargo.toml
-            Cargo.lock
-          if-no-files-found: error
-
-  package:
-    needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux-x86_64
-          - runner: ubuntu-24.04-arm
-            platform: linux-aarch64
-          - runner: macos-15
-            platform: macos-aarch64
-          - runner: macos-15-intel
-            platform: macos-x86_64
-    runs-on: ${{ matrix.runner }}
+    needs: packages
     env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      PLATFORM: ${{ matrix.platform }}
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
-      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-      CARGO_PROFILE_RELEASE_STRIP: symbols
-      CARGO_BUILD_JOBS: "3"
+      YAMS_VERSION: ${{ needs.packages.outputs.version }}
+      YAMS_CHANNEL: ${{ github.event_name == 'push' && 'release' || 'preview' }}
+      YAMS_PACKAGES: ../packages
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: yams-manifests
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-        with:
-          toolchain: nightly
-      - name: Build both binaries
-        run: cargo build --locked --release -p yams --bin yam_server --bin yam_client
-      - name: Package and test the extracted binaries
-        timeout-minutes: 3
+          pattern: yams-packages-*
+          merge-multiple: true
+          path: packages
+      - name: Verify every binary and build the landing page and Studio
+        working-directory: studio
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npm run build:pages
+      - name: Exercise the packaged server and Studio before publishing
+        env:
+          STUDIO_CHROME_CHANNEL: chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          app="yam_server-v$YAMS_VERSION-linux-x86_64"
+          tar -xzf "packages/$app.tar.gz" -C "$RUNNER_TEMP"
+          YAM_SERVER="$RUNNER_TEMP/$app/yam_server" npm --prefix studio run test:browser -- --pages
+      - name: Check the extracted site and assemble one release manifest
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
-          stage=$(mktemp -d)
-          unpack=$(mktemp -d)
-          for bin in yam_server yam_client; do
-            name="$bin-v$VERSION-$PLATFORM"
-            mkdir "$stage/$name"
-            install -m 755 "target/release/$bin" "$stage/$name/$bin"
-            if [[ "$bin" == yam_server ]]; then
-              mkdir "$stage/$name/config"
-              install -m 644 config/config.example.ini "$stage/$name/config/"
-            fi
-            COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "$stage" "$name"
-            tar -xzf "dist/$name.tar.gz" -C "$unpack"
-            test "$("$unpack/$name/$bin" --version)" = "$bin $VERSION"
-          done
-          (cd dist && shasum -a 256 *.tar.gz > "SHA256SUMS-$PLATFORM")
-
-          cd "$unpack/yam_server-v$VERSION-$PLATFORM"
-          ./yam_server -c config/config.example.ini --http-port 18080 \
-            --rtmp-port 0 --rtsp-port 0 --webrtc-port 0 --moq-port 0 &
-          server=$!
-          trap 'kill "$server" 2>/dev/null || true' EXIT
-          for _ in {1..15}; do
-            if rtmp_port=$(curl -fs --noproxy '*' --max-time 3 http://127.0.0.1:18080/rest/v1/server-info |
-              jq -er --arg version "$VERSION" 'select(.version == $version and .rtmp.enabled and .rtmp.port > 0) | .rtmp.port'); then
-              break
-            fi
-            kill -0 "$server"
-            sleep 1
-          done
-          test -n "$rtmp_port" || { echo "::error::No RTMP endpoint announced for version $VERSION"; exit 1; }
-
-          cd "$unpack/yam_client-v$VERSION-$PLATFORM"
-          ./yam_client --format json pipe -i synthetic -o "rtmp://127.0.0.1:$rtmp_port/live/release" --max-frames 8 |
-            jq -e '.frames_forwarded == 8 and .sinks[0].kind == "rtmp-push" and .sinks[0].frames_consumed >= 8 and .sinks[0].bytes_sent > 0'
-          kill -TERM "$server"
-          wait "$server"
-          trap - EXIT
+          mkdir dist
+          site="yams-pages-v$YAMS_VERSION.tar.gz"
+          tar -czf "dist/$site" -C studio/dist/pages .
+          tmp=$(mktemp -d)
+          tar -xzf "dist/$site" -C "$tmp"
+          diff -qr studio/dist/pages "$tmp"
+          test -s "$tmp/index.html" && test -s "$tmp/en/index.html" && test -s "$tmp/studio/index.html"
+          mv packages/*.tar.gz packages/*.zip dist/
+          (cd dist && sha256sum *.tar.gz *.zip | LC_ALL=C sort -k2 > SHA256SUMS)
+          LC_ALL=C sort -k2 packages/SHA256SUMS-* | diff -u - <(awk -v site="$site" '$2 != site' dist/SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: yams-packages-${{ matrix.platform }}
-          path: |
-            dist/*.tar.gz
-            dist/SHA256SUMS-*
+          name: yams-release-v${{ env.YAMS_VERSION }}
+          path: dist/
           compression-level: 0
           if-no-files-found: error
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-    needs: [prepare, package]
+    needs: [packages, assemble]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: dist
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: yams-packages-*
-          merge-multiple: true
+          name: yams-release-v${{ needs.packages.outputs.version }}
           path: dist
-      - name: Verify the tag and publish the complete set
-        working-directory: dist
+      - name: Verify the complete artifact and sign the update manifest when configured
+        env:
+          SIGNING_KEY: ${{ secrets.ANALYZER_UPDATE_PRIVATE_KEY }}
+          PUBLIC_KEY: ${{ needs.packages.outputs.public_key }}
+        run: |
+          set -euo pipefail
+          sha256sum *.tar.gz *.zip | LC_ALL=C sort -k2 | diff -u SHA256SUMS -
+          test "$(wc -c < SHA256SUMS)" -le 8192
+          test ! -e SHA256SUMS.sig
+          if [[ -z "$SIGNING_KEY" && -z "$PUBLIC_KEY" ]]; then exit 0; fi
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          der=$(openssl pkey -in "$key" -pubout -outform DER | openssl base64 -A)
+          test "${der:16}" = "$PUBLIC_KEY"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in SHA256SUMS -out SHA256SUMS.sig
+          openssl pkeyutl -verify -pubin -inkey <(openssl pkey -in "$key" -pubout) \
+            -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+      - name: Publish all products on the verified tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          assets=(yam_{server,client}-v"$VERSION"-{linux,macos}-{aarch64,x86_64}.tar.gz)
-          export LC_ALL=C
-          sha256sum "${assets[@]}" | sort -k2 > SHA256SUMS
-          sort -k2 SHA256SUMS-{linux,macos}-{aarch64,x86_64} | diff -u - SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          assets=(*.tar.gz *.zip SHA256SUMS)
+          note='Analyzer 支持手动安装。本版本未提供应用内更新签名。'
+          if [[ -f SHA256SUMS.sig ]]; then
+            assets+=(SHA256SUMS.sig)
+            note='SHA256SUMS.sig 为 Analyzer 更新器验证的 Ed25519 签名。'
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "YAMS $GITHUB_REF_NAME" --generate-notes \
-            --notes '按系统和架构下载 yam_server 或 yam_client，使用 SHA256SUMS 校验后解压。在各自的目录运行 ./yam_server -c config/config.example.ini（示例仅监听本机）或 ./yam_client --help。' \
-            "${assets[@]}" SHA256SUMS
+            --title "YAMS $GITHUB_REF_NAME" --generate-notes --notes-file - "${assets[@]}" <<EOF
+          按系统和架构选择压缩包，解压前用同版本的 SHA256SUMS 校验。
+
+          - **Client** · \`yam_client\` 可直接测试推拉流。运行 \`./yam_client pipe -i synthetic -o stats --max-frames 60\`。
+          - **Analyzer** · \`yams-analyzer\` 是桌面端。macOS 解压后移入应用程序，Linux x86_64 解压后在 yams-analyzer 目录运行 \`./install.sh\`。命令行版使用 \`./yams-probe doctor --demo\`。
+          - **Server** · 在解压目录执行 \`./yam_server -c config/config.example.ini\`，在[在线 Studio](https://yams.zhuwenq.cc/studio/) 连接本机。
+          - **Pages** · \`yams-pages\` 包含中英文官网和 Studio，可解压到同一静态站点根目录。
+
+          $note [使用指南](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/reference.md)
+          EOF
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name' |
+            LC_ALL=C sort | diff -u <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort) -

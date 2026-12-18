@@ -2,8 +2,12 @@ import { useEffect, useState } from 'react';
 import { Check, Copy, Film, Radio, Volume2, X } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { formatBytes, formatDurationMs, formatTimeClock, protocolBadgeStyle, cn } from '@/lib/utils';
+import { isPackager } from '@/domains/association';
 import type {
+  CmafIngestSessionSnapshot,
+  CmafPackagerSnapshot,
   HttpFlvSessionSnapshot,
+  HttpFmp4SessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
   RtspSessionSnapshot,
@@ -236,7 +240,7 @@ export function MediaChannelConfigModal({
     const qb = subscriberSnap.queue_backlog ?? 0;
     const qc = subscriberSnap.queue_capacity ?? 256;
     channelItems.push({
-      label: '当前拉流会话专属发送队列 (mpsc)',
+      label: isPackager(subscriberSnap) ? '打包输入队列' : '当前拉流会话专属发送队列 (mpsc)',
       value: `积压 ${qb} / 容量 ${qc} 帧 · 已发 V:${subscriberSnap.video_frames_sent} A:${subscriberSnap.audio_frames_sent} · 投递失败:${subscriberSnap.send_failures}`,
       highlight: subscriberSnap.send_failures > 0 || qb >= 64 ? 'err' : qb >= 16 ? 'warn' : 'ok',
     });
@@ -340,6 +344,35 @@ export function MediaChannelConfigModal({
       );
       break;
     }
+    case 'cmaf_ingest_session':
+    case 'httpfmp4_session': {
+      const source = report.snapshot as CmafIngestSessionSnapshot | HttpFmp4SessionSnapshot;
+      channelItems.push(
+        { label: '流 / 发布 ID', value: `${source.stream_id} · ${source.publication_id ?? '尚未绑定'}` },
+        { label: '会话编码', value: `视频 ${source.video_codec ?? '–'} · 音频 ${source.audio_codec ?? '–'}` },
+      );
+      if ('chunks_sent' in source) {
+        channelItems.push(
+          { label: '订阅 ID', value: source.subscribe_id ?? '尚未绑定' },
+          { label: '初始化段 / 输出', value: `${source.init_sent ? '已输出' : '尚未输出'} · ${source.chunks_sent} 块 · ${formatBytes(source.tx_bytes_total)}` },
+        );
+      } else {
+        channelItems.push({ label: 'CMAF 接收数据', value: formatBytes(source.rx_bytes_total) });
+      }
+      break;
+    }
+    case 'cmaf_packager_session': {
+      const w = report.snapshot as CmafPackagerSnapshot;
+      channelItems.push(
+        { label: 'CMAF 窗口 ID', value: w.instance_id },
+        { label: '发布 ID', value: w.publication_id },
+        { label: '订阅 ID', value: w.subscribe_id ?? '尚未绑定' },
+        { label: '请求轨道 / 请求层 / 选中层', value: `${w.tracks} · ${w.layer ?? '自动'} · ${w.selected_layer ?? '–'}` },
+        { label: '初始化段 / 窗口范围 (MSN)', value: `${w.init_ready ? '就绪' : '未就绪'} · ${w.first_msn ?? '–'}…${w.latest_msn ?? '–'}` },
+        { label: 'HLS / DASH 正文输出', value: `${formatBytes(w.delivery.hls.body_bytes)} / ${formatBytes(w.delivery.dash.body_bytes)}` },
+      );
+      break;
+    }
     case 'httpflv_session': {
       const f = report.snapshot as HttpFlvSessionSnapshot;
       channelItems.push(
@@ -421,6 +454,7 @@ export function MediaChannelConfigModal({
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
     >
       <div
+        role="dialog" aria-modal="true" aria-label="音频、视频、信道与队列详细配置"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-4xl max-h-[88vh] rounded-xl bg-[#111115] border border-zinc-700/90 shadow-2xl flex flex-col overflow-hidden"
       >

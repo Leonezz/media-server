@@ -4,17 +4,16 @@ import { Dices, Square } from 'lucide-react';
 import { Button, Sheet, SheetContent } from '@/components/ui/primitives';
 import { resolveEndpoints } from '@/core/api-client';
 import {
-  MAX_REPLAY_GOPS, mediaUrl, streamPath, validLayer, validSegment,
+  availablePlayback, MAX_REPLAY_GOPS, PLAY_PROTOCOLS, PLAYBACK, mediaUrl, streamHref, validLayer, validSegment,
   type FlvMode, type PlaybackOptions, type PlayProto, type TrackSelection,
 } from '@/core/media/media-request';
-import { useStudioStore } from '@/core/store';
+import { useStudioStore, type DrawerContext } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { useBrowserPublishStore } from './browser-publish-store';
+import { CmafPublishTab } from './CmafPublishTab';
 import { CliCommandsTab } from './CliCommandsTab';
 import { MoqPublishTab } from './MoqPublishTab';
 import { WhipPublishTab } from './WhipPublishTab';
-
-export { useBrowserPublishStore } from './browser-publish-store';
 
 export function StreamDrawer() {
   const drawer = useStudioStore((s) => s.drawer);
@@ -24,7 +23,7 @@ export function StreamDrawer() {
     <Sheet open={drawer.open} onOpenChange={(o) => !o && closeDrawer()}>
       <SheetContent
         title="推流 / 拉流"
-        subtitle="发起浏览器 WHIP / MoQ 推流、WHEP / MoQ / HTTP-FLV 拉流，或生成 FFmpeg / OBS 参数化接入指令"
+        subtitle="浏览器推流、CMAF 上传、多协议播放与命令行接入"
       >
         <StreamLaunchPanel
           initialApp={drawer.app}
@@ -42,10 +41,12 @@ export function StreamLaunchPanel({
   initialStream = 'camera_01',
   initialMode = 'whip',
   onDoneNavigate,
+  onModeChange,
 }: {
   initialApp?: string;
   initialStream?: string;
-  initialMode?: 'whip' | 'moq' | 'play' | 'cli';
+  initialMode?: DrawerContext['initialMode'];
+  onModeChange?: (mode: DrawerContext['initialMode']) => void;
   onDoneNavigate?: () => void;
 }) {
   const navigate = useNavigate();
@@ -58,7 +59,7 @@ export function StreamLaunchPanel({
 
   const [app, setApp] = useState(initialApp);
   const [stream, setStream] = useState(initialStream);
-  const [mode, setMode] = useState<'whip' | 'moq' | 'play' | 'cli'>(initialMode);
+  const [mode, setMode] = useState(initialMode);
 
   // Browser Play options
   const [playProto, setPlayProto] = useState<PlayProto>('whep');
@@ -89,23 +90,29 @@ export function StreamLaunchPanel({
   );
 
   const validTarget = validSegment(app) && validSegment(stream);
+  const descriptor = PLAYBACK[playProto];
+  const supported = availablePlayback(playProto, serverInfo);
   const fixedLayer = tracks === 'audio' || !layer ? undefined : layer;
-  const playback: PlaybackOptions = { tracks, replayGops: Number(replayGops), layer: fixedLayer, flv };
-  const validOptions = /^\d+$/.test(replayGops) && Number(replayGops) <= MAX_REPLAY_GOPS &&
-    (fixedLayer === undefined || validLayer(fixedLayer));
+  const validReplay = /^\d+$/.test(replayGops) && Number(replayGops) <= MAX_REPLAY_GOPS;
+  const validRid = fixedLayer === undefined || validLayer(fixedLayer);
+  const validOptions = (!descriptor.replay || validReplay) && (!descriptor.layer || validRid);
+  const playback: PlaybackOptions = {
+    tracks, replayGops: descriptor.replay ? Number(replayGops) : undefined,
+    layer: descriptor.layer ? fixedLayer : undefined, flv: playProto === 'httpflv' ? flv : undefined,
+  };
   const target = { app, stream, httpBaseUrl: endpoints.httpBaseUrl };
 
   const handleNavigateStream = () => {
     onDoneNavigate?.();
-    navigate(`/streams/${streamPath(app, stream)}`);
+    navigate(streamHref(app, stream));
   };
 
   return (
     <div className="divide-y divide-zinc-800/80 text-xs">
-      {pubState.active && (
+      {(pubState.active || pubState.connecting) && (
         <div className="px-4 py-2.5 bg-sky-500/10 flex items-center justify-between gap-2">
           <div className="mono-num text-sky-200 truncate">
-            ● 正在浏览器推流: <b>{pubState.app}/{pubState.stream}</b> ({pubState.stateLabel})
+            ● 浏览器推流  <b>{pubState.app}/{pubState.stream}</b> ({pubState.stateLabel})
           </div>
           <Button size="xs" variant="danger" onClick={() => void pubState.stopCurrent()}>
             <Square className="w-3 h-3" />
@@ -156,18 +163,19 @@ export function StreamLaunchPanel({
           </div>
         </div>
 
-        <div className="grid grid-cols-4 gap-1 p-1 rounded-md bg-zinc-950 border border-zinc-800">
+        <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 p-1 rounded-md bg-zinc-950 border border-zinc-800">
           {(
             [
               ['whip', 'WHIP 推流'],
               ['moq', 'MoQ 推流'],
+              ['cmaf', 'CMAF 推流'],
               ['play', '浏览器拉流'],
               ['cli', '命令行 / OBS'],
             ] as const
           ).map(([k, label]) => (
             <button
               key={k}
-              onClick={() => setMode(k)}
+              onClick={() => { setMode(k); onModeChange?.(k); }}
               className={cn(
                 'py-1.5 rounded font-medium transition cursor-pointer',
                 mode === k
@@ -204,62 +212,26 @@ export function StreamLaunchPanel({
         />
       )}
 
+      {validTarget && mode === 'cmaf' && (
+        <CmafPublishTab target={target} enabled={serverInfo?.http_media?.publish.includes('cmaf') ?? true}
+          onOpenStream={handleNavigateStream} />
+      )}
+
       {validTarget && mode === 'play' && (
         <div className="p-4 space-y-3.5">
           <div className="grid grid-cols-3 gap-2">
-            <div
-              onClick={() => setPlayProto('whep')}
-              className={cn(
-                'p-3 rounded-lg border cursor-pointer',
-                playProto === 'whep'
-                  ? 'border-sky-500/60 bg-sky-500/10'
-                  : 'border-zinc-800 bg-zinc-950/60',
-              )}
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-zinc-100">WebRTC WHEP</span>
-                <span className="text-[10px] mono-num text-sky-300">UDP</span>
-              </div>
-              <p className="text-[11px] text-zinc-400 mt-1">
-                超低延迟播放，支持观察 NACK 重传与 PLI 恢复
-              </p>
-            </div>
-
-            <div
-              onClick={() => setPlayProto('moq')}
-              className={cn(
-                'p-3 rounded-lg border cursor-pointer',
-                playProto === 'moq'
-                  ? 'border-violet-500/60 bg-violet-500/10'
-                  : 'border-zinc-800 bg-zinc-950/60',
-              )}
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-zinc-100">MoQ (QUIC)</span>
-                <span className="text-[10px] mono-num text-violet-300">WT/H3</span>
-              </div>
-              <p className="text-[11px] text-zinc-400 mt-1">
-                IETF MOQT + MSF + LOC，GOP 独立流分发不队头阻塞
-              </p>
-            </div>
-
-            <div
-              onClick={() => setPlayProto('httpflv')}
-              className={cn(
-                'p-3 rounded-lg border cursor-pointer',
-                playProto === 'httpflv'
-                  ? 'border-teal-500/60 bg-teal-500/10'
-                  : 'border-zinc-800 bg-zinc-950/60',
-              )}
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-zinc-100">HTTP-FLV</span>
-                <span className="text-[10px] mono-num text-teal-300">TCP</span>
-              </div>
-              <p className="text-[11px] text-zinc-400 mt-1">
-                支持配置 GOP 回溯数验证首屏秒开
-              </p>
-            </div>
+            {PLAY_PROTOCOLS.map((proto) => {
+              const enabled = availablePlayback(proto, serverInfo);
+              return (
+                <button type="button" key={proto} aria-pressed={playProto === proto}
+                  disabled={!enabled} onClick={() => setPlayProto(proto)}
+                  className={cn('rounded-lg border px-2.5 py-2 text-left transition disabled:opacity-50',
+                    playProto === proto ? 'border-sky-500/70 bg-sky-500/10' : 'border-zinc-800 bg-zinc-950 hover:border-zinc-600')}>
+                  <span className="block font-semibold text-zinc-100">{PLAYBACK[proto].label}</span>
+                  <span className="text-[10px] text-zinc-400">{enabled ? PLAYBACK[proto].hint : '服务未启用'}</span>
+                </button>
+              );
+            })}
           </div>
 
           <div className="p-3 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2.5">
@@ -275,9 +247,9 @@ export function StreamLaunchPanel({
                 <option value="video">仅视频</option>
               </select>
             </label>
-            {playProto !== 'moq' && (
+            {descriptor.layer && (
               <>
-                <label className="flex items-center justify-between gap-2 text-zinc-300">
+                {descriptor.replay && <label className="flex items-center justify-between gap-2 text-zinc-300">
                   回放 GOP 数量（0 仅直播，最多 {MAX_REPLAY_GOPS}）
                   <input
                     inputMode="numeric"
@@ -285,7 +257,7 @@ export function StreamLaunchPanel({
                     onChange={(e) => setReplayGops(e.target.value)}
                     className="w-16 rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
                   />
-                </label>
+                </label>}
                 {tracks !== 'audio' && (
                   <label className="flex items-center justify-between gap-2 text-zinc-300">
                     视频层 RID（区分大小写）
@@ -328,13 +300,13 @@ export function StreamLaunchPanel({
               className="flex-1"
               size="md"
               variant="primary"
-              disabled={playProto !== 'moq' && !validOptions}
+              disabled={!supported || !validOptions}
               onClick={() => {
                 requestStreamPlay({
                   app,
                   stream,
                   protocol: playProto,
-                  options: playProto === 'moq' ? { tracks } : playback,
+                  options: playback,
                 });
                 handleNavigateStream();
               }}
@@ -344,9 +316,14 @@ export function StreamLaunchPanel({
             <Button
               size="md"
               variant="secondary"
+              disabled={!supported || !validOptions}
               onClick={() => {
                 onDoneNavigate?.();
-                navigate(`/compare?app=${encodeURIComponent(app)}&stream=${encodeURIComponent(stream)}`);
+                const params = new URLSearchParams({ app, stream, protocol: playProto, tracks });
+                if (validOptions && playback.layer) params.set('layer', playback.layer);
+                if (validOptions && descriptor.replay) params.set('replayGops', replayGops);
+                if (playProto === 'httpflv') params.set('flv', flv);
+                navigate(`/compare?${params}`);
               }}
             >
               加入协议对比
@@ -357,7 +334,7 @@ export function StreamLaunchPanel({
 
       {validTarget && mode === 'cli' && (
         <CliCommandsTab
-          playback={validOptions ? playback : undefined}
+          playback={validReplay && validRid ? { tracks, replayGops: Number(replayGops), layer: fixedLayer, flv } : { tracks }}
           app={app}
           stream={stream}
           endpoints={endpoints}

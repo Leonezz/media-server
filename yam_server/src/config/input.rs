@@ -131,6 +131,7 @@ impl RawAppConfig {
                 .map_err(|_| invalid("path", "CLI", "expected a UTF-8 path"))
         };
         field("access.mode", None)?;
+        field("access.local_browser_origins", cli.local_browser_origins)?;
         field("access.streams", None)?;
         field("logger.level", cli.log_level)?;
         field("logger.dir", cli.log_dir.map(path).transpose()?)?;

@@ -78,7 +78,11 @@ export function RtspSessionInspector({ report }: { report: NodeReport<RtspSessio
             ) : (
               <>
                 <LatencyCard stats={tr.media.pipeline_latency} />
-                <StallBar label="轨道卡顿" stall={tr.media.delivery_stall} />
+                {tr.media_type.toLowerCase() === 'video' && (
+                  tr.media.delivery_stall
+                    ? <StallBar label="视频推进停顿" stall={tr.media.delivery_stall} />
+                    : <div className="text-zinc-500">视频推进暂无样本</div>
+                )}
                 {tr.media.rtp && <RtpOutboundTrackPanel track={tr.media.rtp} />}
               </>
             )}

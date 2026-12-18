@@ -75,6 +75,7 @@ pub struct MoqSessionSnapshot {
     pub control: MoqControlSnapshot,
     pub bitrate_kbps: f64,
     pub pipeline_latency: LatencyStats,
-    pub delivery_stall: StallStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_stall: Option<StallStats>,
     pub tracks: Vec<MoqTrackSnapshot>,
 }

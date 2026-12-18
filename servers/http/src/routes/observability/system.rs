@@ -6,7 +6,10 @@ use axum::{
 use observability::{ObservabilityCapabilities, ObservabilityError};
 use serde::{Deserialize, Serialize};
 
-use crate::server::HttpServerContext;
+use crate::server::{
+    HttpServerContext,
+    delivery::{DeliverySnapshot, ListenerDelivery, Protocol},
+};
 
 use super::json_response;
 
@@ -34,6 +37,14 @@ struct ServerInfoResponse {
     #[serde(flatten)]
     protocols: crate::config::ServerProtocolsInfo,
     capabilities: ObservabilityCapabilities,
+    http_media: HttpMediaCapabilities,
+}
+
+/// Route availability, independent of the caller's playback grants.
+#[derive(Serialize, Default)]
+struct HttpMediaCapabilities {
+    playback: Vec<&'static str>,
+    publish: Vec<&'static str>,
 }
 
 fn refresh_moq_pins(ctx: &HttpServerContext, endpoint: &mut crate::config::MoqEndpointInfo) {
@@ -59,11 +70,23 @@ pub(crate) async fn serve_moq_endpoint(State(ctx): State<HttpServerContext>) -> 
 pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> Response {
     let mut protocols = ctx.protocols_info.borrow().clone();
     refresh_moq_pins(&ctx, &mut protocols.moq);
+    let mut http_media = HttpMediaCapabilities::default();
+    if protocols.http.enabled {
+        http_media
+            .playback
+            .extend(Protocol::PLAYBACK.map(Protocol::name));
+        http_media.publish.push("cmaf");
+        if ctx.signaling.is_some() {
+            http_media.playback.push("whep");
+            http_media.publish.push("whip");
+        }
+    }
     json_response(
         StatusCode::OK,
         ServerInfoResponse {
             protocols,
             capabilities: ctx.observability.capabilities(),
+            http_media,
         },
     )
 }
@@ -158,6 +181,22 @@ pub(crate) async fn serve_cpu_profile(
 }
 
 /// `GET /rest/v1/overview`
-pub(crate) async fn serve_overview(State(ctx): State<HttpServerContext>) -> Response {
-    json_response(StatusCode::OK, ctx.observability.overview())
+pub(crate) async fn serve_overview(
+    State(ctx): State<HttpServerContext>,
+    axum::Extension(delivery): axum::Extension<ListenerDelivery>,
+) -> Response {
+    #[derive(Serialize)]
+    struct Overview {
+        #[serde(flatten)]
+        report: observability::OverviewReport,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        http_delivery: std::collections::BTreeMap<&'static str, DeliverySnapshot>,
+    }
+    json_response(
+        StatusCode::OK,
+        Overview {
+            report: ctx.observability.overview(),
+            http_delivery: delivery.snapshot(),
+        },
+    )
 }

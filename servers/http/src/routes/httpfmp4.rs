@@ -1,36 +1,28 @@
-use axum::{
-    body::Body,
-    extract::State,
-    http::header,
-    response::{IntoResponse, Response},
-};
+use axum::{Extension, extract::State, response::Response};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    errors::HttpServerResult,
-    server::HttpServerContext,
-    sessions::httpfmp4::{obs::HttpFmp4SessionObs, session::HttpFmp4Session},
+    errors::HttpServerResult, server::HttpServerContext,
+    sessions::httpfmp4::session::HttpFmp4Session,
 };
 
-use super::media::Fmp4;
+use super::media::{Fmp4, live_response};
 
 pub(crate) async fn serve_pull(
     State(ctx): State<HttpServerContext>,
+    shutdown: Option<Extension<CancellationToken>>,
     Fmp4(request): Fmp4,
 ) -> HttpServerResult<Response> {
-    use futures::StreamExt;
-    let grant = request.grant().clone();
-    let obs =
-        HttpFmp4SessionObs::register(&ctx.observability, request.payload().stream.to_string());
-    let body = HttpFmp4Session::new(ctx.httpfmp4_config, ctx.stream_center, request)
-        .with_observability(obs)
-        .into_body_stream()
-        .await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "video/mp4"),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        Body::from_stream(body.take_until(async move { grant.expired().await })),
-    )
-        .into_response())
+    let shutdown = shutdown.map(|Extension(stop)| stop);
+    let session = HttpFmp4Session::new(ctx.httpfmp4_config, ctx.stream_center, request)
+        .with_observability(&ctx.observability, shutdown.as_ref());
+    let session_id = session.session_id().to_owned();
+    let mut body = session.into_body_stream().await?;
+    body.lifetime.shutdown = shutdown;
+    Ok(live_response(
+        "video/mp4",
+        session_id,
+        body.lifetime.clone(),
+        body,
+    ))
 }

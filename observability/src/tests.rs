@@ -72,6 +72,7 @@ fn test_disabled_zero_sized_erasure() {
     assert_eq!(size_of::<Counter>(), 0);
     assert_eq!(size_of::<RateWindow>(), 0);
     assert_eq!(size_of::<StallTracker>(), 0);
+    assert_eq!(size_of::<crate::VideoProgress>(), 0);
     assert_eq!(size_of::<LatencyWindow>(), 0);
     assert_eq!(size_of::<StateCell<String>>(), 0);
     assert_eq!(size_of::<ThrottledCell<Vec<u8>>>(), 0);
@@ -82,6 +83,10 @@ fn test_disabled_zero_sized_erasure() {
     let guard = hub.register_simple("sess-zst", DummySessionNode::default());
     guard.rx_bytes.add(1500);
     guard.stall.beat(200);
+    let mut progress: crate::VideoProgress = Default::default();
+    progress.observe_at(Instant::now(), 0, true, &guard.stall);
+    progress.observe_at(Instant::now(), 40_000_000, false, &guard.stall);
+    assert!(guard.stall.snapshot_if_started(Instant::now()).is_none());
     guard.latency.record(Duration::from_millis(5));
     guard.stage.set("connected".to_owned());
     let mut closure_runs = 0;

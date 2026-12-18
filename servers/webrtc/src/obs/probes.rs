@@ -6,8 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use observability::{NodeGuard, ObservabilityHub};
+use observability::{NodeGuard, ObservabilityHub, VideoProgress};
 use rtp_session::mux::RtpMuxedEngine;
+use stream_center::gop::CodedVideoTiming;
 
 use crate::{
     demux::DemuxKind,
@@ -84,6 +85,7 @@ pub struct WebRtcSessionObs {
     created_at: Instant,
     dtls_started_at: Option<Instant>,
     pending_pli_at: Option<Instant>,
+    video_progress: VideoProgress,
     pub close_reason: &'static str,
 }
 
@@ -131,6 +133,7 @@ impl WebRtcSessionObs {
             created_at: Instant::now(),
             dtls_started_at: None,
             pending_pli_at: None,
+            video_progress: VideoProgress::default(),
             close_reason: "closed",
         }
     }
@@ -638,22 +641,26 @@ impl WebRtcSessionObs {
         &mut self,
         now: Instant,
         ingested_at: Option<Instant>,
-        is_coded_video: bool,
-        is_keyframe: bool,
+        video: Option<CodedVideoTiming>,
         mux: &RtpMuxedEngine,
         neg: &NegotiatedSession,
     ) {
-        let pli_t0 = if is_keyframe {
+        let pli_t0 = if video.is_some_and(|v| v.keyframe) {
             self.pending_pli_at.take()
         } else {
             None
         };
-        if let Some(n) = self.node() {
+        if let Some(n) = self.guard.as_ref() {
             if let Some(t0) = ingested_at {
                 n.pipeline_latency.record(now.saturating_duration_since(t0));
             }
-            if is_coded_video {
-                n.delivery_stall.beat_at(now, 250);
+            if let Some(video) = video {
+                self.video_progress.observe_at(
+                    now,
+                    video.dts_ns,
+                    video.keyframe,
+                    &n.delivery_stall,
+                );
             }
             if let Some(pli_start) = pli_t0 {
                 n.pli_freeze_recovery

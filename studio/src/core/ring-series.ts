@@ -128,6 +128,17 @@ export class RingSeriesRegistry {
     this.entities.delete(entityKey);
     this.instances.set(entityKey, instanceId);
   }
+  // The server already bounds its archive. Keep a departed node only as long
+  // as its exact registration is visible; local player rings are independent.
+  retainNodes(nodes: readonly { meta: { kind: string; key: string; instance_id: string } }[]) {
+    const visible = new Set(nodes.map(n => n.meta.instance_id));
+    for (const [key, instance] of this.instances) {
+      if (key.startsWith('local_whip:') || visible.has(instance)) continue;
+      this.entities.delete(key);
+      this.instances.delete(key);
+    }
+  }
+
   private listeners = new Set<() => void>();
 
   record(
@@ -152,7 +163,8 @@ export class RingSeriesRegistry {
     return this.versionCounter;
   }
 
-  get(entityKey: string): EntityTimeSeries | undefined {
+  get(entityKey: string, instanceId?: string): EntityTimeSeries | undefined {
+    if (instanceId !== undefined && this.instances.get(entityKey) !== instanceId) return undefined;
     return this.entities.get(entityKey);
   }
 

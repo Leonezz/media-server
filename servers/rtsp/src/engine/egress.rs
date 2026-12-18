@@ -11,6 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use stream_center::gop::CodedVideoTiming;
 use tokio_util::{
     bytes::{Buf, Bytes},
     codec::Encoder,
@@ -25,7 +26,7 @@ const MAX_PACKETS: usize = 4096;
 pub(super) enum Completion {
     Rtp {
         packet: RtpTrivialPacket,
-        frame_end: Option<(Option<Instant>, bool)>,
+        frame_end: Option<(Option<Instant>, Option<CodedVideoTiming>)>,
         failed: Arc<AtomicBool>,
     },
     Rtcp(PreparedReport),
@@ -174,7 +175,12 @@ impl RtspServerEngine {
                 if let Some((ingested, video)) = frame_end
                     && !failed.load(Ordering::Relaxed)
                 {
-                    track.track_obs.on_egress_frame_sent(now, ingested, video);
+                    track.track_obs.on_egress_frame_sent(
+                        now,
+                        ingested,
+                        video,
+                        &mut track.video_progress,
+                    );
                 }
                 track.sync_obs(now, false);
             }

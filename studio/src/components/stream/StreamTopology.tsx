@@ -7,6 +7,8 @@ import {
   type ReactFlowInstance,
 } from '@xyflow/react';
 import { useStudioStore } from '@/core/store';
+import { downstreamNodes, nodeKey, subscriptionCounts } from '@/domains/association';
+import { domainFor, projectNode } from '@/domains/telemetry';
 import { formatKbps, shortId } from '@/lib/utils';
 import type {
   NodeReport,
@@ -17,6 +19,7 @@ import {
   formatStallShort,
   summarizePlaySession,
   summarizePublisher,
+  summarizeWindow,
 } from './topology/summarizers';
 import { topologyNodeTypes } from './topology/TopologyCards';
 import {
@@ -45,7 +48,7 @@ export function StreamTopology({
   const events = useStudioStore((s) => s.events);
 
   const [showClosed, setShowClosed] = useState(false);
-  const [pliFlash, setPliFlash] = useState<{ throttled: boolean; seq: string } | null>(null);
+  const [pliFlash, setPliFlash] = useState<{ throttled: boolean } | null>(null);
   const [rfInstance, setRfInstance] = useState<ReactFlowInstance<Node<CardNodeData>, Edge> | null>(
     null,
   );
@@ -80,19 +83,18 @@ export function StreamTopology({
     [streamKey],
   );
 
+  const latestPli = events.find((event) =>
+    event.kind === 'stream.keyframe_requested' && event.instance_id &&
+    event.instance_id === streamReport?.meta.instance_id);
   useEffect(() => {
-    const latestPli = events.find(
-      (e) =>
-        e.stream === streamKey &&
-        e.kind === 'stream.keyframe_requested' &&
-        Date.now() - e.last_seen_unix_ms < 2500,
-    );
-    if (latestPli && latestPli.seq !== pliFlash?.seq) {
-      setPliFlash({ throttled: Boolean(latestPli.fields.throttled), seq: latestPli.seq });
-      const timer = window.setTimeout(() => setPliFlash(null), 1200);
-      return () => window.clearTimeout(timer);
+    if (!latestPli || Date.now() - latestPli.last_seen_unix_ms >= 2500) {
+      setPliFlash(null);
+      return;
     }
-  }, [events, pliFlash?.seq, streamKey]);
+    setPliFlash({ throttled: Boolean(latestPli.fields.throttled) });
+    const timer = window.setTimeout(() => setPliFlash(null), 1200);
+    return () => window.clearTimeout(timer);
+  }, [latestPli]);
 
   const turnRelayAddrs = useMemo(() => {
     const set = new Set<string>();
@@ -122,11 +124,25 @@ export function StreamTopology({
     const pubNodeKey = pubSess ? `${pubSess.meta.kind}:${pubSess.meta.key}` : hubKey;
 
     const subs = s.topology.subscribers;
+    const { linked, detachedWindows, archived } = downstreamNodes(streamReport, streamSessions);
+    const { players, windows } = subscriptionCounts(subs);
     const closedSubs = showClosed
-      ? streamSessions.filter(
-          (n) => n.lifecycle.state === 'closed' && n.meta.key !== pubInfo.session_id,
-        )
+      ? archived.filter((node) => projectNode(node).role !== 'publish').slice(0, 4)
       : [];
+    const rows = subs.map((sub) => {
+      const node = linked.get(sub.subscribe_id);
+      return {
+        id: sub.subscribe_id,
+        title: shortId(sub.session_id ?? sub.subscribe_id),
+        node,
+        summary: summarizePlaySession(sub, node, sub.protocol),
+      };
+    });
+    for (const node of detachedWindows) {
+      rows.push({
+        id: node.meta.instance_id, title: shortId(node.meta.key), node, summary: summarizeWindow(node),
+      });
+    }
 
     const colGapX = 112;
     const rowGapY = 26;
@@ -136,7 +152,7 @@ export function StreamTopology({
     const subX = hubX + dims.hubW + colGapX;
     const rowSpacing = dims.subH + rowGapY;
 
-    const totalRightCount = Math.max(1, subs.length + closedSubs.length);
+    const totalRightCount = Math.max(1, rows.length + closedSubs.length);
     const rightTotalHeight =
       totalRightCount * dims.subH + Math.max(0, totalRightCount - 1) * rowGapY;
     const midY = topY + rightTotalHeight / 2;
@@ -145,7 +161,7 @@ export function StreamTopology({
     const streamClosed = streamReport.lifecycle.state === 'closed';
 
     const pubSum = summarizePublisher(s, pubSess, streamClosed);
-    const inFreeze = s.ingest_stall.current_freeze_ms > 0;
+    const inFreeze = (s.ingest_stall?.current_freeze_ms ?? 0) > 0;
     ns.push({
       id: 'pub-node',
       type: 'endpointCard',
@@ -229,7 +245,7 @@ export function StreamTopology({
           },
         ],
         footerLeft: `PLI 转发/限流: ${gs.keyframe_requests_forwarded}/${gs.keyframe_requests_throttled}`,
-        footerRight: `1 推流 ──▶ ${subs.length} 拉流`,
+        footerRight: `拉流 ${players} · CMAF 窗口 ${windows + detachedWindows.length}`,
         status: streamClosed ? 'closed' : 'ok',
         pliThrottleFlash: Boolean(pliFlash?.throttled),
       },
@@ -246,14 +262,10 @@ export function StreamTopology({
       },
     });
 
-    subs.forEach((sub, idx) => {
-      const sessNode = sub.session_id
-        ? streamSessions.find((n) => n.meta.key === sub.session_id)
-        : undefined;
-      const nKey = sessNode ? `${sessNode.meta.kind}:${sessNode.meta.key}` : hubKey;
-      const sum = summarizePlaySession(sub, sessNode, sub.protocol, s.video_fps);
+    rows.forEach(({ id, title, node, summary: sum }, idx) => {
+      const nKey = node ? nodeKey(node) : hubKey;
       const y = topY + idx * rowSpacing;
-      const nodeId = `sub-${sub.subscribe_id}`;
+      const nodeId = `sub-${id}`;
 
       ns.push({
         id: nodeId,
@@ -266,7 +278,7 @@ export function StreamTopology({
           onMeasure: handleCardMeasure,
           selected: selectedNodeKey === nKey && nKey !== hubKey,
           badge: sum.badge,
-          title: `#${shortId(sub.session_id ?? sub.subscribe_id)}`,
+          title: `#${title}`,
           subtitle: sum.subtitle,
           cells: sum.cells,
           footerLeft: sum.footerLeft,
@@ -282,17 +294,18 @@ export function StreamTopology({
         target: nodeId,
         className: sum.freeze ? 'yams-edge-frozen' : 'yams-edge-flowing',
         style: {
-          stroke: sum.freeze ? '#f43f5e' : pliFlash ? '#fbbf24' : '#10b981',
+          stroke: sum.status === 'closed' ? '#71717a' : sum.freeze ? '#f43f5e'
+            : pliFlash || sum.status === 'warn' ? '#fbbf24' : '#10b981',
           strokeWidth: 2.2,
         },
       });
     });
 
-    closedSubs.slice(0, 4).forEach((cNode, cIdx) => {
-      const idx = subs.length + cIdx;
+    closedSubs.forEach((cNode, cIdx) => {
+      const idx = rows.length + cIdx;
       const y = topY + idx * rowSpacing;
       const nKey = `${cNode.meta.kind}:${cNode.meta.key}`;
-      const nodeId = `closed-${cNode.meta.id}`;
+      const nodeId = `closed-${cNode.meta.instance_id}`;
       const reason = cNode.lifecycle.state === 'closed' ? cNode.lifecycle.reason : 'closed';
 
       ns.push({
@@ -305,11 +318,11 @@ export function StreamTopology({
           minWidthPx: dims.subW,
           onMeasure: handleCardMeasure,
           selected: selectedNodeKey === nKey,
-          badge: cNode.meta.kind.replace('_session', ''),
+          badge: domainFor(cNode.meta.kind)?.label ?? cNode.meta.kind,
           title: `#${shortId(cNode.meta.key)}`,
           subtitle: `已关闭 · ${reason}`,
           cells: [
-            { label: '状态', value: '连接已归档', tone: 'warn' },
+            { label: '状态', value: '节点已归档', tone: 'warn' },
             { label: '复盘', value: '点击查看快照', tone: 'accent' },
           ],
           status: 'closed',
@@ -361,7 +374,7 @@ export function StreamTopology({
   }, [rfInstance, nodes.length]);
 
   return (
-    <div className="flex-1 min-h-[170px] rounded-lg bg-[#0d0d11] border border-zinc-800/90 flex flex-col overflow-hidden">
+    <div className="flex-1 min-h-[250px] rounded-lg bg-[#0d0d11] border border-zinc-800/90 flex flex-col overflow-hidden">
       <div className="px-3 py-1.5 border-b border-zinc-800/80 bg-zinc-950/70 flex items-center justify-between gap-2 text-xs shrink-0">
         <div className="flex items-center gap-2">
           <span className="font-semibold text-zinc-200">流拓扑</span>

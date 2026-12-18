@@ -73,7 +73,7 @@ impl Introspectable for StreamNode {
             first_video_frame_ms: self.first_video_frame_ms.get_cloned(),
             first_keyframe_ms: self.first_keyframe_ms.get_cloned(),
             first_audio_frame_ms: self.first_audio_frame_ms.get_cloned(),
-            ingest_stall: self.ingest_stall.snapshot(now),
+            ingest_stall: self.ingest_stall.snapshot_if_started(now),
             topology: self.topology.get_cloned().unwrap_or_default(),
             video_config: self.video_config.get_cloned(),
             audio_config: self.audio_config.get_cloned(),

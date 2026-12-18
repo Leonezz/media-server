@@ -106,7 +106,7 @@ export function MoqSessionInspector({
       )}
 
       <LatencyCard stats={s.pipeline_latency} />
-      <StallBar label="MoQ 传输流畅度" stall={s.delivery_stall} />
+      <StallBar label="MoQ 视频推进停顿" stall={s.delivery_stall} />
     </div>
   );
 }

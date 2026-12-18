@@ -48,8 +48,8 @@
       "id": 3,
       "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
       "targets": [
-        { "expr": "yams_streams_active", "legendFormat": "活跃流 ({{app}})", "refId": "A" },
-        { "expr": "yams_sessions_active", "legendFormat": "会话 ({{protocol}}/{{role}})", "refId": "B" }
+        { "expr": "yams_streams_active", "legendFormat": "活跃流 ({{protocol}})", "refId": "A" },
+        { "expr": "yams_sessions_active{role!=\"package\"}", "legendFormat": "会话 ({{protocol}}/{{role}})", "refId": "B" }
       ],
       "title": "活跃媒体流与多协议会话数",
       "type": "timeseries"
@@ -96,15 +96,118 @@
       ],
       "title": "WebRTC DTLS 握手延迟分位数 (P50 / P95)",
       "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "bps", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "id": 6,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "8 * rate(yams_http_body_bytes_total[1m])", "legendFormat": "{{protocol}}", "refId": "A"}
+      ],
+      "title": "HTTP 媒体响应正文吞吐",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "ms", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "id": 7,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "rate(yams_http_body_first_byte_ms_sum[1m]) / rate(yams_http_body_first_byte_ms_count[1m])", "legendFormat": "{{protocol}}", "refId": "A"}
+      ],
+      "title": "HTTP 首块平均耗时",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "id": 8,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "rate(yams_httpflv_requests_total[1m])", "legendFormat": "httpflv {{status}}", "refId": "A"},
+        {"expr": "rate(yams_httpfmp4_requests_total[1m])", "legendFormat": "httpfmp4 {{status}}", "refId": "B"},
+        {"expr": "rate(yams_cmaf_ingest_requests_total[1m])", "legendFormat": "cmaf_ingest {{status}}", "refId": "C"},
+        {"expr": "rate(yams_hls_requests_total[1m])", "legendFormat": "hls {{status}}", "refId": "D"},
+        {"expr": "rate(yams_dash_requests_total[1m])", "legendFormat": "dash {{status}}", "refId": "E"},
+        {"expr": "rate(yams_http_requests_cancelled_before_headers_total[1m])", "legendFormat": "{{protocol}} 响应前取消", "refId": "F"}
+      ],
+      "title": "HTTP 媒体请求与状态码",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "id": 9,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "rate(yams_http_bodies_total[1m])", "legendFormat": "{{protocol}} · {{outcome}}", "refId": "A"}
+      ],
+      "title": "HTTP 响应结束原因",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "bps", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "id": 10,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "8 * rate(yams_cmaf_ingest_bytes_total[1m])", "legendFormat": "输入", "refId": "A"},
+        {"expr": "8 * rate(yams_cmaf_produced_bytes_total[1m])", "legendFormat": "封装产量", "refId": "B"}
+      ],
+      "title": "CMAF 输入与封装产量",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "id": 11,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "rate(yams_cmaf_segments_total[1m])", "legendFormat": "Segment", "refId": "A"},
+        {"expr": "rate(yams_cmaf_parts_total[1m])", "legendFormat": "Part", "refId": "B"}
+      ],
+      "title": "CMAF 分片生成速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "id": 12,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "yams_http_bodies_active", "legendFormat": "{{protocol}}", "refId": "A"}
+      ],
+      "title": "正在传输的 HTTP 响应",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "id": 13,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {"expr": "yams_sessions_active{protocol=\"cmaf_packager\",role=\"package\"}", "legendFormat": "打包器", "refId": "A"}
+      ],
+      "title": "共享 CMAF 打包器",
+      "type": "timeseries"
     }
   ],
   "refresh": "5s",
   "schemaVersion": 39,
-  "tags": ["yams", "media-server", "webrtc"],
+  "tags": ["yams", "media-server", "webrtc", "cmaf", "http"],
   "templating": { "list": [] },
   "time": { "from": "now-15m", "to": "now" },
   "timezone": "browser",
   "title": "YAMS Media Server",
   "uid": "yams-overview",
-  "version": 1
+  "version": 2
 }

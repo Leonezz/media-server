@@ -3,31 +3,15 @@ const header = document.querySelector('header');
 const menu = document.querySelector('.menu');
 const languages = document.querySelector('.languages');
 const statusMessage = document.querySelector('[role=status]');
-const translations = [...document.querySelectorAll('[data-en]')].map(node => ({
-  node, 'zh-CN': node.textContent, en: node.dataset.en,
-}));
-
-function setLanguage(lang) {
-  document.documentElement.lang = lang;
-  for (const entry of translations) entry.node.textContent = entry[lang];
-  for (const button of languages.querySelectorAll('button')) {
-    button.setAttribute('aria-pressed', String(button.lang === lang));
-  }
-  for (const button of document.querySelectorAll('.copy')) {
-    button.title = lang === 'en' ? 'Copy' : '复制';
-    button.setAttribute('aria-label', button.title);
-  }
+// Each locale has its own pre-rendered URL. Keep fragment links and the
+// language used by the Studio connection screen on navigation.
+try { localStorage.setItem('yams-language', document.documentElement.lang); } catch { /* Storage may be disabled. */ }
+const languageLinks = languages.querySelectorAll('a');
+function syncLanguageLinks() {
+  for (const link of languageLinks) link.hash = location.hash;
 }
-
-for (const button of languages.querySelectorAll('button')) {
-  button.addEventListener('click', () => {
-    setLanguage(button.lang);
-    updateRoute();
-    languages.open = false;
-    languages.querySelector('summary').focus();
-    try { localStorage.setItem('yams-language', button.lang); } catch { /* Storage may be disabled. */ }
-  });
-}
+syncLanguageLinks();
+window.addEventListener('hashchange', syncLanguageLinks);
 
 function toggleMenu(open) {
   navigation.classList.toggle('visible', open);
@@ -60,12 +44,10 @@ const links = [...navigation.querySelectorAll('a')];
 const sections = links.map(link => document.querySelector(link.hash));
 let activeSection = -1;
 
-function updateNavigation(step) {
-  const atBottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
-  const marker = header.offsetHeight + 32;
-  let current = atBottom ? sections.length - 1 :
-    sections.findLastIndex(section => section.getBoundingClientRect().top <= marker);
-  if (current <= 1) current = step > 0 ? 1 : 0;
+function updateNavigation() {
+  const marker = header.offsetHeight + 48;
+  let current = sections.findLastIndex(section => section.getBoundingClientRect().top <= marker);
+  if (current === 1 && sections[0].offsetTop === sections[1].offsetTop && location.hash !== '#analyzer') current = 0;
   if (current === activeSection) return;
   activeSection = current;
   links.forEach((link, index) => {
@@ -91,39 +73,44 @@ function showStatus(text) {
   hideStatus = setTimeout(() => { statusMessage.textContent = ''; }, 2200);
 }
 
+async function copyContent(node, preview) {
+  const en = document.documentElement.lang === 'en';
+  try {
+    await navigator.clipboard.writeText(node.textContent);
+    showStatus(en ? 'Copied' : '已复制');
+    return true;
+  } catch {
+    if (preview) preview.open = true;
+    window.getSelection().selectAllChildren(node);
+    showStatus(en ? 'Text selected. Copy it manually.' : '文字已选中，请手动复制。');
+    return false;
+  }
+}
+
 function addCopyButton(container) {
   const code = container.querySelector('code');
   const button = document.createElement('button');
+  button.type = 'button';
   button.className = 'copy';
+  button.title = document.documentElement.lang === 'en' ? 'Copy' : '复制';
+  button.setAttribute('aria-label', button.title);
   button.innerHTML = '<svg aria-hidden="true"><use href="#copy"/></svg>';
   const icon = button.querySelector('use');
   let reset;
   button.addEventListener('click', async () => {
-    const en = document.documentElement.lang === 'en';
-    try {
-      await navigator.clipboard.writeText(code.textContent);
-      button.classList.add('copied');
-      icon.setAttribute('href', '#check');
-      showStatus(en ? 'Copied' : '已复制');
-      clearTimeout(reset);
-      reset = setTimeout(() => {
-        button.classList.remove('copied');
-        icon.setAttribute('href', '#copy');
-      }, 1800);
-    } catch {
-      // Local files and non-secure origins may lack clipboard access.
-      window.getSelection().selectAllChildren(code);
-      showStatus(en ? 'Text selected. Copy it manually.' : '文字已选中，请手动复制。');
-    }
+    if (!await copyContent(code)) return;
+    button.classList.add('copied');
+    icon.setAttribute('href', '#check');
+    clearTimeout(reset);
+    reset = setTimeout(() => {
+      button.classList.remove('copied');
+      icon.setAttribute('href', '#copy');
+    }, 1800);
   });
   container.appendChild(button);
 }
 
 document.querySelectorAll('.endpoint, .command').forEach(addCopyButton);
-let lang = 'zh-CN';
-try { if (localStorage.getItem('yams-language') === 'en') lang = 'en'; } catch { /* Keep default. */ }
-setLanguage(lang);
-
 const journey = document.querySelector('.journey');
 const hero = document.querySelector('.hero');
 const cover = document.querySelector('.cover');
@@ -180,7 +167,7 @@ function updateRoute() {
   const output = sink === 'rtmp' && enhanced ? 'Enhanced RTMP' : egress.textContent;
   const aacNote = en ? 'WHEP skips AAC' : 'WHEP 跳过 AAC 音轨';
   const opusNote = en ? 'WHIP uses Opus' : 'WHIP 仅支持 Opus 音频';
-  const formats = { rtmp: enhanced ? 'Enhanced FLV' : 'FLV', rtsp: 'RTP', webrtc: 'WHEP', moq: 'LOC', 'http-flv': 'Enhanced FLV' };
+  const formats = { fmp4: 'fMP4', hls: 'CMAF · HLS', dash: 'CMAF · DASH', rtmp: enhanced ? 'Enhanced FLV' : 'FLV', rtsp: 'RTP', webrtc: 'WHEP', moq: 'LOC', 'http-flv': 'Enhanced FLV' };
 
   document.querySelectorAll('.in-protocol').forEach(node => { node.textContent = ingest.textContent; });
   document.querySelector('#in-format').textContent = source === 'rtmp' ? formats.rtmp : ingest.dataset.format;
@@ -196,7 +183,6 @@ function updateRoute() {
   caption.textContent = videoOnly
     ? input + ' → ' + video.textContent + ' → WebRTC · ' + (en ? 'video only' : '仅视频')
     : input + ' → ' + tracks + ' → ' + output;
-  document.querySelector('#egress [data-target=webrtc]').classList.toggle('video-only', selection.audio === aac);
   wiring.select(ingest, egress);
   previousProgress = -1;
   requestRender();
@@ -222,7 +208,7 @@ function activate(step) {
   });
   cover.inert = step !== 0 && canDraw;
   hero.classList.toggle('cutaway', step !== 0);
-  advance.setAttribute('href', steps[step + 1]?.hash || '#features');
+  advance.setAttribute('href', steps[step + 1]?.hash || '#protocols');
 }
 
 const clamp = value => Math.max(0, Math.min(1, value));
@@ -238,7 +224,7 @@ function render() {
   const studioBounds = studioSection.getBoundingClientRect();
   const shotTop = studioBounds.top + studio.offsetTop;
   if (step !== activeStep) activate(step);
-  updateNavigation(step);
+  updateNavigation();
 
   if (progress !== previousProgress) {
     journey.style.setProperty('--progress', progress);
@@ -265,6 +251,7 @@ function resize() {
   const pin = getComputedStyle(journey).getPropertyValue('--pin').trim() === '1';
   if (!pin && journey.classList.contains('scrolling')) manualStep = activeStep;
   journey.classList.toggle('scrolling', pin);
+  wiring.resize();
   previousProgress = -1;
   render();
 }

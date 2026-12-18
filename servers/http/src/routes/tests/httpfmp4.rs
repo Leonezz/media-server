@@ -18,9 +18,7 @@ use mp4_adapter::{
 };
 use observability::ObservabilityHub;
 use server_utils::auth::{
-    AccessPolicy, AdmissionService, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
-    AuthRequest, Authenticator, Decision, Identity, PlayIntent, PolicyInput, RequestMeta, Subject,
-    authorize,
+    AdmissionService, AuthCredential, AuthProtocol, PlayIntent, RequestMeta, authorize,
 };
 use stream_center::{
     events::{PublishRequest, StreamTrackIds},
@@ -110,6 +108,10 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         .unwrap();
     assert_eq!(pull_resp.status(), StatusCode::OK);
     assert_eq!(pull_resp.headers()[header::CONTENT_TYPE], "video/mp4");
+    let session_id = pull_resp.headers()["x-yams-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
 
     // Close CMAF ingest cleanly so pull stream also reaches EOF cleanly.
     drop(tx);
@@ -132,17 +134,19 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         "expected closed sessions only after roundtrip completion"
     );
     let all_sessions = hub.list_nodes(None, true);
-    assert!(
-        all_sessions
-            .iter()
-            .any(|s| s.meta.kind == "cmaf_ingest_session"),
-        "expected cmaf_ingest_session archive"
-    );
-    assert!(
-        all_sessions
-            .iter()
-            .any(|s| s.meta.kind == "httpfmp4_session"),
-        "expected httpfmp4_session archive"
+    let ingest = all_sessions
+        .iter()
+        .find(|s| s.meta.kind == "cmaf_ingest_session")
+        .expect("expected cmaf_ingest_session archive");
+    let pull = all_sessions
+        .iter()
+        .find(|s| s.meta.kind == "httpfmp4_session")
+        .expect("expected httpfmp4_session archive");
+    assert_eq!(pull.meta.key, session_id);
+    assert!(ingest.snapshot["publication_id"].is_string());
+    assert_eq!(
+        pull.snapshot["publication_id"],
+        ingest.snapshot["publication_id"]
     );
     center_task.abort();
 }
@@ -186,27 +190,6 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
     assert!(ended_no_parts.end_list);
 
     // 2. Expiring grant mid-lookahead aborts `HttpFmp4Session` and `HttpFlvSession` (Standard) with `Forbidden`.
-    #[derive(Debug)]
-    struct ShortGrant;
-    impl Authenticator for ShortGrant {
-        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
-            Box::pin(async {
-                Ok(Identity {
-                    subject: Subject::Authenticated {
-                        issuer: "test".into(),
-                        id: "u".into(),
-                    },
-                    expires_at: Some(tokio::time::Instant::now() + Duration::from_millis(35)),
-                })
-            })
-        }
-    }
-    impl AccessPolicy for ShortGrant {
-        fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, AuthError> {
-            Ok(Decision::Allow(Approval::default()))
-        }
-    }
-
     let mut center = StreamCenter::new();
     let handle = center.handle();
     let center_task = tokio::spawn(async move { center.run().await.unwrap() });
@@ -220,7 +203,8 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         .unwrap();
     quiet_pub.ignore_control();
 
-    let short_auth = AdmissionService::new(Arc::new(ShortGrant), Arc::new(ShortGrant));
+    let short_auth =
+        AdmissionService::new(Arc::new(super::ShortGrant), Arc::new(super::ShortGrant));
 
     let fmp4_req = authorize(
         &short_auth,
@@ -422,10 +406,13 @@ async fn httpfmp4_every_keyframe_and_low_latency_follow_engine_deadlines() {
     .await
     .unwrap();
     let kf_cfg = HttpFmp4SessionConfig::try_new(FragmentMode::EveryKeyframe).unwrap();
-    let mut kf_stream = HttpFmp4Session::new(kf_cfg, handle.clone(), auth_kf)
-        .into_body_stream()
-        .await
-        .unwrap();
+    let session = HttpFmp4Session::new(kf_cfg, handle.clone(), auth_kf);
+    let session_id = session.session_id().to_owned();
+    let mut kf_stream = session.into_body_stream().await.unwrap();
+    // The subscription must keep its business identity with observation disabled.
+    let description = handle.describe(&pub_kf.key().stream_id).await.unwrap();
+    let subscriber = description.subscribers.values().next().unwrap();
+    assert_eq!(subscriber.endpoint.session_id.as_ref(), Some(&session_id));
 
     let collect_kf = tokio::spawn(async move {
         let mut wire = Vec::new();

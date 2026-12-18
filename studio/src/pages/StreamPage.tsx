@@ -1,5 +1,6 @@
-import { useEffect, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import { currentStreamRoute } from '@/core/media/media-request';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { StreamLaunchPanel } from '@/components/drawer/StreamDrawer';
 import { StreamPlayer } from '@/components/player/StreamPlayer';
@@ -8,27 +9,20 @@ import { NodeInspector } from '@/components/stream/NodeInspector';
 import { StreamTimeline } from '@/components/stream/StreamTimeline';
 import { StreamTopology } from '@/components/stream/StreamTopology';
 import { useStudioStore } from '@/core/store';
-import type { NodeReport, RtmpSessionSnapshot } from '@/types/observability';
-
-function belongsToStream(node: NodeReport, streamKey: string, linkedIds: Set<string>): boolean {
-  if (linkedIds.has(node.meta.key)) return true;
-  if (node.meta.labels?.stream === streamKey) return true;
-  const snap = node.snapshot as Record<string, unknown> | null;
-  if (!snap) return false;
-  if (snap.stream_id === streamKey) return true;
-  if (node.meta.kind === 'rtmp_session') {
-    const m = (node.snapshot as RtmpSessionSnapshot).mode;
-    if ((m.mode === 'publish' || m.mode === 'play') && m.stream_id === streamKey) {
-      return true;
-    }
-  }
-  return false;
-}
+import {
+  belongsToPublication,
+  currentStream,
+  nodeKey,
+  sessionStreamKey,
+} from '@/domains/association';
 
 export function StreamPage() {
-  const params = useParams();
-  const app = params.app || 'live';
-  const stream = params.stream || 'camera_01';
+  const route = currentStreamRoute(useLocation().pathname);
+  if (!route) return <p className="p-4 text-amber-300">应用名或流名无效</p>;
+  return <StreamWorkspace {...route} key={route.app + '/' + route.stream} />;
+}
+
+function StreamWorkspace({ app, stream }: { app: string; stream: string }) {
   const streamKey = `${app}/${stream}`;
 
   const streams = useStudioStore((s) => s.streams);
@@ -42,55 +36,26 @@ export function StreamPage() {
     return () => setFocusedStreamKey(null);
   }, [setFocusedStreamKey, streamKey]);
 
-  const streamReport = useMemo(
-    () =>
-      streams.find((s) => s.meta.key === streamKey && s.lifecycle.state === 'active') ??
-      streams.find((s) => s.meta.key === streamKey) ??
-      null,
-    [streamKey, streams],
-  );
-
+  const streamReport = useMemo(() => currentStream(streams, streamKey), [streamKey, streams]);
   const streamSessions = useMemo(() => {
-    const linkedIds = new Set<string>();
-    if (streamReport) {
-      if (streamReport.snapshot.topology.publisher.session_id) {
-        linkedIds.add(streamReport.snapshot.topology.publisher.session_id);
-      }
-      for (const sub of streamReport.snapshot.topology.subscribers) {
-        if (sub.session_id) linkedIds.add(sub.session_id);
-      }
-    }
-    return sessions.filter((n) => belongsToStream(n, streamKey, linkedIds));
-  }, [sessions, streamKey, streamReport]);
+    if (streamReport) return sessions.filter((n) => belongsToPublication(n, streamReport));
+    // Instance-scoped access may reveal a session but not its parent stream.
+    // Keep this selection isolated instead of constructing a topology by name.
+    return sessions.filter((n) => nodeKey(n) === selectedNodeKey && sessionStreamKey(n) === streamKey);
+  }, [sessions, selectedNodeKey, streamKey, streamReport]);
 
-  // Keep selectedNodeKey valid when switching streams
+  const selectedSession = streamSessions.find((node) => nodeKey(node) === selectedNodeKey);
+  const inspectedReport = selectedSession ?? streamReport;
+  const selection = selectedSession ? nodeKey(selectedSession) : `stream:${streamKey}`;
   useEffect(() => {
-    const hubKey = `stream:${streamKey}`;
-    if (!selectedNodeKey) {
-      setSelectedNodeKey(hubKey);
-      return;
-    }
-    if (selectedNodeKey === hubKey) return;
-    const [, keyPart] = selectedNodeKey.split(':');
-    const inCurrentStream = streamSessions.some((n) => n.meta.key === keyPart);
-    if (!inCurrentStream) {
-      setSelectedNodeKey(hubKey);
-    }
-  }, [selectedNodeKey, setSelectedNodeKey, streamKey, streamSessions]);
+    if (selection !== selectedNodeKey) setSelectedNodeKey(selection);
+  }, [selectedNodeKey, selection, setSelectedNodeKey]);
 
-  const inspectedReport: NodeReport | null = useMemo(() => {
-    if (!selectedNodeKey || selectedNodeKey === `stream:${streamKey}`) {
-      return streamReport;
-    }
-    const [kind, key] = selectedNodeKey.split(':');
-    return (
-      streamSessions.find((n) => n.meta.kind === kind && n.meta.key === key) ??
-      sessions.find((n) => n.meta.kind === kind && n.meta.key === key) ??
-      streamReport
-    );
-  }, [selectedNodeKey, sessions, streamKey, streamReport, streamSessions]);
-
-  const isLive = streamReport?.lifecycle.state === 'active';
+  // The first uploaded frames can become visible before the PUT/POST has
+  // completed. Only the user can leave the uploader while it owns a request.
+  const [keepUploader, setKeepUploader] = useState(false);
+  const canPreview = streamReport?.lifecycle.state === 'active' ||
+    streamSessions.some(n => n.lifecycle.state === 'active');
 
   return (
     <div className="h-full flex flex-col p-3 gap-2.5 overflow-hidden">
@@ -107,9 +72,10 @@ export function StreamPage() {
           <Panel defaultSize={64} minSize={38}>
             <PanelGroup direction="horizontal" className="h-full">
               <Panel defaultSize={54} minSize={32}>
-                <div className="h-full flex flex-col gap-2 pr-1.5 overflow-hidden">
-                  <StreamPlayer app={app} stream={stream} streamActive={Boolean(isLive)} />
+                <div className="h-full flex flex-col gap-2 pr-1.5 overflow-y-auto">
+                  <StreamPlayer app={app} stream={stream} streamActive={canPreview} />
                   <StreamTopology
+                    key={streamReport?.meta.instance_id ?? streamKey}
                     app={app}
                     stream={stream}
                     streamReport={streamReport}
@@ -122,14 +88,19 @@ export function StreamPage() {
 
               <Panel defaultSize={46} minSize={28}>
                 <div className="h-full pl-1.5 overflow-hidden">
-                  {streamReport ? (
-                    <NodeInspector report={inspectedReport} />
+                  {inspectedReport && !keepUploader ? (
+                    <NodeInspector key={inspectedReport.meta.instance_id} report={inspectedReport} />
                   ) : (
                     <div className="h-full rounded-xl bg-[#111114] border border-zinc-800/90 overflow-y-auto">
                       <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-950/70 text-xs font-semibold text-zinc-200">
                         快速推流接入 ({streamKey})
                       </div>
-                      <StreamLaunchPanel initialApp={app} initialStream={stream} initialMode="whip" />
+                      <StreamLaunchPanel
+                        initialApp={app}
+                        initialStream={stream}
+                        onModeChange={mode => setKeepUploader(mode === 'cmaf')}
+                        onDoneNavigate={() => setKeepUploader(false)}
+                      />
                     </div>
                   )}
                 </div>
@@ -142,8 +113,10 @@ export function StreamPage() {
           {/* Lower Workspace: Synchronized Multi-Track Timeline */}
           <Panel defaultSize={36} minSize={20}>
             <StreamTimeline
+              key={streamReport?.meta.instance_id ?? selectedSession?.meta.instance_id ?? streamKey}
               streamKey={streamKey}
-              selectedNodeKey={selectedNodeKey}
+              streamReport={streamReport}
+              selectedNodeKey={selection}
               streamSessions={streamSessions}
             />
           </Panel>

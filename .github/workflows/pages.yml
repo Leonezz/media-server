@@ -4,20 +4,66 @@ on:
   pull_request:
     paths:
       - 'landing/**'
+      - 'studio/**'
+      - 'config/config.example.ini'
       - '.github/workflows/pages.yml'
+      - '.github/workflows/yams-packages.yml'
+      - '.github/workflows/yams-release.yml'
   push:
     branches: [master]
     paths:
       - 'landing/**'
+      - 'studio/**'
+      - 'config/config.example.ini'
       - '.github/workflows/pages.yml'
+      - '.github/workflows/yams-packages.yml'
+      - '.github/workflows/yams-release.yml'
   workflow_dispatch:
+  # Releases created by GITHUB_TOKEN do not trigger release:published.
+  # Rebuild from master and public release metadata, never from a run artifact.
+  workflow_run:
+    workflows: [YAMS release]
+    types: [completed]
 
 permissions:
   contents: read
 
 jobs:
+  channel:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.latest.outputs.tag }}
+      bootstrap: ${{ steps.latest.outputs.bootstrap }}
+    steps:
+      - id: latest
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // ""')
+          if [[ -z "$tag" ]]; then
+            echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+          else
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  packages:
+    if: needs.channel.outputs.bootstrap == 'true'
+    needs: channel
+    uses: ./.github/workflows/yams-packages.yml
+
   build:
-    name: Check and package landing page
+    name: Build landing page and Studio
+    needs: [channel, packages]
+    if: >-
+      !cancelled() && needs.channel.result == 'success' &&
+      (needs.packages.result == 'success' || (needs.packages.result == 'skipped' && needs.channel.outputs.bootstrap != 'true'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,18 +73,70 @@ jobs:
         working-directory: landing
         run: |
           node --check app.js
+          node --check quickstart.js
           node --check scene.js
           for file in index.html style.css yams.svg media-server.webp studio.webp; do
             test -s "$file"
           done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - run: npm ci
+        working-directory: studio
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.packages.result == 'success'
+        with:
+          pattern: yams-packages-*
+          merge-multiple: true
+          path: packages
+      - name: Fetch the pinned release manifest
+        if: needs.channel.outputs.tag != ''
+        env:
+          TAG: ${{ needs.channel.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir packages
+          echo "YAMS_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          echo "YAMS_CHANNEL=published" >> "$GITHUB_ENV"
+          echo "YAMS_PACKAGES=../packages" >> "$GITHUB_ENV"
+      - name: Use matching previews before the first release
+        if: needs.packages.result == 'success'
+        env:
+          VERSION: ${{ needs.packages.outputs.version }}
+        run: |
+          echo "YAMS_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "YAMS_CHANNEL=preview" >> "$GITHUB_ENV"
+          echo "YAMS_PACKAGES=../packages" >> "$GITHUB_ENV"
+      - name: Assemble the static site
+        working-directory: studio
+        run: npm run build:pages
+      - name: Verify downloaded bytes after HTTP content decoding
+        if: needs.packages.result == 'success'
+        working-directory: studio
+        run: |
+          set -euo pipefail
+          sums="$PWD/dist/pages/downloads/SHA256SUMS"
+          ./node_modules/.bin/vite preview --outDir dist/pages --host 127.0.0.1 --port 4173 --strictPort &
+          site=$!
+          trap 'kill "$site" 2>/dev/null || true' EXIT
+          tmp=$(mktemp -d)
+          while read -r checksum file; do
+            curl --compressed -fsS --retry 5 --retry-connrefused --max-time 30 \
+              "http://127.0.0.1:4173/downloads/$file" -o "$tmp/$file"
+          done < "$sums"
+          (cd "$tmp" && sha256sum -c "$sums")
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: landing
+          path: studio/dist/pages
 
   deploy:
-    name: Deploy landing page
+    name: Deploy landing page and Studio
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       pages: write

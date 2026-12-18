@@ -1,16 +1,7 @@
-import type React from 'react';
-import type {
-  HttpFlvSessionSnapshot,
-  MoqSessionSnapshot,
-  NodeReport,
-  RtmpSessionSnapshot,
-  RtspSessionSnapshot,
-  StreamSnapshot,
-  StunServerSnapshot,
-  TurnAllocationSnapshot,
-  TurnClientSnapshot,
-  WebRtcSessionSnapshot,
-} from '@/types/observability';
+import type { ComponentType } from 'react';
+import type { NodeReport } from '@/types/observability';
+import { domainFor, type Snapshots } from './telemetry';
+import { CmafIngestSessionInspector, CmafPackagerInspector, HttpFmp4SessionInspector } from './cmaf-inspector';
 import { StreamCenterInspector } from './streamcenter';
 import {
   HttpFlvSessionInspector,
@@ -23,70 +14,26 @@ import {
   WebRtcSessionInspector,
 } from './protocols';
 
-export interface DomainModuleDescriptor {
-  kind: string;
-  label: string;
-  renderInspector: (report: NodeReport<any>) => React.ReactNode;
-}
-
-const REGISTRY: Record<string, DomainModuleDescriptor> = {
-  stream: {
-    kind: 'stream',
-    label: 'StreamCenter',
-    renderInspector: (rep: NodeReport<StreamSnapshot>) => <StreamCenterInspector report={rep} />,
-  },
-  webrtc_session: {
-    kind: 'webrtc_session',
-    label: 'WebRTC',
-    renderInspector: (rep: NodeReport<WebRtcSessionSnapshot>) => (
-      <WebRtcSessionInspector report={rep} />
-    ),
-  },
-  moq_session: {
-    kind: 'moq_session',
-    label: 'MoQ',
-    renderInspector: (rep: NodeReport<MoqSessionSnapshot>) => <MoqSessionInspector report={rep} />,
-  },
-  rtsp_session: {
-    kind: 'rtsp_session',
-    label: 'RTSP',
-    renderInspector: (rep: NodeReport<RtspSessionSnapshot>) => <RtspSessionInspector report={rep} />,
-  },
-  rtmp_session: {
-    kind: 'rtmp_session',
-    label: 'RTMP',
-    renderInspector: (rep: NodeReport<RtmpSessionSnapshot>) => <RtmpSessionInspector report={rep} />,
-  },
-  httpflv_session: {
-    kind: 'httpflv_session',
-    label: 'HTTP-FLV',
-    renderInspector: (rep: NodeReport<HttpFlvSessionSnapshot>) => (
-      <HttpFlvSessionInspector report={rep} />
-    ),
-  },
-  turn_allocation: {
-    kind: 'turn_allocation',
-    label: 'TURN',
-    renderInspector: (rep: NodeReport<TurnAllocationSnapshot>) => (
-      <TurnAllocationInspector report={rep} />
-    ),
-  },
-  turn_client: {
-    kind: 'turn_client',
-    label: 'TURN Client',
-    renderInspector: (rep: NodeReport<TurnClientSnapshot>) => (
-      <TurnClientInspector report={rep} />
-    ),
-  },
-  stun_server: {
-    kind: 'stun_server',
-    label: 'STUN',
-    renderInspector: (rep: NodeReport<StunServerSnapshot>) => (
-      <StunServerInspector report={rep} />
-    ),
-  },
+// Every domain must supply a renderer with the corresponding wire type.
+// Keep React out of the polling and aggregation path.
+const inspectors: { [K in keyof Snapshots]: ComponentType<{ report: NodeReport<Snapshots[K]> }> } = {
+  stream: StreamCenterInspector,
+  webrtc_session: WebRtcSessionInspector,
+  moq_session: MoqSessionInspector,
+  rtsp_session: RtspSessionInspector,
+  rtmp_session: RtmpSessionInspector,
+  httpflv_session: HttpFlvSessionInspector,
+  httpfmp4_session: HttpFmp4SessionInspector,
+  cmaf_ingest_session: CmafIngestSessionInspector,
+  cmaf_packager_session: CmafPackagerInspector,
+  turn_allocation: TurnAllocationInspector,
+  turn_client: TurnClientInspector,
+  stun_server: StunServerInspector,
 };
 
-export function getDomainDescriptor(kind: string): DomainModuleDescriptor | undefined {
-  return REGISTRY[kind];
+export function getDomainDescriptor(kind: string) {
+  const domain = domainFor(kind);
+  if (!domain) return undefined;
+  const Inspector = inspectors[kind as keyof Snapshots] as ComponentType<{ report: NodeReport }>;
+  return { kind, ...domain, renderInspector: (report: NodeReport) => <Inspector report={report} /> };
 }

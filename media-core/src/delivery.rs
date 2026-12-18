@@ -499,6 +499,23 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn video_receipts_retain_only_coded_sample_timing() {
+        let mut sample = video(40, true, "q");
+        let timing = sample.coded_video_timing().unwrap();
+        assert_eq!(timing.dts_ns, 40_000_000);
+        assert!(timing.keyframe);
+        assert!(!video(80, false, "q").coded_video_timing().unwrap().keyframe);
+        assert!(header(640, "q").coded_video_timing().is_none());
+        for marker in [FrameType::SequenceStart, FrameType::SequenceEnd] {
+            let MediaFrame::Video { frame_info, .. } = &mut sample else {
+                unreachable!()
+            };
+            frame_info.frame_type = marker;
+            assert!(sample.coded_video_timing().is_none());
+        }
+    }
+
     fn header(width: u32, rid: &str) -> MediaFrame {
         MediaFrame::VideoConfig {
             timestamp_nano: 0,

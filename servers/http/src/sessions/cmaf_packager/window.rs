@@ -16,7 +16,7 @@ use hls_formats::{
     },
 };
 use mp4_adapter::{
-    cmaf::{CmafInitSegment, CmafPart, CmafSegment},
+    cmaf::{CmafEvent, CmafInitSegment, CmafPart, CmafSegment},
     mux::encode_styp_box,
 };
 
@@ -49,6 +49,16 @@ impl CmafCursor {
     pub(super) fn media_ready(self) -> bool {
         self.init_ready && (self.latest_part.is_some() || self.latest_msn.is_some())
     }
+}
+
+/// Output and cursor from the same window commit. No media escapes the lock.
+pub(super) struct WindowUpdate {
+    pub cursor: CmafCursor,
+    pub first_msn: u64,
+    pub active_parts: usize,
+    pub segments: u64,
+    pub parts: u64,
+    pub bytes: u64,
 }
 
 #[derive(Debug)]
@@ -103,6 +113,36 @@ impl CmafWindow {
         }
     }
 
+    pub(super) fn apply(&mut self, events: Vec<CmafEvent>) -> WindowUpdate {
+        let (mut segments, mut parts, mut bytes) = (0, 0, 0);
+        for event in events {
+            match event {
+                CmafEvent::Init(init) => {
+                    bytes += init.bytes.len() as u64;
+                    self.set_init(init);
+                }
+                CmafEvent::Part(part) => {
+                    parts += 1;
+                    bytes += part.bytes.len() as u64;
+                    self.push_part(part);
+                }
+                CmafEvent::Segment(segment) => {
+                    // Sealing a segment repackages previously counted parts.
+                    segments += 1;
+                    self.push_segment(segment);
+                }
+            }
+        }
+        WindowUpdate {
+            cursor: self.cursor,
+            first_msn: self.first_msn(),
+            active_parts: self.active_part_count(),
+            segments,
+            parts,
+            bytes,
+        }
+    }
+
     pub fn set_init(&mut self, init: CmafInitSegment) {
         if self.segments.is_empty() && self.active_part_count() == 0 {
             self.estimated_start_unix_ms = now_unix_ms();
@@ -123,6 +163,13 @@ impl CmafWindow {
             Some((msn, index)) if msn == self.cursor.current_msn => index as usize + 1,
             _ => 0,
         }
+    }
+
+    /// Shared first sequence number for HLS, DASH and window diagnostics.
+    fn first_msn(&self) -> u64 {
+        self.segments
+            .front()
+            .map_or(self.cursor.current_msn, |s| s.msn)
     }
 
     fn observe_end(&mut self, end_ns: u64) {
@@ -246,10 +293,7 @@ impl CmafWindow {
         configured_part_target_ns: u64,
     ) -> Option<DashWindowSnapshot> {
         let init = self.init.clone()?;
-        let start_number = self
-            .segments
-            .front()
-            .map_or(self.cursor.current_msn, |s| s.msn);
+        let start_number = self.first_msn();
         let target_seg_ms = ns_to_ms_round(configured_target_seg_ns).max(1);
         let part_target_ms = ns_to_ms_round(configured_part_target_ns).max(1);
 
@@ -312,10 +356,7 @@ impl CmafWindow {
         asset_prefix: &str,
         query_suffix: &str,
     ) -> MediaPlaylist {
-        let media_sequence = self
-            .segments
-            .front()
-            .map_or(self.cursor.current_msn, |s| s.msn);
+        let media_sequence = self.first_msn();
 
         let min_part_msn = self
             .cursor

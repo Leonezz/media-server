@@ -247,12 +247,6 @@ pub(crate) async fn discover_ice(
     use server_utils::auth::{AuthProtocol, DiscoverIce};
     let (parts, _) = req.into_parts();
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    if parts
-        .headers
-        .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
-    {
-        return Ok(resp);
-    }
     let protocol = if parts.uri.path().starts_with("/webrtc/v1/whip/") {
         AuthProtocol::Whip
     } else {
