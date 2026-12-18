@@ -24,6 +24,13 @@ pub enum TapDir {
     Rx,
 }
 
+/// The protocol selected by the manifest consumer, independent of URL and MIME type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestKind {
+    HlsPlaylist,
+    DashMpd,
+}
+
 /// Raw HTTP/1 response body fragments, in consumption order, before dechunking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpBodyKind {
@@ -296,6 +303,15 @@ pub trait WireTap: Send + 'static {
 
     #[inline(always)]
     fn on_http_body(&mut self, _now: Instant, _kind: HttpBodyKind, _raw: Bytes) {}
+
+    /// Called after accepting the final response header and before reading
+    /// media. The range addresses dechunked body bytes fed to the demuxer.
+    #[inline(always)]
+    fn on_http_media(&mut self, _range: std::ops::Range<usize>) {}
+
+    /// A complete protocol document accepted by the segmented reader.
+    #[inline(always)]
+    fn on_manifest(&mut self, _now: Instant, _kind: ManifestKind, _body: Bytes) {}
 }
 
 /// Default zero-sized tap with zero runtime overhead.
@@ -322,6 +338,25 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
             && let Ok(mut guard) = self.lock()
         {
             guard.on_event(now, event);
+        }
+    }
+
+    #[inline]
+    fn on_http_media(&mut self, range: std::ops::Range<usize>) {
+        if T::ENABLED
+            && T::HTTP_BODY
+            && let Ok(mut guard) = self.lock()
+        {
+            guard.on_http_media(range);
+        }
+    }
+
+    #[inline]
+    fn on_manifest(&mut self, now: Instant, kind: ManifestKind, body: Bytes) {
+        if T::ENABLED
+            && let Ok(mut guard) = self.lock()
+        {
+            guard.on_manifest(now, kind, body);
         }
     }
 

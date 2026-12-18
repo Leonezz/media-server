@@ -180,6 +180,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 InspectTarget::RtspInterleaved => "RTSP-$",
                 InspectTarget::SdpSession => "SDP",
                 InspectTarget::IsobmffBox => "BMFF",
+                InspectTarget::Mp4Sample => "Sample",
                 InspectTarget::HlsPlaylist => "HLS",
                 InspectTarget::DashMpd => "DASH",
                 InspectTarget::Http(_) => "HTTP",

@@ -145,6 +145,17 @@ impl AnalysisSession {
             .ok()
     }
 
+    /// Only a stored description or sample owns a media span. An in-band
+    /// configuration can be assembled from several different NAL units.
+    pub fn mp4_sample_box(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)> {
+        let record = self.mp4_record(frame.id)?;
+        match record.source.payload {
+            SamplePayload::Description(_) => Some((record.init, "moov")),
+            SamplePayload::Data { .. } => Some((*frame.packet_ids.last()?, "mdat")),
+            SamplePayload::InBand => None,
+        }
+    }
+
     pub fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record> {
         self.container_configs.mp4.frames.get(&id)
     }
@@ -156,6 +167,21 @@ impl AnalysisSession {
             .configs
             .get(&cfg)
             .map(AsRef::as_ref)
+    }
+
+    pub(crate) fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget {
+        if frame.byte_range.is_empty() {
+            return InspectTarget::RawBytes;
+        }
+        if frame.kind != FrameKind::Config {
+            return InspectTarget::Mp4Sample;
+        }
+        frame
+            .sub_units
+            .first()
+            .and_then(|id| self.sub_unit(*id))
+            .filter(|unit| unit.byte_range == frame.byte_range)
+            .map_or(InspectTarget::RawBytes, |unit| unit.inspect_target)
     }
 
     pub fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8> {

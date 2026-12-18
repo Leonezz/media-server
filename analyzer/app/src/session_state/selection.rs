@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use analyzer_core::{
     AnalysisSession, DiagnosticId, EntityAnchor, FrameId, InspectTarget, LayerRole, LineageNode,
-    LineageStack, PacketId, SessionOrigin, SignalingId, SubUnitId, inspect_lineage_node,
+    LineageStack, PacketId, SignalingId, SubUnitId, inspect_lineage_node,
 };
 use wire_codec::{BitHit, BitPos, NodeId};
 
@@ -136,9 +136,9 @@ impl SelectionState {
         Some(
             self.lineage_stack
                 .slots
-                .first()
-                .and_then(|s| s.active_node())
-                .filter(|outer| {
+                .iter()
+                .filter_map(|slot| slot.active_node())
+                .find(|outer| {
                     outer.target.embeds_sub_units()
                         && outer.byte_range.start <= active.byte_range.start
                         && active.byte_range.end <= outer.byte_range.end
@@ -227,9 +227,9 @@ impl SessionState {
     }
 
     /// Hiding a retained HTTP layer changes the view only. Switch an active
-    /// HTTP field to its corresponding FLV byte where one exists.
+    /// HTTP field to its corresponding media byte where one exists.
     pub(crate) fn set_strip_transport(&mut self, strip: bool) -> Vec<AppEffect> {
-        if self.session.origin != SessionOrigin::ReconstructedFlv
+        if !self.session.supports_http_mapping()
             || self.transport_view == TransportView::NotCaptured
             || self.session.transport.is_empty()
         {
@@ -304,7 +304,7 @@ impl SessionState {
         }
     }
 
-    /// Resolve the same field in standalone FLV coordinates. A byte offset
+    /// Resolve the same field in standalone packet coordinates. A byte offset
     /// alone is ambiguous for adjacent bit fields such as Filter and TagType.
     pub(super) fn mounted_packet_field(&self) -> Option<(PacketId, FieldPosition)> {
         let tree = &self.inspect_view.as_ref()?.tree;
@@ -323,7 +323,7 @@ impl SessionState {
         Some((
             packet,
             FieldPosition {
-                target: InspectTarget::FlvTag,
+                target: self.session.packet(packet)?.inspect_target,
                 path,
                 byte,
                 embedded_packet: None,
@@ -403,7 +403,43 @@ impl SessionState {
         effects
     }
 
-    fn restore_field(&mut self, field: &FieldPosition) {
+    // Only the group and sample containing the chosen byte or field are
+    // materialized. HTTP packet expansion must already have resolved its offsets.
+    fn reveal_mp4(&mut self, byte: Option<usize>, path: Option<&str>) {
+        if self.session.format != analyzer_core::InputFormat::Mp4 {
+            return;
+        }
+        let Some(view) = &mut self.inspect_view else {
+            return;
+        };
+        for _ in 0..2 {
+            let node = view
+                .tree
+                .nodes
+                .iter()
+                .rev()
+                .find(|n| {
+                    if !view.expandable_mp4(n.id) {
+                        return false;
+                    }
+                    if let Some(path) = path {
+                        return path
+                            .strip_prefix(&view.tree.node_path(n.id))
+                            .is_some_and(|rest| rest.starts_with('.'));
+                    }
+                    byte.is_some_and(|b| n.span.byte_range().contains(&b))
+                })
+                .map(|n| n.id);
+            let Some(node) = node else {
+                break;
+            };
+            if !Arc::make_mut(view).expand_mp4(&self.session, node) {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn restore_field(&mut self, field: &FieldPosition) {
         let Some(view) = self.inspect_view.as_ref() else {
             return;
         };
@@ -412,8 +448,9 @@ impl SessionState {
                 .find_map(|(node, id)| (id == packet).then_some(node))
         });
         if let Some(node) = packet_node {
-            self.expand_transport_packet(node);
+            self.expand_syntax_node(node);
         }
+        self.reveal_mp4(None, Some(&field.path));
         if let Some(view) = &self.inspect_view
             && view.target == field.target
             && let Some(node) = view.tree.find_by_path(&field.path)
@@ -687,6 +724,7 @@ impl SessionState {
     /// A byte-range action can refer to a container with a more specific field
     /// at its first byte. Prefer the whole matching span for this action.
     pub(crate) fn inspect_byte_range(&mut self, range: std::ops::Range<usize>) -> Option<NodeId> {
+        self.reveal_mp4(Some(range.start), None);
         let view = self.inspect_view.as_ref()?;
         if range.is_empty() || range.end > view.raw_bytes.len() {
             return None;
@@ -714,6 +752,7 @@ impl SessionState {
 
     pub(crate) fn select_bit(&mut self, pos: BitPos) -> Option<NodeId> {
         let byte_idx = pos.byte as usize;
+        self.reveal_mp4(Some(byte_idx), None);
         let view = self.inspect_view.as_ref()?;
         if pos.bit >= 8 || byte_idx >= view.raw_bytes.len() {
             return None;
@@ -937,7 +976,7 @@ mod tests {
                     chunk_number: (kind == HttpPartKind::Chunk).then_some(1),
                     bytes: raw.into(),
                     data_range,
-                    media_range: None,
+                    media: None,
                 }),
             });
         }

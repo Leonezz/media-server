@@ -134,7 +134,9 @@ impl RecordList {
                     } else {
                         "源字节"
                     };
-                    let lines = signaling_lines(sig.raw_text.as_deref()).count().max(1);
+                    let lines = signaling_lines(tab.session.signaling_text(id))
+                        .count()
+                        .max(1);
                     (
                         &sig.protocol,
                         &sig.direction,

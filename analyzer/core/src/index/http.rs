@@ -6,8 +6,8 @@ use std::{fmt, ops::Range};
 use tokio_util::bytes::Bytes;
 
 use crate::{
-    AnalysisSession, ByteSource, HttpPartKind, HttpRecord, InputFormat, SessionOrigin, SnapshotVec,
-    TransportId, source::ByteSourceBuilder,
+    AnalysisSession, ByteSource, HttpPartKind, HttpRecord, SnapshotVec, TransportId,
+    source::ByteSourceBuilder,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,15 +73,14 @@ impl HttpIndex {
         let start = stream.source.len();
         stream.source.push(http.bytes.clone());
         stream.records.push((record, start..stream.source.len()));
-        let Some(media) = http.media_range.as_ref() else {
+        let (Some(local), Some(media)) =
+            (http.mapped_data(), http.media.as_ref().map(|m| &m.source))
+        else {
             return;
         };
         // A rejected/restarted response may reuse offsets. Don't attach
         // ambiguous spans or break binary search on an existing snapshot.
         if tx
-            || media.is_empty()
-            || media.len() > http.data_range.len()
-            || http.data_range.end > http.bytes.len()
             || self
                 .segments
                 .last()
@@ -89,10 +88,9 @@ impl HttpIndex {
         {
             return;
         }
-        let end = start + http.data_range.end;
         self.segments.push(HttpSegment {
             record,
-            wire: end - media.len()..end,
+            wire: start + local.start..start + local.end,
             media: media.clone(),
         });
     }
@@ -133,11 +131,7 @@ impl AnalysisSession {
     /// snapshot, including the rest of each intersecting packet fragment so
     /// that a coincidental match of one byte cannot identify a rejected tag.
     pub fn http_media_spans(&self, range: Range<usize>) -> Vec<HttpSegment> {
-        if self.origin != SessionOrigin::ReconstructedFlv
-            || self.format != InputFormat::Flv
-            || range.is_empty()
-            || range.start >= self.source.len()
-        {
+        if !self.supports_http_mapping() || range.is_empty() || range.start >= self.source.len() {
             return vec![];
         }
         let segments = &self.index.http.segments;
@@ -167,7 +161,10 @@ impl AnalysisSession {
                     check.end = check.end.max(p.byte_range.end.min(s.media.end));
                 }
             }
-            let local = http.data_range.end - (s.media.end - check.start);
+            let Some(local_data) = http.mapped_data() else {
+                continue;
+            };
+            let local = local_data.start + (check.start - s.media.start);
             if let Some(bytes) = http.bytes.get(local..local + check.len())
                 && self.source.matches_at(check.start, bytes)
             {

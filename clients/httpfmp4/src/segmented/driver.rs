@@ -17,7 +17,7 @@ use client_utils::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
         SessionOptions,
     },
-    tap::WireTap,
+    tap::{ManifestKind, WireTap},
 };
 use mp4_adapter::errors::Mp4AdapterError;
 
@@ -30,7 +30,7 @@ use crate::errors::{HttpFmp4ClientError, HttpFmp4ClientResult};
 pub struct SegmentedConfig<'a> {
     pub session: &'a SessionOptions,
     pub extra_headers: &'a [(String, String)],
-    pub manifest_accept: &'static str,
+    pub manifest: ManifestKind,
     pub segment_accept: &'static str,
     pub idle_timeout: Duration,
     pub max_manifest_bytes: usize,
@@ -135,6 +135,13 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         }
     }
 
+    fn manifest_accept(&self) -> &'static str {
+        match self.config.manifest {
+            ManifestKind::HlsPlaylist => "application/vnd.apple.mpegurl, */*",
+            ManifestKind::DashMpd => "application/dash+xml, */*",
+        }
+    }
+
     fn headers(&self, accept: &str) -> Vec<(String, String)> {
         let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 2);
         headers.push(("Accept".to_owned(), accept.to_owned()));
@@ -144,7 +151,7 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
 
     /// Setup treats a stop as cancellation. Once a stream is active, stopping is a clean exit.
     pub async fn setup(&mut self, url: &Url) -> HttpFmp4ClientResult<(Url, Bytes)> {
-        let headers = self.headers(self.config.manifest_accept);
+        let headers = self.headers(self.manifest_accept());
         let idle = self.config.idle_timeout;
         let request = self.http.execute_with_tap(
             url,
@@ -165,6 +172,13 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
                     });
                 }
                 let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
+                if T::ENABLED {
+                    self.tap.on_manifest(
+                        std::time::Instant::now(),
+                        self.config.manifest,
+                        body.clone(),
+                    );
+                }
                 Ok((final_url, body))
             })
             .await
@@ -189,7 +203,7 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         blocking_timeout: Option<Duration>,
         interruptible: bool,
     ) -> HttpFmp4ClientResult<ManifestFetchOutcome> {
-        let headers = self.headers(self.config.manifest_accept);
+        let headers = self.headers(self.manifest_accept());
         let idle = self.config.idle_timeout;
         let head_timeout = blocking_timeout.unwrap_or(idle).max(idle);
         let http = &self.http;
@@ -213,6 +227,13 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
                 });
             }
             let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
+            if T::ENABLED {
+                self.tap.on_manifest(
+                    std::time::Instant::now(),
+                    self.config.manifest,
+                    body.clone(),
+                );
+            }
             Ok(ManifestFetchOutcome::Ok { final_url, body })
         };
         match wait_with_delivery(
@@ -318,6 +339,16 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             }
             .into());
         }
+        // A peer may honor Range (206, body starts at zero) or return
+        // the full resource (200). Capture and demux must select the same bytes.
+        let window = match (head.status, expected_range) {
+            (200, Some((start, end, _))) => start..end,
+            (206, Some((_, _, len))) => 0..len,
+            _ => 0..usize::MAX,
+        };
+        if T::ENABLED && T::HTTP_BODY {
+            self.tap.on_http_media(window.clone());
+        }
         let mut raw_body_bytes = 0usize;
         if input.primary
             && input.continuation.active()
@@ -361,19 +392,12 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
                 .into());
             }
 
-            let effective_slice: &[u8] = match (head.status, expected_range) {
-                (200, Some((start, end, _))) => {
-                    let chunk_start = prev_raw;
-                    let chunk_end = raw_body_bytes;
-                    if chunk_end <= start || chunk_start >= end {
-                        continue;
-                    }
-                    let rel_start = start.saturating_sub(chunk_start);
-                    let rel_end = end.min(chunk_end) - chunk_start;
-                    &chunk[rel_start..rel_end]
-                }
-                _ => &chunk,
-            };
+            let first = prev_raw.max(window.start);
+            let last = raw_body_bytes.min(window.end);
+            if first >= last {
+                continue;
+            }
+            let effective_slice = &chunk[first - prev_raw..last - prev_raw];
 
             for piece in effective_slice.chunks(DEMUX_CHUNK_STEP_BYTES) {
                 self.batch.clear();
@@ -643,7 +667,7 @@ mod tests {
         let config = SegmentedConfig {
             session: &session,
             extra_headers: &[],
-            manifest_accept: "",
+            manifest: ManifestKind::HlsPlaylist,
             segment_accept: "",
             idle_timeout: Duration::from_secs(30),
             max_manifest_bytes: 1024,

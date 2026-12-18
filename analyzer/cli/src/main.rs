@@ -53,11 +53,11 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Pull and diagnose a live stream URL (http(s) FLV, rtmp(s), rtsp(s), moq(t)).
+    /// Pull and diagnose HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP or MoQ.
     Capture {
         #[arg(value_name = "URL")]
         url: String,
-        /// Keep only media tags when capturing HTTP(S)-FLV. Omit connection and HTTP records.
+        /// Omit HTTP and connection records. Keep FLV tags or MP4 boxes and HLS/DASH manifests.
         #[arg(long)]
         strip_transport: bool,
         /// Maximum capture duration in seconds before stopping cleanly.

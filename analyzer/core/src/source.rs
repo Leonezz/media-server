@@ -19,7 +19,7 @@ use crate::{
 /// Uses memory-mapped files (`memmap2`) for local recordings so random-access inspection and
 /// zero-copy sample extraction scale to multi-gigabyte captures without eager RAM copies,
 /// and supports in-memory [`Bytes`] buffers for unit tests and live/demo fixtures.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ByteSource {
     name: String,
     backing: Backing,
@@ -33,10 +33,29 @@ enum Backing {
 
 /// An append-only byte index. Offsets exclude the optional per-revision container
 /// preamble, so changes to the preamble never require reindexing the stream.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct ByteSourceBuilder {
     entries: SnapshotVec<(usize, Bytes)>,
     len: usize,
+}
+
+// A byte source can hold HTTP headers and manifests with signed URLs.
+// Formatting it must not expose the bytes or materialize an entire stream.
+impl std::fmt::Debug for ByteSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByteSource")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ByteSourceBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByteSourceBuilder")
+            .field("len", &self.len())
+            .field("chunks", &self.entries.len())
+            .finish()
+    }
 }
 
 impl ByteSourceBuilder {
@@ -272,7 +291,8 @@ impl ByteSource {
                     let (base, chunk) = chunks.containing_chunk(start);
                     let suffix = &chunk[start - base..];
                     let count = suffix.len().min(expected.len());
-                    if suffix[..count] != expected[..count] {
+                    if suffix.as_ptr() != expected.as_ptr() && suffix[..count] != expected[..count]
+                    {
                         return false;
                     }
                     expected = &expected[count..];

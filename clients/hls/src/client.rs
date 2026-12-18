@@ -169,7 +169,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
             idle_timeout: self.config.read_idle_timeout,
             max_segment_bytes: self.config.max_segment_bytes,
             max_manifest_bytes: self.config.max_playlist_bytes,
-            manifest_accept: "application/vnd.apple.mpegurl, */*",
+            manifest: client_utils::tap::ManifestKind::HlsPlaylist,
             segment_accept: "video/mp4, */*",
         };
         let mut driver = SegmentedDriver::new(config, http_client, self.tap, sink, control_rx)?;

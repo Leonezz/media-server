@@ -372,7 +372,9 @@ impl SessionState {
                 .any(|d| d.code == "DTS_ROLLBACK");
             actions.push(EvidenceAction {
                 label: if rollback { "DTS rollback" } else { "Timing" }.into(),
-                command: if rollback && self.session.format == InputFormat::Flv {
+                command: if rollback
+                    && matches!(self.session.format, InputFormat::Flv | InputFormat::Mp4)
+                {
                     AppCommand::TraceDecodeTime(frame)
                 } else {
                     AppCommand::OpenInView {

@@ -10,6 +10,7 @@ pub use errors::{LiveCaptureError, LiveCaptureResult};
 
 #[cfg(test)]
 mod tests {
+    mod mp4_http;
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -740,7 +741,7 @@ mod tests {
         assert!(session.transport[1].summary.contains("200"));
         assert!(!format!("{:?}", session.transport).contains("secret"));
         for (event, (_, _, kind, expected)) in session.transport.iter().zip(heads) {
-            assert!(event.http.as_ref().unwrap().media_range.is_none());
+            assert!(event.http.as_ref().unwrap().media_range().is_none());
             assert!(event.no_bytes_reason().is_none());
             assert!(event.byte_range.is_empty());
             assert!(session.transport_packets(event.id).next().is_none());
@@ -904,7 +905,7 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         let (first, http) = chunks[0];
         assert_eq!(&http.bytes[http.data_range.clone()], &flv[..17]);
-        assert_eq!(http.media_range, Some(13..17));
+        assert_eq!(http.media_range(), Some(13..17));
         assert_eq!(session.transport_packet_range(first), 0..1);
         let packet = session.transport_packets(first).next().unwrap();
         let first_part = http.packet_overlap(packet).unwrap();
@@ -926,7 +927,7 @@ mod tests {
             b"0;done=true\r\nX-Trailer: secret\r\n\r\n"
         );
         assert!(chunks[2].1.data_range.is_empty());
-        assert!(chunks[2].1.media_range.is_none());
+        assert!(chunks[2].1.media_range().is_none());
         assert!(!format!("{:?}", session.transport).contains("secret"));
     }
 
@@ -1029,7 +1030,7 @@ mod tests {
                 .http
                 .as_ref()
                 .unwrap()
-                .media_range
+                .media_range()
                 .is_none()
         );
         assert!(
@@ -1037,14 +1038,14 @@ mod tests {
                 .http
                 .as_ref()
                 .unwrap()
-                .media_range
+                .media_range()
                 .is_none()
         );
-        assert_eq!(http.media_range, Some(13..15));
+        assert_eq!(http.media_range(), Some(13..15));
         assert_eq!(http.media_offset(http.data_range.end - 3), None);
         assert_eq!(http.media_offset(http.data_range.end - 2), Some(13));
         assert_eq!(
-            before.transport[5].http.as_ref().unwrap().media_range,
+            before.transport[5].http.as_ref().unwrap().media_range(),
             Some(15..flv.len())
         );
         assert!(before.transport_packets(crossing.id).next().is_none());
@@ -1127,7 +1128,7 @@ mod tests {
                     let record = records.next().unwrap();
                     assert_eq!(record.kind, HttpPartKind::Response);
                     assert_eq!(record.bytes.as_ref(), failed);
-                    assert!(record.media_range.is_none());
+                    assert!(record.media_range().is_none());
                 }
                 assert!(records.next().is_none());
                 assert!(!format!("{:?}", session.transport).contains("secret"));

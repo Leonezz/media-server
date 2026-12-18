@@ -37,7 +37,9 @@ fn root_layer(view: &InspectView) -> SyntaxLayer {
         | InspectTarget::RtspInterleaved
         | InspectTarget::TurnChannelData
         | InspectTarget::StunMessage => SyntaxLayer::Transport,
-        InspectTarget::FlvHeader
+        InspectTarget::IsobmffBox
+        | InspectTarget::Mp4Sample
+        | InspectTarget::FlvHeader
         | InspectTarget::FlvPreviousTagSize
         | InspectTarget::FlvTag
         | InspectTarget::IvfHeader
@@ -54,11 +56,13 @@ fn root_layer(view: &InspectView) -> SyntaxLayer {
 fn codec_root(node: &wire_codec::SyntaxNode) -> bool {
     matches!(
         node.name(),
-        "avcc_nalu_stream"
+        "sample_data"
+            | "avcc_nalu_stream"
             | "hvcc_nalu_stream"
             | "avc_decoder_configuration_record"
             | "hevc_decoder_configuration_record"
             | "audio_specific_config"
+            | "aac_audio_specific_config"
             | "av1_codec_configuration_record"
             | "av1_obu"
             | "obu"
@@ -67,6 +71,10 @@ fn codec_root(node: &wire_codec::SyntaxNode) -> bool {
             | "nal_unit"
             | "opus_packet"
             | "opus_head"
+            | "opus_specific_box"
+            | "vpcc_record"
+            | "vpcc_full_box"
+            | "vp9_superframe"
             | "vp9_frame_header"
             | "vp8_frame"
             | "aac_raw_data_block"
@@ -76,7 +84,7 @@ fn codec_root(node: &wire_codec::SyntaxNode) -> bool {
 }
 
 impl SessionState {
-    /// The navigation anchor remains the HTTP record while a nested tag
+    /// The navigation anchor remains the HTTP record while a nested sample
     /// supplies the frame for timing, playback and diagnostic evidence.
     pub fn inspected_frame(&self) -> Option<analyzer_core::FrameId> {
         self.inspected_media().1
@@ -84,14 +92,24 @@ impl SessionState {
 
     pub(crate) fn inspected_media(&self) -> (Option<PacketId>, Option<analyzer_core::FrameId>) {
         let packet = self.inspected_packet();
-        let frame = self
-            .selection
-            .selected_frame
+        // One mdat can contain many tracks. A selected nested sample
+        // takes precedence over the packet's first (or previously active) frame.
+        let nested = self.inspect_view.as_ref().and_then(|view| {
+            let mut id = self.selection.selected_node_id?;
+            loop {
+                if let Some(sample) = view.mp4_sample(id) {
+                    return Some(sample);
+                }
+                id = view.tree.get(id)?.parent?;
+            }
+        });
+        let frame = nested
+            .or(self.selection.selected_frame)
             .or_else(|| self.session.packet(packet?)?.frame_id);
         (packet, frame)
     }
 
-    /// A transport field may be inside a mounted FLV tag. Keep the
+    /// A transport field may be inside a mounted tag or box. Keep the
     /// inspectable packet distinct from the outer navigation anchor.
     pub fn inspected_packet(&self) -> Option<PacketId> {
         if !matches!(self.selection.anchor, EntityAnchor::Transport(_)) {
@@ -196,17 +214,27 @@ impl SessionState {
         self.select_syntax_node(id);
     }
 
-    /// Expand complete tags inside their original HTTP tree. For split tags,
+    /// Expand packets and samples inside their original tree. For split packets,
     /// retain the enclosing row and insert a second tree with its own addresses.
-    pub(crate) fn expand_transport_packet(&mut self, id: NodeId) -> bool {
+    pub(crate) fn expand_syntax_node(&mut self, id: NodeId) -> bool {
         let Some(view) = &mut self.inspect_view else {
             return false;
         };
+        if view.expandable_mp4(id) {
+            if !Arc::make_mut(view).expand_mp4(&self.session, id) {
+                return false;
+            }
+            self.collapsed_paths
+                .remove(&(view.target, view.tree.node_path(id)));
+            self.select_syntax_node(id);
+            self.refresh_watches();
+            return true;
+        }
         let Some((packet, complete)) = view.transport_packet(id) else {
             return false;
         };
         let selected = if complete {
-            if !Arc::make_mut(view).expand_transport_packet(id) {
+            if !Arc::make_mut(view).expand_transport_packet(&self.session, id) {
                 return false;
             }
             self.collapsed_paths
@@ -223,7 +251,10 @@ impl SessionState {
             let Some(root) = child.tree.root().map(|node| node.id) else {
                 return false;
             };
-            if child.target != InspectTarget::FlvTag {
+            if !matches!(
+                child.target,
+                InspectTarget::FlvTag | InspectTarget::IsobmffBox
+            ) {
                 return false;
             }
             self.collapsed_paths
@@ -274,7 +305,7 @@ impl SessionState {
                 .and_then(|h| h.media_offset(local))
         {
             let offset = media - packet.byte_range.start;
-            let _ = self.expand_transport_packet(node);
+            let _ = self.expand_syntax_node(node);
             if self.packet_branch.is_some() {
                 self.select_byte_offset(offset);
                 return;
@@ -522,8 +553,11 @@ impl SessionState {
         let view = self.inspect_view.as_ref()?;
         let target = view.target;
         let path = view.tree.node_path(row.id);
-        if expand && !row.has_children && view.transport_packet(row.id).is_some() {
-            self.expand_transport_packet(row.id);
+        if expand
+            && !row.has_children
+            && (view.transport_packet(row.id).is_some() || view.expandable_mp4(row.id))
+        {
+            self.expand_syntax_node(row.id);
             return self.selection.selected_node_id;
         }
         if row.has_children && self.is_path_collapsed(target, &path) == expand {
@@ -811,7 +845,7 @@ mod tests {
         let chunk = tab.selection.anchor;
         tab.fold_syntax_roots();
         assert_eq!(tab.syntax_rows().len(), 1);
-        assert!(tab.expand_transport_packet(row));
+        assert!(tab.expand_syntax_node(row));
         assert!(
             tab.visible_syntax_nodes()
                 .contains(&tab.selection.selected_node_id.unwrap())
@@ -920,7 +954,7 @@ mod tests {
         for through_bit in [false, true] {
             let (mut tab, _) = fixture();
             let row = lazy_packet(&mut tab, FrameId(5));
-            assert!(tab.expand_transport_packet(row));
+            assert!(tab.expand_syntax_node(row));
             let view = tab.inspect_view.as_ref().unwrap();
             let ty = view.tree.find_by_path("tag_type").unwrap();
             assert_ne!(ty.span.start.bit, 0);

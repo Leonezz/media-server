@@ -623,6 +623,25 @@ impl AnalysisSession {
         Some((start..end.min(start.saturating_add(PAGE)), None))
     }
 
+    /// Samples in storage order, independent of decode order and track interleaving.
+    pub(crate) fn frames_in_bytes(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = &crate::MediaFrame> {
+        let regions = &self.index.regions;
+        let first = regions.partition_point(|r| r.range.start < range.start);
+        let last = regions.partition_point(|r| r.range.start < range.end);
+        regions.range(first..last.max(first)).filter_map(move |r| {
+            if let EntityAnchor::Frame(id) = r.anchor
+                && !r.range.is_empty()
+                && r.range.end <= range.end
+            {
+                return self.frame(id);
+            }
+            None
+        })
+    }
+
     /// Prefer the narrowest enclosing entity, with a deterministic tie-break at identical ranges.
     pub fn anchor_at_offset(&self, offset: usize) -> Option<EntityAnchor> {
         if offset >= self.source.len() {

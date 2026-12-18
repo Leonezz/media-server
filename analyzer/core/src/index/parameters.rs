@@ -57,13 +57,13 @@ pub(super) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
     }
 }
 
-/// One entry per change, shared across snapshots and projected onto the local
-/// offsets of an HTTP chunk when its packet list becomes available.
+/// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParameterTimeline(imbl::OrdMap<(FrameId, usize), VideoParameters>);
 
 impl ParameterTimeline {
-    pub(crate) fn at(&self, start: usize) -> &VideoParameters {
+    #[cfg(test)]
+    fn at(&self, start: usize) -> &VideoParameters {
         self.at_frame(FrameId(0), start)
     }
 
@@ -75,7 +75,8 @@ impl ParameterTimeline {
             .map_or(&VideoParameters::Missing, |(_, params)| params)
     }
 
-    pub(crate) fn record(&mut self, offset: usize, next: &VideoParameters) {
+    #[cfg(test)]
+    fn record(&mut self, offset: usize, next: &VideoParameters) {
         self.record_frame(FrameId(0), offset, next);
     }
 

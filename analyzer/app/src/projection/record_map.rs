@@ -152,7 +152,7 @@ impl SessionState {
                 .as_ref()
                 .is_some_and(|view| view.transport_packet(id).is_some())
         {
-            self.expand_transport_packet(id);
+            self.expand_syntax_node(id);
         }
         let local = |tab: &Self| {
             let p = tab.media_projection()?;
@@ -243,6 +243,16 @@ impl SessionState {
                     prefixes.push(RecordPart::media(RecordPartKind::NaluLength, span));
                 }
             }
+        }
+        if let Some((_, label)) = self.session.mp4_sample_box(f) {
+            map.lane(
+                SyntaxLayer::Container,
+                label,
+                vec![RecordPart::media(
+                    RecordPartKind::Stored,
+                    f.byte_range.clone(),
+                )],
+            );
         }
         if matches!(self.session.format, InputFormat::Flv | InputFormat::Ivf) {
             let mut parts = vec![];

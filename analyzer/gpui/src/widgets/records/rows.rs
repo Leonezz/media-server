@@ -618,7 +618,7 @@ pub(super) fn build_children(tab: &SessionState, anchor: EntityAnchor) -> Vec<Li
                 return rows;
             };
             let mut details: Vec<(String, String)> = Vec::new();
-            for line in signaling_lines(sig.raw_text.as_deref()) {
+            for line in signaling_lines(tab.session.signaling_text(id)) {
                 details.push(("TEXT".to_owned(), line.to_owned()));
             }
             if let Some(reason) = sig.no_bytes_reason()

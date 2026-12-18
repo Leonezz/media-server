@@ -268,7 +268,9 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 };
                 (
                     format!("{} B · 源字节", sig.byte_range.len()),
-                    sig.raw_text.clone().map(|t| (label, t)),
+                    session
+                        .signaling_text(sig_id)
+                        .map(|t| (label, t.to_owned())),
                 )
             };
             StageDataKind::Signaling {

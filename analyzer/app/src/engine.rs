@@ -663,8 +663,8 @@ impl WorkspaceEngine {
                 self.scroll_to_selection(&mut effects);
             }
             AppCommand::LeavePacket => self.active_tab_mut().leave_packet(),
-            AppCommand::ExpandTransportPacket(id) => {
-                if self.active_tab_mut().expand_transport_packet(id) {
+            AppCommand::ExpandSyntaxNode(id) => {
+                if self.active_tab_mut().expand_syntax_node(id) {
                     self.scroll_to_selection(&mut effects);
                 }
             }

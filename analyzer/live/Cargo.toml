@@ -29,6 +29,7 @@ codec-opus.workspace = true
 wire-codec.workspace = true
 
 [dev-dependencies]
+analyzer-app.workspace = true
 tempfile.workspace = true
 client-utils = { workspace = true, features = ["test-support"] }
 mp4-adapter.workspace = true

@@ -798,7 +798,12 @@ impl AnalysisSession {
 
         // Framed elementary streams already contain the nested codec tree.
         // Start at the complete frame unless the caller selected a sub-unit.
-        let active_slot = if self.format.is_annex_b() || self.format == InputFormat::Ivf {
+        let active_slot = if self.format == InputFormat::Mp4 {
+            slots
+                .iter()
+                .position(|slot| slot.role == LayerRole::Frame)
+                .unwrap_or(0)
+        } else if self.format.is_annex_b() || self.format == InputFormat::Ivf {
             0
         } else {
             slots.len().saturating_sub(1)
@@ -865,7 +870,11 @@ fn default_frame_slot(session: &AnalysisSession, frame: &crate::model::MediaFram
                 outer_range: frame.byte_range.clone(),
                 layer_range: frame.byte_range.clone(),
             },
-            target: packet.map_or(InspectTarget::RawBytes, |p| p.inspect_target),
+            target: if session.format == InputFormat::Mp4 {
+                session.mp4_inspect_target(frame)
+            } else {
+                packet.map_or(InspectTarget::RawBytes, |p| p.inspect_target)
+            },
             payload_kind: PayloadKind::Binary,
             frame_id: Some(frame.id),
             packet_id: packet.map(|p| p.id),

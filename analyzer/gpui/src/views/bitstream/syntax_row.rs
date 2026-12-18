@@ -22,10 +22,10 @@ pub(super) fn render_syntax_row(
     let path = view.tree.node_path(nid);
     let name = node.display_name().into_owned();
     let packet = view.transport_packet(nid);
-    let lazy_packet = !row.has_children && packet.is_some();
+    let lazy_node = !row.has_children && (packet.is_some() || view.expandable_mp4(nid));
     let expanded = if mounted {
         Some(true)
-    } else if lazy_packet {
+    } else if lazy_node {
         Some(false)
     } else if row.has_children {
         Some(!tab.is_path_collapsed(view.target, &path))
@@ -35,8 +35,8 @@ pub(super) fn render_syntax_row(
     let ctx_pinned = tab.watched_fields.iter().any(|w| w == &path);
     let disclosure = if mounted {
         AppCommand::LeavePacket
-    } else if lazy_packet {
-        AppCommand::ExpandTransportPacket(nid)
+    } else if lazy_node {
+        AppCommand::ExpandSyntaxNode(nid)
     } else {
         AppCommand::TogglePathCollapsed {
             target: view.target,
@@ -49,7 +49,12 @@ pub(super) fn render_syntax_row(
     let offset = format!("@{}:{}", node.span.start.byte, node.span.start.bit);
     let is_payload = view.transport_payload() == Some(nid) && row.has_children;
     let value = if is_payload {
-        format!("{} 个 FLV 包", view.transport_packet_nodes().count())
+        let unit = if tab.session.format == analyzer_core::InputFormat::Mp4 {
+            "MP4 box"
+        } else {
+            "FLV 包"
+        };
+        format!("{} 个 {unit}", view.transport_packet_nodes().count())
     } else if let Some((_, false)) = packet {
         "跨分块".to_owned()
     } else if is_scope {

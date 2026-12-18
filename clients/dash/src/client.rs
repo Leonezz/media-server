@@ -167,7 +167,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
             idle_timeout: self.config.read_idle_timeout,
             max_segment_bytes: self.config.max_segment_bytes,
             max_manifest_bytes: self.config.max_manifest_bytes,
-            manifest_accept: "application/dash+xml, */*",
+            manifest: client_utils::tap::ManifestKind::DashMpd,
             segment_accept: "video/mp4, audio/mp4, */*",
         };
         let mut driver = SegmentedDriver::new(config, http_client, self.tap, sink, control_rx)?;

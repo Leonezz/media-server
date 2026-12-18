@@ -253,6 +253,7 @@ impl TimelineModel {
                     InspectTarget::H264Nalu
                     | InspectTarget::AnnexB
                     | InspectTarget::IvfFrame
+                    | InspectTarget::Mp4Sample
                     | InspectTarget::HevcNalu
                     | InspectTarget::Av1Obu
                     | InspectTarget::Vp8Frame
