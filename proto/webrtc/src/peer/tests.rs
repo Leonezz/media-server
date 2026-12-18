@@ -62,6 +62,170 @@ fn active(now: Instant) -> TransportEngine {
     )
 }
 
+fn start_turn(now: Instant) -> (TransportEngine, SocketAddr, StunMessage) {
+    use crate::{ice::ResolvedIceServer, types::IceServerConfig};
+    let server = "127.0.0.1:3478".parse().unwrap();
+    let mut ice = IceAgent::new_relay_only(
+        now,
+        IceAgentConfig {
+            establish_timeout: Duration::from_secs(90),
+            ice_servers: vec![ResolvedIceServer {
+                addr: server,
+                config: IceServerConfig::turn(
+                    "turn:127.0.0.1:3478",
+                    "PRIVATE_NAME",
+                    "PRIVATE_PASSWORD",
+                ),
+            }],
+            ..IceAgentConfig::default()
+        },
+    );
+    ice.add_udp_gather_base(TransportId::UdpV4, "127.0.0.1:5000".parse().unwrap());
+    let mut engine = TransportEngine::new(
+        ice,
+        DtlsSession::new_server(WebRtcCertificate::generate().unwrap().dtls_cert, now).unwrap(),
+        None,
+    );
+    engine
+        .drive(now, TransportInput::Start(&[]), |_| {})
+        .unwrap();
+    let request = StunMessage::decode(&engine.pop_transmit().unwrap().bytes).unwrap();
+    assert_eq!(request.message_method(), turn_formats::methods::ALLOCATE);
+    (engine, server, request)
+}
+
+fn receive_turn(
+    engine: &mut TransportEngine,
+    now: Instant,
+    server: SocketAddr,
+    response: StunMessage,
+) {
+    engine
+        .drive(
+            now,
+            TransportInput::Packet {
+                transport_id: TransportId::UdpV4,
+                src_addr: server,
+                data: &response.encode().unwrap(),
+            },
+            |_| {},
+        )
+        .unwrap();
+}
+
+#[test]
+fn turn_rejection_keeps_the_transaction_and_never_falls_back_to_direct() {
+    use stun_formats::attributes::rfc8489::ErrorCode;
+    use turn_client::errors::{TurnClientError, TurnOperation};
+    use yams_diagnostics::{DiagnosticReport, find_source};
+    let now = Instant::now();
+    let (mut engine, server, request) = start_turn(now);
+    let denied = StunMessage::error_response(&request)
+        .attr(&ErrorCode::with_reason(403, "PRIVATE_RESPONSE"))
+        .unwrap()
+        .finish(Signing::fingerprint())
+        .unwrap();
+    receive_turn(&mut engine, now, server, denied);
+    let (count, error) = engine.pop_ice_failure().unwrap();
+    assert_eq!(count, 1);
+    assert!(matches!(
+        find_source::<TurnClientError>(&error),
+        Some(TurnClientError::Rejected {
+            operation: TurnOperation::Allocate,
+            status: 403
+        })
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "turn.rejected");
+    assert!(report.to_string().contains("status=403"));
+    assert!(!format!("{report} {error:?}").contains("PRIVATE"));
+    assert!(engine.pop_ice_failure().is_none());
+    assert!(!engine.is_closed());
+    assert!(engine.ice().local_candidates().next().is_none());
+    assert!(engine.pop_transmit().is_none());
+}
+
+#[test]
+fn turn_transaction_timeout_precedes_the_independent_ice_deadline() {
+    use turn_client::errors::{TurnClientError, TurnOperation};
+    let (mut engine, _, _) = start_turn(Instant::now());
+    for _ in 0..16 {
+        let deadline = engine.next_timeout().unwrap();
+        engine
+            .drive(deadline, TransportInput::Timeout, |_| {})
+            .unwrap();
+        if let Some((1, error)) = engine.pop_ice_failure() {
+            assert!(matches!(
+                yams_diagnostics::find_source::<TurnClientError>(&error),
+                Some(TurnClientError::Timeout {
+                    operation: TurnOperation::Allocate
+                })
+            ));
+            assert!(!engine.is_closed());
+            let next = engine.next_timeout().unwrap();
+            assert!(next > deadline);
+            engine.drive(next, TransportInput::Timeout, |_| {}).unwrap();
+            assert_eq!(engine.close_reason(), Some(CloseReason::IceTimeout));
+            return;
+        }
+    }
+    panic!("TURN timeout was lost");
+}
+
+#[test]
+fn turn_channel_setup_is_control_and_oversized_media_is_never_queued() {
+    use turn_formats::{attributes::rfc8656::XorRelayedAddress, methods};
+    let now = Instant::now();
+    let (mut engine, server, request) = start_turn(now);
+    let allocated = StunMessage::success_response(&request)
+        .attr(&XorRelayedAddress::new("192.0.2.1:50000".parse().unwrap()))
+        .unwrap()
+        .finish(Signing::fingerprint())
+        .unwrap();
+    receive_turn(&mut engine, now, server, allocated);
+    let peer = "203.0.113.5:5001".parse().unwrap();
+    let route = Some((TransportId::TurnRelay(0), peer));
+    assert!(engine.queue(now, Bytes::from_static(b"media"), true, route));
+    let bind = engine.pop_transmit().unwrap();
+    assert_eq!(
+        StunMessage::decode(&bind.bytes).unwrap().message_method(),
+        methods::CHANNEL_BIND
+    );
+    assert!(!bind.is_media && bind.history.is_none());
+    let payload = engine.pop_transmit().unwrap();
+    assert_eq!(
+        StunMessage::decode(&payload.bytes)
+            .unwrap()
+            .message_method(),
+        methods::SEND
+    );
+    assert!(payload.is_media);
+    assert_eq!(payload.dst, server);
+    let oversized = Bytes::from(vec![0; 65536]);
+    for _ in 0..10 {
+        assert!(!engine.queue(now, oversized.clone(), true, route));
+    }
+    assert!(engine.pop_transmit().is_none());
+    let (count, error) = engine.pop_ice_failure().unwrap();
+    assert_eq!(count, 8);
+    assert!(
+        yams_diagnostics::find_source::<turn_formats::errors::TurnMessageError>(&error).is_some()
+    );
+    assert!(
+        yams_diagnostics::DiagnosticReport::capture(&error)
+            .to_string()
+            .contains("bytes=65536")
+    );
+    assert!(engine.pop_ice_failure().is_none());
+    assert!(!engine.queue(
+        now,
+        Bytes::new(),
+        true,
+        Some((TransportId::TurnRelay(99), peer))
+    ));
+    assert!(engine.pop_ice_failure().is_none());
+}
+
 #[test]
 fn relay_only_never_accepts_a_direct_path_even_across_an_empty_rebind() {
     let now = Instant::now();

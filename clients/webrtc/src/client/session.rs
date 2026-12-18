@@ -27,7 +27,7 @@ use webrtc_proto::{
     },
     transport::WriteError,
 };
-use yams_diagnostics::{Diagnostic, log_failure};
+use yams_diagnostics::{Diagnostic, log_failure, reason};
 
 use super::{
     WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
@@ -348,6 +348,16 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             let exchange = Request::execute(request, client, resource);
             tokio::pin!(exchange);
             loop {
+                while let Some((count, error)) = self.engine.pop_ice_failure() {
+                    log_failure!(
+                        WARN,
+                        "webrtc.ice",
+                        &error,
+                        reason!("webrtc.ice"),
+                        "ICE candidate operation failed",
+                        count = count
+                    );
+                }
                 while let Some(event) = self.engine.pop_event() {
                     match event {
                         WebRtcClientEvent::TrickleLocalCandidate(candidate) => {

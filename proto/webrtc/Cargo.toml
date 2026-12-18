@@ -43,4 +43,5 @@ wire-codec = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+turn-formats = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

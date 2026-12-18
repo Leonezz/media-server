@@ -349,16 +349,17 @@ impl IceAgent {
     ) {
         let bytes = bytes.into();
         if let TransportId::TurnRelay(relay_idx) = transport_id {
-            if let Some((base_tid, turn_srv, wrapped)) =
-                self.wrap_turn_payload(now, relay_idx, dst, &bytes)
-            {
-                for pkt in wrapped {
-                    poll.transmits.push(IceTransmit {
-                        transport_id: base_tid,
-                        dst: turn_srv,
-                        bytes: pkt,
-                    });
+            match self.wrap_turn_payload(now, relay_idx, dst, &bytes) {
+                Ok(Some((base_tid, turn_srv, wrapped))) => {
+                    poll.transmits
+                        .extend(wrapped.into_iter().map(|bytes| IceTransmit {
+                            transport_id: base_tid,
+                            dst: turn_srv,
+                            bytes,
+                        }));
                 }
+                Ok(None) => {}
+                Err(error) => poll.failures.push(error),
             }
         } else {
             poll.transmits.push(IceTransmit {

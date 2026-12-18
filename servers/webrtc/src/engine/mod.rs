@@ -214,6 +214,10 @@ impl WebRtcPeerEngine {
         self.mux_engine.on_outgoing_rtp(packet, now);
     }
 
+    pub fn pop_ice_failure(&mut self) -> Option<(u64, webrtc_proto::ice::IceFailure)> {
+        self.transport.pop_ice_failure()
+    }
+
     pub fn pop_transmit(&mut self) -> Option<PeerTransmit> {
         self.transport.pop_transmit()
     }

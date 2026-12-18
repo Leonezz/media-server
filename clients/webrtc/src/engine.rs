@@ -199,6 +199,10 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         self.mux_engine.on_outgoing_rtp(packet, now);
     }
 
+    pub fn pop_ice_failure(&mut self) -> Option<(u64, webrtc_proto::ice::IceFailure)> {
+        self.transport.pop_ice_failure()
+    }
+
     pub fn pop_transmit(&mut self) -> Option<ClientTransmit> {
         self.transport.pop_transmit()
     }

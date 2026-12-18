@@ -539,6 +539,17 @@ impl WebRtcSession {
     }
 
     fn drain_engine(&mut self, outbound: &mut WriteQueue) -> Result<(), SessionFailure> {
+        while let Some((count, error)) = self.engine.pop_ice_failure() {
+            log_failure!(
+                WARN,
+                "webrtc.ice",
+                &error,
+                reason!("webrtc.ice"),
+                "ICE candidate operation failed",
+                session_id = self.session_id.as_str(),
+                count = count
+            );
+        }
         while let Some(ev) = self.engine.pop_event() {
             match ev {
                 WebRtcPeerEvent::IngressMediaFrame(frame) => {

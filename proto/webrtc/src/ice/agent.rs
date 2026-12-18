@@ -79,10 +79,16 @@ impl IceState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IceCredentials {
     pub ufrag: String,
     pub pwd: String,
+}
+
+impl std::fmt::Debug for IceCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceCredentials").finish_non_exhaustive()
+    }
 }
 
 impl IceCredentials {
@@ -130,8 +136,24 @@ pub enum IceEvent {
     ConsentExpired,
 }
 
+/// An individual candidate or relay can fail while other routes remain usable.
+#[yams_diagnostics::with_context]
+#[derive(Debug, thiserror::Error)]
+pub enum IceFailure {
+    #[context]
+    #[error("ICE candidate gathering failed")]
+    Gather,
+    #[context]
+    #[error("TURN transaction failed")]
+    Transaction,
+    #[context]
+    #[error("TURN payload encoding failed")]
+    Relay,
+}
+
 #[derive(Debug, Default)]
 pub struct IcePoll {
+    pub failures: Vec<IceFailure>,
     pub transmits: Vec<IceTransmit>,
     pub events: Vec<IceEvent>,
 }
