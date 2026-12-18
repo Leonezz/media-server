@@ -22,10 +22,7 @@ use codec_opus::{head::OpusHead, packet::OpusPacket};
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::superframe::Vp9Superframe;
 use dash_formats::mpd::Mpd;
-use flv_formats::{
-    header::FLVHeader,
-    tag::{FLVTag, flv_tag_body::FLVTagBody},
-};
+use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
 use mp4_formats::mp4_box::Mp4Box;
 use rtp_formats::{
@@ -50,10 +47,10 @@ use crate::{
     index::parameters::VideoParameters,
     ingest::flv::{FlvConfig, classify_audio_header, classify_video_header},
     lineage::{ByteBacking, LineageNode, PayloadKind},
-    model::{AnalysisSession, InspectTarget, LineageLayer},
+    model::{AnalysisSession, InspectTarget},
 };
 
-/// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageLayer`].
+/// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageNode`].
 #[derive(Debug, Clone)]
 pub struct InspectView {
     pub target: InspectTarget,
@@ -80,19 +77,6 @@ pub fn inspect_lineage_node(
         node.backing.clone(),
         node.frame_id,
     )
-}
-
-/// Inspect a specific [`LineageLayer`] on demand, returning the exact byte slice, populated
-/// [`SyntaxTree`], EBSP `0x03` escape offsets, and any partial parse diagnostic.
-pub fn inspect_layer(
-    session: &AnalysisSession,
-    layer: &LineageLayer,
-) -> AnalyzerResult<InspectView> {
-    let backing = ByteBacking::StreamSlice {
-        outer_range: layer.byte_range.clone(),
-        layer_range: layer.byte_range.clone(),
-    };
-    inspect_target_bytes(session, layer.target, &layer.label, backing, None)
 }
 
 fn inspect_target_bytes(
@@ -122,7 +106,10 @@ fn inspect_target_bytes(
         _ => &VideoParameters::Missing,
     };
     let (raw_bytes, tree, error_message) = match target {
-        InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
+        InspectTarget::FlvHeader => {
+            from_report(&slice, framing::FileHeader::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::FlvPreviousTagSize => framing::previous_size(session, &backing, &slice),
         InspectTarget::FlvTag => {
             let context = match &backing {
                 ByteBacking::StreamSlice { layer_range, .. } => {
@@ -212,7 +199,7 @@ fn inspect_target_bytes(
                 let tree = transcript_tree(&slice);
                 (slice, tree, None)
             }
-            _ => (slice, SyntaxTree::default(), None),
+            _ => from_report(&slice, framing::Raw::inspect_bytes(slice.clone())),
         },
     };
 
@@ -520,45 +507,31 @@ mod tests {
             Vec::new(),
         );
 
-        let bmff_view = inspect_layer(
-            &session,
-            &LineageLayer {
-                label: "ftyp".into(),
-                badge: "BMFF".into(),
-                byte_range: ftyp_range,
-                target: InspectTarget::IsobmffBox,
-            },
-        )
-        .unwrap();
+        let inspect = |target, label, layer_range: std::ops::Range<usize>| {
+            inspect_target_bytes(
+                &session,
+                target,
+                label,
+                ByteBacking::StreamSlice {
+                    outer_range: layer_range.clone(),
+                    layer_range,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let bmff_view = inspect(InspectTarget::IsobmffBox, "ftyp", ftyp_range);
         assert_eq!(bmff_view.error_message, None);
         assert_eq!(bmff_view.payload_kind, PayloadKind::Binary);
         assert!(bmff_view.tree.nodes.len() > 3);
         assert!(bmff_view.tree.find_by_path("major_brand").is_some());
 
-        let hls_view = inspect_layer(
-            &session,
-            &LineageLayer {
-                label: "index.m3u8".into(),
-                badge: "HLS".into(),
-                byte_range: hls_range,
-                target: InspectTarget::HlsPlaylist,
-            },
-        )
-        .unwrap();
+        let hls_view = inspect(InspectTarget::HlsPlaylist, "index.m3u8", hls_range);
         assert_eq!(hls_view.error_message, None);
         assert_eq!(hls_view.payload_kind, PayloadKind::TextUtf8);
         assert!(hls_view.tree.nodes.len() > 3);
 
-        let mpd_view = inspect_layer(
-            &session,
-            &LineageLayer {
-                label: "manifest.mpd".into(),
-                badge: "DASH".into(),
-                byte_range: mpd_range,
-                target: InspectTarget::DashMpd,
-            },
-        )
-        .unwrap();
+        let mpd_view = inspect(InspectTarget::DashMpd, "manifest.mpd", mpd_range);
         assert_eq!(mpd_view.error_message, None);
         assert_eq!(mpd_view.payload_kind, PayloadKind::TextUtf8);
         assert!(mpd_view.tree.nodes.len() > 3);

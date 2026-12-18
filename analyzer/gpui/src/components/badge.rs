@@ -3,7 +3,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
-use crate::theme::colors;
+use crate::design::colors;
 
 /// Reusable compact status/category pill for frames, diagnostics, formats, and live state.
 #[derive(IntoElement)]
@@ -44,47 +44,32 @@ impl StatusBadge {
         self
     }
 
-    pub fn accent(mut self) -> Self {
-        self.bg = colors::accent_blue();
-        self.fg = colors::text_primary();
+    pub fn tint(mut self, color: Hsla) -> Self {
+        self.fg = color;
+        self.bg = color.opacity(0.13);
         self
     }
 
-    #[allow(dead_code)]
-    pub fn keyframe(mut self) -> Self {
-        self.bg = colors::keyframe_indigo();
-        self.fg = colors::text_primary();
-        self
+    pub fn accent(self) -> Self {
+        self.tint(colors::accent())
     }
-
-    pub fn audio(mut self) -> Self {
-        self.bg = colors::audio_emerald();
-        self.fg = colors::text_primary();
-        self
+    pub fn keyframe(self) -> Self {
+        self.tint(colors::keyframe())
     }
-
-    pub fn config(mut self) -> Self {
-        self.bg = colors::config_cyan();
-        self.fg = colors::bg_canvas();
-        self
+    pub fn audio(self) -> Self {
+        self.tint(colors::audio())
     }
-
-    pub fn warn(mut self) -> Self {
-        self.bg = colors::warn_amber();
-        self.fg = colors::bg_canvas();
-        self
+    pub fn config(self) -> Self {
+        self.tint(colors::config())
     }
-
-    pub fn danger(mut self) -> Self {
-        self.bg = colors::error_crimson();
-        self.fg = colors::text_primary();
-        self
+    pub fn warn(self) -> Self {
+        self.tint(colors::warning())
     }
-
-    pub fn muted(mut self) -> Self {
-        self.bg = colors::delta_slate();
-        self.fg = colors::text_primary();
-        self
+    pub fn danger(self) -> Self {
+        self.tint(colors::danger())
+    }
+    pub fn muted(self) -> Self {
+        self.tint(colors::text_secondary())
     }
 
     pub fn live(mut self, border_color: Hsla) -> Self {
@@ -103,7 +88,9 @@ impl RenderOnce for StatusBadge {
             .py(px(1.))
             .rounded_sm()
             .bg(self.bg)
-            .text_xs()
+            .text_size(crate::design::metrics().small)
+            .whitespace_nowrap()
+            .flex_none()
             .text_color(self.fg)
             .when_some(self.fixed_w, |el, width| {
                 el.w(width)

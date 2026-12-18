@@ -78,6 +78,14 @@ impl ScanState {
         Some(stop)
     }
 
+    pub(super) fn clear_source(&mut self) {
+        if matches!(self, Self::Running(_)) {
+            self.stop(true);
+        } else {
+            *self = Self::Idle;
+        }
+    }
+
     fn stop(&mut self, discard: bool) {
         if let Self::Running(job) = self {
             // Wait for worker acknowledgement before accepting another scan.
@@ -159,11 +167,13 @@ impl EngineStore {
                 })
                 .await;
             let _ = this.update(cx, |store, cx| {
-                store.scan.finish(
-                    store.engine.active_tab(),
-                    store.engine.secondary_tab().is_some(),
-                    result,
-                );
+                if let Some(tab) = store.engine.try_active_tab() {
+                    store
+                        .scan
+                        .finish(tab, store.engine.secondary_tab().is_some(), result);
+                } else {
+                    store.scan = ScanState::Idle;
+                }
                 cx.notify();
             });
         })

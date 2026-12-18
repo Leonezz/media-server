@@ -210,7 +210,8 @@ pub struct DecodedAudioChunk {
     pub samples: Vec<f32>,
 }
 
-/// Measurements for a single access unit. The UI never needs to scan the PCM.
+/// Measurements and addressable samples for one decoded access unit.
+/// Windowed playback and the stream overview have independent budgets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioAnalysis {
     pub sample_rate: u32,
@@ -223,8 +224,9 @@ pub struct ChannelAnalysis {
     /// Absolute sample peak and RMS, both linear relative to full scale.
     pub peak: f32,
     pub rms: f32,
-    /// Signed min/max pairs over consecutive sample intervals.
-    pub waveform: Vec<(f32, f32)>,
+    /// Unrounded, signed PCM in channel order. Only the selected frames keep
+    /// these samples. A display envelope cannot identify an individual value.
+    pub samples: std::sync::Arc<[f32]>,
     pub spectrum: crate::Spectrum,
 }
 
@@ -232,32 +234,24 @@ impl DecodedAudioChunk {
     pub fn analysis(&self) -> AudioAnalysis {
         let stride = usize::from(self.channels);
         let frames = self.samples.len().checked_div(stride).unwrap_or(0);
-        let bins = frames.min(512);
         let mut fft = crate::spectrum::SpectrumAnalyzer::new(frames);
         let channels = (0..stride)
             .map(|channel| {
                 let mut peak = 0.0_f32;
                 let mut power = 0.0_f64;
-                let waveform = (0..bins)
-                    .map(|i| {
-                        let mut min = f32::INFINITY;
-                        let mut max = f32::NEG_INFINITY;
-                        // Fractional boundaries keep the last samples of uneven windows.
-                        for n in i * frames / bins..(i + 1) * frames / bins {
-                            let sample = self.samples[n * stride + channel];
-                            peak = peak.max(sample.abs());
-                            power += f64::from(sample).powi(2);
-                            min = min.min(sample);
-                            max = max.max(sample);
-                        }
-                        (min, max)
+                let samples = (0..frames)
+                    .map(|n| {
+                        let sample = self.samples[n * stride + channel];
+                        peak = peak.max(sample.abs());
+                        power += f64::from(sample).powi(2);
+                        sample
                     })
                     .collect();
                 let rms = (power / frames.max(1) as f64).sqrt() as f32;
                 ChannelAnalysis {
                     peak,
                     rms,
-                    waveform,
+                    samples,
                     spectrum: fft.measure(self, channel),
                 }
             })

@@ -1,13 +1,17 @@
-use std::fmt::Write;
+mod plan;
+pub(crate) use plan::ExportIndex;
+pub use plan::ExportPlan;
+use plan::Layout;
+use std::{fmt::Write, io::Write as _};
 
 use serde::Serialize;
-use tokio_util::bytes::{BufMut, Bytes, BytesMut};
+use tokio_util::bytes::Bytes;
 
 use crate::{
     SessionOrigin,
     detect::InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
-    model::{AnalysisSession, FrameKind, SubUnitKind},
+    model::{AnalysisSession, FrameKind},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,193 +42,95 @@ pub struct ExportRange {
     pub snap_to_gop_idr: bool,
 }
 
-/// Extract a playable media slice covering `[start_frame..=end_frame]`.
-///
-/// When `snap_to_gop_idr` is enabled, rewinds `start_frame` to the nearest preceding clean
-/// [`FrameKind::VideoKey`] and automatically prepends required [`FrameKind::Config`] headers.
+/// Materialize a clip in memory. File destinations use write_sample instead.
 pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> AnalyzerResult<Bytes> {
-    if session.export_capability() == ExportCapability::Unavailable {
-        return Err(AnalyzerError::UnsupportedFormat(format!(
-            "no exportable container for {:?} ({})",
-            session.origin,
-            session.format.short_label()
-        )));
-    }
-    if session.frames.is_empty() {
-        return Err(AnalyzerError::InvalidRange(
-            "session contains no frames".to_owned(),
-        ));
-    }
-    if range.start_frame > range.end_frame || range.end_frame >= session.frames.len() {
-        return Err(AnalyzerError::InvalidRange(format!(
-            "frame range {}..={} out of bounds (total {})",
-            range.start_frame,
-            range.end_frame,
-            session.frames.len()
-        )));
-    }
+    let plan = session.export_plan(range)?;
+    let mut out = Vec::with_capacity(plan.total_bytes);
+    emit(session, &plan, &mut out)?;
+    Ok(out.into())
+}
 
-    let snapped_start = if range.snap_to_gop_idr {
-        session.export_start_frame(range.start_frame)
-    } else {
-        range.start_frame
+pub fn write_sample(
+    session: &AnalysisSession,
+    range: ExportRange,
+    path: &std::path::Path,
+    inputs: &[std::path::PathBuf],
+) -> AnalyzerResult<usize> {
+    let plan = session.export_plan(range)?;
+    write_atomic(path, inputs, |output| {
+        let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
+        emit(session, &plan, &mut buffered)?;
+        buffered.flush()?;
+        Ok(())
+    })?;
+    Ok(plan.total_bytes)
+}
+
+fn emit(
+    session: &AnalysisSession,
+    plan: &ExportPlan,
+    output: &mut impl std::io::Write,
+) -> AnalyzerResult<()> {
+    let source = &session.source;
+    let start = plan.output.start_frame;
+    let end = plan.output.end_frame;
+    let media = session.frames.range(start..=end);
+    let raw = |output: &mut dyn std::io::Write, frame: &crate::MediaFrame| -> AnalyzerResult<()> {
+        output.write_all(&source.slice_bytes(frame.byte_range.clone())?)?;
+        Ok(())
     };
-
-    let mut out = BytesMut::new();
-
-    match session.format {
-        InputFormat::Flv => {
-            let raw = session.source.slice_bytes(0..9)?;
-            let header = session
-                .container_header_range
-                .as_ref()
-                .filter(|r| {
-                    r.start == 0 && r.end >= 9 && r.end <= session.source.len().saturating_sub(4)
-                })
-                .filter(|r| {
-                    raw.starts_with(b"FLV")
-                        && u32::from_be_bytes(raw[5..9].try_into().unwrap()) as usize == r.end
-                })
-                .ok_or_else(|| {
-                    AnalyzerError::InvalidRange("invalid FLV header or data offset".to_owned())
-                })?;
-            out.extend_from_slice(&session.source.slice_bytes(header.clone())?);
-            out.put_u32(0);
-            // Only the latest applicable sequence header for each track is needed.
-            let mut configs: Vec<_> = session
-                .tracks
+    match &plan.layout {
+        Layout::Flv { header, configs } => {
+            output.write_all(&source.slice_bytes(0..*header)?)?;
+            output.write_all(&[0; 4])?;
+            for frame in configs
                 .iter()
-                .filter_map(|track| {
-                    let ids = session.track_configs(track.id);
-                    let at = ids.partition_point(|id| (id.0 as usize) < snapped_start);
-                    session.frame(*ids.get(at.checked_sub(1)?)?)
-                })
-                .collect();
-            configs.sort_by_key(|f| f.index);
-            for frame in configs {
-                append_flv_tag_with_prev_size(
-                    &mut out,
-                    &session.source.slice_bytes(frame.byte_range.clone())?,
-                )?;
-            }
-            for frame in session.frames.range(snapped_start..=range.end_frame) {
-                append_flv_tag_with_prev_size(
-                    &mut out,
-                    &session.source.slice_bytes(frame.byte_range.clone())?,
-                )?;
+                .map(|id| &session.frames[id.0 as usize])
+                .chain(media)
+            {
+                let bytes = source.slice_bytes(frame.byte_range.clone())?;
+                if !plan::valid_tag(&bytes, bytes.len()) {
+                    return Err(AnalyzerError::InvalidRange(
+                        "truncated or invalid FLV tag".into(),
+                    ));
+                }
+                output.write_all(&bytes)?;
+                output.write_all(&(bytes.len() as u32).to_be_bytes())?;
             }
         }
-        InputFormat::AnnexBH264 | InputFormat::AnnexBHevc | InputFormat::Av1Obu => {
-            let start_frame = if session.format.is_annex_b() {
-                annex_b_prefix_start(session, snapped_start)
-            } else {
-                snapped_start
-            };
-            for frame in session.frames.range(..start_frame) {
-                if frame.kind == FrameKind::Config {
-                    out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
+        Layout::Ivf { header, count } => {
+            output.write_all(source.slice(0..24)?)?;
+            output.write_all(&count.to_le_bytes())?;
+            output.write_all(source.slice(28..*header)?)?;
+            for frame in media {
+                raw(output, frame)?;
+            }
+        }
+        Layout::AnnexB { prefix, span } => {
+            for frame in session
+                .frames
+                .range(..*prefix)
+                .filter(|frame| frame.kind == FrameKind::Config)
+            {
+                raw(output, frame)?;
+            }
+            output.write_all(source.slice(span.clone())?)?;
+        }
+        Layout::Raw => {
+            if plan.config_count > 0 {
+                for frame in session
+                    .frames
+                    .range(..start)
+                    .filter(|frame| frame.kind == FrameKind::Config)
+                {
+                    raw(output, frame)?;
                 }
             }
-            if session.format.is_annex_b() {
-                // The selected access units occupy one contiguous source
-                // span. Preserve empty start codes between pictures and at
-                // the file edges, even though they have no media frame.
-                let start = if start_frame == 0 {
-                    0
-                } else {
-                    session.frames[start_frame].byte_range.start
-                };
-                let end = if range.end_frame + 1 == session.frames.len() {
-                    session.source.len()
-                } else {
-                    session.frames[range.end_frame].byte_range.end
-                };
-                out.extend_from_slice(session.source.slice(start..end)?);
-            } else {
-                for frame in session.frames.range(snapped_start..=range.end_frame) {
-                    out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
-                }
+            for frame in media {
+                raw(output, frame)?;
             }
-        }
-        InputFormat::Ivf => {
-            let raw = session.source.as_slice();
-            if raw.len() < 32 {
-                return Err(AnalyzerError::InvalidRange(
-                    "IVF source missing 32-byte header".to_owned(),
-                ));
-            }
-            let header_end = session
-                .container_header_range
-                .as_ref()
-                .map_or(32, |r| r.end.max(32));
-            out.extend_from_slice(session.source.slice(0..header_end)?);
-            let count = (range.end_frame - snapped_start + 1) as u32;
-            out[24..28].copy_from_slice(&count.to_le_bytes());
-            for frame in session.frames.range(snapped_start..=range.end_frame) {
-                out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
-            }
-        }
-        InputFormat::AacAdts => {
-            for frame in session.frames.range(range.start_frame..=range.end_frame) {
-                out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
-            }
-        }
-        other => {
-            return Err(AnalyzerError::UnsupportedFormat(format!(
-                "export not implemented for {}",
-                other.short_label()
-            )));
         }
     }
-
-    Ok(out.freeze())
-}
-
-// An AUD or prefix SEI separated from its picture by parameter sets has its
-// own index entry. Preserve that prefix in wire order without collecting
-// delimiters from older pictures along with the configuration history.
-fn annex_b_prefix_start(session: &AnalysisSession, mut start: usize) -> usize {
-    if !matches!(
-        session.frames[start].kind,
-        FrameKind::VideoKey | FrameKind::VideoDelta
-    ) {
-        return start;
-    }
-    while start > 0 && session.frames[start - 1].kind == FrameKind::Config {
-        start -= 1;
-        if start == 0 {
-            break;
-        }
-        let prev = &session.frames[start - 1];
-        if prev.kind != FrameKind::Script {
-            continue;
-        }
-        let Some(unit) = prev.sub_units.first().and_then(|id| session.sub_unit(*id)) else {
-            break;
-        };
-        match unit.kind {
-            SubUnitKind::H264Nalu { nal_type: 9 } | SubUnitKind::HevcNalu { nal_type: 35 } => {
-                start -= 1;
-                break;
-            }
-            SubUnitKind::H264Nalu { nal_type: 6 } | SubUnitKind::HevcNalu { nal_type: 39 } => {
-                start -= 1;
-            }
-            _ => break,
-        }
-    }
-    start
-}
-
-fn append_flv_tag_with_prev_size(out: &mut BytesMut, tag: &[u8]) -> AnalyzerResult<()> {
-    if tag.len() < 11 || tag.len() != 11 + u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as usize
-    {
-        return Err(AnalyzerError::InvalidRange(
-            "truncated or invalid FLV tag".to_owned(),
-        ));
-    }
-    out.extend_from_slice(tag);
-    out.put_u32(tag.len() as u32);
     Ok(())
 }
 
@@ -306,7 +212,15 @@ pub fn write_export(
     data: &[u8],
     inputs: &[std::path::PathBuf],
 ) -> AnalyzerResult<()> {
-    use std::io::{self, Write};
+    write_atomic(path, inputs, |output| Ok(output.write_all(data)?))
+}
+
+fn write_atomic(
+    path: &std::path::Path,
+    inputs: &[std::path::PathBuf],
+    write: impl FnOnce(&mut std::fs::File) -> AnalyzerResult<()>,
+) -> AnalyzerResult<()> {
+    use std::io;
 
     if path.try_exists()? {
         for input in inputs {
@@ -324,7 +238,7 @@ pub fn write_export(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut output = tempfile::NamedTempFile::new_in(dir)?;
-    output.write_all(data)?;
+    write(output.as_file_mut())?;
     output.persist(path).map_err(|err| err.error)?;
     Ok(())
 }

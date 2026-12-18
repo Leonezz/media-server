@@ -25,6 +25,38 @@ fn wire_round_trip(state: &mut FlvDemuxState, frame: &MediaFrame) -> MediaFrame 
 }
 
 #[test]
+fn negative_composition_time_survives_avc_and_hevc_remux() {
+    // Both wire headers carry 0xfffff4, an SI24 offset of -12 ms.
+    for body in [
+        b"\x27\x01\xff\xff\xf4\0\0\0\x02\x41\x80".as_slice(),
+        b"\xa1hvc1\xff\xff\xf4\0\0\0\x03\x02\x01\x80",
+    ] {
+        let mut state = FlvDemuxState::default();
+        let body = Bytes::from_static(body);
+        assert!(
+            state
+                .demux_body(FLVTagType::Video, 5, body.clone())
+                .is_err()
+        );
+        let frames = state.demux_body(FLVTagType::Video, 33, body).unwrap();
+        let [frame @ MediaFrame::Video { frame_info, .. }] = frames.as_slice() else {
+            panic!("expected one video frame");
+        };
+        assert_eq!(frame_info.timestamp.dts_ms(), 33);
+        assert_eq!(frame_info.timestamp.pts_ms(), 21);
+        let remuxed = wire_round_trip(&mut state, frame);
+        assert_eq!(
+            remuxed.get_decode_timestamp_ns(),
+            frame.get_decode_timestamp_ns()
+        );
+        assert_eq!(
+            remuxed.get_presentation_timestamp_ns(),
+            frame.get_presentation_timestamp_ns()
+        );
+    }
+}
+
+#[test]
 fn nonzero_avc_tracks_keep_independent_nalu_lengths() {
     let mut state = FlvDemuxState::default();
     // OneTrack sequence headers declare 1- and 2-byte NAL lengths respectively.

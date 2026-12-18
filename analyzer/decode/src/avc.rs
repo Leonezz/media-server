@@ -3,21 +3,21 @@
 mod blocks;
 mod deblock;
 mod inputs;
+mod output;
 mod reconstruct;
 mod trace;
 
+use crate::{DecodedVideoFrame, MAX_ANALYSIS_RECORDS, video::DecodePurpose};
 use analyzer_core::{
     AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame,
     PictureDetails, SourceId, SubUnitKind, TrackId, ingest::pcap::h264_units,
 };
-use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
-use openh264::{
-    decoder::{DecodedYUV, Decoder},
-    formats::YUVSource,
-};
-
-use crate::DecodedVideoFrame;
 pub use blocks::{AvcBlock, AvcBlockMap};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    nalu_type::NALUType,
+    slice::{AvcParameterSets, SliceHeader},
+};
 use reconstruct::{AccessUnit, Preview, Reconstructor};
 
 #[derive(Default)]
@@ -38,7 +38,10 @@ struct Probe {
 }
 
 struct Replay {
-    decoder: Decoder,
+    output: output::OutputQueue,
+    // Captures index RTP packets, not the individual NALs. Retain parameter
+    // sets across reassembled access units in this track's replay.
+    rtp_parameters: Option<AvcParameterSets>,
     source: SourceId,
     revision: u64,
     track: TrackId,
@@ -84,17 +87,12 @@ impl AvcDecoder {
         }
         // The inspector compares every reconstructed sample with the displayed
         // OpenH264 image. Neither the preview nor the DPB is copied here.
-        let preview = Preview {
-            width: expected.width,
-            height: expected.height,
-            planes: [&expected.y_plane, &expected.u_plane, &expected.v_plane],
-            strides: [w, w.div_ceil(2), w.div_ceil(2)],
-        };
+        let preview = frame_preview(expected);
         let map = inspect_picture(
             &mut probe.inspector,
             session,
             target.id,
-            Some(preview),
+            preview,
             true,
             Some(capture),
             &mut cancelled,
@@ -110,7 +108,7 @@ impl AvcDecoder {
         &mut self,
         session: &AnalysisSession,
         target: &MediaFrame,
-        inspect_blocks: bool,
+        purpose: DecodePurpose,
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
@@ -119,47 +117,219 @@ impl AvcDecoder {
         let key = session
             .nearest_keyframe_before(target.id)
             .ok_or("Missing preceding AVC keyframe (IDR)")?;
+        let inspect_blocks = purpose != DecodePurpose::Thumbnail;
+        let track = session.track_frames(target.track_id);
+        let start = track.partition_point(|&id| id < key);
+        let bounded = purpose == DecodePurpose::Analysis;
+        let end = if bounded {
+            start.saturating_add(MAX_ANALYSIS_RECORDS).min(track.len())
+        } else {
+            track.len()
+        };
         // Take the entire prediction state. On cancellation or failure, a
         // partially advanced decoder must never be reused by the next seek.
-        let previous = self.replay.take().filter(|r| {
+        let mut previous = self.replay.take().filter(|r| {
             r.source == session.source_id
                 && r.track == target.track_id
                 && r.key == key
                 && (r.revision == session.revision || session.extends_revision(r.revision))
+                && r.output.next_input <= end
                 && r.inspection.is_some() == inspect_blocks
                 && r.last.is_some_and(|last| last < target.id)
         });
-        let mut replay = match previous {
-            Some(replay) => replay,
-            None => Box::new(Replay {
-                decoder: Decoder::new().map_err(|e| format!("Cannot initialize OpenH264: {e}"))?,
-                source: session.source_id,
-                revision: session.revision,
-                track: target.track_id,
-                key,
-                last: None,
-                inspection: inspect_blocks.then(|| Ok(Reconstructor::default())),
-            }),
-        };
-        let ids = session.track_frames(target.track_id);
-        let cold = replay.last.is_none();
-        let begin = ids.partition_point(|&id| replay.last.map_or(id < key, |last| id <= last));
-        for &id in ids.range(begin..).take_while(|&&id| id <= target.id) {
+        let mut read_ahead_end = end;
+        if bounded {
+            let to = track.partition_point(|&id| id <= target.id);
+            if to > end {
+                return Err("AVC analysis replay limit exceeded".into());
+            }
+            // A malformed future picture can require one retry through the
+            // target. Reserve that cold replay within the same work budget.
+            let next = previous.as_ref().map_or(start, |r| r.output.next_input);
+            let retry_cost = to - start;
+            read_ahead_end = end.min(next.saturating_add(MAX_ANALYSIS_RECORDS - retry_cost));
+        }
+        'attempt: loop {
+            let mut replay = match previous.take() {
+                Some(replay) => replay,
+                None => Box::new(Replay {
+                    output: output::OutputQueue::new(start)?,
+                    rtp_parameters: matches!(
+                        session.format,
+                        InputFormat::Pcap | InputFormat::PcapNg
+                    )
+                    .then(AvcParameterSets::default),
+                    source: session.source_id,
+                    revision: session.revision,
+                    track: target.track_id,
+                    key,
+                    last: None,
+                    inspection: inspect_blocks.then(|| Ok(Reconstructor::default())),
+                }),
+            };
+            let cold = replay.last.is_none();
+            loop {
+                let mut request = ReadRequest {
+                    session,
+                    target,
+                    read_ahead_end,
+                    reading_ahead: false,
+                    blocked,
+                    cold,
+                };
+                let (id, mut preview) = match replay.next_picture(&mut request, &mut cancelled) {
+                    Ok(output) => output,
+                    // A later malformed picture must not invalidate an earlier one.
+                    // Retry without reading beyond the target, then discard the drained decoder.
+                    Err(_) if request.reading_ahead && !cancelled() => {
+                        read_ahead_end = 0;
+                        continue 'attempt;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let selected = id == target.id;
+                if id > target.id {
+                    return Err(format!("Missing AVC picture at frame #{}", target.id.0));
+                }
+                let mut interrupted = false;
+                let mut stop = || {
+                    interrupted = cancelled();
+                    interrupted
+                };
+                if let Some(Ok(inspector)) = replay.inspection.as_mut() {
+                    let result = inspect_picture(
+                        inspector,
+                        session,
+                        id,
+                        frame_preview(&preview),
+                        selected,
+                        capture.as_deref_mut().filter(|_| selected),
+                        &mut stop,
+                    );
+                    match result {
+                        Ok(Some(map)) => {
+                            preview.blocks = Some(crate::VideoBlockMap::Avc(map).into())
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            if session
+                                .picture_references(id)
+                                .is_none_or(|p| p.is_reference)
+                            {
+                                replay.inspection = Some(Err(reason.clone()));
+                            }
+                            preview.block_error = Some(reason);
+                        }
+                    }
+                } else if let Some(Err(error)) = &replay.inspection {
+                    preview.block_error = Some(error.clone());
+                }
+                if interrupted {
+                    return Err("AVC seek cancelled".into());
+                }
+                if !selected {
+                    continue;
+                }
+                if capture.is_some() {
+                    if let Some(Ok(inspector)) = replay.inspection.take() {
+                        self.probe = Some(Box::new(Probe {
+                            source: session.source_id,
+                            revision: session.revision,
+                            track: target.track_id,
+                            key,
+                            frame: id,
+                            inspector,
+                        }));
+                    }
+                } else if !target.is_corrupted && !replay.output.draining {
+                    replay.last = Some(id);
+                    replay.revision = session.revision;
+                    self.replay = Some(replay);
+                }
+                return Ok(preview);
+            }
+        }
+    }
+}
+
+fn frame_preview(image: &DecodedVideoFrame) -> Preview<'_> {
+    let w = image.width as usize;
+    Preview {
+        width: image.width,
+        height: image.height,
+        planes: [&image.y_plane, &image.u_plane, &image.v_plane],
+        strides: [w, w.div_ceil(2), w.div_ceil(2)],
+    }
+}
+
+struct ReadRequest<'a> {
+    session: &'a AnalysisSession,
+    target: &'a MediaFrame,
+    read_ahead_end: usize,
+    reading_ahead: bool,
+    blocked: &'a mut Option<FrameId>,
+    cold: bool,
+}
+
+impl Replay {
+    /// Feed decode order until the oldest required picture is available.
+    /// Preserve later outputs for forward stepping. Never read ahead across
+    /// a keyframe, changed configuration, damaged record, or track boundary.
+    fn next_picture(
+        &mut self,
+        request: &mut ReadRequest<'_>,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(FrameId, DecodedVideoFrame), String> {
+        let session = request.session;
+        let target = request.target;
+        let ids = session.track_frames(self.track);
+        loop {
+            // A single input can unblock several outputs. Poll even when
+            // popping buffered pictures or draining after the last input.
             if cancelled() {
+                request.reading_ahead = false;
                 return Err("AVC seek cancelled".into());
             }
-            let frame = session.frame(id).ok_or("Missing AVC access unit")?;
+            if let Some(output) = self.output.pop() {
+                return Ok(output);
+            }
+            let next = ids
+                .get(self.output.next_input)
+                .copied()
+                .and_then(|id| session.frame(id));
+            let next = next.filter(|frame| {
+                !self.output.draining
+                    && (frame.id <= target.id
+                        || (self.output.next_input < request.read_ahead_end
+                            && !target.is_corrupted
+                            && frame.kind == FrameKind::VideoDelta
+                            && frame.codec == CodecKind::H264
+                            && !frame.is_corrupted))
+            });
+            let keep = |id: FrameId| {
+                id >= target.id
+                    || (matches!(&self.inspection, Some(Ok(_)))
+                        && session
+                            .picture_references(id)
+                            .is_none_or(|p| p.is_reference))
+            };
+            let Some(frame) = next else {
+                self.output.advance(session, target.id, None, keep, |e| e)?;
+                continue;
+            };
+            let id = frame.id;
+            request.reading_ahead = id > target.id;
+            self.output.next_input += 1;
             if frame.kind == FrameKind::Signaling {
                 continue;
             }
-            let selected = id == target.id;
             let mut permanent = |reason: String| {
-                if cold && !selected {
-                    *blocked = Some(id);
+                if request.cold && id < target.id {
+                    *request.blocked = Some(id);
                 }
                 reason
             };
-            if !selected && frame.is_corrupted {
+            if id != target.id && frame.is_corrupted {
                 if frame.kind == FrameKind::Config {
                     return Err(permanent(format!(
                         "Damaged AVC configuration at frame #{}",
@@ -174,151 +344,35 @@ impl AvcDecoder {
                     id.0
                 )));
             }
-            // Use every active ID at the first slice, including in-band changes
-            // after avcC. RTP captures carry their own reassembled NALs instead.
-            let mut bytes = if id == key
-                && !matches!(session.format, InputFormat::Pcap | InputFormat::PcapNg)
-            {
+            // Include in-band parameter changes at the first slice. RTP
+            // captures carry their own reassembled NALs instead.
+            let mut bytes = if id == self.key && self.rtp_parameters.is_none() {
                 session
-                    .avc_decoder_parameters(key)
+                    .avc_decoder_parameters(self.key)
                     .ok_or_else(|| permanent("Missing AVC SPS or PPS at keyframe".into()))?
                     .annex_b()
             } else {
                 Vec::new()
             };
             let has_picture =
-                append_access_unit(session, frame, &mut bytes).map_err(&mut permanent)?;
-            if bytes.is_empty() {
-                continue;
+                append_access_unit(session, frame, &mut bytes, self.rtp_parameters.as_mut())
+                    .map_err(&mut permanent)?;
+            if id >= target.id && !has_picture {
+                return Err(format!("Missing AVC picture at frame #{}", id.0));
             }
-            // A trace can be superseded during either full-frame decode.
-            // Drop the replay cursor on cancellation, even if the preview
-            // decoder already returned a complete picture.
-            let mut interrupted = false;
-            let result = decode_unit(&mut replay.decoder, &bytes, id, permanent, |image| {
-                let mut stop = || {
-                    interrupted = cancelled();
-                    interrupted
-                };
-                if !has_picture || (capture.is_some() && stop()) {
-                    return None;
+            if let Some(reason) = self.output.input_limit(has_picture) {
+                if request.reading_ahead {
+                    // Stop speculating and drain the inputs already submitted.
+                    self.output.advance(session, target.id, None, keep, |e| e)?;
+                    continue;
                 }
-                let blocks = replay.inspection.as_mut().map(|state| {
-                    let inspector = state.as_mut().map_err(|err| err.clone())?;
-                    let result = inspect_picture(
-                        inspector,
-                        session,
-                        id,
-                        image.map(|decoded| {
-                            let (width, height) = decoded.dimensions();
-                            Preview {
-                                width: width as u32,
-                                height: height as u32,
-                                planes: [decoded.y(), decoded.u(), decoded.v()],
-                                strides: decoded.strides().into(),
-                            }
-                        }),
-                        selected,
-                        capture.as_deref_mut().filter(|_| selected),
-                        &mut stop,
-                    );
-                    if let Err(reason) = &result
-                        && session
-                            .picture_references(id)
-                            .is_none_or(|p| p.is_reference)
-                    {
-                        *state = Err(reason.clone());
-                    }
-                    result
-                });
-                if !selected || interrupted {
-                    return None;
-                }
-                let mut preview = copy_yuv_source(
-                    image?,
-                    frame.pts_ms,
-                    format!("{} (OpenH264)", frame.summary),
-                );
-                match blocks {
-                    Some(Ok(Some(map))) => {
-                        preview.blocks = Some(crate::VideoBlockMap::Avc(map).into())
-                    }
-                    Some(Err(reason)) => preview.block_error = Some(reason),
-                    _ => {}
-                }
-                Some(preview)
-            })?;
-            if interrupted {
-                return Err("AVC seek cancelled".into());
+                return Err(reason.into());
             }
-            if let Some(preview) = result {
-                // Direct seeks skip damaged pictures. Stepping from a
-                // best-effort preview must produce the same subsequent pixels.
-                if capture.is_some() {
-                    if let Some(Ok(inspector)) = replay.inspection.take() {
-                        self.probe = Some(Box::new(Probe {
-                            source: session.source_id,
-                            revision: session.revision,
-                            track: target.track_id,
-                            key,
-                            frame: id,
-                            inspector,
-                        }));
-                    }
-                } else if !frame.is_corrupted {
-                    replay.last = Some(id);
-                    replay.revision = session.revision;
-                    self.replay = Some(replay);
-                }
-                return Ok(preview);
+            if !bytes.is_empty() {
+                self.output
+                    .advance(session, id, Some((&bytes, has_picture)), keep, permanent)?;
             }
         }
-        Err(format!(
-            "OpenH264 produced no picture for frame #{}",
-            target.id.0
-        ))
-    }
-}
-
-/// OpenH264 owns the YUV buffers until the next mutable decoder call. Consume
-/// a direct output before flushing, or use the single delayed output instead.
-/// Never attribute a second decoded picture to the selected access unit.
-fn decode_unit<T>(
-    decoder: &mut Decoder,
-    bytes: &[u8],
-    id: FrameId,
-    mut permanent: impl FnMut(String) -> String,
-    consume: impl FnOnce(Option<&DecodedYUV<'_>>) -> T,
-) -> Result<T, String> {
-    let mut failed = |e: openh264::Error| {
-        // OpenH264 can report dsOutOfMemory when its reorder queue runs
-        // out of pictures. A delayed output cannot stand in for this AU.
-        if e.native_code() == 0x4000 {
-            format!(
-                "OpenH264 frame #{} · decoder buffer allocation failed (native 16384)",
-                id.0
-            )
-        } else if e.native_code() != 0 && e.native_code() & !0x7e == 0 {
-            // OpenH264 DECODING_STATE bits dsRefLost through dsRefListNullPtrs.
-            // Never memoize pending output, resource or initialization errors.
-            permanent(format!("OpenH264 frame #{}: {e}", id.0))
-        } else {
-            format!("OpenH264 frame #{}: {e}", id.0)
-        }
-    };
-    let multiple = || format!("Multiple pictures for AVC frame #{}", id.0);
-    if let Some(image) = decoder.decode(bytes).map_err(&mut failed)? {
-        let result = consume(Some(&image));
-        if !decoder.flush_remaining().map_err(failed)?.is_empty() {
-            return Err(permanent(multiple()));
-        }
-        Ok(result)
-    } else {
-        let delayed = decoder.flush_remaining().map_err(failed)?;
-        if delayed.len() > 1 {
-            return Err(permanent(multiple()));
-        }
-        Ok(consume(delayed.first()))
     }
 }
 
@@ -328,7 +382,7 @@ fn inspect_picture(
     decoder: &mut Reconstructor,
     session: &AnalysisSession,
     id: FrameId,
-    preview: Option<Preview<'_>>,
+    preview: Preview<'_>,
     selected: bool,
     capture: Option<&mut crate::prediction::Capture>,
     cancelled: impl FnMut() -> bool,
@@ -362,7 +416,6 @@ fn inspect_picture(
         .lists
         .each_ref()
         .map(|list| list.iter().map(|slot| slot.map(|id| id.0)).collect());
-    let preview = preview.ok_or("No AVC preview for reference verification")?;
     decoder
         .decode(
             AccessUnit {
@@ -387,7 +440,9 @@ fn append_access_unit(
     session: &AnalysisSession,
     frame: &MediaFrame,
     out: &mut Vec<u8>,
+    rtp_parameters: Option<&mut AvcParameterSets>,
 ) -> Result<bool, String> {
+    let multiple = || format!("Frame #{} contains multiple AVC pictures", frame.id.0);
     let mut has_picture = false;
     let mut append = |nalu: &[u8]| {
         has_picture |= nalu
@@ -396,24 +451,41 @@ fn append_access_unit(
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nalu);
     };
-    if matches!(session.format, InputFormat::Pcap | InputFormat::PcapNg) {
+    if let Some(sets) = rtp_parameters {
+        // A STAP-A packet can contain several pictures, and one picture
+        // can span multiple packets. Compare parsed primary slice headers.
+        let mut first: Option<SliceHeader> = None;
         for unit in h264_units(session, frame.id).ok_or("Incomplete AVC RTP access unit")? {
-            match unit {
-                ByteBacking::StreamSlice { layer_range, .. } => {
-                    append(
-                        session
-                            .source
-                            .slice(layer_range)
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                ByteBacking::Reassembled { bytes, .. } => append(&bytes),
+            let nal = match unit {
+                ByteBacking::StreamSlice { layer_range, .. } => session
+                    .source
+                    .slice_bytes(layer_range)
+                    .map_err(|e| e.to_string())?,
+                ByteBacking::Reassembled { bytes, .. } => bytes,
                 ByteBacking::Redacted { .. } | ByteBacking::Http { .. } => {
                     return Err("Unavailable AVC RTP payload".into());
+                }
+            };
+            let kind = NALUType::from_header_byte(*nal.first().ok_or("Empty AVC RTP NAL")?);
+            append(&nal);
+            if matches!(kind, NALUType::SPS | NALUType::PPS) {
+                sets.observe_bytes(nal);
+            } else if kind.is_vcl()
+                && let Ok((slice, _)) = sets.parse_slice(&nal)
+            {
+                if let Some(first) = &first {
+                    if !first.same_picture(&slice) {
+                        return Err(multiple());
+                    }
+                } else {
+                    first = Some(slice);
                 }
             }
         }
     } else {
+        if frame.sub_units.len() > 1 && session.has_multiple_avc_pictures(frame.id) {
+            return Err(multiple());
+        }
         for sub in session.sub_units_of(frame.id) {
             let bytes = session
                 .source
@@ -438,43 +510,4 @@ fn append_access_unit(
         }
     }
     Ok(has_picture)
-}
-
-fn copy_yuv_source<S: YUVSource>(src: &S, pts_ms: i64, label: String) -> DecodedVideoFrame {
-    let (w, h) = src.dimensions();
-    let (y_stride, u_stride, v_stride) = src.strides();
-    let uv_w = w.div_ceil(2);
-    let uv_h = h.div_ceil(2);
-
-    let y_src = src.y();
-    let u_src = src.u();
-    let v_src = src.v();
-
-    let mut y_plane = Vec::with_capacity(w * h);
-    for row in 0..h {
-        let start = row * y_stride;
-        y_plane.extend_from_slice(&y_src[start..start + w]);
-    }
-
-    let mut u_plane = Vec::with_capacity(uv_w * uv_h);
-    let mut v_plane = Vec::with_capacity(uv_w * uv_h);
-    for row in 0..uv_h {
-        let u_start = row * u_stride;
-        let v_start = row * v_stride;
-        u_plane.extend_from_slice(&u_src[u_start..u_start + uv_w]);
-        v_plane.extend_from_slice(&v_src[v_start..v_start + uv_w]);
-    }
-
-    DecodedVideoFrame {
-        blocks: None,
-        block_error: None,
-        source_bit_depth: 8,
-        width: w as u32,
-        height: h as u32,
-        y_plane,
-        u_plane,
-        v_plane,
-        pts_ms,
-        label,
-    }
 }

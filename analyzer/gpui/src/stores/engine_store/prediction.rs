@@ -46,11 +46,11 @@ impl DependencyView {
 
     pub fn empty_message(&self) -> &str {
         if self.stopping() {
-            "Stopping…"
+            "正在停止…"
         } else if self.pending.is_some() {
-            "Replaying inputs…"
+            "正在重放输入…"
         } else {
-            self.error.as_deref().unwrap_or("No input observations")
+            self.error.as_deref().unwrap_or("暂无采样输入记录")
         }
     }
 
@@ -148,9 +148,8 @@ impl EngineStore {
         if self.engine.secondary_tab().is_some() {
             return None;
         }
-        self.prediction
-            .as_ref()
-            .filter(|v| v.current(self.active_tab()))
+        let tab = self.engine.try_active_tab()?;
+        self.prediction.as_ref().filter(|v| v.current(tab))
     }
 
     fn active_prediction_mut(&mut self) -> Option<&mut PredictionView> {
@@ -195,7 +194,7 @@ impl EngineStore {
         }
     }
 
-    fn cancel_prediction(&mut self) {
+    pub(super) fn cancel_prediction(&mut self) {
         if let Some(view) = self.prediction.as_ref() {
             view.stop.store(true, Ordering::Relaxed);
             view.dependencies.stop();
@@ -345,7 +344,7 @@ impl EngineStore {
         {
             return;
         }
-        if !view.current(self.active_tab()) || self.engine.secondary_tab().is_some() {
+        if self.active_prediction().is_none() {
             self.prediction = None;
             return;
         }
@@ -378,7 +377,10 @@ impl EngineStore {
         let Some(mut view) = self.prediction.take() else {
             return;
         };
-        if view.current(self.active_tab())
+        if self
+            .engine
+            .try_active_tab()
+            .is_some_and(|tab| view.current(tab))
             && self.engine.secondary_tab().is_none()
             && result
                 .as_ref()
@@ -474,9 +476,9 @@ mod tests {
         assert!(!state.can_replay());
         assert_eq!(state.empty_message(), "No chroma inputs");
         state.pending = Some((Limits::default(), Arc::new(AtomicBool::new(false))));
-        assert_eq!(state.empty_message(), "Replaying inputs…");
+        assert_eq!(state.empty_message(), "正在重放输入…");
         state.stop();
-        assert_eq!(state.empty_message(), "Stopping…");
+        assert_eq!(state.empty_message(), "正在停止…");
         state.pending = None;
         assert_eq!(state.empty_message(), "No chroma inputs");
     }

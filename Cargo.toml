@@ -80,6 +80,13 @@ quick-xml = { version = "0.41.0", default-features = false }
 thiserror = "2.0.21"
 same-file = "1"
 tempfile = "3"
+ring = "0.17.14"
+rustix = { version = "1.1", features = ["fs"] }
+semver = "1.0"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+core-foundation = "0.10"
+io-kit-sys = "0.5"
 imbl = { version = "6.1", features = ["serde"] }
 serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["alloc", "preserve_order", "raw_value"] }
@@ -137,6 +144,7 @@ memmap2 = "0.9"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
+openh264-sys2 = "0.9.10"
 # The opt-in prediction hooks in analyzer/decode/vendor mirror these releases.
 h264r-common = "=0.1.0"
 h264r-decoder = "=0.1.0"

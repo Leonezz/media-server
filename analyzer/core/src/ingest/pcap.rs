@@ -143,6 +143,13 @@ impl RtpH264AccessUnit {
 
 /// Ingest Classic PCAP (`µs` / `ns`, LE/BE) captures, extracting L7 media frames, packets, and signaling.
 pub fn ingest_pcap(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    ingest_pcap_observed(source, &mut ())
+}
+
+pub(super) fn ingest_pcap_observed(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.len() < 24 {
         return Err(AnalyzerError::ParseFailed {
@@ -170,6 +177,10 @@ pub fn ingest_pcap(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut offset = 24usize;
 
     while offset + 16 <= bytes.len() {
+        observer.checkpoint(crate::IndexPhase::Reading {
+            offset,
+            bytes: bytes.len(),
+        })?;
         let ts_sec = read_u32(&bytes[offset..offset + 4], little_endian) as i64;
         let ts_frac = read_u32(&bytes[offset + 4..offset + 8], little_endian) as i64;
         let incl_len = read_u32(&bytes[offset + 8..offset + 12], little_endian) as usize;
@@ -195,11 +206,18 @@ pub fn ingest_pcap(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
         offset = data_start + incl_len;
     }
 
-    process_captured_packets(source, Some(0..24), &captured)
+    process_captured_packets(source, Some(0..24), &captured, observer)
 }
 
 /// Ingest PCAPNG (`0x0A0D0D0A` Section Header, IDB, Enhanced Packet Block) captures.
 pub fn ingest_pcapng(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    ingest_pcapng_observed(source, &mut ())
+}
+
+pub(super) fn ingest_pcapng_observed(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.len() < 12 || bytes[..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
         return Err(AnalyzerError::ParseFailed {
@@ -214,6 +232,10 @@ pub fn ingest_pcapng(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut offset = 0usize;
 
     while offset + 12 <= bytes.len() {
+        observer.checkpoint(crate::IndexPhase::Reading {
+            offset,
+            bytes: bytes.len(),
+        })?;
         let block_type_le = u32::from_le_bytes([
             bytes[offset],
             bytes[offset + 1],
@@ -275,7 +297,7 @@ pub fn ingest_pcapng(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
         offset += block_len;
     }
 
-    process_captured_packets(source, None, &captured)
+    process_captured_packets(source, None, &captured, observer)
 }
 
 fn parse_idb_ts_denom(opts: &[u8], little_endian: bool) -> u64 {
@@ -304,6 +326,7 @@ fn process_captured_packets(
     source: &ByteSource,
     header_range: Option<Range<usize>>,
     captured: &[CapturedFrame],
+    observer: &mut dyn crate::IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     let mut draft = IngestDraft {
@@ -315,7 +338,13 @@ fn process_captured_packets(
     let mut rtp_streams: HashMap<(u32, Option<u8>), RtpStreamState> = HashMap::new();
     let base_ts_us = captured.first().map(|c| c.timestamp_us).unwrap_or(0);
 
-    for cap in captured {
+    for (i, cap) in captured.iter().enumerate() {
+        if i.is_multiple_of(128) {
+            observer.checkpoint(crate::IndexPhase::Packets {
+                processed: i,
+                count: captured.len(),
+            })?;
+        }
         let rel_us = cap.timestamp_us.saturating_sub(base_ts_us);
         let rel_ms = rel_us / 1000;
         let Some(l7_range) = unwrap_l7_payload_range(bytes, cap.link_type, cap.link_range.clone())

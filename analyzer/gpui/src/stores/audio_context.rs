@@ -18,7 +18,7 @@ use super::{
     engine_store::{EngineStore, render_image},
     playback::{ListenChannel, Playback, PlaybackStatus},
 };
-use crate::presenters::stage::audio_context::spectrogram_image;
+use crate::views::audio::context::spectrogram_image;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
@@ -30,12 +30,14 @@ struct Target {
 }
 
 impl Target {
-    fn active(store: &EngineStore, seconds: u32) -> Option<Self> {
-        let tab = store.active_tab();
+    fn active(store: &EngineStore) -> Option<Self> {
+        let tab = store.engine.try_active_tab()?;
         let StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
             return None;
         };
-        if store.engine.secondary_tab().is_some() {
+        if tab.analysis_view != analyzer_app::AnalysisView::Audio
+            || store.engine.secondary_tab().is_some()
+        {
             return None;
         }
         Some(Self {
@@ -43,7 +45,7 @@ impl Target {
             source: tab.session.source_id,
             track: tab.session.frame(frame_id)?.track_id,
             anchor: frame_id,
-            seconds,
+            seconds: tab.audio_focus.seconds,
         })
     }
 }
@@ -83,6 +85,8 @@ pub(crate) struct ContextPlot {
     pub image: Arc<RenderImage>,
     pub visible: Range<usize>,
     pub selection: Option<Range<usize>>,
+    /// Exact time and nearest frequency bin in this particular window.
+    pub probe: Option<(usize, Option<usize>)>,
 }
 
 impl ContextPlot {
@@ -94,9 +98,11 @@ impl ContextPlot {
     /// silence at gaps. An interval entirely inside a gap has no audio.
     pub(crate) fn covered_samples(&self) -> usize {
         let range = self.range();
-        self.data
-            .spans
+        let spans = &self.data.spans;
+        let from = spans.partition_point(|span| span.samples.end <= range.start);
+        spans[from..]
             .iter()
+            .take_while(|span| span.samples.start < range.end)
             .map(|span| {
                 span.samples
                     .end
@@ -106,7 +112,26 @@ impl ContextPlot {
             .sum()
     }
 
+    pub(crate) fn gap_selection(&self) -> Option<Range<usize>> {
+        let range = self.selection.as_ref()?;
+        let spans = &self.data.spans;
+        let first = spans.partition_point(|span| span.samples.end <= range.start);
+        spans
+            .get(first)
+            .is_none_or(|span| span.samples.start >= range.end)
+            .then(|| range.clone())
+    }
+
     fn follow(&mut self, frame: FrameId) {
+        if self.gap_selection().is_some() {
+            self.selection = None;
+        }
+        if self
+            .probe
+            .is_some_and(|(sample, _)| self.data.frame_at(sample) != Some(frame))
+        {
+            self.probe = None;
+        }
         if let Some(span) = self.data.span(frame)
             && (span.end <= self.visible.start || span.start >= self.visible.end)
         {
@@ -127,8 +152,6 @@ struct Preview {
 pub struct AudioContextStore {
     engine: Entity<EngineStore>,
     pub(crate) focus: FocusHandle,
-    pub(crate) enabled: bool,
-    pub(crate) seconds: u32,
     request: Option<Request>,
     pub(crate) plot: Option<ContextPlot>,
     pub(crate) error: Option<String>,
@@ -153,8 +176,6 @@ impl AudioContextStore {
         Self {
             engine,
             focus: cx.focus_handle(),
-            enabled: false,
-            seconds: 5,
             request: None,
             plot: None,
             error: None,
@@ -176,14 +197,7 @@ impl AudioContextStore {
         self.error = None;
     }
 
-    pub(crate) fn set_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.enabled = enabled;
-        self.sync(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn set_duration(&mut self, seconds: u32, cx: &mut Context<Self>) {
-        self.seconds = seconds;
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.clear(cx);
         self.sync(cx);
         cx.notify();
@@ -191,15 +205,29 @@ impl AudioContextStore {
 
     fn sync(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.read(cx);
-        let Some(target) =
-            Target::active(engine, self.seconds).filter(|_| self.enabled && !self.needs_pin(cx))
-        else {
+        let target = Target::active(engine).filter(|_| !self.needs_pin(cx));
+        let Some(target) = target else {
             if self.request.is_some() {
                 self.clear(cx);
                 cx.notify();
             }
             return;
         };
+        // A short visit to Frame keeps the same decoded window and range.
+        // Never keep an output stream alive when the player is hidden.
+        if engine.active_tab().audio_focus.scope != analyzer_app::AudioScope::Context {
+            self.stop_preview();
+            if self.request.as_ref().is_some_and(|request| {
+                !request.matches(
+                    target,
+                    &engine.active_tab().session,
+                    self.plot.as_ref().map(|p| p.data.as_ref()),
+                )
+            }) {
+                self.clear(cx);
+            }
+            return;
+        }
         let session = engine.active_tab().session.clone();
         if let Some(request) = &mut self.request
             && request.matches(
@@ -259,6 +287,7 @@ impl AudioContextStore {
                             data: Arc::new(data),
                             image: render_image(pixels),
                             selection: None,
+                            probe: None,
                         });
                     }
                     Err(message) => store.error = Some(message),
@@ -272,9 +301,21 @@ impl AudioContextStore {
     pub(crate) fn select(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
         self.stop_preview();
         if let Some(plot) = &mut self.plot {
+            plot.probe = None;
             plot.selection = range.filter(|r| {
                 !r.is_empty() && plot.visible.start <= r.start && r.end <= plot.visible.end
             });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn measure(&mut self, sample: usize, bin: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(plot) = &mut self.plot
+            && plot.visible.contains(&sample)
+            && plot.data.frame_at(sample).is_some()
+            && bin.is_none_or(|i| i < plot.data.bins)
+        {
+            plot.probe = Some((sample, bin));
             cx.notify();
         }
     }
@@ -283,6 +324,7 @@ impl AudioContextStore {
         self.stop_preview();
         if let Some(plot) = &mut self.plot {
             let selection = plot.selection.take();
+            plot.probe = None;
             plot.visible = if reset {
                 0..plot.data.samples()
             } else {
@@ -391,11 +433,20 @@ impl AudioContextStore {
         true
     }
 
+    pub(crate) fn playback_time_us(&self, cx: &App) -> Option<i64> {
+        let sample = self.playhead()?;
+        let plot = self.current_plot(cx)?;
+        let us = (sample as i128)
+            .saturating_mul(1_000_000)
+            .checked_div(i128::from(plot.data.pcm.sample_rate))?;
+        Some(plot.data.start_us.saturating_add(i64::try_from(us).ok()?))
+    }
+
     fn current_plot(&self, cx: &App) -> Option<&ContextPlot> {
         let plot = self.plot.as_ref()?;
         let engine = self.engine.read(cx);
-        let target = Target::active(engine, self.seconds)?;
-        (self.enabled
+        let target = Target::active(engine)?;
+        (engine.active_tab().audio_focus.scope == analyzer_app::AudioScope::Context
             && !self.needs_pin(cx)
             && plot.covered_samples() > 0
             && self.request.as_ref()?.matches(
@@ -432,14 +483,17 @@ mod tests {
             data: Arc::new(data),
             visible: gap.start - 20..gap.end + 10,
             selection: None,
+            probe: None,
         };
         assert_eq!(plot.range(), &plot.visible);
         assert_eq!(plot.covered_samples(), 30);
         plot.selection = Some(gap.clone());
         assert_eq!(plot.range(), &gap);
         assert_eq!(plot.covered_samples(), 0);
+        assert_eq!(plot.gap_selection(), Some(gap.clone()));
         plot.selection = Some(gap.end - 1..gap.end + 1);
         assert_eq!(plot.covered_samples(), 1);
+        assert_eq!(plot.gap_selection(), None);
         plot.follow(FrameId(0));
         assert!(plot.selection.is_some());
         plot.follow(FrameId(3));

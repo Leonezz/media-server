@@ -1,25 +1,38 @@
 extern crate gpui_kit as gpui;
 
 mod actions;
-mod components;
+#[cfg(feature = "diagnostics")]
+mod diagnostics;
+use analyzer_gpui::{components, design, interaction};
 mod layout;
-mod panels;
+mod platform;
 mod presenters;
-mod slots;
 mod stores;
-mod theme;
+mod views;
+mod widgets;
 
 use std::path::PathBuf;
 
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
-use gpui_kit::component::theme::{Theme, ThemeMode};
 
-use crate::{layout::AnalyzerWorkbench, presenters::PresenterRegistry};
+use crate::{layout::AnalyzerWindow, presenters::PresenterRegistry};
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("YAMS Analyzer {}", platform::update::VERSION);
+        return;
+    }
+    use tracing_subscriber::{EnvFilter, Layer, prelude::*};
+    let logging = tracing_subscriber::fmt::layer().with_filter(EnvFilter::from_default_env());
+    let subscriber = tracing_subscriber::registry().with(logging);
+    #[cfg(feature = "diagnostics")]
+    let profiler = diagnostics::Recorder::default();
+    #[cfg(feature = "diagnostics")]
+    let subscriber = subscriber.with(profiler.layer());
+    subscriber.init();
 
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
@@ -27,40 +40,28 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            #[cfg(feature = "diagnostics")]
+            profiler.install(cx);
             PresenterRegistry::install_defaults(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            theme::apply_yams_theme(cx);
+            design::Appearance::default().apply(cx);
             actions::register_keybindings(cx);
+            cx.on_action(|_: &actions::Quit, cx| cx.quit());
 
-            cx.spawn(async move |cx| {
-                let batch = cx
-                    .background_executor()
-                    .spawn(async move { analyzer_runtime::initial_sessions(paths) })
-                    .await;
-                for error in batch.errors {
-                    tracing::error!("Failed to open {error}");
-                }
-                let initial_sessions = batch.sessions;
-                cx.update(move |cx| {
-                    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-                    gpui_kit::open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(bounds)),
-                            ..Default::default()
-                        },
-                        cx,
-                        |window, cx| {
-                            let view =
-                                cx.new(|cx| AnalyzerWorkbench::new(initial_sessions, window, cx));
-                            let focus = view.read(cx).focus_handle(cx);
-                            window.focus(&focus, cx);
-                            view
-                        },
-                    )
-                    .detach_and_log_err(cx);
-                    cx.activate(true);
-                });
-            })
-            .detach();
+            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    app_id: Some("cc.zhuwenq.yams-analyzer".into()),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| AnalyzerWindow::new(paths, window, cx));
+                    window.focus(&view.read(cx).focus_handle(cx), cx);
+                    view
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
         });
 }

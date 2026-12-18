@@ -186,7 +186,7 @@ pub fn build_demo_flv_bytes() -> Bytes {
         push_flv_tag(&mut out, next_aac_tag(dts + 5));
     }
 
-    // 5. Intentional anomaly #1: DTS rollback (110ms instead of 132ms -> triggers DTS_ROLLBACK)
+    // 5. Intentional anomaly #1: DTS rolls back from 99 ms to 90 ms.
     //    AND intentional anomaly #2: Truncated AVCC NALU length prefix (declared 64B, payload 4B -> triggers CORRUPTED_FRAME + error propagation!)
     let bad_payload = Bytes::from_static(&[0x00, 0x00, 0x00, 0x40, 0x41, 0x9a, 0xee, 0xff]);
     push_flv_tag(
@@ -508,4 +508,95 @@ fn length_prefixed_nalus(nalus: &[&[u8]]) -> Bytes {
         w.write_slice(nalu);
     }
     buf.freeze()
+}
+
+/// Wrap the built-in fixture in a deterministic, inspectable HTTP exchange.
+/// Only the demo uses generated framing. The split falls inside the actual
+/// damaged AVC length field even if the encoder produces different GOP sizes.
+pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSession> {
+    use crate::{
+        ByteSource, HttpPartKind, HttpRecord, InputFormat, InspectTarget, SessionBuilder,
+        SessionOrigin, TransportEvent, TransportId, ingest,
+    };
+
+    let source = ByteSource::from_bytes("demo.flv", bytes.clone());
+    let mut draft = ingest::ingest_source(&source, InputFormat::Flv)?;
+    let split = bytes
+        .windows(8)
+        .position(|prefix| prefix == [0, 0, 0, 64, 65, 154, 238, 255])
+        .map(|offset| offset + 2)
+        .unwrap_or(bytes.len() / 2);
+    let mut next_chunk = 1;
+    let mut push = |kind, summary: String, bytes, data_range, media_range| {
+        let chunk_number = (kind == HttpPartKind::Chunk).then(|| {
+            let i = next_chunk;
+            next_chunk += 1;
+            i
+        });
+        let index = draft.transport.len();
+        draft.transport.push(TransportEvent {
+            id: TransportId(index as u32),
+            index,
+            timestamp_us: 0,
+            direction: if kind == HttpPartKind::Request {
+                "Tx"
+            } else {
+                "Rx"
+            }
+            .into(),
+            protocol: "HTTP".into(),
+            summary,
+            byte_range: 0..0,
+            inspect_target: InspectTarget::Http(kind),
+            http: Some(HttpRecord {
+                kind,
+                chunk_number,
+                bytes,
+                data_range,
+                media_range,
+            }),
+        });
+    };
+    push(
+        HttpPartKind::Request,
+        "GET /demo.flv".into(),
+        Bytes::from_static(
+            b"GET /demo.flv HTTP/1.1\r\nHost: example.invalid\r\nAccept: video/x-flv\r\n\r\n",
+        ),
+        0..0,
+        None,
+    );
+    push(HttpPartKind::Response, "200 OK".into(), Bytes::from_static(
+        b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"), 0..0, None);
+    for (index, range) in [0..split, split..bytes.len()].into_iter().enumerate() {
+        let size = range.len();
+        let head = format!("{size:X};sample=demo\r\n");
+        let data = head.len()..head.len() + size;
+        let mut wire = BytesMut::with_capacity(data.end + 2);
+        wire.extend_from_slice(head.as_bytes());
+        wire.extend_from_slice(&bytes[range.clone()]);
+        wire.extend_from_slice(b"\r\n");
+        let media = range.start.max(13)..range.end;
+        push(
+            HttpPartKind::Chunk,
+            format!("Chunk #{} · {size} B", index + 1),
+            wire.freeze(),
+            data,
+            (!media.is_empty()).then_some(media),
+        );
+    }
+    push(
+        HttpPartKind::Chunk,
+        "Last chunk · 0 B".into(),
+        Bytes::from_static(b"0\r\n\r\n"),
+        3..3,
+        None,
+    );
+    // HTTP framing is reconstructed around a recording. Its packet
+    // timestamps still come from the media, not a receiver clock.
+    Ok(
+        SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
+            .finish(source, draft)
+            .with_origin(SessionOrigin::ReconstructedFlv),
+    )
 }

@@ -59,6 +59,44 @@ impl Default for FlvConfig {
 pub(crate) struct FlvConfigs(crate::SnapshotVec<(usize, FlvConfig)>);
 
 impl crate::AnalysisSession {
+    /// Read only the indexed tail's length prefix. This keeps diagnostic lists
+    /// independent of the active inspector and of the size of a coded picture.
+    /// A damaged tag or incomplete prefix alone is not evidence of a short NAL.
+    pub fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
+        let f = self.frame(id)?;
+        if self.format != crate::InputFormat::Flv
+            || !f.is_corrupted
+            || !matches!(f.kind, FrameKind::VideoDelta | FrameKind::VideoKey)
+        {
+            return None;
+        }
+        let config = self.flv_config_at(f.byte_range.start);
+        let width = match f.codec {
+            CodecKind::H264 => config.avcc_len_size,
+            CodecKind::Hevc => config.hvcc_len_size,
+            _ => return None,
+        } as usize;
+        let data = &f.payload_range;
+        let end = match f.sub_units.last().and_then(|&id| self.sub_unit(id)) {
+            Some(unit)
+                if unit.kind == SubUnitKind::RawPayload && unit.byte_range.end == data.end =>
+            {
+                unit.byte_range.start
+            }
+            // A complete length may have arrived without any NAL body.
+            Some(unit) if unit.byte_range.end.checked_add(width) == Some(data.end) => data.end,
+            None if data.len() == width => data.end,
+            _ => return None,
+        };
+        let start = end.checked_sub(width).filter(|&at| at >= data.start)?;
+        let prefix = self.source.slice_bytes(start..end).ok()?;
+        let declared = wire_codec::ByteReader::from_slice(&prefix)
+            .read_uint_be(width)
+            .ok()?;
+        let available = data.end.checked_sub(end)?;
+        (declared > available as u64).then_some((declared, available))
+    }
+
     pub(crate) fn flv_config_at(&self, offset: usize) -> FlvConfig {
         self.container_configs.flv.at(offset)
     }
@@ -122,6 +160,13 @@ impl FlvTagIndexer {
 }
 
 pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    read_tags(source, |_, _| Ok(()))
+}
+
+pub(crate) fn read_tags(
+    source: &ByteSource,
+    mut checkpoint: impl FnMut(usize, &mut IngestDraft) -> AnalyzerResult<()>,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.len() < 13 {
         return Err(AnalyzerError::ParseFailed {
@@ -156,6 +201,7 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut offset = header_len + 4;
 
     while offset + FLVTagHeader::LEN <= bytes.len() {
+        checkpoint(offset, &mut draft)?;
         let tag_start = offset;
         let header_slice = source.slice_bytes(tag_start..tag_start + FLVTagHeader::LEN)?;
         let tag_hdr = match FLVTagHeader::decode_exact(header_slice) {
@@ -883,7 +929,7 @@ pub(crate) fn classify_video_header(
                 CodecID::AV1 => CodecKind::Av1,
                 other => CodecKind::Unknown(format!("{other:?}")),
             };
-            let cts_ms = leg.composition_time.unwrap_or(0) as i64;
+            let cts_ms = i64::from(leg.composition_time.unwrap_or(0));
             let is_seq_hdr = matches!(leg.avc_packet_type, Some(AVCPacketType::SequenceHeader));
             let kind = if is_seq_hdr {
                 FrameKind::Config
@@ -922,7 +968,7 @@ pub(crate) fn classify_video_header(
                 Some(VideoFourCC::VP9) => CodecKind::Vp9,
                 None => CodecKind::Unknown("Enhanced".to_owned()),
             };
-            let cts_ms = track_info.and_then(|t| t.composition_time).unwrap_or(0) as i64;
+            let cts_ms = i64::from(track_info.and_then(|t| t.composition_time).unwrap_or(0));
             // A seek command uses the same low nibble as SequenceStart.
             let is_seq_hdr = ex.frame_type != FrameTypeFLV::CommandFrame
                 && ex.packet_type == VideoPacketType::SequenceStart;
@@ -1276,6 +1322,20 @@ mod tests {
         let session =
             AnalysisSession::from_bytes("extended.flv", bytes.clone().into(), None).unwrap();
         assert_eq!(session.container_header_range, Some(0..12));
+        let stack = session.resolve_lineage(crate::EntityAnchor::ContainerHeader);
+        let view = crate::inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(
+            view.tree
+                .find_by_path("extension")
+                .unwrap()
+                .span
+                .byte_range(),
+            9..12
+        );
+        assert_eq!(
+            session.media_byte_anchor(12),
+            Some(crate::EntityAnchor::SourceBytes(12))
+        );
         assert_eq!(session.frames[0].byte_range, 16..32);
         let slice = export_sample_bytes(
             &session,

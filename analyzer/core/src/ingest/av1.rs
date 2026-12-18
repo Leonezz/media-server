@@ -20,6 +20,13 @@ pub use super::ivf::ingest_ivf;
 
 /// Ingest a raw AV1 low-overhead OBU stream (`obu_has_size_field = 1`).
 pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    ingest_av1_obu_observed(source, &mut ())
+}
+
+pub(super) fn ingest_av1_obu_observed(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.is_empty() {
         return Err(AnalyzerError::ParseFailed {
@@ -53,6 +60,10 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut av1 = Av1Index::default();
 
     while !reader.is_empty() {
+        observer.checkpoint(crate::IndexPhase::Reading {
+            offset,
+            bytes: bytes.len(),
+        })?;
         let start = offset;
         let prev_rem = reader.remaining();
         let obu = match Av1Obu::decode(&mut reader) {

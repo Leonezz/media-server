@@ -19,9 +19,9 @@ pub enum FilterStep {
 impl FilterStep {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Deblock => "Deblock",
+            Self::Deblock => "去块滤波",
             Self::Sao => "SAO",
-            Self::Total => "Total",
+            Self::Total => "总变化",
         }
     }
 }
@@ -58,7 +58,7 @@ pub fn project_filters(
     let region = &data.planes[c];
     let locked = region
         .index_at(selection.component.point(trace.coded))
-        .ok_or("Locked sample outside the filter window")?;
+        .ok_or("锁定的采样点超出了滤波观察区域")?;
     let settings = describe_settings(trace.block, data.settings, c)?;
     compare(region, locked, selection, settings)
 }
@@ -78,42 +78,40 @@ fn describe_settings(
             },
         ) => {
             let mode = match disable_idc {
-                0 => "Enabled",
-                1 => return Ok("AVC · Deblocking disabled by slice (idc 1)".into()),
-                2 => "Within slice only",
-                _ => return Err("Unknown AVC deblocking mode"),
+                0 => "已启用",
+                1 => return Ok("AVC · 当前切片关闭去块滤波 (idc 1)".into()),
+                2 => "仅在切片内",
+                _ => return Err("未知的 AVC 去块滤波模式"),
             };
             Ok(format!(
-                "AVC · {mode} (idc {disable_idc}) · αC0 offset {alpha_c0:+} · β offset {beta:+}"
+                "AVC · {mode} (idc {disable_idc}) · αC0 偏移 {alpha_c0:+} · β 偏移 {beta:+}"
             ))
         }
         (BlockDetails::Hevc { filters, .. }, FilterSettings::Hevc { merge, .. }) => {
-            let mut label = format!("Locked CTU #{}", block.address);
+            let mut label = format!("锁定的 CTU #{}", block.address);
             if filters.bypass {
-                label.push_str(" · Locked sample bypasses both filters");
+                label.push_str(" · 锁定点跳过两次滤波");
             }
             if let Some(d) = filters.deblock {
                 label.push_str(&format!(
-                    " · bS left {} top {} · β offset ÷ 2 {:+} · tC offset ÷ 2 {:+}",
+                    " · bS 左 {} 上 {} · β 偏移 ÷ 2 {:+} · tC 偏移 ÷ 2 {:+}",
                     d.left_bs, d.top_bs, d.beta_offset_div2, d.tc_offset_div2
                 ));
             } else {
-                label.push_str(" · Deblocking off in this CTU");
+                label.push_str(" · 此 CTU 关闭去块滤波");
             }
             label.push_str(" · SAO ");
             label.push_str(&describe_sao(filters.sao[c]));
             match merge {
-                Some(SaoMerge::Left(addr)) => {
-                    label.push_str(&format!(" · Merged from left CTU #{addr}"))
-                }
+                Some(SaoMerge::Left(addr)) => label.push_str(&format!(" · 合并自左侧 CTU #{addr}")),
                 Some(SaoMerge::Above(addr)) => {
-                    label.push_str(&format!(" · Merged from CTU #{addr} above"))
+                    label.push_str(&format!(" · 合并自上方 CTU #{addr}"))
                 }
                 None => {}
             }
             Ok(label)
         }
-        _ => Err("Filter settings disagree with the locked picture"),
+        _ => Err("滤波参数与锁定画面不一致"),
     }
 }
 
@@ -155,9 +153,9 @@ fn compare(
         .filter(|s| choices.contains(s))
         .unwrap_or(default);
     let (from_label, from, to_label, to, change) = match step {
-        Deblock => ("Pre-filter", pre, "Deblocked", middle, "Δ Deblock"),
-        Sao => ("Deblocked", middle, "After SAO", output, "Δ SAO"),
-        Total => ("Pre-filter", pre, "After SAO", output, "Δ Total"),
+        Deblock => ("滤波前", pre, "去块后", middle, "去块差值"),
+        Sao => ("去块后", middle, "SAO 后", output, "SAO 差值"),
+        Total => ("滤波前", pre, "SAO 后", output, "总差值"),
     };
     let delta: Vec<_> = to
         .iter()
@@ -180,9 +178,9 @@ fn compare(
         area.y as usize + selected / side
     );
     let [a, b, z] = [pre[selected], middle[selected], output[selected]].map(i32::from);
-    let mut path = format!("Pre-filter {a} → Deblocked {b} ({:+})", b - a);
+    let mut path = format!("滤波前 {a} → 去块后 {b} ({:+})", b - a);
     if region.after_sao.is_some() {
-        path.push_str(&format!(" → SAO {z} ({:+}) · Net {:+}", z - b, z - a));
+        path.push_str(&format!(" → SAO {z} ({:+}) · 净变化 {:+}", z - b, z - a));
     }
     let matrix = |label: &'static str, values: &[u16]| FilterMatrix {
         label,
@@ -251,7 +249,7 @@ mod tests {
         assert_eq!(report.sample, "Coded Y (31, 48)");
         assert_eq!(
             report.path,
-            "Pre-filter 102 → Deblocked 100 (-2) → SAO 102 (+2) · Net +0"
+            "滤波前 102 → 去块后 100 (-2) → SAO 102 (+2) · 净变化 +0"
         );
 
         selection.filter_step = Some(FilterStep::Total);
@@ -295,7 +293,7 @@ mod tests {
         assert_eq!(report.choices, &[FilterStep::Deblock]);
         assert_eq!(report.step, FilterStep::Deblock);
         assert_eq!(report.selected, 2);
-        assert_eq!(report.path, "Pre-filter 103 → Deblocked 103 (+0)");
+        assert_eq!(report.path, "滤波前 103 → 去块后 103 (+0)");
         region.deblocked.pop();
         assert!(compare(&region, 2, selection, String::new()).is_err());
     }

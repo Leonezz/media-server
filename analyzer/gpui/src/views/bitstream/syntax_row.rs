@@ -1,0 +1,274 @@
+use super::*;
+
+pub(super) fn render_syntax_row(
+    services: &AppServices,
+    tab: &SessionState,
+    view: &InspectView,
+    node: &SyntaxNode,
+    row: SyntaxRow,
+    width: gpui::Pixels,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    use crate::components::outline;
+    let mono = cx.theme().mono_font_family.clone();
+    let m = crate::design::metrics();
+    let width = width / crate::design::current().text_size.factor();
+    let compact = width < px(350.);
+    let nid = node.id;
+    let enclosing = row.enclosing;
+    let mounted = enclosing && tab.packet_branch.as_ref().is_some_and(|b| b.node == nid);
+    let is_selected = !enclosing && tab.selection.selected_node_id == Some(nid);
+    let is_scope = matches!(node.value, SyntaxValue::Group);
+    let path = view.tree.node_path(nid);
+    let name = node.display_name().into_owned();
+    let packet = view.transport_packet(nid);
+    let lazy_packet = !row.has_children && packet.is_some();
+    let expanded = if mounted {
+        Some(true)
+    } else if lazy_packet {
+        Some(false)
+    } else if row.has_children {
+        Some(!tab.is_path_collapsed(view.target, &path))
+    } else {
+        None
+    };
+    let ctx_pinned = tab.watched_fields.iter().any(|w| w == &path);
+    let disclosure = if mounted {
+        AppCommand::LeavePacket
+    } else if lazy_packet {
+        AppCommand::ExpandTransportPacket(nid)
+    } else {
+        AppCommand::TogglePathCollapsed {
+            target: view.target,
+            path: path.clone(),
+        }
+    };
+    let ctx_val = node.formatted_value();
+    let bits = node.span.effective_bits;
+    let length = outline::length(bits as usize, node.span.start.bit);
+    let offset = format!("@{}:{}", node.span.start.byte, node.span.start.bit);
+    let is_payload = view.transport_payload() == Some(nid) && row.has_children;
+    let value = if is_payload {
+        format!("{} 个 FLV 包", view.transport_packet_nodes().count())
+    } else if let Some((_, false)) = packet {
+        "跨分块".to_owned()
+    } else if is_scope {
+        String::new()
+    } else {
+        ctx_val.clone()
+    };
+    let meaning = node.meaning.as_deref().unwrap_or("").to_owned();
+    let pos = if bits == 0 {
+        "派生值".into()
+    } else {
+        format!("{offset} · {length} · {bits} bits")
+    };
+    let hint = format!("{path}  {ctx_val}  {meaning}\n{pos}");
+    let role_color = match node.role() {
+        FieldRole::Transient => colors::text_muted(),
+        FieldRole::Computed => colors::config(),
+        _ => colors::text_primary(),
+    };
+    let error = node.status != NodeStatus::Ok;
+    let svc_sel = services.clone();
+    let svc_tog = services.clone();
+    let svc_pin = services.clone();
+    let svc_ctx = services.clone();
+    let pin_path = path.clone();
+    let ctx_path = path;
+    let ctx_actions = actions_for_syntax_node(node);
+    let row_id = nid.index() * 2 + usize::from(enclosing);
+    let show_len = !compact || value.is_empty();
+    outline::item(("syn-node", row_id), hint, is_selected, row.depth, expanded)
+        .when(error, |el| el.border_color(colors::danger()))
+        .on_click(move |_, w, cx| {
+            if enclosing {
+                svc_sel.dispatch(AppCommand::LeavePacket, Some(w), cx);
+            }
+            svc_sel.dispatch(AppCommand::SelectSyntaxNode(nid), Some(w), cx);
+        })
+        .child(outline::indent(row.depth, width))
+        .when_some(expanded, |el, open| {
+            el.child(
+                outline::disclosure(("toggle-syn-node", row_id), open).on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    if enclosing && !mounted {
+                        svc_tog.dispatch(AppCommand::LeavePacket, Some(w), cx);
+                    }
+                    svc_tog.dispatch(disclosure.clone(), Some(w), cx);
+                }),
+            )
+        })
+        .when(expanded.is_none(), |el| {
+            el.child(div().flex_none().w(m.icon + px(2.)))
+        })
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .min_w_0()
+                        .truncate()
+                        .when(is_scope || expanded.is_some(), |el| {
+                            el.font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .text_color(if error {
+                            colors::danger()
+                        } else if is_selected {
+                            colors::accent()
+                        } else {
+                            role_color
+                        })
+                        .child(name),
+                )
+                .when(!meaning.is_empty() && (!compact || is_scope), |el| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors::text_muted())
+                            .child(meaning),
+                    )
+                }),
+        )
+        .when(!value.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .max_w(gpui::relative(if compact { 0.32 } else { 0.30 }))
+                    .font_family(mono.clone())
+                    .truncate()
+                    .text_color(if error {
+                        colors::danger()
+                    } else {
+                        colors::field()
+                    })
+                    .child(value),
+            )
+        })
+        .when(width >= px(590.) && bits > 0, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .min_w(m.small * 5.8)
+                    .text_right()
+                    .font_family(mono.clone())
+                    .text_color(colors::text_muted())
+                    .child(offset),
+            )
+        })
+        .when(show_len, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .min_w(m.small * 3.6)
+                    .text_right()
+                    .font_family(mono)
+                    .text_color(colors::text_secondary())
+                    .child(length),
+            )
+        })
+        .when(!compact || ctx_pinned, |el| {
+            el.child(
+                div()
+                    .id(("pin-node", row_id))
+                    .role(gpui::Role::Button)
+                    .aria_label(if ctx_pinned {
+                        "取消关注字段"
+                    } else {
+                        "关注字段"
+                    })
+                    .flex_none()
+                    .size(m.icon + px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(if ctx_pinned {
+                        colors::warning()
+                    } else {
+                        colors::text_muted()
+                    })
+                    .opacity(
+                        if ctx_pinned || is_selected || crate::design::current().high_contrast {
+                            1.
+                        } else {
+                            0.52
+                        },
+                    )
+                    .hover(|el| el.opacity(1.).text_color(colors::accent()))
+                    .tooltip(move |w, cx| {
+                        Tooltip::new(if ctx_pinned {
+                            "取消关注字段"
+                        } else {
+                            "关注字段"
+                        })
+                        .build(w, cx)
+                    })
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        if enclosing {
+                            svc_pin.dispatch(AppCommand::LeavePacket, Some(w), cx);
+                        }
+                        svc_pin.dispatch(
+                            AppCommand::ToggleWatchPath(pin_path.clone()),
+                            Some(w),
+                            cx,
+                        );
+                    })
+                    .child(
+                        Icon::new(if ctx_pinned {
+                            IconName::StarOff
+                        } else {
+                            IconName::Star
+                        })
+                        .xsmall(),
+                    ),
+            )
+        })
+        .context_menu(move |mut menu, _window, _cx| {
+            if !ctx_actions.is_empty() {
+                for act in &ctx_actions {
+                    let svc = svc_ctx.clone();
+                    let action_target = act.target.clone();
+                    menu = menu.item(PopupMenuItem::new(act.label.clone()).on_click(
+                        move |_, w, cx| {
+                            svc.dispatch(
+                                AppCommand::ExecuteSemanticAction(action_target.clone()),
+                                Some(w),
+                                cx,
+                            );
+                        },
+                    ));
+                }
+                menu = menu.separator();
+            }
+            let svc_w = svc_ctx.clone();
+            let watch_path = ctx_path.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if ctx_pinned {
+                    "取消关注字段"
+                } else {
+                    "关注字段"
+                })
+                .on_click(move |_, w, cx| {
+                    svc_w.dispatch(AppCommand::ToggleWatchPath(watch_path.clone()), Some(w), cx);
+                }),
+            );
+            let copy_path = ctx_path.clone();
+            let copy_val = ctx_val.clone();
+            menu.item(
+                PopupMenuItem::new("复制字段路径").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                }),
+            )
+            .item(PopupMenuItem::new("复制字段值").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+            }))
+        })
+}

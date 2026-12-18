@@ -16,6 +16,13 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EntityAnchor {
     ContainerHeader,
+    /// Start of a bounded media-source interval without an indexed owner.
+    SourceBytes(usize),
+    /// An uncovered position on a media clock. It has no syntax or decoded frame.
+    TrackTime {
+        track: TrackId,
+        pts_us: i64,
+    },
     TrackConfig(TrackId),
     Transport(TransportId),
     Packet(PacketId),
@@ -110,7 +117,7 @@ impl std::fmt::Debug for ByteBacking {
     }
 }
 
-/// How Zone 4 should present the inspected payload by default.
+/// How the bitstream view should present the inspected payload by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PayloadKind {
     Binary,
@@ -261,6 +268,27 @@ impl AnalysisSession {
     pub fn resolve_lineage(&self, anchor: EntityAnchor) -> LineageStack {
         match anchor {
             EntityAnchor::ContainerHeader => self.resolve_container_header_lineage(),
+            EntityAnchor::TrackTime { .. } => LineageStack::default(),
+            EntityAnchor::SourceBytes(start) => {
+                let Some((range, expected)) = self.source_gap(start) else {
+                    return LineageStack::default();
+                };
+                if expected.is_some() {
+                    Self::container_bytes(
+                        range,
+                        InspectTarget::FlvPreviousTagSize,
+                        "FLV".into(),
+                        "FLV PreviousTagSize".into(),
+                    )
+                } else {
+                    Self::container_bytes(
+                        range,
+                        InspectTarget::RawBytes,
+                        "RAW".into(),
+                        "Unparsed source bytes".into(),
+                    )
+                }
+            }
             EntityAnchor::TrackConfig(tid) => {
                 if let Some(cfg) = self
                     .track_configs(tid)
@@ -507,6 +535,15 @@ impl AnalysisSession {
                 format!("{} Header", other.short_label()),
             ),
         };
+        Self::container_bytes(range, target, badge, label)
+    }
+
+    fn container_bytes(
+        range: Range<usize>,
+        target: InspectTarget,
+        badge: String,
+        label: String,
+    ) -> LineageStack {
         LineageStack {
             slots: vec![LineageSlot {
                 role: LayerRole::Container,

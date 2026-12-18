@@ -10,14 +10,21 @@ use analyzer_core::{
 };
 
 use crate::{
-    AppEffect, DecodeGen, DecodeSummary, InspectorDataMode, InspectorTab, ListViewTab, SessionId,
-    StageDataKind, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension, TimelineModel,
-    TimelineTypeFilter, TransportView, build_timeline_model, project_stage_data,
+    AnalysisView, AppEffect, DecodeGen, DecodeSummary, InspectorDataMode, InspectorTab,
+    ListViewTab, SessionId, StageDataKind, TimelineAxisMode, TimelineCurveOverlay,
+    TimelineDimension, TimelineModel, TimelineTypeFilter, TransportView, VideoFocus,
+    build_timeline_model, project_stage_data,
 };
 
+mod fields;
+pub use fields::{FieldComparison, FieldPeer, FieldQuery, FieldReading};
+mod inspection;
 mod live;
+mod locate;
+pub use locate::{Location, TimeMatch, TimeTarget};
 mod navigation;
 mod selection;
+pub use inspection::{PacketBranch, SyntaxLayer, SyntaxRow, SyntaxScope};
 
 pub use live::{LiveSnapshotBase, LiveState};
 pub use navigation::{FilterState, NavigationState};
@@ -64,17 +71,32 @@ impl PreparedSession {
     }
 }
 
+/// A published recording may expose a complete prefix while its remaining
+/// bytes are still being indexed. A cancelled prefix remains inspectable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileCoverage {
+    pub task: Option<crate::TaskId>,
+    pub total_bytes: usize,
+}
+
 /// Pure headless analysis state for one open media stream or capture tab.
 pub struct SessionState {
     pub id: SessionId,
     pub title: String,
     pub source_path: Option<PathBuf>,
+    pub coverage: Option<FileCoverage>,
+    pub requested_time: Option<TimeTarget>,
     pub session: Arc<AnalysisSession>,
     pub selection: SelectionState,
+    pub analysis_view: AnalysisView,
+    pub video_focus: VideoFocus,
+    pub audio_focus: crate::AudioFocus,
+    pub aligned_from: Option<FrameId>,
     pub navigation: NavigationState,
     pub filter: FilterState,
     pub live: LiveState,
     pub transport_view: TransportView,
+    pub export_status: Option<(String, bool)>,
 
     pub expanded_frame: Option<FrameId>,
     pub expanded_packet: Option<PacketId>,
@@ -84,6 +106,9 @@ pub struct SessionState {
     pub stage_data: StageDataKind,
 
     pub inspect_view: Option<Arc<InspectView>>,
+    pub packet_branch: Option<PacketBranch>,
+    pub syntax_scope: SyntaxScope,
+    pub byte_domain: Option<crate::ByteDomain>,
     pub inspect_error: Option<String>,
     pub inspector_data_mode: InspectorDataMode,
     pub collapsed_paths: HashSet<(InspectTarget, String)>,
@@ -100,6 +125,8 @@ pub struct SessionState {
     pub list_tab: ListViewTab,
     pub inspector_tab: InspectorTab,
     pub timeline_axis: TimelineAxisMode,
+    pub timing_mode: crate::TimingMode,
+    pub record_map_open: bool,
     pub timeline_dimension: TimelineDimension,
     pub timeline_type_filter: TimelineTypeFilter,
     pub timeline_curve: TimelineCurveOverlay,
@@ -155,15 +182,29 @@ impl SessionState {
             .unwrap_or(EntityAnchor::ContainerHeader);
         let selection = SelectionState::resolve(&session, anchor, LayerRole::CodecUnit);
         filter.update_cursor(selection.selected_frame);
+        let timeline_dimension = if !timeline_model.presentation.is_empty() || is_live {
+            TimelineDimension::Time
+        } else if session.frames.is_empty() && !session.packets.is_empty() {
+            TimelineDimension::Packets
+        } else {
+            TimelineDimension::Frames
+        };
         let mut state = Self {
             id,
             title,
             source_path,
+            coverage: None,
+            requested_time: None,
             stage_data: project_stage_data(&session, anchor),
             session,
             live: LiveState::new(is_live),
             transport_view: TransportView::Full,
+            export_status: None,
             selection,
+            analysis_view: AnalysisView::Overview,
+            video_focus: VideoFocus::default(),
+            audio_focus: crate::AudioFocus::default(),
+            aligned_from: None,
             navigation: NavigationState::default(),
             filter,
             expanded_frame: None,
@@ -172,6 +213,9 @@ impl SessionState {
             expanded_signaling: None,
             timeline_model,
             inspect_view: None,
+            packet_branch: None,
+            syntax_scope: SyntaxScope::default(),
+            byte_domain: None,
             inspect_error: None,
             inspector_data_mode: InspectorDataMode::Auto,
             collapsed_paths: HashSet::new(),
@@ -184,8 +228,10 @@ impl SessionState {
             decoded_audio_frame: None,
             list_tab: ListViewTab::MediaFrames,
             inspector_tab: InspectorTab::SyntaxHex,
-            timeline_axis: TimelineAxisMode::IndexUniform,
-            timeline_dimension: TimelineDimension::Frames,
+            timeline_axis: TimelineAxisMode::Decode,
+            timing_mode: crate::TimingMode::default(),
+            record_map_open: true,
+            timeline_dimension,
             timeline_type_filter: TimelineTypeFilter::default(),
             timeline_curve: TimelineCurveOverlay::None,
         };

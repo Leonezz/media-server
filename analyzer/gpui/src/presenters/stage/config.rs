@@ -5,16 +5,15 @@ use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_kit::component::{Sizable as _, button::Button};
 
 use crate::{
-    components::StatusBadge,
+    components::slots::{StageShell, StageSlotContribution},
+    components::{StatusBadge, action},
+    design::colors,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
         stage::{render_entity_diagnostics, render_summary_section, render_syntax_highlights},
     },
-    slots::{StageShell, StageSlotContribution},
-    theme::colors,
 };
 
 pub struct ConfigStagePresenter;
@@ -52,14 +51,14 @@ impl StagePresenter for ConfigStagePresenter {
                     .iter()
                     .map(|t| {
                         let kind_lbl = match t.kind {
-                            TrackKind::Video => "VIDEO",
-                            TrackKind::Audio => "AUDIO",
-                            TrackKind::Script => "SCRIPT",
-                            TrackKind::Signaling => "SIGNAL",
+                            TrackKind::Video => "视频",
+                            TrackKind::Audio => "音频",
+                            TrackKind::Script => "脚本",
+                            TrackKind::Signaling => "信令",
                         };
                         let params = match (t.width, t.height, t.sample_rate, t.channels) {
                             (Some(w), Some(h), _, _) => format!("{w}×{h}"),
-                            (_, _, Some(sr), Some(ch)) => format!("{sr} Hz · {ch} ch"),
+                            (_, _, Some(sr), Some(ch)) => format!("{sr} Hz · {ch} 声道"),
                             (_, _, Some(sr), None) => format!("{sr} Hz"),
                             _ => t.label.clone(),
                         };
@@ -86,7 +85,7 @@ impl StagePresenter for ConfigStagePresenter {
         }
 
         body = body
-            .children(sections.iter().map(|sec| render_summary_section(sec, cx)))
+            .children(sections.iter().map(render_summary_section))
             .when(!tracks_overview.is_empty(), |el| {
                 el.child(
                     div()
@@ -103,7 +102,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::text_secondary())
-                                .child("Container Tracks Overview"),
+                                .child("容器中的轨道"),
                         )
                         .children(tracks_overview.into_iter().enumerate().map(
                             |(i, (tid, kind_lbl, codec, params))| {
@@ -115,6 +114,8 @@ impl StagePresenter for ConfigStagePresenter {
                                     .border_color(colors::bg_elevated())
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
                                     .justify_between()
                                     .text_xs()
                                     .child(
@@ -127,7 +128,7 @@ impl StagePresenter for ConfigStagePresenter {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_primary())
-                                                    .child(format!("Track #{} · {codec}", tid.0)),
+                                                    .child(format!("轨道 #{} · {codec}", tid.0)),
                                             )
                                             .child(
                                                 div()
@@ -136,9 +137,8 @@ impl StagePresenter for ConfigStagePresenter {
                                             ),
                                     )
                                     .child(
-                                        Button::new(("hdr-track-cfg", i))
-                                            .label("Inspect Config")
-                                            .xsmall()
+                                        action(("hdr-track-cfg", i))
+                                            .label("查看配置")
                                             .outline()
                                             .on_click(move |_ev, window, cx| {
                                                 svc.dispatch(
@@ -169,16 +169,15 @@ impl StagePresenter for ConfigStagePresenter {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(colors::config_cyan())
-                                .child("Inspect configuration records"),
+                                .text_color(colors::config())
+                                .child("配置单元"),
                         )
                         .child(div().flex().flex_wrap().gap_2().children(
                             sub_units.iter().enumerate().map(|(i, (su_id, label))| {
                                 let su_id = *su_id;
                                 let svc = ctx.services.clone();
-                                Button::new(("cfg-sub", i))
+                                action(("cfg-sub", i))
                                     .label(label.clone())
-                                    .xsmall()
                                     .outline()
                                     .on_click(move |_ev, window, cx| {
                                         svc.dispatch(
@@ -197,7 +196,7 @@ impl StagePresenter for ConfigStagePresenter {
         }
 
         StageShell::new(body)
-            .header_left(StatusBadge::new("CONFIG RECORD").config())
+            .header_left(StatusBadge::new("配置记录").config())
             .header_left(
                 div()
                     .text_xs()

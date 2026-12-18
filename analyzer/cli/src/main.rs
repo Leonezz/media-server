@@ -2,8 +2,8 @@ use std::{path::PathBuf, time::Duration};
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    FrameId, demo, export_doctor_json, export_doctor_markdown, export_sample_bytes,
-    format_syntax_tree_text, inspect_lineage_node,
+    FrameId, demo, export_doctor_json, export_doctor_markdown, format_syntax_tree_text,
+    inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -133,23 +133,20 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
             output,
         } => {
             let session = load_session(&input)?;
-            let bytes = export_sample_bytes(
-                &session,
-                ExportRange {
-                    start_frame: start,
-                    end_frame: end,
-                    snap_to_gop_idr: !no_snap_idr,
-                },
-            )?;
+            let range = ExportRange {
+                start_frame: start,
+                end_frame: end,
+                snap_to_gop_idr: !no_snap_idr,
+            };
             let inputs = if input.demo {
                 &[][..]
             } else {
                 input.file.as_slice()
             };
-            analyzer_core::export::write_export(&output, &bytes, inputs)?;
+            let length = analyzer_core::export::write_sample(&session, range, &output, inputs)?;
             println!(
                 "Extracted {} bytes to {} (snap_to_gop_idr={})",
-                bytes.len(),
+                length,
                 output.display(),
                 !no_snap_idr
             );

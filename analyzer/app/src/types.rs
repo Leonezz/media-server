@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 
-use crate::TimelineItemCategory;
-use analyzer_core::{EntityAnchor, FrameId, LayerRole, PacketId, SubUnitId};
+use crate::{ReferenceSlot, TimelineItemCategory};
+use analyzer_core::{
+    EntityAnchor, FrameId, InspectTarget, LayerRole, PacketId, SubUnitId, TrackKind,
+};
 use serde::{Deserialize, Serialize};
 use wire_codec::NodeId;
 
@@ -27,10 +29,41 @@ impl DecodeGen {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum WorkspaceMode {
+pub enum AnalysisView {
     #[default]
-    Workbench,
-    Review,
+    Overview,
+    Timing,
+    Bitstream,
+    Video,
+    Audio,
+}
+
+impl AnalysisView {
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Timing,
+        Self::Bitstream,
+        Self::Video,
+        Self::Audio,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Timing => "Timing",
+            Self::Bitstream => "Bitstream",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+        }
+    }
+
+    pub const fn track_kind(self) -> Option<TrackKind> {
+        match self {
+            Self::Video => Some(TrackKind::Video),
+            Self::Audio => Some(TrackKind::Audio),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -61,20 +94,24 @@ pub enum InspectorTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TimelineAxisMode {
-    TimeProportional,
+    Source,
     #[default]
-    IndexUniform,
+    Decode,
+    Presentation,
+    Arrival,
+    PictureOrder,
 }
 
-/// Primary unit dimension displayed on Zone 1 Timeline.
+/// Shared timeline granularity. Only media with a presentation clock can use Time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TimelineDimension {
     #[default]
+    Time,
     Frames,
     Packets,
 }
 
-/// Category visibility filter for the unified single-row Zone 1 Timeline.
+/// Category visibility filter for the record strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TimelineTypeFilter {
     pub video: bool,
@@ -115,7 +152,7 @@ impl TimelineTypeFilter {
     }
 }
 
-/// Optional numeric polyline overlaid on top of Zone 1 Timeline Canvas.
+/// Optional numeric polyline overlaid on top of the record strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TimelineCurveOverlay {
     #[default]
@@ -227,39 +264,109 @@ pub enum OverlayState {
     },
 }
 
-/// Declared frontend capabilities so the engine/presenters can degrade gracefully (e.g. TUI vs GPUI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrontendCapabilities {
-    pub supports_pixel_stage: bool,
-    pub supports_mouse_probe: bool,
-    pub supports_docking: bool,
-    pub supports_file_dialogs: bool,
+pub enum ReferenceScope {
+    Block,
+    Picture,
+    Gop,
 }
 
-impl FrontendCapabilities {
-    pub const fn gpui() -> Self {
-        Self {
-            supports_pixel_stage: true,
-            supports_mouse_probe: true,
-            supports_docking: true,
-            supports_file_dialogs: true,
-        }
-    }
+/// A pin is relative to a session and survives stepping through pictures.
+/// A prediction slot only has meaning in its owning picture and slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoComparison {
+    Pinned(FrameId),
+    Reference(ReferenceSlot),
+}
 
-    pub const fn tui() -> Self {
-        Self {
-            supports_pixel_stage: false,
-            supports_mouse_probe: false,
-            supports_docking: false,
-            supports_file_dialogs: false,
+impl VideoComparison {
+    pub fn reference(self) -> Option<ReferenceSlot> {
+        match self {
+            Self::Reference(slot) => Some(slot),
+            Self::Pinned(_) => None,
         }
     }
 }
 
-impl Default for FrontendCapabilities {
+/// Hover, drag, pan and decoded surfaces are owned by the presentation layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoFocus {
+    pub graph: Option<ReferenceScope>,
+    pub probe: Option<(u32, u32)>,
+    pub comparison: Option<VideoComparison>,
+}
+
+impl Default for VideoFocus {
     fn default() -> Self {
-        Self::gpui()
+        Self {
+            graph: Some(ReferenceScope::Picture),
+            probe: None,
+            comparison: None,
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioScope {
+    Context,
+    Frame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioPlot {
+    Waveform,
+    Spectrum,
+}
+
+/// Navigation stores the sample index, FFT bin and presentation choices. PCM,
+/// scrolling, output devices and playback are owned by the active window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFocus {
+    pub scope: AudioScope,
+    pub plot: AudioPlot,
+    pub bin: Option<usize>,
+    pub sample: Option<usize>,
+    pub seconds: u32,
+}
+
+impl Default for AudioFocus {
+    fn default() -> Self {
+        Self {
+            scope: AudioScope::Context,
+            plot: AudioPlot::Waveform,
+            bin: None,
+            sample: None,
+            seconds: 5,
+        }
+    }
+}
+
+/// Stable identity for a manually selected layer, including packet siblings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectLayer {
+    pub role: LayerRole,
+    pub target: InspectTarget,
+    pub packet: Option<PacketId>,
+    pub unit: Option<SubUnitId>,
+}
+
+impl From<&analyzer_core::LineageNode> for InspectLayer {
+    fn from(node: &analyzer_core::LineageNode) -> Self {
+        Self {
+            role: node.role,
+            target: node.target,
+            packet: node.packet_id,
+            unit: node.sub_unit_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldPosition {
+    pub target: InspectTarget,
+    pub path: String,
+    pub byte: Option<usize>,
+    pub embedded_packet: Option<PacketId>,
 }
 
 /// Preserve the original anchor even after stepping between slices of a picture.
@@ -270,6 +377,31 @@ pub struct NavEntry {
     /// Stable across late packet links, unlike a slot or sibling index.
     #[serde(default)]
     pub codec_unit: Option<SubUnitId>,
+    #[serde(default)]
+    pub view: AnalysisView,
+    /// Diagnostics and syntax can share an anchor. Keep the evidence the
+    /// user chose, including a byte inspection of an otherwise textual record.
+    #[serde(default)]
+    pub inspector_tab: InspectorTab,
+    #[serde(default)]
+    pub data_mode: InspectorDataMode,
+    pub byte_domain: Option<crate::ByteDomain>,
+    pub syntax_scope: crate::SyntaxScope,
+    pub clock: TimelineAxisMode,
+    pub timing_mode: crate::TimingMode,
+    #[serde(default)]
+    pub video: VideoFocus,
+    pub audio: AudioFocus,
+    #[serde(default)]
+    pub field: Option<FieldPosition>,
+    #[serde(default)]
+    pub layer: Option<InspectLayer>,
+    /// The presentation instant before a cross-track view switch.
+    #[serde(default)]
+    pub aligned_from: Option<FrameId>,
+    /// A packet, issue or codec unit may represent the same picture.
+    #[serde(default)]
+    pub frame: Option<FrameId>,
 }
 
 /// Bounded browser-style Back/Forward anchor history stack per session.
@@ -291,8 +423,15 @@ impl NavHistory {
         }
     }
 
-    fn visible(&self, entry: &NavEntry) -> bool {
+    pub(crate) fn visible(&self, entry: &NavEntry) -> bool {
         !self.hide_transport || !matches!(entry.anchor, EntityAnchor::Transport(_))
+    }
+
+    pub(crate) fn previous_frame(&self, id: FrameId) -> Option<&NavEntry> {
+        self.back
+            .iter()
+            .rev()
+            .find(|entry| self.visible(entry) && entry.frame == Some(id))
     }
 
     pub fn can_back(&self) -> bool {
@@ -304,6 +443,7 @@ impl NavHistory {
     }
 
     pub fn push(&mut self, current: NavEntry) {
+        self.forward.clear();
         if self.back.back() == Some(&current) {
             return;
         }
@@ -311,7 +451,6 @@ impl NavHistory {
             self.back.pop_front();
         }
         self.back.push_back(current);
-        self.forward.clear();
     }
 
     pub fn step_back(&mut self, current: NavEntry) -> Option<NavEntry> {

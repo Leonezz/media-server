@@ -1,16 +1,15 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, ByteBacking, DiagnosticId, EntityAnchor, FrameId, InspectTarget, LayerRole,
-    LineageNode, LineageStack, PacketId, SessionOrigin, SignalingId, SubUnitId,
-    inspect_lineage_node,
+    AnalysisSession, DiagnosticId, EntityAnchor, FrameId, InspectTarget, LayerRole, LineageNode,
+    LineageStack, PacketId, SessionOrigin, SignalingId, SubUnitId, inspect_lineage_node,
 };
 use wire_codec::{BitHit, BitPos, NodeId};
 
 use super::SessionState;
 use crate::{
-    AppEffect, InspectorDataMode, InspectorTab, ListViewTab, NavEntry, TransportView,
-    project_stage_data,
+    AnalysisView, AppEffect, FieldPosition, InspectLayer, InspectorDataMode, InspectorTab,
+    ListViewTab, NavEntry, StageDataKind, TransportView, project_stage_data,
 };
 
 /// All entity IDs here are resolved together from the same anchor. Slot changes only
@@ -132,9 +131,31 @@ impl SelectionState {
         )
     }
 
-    pub(super) fn nav_entry(&self) -> NavEntry {
-        let codec_unit = self
-            .lineage_stack
+    fn active_layer(&self) -> Option<InspectLayer> {
+        self.lineage_stack.active_node().map(InspectLayer::from)
+    }
+
+    fn restore_inspect_layer(&mut self, layer: InspectLayer) {
+        if self.active_layer() == Some(layer) {
+            return;
+        }
+        for (index, slot) in self.lineage_stack.slots.iter().enumerate() {
+            if slot.role == layer.role
+                && let Some(sibling) = slot
+                    .siblings
+                    .iter()
+                    .position(|node| InspectLayer::from(node) == layer)
+            {
+                let delta = sibling as isize - slot.active_idx as isize;
+                self.lineage_stack.step_sibling(index, delta);
+                self.use_active_layer();
+                break;
+            }
+        }
+    }
+
+    fn active_codec_unit(&self) -> Option<SubUnitId> {
+        self.lineage_stack
             .slots
             .iter()
             .find(|slot| slot.role == LayerRole::CodecUnit && slot.siblings.len() > 1)
@@ -145,12 +166,7 @@ impl SelectionState {
                 self.lineage_stack
                     .active_node()
                     .is_some_and(|n| n.role == self.preferred_role)
-            });
-        NavEntry {
-            anchor: self.anchor,
-            role: self.preferred_role,
-            codec_unit,
-        }
+            })
     }
 
     fn restore_codec_unit(&mut self, id: SubUnitId, role: LayerRole) {
@@ -212,12 +228,19 @@ impl SessionState {
         if !strip {
             return Vec::new();
         }
+        self.byte_domain = None;
         if self.list_tab == ListViewTab::Transport {
             self.list_tab = ListViewTab::Packets;
         }
         let EntityAnchor::Transport(id) = self.selection.anchor else {
             return Vec::new();
         };
+        if let Some((packet, field)) = self.mounted_packet_field() {
+            let effects = self.select_anchor(EntityAnchor::Packet(packet), false);
+            self.restore_field(&field);
+            self.ensure_field_visible();
+            return effects;
+        }
         let local = self.selection.selected_byte_offset.or_else(|| {
             let view = self.inspect_view.as_ref()?;
             let node = view.tree.get(self.selection.selected_node_id?)?;
@@ -246,37 +269,235 @@ impl SessionState {
         effects
     }
 
-    /// Resolve a new anchor atomically. User navigation pins the current live position.
-    pub fn select_anchor(&mut self, anchor: EntityAnchor, record_history: bool) -> Vec<AppEffect> {
-        let entry = NavEntry {
-            anchor,
-            role: self.selection.preferred_role,
-            codec_unit: None,
-        };
-        self.select_entry(&entry, record_history)
+    /// Resolve the tag root only for fields *below* an HTTP packet row.
+    /// Restoring the row itself must not open a split tag.
+    pub(super) fn mounted_tag(&self, mut id: NodeId) -> Option<(PacketId, NodeId)> {
+        let view = self.inspect_view.as_ref()?;
+        if let Some(branch) = &self.packet_branch {
+            return Some((branch.packet, view.tree.root()?.id));
+        }
+        if !matches!(self.selection.anchor, EntityAnchor::Transport(_)) {
+            return None;
+        }
+        loop {
+            let parent = view.tree.get(id)?.parent?;
+            if let Some((packet, true)) = view.transport_packet(parent) {
+                return Some((packet, id));
+            }
+            id = parent;
+        }
     }
 
-    pub(super) fn select_entry(
-        &mut self,
-        entry: &NavEntry,
-        record_history: bool,
-    ) -> Vec<AppEffect> {
-        let anchor = entry.anchor;
+    /// Resolve the same field in standalone FLV coordinates. A byte offset
+    /// alone is ambiguous for adjacent bit fields such as Filter and TagType.
+    pub(super) fn mounted_packet_field(&self) -> Option<(PacketId, FieldPosition)> {
+        let tree = &self.inspect_view.as_ref()?.tree;
+        let id = self.selection.selected_node_id?;
+        let (packet, root) = self.mounted_tag(id)?;
+        let start = tree.get(root)?.span.byte_range().start;
+        let path = tree.node_path(id);
+        let path = path
+            .strip_prefix(&tree.node_path(root))?
+            .trim_start_matches('.')
+            .to_owned();
+        let byte = self
+            .selection
+            .selected_byte_offset
+            .and_then(|b| b.checked_sub(start));
+        Some((
+            packet,
+            FieldPosition {
+                target: InspectTarget::FlvTag,
+                path,
+                byte,
+                embedded_packet: None,
+            },
+        ))
+    }
+
+    /// Store semantic identifiers only. A regenerated tree can assign new
+    /// node ids, and HTTP packet contents may need to be expanded again.
+    pub fn current_position(&self) -> NavEntry {
+        let selection = &self.selection;
+        let field = self.inspect_view.as_ref().and_then(|view| {
+            let id = selection.selected_node_id?;
+            let embedded_packet = self.mounted_tag(id).map(|(packet, _)| packet);
+            Some(FieldPosition {
+                target: view.target,
+                path: view.tree.node_path(id),
+                byte: selection.selected_byte_offset,
+                embedded_packet,
+            })
+        });
+        NavEntry {
+            anchor: selection.anchor,
+            role: selection.preferred_role,
+            codec_unit: selection.active_codec_unit(),
+            layer: selection.active_layer(),
+            view: self.analysis_view,
+            inspector_tab: self.inspector_tab,
+            data_mode: self.inspector_data_mode,
+            byte_domain: self.byte_domain,
+            syntax_scope: self.syntax_scope,
+            clock: self.timeline_axis,
+            timing_mode: self.timing_mode,
+            video: self.video_focus,
+            audio: self.audio_focus,
+            field,
+            aligned_from: self.aligned_from,
+            frame: self.selection.selected_frame,
+        }
+    }
+
+    pub(super) fn restore_position(&mut self, entry: &NavEntry) -> Vec<AppEffect> {
+        self.live.pin();
+        let effects = if self.selection.anchor == entry.anchor
+            && self.selection.preferred_role == entry.role
+            && self.selection.active_codec_unit() == entry.codec_unit
+            && self.selection.active_layer() == entry.layer
+        {
+            Vec::new()
+        } else {
+            self.resolve_anchor(entry.anchor, entry.role, entry.codec_unit, entry.layer)
+        };
+        self.analysis_view = entry.view;
+        self.video_focus = entry.video;
+        self.audio_focus = entry.audio;
+        self.aligned_from = entry.aligned_from;
+        self.inspector_tab = entry.inspector_tab;
+        self.inspector_data_mode = entry.data_mode;
+        self.byte_domain = entry.byte_domain;
+        self.syntax_scope = entry.syntax_scope;
+        self.timeline_axis = entry.clock;
+        self.timing_mode = entry.timing_mode;
+        self.leave_packet();
+        if let Some(field) = &entry.field {
+            self.restore_field(field);
+        } else {
+            self.selection.selected_node_id = None;
+            self.selection.selected_byte_offset = None;
+        }
+        effects
+    }
+
+    fn restore_field(&mut self, field: &FieldPosition) {
+        let Some(view) = self.inspect_view.as_ref() else {
+            return;
+        };
+        let packet_node = field.embedded_packet.and_then(|packet| {
+            view.transport_packet_nodes()
+                .find_map(|(node, id)| (id == packet).then_some(node))
+        });
+        if let Some(node) = packet_node {
+            self.expand_transport_packet(node);
+        }
+        if let Some(view) = &self.inspect_view
+            && view.target == field.target
+            && let Some(node) = view.tree.find_by_path(&field.path)
+            && view.tree.node_path(node.id) == field.path
+        {
+            let byte = field.byte.filter(|byte| {
+                *byte < view.raw_bytes.len() && node.span.byte_range().contains(byte)
+            });
+            self.select_syntax_node(node.id);
+            self.selection.selected_byte_offset = byte;
+        }
+    }
+
+    /// Opening a child from the expanded transport list has a specific
+    /// return row when the tree still points to the generic payload. Record
+    /// it at click time. Explicit syntax fields and byte choices take priority.
+    fn position_before_anchor(&self, next: EntityAnchor) -> NavEntry {
+        let mut position = self.current_position();
+        if let (EntityAnchor::Transport(record), EntityAnchor::Packet(packet)) =
+            (position.anchor, next)
+            && self.list_tab == ListViewTab::Transport
+            && self.expanded_transport == Some(record)
+            && let Some(field) = &mut position.field
+            && field.byte.is_none()
+            && let Some(view) = &self.inspect_view
+            && view.transport_payload() == self.selection.selected_node_id
+            && let Some((node, _)) = view.transport_packet_nodes().find(|&(_, id)| id == packet)
+        {
+            field.path = view.tree.node_path(node);
+        }
+        position
+    }
+
+    /// Resolve a new anchor atomically. User navigation pins the current live position.
+    pub fn select_anchor(&mut self, anchor: EntityAnchor, record_history: bool) -> Vec<AppEffect> {
         if self.transport_view != TransportView::Full
             && matches!(anchor, EntityAnchor::Transport(_))
         {
             return Vec::new();
         }
         if record_history {
-            self.live.following = false;
+            self.live.pin();
             if self.selection.anchor != anchor {
-                self.navigation.history.push(self.selection.nav_entry());
+                self.navigation
+                    .history
+                    .push(self.position_before_anchor(anchor));
             }
         }
+        self.aligned_from = None;
+        let effects = self.resolve_anchor(anchor, self.selection.preferred_role, None, None);
+        if self.analysis_view.track_kind().is_some() {
+            self.analysis_view = match self.stage_data {
+                StageDataKind::Video { .. } => AnalysisView::Video,
+                StageDataKind::Audio { .. } => AnalysisView::Audio,
+                _ if matches!(anchor, EntityAnchor::TrackTime { .. }) => self.analysis_view,
+                _ => AnalysisView::Bitstream,
+            };
+        }
+        effects
+    }
+
+    /// Resolve against the selected picture, without assigning reference semantics
+    /// to a manual pin. A different track can temporarily hide a pin.
+    pub fn comparison_target(
+        &self,
+        comparison: crate::VideoComparison,
+    ) -> Option<analyzer_core::FrameId> {
+        let StageDataKind::Video { frame_id, .. } = self.stage_data else {
+            return None;
+        };
+        let target = match comparison {
+            crate::VideoComparison::Pinned(id) => id,
+            crate::VideoComparison::Reference(slot) => {
+                slot.target(self.session.picture_references(frame_id)?)?
+            }
+        };
+        (self.session.frame(target)?.track_id == self.session.frame(frame_id)?.track_id)
+            .then_some(target)
+    }
+
+    fn resolve_anchor(
+        &mut self,
+        anchor: EntityAnchor,
+        role: LayerRole,
+        codec_unit: Option<SubUnitId>,
+        layer: Option<InspectLayer>,
+    ) -> Vec<AppEffect> {
         self.snapshot_current_watches();
-        self.selection = SelectionState::resolve(&self.session, anchor, entry.role);
-        if let Some(id) = entry.codec_unit {
-            self.selection.restore_codec_unit(id, entry.role);
+        let previous = self.selection.selected_frame;
+        self.selection = SelectionState::resolve(&self.session, anchor, role);
+        if self.selection.selected_frame != previous {
+            if matches!(
+                self.video_focus.comparison,
+                Some(crate::VideoComparison::Reference(_))
+            ) {
+                self.video_focus.comparison = None;
+            }
+            let track = |id| self.session.frame(id).map(|f| f.track_id);
+            if previous.and_then(track) != self.selection.selected_frame.and_then(track) {
+                self.video_focus.probe = None;
+            }
+        }
+        if let Some(id) = codec_unit {
+            self.selection.restore_codec_unit(id, role);
+        }
+        if let Some(layer) = layer {
+            self.selection.restore_inspect_layer(layer);
         }
         // Explicit drill-downs reveal their destination. Ordinary frame navigation
         // preserves the inspector the user is working in.
@@ -297,6 +518,7 @@ impl SessionState {
     }
 
     pub fn refresh_inspect_view(&mut self) {
+        self.packet_branch = None;
         self.watched_fields.clear();
         self.selection.selected_node_id = None;
         self.selection.selected_byte_offset = None;
@@ -381,112 +603,10 @@ impl SessionState {
 
     fn inspect_active_layer(&mut self) {
         self.snapshot_current_watches();
-        self.live.following = false;
+        self.live.pin();
         self.selection.use_active_layer();
         self.inspector_data_mode = InspectorDataMode::Auto;
         self.refresh_inspect_view();
-    }
-
-    pub(crate) fn reveal_transport_payload(&mut self) {
-        let Some(view) = &self.inspect_view else {
-            return;
-        };
-        let Some(id) = view.transport_payload() else {
-            return;
-        };
-        self.collapsed_paths
-            .remove(&(view.target, view.tree.node_path(id)));
-        self.select_syntax_node(id);
-    }
-
-    /// Only parse the chosen complete tag. Its mounted spans and all existing
-    /// node IDs remain in the HTTP buffer, so Hex does not switch sources.
-    pub(crate) fn expand_transport_packet(&mut self, id: NodeId) -> bool {
-        let Some(view) = &mut self.inspect_view else {
-            return false;
-        };
-        if !matches!(view.transport_packet(id), Some((_, true))) {
-            return false;
-        }
-        if !Arc::make_mut(view).expand_transport_packet(id) {
-            return false;
-        }
-        self.collapsed_paths
-            .remove(&(view.target, view.tree.node_path(id)));
-        self.select_syntax_node(id);
-        self.refresh_watches();
-        true
-    }
-
-    pub fn is_path_collapsed(&self, target: InspectTarget, path: &str) -> bool {
-        self.collapsed_paths
-            .iter()
-            .any(|(t, p)| *t == target && p == path)
-    }
-
-    pub fn toggle_path_collapsed(&mut self, target: InspectTarget, path: String) {
-        let key = (target, path);
-        if self.collapsed_paths.remove(&key) {
-            // Bring newly revealed packets into view even when chunk_data
-            // was the last visible row of a long HTTP record.
-            if let Some(view) = &self.inspect_view
-                && view.target == target
-                && let Some(payload) = view.transport_payload()
-                && view.tree.node_path(payload) == key.1
-            {
-                self.select_syntax_node(payload);
-            }
-        } else {
-            // Folding the selected field's parent must not leave a hidden cursor.
-            if let Some(view) = &self.inspect_view
-                && view.target == target
-                && let Some(selected) = self.selection.selected_node_id
-                && let Some(parent) = view
-                    .tree
-                    .ancestors_and_self(selected)
-                    .into_iter()
-                    .find(|&id| id != selected && view.tree.node_path(id) == key.1)
-            {
-                self.select_syntax_node(parent);
-            }
-            self.collapsed_paths.insert(key);
-        }
-    }
-
-    /// The keyboard cursor and the rendered tree share the same pre-order, including
-    /// subtrees mounted after the outer parser has finished.
-    pub fn visible_syntax_nodes(&self) -> Vec<NodeId> {
-        let Some(view) = &self.inspect_view else {
-            return Vec::new();
-        };
-        let mut ids = view.tree.preorder_ids();
-        if !self.collapsed_paths.is_empty() {
-            let mut folded_depth = None;
-            ids.retain(|&id| {
-                let node = &view.tree.nodes[id.index()];
-                if folded_depth.is_some_and(|depth| node.depth > depth) {
-                    return false;
-                }
-                folded_depth = self
-                    .is_path_collapsed(view.target, &view.tree.node_path(id))
-                    .then_some(node.depth);
-                true
-            });
-        }
-        ids
-    }
-
-    pub(crate) fn step_syntax_node(&mut self, forward: bool) -> Option<NodeId> {
-        let ids = self.visible_syntax_nodes();
-        let cursor = ids
-            .iter()
-            .position(|id| Some(*id) == self.selection.selected_node_id);
-        let index = match cursor {
-            None => 0,
-            Some(i) if forward => i + 1,
-            Some(i) => i.checked_sub(1)?,
-        };
-        self.select_syntax_node(*ids.get(index)?)
     }
 
     pub(crate) fn select_syntax_node(&mut self, id: NodeId) -> Option<NodeId> {
@@ -498,7 +618,7 @@ impl SessionState {
                     .remove(&(view.target, view.tree.node_path(ancestor)));
             }
         }
-        self.live.following = false;
+        self.live.pin();
         self.selection.selected_node_id = Some(id);
         self.selection.selected_byte_offset = None;
         Some(id)
@@ -559,43 +679,9 @@ impl SessionState {
         Some(id)
     }
 
-    /// Resolve a stream-absolute byte offset across the active `InspectView` or surrounding
-    /// container header / frame / packet, jumping selection if needed and selecting the node
-    /// covering that byte.
-    pub fn select_stream_byte_offset(&mut self, abs_offset: usize) -> Vec<AppEffect> {
-        if self
-            .inspect_view
-            .as_ref()
-            .is_some_and(|v| !matches!(v.backing, ByteBacking::StreamSlice { .. }))
-        {
-            // Detached HTTP records, reassembled units and transcripts use local offsets.
-            self.select_byte_offset(abs_offset);
-            return Vec::new();
-        }
-        if let Some(view) = &self.inspect_view
-            && let ByteBacking::StreamSlice { layer_range, .. } = &view.backing
-            && layer_range.contains(&abs_offset)
-        {
-            self.select_byte_offset(abs_offset - layer_range.start);
-            return Vec::new();
-        }
-
-        let Some(anchor) = self.session.anchor_at_offset(abs_offset) else {
-            return Vec::new();
-        };
-        let effects = self.select_anchor(anchor, true);
-        if let Some(view) = &self.inspect_view
-            && let ByteBacking::StreamSlice { layer_range, .. } = &view.backing
-            && layer_range.contains(&abs_offset)
-        {
-            self.select_byte_offset(abs_offset - layer_range.start);
-        }
-        effects
-    }
-
     /// Default watches are real fields of the current syntax tree. Explicit pins and
     /// removals survive a visit to another layer without leaking into unrelated protocols.
-    fn refresh_watches(&mut self) {
+    pub(super) fn refresh_watches(&mut self) {
         self.watched_fields.clear();
         let Some(view) = &self.inspect_view else {
             return;
@@ -792,6 +878,7 @@ mod tests {
                 inspect_target: InspectTarget::Http(kind),
                 http: Some(HttpRecord {
                     kind,
+                    chunk_number: (kind == HttpPartKind::Chunk).then_some(1),
                     bytes: raw.into(),
                     data_range,
                     media_range: None,
@@ -803,11 +890,11 @@ mod tests {
         assert!(matches!(
             &tab.stage_data,
             StageDataKind::Transport {
-                preview: Some(("HTTP · raw text", text)),
+                preview: Some(("HTTP 原文", text)),
                 ..
             } if text == head
         ));
-        tab.select_stream_byte_offset(10);
+        tab.select_byte_offset(10);
         assert_eq!(tab.selection.anchor, EntityAnchor::Transport(response));
         let view = tab.inspect_view.as_ref().unwrap();
         let node = view
@@ -817,7 +904,7 @@ mod tests {
         assert_eq!(&view.raw_bytes[node.span.byte_range()], b"200");
         tab.select_anchor(EntityAnchor::Transport(chunk), true);
         for (pos, field) in [(0, "chunk_size"), (5, "chunk_data"), (7, "chunk_delimiter")] {
-            tab.select_stream_byte_offset(pos);
+            tab.select_byte_offset(pos);
             assert_eq!(tab.selection.anchor, EntityAnchor::Transport(chunk));
             let view = tab.inspect_view.as_ref().unwrap();
             let node = view
@@ -858,11 +945,11 @@ mod tests {
             tab.stage_data,
             StageDataKind::Signaling {
                 direction: SignalingDirection::ServerToClient,
-                preview: Some(("Redacted transcript · local offsets only", _)),
+                preview: Some(("脱敏文本 · 仅有局部偏移", _)),
                 ..
             }
         ));
-        tab.select_stream_byte_offset(2);
+        tab.select_byte_offset(2);
         assert_eq!(tab.selection.anchor, EntityAnchor::Signaling(id));
         assert_eq!(tab.selection.selected_byte_offset, Some(2));
         let view = tab.inspect_view.as_ref().unwrap();
@@ -878,12 +965,15 @@ mod tests {
         assert!(matches!(
             tab.stage_data,
             StageDataKind::Metadata {
-                label: "Container Meta",
+                kind: crate::MetadataKind::Container,
                 ..
             }
         ));
         let view = tab.inspect_view.as_ref().unwrap();
         assert_eq!(view.target, InspectTarget::FlvTag);
-        assert!(matches!(view.backing, ByteBacking::StreamSlice { .. }));
+        assert!(matches!(
+            view.backing,
+            analyzer_core::ByteBacking::StreamSlice { .. }
+        ));
     }
 }

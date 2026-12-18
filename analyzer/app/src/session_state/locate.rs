@@ -1,0 +1,326 @@
+//! A location always identifies its coordinate system. A pending request
+//! follows its original track even if the user inspects another track.
+use analyzer_core::{EntityAnchor, FrameId, InspectTarget, TrackId};
+use wire_codec::NodeId;
+
+use super::SessionState;
+use crate::{AnalysisView, AppEffect, ByteDomain, InspectorDataMode, InspectorTab};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeTarget {
+    pub track: TrackId,
+    pub pts_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeMatch {
+    Nearest(FrameId),
+    Gap,
+    Indexing,
+    Outside,
+    NoClock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Location {
+    Record(FrameId),
+    Time(TimeTarget),
+    Byte { domain: ByteDomain, offset: usize },
+    Field { target: InspectTarget, id: NodeId },
+}
+
+impl SessionState {
+    /// Select a track with actual presentation timestamps. Config records
+    /// and fabricated display spacing on raw streams do not establish a clock.
+    pub fn time_target(&self, pts_ms: i64) -> Option<TimeTarget> {
+        let preferred = self.presentation_position().map(|(track, _)| track);
+        let kind = self.analysis_view.track_kind();
+        self.session
+            .tracks
+            .iter()
+            .filter(|t| kind.is_none_or(|kind| t.kind == kind))
+            .filter(|t| {
+                self.session
+                    .nearest_presentation(t.id, pts_ms)
+                    .and_then(|id| self.session.frame_time(id))
+                    .is_some()
+            })
+            .min_by_key(|t| {
+                (
+                    Some(t.id) != preferred,
+                    t.kind != analyzer_core::TrackKind::Video,
+                )
+            })
+            .map(|track| TimeTarget {
+                track: track.id,
+                pts_ms,
+            })
+    }
+
+    pub fn resolve_time(&self, target: TimeTarget) -> TimeMatch {
+        let TimeTarget { track, pts_ms } = target;
+        let Some(lane) = self.timeline_model.presentation.track(track) else {
+            return TimeMatch::NoClock;
+        };
+        let Some(time) = pts_ms.checked_mul(1_000) else {
+            return TimeMatch::Outside;
+        };
+        let range = lane.extent();
+        if time < range.start {
+            return TimeMatch::Outside;
+        }
+        if time > range.end
+            || (time == range.end && lane.points().last().is_none_or(|p| p.at != time))
+        {
+            return if self.coverage.and_then(|c| c.task).is_some() {
+                TimeMatch::Indexing
+            } else {
+                TimeMatch::Outside
+            };
+        }
+        lane.hit(time)
+            .map_or(TimeMatch::Gap, |p| TimeMatch::Nearest(p.id))
+    }
+
+    pub fn byte_location(&self, offset: usize) -> Option<Location> {
+        let projection = self.navigation_bytes();
+        if offset >= projection.source.len() {
+            return None;
+        }
+        let domain = projection.domain;
+        (projection.to_local(offset).is_some()
+            || match domain {
+                ByteDomain::Media => self.session.media_byte_anchor(offset).is_some(),
+                ByteDomain::Local => false,
+                _ => self
+                    .session
+                    .http_record_at(domain.direction()?, offset)
+                    .is_some(),
+            })
+        .then_some(Location::Byte { domain, offset })
+    }
+
+    pub(crate) fn locate(&mut self, location: Location) -> Vec<AppEffect> {
+        let location = match location {
+            Location::Time(target) => match self.resolve_time(target) {
+                TimeMatch::Nearest(id) => Location::Record(id),
+                TimeMatch::Gap => {
+                    return self.open_in_view(
+                        AnalysisView::Audio,
+                        EntityAnchor::TrackTime {
+                            track: target.track,
+                            pts_us: target.pts_ms.saturating_mul(1_000),
+                        },
+                    );
+                }
+                TimeMatch::Indexing => {
+                    let Some(task_id) = self.coverage.and_then(|c| c.task) else {
+                        return vec![];
+                    };
+                    self.requested_time = Some(target);
+                    return vec![AppEffect::IndexTime {
+                        task_id,
+                        target: Some(target),
+                    }];
+                }
+                _ => return vec![],
+            },
+            location => location,
+        };
+        let before = self.current_position();
+        let mut effects = vec![];
+        match location {
+            Location::Record(id) if self.session.frame(id).is_some() => {
+                if self.analysis_view == AnalysisView::Overview {
+                    self.analysis_view = AnalysisView::Timing;
+                }
+                if self.selection.anchor != EntityAnchor::Frame(id) {
+                    effects = self.select_anchor(EntityAnchor::Frame(id), false);
+                }
+                if self.analysis_view == AnalysisView::Bitstream {
+                    self.inspector_tab = InspectorTab::SyntaxHex;
+                }
+            }
+            Location::Byte { offset, .. } if self.byte_location(offset) == Some(location) => {
+                effects = self.select_display_byte_with_history(offset, false);
+                self.analysis_view = AnalysisView::Bitstream;
+                self.inspector_tab = InspectorTab::SyntaxHex;
+                self.inspector_data_mode = InspectorDataMode::ForceHex;
+            }
+            Location::Field { target, id }
+                if self
+                    .inspect_view
+                    .as_ref()
+                    .is_some_and(|v| v.target == target && v.tree.get(id).is_some()) =>
+            {
+                self.analysis_view = AnalysisView::Bitstream;
+                self.inspector_tab = InspectorTab::SyntaxHex;
+                self.select_syntax_node(id);
+            }
+            _ => return vec![],
+        }
+        if self.analysis_view == AnalysisView::Bitstream {
+            self.ensure_field_visible();
+        }
+        self.live.pin();
+        if self.current_position() != before {
+            self.navigation.history.push(before);
+        }
+        effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppCommand, WorkspaceEngine};
+    use analyzer_core::demo;
+    fn engine() -> WorkspaceEngine {
+        let session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        WorkspaceEngine::new(vec![("demo".into(), None, session)]).0
+    }
+
+    #[test]
+    fn media_hex_walks_the_entire_file_including_back_pointers() {
+        use analyzer_core::{EntityAnchor, InspectTarget};
+        let mut engine = engine();
+        let tab = engine.active_tab_mut();
+        let len = tab.session.source.len();
+        let mut pointers = Vec::new();
+        for offset in 0..len {
+            assert_eq!(
+                tab.byte_location(offset),
+                Some(Location::Byte {
+                    domain: ByteDomain::Media,
+                    offset
+                })
+            );
+            tab.select_display_byte_with_history(offset, false);
+            let view = tab.inspect_view.as_ref().unwrap();
+            let local = tab
+                .selection
+                .selected_byte_offset
+                .unwrap_or_else(|| panic!("no selection at {offset}"));
+            assert_eq!(
+                tab.byte_projection(view).to_display(local),
+                Some(offset),
+                "byte {offset}"
+            );
+            if view.target == InspectTarget::FlvPreviousTagSize {
+                let start = offset - local;
+                assert_eq!(tab.selection.anchor, EntityAnchor::SourceBytes(start));
+                assert_eq!(tab.inspected_packet(), None);
+                assert_eq!(tab.inspected_frame(), None);
+                assert!(view.error_message.is_none());
+                assert_eq!(
+                    view.tree
+                        .find_by_path("previous_tag_size")
+                        .unwrap()
+                        .span
+                        .byte_range(),
+                    0..4
+                );
+                if local == 0 {
+                    pointers.push(start);
+                }
+            }
+            assert_eq!(
+                tab.adjacent_display_byte(1),
+                (offset + 1 < len).then_some(offset + 1)
+            );
+        }
+        assert_eq!(
+            pointers,
+            std::iter::once(9)
+                .chain(tab.session.packets.iter().map(|p| p.byte_range.end))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(tab.byte_location(len), None);
+        let location = tab.byte_location(10).unwrap();
+        tab.locate(location);
+        let position = tab.current_position();
+        assert_eq!(tab.adjacent_display_byte(-1), Some(9));
+        tab.select_display_byte(8);
+        tab.navigate_back();
+        assert_eq!(tab.current_position(), position);
+        assert_eq!(tab.adjacent_display_byte(1), Some(11));
+    }
+
+    #[test]
+    fn field_and_absolute_byte_jumps_each_take_one_step_back() {
+        let mut engine = engine();
+        let original = engine.active_tab().current_position();
+        let tab = engine.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        let loc = Location::Field {
+            target: view.target,
+            id: view.tree.nodes[1].id,
+        };
+        engine.reduce(AppCommand::Locate(loc));
+        let field = engine.active_tab().current_position();
+        assert_eq!(field.view, AnalysisView::Bitstream);
+        assert!(field.field.is_some());
+        let offset = engine.active_tab().session.frames[5].byte_range.start + 1;
+        let byte = engine.active_tab().byte_location(offset).unwrap();
+        engine.reduce(AppCommand::Locate(byte));
+        let tab = engine.active_tab();
+        let projection = tab.byte_projection(tab.inspect_view.as_ref().unwrap());
+        assert_eq!(
+            projection.to_display(tab.selection.selected_byte_offset.unwrap()),
+            Some(offset)
+        );
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), field);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), original);
+    }
+
+    #[test]
+    fn audio_time_keeps_an_uncovered_cursor_and_chooses_the_containing_frame() {
+        let mut engine = engine();
+        let tab = engine.active_tab_mut();
+        tab.open_in_view(AnalysisView::Audio, EntityAnchor::Frame(FrameId(4)));
+        let at = tab.time_target(20).unwrap();
+        assert_eq!(tab.resolve_time(at), TimeMatch::Nearest(FrameId(4)));
+        let missing = tab.time_target(132).unwrap();
+        assert_eq!(tab.resolve_time(missing), TimeMatch::Gap);
+        assert!(tab.locate(Location::Time(missing)).is_empty());
+        assert!(tab.media_gap());
+        assert!(tab.inspected_frame().is_none());
+        assert!(tab.inspect_view.is_none());
+        assert!(tab.decoded_audio_frame.is_none());
+        assert_eq!(tab.presentation_position(), Some((missing.track, 132_000)));
+        let neighbors = tab.gap_neighbors();
+        assert!(neighbors[0].is_some() && neighbors[1].is_some());
+        let gap = tab.current_position();
+        tab.locate(tab.byte_location(10).unwrap());
+        assert_eq!(tab.selection.anchor, EntityAnchor::SourceBytes(9));
+        tab.navigate_back();
+        assert_eq!(tab.current_position(), gap);
+        tab.step_frame(1);
+        assert_eq!(tab.inspected_frame(), neighbors[1]);
+        tab.navigate_back();
+        assert_eq!(tab.current_position(), gap);
+        tab.step_frame(-1);
+        assert_eq!(tab.inspected_frame(), neighbors[0]);
+        tab.navigate_back();
+        tab.navigate_back();
+        assert_eq!(tab.inspected_frame(), Some(FrameId(4)));
+    }
+
+    #[test]
+    fn out_of_bounds_and_changed_domains_do_not_move_the_cursor() {
+        let mut engine = engine();
+        let original = engine.active_tab().current_position();
+        assert!(engine.active_tab().byte_location(usize::MAX).is_none());
+        let goal = engine.active_tab().time_target(i64::MAX).unwrap();
+        assert_eq!(engine.active_tab().resolve_time(goal), TimeMatch::Outside);
+        engine.reduce(AppCommand::Locate(Location::Time(goal)));
+        engine.reduce(AppCommand::Locate(Location::Byte {
+            domain: ByteDomain::Sent,
+            offset: 0,
+        }));
+        assert_eq!(engine.active_tab().current_position(), original);
+        assert!(!engine.active_tab().navigation.history.can_back());
+    }
+}

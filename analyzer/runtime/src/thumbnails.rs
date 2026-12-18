@@ -7,91 +7,110 @@ use image::{
     imageops::{FilterType, resize},
 };
 
-const MAX_THUMBNAILS: usize = 48;
+/// The same frame can appear as a small timeline cell or a large poster.
+/// Include its intended display size in the cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThumbnailRequest {
+    Timeline(FrameId),
+    Card(FrameId),
+    Poster(FrameId),
+}
 
-pub fn build(session: &AnalysisSession, cancelled: &AtomicBool) -> Vec<(FrameId, RgbaImage)> {
+impl From<FrameId> for ThumbnailRequest {
+    fn from(id: FrameId) -> Self {
+        Self::Timeline(id)
+    }
+}
+
+impl ThumbnailRequest {
+    fn size(self, width: u32, height: u32) -> (u32, u32) {
+        let (max_w, max_h) = match self {
+            Self::Timeline(_) => (96., 54.),
+            Self::Card(_) => (256., 144.),
+            Self::Poster(_) => (960., 540.),
+        };
+        let scale = (max_w / width as f32).min(max_h / height as f32).min(1.);
+        let scaled = |dim| ((dim as f32 * scale).round() as u32).max(1);
+        (scaled(width), scaled(height))
+    }
+}
+
+/// One result for each completed record, including unavailable pictures.
+/// A cancelled in-flight request is not evidence of an unavailable picture.
+/// Callers supply only the visible rows in source order. Keep one decoder for
+/// adjacent pictures and never run a scan of the rest of the recording.
+pub fn build<K: Copy + Into<ThumbnailRequest>>(
+    session: &AnalysisSession,
+    ids: &[K],
+    cancelled: &AtomicBool,
+) -> Vec<(K, Option<RgbaImage>)> {
     let stopped = || cancelled.load(Ordering::Relaxed);
     let mut decoder = HybridVideoDecoder::new();
-    let mut images = Vec::new();
-    for id in sample_ids(session, stopped) {
-        if stopped() {
-            break;
-        }
-        let state = decoder.decode_thumbnail(session, id, stopped);
-        let Some(frame) = state.frame() else {
-            continue;
-        };
-        if stopped() {
-            break;
-        }
-        let scale = (96.0 / frame.width as f32)
-            .min(54.0 / frame.height as f32)
-            .min(1.0);
-        let width = ((frame.width as f32 * scale).round() as u32).max(1);
-        let height = ((frame.height as f32 * scale).round() as u32).max(1);
-        // Sample at twice the thumbnail resolution. This avoids allocating and
-        // converting a full-size BGRA image for every 4K/8K keyframe.
-        let sw = (2 * width).min(frame.width);
-        let sh = (2 * height).min(frame.height);
-        let src = RgbaImage::from_fn(sw, sh, |x, y| {
-            let x = (2 * x + 1) * frame.width / (2 * sw);
-            let y = (2 * y + 1) * frame.height / (2 * sh);
-            let pixel = frame
-                .probe_pixel(x, y)
-                .expect("sample inside decoded picture");
-            Rgba([pixel.b, pixel.g, pixel.r, 255])
-        });
-        images.push((id, resize(&src, width, height, FilterType::Triangle)));
-    }
-    images
-}
-
-/// Spread the thumbnail budget over keyframes across the entire recording.
-fn sample_ids(session: &AnalysisSession, cancelled: impl Fn() -> bool) -> Vec<FrameId> {
-    let candidates = |kind| {
-        session
-            .frames
-            .iter()
-            .take_while(|_| !cancelled())
-            .filter(move |f| {
-                f.kind == kind
-                    && !f.is_corrupted
-                    && matches!(f.codec, CodecKind::H264 | CodecKind::Hevc)
-                    // HEVC replay requires an indexed access point and every
-                    // active list slot. Do not spend the budget on known failures.
-                    && (f.codec != CodecKind::Hevc
-                        || session.picture_references(f.id).is_some_and(|p| {
-                            matches!(p.details, analyzer_core::PictureDetails::Hevc { decode_start: Some(_), .. })
-                                && !p.skipped_rasl() && p.missing_slot_count() == 0
-                        }))
-            })
-            .map(|f| f.id)
-    };
-    let mut ids = sample(candidates(FrameKind::VideoKey), MAX_THUMBNAILS);
-    ids.extend(sample(
-        candidates(FrameKind::VideoDelta),
-        MAX_THUMBNAILS - ids.len(),
-    ));
-    ids.sort_unstable();
-    ids
-}
-
-/// Make two linear passes, keeping only the chosen IDs even for long recordings.
-fn sample(mut ids: impl Iterator<Item = FrameId> + Clone, limit: usize) -> Vec<FrameId> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let total = ids.clone().count();
-    let count = total.min(limit);
-    let mut next = 0;
-    (0..count)
-        .map_while(|i| {
-            let index = i * (total - 1) / count.saturating_sub(1).max(1);
-            let item = ids.nth(index - next)?;
-            next = index + 1;
-            Some(item)
+    ids.iter()
+        .copied()
+        .take_while(|_| !stopped())
+        .map_while(|id| {
+            let image = thumbnail(session, &mut decoder, id.into(), stopped);
+            (!stopped()).then_some((id, image))
         })
         .collect()
+}
+
+fn thumbnail(
+    session: &AnalysisSession,
+    decoder: &mut HybridVideoDecoder,
+    request: ThumbnailRequest,
+    stopped: impl Fn() -> bool,
+) -> Option<RgbaImage> {
+    let (ThumbnailRequest::Timeline(id)
+    | ThumbnailRequest::Card(id)
+    | ThumbnailRequest::Poster(id)) = request;
+    let record = session.frame(id)?;
+    if record.is_corrupted || !matches!(record.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+        return None;
+    }
+    match record.codec {
+        CodecKind::H264 => {}
+        CodecKind::Hevc
+            if session.picture_references(id).is_some_and(|p| {
+                matches!(
+                    p.details,
+                    analyzer_core::PictureDetails::Hevc {
+                        decode_start: Some(_),
+                        ..
+                    }
+                ) && !p.skipped_rasl()
+                    && p.missing_slot_count() == 0
+            }) => {}
+        _ => return None,
+    }
+    let state = decoder.decode_thumbnail(session, id, &stopped);
+    let frame = state.frame()?;
+    if stopped() {
+        return None;
+    }
+    let (width, height) = request.size(frame.width, frame.height);
+    // Sample at twice the thumbnail resolution. This avoids allocating and
+    // converting a full-size BGRA image for every 4K/8K keyframe.
+    let sw = (2 * width).min(frame.width);
+    let sh = (2 * height).min(frame.height);
+    let mut src = RgbaImage::new(sw, sh);
+    for (y, row) in src.rows_mut().enumerate() {
+        if y % 16 == 0 && stopped() {
+            return None;
+        }
+        let y = (2 * y as u32 + 1) * frame.height / (2 * sh);
+        for (x, sample) in row.enumerate() {
+            let x = (2 * x as u32 + 1) * frame.width / (2 * sw);
+            let pixel = frame.probe_pixel(x, y)?;
+            *sample = Rgba([pixel.b, pixel.g, pixel.r, 255]);
+        }
+    }
+    if (sw, sh) == (width, height) {
+        Some(src)
+    } else {
+        Some(resize(&src, width, height, FilterType::Triangle))
+    }
 }
 
 #[cfg(test)]
@@ -99,16 +118,69 @@ mod tests {
     use super::*;
     use analyzer_core::{ByteSource, InputFormat};
 
+    fn all(session: &AnalysisSession, cancel: &AtomicBool) -> Vec<(FrameId, RgbaImage)> {
+        let ids = session.frames.iter().map(|f| f.id).collect::<Vec<_>>();
+        build(session, &ids, cancel)
+            .into_iter()
+            .filter_map(|(id, image)| Some((id, image?)))
+            .collect()
+    }
+
     #[test]
-    fn thumbnails_cover_the_end_and_obey_the_budget() {
-        let ids = (0..200).map(FrameId);
-        assert_eq!(
-            sample(ids.clone(), 3),
-            [FrameId(0), FrameId(99), FrameId(199)]
-        );
-        assert_eq!(sample(ids.clone(), 1), [FrameId(0)]);
-        assert!(sample(ids, 0).is_empty());
-        assert!(sample(std::iter::empty(), 3).is_empty());
+    fn preview_geometry_matches_its_surface_without_upscaling() {
+        let id = FrameId(42);
+        let poster = ThumbnailRequest::Poster(id);
+        assert_eq!(poster.size(3840, 2160), (960, 540));
+        assert_eq!(poster.size(640, 360), (640, 360));
+        assert_eq!(poster.size(1080, 1920), (304, 540));
+        assert_eq!(ThumbnailRequest::Card(id).size(3840, 2160), (256, 144));
+        assert_eq!(ThumbnailRequest::from(id).size(3840, 2160), (96, 54));
+    }
+
+    #[test]
+    fn only_requested_rows_are_returned_including_unavailable_pictures() {
+        let session = AnalysisSession::from_bytes(
+            "demo.flv",
+            analyzer_decode::build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let ids = [FrameId(16), FrameId(0), FrameId(3), FrameId(u32::MAX)];
+        let results = build(&session, &ids, &AtomicBool::new(false));
+        assert!(results.iter().map(|(id, _)| *id).eq(ids));
+        assert!(results[1].1.is_none() && results[2].1.is_some() && results[3].1.is_none());
+    }
+
+    #[test]
+    fn cancellation_during_a_request_does_not_cache_a_missing_picture() {
+        #[derive(Clone, Copy)]
+        struct Request<'a>(FrameId, Option<&'a AtomicBool>);
+        impl From<Request<'_>> for ThumbnailRequest {
+            fn from(request: Request<'_>) -> Self {
+                if let Some(stop) = request.1 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                request.0.into()
+            }
+        }
+        let session = AnalysisSession::from_bytes(
+            "demo.flv",
+            analyzer_decode::build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let requests = [
+            Request(FrameId(0), None),
+            Request(FrameId(3), Some(&cancel)),
+            Request(FrameId(5), None),
+        ];
+        let results = build(&session, &requests, &cancel);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(matches!(
+            results.as_slice(),
+            [(Request(FrameId(0), _), None)]
+        ));
     }
 
     #[test]
@@ -119,13 +191,17 @@ mod tests {
         let source = ByteSource::from_bytes("cra.h265", (&stream[260..]).into());
         let mut session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
         let expected = [FrameId(3), FrameId(7)];
-        assert_eq!(sample_ids(&session, || false), expected);
-        let images = build(&session, &AtomicBool::new(false));
+        let images = all(&session, &AtomicBool::new(false));
         assert!(images.iter().map(|(id, _)| *id).eq(expected));
         assert_ne!(images[0].1, images[1].1);
         session.frames[7].is_corrupted = true;
-        assert_eq!(sample_ids(&session, || false), [FrameId(3)]);
-        assert!(sample_ids(&session, || true).is_empty());
+        assert!(
+            all(&session, &AtomicBool::new(false))
+                .iter()
+                .map(|(id, _)| *id)
+                .eq([FrameId(3)])
+        );
+        assert!(all(&session, &AtomicBool::new(true)).is_empty());
     }
 
     #[test]
@@ -143,7 +219,7 @@ mod tests {
         let source = ByteSource::from_bytes("partial.h265", partial.into());
         let gap = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
         assert!(gap.frames.iter().any(|f| f.kind == FrameKind::VideoDelta));
-        assert!(sample_ids(&gap, || false).is_empty());
+        assert!(all(&gap, &AtomicBool::new(false)).is_empty());
     }
 
     #[test]
@@ -155,9 +231,9 @@ mod tests {
         )
         .unwrap();
         let token = AtomicBool::new(true);
-        assert!(build(&session, &token).is_empty());
+        assert!(all(&session, &token).is_empty());
         token.store(false, Ordering::Relaxed);
-        let images = build(&session, &token);
+        let images = all(&session, &token);
         assert!(!images.is_empty());
         assert!(
             images
@@ -167,6 +243,6 @@ mod tests {
         for frame in &mut session.frames {
             frame.codec = CodecKind::Vp8;
         }
-        assert!(build(&session, &token).is_empty());
+        assert!(all(&session, &token).is_empty());
     }
 }

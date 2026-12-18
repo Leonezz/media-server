@@ -6,8 +6,8 @@ use gpui::{
 };
 
 use crate::{
+    design::colors,
     presenters::registry::{InspectorPresenter, InspectorRenderContext},
-    theme::colors,
 };
 
 pub struct RawTextPresenter;
@@ -76,13 +76,13 @@ impl InspectorPresenter for RawTextPresenter {
                             .py(px(2.))
                             .rounded_sm()
                             .bg(if is_hl {
-                                colors::accent_blue_dim()
+                                colors::field_dim()
                             } else {
                                 colors::bg_canvas()
                             })
                             .border_1()
                             .border_color(if is_hl {
-                                colors::accent_blue()
+                                colors::field()
                             } else {
                                 colors::bg_canvas()
                             })
@@ -120,7 +120,7 @@ impl InspectorPresenter for RawTextPresenter {
                                     div()
                                         .id(("http-eol", idx))
                                         .flex_none()
-                                        .text_color(colors::config_cyan())
+                                        .text_color(colors::config())
                                         .text_size(px(10.))
                                         .child(delimiter)
                                         .on_click(move |_, window, cx| {

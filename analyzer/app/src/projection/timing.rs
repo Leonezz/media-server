@@ -1,0 +1,302 @@
+//! All clock values refer to one track. The window is bounded in record order,
+//! including before a timestamp rollback. Sorting changes the lower row only.
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, InputFormat, TrackId};
+
+use crate::{SessionState, TimelineAxisMode as Axis};
+
+impl Axis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Index",
+            Self::Decode => "DTS",
+            Self::Presentation => "PTS",
+            Self::Arrival => "Arrival",
+            Self::PictureOrder => "POC",
+        }
+    }
+}
+
+/// A captured first event can legitimately arrive at zero. For imported
+/// events without an arrival clock the default zero is unmeasured.
+pub fn event_time(session: &AnalysisSession, timestamp_us: i64) -> Option<String> {
+    (session.has_packet_arrivals || timestamp_us != 0).then(|| format_micros(timestamp_us))
+}
+
+pub fn format_micros(us: i64) -> String {
+    if us % 1000 == 0 {
+        format!("{} ms", us / 1000)
+    } else {
+        format!(
+            "{}{}.{:03} ms",
+            if us < 0 { "−" } else { "" },
+            us.unsigned_abs() / 1000,
+            us.unsigned_abs() % 1000
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TimingPoint {
+    pub id: FrameId,
+    pub track: TrackId,
+    pub dts: Option<i64>,
+    pub pts: Option<i64>,
+    pub arrival: Option<i64>,
+    pub poc: Option<i64>,
+    pub gop: u32,
+    pub key: bool,
+    pub damaged: bool,
+    pub propagated: bool,
+    pub packets: usize,
+}
+
+impl TimingPoint {
+    pub fn new(session: &AnalysisSession, id: FrameId) -> Option<Self> {
+        let f = session.frame(id)?;
+        let pts = session.frame_time(id).map(|t| t.micros());
+        // The RTP media clock and IVF timestamps are not DTS. The
+        // demuxer's nominal timestamps for elementary streams aren't clocks.
+        let dts = (session.format == InputFormat::Flv)
+            .then(|| pts.map(|p| p.saturating_sub(f.cts_ms.saturating_mul(1000))))
+            .flatten();
+        let arrival = if session.has_packet_arrivals {
+            f.packet_ids
+                .first()
+                .and_then(|id| session.packet(*id))
+                .map(|p| p.arrival_us)
+        } else {
+            None
+        };
+        Some(Self {
+            id,
+            track: f.track_id,
+            dts,
+            pts,
+            arrival,
+            poc: session.picture_references(id).map(|pic| pic.poc),
+            gop: f.gop_index,
+            key: f.kind == FrameKind::VideoKey,
+            damaged: f.is_corrupted,
+            propagated: f.is_error_propagated,
+            packets: f.packet_ids.len(),
+        })
+    }
+
+    pub fn value(&self, clock: Axis) -> Option<i64> {
+        match clock {
+            Axis::Source => Some(self.id.0 as i64),
+            Axis::Decode => self.dts,
+            Axis::Presentation => self.pts,
+            Axis::Arrival => self.arrival,
+            Axis::PictureOrder => self.poc,
+        }
+    }
+
+    pub fn readout(&self, clock: Axis) -> String {
+        let Some(value) = self.value(clock) else {
+            return "—".into();
+        };
+        match clock {
+            Axis::Source => format!("#{value}"),
+            Axis::PictureOrder => format!("POC {value}"),
+            _ => format_micros(value),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TimingWindow {
+    pub points: Vec<TimingPoint>,
+    pub order: Vec<usize>,
+    pub selected: usize,
+    pub clock: Axis,
+    pub available: Vec<Axis>,
+    pub previous: Option<TimingPoint>,
+}
+
+impl TimingWindow {
+    pub fn selected(&self) -> &TimingPoint {
+        &self.points[self.selected]
+    }
+    pub fn delta(&self, clock: Axis) -> Option<i64> {
+        self.selected()
+            .value(clock)?
+            .checked_sub(self.previous.as_ref()?.value(clock)?)
+    }
+}
+
+/// The previous media record is determined in source order and never
+/// crosses a track boundary. Shared by issue summaries and the timing view.
+pub fn previous_media(session: &AnalysisSession, id: FrameId) -> Option<TimingPoint> {
+    let frames = session.track_frames(session.frame(id)?.track_id);
+    let index = frames.partition_point(|&fid| fid < id);
+    frames
+        .range(..index)
+        .rev()
+        .find(|&&fid| {
+            session.frame(fid).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+                )
+            })
+        })
+        .and_then(|&fid| TimingPoint::new(session, fid))
+}
+
+pub fn timing_window(tab: &SessionState, count: usize) -> Option<TimingWindow> {
+    let session = &tab.session;
+    let id = tab.inspected_frame()?;
+    let current = session.frame(id)?;
+    let frames = session.track_frames(current.track_id);
+    let index = frames.partition_point(|&fid| fid < id);
+    if frames.get(index) != Some(&id) {
+        return None;
+    }
+    let count = count.clamp(1, 31);
+    let start = index
+        .saturating_sub(count / 2)
+        .min(frames.len().saturating_sub(count));
+    let end = (start + count).min(frames.len());
+    let points: Vec<_> = frames
+        .range(start..end)
+        .filter_map(|&fid| TimingPoint::new(session, fid))
+        .collect();
+    let selected = points.iter().position(|p| p.id == id)?;
+    let available: Vec<_> = [
+        Axis::Source,
+        Axis::Decode,
+        Axis::Presentation,
+        Axis::Arrival,
+        Axis::PictureOrder,
+    ]
+    .into_iter()
+    .filter(|&a| points[selected].value(a).is_some())
+    .collect();
+    let clock = if available.contains(&tab.timeline_axis) {
+        tab.timeline_axis
+    } else if available.contains(&Axis::Presentation) {
+        Axis::Presentation
+    } else if available.contains(&Axis::PictureOrder) {
+        Axis::PictureOrder
+    } else {
+        Axis::Source
+    };
+    let mut order: Vec<_> = (0..points.len())
+        .filter(|&i| points[i].value(clock).is_some())
+        .collect();
+    order.sort_by_key(|&i| {
+        (
+            if clock == Axis::PictureOrder {
+                points[i].gop
+            } else {
+                0
+            },
+            points[i].value(clock),
+            points[i].id,
+        )
+    });
+    // Skip configuration records. Use adjacent media on this track even if
+    // the record list is filtered or the predecessor is outside the viewport.
+    let previous = match current.kind {
+        FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio => {
+            previous_media(session, id)
+        }
+        _ => None,
+    };
+    Some(TimingWindow {
+        points,
+        order,
+        selected,
+        clock,
+        available,
+        previous,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionId;
+    use analyzer_core::{EntityAnchor, demo};
+
+    #[test]
+    fn repeated_sequence_header_does_not_report_a_decode_clock_rollback() {
+        let bytes = demo::build_demo_flv_bytes();
+        let original = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        // Include the sequence header's trailing PreviousTagSize.
+        let mut repeated = bytes.to_vec();
+        repeated.extend_from_slice(
+            &bytes[original.frames[1].byte_range.start..original.frames[2].byte_range.start],
+        );
+        let session = AnalysisSession::from_bytes("repeat.flv", repeated.into(), None).unwrap();
+        let config = session.frames.last().unwrap();
+        assert_eq!(config.kind, FrameKind::Config);
+        let id = config.id;
+        assert!(previous_media(&session, id).unwrap().dts.unwrap() > 0);
+        let (mut tab, _) = SessionState::new(SessionId(1), "repeat".into(), None, false, session);
+        tab.analysis_view = crate::AnalysisView::Timing;
+        tab.select_anchor(EntityAnchor::Frame(id), true);
+        let window = timing_window(&tab, 1).unwrap();
+        assert_eq!(window.selected().dts, Some(0));
+        assert!(window.previous.is_none());
+        assert_eq!(window.delta(Axis::Decode), None);
+        assert_ne!(tab.context_guide().title, "DTS 回退");
+    }
+
+    #[test]
+    fn rollback_reorders_the_clock_row_without_changing_identity_or_crossing_tracks() {
+        let session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let id = session
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "DTS_ROLLBACK")
+            .unwrap()
+            .frame_id
+            .unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(10), "demo".into(), None, false, session);
+        tab.select_anchor(EntityAnchor::Frame(id), true);
+        let model = timing_window(&tab, 7).unwrap();
+        assert_eq!(model.clock, Axis::Decode);
+        assert!(model.delta(Axis::Decode).unwrap() < 0);
+        assert!(!model.available.contains(&Axis::Arrival));
+        assert!(
+            model
+                .points
+                .iter()
+                .all(|p| p.track == model.selected().track)
+        );
+        assert_ne!(model.order, (0..model.points.len()).collect::<Vec<_>>());
+        assert_eq!(model.points[model.selected].id, id);
+        assert!(tab.session.next_clean_keyframe(id).is_some());
+        tab.timeline_axis = Axis::Source;
+        let plain = timing_window(&tab, 1000).unwrap();
+        assert!(plain.order.is_sorted());
+        assert_eq!(tab.selection.selected_frame, Some(id));
+        assert!(plain.points.len() <= 31);
+        assert_eq!(format_micros(-450), "−0.450 ms");
+    }
+    #[test]
+    fn presentation_steps_keep_the_track_and_have_a_stable_tie_break() {
+        let session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let id = session
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "DTS_ROLLBACK")
+            .unwrap()
+            .frame_id
+            .unwrap();
+        let here = session.frame(id).unwrap();
+        let later = session.step_presentation(id, 1, |_| true).unwrap();
+        let prev = session.step_presentation(later, -1, |_| true);
+        assert_eq!(prev, Some(id));
+        assert!(later < id);
+        assert!(session.frame(later).unwrap().pts_ms > here.pts_ms);
+        assert_eq!(session.frame(later).unwrap().track_id, here.track_id);
+        assert_ne!(
+            session.step_presentation(id, 1, |f| f != later),
+            Some(later)
+        );
+        assert!(session.step_presentation(id, 0, |_| true).is_none());
+    }
+}

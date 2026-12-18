@@ -1,0 +1,151 @@
+use super::{Timeline, TimelineLayout};
+use crate::stores::engine_store::render_image;
+use crate::stores::previews::Visible;
+use analyzer_app::{TimelineDimension, TimelineItemCategory};
+use analyzer_core::FrameId;
+use analyzer_runtime::waveforms::{self, Envelope};
+use gpui::{Context, RenderImage, Window};
+use std::sync::Arc;
+
+pub(super) type Audio = Visible<Envelope, 1024>;
+pub(super) type Video = Visible<Arc<RenderImage>, 256>;
+impl Audio {
+    pub(super) fn hint(&self, id: FrameId) -> String {
+        match self.cache.get(&id) {
+            None => "正在分析音频…".into(),
+            Some(None) => "未解出采样".into(),
+            Some(Some(peaks)) => {
+                let peak = peaks.iter().copied().fold(0., f32::max);
+                if peak == 0. {
+                    "PCM · 静音".into()
+                } else {
+                    format!("PCM 峰值 {:.1} dBFS", 20. * peak.log10())
+                }
+            }
+        }
+    }
+}
+
+impl Timeline {
+    pub(super) fn request_media(
+        &mut self,
+        layout: &TimelineLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.services.engine.read(cx).active_tab();
+        let mut audio = Vec::new();
+        let mut pictures = Vec::new();
+        for row in layout.viewport_rows(self.services.viewport.read(cx)) {
+            let Some(item) = layout.item(tab, row) else {
+                continue;
+            };
+            let Some(id) = item.frame_id else {
+                continue;
+            };
+            match item.category {
+                TimelineItemCategory::Audio
+                    if tab.timeline_dimension == TimelineDimension::Frames =>
+                {
+                    audio.push(id)
+                }
+                TimelineItemCategory::Video => pictures.push(id),
+                _ => {}
+            }
+        }
+        // Packet fragmentation can repeat the same picture many times.
+        pictures.sort_unstable();
+        pictures.dedup();
+        self.schedule_media(&audio, &pictures, window, cx);
+    }
+
+    pub(super) fn schedule_media(
+        &mut self,
+        audio: &[FrameId],
+        pictures: &[FrameId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.services.engine.read(cx).active_tab();
+        let audio = self.waveforms.missing(tab, audio, drop);
+        let session = tab.session.clone();
+        let mut evicted = Vec::new();
+        let video = self
+            .pictures
+            .missing(tab, pictures, |image| evicted.push(image));
+        for image in evicted {
+            cx.drop_image(image, Some(window));
+        }
+        if let Some(ids) = audio {
+            let stop = self.waveforms.start(&ids);
+            let session = session.clone();
+            cx.spawn(async move |this, cx| {
+                let results = cx
+                    .background_executor()
+                    .spawn(async move { waveforms::measure(&session, &ids, &stop) })
+                    .await;
+                let _ = this.update(cx, |timeline, cx| {
+                    timeline.waveforms.finish(results);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if let Some(ids) = video {
+            let stop = self.pictures.start(&ids);
+            cx.spawn(async move |this, cx| {
+                let results = cx
+                    .background_executor()
+                    .spawn(
+                        async move { analyzer_runtime::thumbnails::build(&session, &ids, &stop) },
+                    )
+                    .await;
+                let _ = this.update(cx, |timeline, cx| {
+                    timeline.pictures.finish(
+                        results
+                            .into_iter()
+                            .map(|(id, img)| (id, img.map(render_image))),
+                    );
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::{SessionId, SessionState};
+    use analyzer_core::{AnalysisSession, demo};
+    use std::sync::atomic::Ordering;
+    #[test]
+    fn cache_separates_missing_silent_and_cancelled_and_invalidates_on_source_change() {
+        let fresh = || {
+            SessionState::new(
+                SessionId(1),
+                "demo".into(),
+                None,
+                false,
+                AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap(),
+            )
+            .0
+        };
+        let a = fresh();
+        let mut audio = Audio::default();
+        let ids = [FrameId(4), FrameId(6)];
+        assert_eq!(audio.missing(&a, &ids, drop).unwrap(), ids);
+        audio.cache.insert(ids[0], None);
+        audio.cache.insert(ids[1], Some([0.; waveforms::BINS]));
+        assert!(audio.missing(&a, &ids, drop).is_none());
+        assert!(audio.hint(ids[0]).contains("未解出采样"));
+        assert!(audio.hint(ids[1]).contains("静音"));
+        let stop = audio.start(&ids);
+        let b = fresh();
+        assert!(audio.missing(&b, &ids, drop).is_none());
+        assert!(stop.load(Ordering::Relaxed) && audio.cache.is_empty());
+        audio.finish([]);
+        assert_eq!(audio.missing(&b, &ids, drop).unwrap(), ids);
+    }
+}

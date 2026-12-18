@@ -768,6 +768,152 @@ fn cavlc_interleaves_four_lists_and_pcm_bypasses_prediction_entirely() {
     }
 }
 
+fn delayed_stream(filler: usize) -> (AnalysisSession, Vec<FrameId>) {
+    // libx264 32x32 I420 at 25 fps, threads=1:scenecut=0:keyint=32:ref=3:weightp=0:
+    // bframes=3:b-adapt=0:b-pyramid=normal:qp=24, no SEI. FFmpeg decodes Y=16+10*t
+    // in display order and neutral U/V. No container timestamps identify these pictures.
+    const GOP: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x49, 0x68, 0x40, 0x00, 0x00,
+        0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc4, 0x89, 0x65, 0x80, 0x00, 0x00, 0x00, 0x01,
+        0x68, 0xeb, 0xa2, 0xcb, 0x22, 0xc0, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0xff, 0xfe,
+        0xe5, 0x45, 0xe6, 0x59, 0x1d, 0x68, 0x20, 0x90, 0x0d, 0xd8, 0xf1, 0x00, 0x00, 0x00, 0x01,
+        0x41, 0x9a, 0x24, 0x67, 0xff, 0xfe, 0x53, 0x09, 0x54, 0x9f, 0xff, 0xc7, 0x7f, 0xfc, 0xfd,
+        0x9e, 0xf1, 0xa7, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9e, 0x42, 0x78, 0xaf, 0x9d, 0x81, 0x00,
+        0x00, 0x00, 0x01, 0x01, 0x9e, 0x61, 0x74, 0x49, 0xff, 0xa2, 0x80, 0x00, 0x00, 0x00, 0x01,
+        0x01, 0x9e, 0x63, 0x6a, 0x49, 0xff, 0xa2, 0x81, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x68,
+        0x34, 0xb4, 0x47, 0xff, 0xfc, 0x7e, 0x67, 0x81, 0xe5, 0xd1, 0x9c, 0xb3, 0x11, 0x97, 0xb1,
+        0x00, 0x00, 0x00, 0x01, 0x41, 0x9e, 0x86, 0x45, 0x11, 0x2d, 0x7f, 0x9d, 0x81, 0x00, 0x00,
+        0x00, 0x01, 0x01, 0x9e, 0xa5, 0x74, 0x49, 0xff, 0xa2, 0x81, 0x00, 0x00, 0x00, 0x01, 0x01,
+        0x9e, 0xa7, 0x6a, 0x49, 0xff, 0xa2, 0x80, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0xac, 0x34,
+        0xb6, 0x47, 0xff, 0xfc, 0x7e, 0x67, 0x83, 0xaa, 0xe5, 0x98, 0x8c, 0xbd, 0x80, 0x00, 0x00,
+        0x00, 0x01, 0x41, 0x9e, 0xca, 0x45, 0x15, 0x2d, 0x7f, 0x9d, 0x81, 0x00, 0x00, 0x00, 0x01,
+        0x01, 0x9e, 0xe9, 0x74, 0x49, 0xff, 0xa2, 0x80, 0x00, 0x00, 0x00, 0x01, 0x01, 0x9e, 0xeb,
+        0x6a, 0x49, 0xff, 0xa2, 0x80, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0xf0, 0x34, 0xb6, 0x47,
+        0xff, 0xfe, 0xff, 0x68, 0xef, 0xff, 0xff, 0x3d, 0x0d, 0xc3, 0x8d, 0x97, 0xd4, 0xd9, 0x00,
+        0x00, 0x00, 0x01, 0x41, 0x9f, 0x0e, 0x45, 0x15, 0x2d, 0x7f, 0x9d, 0x81, 0x00, 0x00, 0x00,
+        0x01, 0x01, 0x9f, 0x2d, 0x74, 0x49, 0xff, 0xa2, 0x81, 0x00, 0x00, 0x00, 0x01, 0x01, 0x9f,
+        0x2f, 0x6a, 0x49, 0xff, 0xa2, 0x80, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9b, 0x34, 0x34, 0xb6,
+        0x47, 0xff, 0xfe, 0xff, 0x68, 0xef, 0xff, 0xff, 0x3e, 0xc3, 0x70, 0xe3, 0x65, 0xf5, 0x36,
+        0x00, 0x00, 0x00, 0x01, 0x41, 0x9f, 0x52, 0x45, 0x15, 0x2d, 0x7f, 0x9d, 0x81, 0x00, 0x00,
+        0x00, 0x01, 0x01, 0x9f, 0x71, 0x74, 0x49, 0xff, 0xa2, 0x80, 0x00, 0x00, 0x00, 0x01, 0x01,
+        0x9f, 0x73, 0x6a, 0x49, 0xff, 0xa2, 0x80,
+    ];
+    // The final AUD starts the P picture. The preceding AUDs are separate
+    // track records that count towards the reference replay limit.
+    let data = if filler == 0 {
+        Bytes::from_static(GOP)
+    } else {
+        let p = GOP
+            .windows(5)
+            .position(|w| w == [0, 0, 0, 1, 0x41])
+            .unwrap();
+        let mut bytes = GOP[..p].to_vec();
+        for _ in 0..=filler {
+            bytes.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0]);
+        }
+        bytes.extend_from_slice(&GOP[p..]);
+        bytes.into()
+    };
+    let session = AnalysisSession::from_source(
+        ByteSource::from_bytes("pyramid.h264", data),
+        InputFormat::AnnexBH264,
+    )
+    .unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    (session, ids)
+}
+
+#[test]
+fn cancelled_delayed_tail_discards_the_decoder_and_allows_a_retry() {
+    let (session, ids) = delayed_stream(0);
+    let mut decoder = HybridVideoDecoder::new();
+    let last = *ids.last().unwrap();
+    // Let every input through. Cancellation arrives while OpenH264 still
+    // holds the final reordered output, before draining or returning it.
+    let mut polls = 0;
+    let result = decoder.decode_thumbnail(&session, last, || {
+        polls += 1;
+        polls > ids.len()
+    });
+    assert!(
+        matches!(result, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.contains("cancelled"))
+    );
+    assert_eq!(
+        ready(decoder.decode_thumbnail(&session, last, || false)),
+        ready(HybridVideoDecoder::new().decode_thumbnail(&session, last, || false))
+    );
+}
+
+#[test]
+fn reference_replay_counts_non_picture_records_and_delayed_output() {
+    let (session, ids) = delayed_stream(510);
+    let mut decoder = HybridVideoDecoder::new();
+    assert_eq!(ids[1].0 - ids[0].0, 511);
+    let expected = ready(decoder.decode_frame(&session, ids[1]));
+    let mut polls = 0;
+    let (bounded, blocked) = decoder.decode_for_scan(&session, ids[1], || {
+        polls += 1;
+        false
+    });
+    assert_eq!(ready(bounded), expected);
+    // An invalid record after the budget cannot cause a speculative retry.
+    let mut damaged = session.clone();
+    let tail = damaged.frame(ids[2]).unwrap().sub_units[0];
+    damaged.sub_units[tail.0 as usize].byte_range = usize::MAX..usize::MAX;
+    let mut retry_polls = 0;
+    let (again, _) = HybridVideoDecoder::new().decode_for_scan(&damaged, ids[1], || {
+        retry_polls += 1;
+        false
+    });
+    assert_eq!(ready(again), expected);
+    assert_eq!(polls, retry_polls);
+    assert_eq!(blocked, None);
+    let (over, blocked) = decoder.decode_for_scan(&session, ids[2], || false);
+    assert!(
+        matches!(over, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.contains("limit"))
+    );
+    assert_eq!(blocked, None);
+    // Unbudgeted previews and thumbnails may still step farther.
+    assert_eq!(ready(decoder.decode_frame(&session, ids[2])).y_plane[0], 36);
+}
+
+#[test]
+fn delayed_output_keeps_the_input_identity_across_a_long_gop() {
+    let (session, ids) = delayed_stream(0);
+    let order = [
+        0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 16, 14, 13, 15, 20, 18, 17, 19,
+    ];
+    assert_eq!(ids.len(), order.len());
+    for thumbnails in [false, true] {
+        let mut decoder = HybridVideoDecoder::new();
+        for i in [20, 15, 5].into_iter().chain(0..ids.len()) {
+            let image = ready(if thumbnails {
+                decoder.decode_thumbnail(&session, ids[i], || false)
+            } else {
+                decoder.decode_frame(&session, ids[i])
+            });
+            assert_eq!((image.width, image.height), (32, 32));
+            assert!(
+                image.y_plane.iter().all(|&y| y == 16 + order[i] * 10),
+                "wrong image at {i}, luma {}",
+                image.y_plane[0]
+            );
+            assert!(
+                image
+                    .u_plane
+                    .iter()
+                    .chain(&image.v_plane)
+                    .all(|&v| v == 128)
+            );
+        }
+    }
+}
+
 #[test]
 fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
     let (session, [idr, p, b]) = stream(CABAC);
@@ -954,6 +1100,60 @@ fn thumbnail_skips_the_map_without_changing_b_frame_pixels() {
     assert_eq!(thumbnail.v_plane, frame.v_plane);
 }
 
+fn flv_video(tags: &[Vec<u8>]) -> AnalysisSession {
+    let mut flv = BytesMut::from(&b"FLV\x01\x01\0\0\0\x09\0\0\0\0"[..]);
+    for (i, tag) in tags.iter().enumerate() {
+        flv.put_u8(9);
+        flv.put_uint(tag.len() as u64, 3);
+        flv.put_uint(i as u64 * 33, 3);
+        flv.put_u32(0);
+        flv.extend_from_slice(tag);
+        flv.put_u32(tag.len() as u32 + 11);
+    }
+    AnalysisSession::from_bytes("sample.flv", flv.freeze(), None).unwrap()
+}
+
+#[test]
+fn flv_tag_with_two_pictures_never_attributes_the_second_to_the_first() {
+    let config = [
+        &[0x17, 0, 0, 0, 0, 1, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0, 21],
+        &CAVLC[4..25],
+        &[1, 0, 5],
+        &CAVLC[29..34],
+    ]
+    .concat();
+    for (second, valid) in [(&CAVLC[213..225], false), (&CAVLC[281..], true)] {
+        let first = if valid {
+            &CAVLC[262..278]
+        } else {
+            &CAVLC[37..209]
+        };
+        let mut payload = vec![0x17, 1, 0, 0, 0];
+        for nal in [first, second] {
+            payload.put_u32(nal.len() as u32);
+            payload.extend_from_slice(nal);
+        }
+        let session = flv_video(&[config.clone(), payload]);
+        let id = session.frames.last().unwrap().id;
+        assert_eq!(session.sub_units_of(id).len(), 2);
+        let mut decoder = HybridVideoDecoder::new();
+        for result in [
+            decoder.decode_frame(&session, id),
+            decoder.decode_thumbnail(&session, id, || false),
+        ] {
+            if valid {
+                let picture = ready(result);
+                assert_eq!(picture.y_plane[..32 * 64], [80; 32 * 64]);
+                assert_eq!(picture.y_plane[32 * 64..], [160; 32 * 64]);
+            } else {
+                assert!(
+                    matches!(result, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.contains("multiple AVC pictures"))
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
     // Same CAVLC picture pair, with pic_parameter_set_id changed from ue(0)
@@ -1015,22 +1215,13 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
         ]
         .concat()
     };
-    let mut flv = BytesMut::from(&b"FLV\x01\x01\0\0\0\x09\0\0\0\0"[..]);
     let tags = [
         config(pps0),
         picture(0x17, idr),
         config(pps1),
         picture(0x27, p1),
     ];
-    for (i, tag) in tags.iter().enumerate() {
-        flv.put_u8(9);
-        flv.put_uint(tag.len() as u64, 3);
-        flv.put_uint(i as u64 * 33, 3);
-        flv.put_u32(0);
-        flv.extend_from_slice(tag);
-        flv.put_u32(tag.len() as u32 + 11);
-    }
-    let mut session = AnalysisSession::from_bytes("switch.flv", flv.freeze(), None).unwrap();
+    let mut session = flv_video(&tags);
     session.frames[2].sub_units.truncate(1);
     check(&session);
 }
@@ -1052,12 +1243,15 @@ fn damaged_target_never_advances_the_prediction_cursor() {
         DecodeState::CorruptedBestEffort { .. }
     ));
     // A cold seek skips the damaged P. A stale cursor would decode just B.
-    let mut visits = 0;
-    let _ = decoder.decode_cancellable(&session, b, || {
-        visits += 1;
-        false
-    });
-    assert_eq!(visits, 3);
+    let visits = |decoder: &mut HybridVideoDecoder| {
+        let mut polls = 0;
+        let _ = decoder.decode_cancellable(&session, b, || {
+            polls += 1;
+            false
+        });
+        polls
+    };
+    assert_eq!(visits(&mut decoder), visits(&mut HybridVideoDecoder::new()));
 }
 
 #[test]

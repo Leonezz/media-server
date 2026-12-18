@@ -3,7 +3,7 @@ use std::sync::Arc;
 use analyzer_core::{DiagnosticSeverity, FrameKind, InspectTarget, SubUnitKind};
 use gpui::Hsla;
 
-use crate::theme::colors;
+use crate::design::colors;
 
 /// Cross-zone visual tokens (badge label, accent foreground, subtle background fill).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -13,7 +13,7 @@ pub struct VisualToken {
     pub surface: Hsla,
 }
 
-/// Entity descriptor queried against [`VisualStyleResolver`] by Zone 1, Zone 2, and Inspector.
+/// Entity descriptor queried against [`VisualStyleResolver`] by the timeline, record list and inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StyleTarget<'a> {
     Frame {
@@ -69,46 +69,46 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
             if *severity == Some(DiagnosticSeverity::Error) {
                 VisualToken {
                     badge: kind.short_badge(),
-                    accent: colors::error_crimson(),
-                    surface: colors::error_crimson_dim(),
+                    accent: colors::danger(),
+                    surface: colors::danger_dim(),
                 }
             } else if *is_propagated || *severity == Some(DiagnosticSeverity::Warning) {
                 VisualToken {
                     badge: kind.short_badge(),
-                    accent: colors::warn_amber(),
-                    surface: colors::warn_amber_dim(),
+                    accent: colors::warning(),
+                    surface: colors::warning_dim(),
                 }
             } else if *severity == Some(DiagnosticSeverity::Info) {
                 VisualToken {
                     badge: kind.short_badge(),
-                    accent: colors::config_cyan(),
+                    accent: colors::config(),
                     surface: colors::bg_panel(),
                 }
             } else {
                 match kind {
                     FrameKind::VideoKey => VisualToken {
                         badge: kind.short_badge(),
-                        accent: colors::keyframe_indigo(),
+                        accent: colors::keyframe(),
                         surface: colors::bg_panel(),
                     },
                     FrameKind::VideoDelta => VisualToken {
                         badge: kind.short_badge(),
-                        accent: colors::delta_slate(),
+                        accent: colors::delta(),
                         surface: colors::bg_panel(),
                     },
                     FrameKind::Audio => VisualToken {
                         badge: kind.short_badge(),
-                        accent: colors::audio_emerald(),
+                        accent: colors::audio(),
                         surface: colors::bg_panel(),
                     },
                     FrameKind::Config => VisualToken {
                         badge: kind.short_badge(),
-                        accent: colors::config_cyan(),
+                        accent: colors::config(),
                         surface: colors::bg_panel(),
                     },
                     FrameKind::Script | FrameKind::Signaling => VisualToken {
                         badge: kind.short_badge(),
-                        accent: colors::accent_blue(),
+                        accent: colors::field(),
                         surface: colors::bg_panel(),
                     },
                 }
@@ -116,27 +116,27 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
         }
         StyleTarget::SubUnit(kind) => {
             let (badge, accent) = match kind {
-                SubUnitKind::FlvHeader => ("HDR", colors::config_cyan()),
-                SubUnitKind::FlvTag => ("FLV", colors::accent_blue()),
-                SubUnitKind::H264Nalu { .. } => ("AVC", colors::keyframe_indigo()),
-                SubUnitKind::HevcNalu { .. } => ("HEVC", colors::keyframe_indigo()),
-                SubUnitKind::Av1Obu { .. } => ("AV1", colors::keyframe_indigo()),
+                SubUnitKind::FlvHeader => ("HDR", colors::config()),
+                SubUnitKind::FlvTag => ("FLV", colors::field()),
+                SubUnitKind::H264Nalu { .. } => ("AVC", colors::keyframe()),
+                SubUnitKind::HevcNalu { .. } => ("HEVC", colors::keyframe()),
+                SubUnitKind::Av1Obu { .. } => ("AV1", colors::keyframe()),
                 SubUnitKind::Av1SequenceHeader
                 | SubUnitKind::AvcDecoderConfig
                 | SubUnitKind::HevcDecoderConfig
                 | SubUnitKind::Av1DecoderConfig
                 | SubUnitKind::OpusHead
-                | SubUnitKind::AudioSpecificConfig => ("CFG", colors::config_cyan()),
-                SubUnitKind::Vp8Frame => ("VP8", colors::keyframe_indigo()),
-                SubUnitKind::Vp9Frame => ("VP9", colors::keyframe_indigo()),
-                SubUnitKind::AacAdtsFrame => ("ADTS", colors::audio_emerald()),
-                SubUnitKind::OpusPacket => ("Opus", colors::audio_emerald()),
-                SubUnitKind::RtpPacket { .. } => ("RTP", colors::accent_blue()),
-                SubUnitKind::RtcpCompound => ("RTCP", colors::warn_amber()),
-                SubUnitKind::StunMessage => ("STUN", colors::config_cyan()),
-                SubUnitKind::TurnChannelData => ("TURN", colors::config_cyan()),
-                SubUnitKind::RtspMessage => ("RTSP", colors::accent_blue()),
-                SubUnitKind::SdpSession => ("SDP", colors::accent_blue()),
+                | SubUnitKind::AudioSpecificConfig => ("CFG", colors::config()),
+                SubUnitKind::Vp8Frame => ("VP8", colors::keyframe()),
+                SubUnitKind::Vp9Frame => ("VP9", colors::keyframe()),
+                SubUnitKind::AacAdtsFrame => ("ADTS", colors::audio()),
+                SubUnitKind::OpusPacket => ("Opus", colors::audio()),
+                SubUnitKind::RtpPacket { .. } => ("RTP", colors::field()),
+                SubUnitKind::RtcpCompound => ("RTCP", colors::warning()),
+                SubUnitKind::StunMessage => ("STUN", colors::config()),
+                SubUnitKind::TurnChannelData => ("TURN", colors::config()),
+                SubUnitKind::RtspMessage => ("RTSP", colors::field()),
+                SubUnitKind::SdpSession => ("SDP", colors::field()),
                 SubUnitKind::RawPayload => ("RAW", colors::text_muted()),
             };
             VisualToken {
@@ -148,6 +148,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
         StyleTarget::Inspect(t) => {
             let badge = match t {
                 InspectTarget::FlvHeader => "FLV-HDR",
+                InspectTarget::FlvPreviousTagSize => "FLV-SIZE",
                 InspectTarget::FlvTag => "FLV",
                 InspectTarget::AnnexB => "Annex B",
                 InspectTarget::IvfHeader => "IVF-HDR",
@@ -182,7 +183,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
             };
             VisualToken {
                 badge,
-                accent: colors::accent_blue(),
+                accent: colors::field(),
                 surface: colors::bg_surface(),
             }
         }

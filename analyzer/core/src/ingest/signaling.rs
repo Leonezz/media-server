@@ -101,6 +101,13 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
 
 /// Ingest a concatenated RTSP transcript (`Request`, `Response` with optional SDP body, and `$` Interleaved packets).
 pub fn ingest_rtsp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    ingest_rtsp_observed(source, &mut ())
+}
+
+pub(super) fn ingest_rtsp_observed(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.is_empty() {
         return Err(AnalyzerError::ParseFailed {
@@ -132,6 +139,10 @@ pub fn ingest_rtsp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut ts_ms = 0i64;
 
     while !reader.is_empty() {
+        observer.checkpoint(crate::IndexPhase::Reading {
+            offset,
+            bytes: bytes.len(),
+        })?;
         let start = offset;
         let rem_before = reader.remaining();
         let msg = match RtspMessage::decode(&mut reader) {

@@ -1,6 +1,7 @@
 mod audio_context;
 pub mod engine_store;
 mod playback;
+pub(crate) mod previews;
 pub mod viewport;
 
 use std::collections::{HashMap, HashSet};
@@ -20,6 +21,7 @@ pub struct AppServices {
     pub engine: Entity<EngineStore>,
     pub viewport: Entity<ViewportStore>,
     pub audio_context: Entity<AudioContextStore>,
+    pub(crate) previews: Entity<previews::Previews>,
 }
 
 impl AppServices {
@@ -83,20 +85,16 @@ impl<T: Default> PanelCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_app::FrontendCapabilities;
     use analyzer_core::{AnalysisSession, demo};
 
     #[test]
     fn switching_reuses_panels_and_closing_releases_entries() {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
-        let (mut engine, _) = WorkspaceEngine::new(
-            vec![
-                ("one".into(), None, session.clone()),
-                ("two".into(), None, session),
-            ],
-            FrontendCapabilities::gpui(),
-        );
+        let (mut engine, _) = WorkspaceEngine::new(vec![
+            ("one".into(), None, session.clone()),
+            ("two".into(), None, session),
+        ]);
         let mut cache = PanelCache::<usize>::default();
         let first = engine.active_tab;
         let second = engine.tabs[1].id;

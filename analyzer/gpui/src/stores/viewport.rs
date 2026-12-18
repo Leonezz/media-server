@@ -1,7 +1,10 @@
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::{ReferencePoint, ReferenceRegion, TimelineItemCategory};
-use analyzer_core::{FrameId, SourceId, SubUnitId};
+use analyzer_app::{
+    AppCommand, ReferencePoint, ReferenceRegion, SessionId, SessionState, TimelineDimension,
+    TimelineItem, TimelineItemCategory,
+};
+use analyzer_core::{EntityAnchor, FrameId, SourceId, SubUnitId};
 use analyzer_decode::BlockRect;
 use gpui::{Bounds, Pixels, Point, point, px, size};
 
@@ -62,6 +65,68 @@ impl ReferenceViewport {
     }
 }
 
+/// Retain stable identifiers, never an index into filtered layout rows.
+/// A click navigates on release. A range never sends a navigation command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TimelineGesture {
+    session: SessionId,
+    dimension: TimelineDimension,
+    anchor: EntityAnchor,
+    origin: Option<FrameId>,
+    end: Option<FrameId>,
+}
+
+impl TimelineGesture {
+    pub(crate) fn start(tab: &SessionState, item: &TimelineItem, extend: bool) -> Self {
+        Self {
+            session: tab.id,
+            dimension: tab.timeline_dimension,
+            anchor: item.anchor,
+            origin: if extend {
+                tab.inspected_frame().or(item.frame_id)
+            } else {
+                item.frame_id
+            },
+            end: if extend { item.frame_id } else { None },
+        }
+    }
+
+    fn matches(&self, tab: &SessionState) -> bool {
+        self.session == tab.id && self.dimension == tab.timeline_dimension
+    }
+
+    pub(crate) fn moved(mut self, tab: &SessionState, item: &TimelineItem) -> Option<Self> {
+        if !self.matches(tab) {
+            return None;
+        }
+        if (self.anchor != item.anchor || self.end.is_some())
+            && self.origin.is_some()
+            && item.frame_id.is_some()
+        {
+            self.end = item.frame_id;
+        }
+        Some(self)
+    }
+
+    pub(crate) fn preview(&self, tab: &SessionState) -> Option<(usize, usize)> {
+        if !self.matches(tab) {
+            return None;
+        }
+        let a = tab.session.frame(self.origin?)?.index;
+        let b = tab.session.frame(self.end?)?.index;
+        Some((a.min(b), a.max(b)))
+    }
+
+    pub(crate) fn finish(self, tab: &SessionState, item: &TimelineItem) -> Option<AppCommand> {
+        let state = self.moved(tab, item)?;
+        if let Some(range) = state.preview(tab) {
+            Some(AppCommand::SetFrameRange(range))
+        } else {
+            (self.anchor == item.anchor).then_some(AppCommand::SelectAnchor(item.anchor))
+        }
+    }
+}
+
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
 ///
 /// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and horizontal
@@ -69,9 +134,8 @@ impl ReferenceViewport {
 pub struct ViewportStore {
     pub video: VideoViewport,
     /// Measure the entire stage, even when the paired pictures split its canvas.
-    pub compact_overlay: Rc<Cell<bool>>,
+    pub stage_size: Rc<Cell<gpui::Size<Pixels>>>,
     pub show_histogram: bool,
-    pub show_audio_spectrum: bool,
     pub last_consumed_scroll_seq: u64,
     pub last_consumed_timeline_scroll_seq: u64,
     /// Spans and total widths stay at 100% in the layout cache. Only scroll
@@ -81,23 +145,22 @@ pub struct ViewportStore {
     pub timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Window coordinates survive a scroll or layout rebuild. A row index does not.
     pub timeline_pointer: Option<Point<Pixels>>,
-    pub timeline_drag_start_frame: Option<usize>,
+    pub(crate) timeline_gesture: Option<TimelineGesture>,
 }
 
 impl Default for ViewportStore {
     fn default() -> Self {
         Self {
             video: VideoViewport::default(),
-            compact_overlay: Rc::default(),
+            stage_size: Rc::default(),
             show_histogram: false,
-            show_audio_spectrum: false,
             last_consumed_scroll_seq: 0,
             last_consumed_timeline_scroll_seq: 0,
             timeline_zoom: 1.0,
             timeline_scroll_x: 0.0,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             timeline_pointer: None,
-            timeline_drag_start_frame: None,
+            timeline_gesture: None,
         }
     }
 }
@@ -216,6 +279,7 @@ pub(crate) enum BlockOverlay {
     #[default]
     Off,
     Grid,
+    Motion,
     Qp,
     References,
     Prediction,
@@ -245,6 +309,17 @@ struct VideoDrag {
 }
 
 impl VideoViewport {
+    /// Keep scale and pan for the same track, never a pointer or pending drag
+    /// belonging to another surface.
+    pub(crate) fn parked(self) -> Self {
+        Self {
+            pointer: None,
+            drag: None,
+            locked: None,
+            ..self
+        }
+    }
+
     pub fn layout(&mut self, viewport: Bounds<Pixels>, dims: (u32, u32), device_scale: f32) {
         if (self.viewport, self.dims, self.device_scale) == (viewport, dims, device_scale) {
             return;
@@ -625,6 +700,25 @@ mod tests {
     }
 
     #[test]
+    fn parking_a_source_keeps_the_transform_but_cancels_the_pointer_gesture() {
+        let mut view = preview((1920, 1080), 2.);
+        view.actual_size();
+        let center = view.viewport.center();
+        view.press(center);
+        view.drag_to(center + point(px(20.), px(14.)));
+        assert!(view.panning());
+        view.locked = Some((96, 64));
+        let mut parked = view.parked();
+        assert_eq!(parked.zoom, view.zoom);
+        assert_eq!(parked.pan, view.pan);
+        assert!(!parked.panning());
+        assert!(parked.probe().is_none());
+        // A release delivered to the restored surface must not lock a pixel.
+        parked.release(Some(center));
+        assert!(parked.locked.is_none());
+    }
+
+    #[test]
     fn motion_within_one_pixel_is_quiet_and_resolution_changes_reset_the_probe() {
         let mut view = preview((320, 180), 1.);
         view.zoom_by(2., None);
@@ -915,6 +1009,37 @@ mod tests {
         assert_eq!(vp.timeline_scroll(1200.), 100.);
         vp.ensure_timeline_item_visible(4., 120., 1200.);
         assert_eq!(vp.timeline_scroll(1200.), 0.);
+    }
+
+    #[test]
+    fn timeline_drag_is_local_until_release_and_bound_to_its_source() {
+        use analyzer_core::{AnalysisSession, demo};
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        tab.select_anchor(EntityAnchor::Frame(FrameId(3)), true);
+        let start = tab.timeline_model.frame_items[9].clone();
+        let end = tab.timeline_model.frame_items[5].clone();
+        let press = TimelineGesture::start(&tab, &start, false);
+        assert_eq!(press.preview(&tab), None);
+        assert_eq!(
+            press.finish(&tab, &start),
+            Some(AppCommand::SelectAnchor(start.anchor))
+        );
+        let drag = press.moved(&tab, &end).unwrap();
+        assert_eq!(drag.preview(&tab), Some((5, 9)));
+        assert_eq!(
+            drag.finish(&tab, &end),
+            Some(AppCommand::SetFrameRange((5, 9)))
+        );
+        assert_eq!(
+            TimelineGesture::start(&tab, &start, true).finish(&tab, &start),
+            Some(AppCommand::SetFrameRange((3, 9)))
+        );
+        assert_eq!(tab.frame_range(), None);
+        assert_eq!(tab.inspected_frame(), Some(FrameId(3)));
+        tab.id = SessionId(2);
+        assert_eq!(drag.finish(&tab, &end), None);
     }
 
     #[test]

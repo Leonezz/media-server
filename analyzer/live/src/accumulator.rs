@@ -870,6 +870,7 @@ impl LiveSessionAccumulator {
             inspect_target: InspectTarget::Http(kind),
             http: Some(HttpRecord {
                 kind,
+                chunk_number: (kind == HttpPartKind::Chunk).then_some(self.http.chunk),
                 bytes,
                 data_range: data_range.clone(),
                 media_range,

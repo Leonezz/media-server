@@ -11,6 +11,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
 openh264.workspace = true
+openh264-sys2.workspace = true
 h264r-common.workspace = true
 h264r-decoder.workspace = true
 rusty_h265.workspace = true

@@ -11,12 +11,9 @@ use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, PictureDetails, PictureReferences, SubUnitId,
     model::{BlockRect, PictureGeometry, PredictionCell},
 };
-use analyzer_decode::{DecodeState, HybridVideoDecoder};
+use analyzer_decode::{DecodeState, HybridVideoDecoder, MAX_ANALYSIS_RECORDS};
 
 pub const MAX_PICTURES: usize = 128;
-// A cold seek may start before the selected window, e.g. for leading RASLs.
-// Also bound the number of non-picture records visited on a sparse track.
-const MAX_TRACK_RECORDS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanStatus {
@@ -110,7 +107,7 @@ fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
     let mut truncated = false;
     let mut next_gop = false;
     for (offset, &id) in track.range(pivot..).enumerate() {
-        if offset == MAX_TRACK_RECORDS {
+        if offset == MAX_ANALYSIS_RECORDS {
             truncated = true;
             break;
         }
@@ -136,7 +133,7 @@ fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
     }
     if selected.kind != FrameKind::VideoKey {
         for (offset, &id) in track.range(..pivot).rev().enumerate() {
-            if offset == MAX_TRACK_RECORDS {
+            if offset == MAX_ANALYSIS_RECORDS {
                 truncated = true;
                 break;
             }
@@ -281,7 +278,7 @@ pub(crate) fn replay_picture(
     if start > id || track.get(from) != Some(&start) {
         return Err(ScanStatus::MissingReferences);
     }
-    if to.saturating_sub(from) >= MAX_TRACK_RECORDS {
+    if to.saturating_sub(from) >= MAX_ANALYSIS_RECORDS {
         return Err(ScanStatus::ReplayLimit);
     }
     Ok((picture, start))

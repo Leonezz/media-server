@@ -13,9 +13,7 @@ use codec_hevc::{
 };
 use wire_codec::WireDecode;
 
-use crate::{
-    AnalysisSession, ByteSource, EntityAnchor, FrameId, InputFormat, SubUnit, SubUnitKind,
-};
+use crate::{AnalysisSession, ByteSource, FrameId, InputFormat, SubUnit, SubUnitKind};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum VideoParameters {
@@ -146,13 +144,6 @@ impl AnalysisSession {
         frame: Option<FrameId>,
         start: usize,
     ) -> &VideoParameters {
-        // Compatibility LineageLayer values only carry their original source range.
-        let frame = frame.or_else(|| match self.anchor_at_offset(start)? {
-            EntityAnchor::Frame(id) => Some(id),
-            EntityAnchor::Packet(id) => self.packet(id)?.frame_id,
-            EntityAnchor::SubUnit(id) => Some(self.sub_unit(id)?.frame_id),
-            _ => None,
-        });
         frame
             .and_then(|id| self.frame(id))
             .and_then(|frame| self.index.parameters.get(&frame.track_id))
