@@ -3,8 +3,8 @@
 
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
+    WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{Av1CodecError, Av1CodecResult};
@@ -499,6 +499,41 @@ impl WireEncode for Av1Obu {
 
     fn encoded_size_hint(&self) -> usize {
         self.encoded_len_with_size()
+    }
+}
+
+/// Bounded inspection of a low-overhead AV1 sample, including av1C configOBUs.
+/// Use [`split_av1_obus`] to collect the decoded units without building a trace.
+#[derive(Debug, WireSchema)]
+#[wire(name = "av1_obu_stream")]
+#[wire_scope(obu)]
+#[wire_transient(unparsed)]
+pub struct Av1ObuStream;
+
+impl WireInspect for Av1ObuStream {
+    type Error = WireCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        // Empty and padding OBUs can produce many more nodes than their size suggests.
+        for index in 0..16_384 {
+            if !c.has_remaining() {
+                return Ok(Self);
+            }
+            if let Err(err) = c.scope_indexed(Self::F.obu, index, Av1Obu::decode_wire) {
+                if c.has_remaining() {
+                    c.remaining_bytes(Self::F.unparsed);
+                }
+                return Err(WireCodecError::Malformed(err.to_string()));
+            }
+        }
+        if c.has_remaining() {
+            c.remaining_bytes(Self::F.unparsed);
+            return Err(WireCodecError::InvalidData(
+                "AV1 OBU inspection limit exceeded",
+            ));
+        }
+        Ok(Self)
     }
 }
 

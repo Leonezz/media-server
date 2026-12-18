@@ -126,17 +126,24 @@ impl FrameKind {
 pub enum InspectTarget {
     FlvHeader,
     FlvTag,
+    AnnexB,
+    IvfHeader,
+    IvfFrame,
     H264Nalu,
     H264Sps,
     H264Pps,
     H264AvccConfig,
     HevcNalu,
     HevcHvccConfig,
+    Av1Config,
     Av1Obu,
     Av1SequenceHeader,
     Vp8Frame,
     Vp9FrameHeader,
     AacAudioSpecificConfig,
+    AacAdtsFrame,
+    OpusHead,
+    OpusPacket,
     RtpPacket,
     RtpH264Packet,
     RtcpCompound,
@@ -153,6 +160,24 @@ pub enum InspectTarget {
     Http(HttpPartKind),
 }
 
+impl InspectTarget {
+    /// The outer inspector already mounts the syntax of enclosed codec units.
+    pub fn embeds_sub_units(self) -> bool {
+        matches!(
+            self,
+            Self::FlvTag
+                | Self::AnnexB
+                | Self::IvfFrame
+                | Self::H264AvccConfig
+                | Self::H264Nalu
+                | Self::HevcHvccConfig
+                | Self::HevcNalu
+                | Self::Av1Config
+                | Self::Av1Obu
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubUnitKind {
     FlvHeader,
@@ -164,8 +189,11 @@ pub enum SubUnitKind {
     Vp8Frame,
     Vp9Frame,
     AacAdtsFrame,
+    OpusHead,
+    OpusPacket,
     AvcDecoderConfig,
     HevcDecoderConfig,
+    Av1DecoderConfig,
     AudioSpecificConfig,
     RtpPacket { seq: u16, pt: u8 },
     RtcpCompound,
@@ -440,6 +468,7 @@ pub struct AnalysisSession {
     pub origin: SessionOrigin,
     pub(crate) index: SessionIndex,
     pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
+    pub(crate) container_configs: crate::ingest::ContainerConfigs,
     pub source: ByteSource,
     pub name: String,
     pub format: InputFormat,
@@ -692,8 +721,11 @@ pub const fn sub_unit_badge(kind: &SubUnitKind) -> &'static str {
         SubUnitKind::Vp8Frame => "VP8",
         SubUnitKind::Vp9Frame => "VP9",
         SubUnitKind::AacAdtsFrame => "ADTS",
+        SubUnitKind::OpusHead => "OpusHead",
+        SubUnitKind::OpusPacket => "Opus",
         SubUnitKind::AvcDecoderConfig => "avcC",
         SubUnitKind::HevcDecoderConfig => "hvcC",
+        SubUnitKind::Av1DecoderConfig => "av1C",
         SubUnitKind::AudioSpecificConfig => "ASC",
         SubUnitKind::RtpPacket { .. } => "RTP",
         SubUnitKind::RtcpCompound => "RTCP",

@@ -1,6 +1,10 @@
 use std::ops::Range;
 
-use codec_opus::{head::OpusHead, packet::OpusPacketSummary};
+use codec_av1::av1c::Av1CodecConfigurationRecord;
+use codec_opus::{
+    head::{OpusChannelMapping, OpusHead},
+    packet::OpusPacketSummary,
+};
 use flv_formats::{
     header::FLVHeader,
     tag::{
@@ -28,31 +32,63 @@ use crate::{
     source::ByteSource,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlvConfig {
+    pub avcc_len_size: u8,
+    pub hvcc_len_size: u8,
+    pub opus_multistream: bool,
+}
+
+impl Default for FlvConfig {
+    fn default() -> Self {
+        Self {
+            avcc_len_size: 4,
+            hvcc_len_size: 4,
+            opus_multistream: false,
+        }
+    }
+}
+
+/// Sparse changes in byte order. Lazy inspection must use the configuration
+/// in effect at this tag, even after more sequence headers have arrived.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FlvConfigs(crate::SnapshotVec<(usize, FlvConfig)>);
+
+impl crate::AnalysisSession {
+    pub(crate) fn flv_config_at(&self, offset: usize) -> FlvConfig {
+        self.container_configs.flv.at(offset)
+    }
+}
+
+impl FlvConfigs {
+    fn current(&self) -> FlvConfig {
+        self.0.last().map(|(_, config)| *config).unwrap_or_default()
+    }
+
+    pub(crate) fn at(&self, offset: usize) -> FlvConfig {
+        let end = self.0.partition_point(|(start, _)| *start <= offset);
+        match end.checked_sub(1) {
+            Some(index) => self.0[index].1,
+            None => FlvConfig::default(),
+        }
+    }
+
+    pub(crate) fn record(&mut self, start: usize, config: FlvConfig) {
+        if config != self.current() {
+            self.0.push((start, config));
+        }
+    }
+}
+
 /// Decoder state shared by file indexing and an HTTP-FLV capture's append-only draft.
 /// Each indexer belongs to a single stream. Pass the absolute start of the tag header.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FlvTagIndexer {
     video_track_idx: Option<usize>,
     audio_track_idx: Option<usize>,
     multitrack_audio_idx: Option<usize>,
     script_track_idx: Option<usize>,
-    avcc_len_size: u8,
-    hvcc_len_size: u8,
     current_gop_index: u32,
-}
-
-impl Default for FlvTagIndexer {
-    fn default() -> Self {
-        Self {
-            video_track_idx: None,
-            audio_track_idx: None,
-            multitrack_audio_idx: None,
-            script_track_idx: None,
-            avcc_len_size: 4,
-            hvcc_len_size: 4,
-            current_gop_index: 0,
-        }
-    }
 }
 
 impl FlvTagIndexer {
@@ -323,10 +359,9 @@ fn process_decoded_flv_tag(
         audio_track_idx,
         multitrack_audio_idx,
         script_track_idx,
-        avcc_len_size,
-        hvcc_len_size,
         current_gop_index,
     } = indexer;
+    let mut config = draft.container_configs.flv.current();
     let frame_id = FrameId(draft.frames.len() as u32);
     let packet_id = PacketId(draft.packets.len() as u32);
     let dts_ms = i64::from(tag.tag_header.timestamp);
@@ -344,6 +379,15 @@ fn process_decoded_flv_tag(
                 &format!("Video ({})", codec.short_name()),
             );
 
+            // A command can precede the first tag carrying a FourCC.
+            let track = &mut draft.tracks[track_id.0 as usize];
+            if matches!(track.codec, CodecKind::Unknown(_))
+                && !matches!(codec, CodecKind::Unknown(_))
+            {
+                track.codec = codec.clone();
+                track.label = format!("Video ({})", codec.short_name());
+            }
+
             if frame_kind == FrameKind::VideoKey {
                 *current_gop_index = current_gop_index.saturating_add(1);
             }
@@ -352,12 +396,16 @@ fn process_decoded_flv_tag(
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
 
-            if !body.is_empty() && frame_kind != FrameKind::Signaling {
+            if !body.is_empty()
+                && frame_kind != FrameKind::Signaling
+                && !tag.tag_header.filter_enabled
+            {
                 if is_seq_hdr {
                     match codec {
                         CodecKind::H264 => {
                             if let Ok(avcc) = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::decode_exact(body.clone()) {
-                                *avcc_len_size = avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
+                                config.avcc_len_size = avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
+                                draft.container_configs.flv.record(tag_range.start, config);
                                 if let Some(sps) = avcc.sequence_parameter_sets.first() {
                                     let track = &mut draft.tracks[track_id.0 as usize];
                                     track.width = Some(sps.parameter_set.get_video_width() as u32);
@@ -392,7 +440,8 @@ fn process_decoded_flv_tag(
                                     body.clone(),
                                 )
                             {
-                                *hvcc_len_size = hvcc.length_size.byte_len().clamp(1, 4);
+                                config.hvcc_len_size = hvcc.length_size.byte_len().clamp(1, 4);
+                                draft.container_configs.flv.record(tag_range.start, config);
                                 draft.tracks[track_id.0 as usize].decoder_config =
                                     Some(body.clone());
                             } else {
@@ -409,12 +458,42 @@ fn process_decoded_flv_tag(
                             });
                             sub_unit_ids.push(sub_id);
                         }
+                        CodecKind::Av1 => {
+                            let id = SubUnitId(draft.sub_units.len() as u32);
+                            draft.sub_units.push(SubUnit {
+                                id,
+                                frame_id,
+                                kind: SubUnitKind::Av1DecoderConfig,
+                                label: "AV1CodecConfigurationRecord (av1C)".into(),
+                                byte_range: payload_range.clone(),
+                                inspect_target: InspectTarget::Av1Config,
+                            });
+                            sub_unit_ids.push(id);
+                            if let Ok(record) =
+                                Av1CodecConfigurationRecord::decode_exact(body.clone())
+                            {
+                                draft.tracks[track_id.0 as usize].decoder_config =
+                                    Some(body.clone());
+                                let start = payload_range.end - record.config_obus.len();
+                                let (_, malformed) = super::av1::Av1Index::default()
+                                    .collect_payload(
+                                        record.config_obus,
+                                        start,
+                                        frame_id,
+                                        &mut draft.sub_units,
+                                        &mut sub_unit_ids,
+                                    );
+                                frame_corrupted = malformed;
+                            } else {
+                                frame_corrupted = true;
+                            }
+                        }
                         _ => {}
                     }
                 } else {
                     match codec {
                         CodecKind::H264 => {
-                            let len_size = *avcc_len_size;
+                            let len_size = config.avcc_len_size;
                             split_length_prefixed_sub_units(
                                 payload_range.start,
                                 body,
@@ -427,7 +506,7 @@ fn process_decoded_flv_tag(
                             );
                         }
                         CodecKind::Hevc => {
-                            let len_size = *hvcc_len_size;
+                            let len_size = config.hvcc_len_size;
                             split_length_prefixed_sub_units(
                                 payload_range.start,
                                 body,
@@ -440,14 +519,29 @@ fn process_decoded_flv_tag(
                             );
                         }
                         CodecKind::Av1 => {
+                            let (_, malformed) = super::av1::Av1Index::default().collect_payload(
+                                body.clone(),
+                                payload_range.start,
+                                frame_id,
+                                &mut draft.sub_units,
+                                &mut sub_unit_ids,
+                            );
+                            frame_corrupted = malformed;
+                        }
+                        CodecKind::Vp8 | CodecKind::Vp9 => {
+                            let (kind, target) = if codec == CodecKind::Vp8 {
+                                (SubUnitKind::Vp8Frame, InspectTarget::Vp8Frame)
+                            } else {
+                                (SubUnitKind::Vp9Frame, InspectTarget::Vp9FrameHeader)
+                            };
                             let sub_id = SubUnitId(draft.sub_units.len() as u32);
                             draft.sub_units.push(SubUnit {
                                 id: sub_id,
                                 frame_id,
-                                kind: SubUnitKind::Av1Obu { obu_type: 0 },
-                                label: "AV1 OBU Payload".to_owned(),
+                                kind,
+                                label: format!("{} Frame", codec.short_name()),
                                 byte_range: payload_range.clone(),
-                                inspect_target: InspectTarget::Av1Obu,
+                                inspect_target: target,
                             });
                             sub_unit_ids.push(sub_id);
                         }
@@ -490,13 +584,15 @@ fn process_decoded_flv_tag(
             });
         }
         FLVTagBody::Audio { header, body } => {
-            // Even OneTrack wrappers may interleave different track IDs. Keep the
-            // tag available for inspection/export without assigning one stream's
-            // header or the first HashMap payload to every contained track.
-            let multitrack = matches!(header, AudioTagHeader::Enhanced(ex)
-                if ex.track_type.is_some() && ex.tracks.values().any(|t| t.codec == AudioFourCC::OPUS));
-            let (codec, is_seq_hdr, sample_rate, channels, summary) =
-                classify_audio_header(header, multitrack);
+            let AudioClassification {
+                codec,
+                kind,
+                multitrack,
+                sample_rate,
+                channels,
+                summary,
+            } = classify_audio_header(header);
+            let is_seq_hdr = kind == FrameKind::Config;
             let slot = if multitrack {
                 multitrack_audio_idx
             } else {
@@ -508,6 +604,8 @@ fn process_decoded_flv_tag(
             {
                 // Codec changes delimit independent configuration histories.
                 *slot = None;
+                config.opus_multistream = false;
+                draft.container_configs.flv.record(tag_range.start, config);
             }
             let track_id = ensure_track(
                 &mut draft.tracks,
@@ -535,7 +633,11 @@ fn process_decoded_flv_tag(
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
 
-            if is_seq_hdr && codec == CodecKind::Aac && !body.is_empty() {
+            if is_seq_hdr
+                && codec == CodecKind::Aac
+                && !body.is_empty()
+                && !tag.tag_header.filter_enabled
+            {
                 if let Ok(asc) = codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(body) {
                     let track = &mut draft.tracks[track_id.0 as usize];
                     track.sample_rate = asc
@@ -558,24 +660,18 @@ fn process_decoded_flv_tag(
                 sub_unit_ids.push(sub_id);
             }
 
-            let kind = if is_seq_hdr {
-                FrameKind::Config
-            } else if matches!(header, AudioTagHeader::Enhanced(ex) if
-                (codec == CodecKind::Opus || multitrack) && ex.packet_type != AudioPacketType::CodedFrames)
-            {
-                FrameKind::Signaling
-            } else {
-                FrameKind::Audio
-            };
             let mut arrival_us = dts_ms.saturating_mul(1000);
             let mut duration_ms = None;
-            if codec == CodecKind::Opus {
+            if codec == CodecKind::Opus && !tag.tag_header.filter_enabled {
                 let track = &mut draft.tracks[track_id.0 as usize];
                 // OpusHead.input_sample_rate describes the original input, not the PCM clock.
                 track.sample_rate = Some(48_000);
                 if is_seq_hdr {
                     match OpusHead::decode_exact(body.clone()) {
                         Ok(head) => {
+                            config.opus_multistream =
+                                !matches!(head.channel_mapping, OpusChannelMapping::Family0);
+                            draft.container_configs.flv.record(tag_range.start, config);
                             track.channels = Some(u16::from(head.output_channel_count.get()));
                             track.decoder_config = Some(body.clone());
                         }
@@ -585,7 +681,7 @@ fn process_decoded_flv_tag(
                             frame_corrupted = true;
                         }
                     }
-                } else if kind == FrameKind::Audio && track.channels.is_none_or(|n| n <= 2) {
+                } else if kind == FrameKind::Audio && !config.opus_multistream {
                     match OpusPacketSummary::inspect(body) {
                         Ok(packet) => {
                             let channels = u16::from(packet.toc.channels().get());
@@ -599,6 +695,29 @@ fn process_decoded_flv_tag(
                         }
                         Err(_) => frame_corrupted = true,
                     }
+                }
+                if !body.is_empty()
+                    && (is_seq_hdr || (kind == FrameKind::Audio && !config.opus_multistream))
+                {
+                    let id = SubUnitId(draft.sub_units.len() as u32);
+                    let (kind, inspect_target, label) = if is_seq_hdr {
+                        (SubUnitKind::OpusHead, InspectTarget::OpusHead, "OpusHead")
+                    } else {
+                        (
+                            SubUnitKind::OpusPacket,
+                            InspectTarget::OpusPacket,
+                            "Opus Packet",
+                        )
+                    };
+                    draft.sub_units.push(SubUnit {
+                        id,
+                        frame_id,
+                        kind,
+                        inspect_target,
+                        label: label.to_owned(),
+                        byte_range: payload_range.clone(),
+                    });
+                    sub_unit_ids.push(id);
                 }
                 if let AudioTagHeader::Enhanced(ex) = header
                     && let Some(offset_ns) = ex.packet_mod_ex.timestamp_nano
@@ -745,21 +864,24 @@ fn subslice_file_range(
     }
 }
 
-fn classify_video_header(header: &VideoTagHeader) -> (CodecKind, FrameKind, i64, bool, String) {
+pub(crate) fn classify_video_header(
+    header: &VideoTagHeader,
+) -> (CodecKind, FrameKind, i64, bool, String) {
     match header {
         VideoTagHeader::Legacy(leg) => {
             let codec = match leg.codec_id {
                 CodecID::AVC => CodecKind::H264,
                 CodecID::HEVC => CodecKind::Hevc,
                 CodecID::AV1 => CodecKind::Av1,
-                CodecID::On2VP6 | CodecID::On2VP6WithAlpha => CodecKind::Vp8,
                 other => CodecKind::Unknown(format!("{other:?}")),
             };
             let cts_ms = leg.composition_time.unwrap_or(0) as i64;
             let is_seq_hdr = matches!(leg.avc_packet_type, Some(AVCPacketType::SequenceHeader));
             let kind = if is_seq_hdr {
                 FrameKind::Config
-            } else if matches!(leg.avc_packet_type, Some(AVCPacketType::EndOfSequence)) {
+            } else if leg.frame_type == FrameTypeFLV::CommandFrame
+                || matches!(leg.avc_packet_type, Some(AVCPacketType::EndOfSequence))
+            {
                 FrameKind::Signaling
             } else if leg.frame_type == FrameTypeFLV::KeyFrame {
                 FrameKind::VideoKey
@@ -781,7 +903,9 @@ fn classify_video_header(header: &VideoTagHeader) -> (CodecKind, FrameKind, i64,
             (codec, kind, cts_ms, is_seq_hdr, summary)
         }
         VideoTagHeader::Enhanced(ex) => {
-            let track_info = ex.tracks.values().next();
+            let track_info = (ex.track_type.is_none() && ex.tracks.len() == 1)
+                .then(|| ex.tracks.values().next())
+                .flatten();
             let codec = match track_info.map(|t| t.codec) {
                 Some(VideoFourCC::AVC) => CodecKind::H264,
                 Some(VideoFourCC::HEVC) => CodecKind::Hevc,
@@ -791,26 +915,41 @@ fn classify_video_header(header: &VideoTagHeader) -> (CodecKind, FrameKind, i64,
                 None => CodecKind::Unknown("Enhanced".to_owned()),
             };
             let cts_ms = track_info.and_then(|t| t.composition_time).unwrap_or(0) as i64;
-            let is_seq_hdr = matches!(ex.packet_type, VideoPacketType::SequenceStart);
+            // A seek command uses the same low nibble as SequenceStart.
+            let is_seq_hdr = ex.frame_type != FrameTypeFLV::CommandFrame
+                && ex.packet_type == VideoPacketType::SequenceStart;
             let kind = if is_seq_hdr {
                 FrameKind::Config
-            } else if ex.packet_type == VideoPacketType::SequenceEnd {
+            } else if !matches!(
+                ex.packet_type,
+                VideoPacketType::CodedFrames | VideoPacketType::CodedFramesX
+            ) || ex.frame_type == FrameTypeFLV::CommandFrame
+            {
                 FrameKind::Signaling
             } else if ex.frame_type == FrameTypeFLV::KeyFrame {
                 FrameKind::VideoKey
             } else {
                 FrameKind::VideoDelta
             };
-            let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
+            let summary = match ex.video_command {
+                Some(command) => format!("Enhanced Video Command {command:?}"),
+                None => format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type),
+            };
             (codec, kind, cts_ms, is_seq_hdr, summary)
         }
     }
 }
 
-fn classify_audio_header(
-    header: &AudioTagHeader,
-    multitrack_opus: bool,
-) -> (CodecKind, bool, Option<u32>, Option<u16>, String) {
+pub(crate) struct AudioClassification {
+    pub(crate) codec: CodecKind,
+    pub(crate) kind: FrameKind,
+    multitrack: bool,
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
+    summary: String,
+}
+
+pub(crate) fn classify_audio_header(header: &AudioTagHeader) -> AudioClassification {
     match header {
         AudioTagHeader::Legacy(leg) => {
             let codec = match leg.sound_format {
@@ -833,29 +972,53 @@ fn classify_audio_header(
             } else {
                 format!("{} Audio Frame", codec.short_name())
             };
-            (codec, is_seq_hdr, sample_rate, channels, summary)
+            AudioClassification {
+                codec,
+                kind: if is_seq_hdr {
+                    FrameKind::Config
+                } else {
+                    FrameKind::Audio
+                },
+                multitrack: false,
+                sample_rate,
+                channels,
+                summary,
+            }
         }
-        AudioTagHeader::Enhanced(ex) if multitrack_opus => (
-            CodecKind::Unknown("Enhanced multitrack audio".into()),
-            ex.packet_type == AudioPacketType::SequenceStart,
-            None,
-            None,
-            format!(
-                "Enhanced multitrack audio {:?} (not decoded)",
-                ex.packet_type
-            ),
-        ),
         AudioTagHeader::Enhanced(ex) => {
-            let fourcc = ex.tracks.values().next().map(|t| t.codec);
-            let codec = match fourcc {
-                Some(AudioFourCC::AAC) => CodecKind::Aac,
-                Some(AudioFourCC::OPUS) => CodecKind::Opus,
-                Some(other) => CodecKind::Unknown(format!("{other:?}")),
-                None => CodecKind::Unknown("EnhancedAudio".to_owned()),
+            // Even OneTrack wrappers may interleave different track IDs. Never
+            // assign the first HashMap entry's codec to an entire wrapper.
+            let multitrack = ex.track_type.is_some() || ex.tracks.len() != 1;
+            let (codec, summary) = if multitrack {
+                (
+                    CodecKind::Unknown("Enhanced multitrack audio".into()),
+                    format!(
+                        "Enhanced multitrack audio {:?} (not decoded)",
+                        ex.packet_type
+                    ),
+                )
+            } else {
+                let codec = match ex.tracks.values().next().map(|t| t.codec) {
+                    Some(AudioFourCC::AAC) => CodecKind::Aac,
+                    Some(AudioFourCC::OPUS) => CodecKind::Opus,
+                    Some(other) => CodecKind::Unknown(format!("{other:?}")),
+                    None => CodecKind::Unknown("EnhancedAudio".to_owned()),
+                };
+                let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
+                (codec, summary)
             };
-            let is_seq_hdr = matches!(ex.packet_type, AudioPacketType::SequenceStart);
-            let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
-            (codec, is_seq_hdr, None, None, summary)
+            AudioClassification {
+                codec,
+                kind: match ex.packet_type {
+                    AudioPacketType::SequenceStart => FrameKind::Config,
+                    AudioPacketType::CodedFrames => FrameKind::Audio,
+                    _ => FrameKind::Signaling,
+                },
+                multitrack,
+                sample_rate: None,
+                channels: None,
+                summary,
+            }
         }
     }
 }
@@ -1082,6 +1245,29 @@ mod tests {
         );
         assert_eq!(session.frame_time(frame.id).unwrap().micros(), 22_500);
         assert_eq!(frame.duration_ms, Some(20));
+        for (frame, target, path, local) in [
+            (
+                &session.frames[0],
+                InspectTarget::OpusHead,
+                "pre_skip",
+                10..12,
+            ),
+            (frame, InspectTarget::OpusPacket, "config", 0..1),
+            (frame, InspectTarget::OpusPacket, "frames", 1..3),
+        ] {
+            let unit = session.sub_unit(frame.sub_units[0]).unwrap();
+            assert_eq!(unit.byte_range, frame.payload_range);
+            assert_eq!(unit.inspect_target, target);
+            let stack = session.resolve_lineage(crate::EntityAnchor::SubUnit(unit.id));
+            for slot in &stack.slots {
+                let node = slot.active_node().unwrap();
+                let view = crate::inspect_lineage_node(&session, node).unwrap();
+                assert_eq!(view.error_message, None);
+                let delta = frame.payload_range.start - node.byte_range.start;
+                let span = view.tree.find_by_path(path).unwrap().span;
+                assert_eq!(span.byte_range(), delta + local.start..delta + local.end);
+            }
+        }
     }
 
     #[test]
@@ -1113,8 +1299,32 @@ mod tests {
         }
         assert_eq!(draft.frames[3].kind, FrameKind::Signaling);
         assert_eq!(draft.frames[4].kind, FrameKind::Signaling);
+        for i in 1..=4 {
+            assert!(draft.frames[i].sub_units.is_empty());
+        }
         assert!(draft.frames[5].is_corrupted);
         assert!(draft.frames[6].is_corrupted);
+    }
+
+    #[test]
+    fn enhanced_seek_commands_do_not_create_decoder_configs_or_mask_the_track_codec() {
+        let mut draft = IngestDraft::default();
+        let mut indexer = FlvTagIndexer::default();
+        let mut offset = 13;
+        for (command, name) in [(0, "StartSeek"), (1, "EndSeek")] {
+            let bytes = Bytes::from(vec![9, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0xd0, command]);
+            indexer.push_tag(&mut draft, &bytes, offset).unwrap();
+            let frame = draft.frames.last().unwrap();
+            assert_eq!(frame.kind, FrameKind::Signaling);
+            assert!(frame.summary.contains(name));
+            assert!(frame.sub_units.is_empty() && !frame.is_corrupted);
+            assert_eq!(frame.gop_index, 0);
+            offset += bytes.len() + 4;
+        }
+        let bytes = Bytes::from_static(&[9, 0, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0x17, 2, 0, 0, 0]);
+        indexer.push_tag(&mut draft, &bytes, offset).unwrap();
+        assert_eq!(draft.tracks.len(), 1);
+        assert_eq!(draft.tracks[0].codec, CodecKind::H264);
     }
 
     #[test]

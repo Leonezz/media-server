@@ -14,7 +14,7 @@ mod tests {
 
     use tokio_util::bytes::Bytes;
     use wire_codec::{
-        WireDecode, WireEncode, WireInspect,
+        BitHit, BitPos, ByteReader, WireCodecError, WireDecode, WireEncode, WireInspect,
         cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
     };
 
@@ -22,12 +22,12 @@ mod tests {
         av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams},
         errors::Av1CodecError,
         obu::{
-            Av1Obu, Av1ObuExtensionHeader, Av1ObuHeader, Av1ObuType, Av1SpatialId, Av1TemporalId,
-            encode_av1_obus, split_av1_obus,
+            Av1Obu, Av1ObuExtensionHeader, Av1ObuHeader, Av1ObuStream, Av1ObuType, Av1SpatialId,
+            Av1TemporalId, encode_av1_obus, split_av1_obus,
         },
         seq::{
             Av1BitDepth, Av1ChromaSamplePosition, Av1ColorConfig, Av1InitialDisplayDelay, Av1Level,
-            Av1Profile, Av1SequenceHeader, Av1Tier, inspect_av1_sample,
+            Av1Profile, Av1SequenceHeader, Av1SequenceState, Av1Tier, inspect_av1_sample,
         },
     };
 
@@ -58,6 +58,124 @@ mod tests {
                 Av1SpatialId::try_new(1).unwrap()
             ))
         );
+    }
+
+    #[test]
+    fn av1c_mounts_obus_under_the_raw_field_and_offsets_failed_obus_once() {
+        // Temporal delimiter, then padding with a non-minimal two-byte size.
+        let obus = Bytes::from_static(&[0x12, 0, 0x7a, 0x81, 0, 0xab]);
+        let record = Av1CodecConfigurationRecord {
+            config_obus: obus.clone(),
+            ..Default::default()
+        };
+        let standalone = Av1ObuStream::inspect_bytes(obus);
+        assert!(standalone.is_ok());
+        let report = Av1CodecConfigurationRecord::inspect_bytes(record.encode_to_bytes().unwrap());
+        assert_eq!(report.parsed.unwrap(), record);
+        let tree = report.tree;
+        let parent = tree.find_by_path("config_obus").unwrap();
+        let stream = tree.find_by_path("config_obus.av1_obu_stream").unwrap();
+        assert_eq!(stream.parent, Some(parent.id));
+        assert_eq!(stream.span, parent.span);
+        for path in ["obu[0]", "obu[1].obu_size", "obu[1].payload"] {
+            let nested = tree.find_by_path(path).unwrap();
+            assert_eq!(
+                nested.span,
+                standalone
+                    .tree
+                    .find_by_path(path)
+                    .unwrap()
+                    .span
+                    .shifted_bytes(4)
+            );
+        }
+        let payload = tree.find_by_path("obu[1].payload").unwrap();
+        assert_eq!(payload.span.byte_range(), 9..10);
+        assert_eq!(
+            tree.node_at_bit(BitPos::from_byte(9)),
+            BitHit::Node(payload.id)
+        );
+
+        // A malformed final OBU is inspectable while ordinary av1C decoding
+        // continues to return the opaque configOBUs without validating them.
+        let truncated = Av1CodecConfigurationRecord {
+            config_obus: Bytes::from_static(&[0x12, 0, 0x7a, 3, 0xab]),
+            ..Default::default()
+        };
+        let raw = truncated.encode_to_bytes().unwrap();
+        assert_eq!(
+            Av1CodecConfigurationRecord::decode_exact(raw.clone()).unwrap(),
+            truncated
+        );
+        let child = Av1ObuStream::inspect_bytes(truncated.config_obus);
+        let bad = Av1CodecConfigurationRecord::inspect_bytes(raw);
+        assert_eq!(
+            bad.parsed.unwrap_err().to_string(),
+            child.parsed.unwrap_err().to_string()
+        );
+        let tail = bad
+            .tree
+            .find_by_path("config_obus.av1_obu_stream.unparsed")
+            .unwrap();
+        assert_eq!(tail.span.byte_range(), 8..9);
+        assert_eq!(
+            bad.tree.diagnostics[0].span,
+            child.tree.diagnostics[0].span.shifted_bytes(4)
+        );
+    }
+
+    #[test]
+    fn obu_inspection_stops_at_the_unit_limit() {
+        for count in [16_384, 16_385] {
+            let mut cursor = ByteReader::from_bytes([0x12, 0].repeat(count).into());
+            let result = Av1ObuStream::decode_wire(&mut cursor);
+            if count == 16_384 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(WireCodecError::InvalidData(
+                        "AV1 OBU inspection limit exceeded"
+                    ))
+                ));
+            }
+            assert!(cursor.is_empty());
+        }
+    }
+
+    #[test]
+    fn av1_keyframe_detection_follows_sequence_changes_across_packets() {
+        let mut state = Av1SequenceState::default();
+        let frame = Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x20]));
+        let header = Av1Obu::new(Av1ObuType::FrameHeader, Bytes::from_static(&[0x80]));
+        assert!(!state.is_keyframe(&frame));
+        assert!(!state.is_keyframe(&header));
+        let reduced = Av1SequenceHeader {
+            seq_profile: Av1Profile::Main,
+            still_picture: true,
+            reduced_still_picture_header: true,
+            seq_level_idx_0: Av1Level::LEVEL_4_0,
+            seq_tier_0: Av1Tier::Main,
+            initial_display_delay_minus_1_0: None,
+            max_frame_width: NonZeroU32::new(640).unwrap(),
+            max_frame_height: NonZeroU32::new(360).unwrap(),
+            color_config: Av1ColorConfig::default(),
+            film_grain_params_present: false,
+        }
+        .to_obu()
+        .unwrap();
+        assert!(!state.is_keyframe(&reduced));
+        assert!(!state.is_keyframe(&Av1Obu::new(Av1ObuType::TemporalDelimiter, Bytes::new())));
+        assert!(state.is_keyframe(&frame));
+        assert!(state.is_keyframe(&header));
+        assert!(!state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::new())));
+        let damaged = Av1Obu::new(Av1ObuType::SequenceHeader, Bytes::new());
+        assert!(!state.is_keyframe(&damaged));
+        let summary = crate::seq::inspect_av1_obus(&[reduced.clone(), damaged, frame.clone()]);
+        assert_eq!(summary.sequence_header_obu, Some(reduced));
+        assert!(!summary.is_keyframe);
+        assert!(!state.is_keyframe(&frame));
+        assert!(state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0]))));
     }
 
     #[test]
@@ -124,6 +242,13 @@ mod tests {
         let av1c_bytes = av1c.encode_to_bytes().unwrap();
         let report = Av1CodecConfigurationRecord::inspect_bytes(av1c_bytes.clone());
         assert!(report.is_ok(), "tree:\n{}", report.tree);
+        let profile = report
+            .tree
+            .find_by_path(
+                "config_obus.av1_obu_stream.obu[0].sequence_header_obu.seq_bits.seq_profile",
+            )
+            .unwrap();
+        assert_eq!(profile.span.start, BitPos::from_byte(6));
         assert_eq!(
             report.tree.find_by_path("rfc6381_codec").unwrap().value,
             wire_codec::SyntaxValue::Text(std::borrow::Cow::Borrowed(

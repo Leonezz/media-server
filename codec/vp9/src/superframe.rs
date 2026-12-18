@@ -7,10 +7,14 @@
 
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, InspectReport, StructSchema, WireDecode, WireInspect,
+    WireSchema,
 };
 
-use crate::errors::{Vp9CodecError, Vp9CodecResult};
+use crate::{
+    errors::{Vp9CodecError, Vp9CodecResult},
+    header::Vp9FrameHeader,
+};
 
 /// Superframe marker top-3-bit pattern (`0b1100_0000` = `0xC0`, mask `0xE0`).
 pub const VP9_SUPERFRAME_MARKER_MASK: u8 = 0xE0;
@@ -25,6 +29,47 @@ pub const VP9_SUPERFRAME_MARKER_BITS: u8 = 0xC0;
 #[wire_transient(superframe_footer, hex)]
 pub struct Vp9Superframe {
     pub frames: Vec<Bytes>,
+}
+
+impl Vp9Superframe {
+    /// Inspect an entire sample, including each uncompressed frame header.
+    /// An ordinary frame has no index. Even a one-frame superframe has one.
+    pub fn inspect_sample(body: Bytes) -> InspectReport<Self, Vp9CodecError> {
+        let len = body.len();
+        let mut report = Self::inspect_bytes(body);
+        let Ok(sample) = &report.parsed else {
+            return report;
+        };
+        let mut error = None;
+        for (index, frame) in sample.frames.iter().enumerate() {
+            let (header, _) = Vp9FrameHeader::inspect_prefix(frame.clone());
+            if frame.len() == len {
+                report.tree = header.tree;
+                error = header.parsed.err();
+                break;
+            }
+            if let Some(parent) = report
+                .tree
+                .nodes
+                .iter()
+                .find(|node| node.name() == "frames" && node.index == Some(index as u32))
+            {
+                report
+                    .tree
+                    .mount_subtree(parent.id, parent.span.start.byte, header.tree);
+            }
+            if let Err(source) = header.parsed {
+                error.get_or_insert_with(|| Vp9CodecError::FrameHeader {
+                    index,
+                    source: Box::new(source),
+                });
+            }
+        }
+        if let Some(err) = error {
+            report.parsed = Err(err);
+        }
+        report
+    }
 }
 
 impl WireInspect for Vp9Superframe {

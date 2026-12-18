@@ -6,10 +6,13 @@ use std::{borrow::Cow, num::NonZeroU8};
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireSchema, ebsp::unescape_ebsp_to_rbsp,
+    WireDecode, WireEncode, WireInspect, WireSchema, ebsp::unescape_ebsp_to_rbsp, inspect_rbsp,
 };
 
-use crate::errors::{HevcCodecError, HevcCodecResult};
+use crate::{
+    errors::{HevcCodecError, HevcCodecResult},
+    params::{HevcPps, HevcSps, HevcVps},
+};
 
 /// Closed 6-bit ITU-T H.265 Table 7-1 NAL unit type (`0..=63`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -446,7 +449,25 @@ impl WireInspect for HevcNalUnit {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let header = HevcNaluHeader::decode_wire(c)?;
+        let start = c.current_byte_offset();
         let payload = c.remaining_bytes(f.payload);
+        if C::TRACING {
+            // The header has already been consumed. Trace just the known RBSP
+            // prefix, leaving the full EBSP (including any tail) accessible.
+            let tree = match header.nal_unit_type {
+                HevcNaluType::VpsNut => {
+                    inspect_rbsp(HevcVps::F.vps_rbsp, &payload, |b| HevcVps::decode_rbsp(b)).tree
+                }
+                HevcNaluType::SpsNut => {
+                    inspect_rbsp(HevcSps::F.sps_rbsp, &payload, |b| HevcSps::decode_rbsp(b)).tree
+                }
+                HevcNaluType::PpsNut => {
+                    inspect_rbsp(HevcPps::F.pps_rbsp, &payload, |b| HevcPps::decode_rbsp(b)).tree
+                }
+                _ => return Ok(Self { header, payload }),
+            };
+            c.mount_subtree_here(start as u32, tree);
+        }
         Ok(Self { header, payload })
     }
 }

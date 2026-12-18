@@ -140,6 +140,26 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    pub(in crate::inspect) fn invalidate_field(&mut self, field: FieldSpec, message: String) {
+        let Some(parent) = self.current_parent() else {
+            return;
+        };
+        let Some(node) = self.tree.nodes[parent.index() + 1..]
+            .iter_mut()
+            .rev()
+            .find(|node| {
+                node.parent == Some(parent) && std::ptr::eq(node.desc, field.descriptor())
+            })
+        else {
+            return;
+        };
+        if node.status == NodeStatus::Ok {
+            node.status = NodeStatus::Invalid;
+            let (id, span) = (node.id, node.span);
+            self.push_diagnostic(id, span, message);
+        }
+    }
+
     #[inline]
     fn current_depth(&self) -> u16 {
         self.scope_stack.len() as u16

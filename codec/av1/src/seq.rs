@@ -923,25 +923,46 @@ pub fn is_av1_frame_obu_keyframe(payload: &[u8], reduced_still_picture_header: b
     (first_byte & 0xE0) == 0
 }
 
+/// Sequence state for incremental keyframe detection across packet boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Av1SequenceState {
+    reduced_still_picture_header: bool,
+}
+
+impl Av1SequenceState {
+    /// Consume one OBU in bitstream order. A malformed sequence header clears
+    /// the previous still-picture mode so it cannot mark later frames as key.
+    pub fn is_keyframe(&mut self, obu: &Av1Obu) -> bool {
+        match obu.header.obu_type {
+            Av1ObuType::SequenceHeader => {
+                self.reduced_still_picture_header =
+                    Av1SequenceHeader::from_obu(obu).is_ok_and(|s| s.reduced_still_picture_header);
+                false
+            }
+            Av1ObuType::Frame | Av1ObuType::FrameHeader => {
+                is_av1_frame_obu_keyframe(&obu.payload, self.reduced_still_picture_header)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Inspect a slice of [`Av1Obu`]s for an in-band `SequenceHeader` and `KEY_FRAME` (`OBU_FRAME` / `OBU_FRAME_HEADER`).
 pub fn inspect_av1_obus(obus: &[Av1Obu]) -> Av1TemporalUnitInfo {
     let mut info = Av1TemporalUnitInfo::default();
-    let mut reduced_still = false;
+    let mut state = Av1SequenceState::default();
     for obu in obus {
-        match obu.header.obu_type {
-            Av1ObuType::SequenceHeader => {
-                if let Ok(seq) = Av1SequenceHeader::from_obu(obu) {
-                    reduced_still = seq.reduced_still_picture_header;
-                    info.sequence_header = Some(seq);
-                    info.sequence_header_obu = Some(obu.clone());
-                }
+        if obu.header.obu_type == Av1ObuType::SequenceHeader {
+            // The temporal-unit summary retains its last successfully parsed header.
+            if let Ok(seq) = Av1SequenceHeader::from_obu(obu) {
+                state.reduced_still_picture_header = seq.reduced_still_picture_header;
+                info.sequence_header = Some(seq);
+                info.sequence_header_obu = Some(obu.clone());
+            } else {
+                state = Av1SequenceState::default();
             }
-            Av1ObuType::Frame | Av1ObuType::FrameHeader
-                if is_av1_frame_obu_keyframe(&obu.payload, reduced_still) =>
-            {
-                info.is_keyframe = true;
-            }
-            _ => {}
+        } else {
+            info.is_keyframe |= state.is_keyframe(obu);
         }
     }
     info

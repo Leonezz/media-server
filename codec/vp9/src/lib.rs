@@ -21,7 +21,7 @@ mod tests {
             Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
             Vp9IntraFrameInfo, Vp9Profile,
         },
-        superframe::{pack_superframe, split_superframe},
+        superframe::{Vp9Superframe, pack_superframe, split_superframe},
     };
 
     #[test]
@@ -119,6 +119,32 @@ mod tests {
     }
 
     #[test]
+    fn vp9_only_wraps_indexed_samples_and_keeps_valid_siblings_after_a_bad_header() {
+        let plain = Vp9Superframe::inspect_sample(Bytes::from_static(&[0x88]));
+        assert!(plain.parsed.is_ok());
+        let plain = plain.tree;
+        assert_eq!(plain.root().unwrap().name(), "vp9_uncompressed_header");
+        let single = Vp9Superframe::inspect_sample(Bytes::from_static(&[0x88, 0xc0, 1, 0xc0]));
+        assert!(single.parsed.is_ok());
+        let single = single.tree;
+        assert!(single.find_by_path("superframe_index").is_some());
+        let broken =
+            Vp9Superframe::inspect_sample(Bytes::from_static(&[0, 0x8b, 0xc1, 1, 1, 0xc1]));
+        assert!(broken.parsed.is_err());
+        let broken = broken.tree;
+        assert_eq!(
+            broken
+                .find_by_path("frame_to_show_map_idx")
+                .unwrap()
+                .span
+                .start
+                .byte,
+            1
+        );
+        assert!(broken.find_by_path("superframe_index").is_some());
+    }
+
+    #[test]
     fn test_vp9_annex_b_superframe_pack_and_zero_copy_split() {
         let altref = Bytes::from(vec![0x82; 300]); // > 255 bytes -> 2-byte size entries
         let visible = Bytes::from_static(&[0x86, 0x11, 0x22, 0x33]);
@@ -176,11 +202,23 @@ mod tests {
         assert_eq!(decoded, kf);
         assert_eq!(reader.remaining(), 1024);
 
-        let (report, suffix) = Vp9FrameHeader::inspect_prefix(raw.into());
+        let frame = Bytes::from(raw);
+        let (report, suffix) = Vp9FrameHeader::inspect_prefix(frame.clone());
         assert_eq!(&suffix[..], tail);
         assert!(report.is_ok());
         let hdr_bits = report.tree.find_by_path("header_bits").unwrap();
         assert_eq!(hdr_bits.span.byte_range(), 0..header_len);
         assert!(hdr_bits.span.byte_range().len() < 16);
+
+        // Sample inspection reads only the header of each compressed frame.
+        let packed = pack_superframe(&[frame.clone(), frame.clone()]).unwrap();
+        for sample in [frame, packed] {
+            let report = Vp9Superframe::inspect_sample(sample.clone());
+            assert_eq!(
+                report.parsed.unwrap().frames,
+                split_superframe(sample).unwrap()
+            );
+            assert!(report.tree.diagnostics.is_empty());
+        }
     }
 }
