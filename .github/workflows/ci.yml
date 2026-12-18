@@ -30,7 +30,7 @@ jobs:
         with:
           key: studio
       - name: Build local media endpoint
-        run: cargo build --locked -p yams --bin yam_server
+        run: cargo build -p yams --bin yam_server
       - name: Check live playback with FFmpeg and Chrome
         env:
           STUDIO_CHROME_CHANNEL: chrome
