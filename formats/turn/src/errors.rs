@@ -1,4 +1,5 @@
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum TurnMessageError {
@@ -12,6 +13,18 @@ pub enum TurnMessageError {
     NotChannelData(u8),
     #[error("unknown turn first byte: {0}")]
     UnknownFirstByte(u8),
+}
+
+impl Diagnostic for TurnMessageError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::Io(error) => error.diagnostic(),
+            Self::Wire(error) => error.diagnostic(),
+            Self::Stun(error) => error.diagnostic(),
+            Self::NotChannelData(_) => Some(reason!("turn.not_channel_data")),
+            Self::UnknownFirstByte(_) => Some(reason!("turn.unknown_frame")),
+        }
+    }
 }
 
 pub type TurnMessageResult<T> = Result<T, TurnMessageError>;

@@ -13,6 +13,8 @@ use client_utils::tap::{
     NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapSequencer, TapTransportKind, WireTap,
 };
 
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame};
+
 use crate::{
     engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent, TurnClientPoll},
     errors::{TurnClientError, TurnClientResult},
@@ -64,6 +66,8 @@ impl TurnClientHandle {
             .map_err(|_| TurnClientError::Closed)
     }
 
+    /// Enqueue deallocation. Await the session driver to observe local write
+    /// completion. A UDP write does not confirm a server-side release.
     pub async fn deallocate(&self) -> TurnClientResult<()> {
         self.cmd_tx
             .send(TurnSessionCommand::Deallocate)
@@ -80,6 +84,7 @@ pub struct TurnClientSession<T: WireTap = NoopTap> {
     inbound_tx: mpsc::Sender<RelayedPeerDatagram>,
     tap: T,
     seq: TapSequencer,
+    dropped: FailureCount,
 }
 
 impl TurnClientSession<NoopTap> {
@@ -99,13 +104,31 @@ impl<T: WireTap> TurnClientSession<T> {
         config: TurnClientConfig,
         mut tap: T,
     ) -> TurnClientResult<(TurnClientHandle, mpsc::Receiver<RelayedPeerDatagram>, Self)> {
-        let socket = UdpSocket::bind(local_bind).await?;
+        let socket = UdpSocket::bind(local_bind)
+            .await
+            .ctx(TurnClientError::Io, |e| {
+                frame!(
+                    "turn.bind",
+                    port = local_bind.port(),
+                    ipv6 = local_bind.is_ipv6()
+                )
+                .with_reason(e.diagnostic())
+            })?;
         let server_addr = config.server_addr;
         let mut engine = TurnClientEngine::new(config);
         let seq = TapSequencer::new();
 
-        let initial_pkt = engine.start_allocate(Instant::now())?;
-        socket.send_to(&initial_pkt, server_addr).await?;
+        let initial_pkt = engine
+            .start_allocate(Instant::now())
+            .ctx(TurnClientError::Encoding, |e| {
+                frame!("turn.allocate").with_reason(e.diagnostic())
+            })?;
+        socket
+            .send_to(&initial_pkt, server_addr)
+            .await
+            .ctx(TurnClientError::Io, |e| {
+                frame!("turn.allocate_send", bytes = initial_pkt.len()).with_reason(e.diagnostic())
+            })?;
         if T::ENABLED {
             tap.on_event(
                 Instant::now(),
@@ -123,53 +146,51 @@ impl<T: WireTap> TurnClientSession<T> {
             let next_deadline = engine
                 .next_timeout()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
-            tokio::select! {
+            let poll = tokio::select! {
                 recv = socket.recv_from(&mut recv_buf) => {
-                    let (n, src) = recv?;
-                    let now = Instant::now();
-                    let poll = engine.handle_packet(now, src, &recv_buf[..n]);
-                    for tx in &poll.transmits {
-                        socket.send_to(tx, server_addr).await?;
-                    }
-                    let mut allocated = None;
-                    for ev in poll.events {
-                        match ev {
-                            TurnClientEvent::Allocated { relayed_addr, mapped_addr, lifetime, .. } => {
-                                if T::ENABLED {
-                                    tap.on_event(
-                                        now,
-                                        TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
-                                            stage: "allocated",
-                                            server_addr,
-                                            relayed_addr: Some(relayed_addr),
-                                            detail: format!("lifetime={}s", lifetime.as_secs()),
-                                        }),
-                                    );
-                                }
-                                allocated = Some((relayed_addr, mapped_addr));
-                            }
-                            TurnClientEvent::Failed { reason } => {
-                                return Err(TurnClientError::AllocationFailed(reason));
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(res) = allocated {
-                        break res;
-                    }
+                    let (n, src) = recv.ctx(TurnClientError::Io, |e|
+                        frame!("turn.allocate_receive").with_reason(e.diagnostic()))?;
+                    engine.handle_packet(Instant::now(), src, &recv_buf[..n])
                 }
-                _ = tokio::time::sleep_until(next_deadline.into()) => {
-                    let now = Instant::now();
-                    let poll = engine.handle_timeout(now);
-                    for tx in &poll.transmits {
-                        socket.send_to(tx, server_addr).await?;
-                    }
-                    for ev in poll.events {
-                        if let TurnClientEvent::Failed { reason } = ev {
-                            return Err(TurnClientError::AllocationFailed(reason));
+                _ = tokio::time::sleep_until(next_deadline.into()) =>
+                    engine.handle_timeout(Instant::now()),
+            };
+            for tx in &poll.transmits {
+                socket
+                    .send_to(tx, server_addr)
+                    .await
+                    .ctx(TurnClientError::Io, |e| {
+                        frame!("turn.allocate_retry", bytes = tx.len()).with_reason(e.diagnostic())
+                    })?;
+            }
+            let mut allocated = None;
+            for ev in poll.events {
+                match ev {
+                    TurnClientEvent::Allocated {
+                        relayed_addr,
+                        mapped_addr,
+                        lifetime,
+                        ..
+                    } => {
+                        if T::ENABLED {
+                            tap.on_event(
+                                Instant::now(),
+                                TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                                    stage: "allocated",
+                                    server_addr,
+                                    relayed_addr: Some(relayed_addr),
+                                    detail: format!("lifetime={}s", lifetime.as_secs()),
+                                }),
+                            );
                         }
+                        allocated = Some((relayed_addr, mapped_addr));
                     }
+                    TurnClientEvent::Failed { error } => return Err(error),
+                    _ => {}
                 }
+            }
+            if let Some(res) = allocated {
+                break res;
             }
         };
 
@@ -187,6 +208,7 @@ impl<T: WireTap> TurnClientSession<T> {
             inbound_tx,
             tap,
             seq,
+            dropped: FailureCount::default(),
         };
         Ok((handle, inbound_rx, session))
     }
@@ -208,9 +230,12 @@ impl<T: WireTap> TurnClientSession<T> {
                         Some(TurnSessionCommand::SendToPeer { peer_addr, payload }) => {
                             let now = Instant::now();
                             let ch = self.engine.confirmed_channel_for_peer(peer_addr);
-                            let pkts = self.engine.send_to_peer(now, peer_addr, &payload)?;
+                            let pkts = self.engine.send_to_peer(now, peer_addr, &payload)
+                                .ctx(TurnClientError::Encoding, |e|
+                                    frame!("turn.relay", bytes = payload.len(), channel_bound = ch.is_some()).with_reason(e.diagnostic()))?;
                             for pkt in &pkts {
-                                self.socket.send_to(pkt, server_addr).await?;
+                                self.socket.send_to(pkt, server_addr).await.ctx(TurnClientError::Io, |e|
+                                    frame!("turn.relay_send", bytes = pkt.len()).with_reason(e.diagnostic()))?;
                             }
                             if T::ENABLED {
                                 let id = self.seq.next_unit_id();
@@ -230,8 +255,10 @@ impl<T: WireTap> TurnClientSession<T> {
                         }
                         Some(TurnSessionCommand::Deallocate) | None => {
                             let now = Instant::now();
-                            if let Some(pkt) = self.engine.start_deallocate(now)? {
-                                let _ = self.socket.send_to(&pkt, server_addr).await;
+                            if let Some(pkt) = self.engine.start_deallocate(now)
+                                .ctx(TurnClientError::Encoding, |e| frame!("turn.deallocate").with_reason(e.diagnostic()))? {
+                                self.socket.send_to(&pkt, server_addr).await.ctx(TurnClientError::Io, |e|
+                                    frame!("turn.deallocate_send", bytes = pkt.len()).with_reason(e.diagnostic()))?;
                             }
                             if T::ENABLED {
                                 self.tap.on_event(
@@ -249,7 +276,8 @@ impl<T: WireTap> TurnClientSession<T> {
                     }
                 }
                 recv = self.socket.recv_from(&mut recv_buf) => {
-                    let (n, src) = recv?;
+                    let (n, src) = recv.ctx(TurnClientError::Io, |e|
+                        frame!("turn.receive").with_reason(e.diagnostic()))?;
                     let now = Instant::now();
                     let poll = self.engine.handle_packet(now, src, &recv_buf[..n]);
                     if self.dispatch_poll(now, server_addr, poll).await? {
@@ -274,7 +302,12 @@ impl<T: WireTap> TurnClientSession<T> {
         poll: TurnClientPoll,
     ) -> TurnClientResult<bool> {
         for tx in &poll.transmits {
-            self.socket.send_to(tx, server_addr).await?;
+            self.socket
+                .send_to(tx, server_addr)
+                .await
+                .ctx(TurnClientError::Io, |e| {
+                    frame!("turn.control_send", bytes = tx.len()).with_reason(e.diagnostic())
+                })?;
         }
         for ev in poll.events {
             match ev {
@@ -298,9 +331,26 @@ impl<T: WireTap> TurnClientSession<T> {
                     }
                     // UDP delivery is lossy. A stalled consumer must not block
                     // refreshes, channel renewal, or explicit deallocation.
-                    let _ = self
+                    match self
                         .inbound_tx
-                        .try_send(RelayedPeerDatagram { peer_addr, payload });
+                        .try_send(RelayedPeerDatagram { peer_addr, payload })
+                    {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(packet)) => {
+                            if let Some(count) = self.dropped.record() {
+                                tracing::warn!(
+                                    operation = "turn.deliver",
+                                    code = "queue.full",
+                                    count,
+                                    capacity = self.inbound_tx.max_capacity(),
+                                    bytes = packet.payload.len(),
+                                    "TURN consumer is behind, dropping relayed datagram"
+                                );
+                            }
+                        }
+                        // A send-only user can drop the receive half independently.
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    }
                 }
                 TurnClientEvent::ChannelBound {
                     channel_number,
@@ -319,9 +369,7 @@ impl<T: WireTap> TurnClientSession<T> {
                     }
                 }
                 TurnClientEvent::Closed => return Ok(true),
-                TurnClientEvent::Failed { reason } => {
-                    return Err(TurnClientError::AllocationFailed(reason));
-                }
+                TurnClientEvent::Failed { error } => return Err(error),
                 _ => {}
             }
         }
@@ -426,13 +474,12 @@ mod tests {
 
         let capacity = session.inbound_tx.max_capacity();
         let flood = TurnClientPoll {
-            events: vec![
-                TurnClientEvent::PeerData {
+            events: (0..=capacity)
+                .map(|_| TurnClientEvent::PeerData {
                     peer_addr,
-                    data: vec![]
-                };
-                capacity + 1
-            ],
+                    data: vec![],
+                })
+                .collect(),
             ..Default::default()
         };
         tokio::time::timeout(
@@ -443,6 +490,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(rx.len(), capacity);
+        assert_eq!(session.dropped.total(), 1);
         for _ in 0..capacity {
             rx.try_recv().unwrap();
         }

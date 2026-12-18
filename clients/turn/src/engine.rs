@@ -16,7 +16,10 @@ use tokio_util::bytes::Bytes;
 
 use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
 use stun_formats::{
-    attributes::rfc8489::{ErrorCode, Nonce, Realm, Username, XorMappedAddress},
+    attributes::{
+        StunAttributeExt,
+        rfc8489::{ErrorCode, Nonce, Realm, Username, XorMappedAddress},
+    },
     builder::{MessageBuilder, Signing},
     error_codes::{ERROR_CODE_STALE_NONCE, ERROR_CODE_UNAUTHENTICATED},
     errors::StunMessageError,
@@ -39,11 +42,14 @@ use turn_formats::{
     methods,
 };
 use utils::random::random_fill;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::errors::{TurnClientError, TurnClientResult, TurnOperation};
 
 const CHANNEL_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 const PERMISSION_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TurnClientConfig {
     pub server_addr: SocketAddr,
     pub username: String,
@@ -53,6 +59,16 @@ pub struct TurnClientConfig {
     /// Optional 32-bit tag encoded into upper 4 bytes of outbound STUN `TransactionId`s.
     pub session_tag: Option<u32>,
     pub tx_config: StunTxConfig,
+}
+
+impl std::fmt::Debug for TurnClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnClientConfig")
+            .field("ipv6", &self.server_addr.is_ipv6())
+            .field("requested_lifetime_secs", &self.requested_lifetime_secs)
+            .field("reliable_transport", &self.reliable_transport)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TurnClientConfig {
@@ -104,7 +120,39 @@ enum TurnTxTag {
     },
 }
 
-#[derive(Debug, Clone)]
+impl TurnTxTag {
+    fn operation(&self) -> TurnOperation {
+        match self {
+            Self::Allocate { .. } => TurnOperation::Allocate,
+            Self::Refresh {
+                lifetime_secs: 0, ..
+            } => TurnOperation::Deallocate,
+            Self::Refresh { .. } => TurnOperation::Refresh,
+            Self::CreatePermission { .. } => TurnOperation::CreatePermission,
+            Self::ChannelBind { .. } => TurnOperation::ChannelBind,
+        }
+    }
+}
+
+#[track_caller]
+fn attribute<A: StunAttributeExt>(
+    response: &StunMessage,
+    operation: TurnOperation,
+) -> TurnClientResult<Option<A>> {
+    response
+        .get_attr::<A>()
+        .transpose()
+        .ctx(TurnClientError::Attribute, |error| {
+            frame!(
+                "turn.response",
+                method = operation.label(),
+                attribute = A::ATTR_TYPE
+            )
+            .with_reason(error.diagnostic())
+        })
+}
+
+#[derive(Debug)]
 pub enum TurnClientEvent {
     Allocated {
         relayed_addr: SocketAddr,
@@ -129,7 +177,7 @@ pub enum TurnClientEvent {
     },
     Closed,
     Failed {
-        reason: String,
+        error: TurnClientError,
     },
 }
 
@@ -146,7 +194,6 @@ struct BoundPeerChannel {
     renew_at: Instant,
 }
 
-#[derive(Debug)]
 pub struct TurnClientEngine {
     config: TurnClientConfig,
     state: TurnClientState,
@@ -161,6 +208,17 @@ pub struct TurnClientEngine {
     channel_to_peer: HashMap<u16, SocketAddr>,
     permitted_ips: HashMap<IpAddr, Instant>,
     tx_pool: StunTransactionPool<TurnTxTag>,
+}
+
+// Credentials, challenge material and signed retransmit buffers are private.
+impl std::fmt::Debug for TurnClientEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnClientEngine")
+            .field("state", &self.state)
+            .field("channels", &self.peer_channels.len())
+            .field("pending", &self.tx_pool.in_flight_count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TurnClientEngine {
@@ -502,14 +560,21 @@ impl TurnClientEngine {
             return poll;
         };
 
-        match done.response.message_class() {
+        let operation = done.tag.operation();
+        let result = match done.response.message_class() {
             MessageClass::SuccessResponse => {
-                self.on_success_response(now, done.response, done.rtt, done.tag, &mut poll);
+                self.on_success_response(now, done.response, done.rtt, done.tag, &mut poll)
             }
             MessageClass::ErrorResponse => {
-                self.on_error_response(now, done.response, done.tag, &mut poll);
+                self.on_error_response(now, done.response, done.tag, &mut poll)
             }
-            _ => {}
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            if operation == TurnOperation::Allocate {
+                self.state = TurnClientState::Failed;
+            }
+            poll.events.push(TurnClientEvent::Failed { error });
         }
 
         poll
@@ -522,23 +587,18 @@ impl TurnClientEngine {
         rtt: Option<Duration>,
         tag: TurnTxTag,
         poll: &mut TurnClientPoll,
-    ) {
+    ) -> TurnClientResult<()> {
+        let operation = tag.operation();
         match tag {
             TurnTxTag::Allocate { .. } => {
-                let Some(Ok(relayed)) = resp.get_attr::<XorRelayedAddress>() else {
-                    self.state = TurnClientState::Failed;
-                    poll.events.push(TurnClientEvent::Failed {
-                        reason: "ALLOCATE response missing XOR-RELAYED-ADDRESS".into(),
-                    });
-                    return;
-                };
-                let mapped = resp
-                    .get_attr::<XorMappedAddress>()
-                    .and_then(Result::ok)
-                    .map(|a| a.0);
-                let lifetime_secs = resp
-                    .get_attr::<Lifetime>()
-                    .and_then(Result::ok)
+                let relayed = attribute::<XorRelayedAddress>(&resp, operation)?.ok_or(
+                    TurnClientError::MissingAttribute {
+                        operation,
+                        attribute: "XOR-RELAYED-ADDRESS",
+                    },
+                )?;
+                let mapped = attribute::<XorMappedAddress>(&resp, operation)?.map(|a| a.0);
+                let lifetime_secs = attribute::<Lifetime>(&resp, operation)?
                     .map(|l| l.lifetime())
                     .unwrap_or(self.config.requested_lifetime_secs);
                 let lifetime = Duration::from_secs(lifetime_secs as u64);
@@ -558,9 +618,7 @@ impl TurnClientEngine {
                 });
             }
             TurnTxTag::Refresh { lifetime_secs, .. } => {
-                let actual_secs = resp
-                    .get_attr::<Lifetime>()
-                    .and_then(Result::ok)
+                let actual_secs = attribute::<Lifetime>(&resp, operation)?
                     .map(|l| l.lifetime())
                     .unwrap_or(lifetime_secs);
                 if actual_secs == 0 || self.state == TurnClientState::Deallocating {
@@ -593,6 +651,7 @@ impl TurnClientEngine {
                 });
             }
         }
+        Ok(())
     }
 
     fn on_error_response(
@@ -601,52 +660,58 @@ impl TurnClientEngine {
         resp: StunMessage,
         tag: TurnTxTag,
         poll: &mut TurnClientPoll,
-    ) {
-        let code = resp
-            .get_attr::<ErrorCode>()
-            .and_then(Result::ok)
-            .map(|e| e.code)
-            .unwrap_or(0);
+    ) -> TurnClientResult<()> {
+        let operation = tag.operation();
+        let status = attribute::<ErrorCode>(&resp, operation)?
+            .ok_or(TurnClientError::MissingAttribute {
+                operation,
+                attribute: "ERROR-CODE",
+            })?
+            .code;
 
-        if (code == ERROR_CODE_UNAUTHENTICATED || code == ERROR_CODE_STALE_NONCE)
+        if matches!(status, ERROR_CODE_UNAUTHENTICATED | ERROR_CODE_STALE_NONCE)
             && !self.config.username.is_empty()
+            && let (Some(realm), Some(nonce)) = (
+                attribute::<Realm>(&resp, operation)?,
+                attribute::<Nonce>(&resp, operation)?,
+            )
         {
-            let new_realm = resp.get_attr::<Realm>().and_then(Result::ok).map(|r| r.0);
-            let new_nonce = resp.get_attr::<Nonce>().and_then(Result::ok).map(|n| n.0);
-            if let (Some(r), Some(n)) = (new_realm, new_nonce) {
-                let previous_realm = self.realm.replace(r);
-                let previous_nonce = self.nonce.replace(n);
-                if let Some(retry) = self.retry_with_updated_auth(now, &tag) {
-                    poll.transmits.push(retry.bytes);
-                    return;
-                }
-                // Failed construction must not replace usable credentials.
-                self.realm = previous_realm;
-                self.nonce = previous_nonce;
+            let previous_realm = self.realm.replace(realm.0);
+            let previous_nonce = self.nonce.replace(nonce.0);
+            let retry = self.retry_with_updated_auth(now, &tag);
+            if let Ok(Some(retry)) = retry {
+                poll.transmits.push(retry.bytes);
+                return Ok(());
             }
+            // Restore the prior challenge both on exhaustion and on a failed encode.
+            self.realm = previous_realm;
+            self.nonce = previous_nonce;
+            retry.ctx(TurnClientError::Encoding, |error| {
+                frame!("turn.auth_retry", method = operation.label(), status)
+                    .with_reason(error.diagnostic())
+            })?;
         }
-
-        let reason = format!("TURN transaction {:?} failed with error {}", tag, code);
-        if matches!(tag, TurnTxTag::Allocate { .. }) {
-            self.state = TurnClientState::Failed;
-        }
-        poll.events.push(TurnClientEvent::Failed { reason });
+        Err(TurnClientError::Rejected { operation, status })
     }
 
-    fn retry_with_updated_auth(&mut self, now: Instant, tag: &TurnTxTag) -> Option<StunTransmit> {
+    fn retry_with_updated_auth(
+        &mut self,
+        now: Instant,
+        tag: &TurnTxTag,
+    ) -> TurnMessageResult<Option<StunTransmit>> {
         let tx_id = self.new_tx_id();
         let (bytes, next_tag) = match *tag {
             TurnTxTag::Allocate {
                 auth_retried: false,
             } => (
-                self.build_allocate_bytes(tx_id).ok()?,
+                self.build_allocate_bytes(tx_id)?,
                 TurnTxTag::Allocate { auth_retried: true },
             ),
             TurnTxTag::Refresh {
                 lifetime_secs,
                 auth_retried: false,
             } => (
-                self.build_refresh_bytes(tx_id, lifetime_secs).ok()?,
+                self.build_refresh_bytes(tx_id, lifetime_secs)?,
                 TurnTxTag::Refresh {
                     lifetime_secs,
                     auth_retried: true,
@@ -656,7 +721,7 @@ impl TurnClientEngine {
                 peer_ip,
                 auth_retried: false,
             } => (
-                self.build_permission_bytes(tx_id, peer_ip).ok()?,
+                self.build_permission_bytes(tx_id, peer_ip)?,
                 TurnTxTag::CreatePermission {
                     peer_ip,
                     auth_retried: true,
@@ -667,25 +732,24 @@ impl TurnClientEngine {
                 peer_addr,
                 auth_retried: false,
             } => (
-                self.build_channel_bind_bytes(tx_id, channel, peer_addr)
-                    .ok()?,
+                self.build_channel_bind_bytes(tx_id, channel, peer_addr)?,
                 TurnTxTag::ChannelBind {
                     channel,
                     peer_addr,
                     auth_retried: true,
                 },
             ),
-            _ => return None,
+            _ => return Ok(None),
         };
 
-        Some(self.tx_pool.start_request(
+        Ok(Some(self.tx_pool.start_request(
             now,
             tx_id,
             self.config.server_addr,
             bytes,
             self.config.reliable_transport,
             next_tag,
-        ))
+        )))
     }
 
     /// Earliest timer deadline across STUN retransmits, allocation refresh, and channel renewals.
@@ -723,7 +787,9 @@ impl TurnClientEngine {
                         self.state = TurnClientState::Failed;
                     }
                     poll.events.push(TurnClientEvent::Failed {
-                        reason: format!("TURN transaction timed out: {:?}", tag),
+                        error: TurnClientError::Timeout {
+                            operation: tag.operation(),
+                        },
                     });
                 }
             }
@@ -747,12 +813,17 @@ impl TurnClientEngine {
             self.refresh_at = None;
             let tx_id = self.new_tx_id();
             let secs = self.config.requested_lifetime_secs;
-            let Ok(bytes) = self.build_refresh_bytes(tx_id, secs) else {
-                self.state = TurnClientState::Failed;
-                poll.events.push(TurnClientEvent::Failed {
-                    reason: "could not encode TURN refresh".into(),
-                });
-                return poll;
+            let bytes = match self
+                .build_refresh_bytes(tx_id, secs)
+                .ctx(TurnClientError::Encoding, |error| {
+                    frame!("turn.refresh", lifetime_s = secs).with_reason(error.diagnostic())
+                }) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.state = TurnClientState::Failed;
+                    poll.events.push(TurnClientEvent::Failed { error });
+                    return poll;
+                }
             };
             let transmit = self.tx_pool.start_request(
                 now,
@@ -779,14 +850,17 @@ impl TurnClientEngine {
                 .map(|(&peer, _)| peer)
                 .collect();
             for peer in due_peers {
-                match self.ensure_channel(now, peer) {
+                match self
+                    .ensure_channel(now, peer)
+                    .ctx(TurnClientError::Encoding, |error| {
+                        frame!("turn.channel_renew", ipv6 = peer.is_ipv6())
+                            .with_reason(error.diagnostic())
+                    }) {
                     Ok(Some(pkt)) => poll.transmits.push(pkt),
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(error) => {
                         self.state = TurnClientState::Failed;
-                        poll.events.push(TurnClientEvent::Failed {
-                            reason: "could not encode TURN channel renewal".into(),
-                        });
+                        poll.events.push(TurnClientEvent::Failed { error });
                         return poll;
                     }
                 }
@@ -800,6 +874,54 @@ impl TurnClientEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_missing_and_expired_transactions_have_distinct_public_reasons() {
+        let server = "127.0.0.1:3478".parse().unwrap();
+        let now = Instant::now();
+        for (code, expected) in [
+            (Some(403), "turn.rejected"),
+            (None, "turn.missing_attribute"),
+        ] {
+            let config = TurnClientConfig::new(server, "PRIVATE_USER", "PRIVATE_PASSWORD");
+            assert!(!format!("{config:?}").contains("PRIVATE_"));
+            let mut engine = TurnClientEngine::new(config);
+            let request = StunMessage::decode(&engine.start_allocate(now).unwrap()).unwrap();
+            let builder = match code {
+                Some(code) => StunMessage::error_response(&request)
+                    .attr(&ErrorCode::with_reason(code, "PRIVATE_REASON"))
+                    .unwrap(),
+                None => StunMessage::success_response(&request),
+            };
+            let raw = builder
+                .finish(Signing::fingerprint())
+                .unwrap()
+                .encode()
+                .unwrap();
+            let poll = engine.handle_packet(now, server, &raw);
+            let [TurnClientEvent::Failed { error }] = poll.events.as_slice() else {
+                panic!("expected failure")
+            };
+            let reason = error.diagnostic().unwrap();
+            assert_eq!(reason.code(), expected);
+            assert!(!format!("{engine:?} {error:?} {reason:?}").contains("PRIVATE_"));
+            assert_eq!(engine.state(), TurnClientState::Failed);
+        }
+
+        let mut cfg = TurnClientConfig::new(server, "", "");
+        cfg.tx_config.max_transmissions = 1;
+        let mut engine = TurnClientEngine::new(cfg);
+        engine.start_allocate(now).unwrap();
+        let poll = engine.handle_timeout(engine.next_timeout().unwrap());
+        assert!(matches!(
+            poll.events.as_slice(),
+            [TurnClientEvent::Failed {
+                error: TurnClientError::Timeout {
+                    operation: TurnOperation::Allocate
+                }
+            }]
+        ));
+    }
 
     #[test]
     fn oversized_challenge_does_not_install_credentials_or_start_a_retry() {
@@ -820,10 +942,18 @@ mod tests {
             .unwrap();
         let poll = client.handle_packet(now, server, &challenge);
         assert!(poll.transmits.is_empty());
+        let [TurnClientEvent::Failed { error }] = poll.events.as_slice() else {
+            panic!("challenge must fail with the retry's actual cause");
+        };
+        assert!(matches!(error, TurnClientError::Encoding(_)));
         assert!(matches!(
-            poll.events.as_slice(),
-            [TurnClientEvent::Failed { .. }]
+            yams_diagnostics::find_source::<StunMessageError>(error),
+            Some(StunMessageError::MessageTooLong)
         ));
+        let report = yams_diagnostics::DiagnosticReport::capture(error);
+        assert_eq!(report.code(), "stun.message_too_long");
+        assert_eq!(report.frames()[0].operation(), "turn.auth_retry");
+        assert!(report.to_string().contains("status=401"));
         assert_eq!(client.state(), TurnClientState::Failed);
         assert!(client.realm.is_none() && client.nonce.is_none());
         assert!(client.next_timeout().is_none());

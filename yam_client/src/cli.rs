@@ -650,7 +650,7 @@ pub struct MatrixArgs {
     pub case_duration: Duration,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Clone, Args)]
 pub struct TurnArgs {
     /// TURN server address (`host:port` or `turn://host:port`)
     pub server: String,
@@ -663,7 +663,7 @@ pub struct TurnArgs {
     #[arg(long, default_value = "")]
     pub password: String,
 
-    /// Optional external UDP echo peer address (`ip:port`). When omitted, spawns a local UDP echo socket.
+    /// Optional external UDP echo peer address (`ip:port`). When omitted, uses a local UDP echo socket.
     #[arg(long)]
     pub peer: Option<SocketAddr>,
 
@@ -679,9 +679,20 @@ pub struct TurnArgs {
     #[arg(long, default_value_t = 64)]
     pub payload_bytes: usize,
 
-    /// Overall TURN test timeout
+    /// Timeout for allocation, each probe and final deallocation
     #[arg(long, value_parser = parse_duration, default_value = "10s")]
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for TurnArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnArgs")
+            .field("local_echo", &self.peer.is_none())
+            .field("count", &self.count)
+            .field("payload_bytes", &self.payload_bytes)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn parse_duration(s: &str) -> Result<Duration, String> {

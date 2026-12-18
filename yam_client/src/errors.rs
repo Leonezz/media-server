@@ -68,8 +68,15 @@ pub enum ClientError {
     #[error("moq client error: {0}")]
     Moq(#[from] moq_client::errors::MoqClientError),
 
-    #[error("turn client error: {0}")]
-    Turn(#[from] turn_client::errors::TurnClientError),
+    #[context(from = turn_client::errors::TurnClientError)]
+    #[error("TURN transaction failed")]
+    Turn,
+    #[context]
+    #[error("TURN echo socket failed")]
+    TurnEcho,
+    #[context]
+    #[error("TURN command deadline exceeded")]
+    TurnDeadline,
 
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
@@ -238,7 +245,11 @@ impl ClientError {
             Self::Rtmp(_) => reason!("client.rtmp"),
             Self::WebRtc(_) => reason!("client.webrtc"),
             Self::Moq(_) => reason!("client.moq"),
-            Self::Turn(_) => reason!("client.turn"),
+            Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
+                .and_then(Diagnostic::diagnostic)
+                .unwrap_or_else(|| reason!("client.turn")),
+            Self::TurnEcho(_) => reason!("turn.echo"),
+            Self::TurnDeadline(_) => reason!("turn.deadline"),
             Self::TurnAddress(_) => reason!("turn.invalid_server_address"),
             Self::OutputDirectory(_) => reason!("recording.output_directory"),
             Self::Task(_) => reason!("client.task"),
