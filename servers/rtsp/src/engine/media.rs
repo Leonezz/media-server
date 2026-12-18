@@ -43,6 +43,7 @@ pub(super) struct RtspTrackState {
     media_type: SDPMediaType,
     pub(super) interleaved: Option<(u8, u8)>,
     pub(super) rtp_engine: RtpTrackEngine,
+    drops: rtp_session::errors::PacketDrops,
     pub(super) report_pending: bool,
     pli_pending: bool,
     pipeline: TrackCodecPipeline,
@@ -124,6 +125,7 @@ impl RtspTrackState {
                 None
             },
             rtp_engine,
+            drops: Default::default(),
             report_pending: false,
             pli_pending: false,
             pipeline,
@@ -394,10 +396,15 @@ impl RtspServerEngine {
     ) -> RtspServerResult<()> {
         let Some((track_index, is_rtcp)) = self.interleaved_channels.lookup(interleaved.channel_id)
         else {
-            tracing::warn!(
-                "received interleaved packet for unknown channel_id={}",
-                interleaved.channel_id
-            );
+            if let Some(count) = self.unknown_channels.record() {
+                tracing::debug!(
+                    operation = "rtsp.interleaved",
+                    code = "rtsp.unknown_channel",
+                    channel_id = interleaved.channel_id,
+                    count,
+                    "Discarding packet on an unmapped RTSP channel"
+                );
+            }
             return Ok(());
         };
         self.process_track_bytes(now, track_index, is_rtcp, interleaved.payload())
@@ -447,11 +454,9 @@ impl RtspServerEngine {
                     }
                 }
                 Err(err) => {
-                    tracing::debug!(
-                        "ignoring malformed RTCP packet on RTSP track {}: {}",
-                        track_index,
-                        err
-                    );
+                    track
+                        .drops
+                        .malformed(track_index, is_rtcp, data.len(), &err);
                 }
             }
             return Ok(());
@@ -465,11 +470,9 @@ impl RtspServerEngine {
         let pkt = match track.rtp_engine.on_inbound_rtp_bytes(now, data) {
             Ok(p) => p,
             Err(err) => {
-                tracing::debug!(
-                    "ignoring malformed RTP packet on RTSP track {}: {}",
-                    track_index,
-                    err
-                );
+                track
+                    .drops
+                    .malformed(track_index, is_rtcp, data.len(), &err);
                 return Ok(());
             }
         };

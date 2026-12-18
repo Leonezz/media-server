@@ -43,7 +43,7 @@ impl RtcpByePacket {
         if let Some(reason) = &self.leave_reason
             && reason.len() > usize::from(u8::MAX)
         {
-            return Err(RtpError::ByeReasonTooLarge(reason.clone()));
+            return Err(RtpError::ByeReasonTooLarge(reason.len()));
         }
         Ok(())
     }
@@ -96,7 +96,7 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpByePacket {
             let length = cursor.u8(f.reason_length)? as usize;
             let reason = if length > 0 {
                 let bytes = cursor.bytes(f.leave_reason, length)?;
-                Some(String::from_utf8(bytes.to_vec())?)
+                Some(std::str::from_utf8(&bytes)?.to_owned())
             } else {
                 None
             };
@@ -177,4 +177,15 @@ impl RtcpByePacketBuilder {
         self.0.validate()?;
         Ok(self.0)
     }
+}
+
+#[test]
+fn bye_error_keeps_only_the_byte_count() {
+    let error = RtcpByePacket::builder()
+        .ssrc(7)
+        .reason("PRIVATE".repeat(40))
+        .build()
+        .unwrap_err();
+    assert!(matches!(error, RtpError::ByeReasonTooLarge(280)));
+    assert!(!format!("{error:?} {error}").contains("PRIVATE"));
 }

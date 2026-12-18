@@ -118,6 +118,7 @@ pub struct RtspServerEngine {
     pending_request_at: Option<Instant>,
     tracks: Vec<RtspTrackState>,
     interleaved_channels: InterleavedChannels,
+    unknown_channels: yams_diagnostics::FailureCount,
 }
 
 impl std::fmt::Debug for RtspServerEngine {
@@ -157,6 +158,7 @@ impl RtspServerEngine {
             pending_request_at: None,
             tracks: Vec::new(),
             interleaved_channels: InterleavedChannels::default(),
+            unknown_channels: Default::default(),
         }
     }
 

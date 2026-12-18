@@ -48,7 +48,7 @@ impl Diagnostic for WebRtcProtoError {
             Self::Io(error) => error.diagnostic_or("webrtc.io"),
             Self::Stun(error) => error.diagnostic_or("webrtc.stun"),
             Self::Sdp(error) => error.diagnostic_or("webrtc.sdp"),
-            Self::RtpFormat(_) => reason!("webrtc.rtp_format"),
+            Self::RtpFormat(error) => error.diagnostic_or("webrtc.rtp_format"),
             Self::Cert(_) => reason!("webrtc.certificate"),
             Self::Dtls(_) => reason!("webrtc.dtls"),
             Self::DtlsActive => reason!("webrtc.dtls_active"),

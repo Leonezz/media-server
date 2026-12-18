@@ -1,6 +1,6 @@
 use rtp_formats::errors::RtpError;
 use thiserror::Error;
-use yams_diagnostics::{Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum RtspServerError {
@@ -51,12 +51,13 @@ impl RtspServerError {
             Self::Authorization(_) => reason!("rtsp.authorization"),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),
-            Self::SdpError(_) | Self::InvalidMediaDescription(_) => reason!("rtsp.invalid_sdp"),
-            Self::RtpSession(_) => reason!("rtsp.rtp_session"),
+            Self::SdpError(e) => e.diagnostic_or("rtsp.invalid_sdp"),
+            Self::InvalidMediaDescription(_) => reason!("rtsp.invalid_sdp"),
+            Self::RtpSession(e) => e.diagnostic_or("rtsp.rtp_session"),
             Self::RtpAdapter(_) => reason!("rtsp.rtp_adapter"),
             Self::InvalidRequest(_) => reason!("rtsp.invalid_request"),
             Self::InvalidTransport(_) => reason!("rtsp.invalid_transport"),
-            Self::RtpPacketizeFailed(_) => reason!("rtsp.packetize"),
+            Self::RtpPacketizeFailed(e) => e.diagnostic_or("rtsp.packetize"),
             Self::GracefulExit => reason!("rtsp.graceful_exit"),
         }
     }

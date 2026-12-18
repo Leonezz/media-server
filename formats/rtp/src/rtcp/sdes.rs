@@ -63,7 +63,7 @@ impl TryFrom<String> for SDESBody {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.len() > 255 {
-            return Err(RtpError::SDESValueTooLarge(value));
+            return Err(RtpError::SDESValueTooLarge(value.len()));
         }
         Ok(Self {
             length: value.len().to_u8().unwrap(),
@@ -89,8 +89,8 @@ impl SDESBody {
         let payload_len = length.checked_sub(1).ok_or_else(invalid)?;
         let prefix_len = cursor.u8(f.prefix_length)?;
         let value_len = payload_len.checked_sub(prefix_len).ok_or_else(invalid)?;
-        let prefix = String::from_utf8(cursor.bytes(f.prefix, prefix_len.into())?.to_vec())?;
-        let value = String::from_utf8(cursor.bytes(f.value, value_len.into())?.to_vec())?;
+        let prefix = std::str::from_utf8(&cursor.bytes(f.prefix, prefix_len.into())?)?.to_owned();
+        let value = std::str::from_utf8(&cursor.bytes(f.value, value_len.into())?)?.to_owned();
         Ok(Self {
             length,
             prefix: Some(prefix),
@@ -107,7 +107,7 @@ impl WireInspect for SDESBody {
         let f = &Self::F;
         let length = cursor.u8(f.length)?;
         let bytes = cursor.bytes(f.value, length as usize)?;
-        let value = String::from_utf8(bytes.to_vec())?;
+        let value = std::str::from_utf8(&bytes)?.to_owned();
         Ok(Self {
             length,
             prefix: None,
@@ -500,8 +500,8 @@ impl RtcpSourceDescriptionPacketBuilder {
     }
 
     pub fn private_with_prefix(self, ssrc: u32, prefix: String, value: String) -> RtpResult<Self> {
-        let length = u8::try_from(1 + prefix.len() + value.len())
-            .map_err(|_| RtpError::SDESValueTooLarge(value.clone()))?;
+        let bytes = 1 + prefix.len() + value.len();
+        let length = u8::try_from(bytes).map_err(|_| RtpError::SDESValueTooLarge(bytes))?;
         self.item(
             ssrc,
             SDESItem {
@@ -514,6 +514,33 @@ impl RtcpSourceDescriptionPacketBuilder {
             },
         )
     }
+}
+
+#[test]
+fn invalid_sdes_retains_offsets_without_copying_peer_text_into_errors() {
+    use wire_codec::{BitHit, BitPos};
+    use yams_diagnostics::Diagnostic;
+
+    let input = b"\x08PRIVATE\xff".as_slice();
+    let report = SDESBody::inspect_bytes(input.into());
+    let value = report.tree.find_by_path("value").unwrap();
+    assert_eq!(value.span.start, BitPos::new(1, 0));
+    assert_eq!(value.span.end, BitPos::new(9, 0));
+    assert_eq!(
+        report.tree.node_at_bit(BitPos::new(8, 0)),
+        BitHit::Node(value.id)
+    );
+    for error in [
+        SDESBody::decode_exact(input).unwrap_err(),
+        report.parsed.unwrap_err(),
+    ] {
+        assert!(matches!(error, RtpError::InvalidUtf8(e) if e.valid_up_to() == 7));
+        assert_eq!(error.diagnostic().unwrap().code(), "rtcp.invalid_utf8");
+        assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+    }
+    let error = SDESBody::try_from("PRIVATE".repeat(40)).unwrap_err();
+    assert!(matches!(error, RtpError::SDESValueTooLarge(280)));
+    assert!(!format!("{error:?} {error}").contains("PRIVATE"));
 }
 
 #[test]

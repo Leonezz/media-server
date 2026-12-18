@@ -238,6 +238,8 @@ impl ClientError {
             Self::Cmaf(_) => reason!("client.cmaf"),
             Self::Hls(_) => reason!("client.hls"),
             Self::Dash(_) => reason!("client.dash"),
+            Self::Rtsp(RtspClientError::RtpFormat(e)) => e.diagnostic_or("rtsp.rtp_format"),
+            Self::Rtsp(RtspClientError::RtpSession(e)) => e.diagnostic_or("rtsp.rtp_session"),
             Self::Rtsp(_) => reason!("client.rtsp"),
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),

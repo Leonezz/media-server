@@ -285,6 +285,16 @@ a=control:control=video\r\n";
         })
     ));
 
+    for channel in [0, 1, 99] {
+        let wire = encode_server_msg(RtspMessage::Interleaved(
+            RtspInterleavedPacket::try_new(channel, Bytes::from_static(b"PRIVATE")).unwrap(),
+        ));
+        engine.feed_inbound(t0, &wire);
+        assert!(engine.step(t0, &mut tap).unwrap().is_none());
+    }
+    assert_eq!(engine.rtp_packets_received, 0);
+    assert_eq!(engine.unknown_channels.total(), 1);
+
     // 5. Packetize a 700-byte VP8 keyframe with MTU=300 into 3 RTP packets, deliver out-of-order
     //    (pkt 0, pkt 2 -> triggers SequenceGap, then pkt 1 -> reassembles 3-packet keyframe!)
     let rtpmap = RtpMap {

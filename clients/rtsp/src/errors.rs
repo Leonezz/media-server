@@ -35,6 +35,10 @@ pub enum RtspClientError {
     #[error("could not construct the RTSP session description")]
     BuildSdp,
 
+    #[context]
+    #[error("could not queue RTCP BYE")]
+    Bye,
+
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] RtpError),
 

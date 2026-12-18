@@ -193,6 +193,7 @@ pub struct RtspClientEngine {
     tracks: Vec<ClientTrackState>,
     pending_sample: Option<PendingSample>,
     interleaved_channels: HashMap<u8, (usize, bool)>,
+    unknown_channels: yams_diagnostics::FailureCount,
     tap_seq: TapSequencer,
     read_idle_since: Option<Instant>,
     pending_write_since: Option<Instant>,
@@ -290,6 +291,7 @@ impl RtspClientEngine {
             tracks: Vec::new(),
             pending_sample: None,
             interleaved_channels: HashMap::new(),
+            unknown_channels: Default::default(),
             tap_seq: TapSequencer::new(),
             read_idle_since: Some(now),
             pending_write_since: None,
@@ -594,10 +596,15 @@ impl RtspClientEngine {
                     let Some(&(track_index, is_rtcp)) =
                         self.interleaved_channels.get(&interleaved.channel_id)
                     else {
-                        tracing::debug!(
-                            "ignoring interleaved packet on unmapped channel {}",
-                            interleaved.channel_id
-                        );
+                        if let Some(count) = self.unknown_channels.record() {
+                            tracing::debug!(
+                                operation = "rtsp.interleaved",
+                                code = "rtsp.unknown_channel",
+                                channel_id = interleaved.channel_id,
+                                count,
+                                "Discarding packet on an unmapped RTSP channel"
+                            );
+                        }
                         continue;
                     };
                     self.process_inbound_track_packet(

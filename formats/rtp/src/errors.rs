@@ -1,10 +1,11 @@
-use std::{io, string};
+use std::{io, str::Utf8Error};
 
 use thiserror::Error;
 
 #[cfg(feature = "media-types")]
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum RtpError {
@@ -27,13 +28,13 @@ pub enum RtpError {
     #[error("unknown sdes type: {0}")]
     UnknownSdesType(u8),
     #[error("sdes value too large, exceeds u8 length: {0}")]
-    SDESValueTooLarge(String),
+    SDESValueTooLarge(usize),
     #[error("bye reason too large, exceeds u8 length: {0}")]
-    ByeReasonTooLarge(String),
+    ByeReasonTooLarge(usize),
     #[error("sdes packet has too many chunks, exceeds 31")]
     SDESTooManyChunks,
     #[error("invalid utf8 data: {0}")]
-    InvalidUtf8(#[from] string::FromUtf8Error),
+    InvalidUtf8(#[from] Utf8Error),
     #[error("invalid compound packet: empty")]
     EmptyRtcpCompoundPacket,
     #[error("invalid compound packet: the first rtcp packet must be sr or rr")]
@@ -111,6 +112,65 @@ pub enum RtpError {
     #[cfg(feature = "media-types")]
     #[error("unsupported audio codec for rtp: {0:?}")]
     UnsupportedAudioCodec(AudioCodecCommon),
+}
+
+impl Diagnostic for RtpError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Io(ref e) => return e.diagnostic(),
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::UnknownRtcpPayloadType(pt) => reason!("rtcp.unknown_type", pt),
+            Self::WrongPayloadType(_) => reason!("rtp.wrong_type"),
+            Self::UnknownSdesType(kind) => reason!("rtcp.unknown_sdes", kind),
+            Self::SDESValueTooLarge(bytes) => reason!("rtcp.sdes_length", bytes),
+            Self::ByeReasonTooLarge(bytes) => reason!("rtcp.bye_length", bytes),
+            Self::SDESTooManyChunks => reason!("rtcp.sdes_chunks"),
+            Self::InvalidUtf8(e) => reason!("rtcp.invalid_utf8", valid_up_to = e.valid_up_to()),
+            Self::EmptyRtcpCompoundPacket => reason!("rtcp.empty_compound"),
+            Self::BadFirstPacketInRtcpCompound => reason!("rtcp.first_packet"),
+            Self::MissingCnameInRtcpCompound => reason!("rtcp.missing_cname"),
+            Self::InvalidReducedFeedback => reason!("rtcp.reduced_feedback"),
+            Self::InvalidRtcpCount(count) => reason!("rtcp.count", count),
+            Self::RtcpPacketTooLong => reason!("rtcp.packet_length"),
+            Self::InvalidLossReport => reason!("rtcp.loss_report"),
+            Self::UnexpectedRtcpPadding => reason!("rtcp.padding"),
+            Self::ReorderCapacity => reason!("rtp.reorder_limit"),
+            Self::IncompleteAccessUnit => reason!("rtp.incomplete_access_unit"),
+            Self::EmptyPayload => reason!("rtp.empty_payload"),
+            Self::BadPaddingSize(bytes) => reason!("rtp.padding", bytes),
+            Self::InvalidVersion(version) => reason!("rtp.invalid_version", version),
+            Self::InvalidPayloadType(pt) => reason!("rtp.invalid_payload_type", pt),
+            Self::TooManyCSRC => reason!("rtp.csrc_count"),
+            Self::TooManyReportBlocks => reason!("rtcp.report_count"),
+            Self::MTUTooSmall(mtu) => reason!("rtp.mtu", mtu),
+            Self::PayloadTooLarge(bytes) => reason!("rtp.payload_length", bytes),
+            Self::InvalidHeaderExtension(_) => reason!("rtp.header_extension"),
+            Self::InvalidRtcpFeedback(_) => reason!("rtcp.feedback"),
+            Self::H264SequenceFailed(_) => reason!("rtp.sequence", codec = "h264"),
+            Self::H264PacketizationFailed(_) => reason!("rtp.packetize", codec = "h264"),
+            Self::Mpeg4SequenceFailed(_) => reason!("rtp.sequence", codec = "mpeg4"),
+            Self::Mpeg4PacketizationFailed(_) => reason!("rtp.packetize", codec = "mpeg4"),
+            Self::OpusPacketizationFailed(_) => reason!("rtp.packetize", codec = "opus"),
+            Self::OpusFmtpError(_) => reason!("rtp.fmtp", codec = "opus"),
+            Self::Vp8SequenceFailed(_) => reason!("rtp.sequence", codec = "vp8"),
+            Self::Vp8PacketizationFailed(_) => reason!("rtp.packetize", codec = "vp8"),
+            Self::Vp8FmtpError(_) => reason!("rtp.fmtp", codec = "vp8"),
+            Self::Vp9SequenceFailed(_) => reason!("rtp.sequence", codec = "vp9"),
+            Self::Vp9PacketizationFailed(_) => reason!("rtp.packetize", codec = "vp9"),
+            Self::Vp9FmtpError(_) => reason!("rtp.fmtp", codec = "vp9"),
+            Self::HevcSequenceFailed(_) => reason!("rtp.sequence", codec = "hevc"),
+            Self::HevcPacketizationFailed(_) => reason!("rtp.packetize", codec = "hevc"),
+            Self::HevcFmtpError(_) => reason!("rtp.fmtp", codec = "hevc"),
+            Self::Av1SequenceFailed(_) => reason!("rtp.sequence", codec = "av1"),
+            Self::Av1PacketizationFailed(_) => reason!("rtp.packetize", codec = "av1"),
+            Self::Av1FmtpError(_) => reason!("rtp.fmtp", codec = "av1"),
+            Self::UnsupportedEncodingName(_) => reason!("rtp.unsupported_encoding"),
+            #[cfg(feature = "media-types")]
+            Self::UnsupportedVideoCodec(_) => reason!("rtp.unsupported_video"),
+            #[cfg(feature = "media-types")]
+            Self::UnsupportedAudioCodec(_) => reason!("rtp.unsupported_audio"),
+        })
+    }
 }
 
 pub type RtpResult<T> = Result<T, RtpError>;

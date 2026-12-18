@@ -191,6 +191,41 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     assert_eq!(engine.idle_deadline, Some(t0 + SESSION_TIMEOUT));
     let _ = take_all_outbound_messages(&mut engine);
 
+    // Dropped input must not refresh the recording lease or poison the next packet.
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for _ in 0..7 {
+        for channel in [0, 1, 99] {
+            let msg = RtspMessage::Interleaved(
+                RtspInterleavedPacket::try_new(channel, Bytes::from_static(b"PRIVATE")).unwrap(),
+            );
+            engine.feed_inbound(&encode_client_msg(msg));
+            assert!(
+                engine
+                    .step(t0 + Duration::from_millis(10))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(engine.idle_deadline, Some(t0 + SESSION_TIMEOUT));
+    let output = logs.contents();
+    assert_eq!(output.matches("rtp.decode").count(), 6, "{output}");
+    assert_eq!(output.matches("rtcp=true").count(), 3, "{output}");
+    assert_eq!(output.matches("rtcp=false").count(), 3, "{output}");
+    assert_eq!(
+        output.matches("rtsp.unknown_channel").count(),
+        3,
+        "{output}"
+    );
+    assert!(!output.contains("PRIVATE"));
+
     // 5. Feed an interleaved VP8 RTP keyframe (320x240) on channel 0
     //    [0x10 (S=1, PartID=0), 3B VP8 frame tag 0x10 0x00 0x00, 0x9D 0x01 0x2A, 320x240 LE]
     let vp8_rtp_payload = Bytes::from_static(&[
