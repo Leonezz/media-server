@@ -11,7 +11,7 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use url::Url;
 
 use client_utils::{
-    errors::{ClientUtilsError, ClientUtilsResult},
+    errors::{ClientUtilsError, ClientUtilsResult, HttpProtocolError},
     sink::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
         SessionOptions,
@@ -372,10 +372,12 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
                 _ => max_bytes,
             };
             if raw_body_bytes > max_allowed {
-                return Err(ClientUtilsError::HttpProtocol(format!(
-                    "HTTP segment response body exceeded max_bytes ({max_allowed})"
-                ))
-                .into());
+                return Err(
+                    ClientUtilsError::HttpProtocol(HttpProtocolError::BodyLimit {
+                        limit: max_allowed,
+                    })
+                    .into(),
+                );
             }
 
             let first = prev_raw.max(window.start);
@@ -439,18 +441,26 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         }
         if let Some((start, end, expected_len)) = expected_range {
             if partial && raw_body_bytes != expected_len {
-                return Err(ClientUtilsError::HttpProtocol(format!(
-                    "HTTP 206 Partial Content length {} did not match requested BYTERANGE {}",
-                    raw_body_bytes, expected_len
-                ))
-                .into());
+                return Err(
+                    ClientUtilsError::HttpProtocol(HttpProtocolError::RangeLength {
+                        status: 206,
+                        actual: raw_body_bytes,
+                        start,
+                        end,
+                    })
+                    .into(),
+                );
             }
             if !partial && raw_body_bytes < end {
-                return Err(ClientUtilsError::HttpProtocol(format!(
-                    "HTTP 200 body ({} B) shorter than requested BYTERANGE ({}..{})",
-                    raw_body_bytes, start, end
-                ))
-                .into());
+                return Err(
+                    ClientUtilsError::HttpProtocol(HttpProtocolError::RangeLength {
+                        status: 200,
+                        actual: raw_body_bytes,
+                        start,
+                        end,
+                    })
+                    .into(),
+                );
             }
         }
 
@@ -593,10 +603,10 @@ async fn read_manifest<C: ResourceBody>(
             return Ok(acc.freeze());
         };
         if acc.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ClientUtilsError::HttpProtocol(format!(
-                "HTTP response body exceeded max_bytes ({max_bytes})"
-            ))
-            .into());
+            return Err(
+                ClientUtilsError::HttpProtocol(HttpProtocolError::BodyLimit { limit: max_bytes })
+                    .into(),
+            );
         }
         acc.extend_from_slice(&chunk);
     }

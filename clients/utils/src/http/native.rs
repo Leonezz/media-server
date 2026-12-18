@@ -15,8 +15,10 @@ use tokio_util::{
     io::poll_read_buf,
 };
 
+use yams_diagnostics::{ResultExt, frame, reason};
+
 use crate::{
-    errors::{ClientUtilsError, ClientUtilsResult},
+    errors::{ClientUtilsError, ClientUtilsResult, HttpProtocolError},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
         HttpResponseHead, HttpStreamingUpload, UploadProgress, message::response_header_value,
@@ -227,10 +229,14 @@ impl Http1ClientCodec {
                 }
 
                 if let Some(cl_str) = head.header("Content-Length") {
-                    let len = cl_str.trim().parse::<u64>().map_err(|e| {
-                        tap_failed_response_head(tap, &raw_head);
-                        ClientUtilsError::HttpProtocol(format!("invalid Content-Length: {e}"))
-                    })?;
+                    let len = cl_str
+                        .trim()
+                        .parse::<u64>()
+                        .inspect_err(|_| tap_failed_response_head(tap, &raw_head))
+                        .ctx(HttpProtocolError::Header, |_| {
+                            frame!("http.content_length")
+                                .with_reason(reason!("http.invalid_length"))
+                        })?;
                     if len == 0 {
                         self.state = BodyFraming::Idle;
                         return Ok(Http1DecodeOutput::ResponseHead {
@@ -341,12 +347,18 @@ impl Http1ClientCodec {
                     .next()
                     .unwrap_or_default()
                     .trim_ascii_end();
-                let size = std::str::from_utf8(digits)
-                    .ok()
-                    .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .and_then(|digits| usize::from_str_radix(digits, 16).ok())
-                    .ok_or_else(|| {
-                        ClientUtilsError::HttpProtocol("invalid HTTP chunk size".into())
+                let digits = std::str::from_utf8(digits).ctx(HttpProtocolError::Body, |e| {
+                    frame!("http.chunk_digits", byte_offset = e.valid_up_to())
+                })?;
+                // from_str_radix also accepts a leading '+', which HTTP does not.
+                if digits.starts_with('+') {
+                    return Err(ClientUtilsError::HttpProtocol(
+                        "invalid HTTP chunk size".into(),
+                    ));
+                }
+                let size = usize::from_str_radix(digits, 16)
+                    .ctx(HttpProtocolError::Body, |_| {
+                        frame!("http.chunk_size", digits = digits.len())
                     })?;
                 consume_framing(in_buf, crlf_pos + 2, tap, HttpBodyKind::ChunkSize { size });
                 let next = if size == 0 {
@@ -477,8 +489,9 @@ pub(super) fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<Http
         .next()
         .transpose()?
         .ok_or_else(|| ClientUtilsError::HttpProtocol("empty HTTP response".into()))?;
-    let status_line = std::str::from_utf8(status_line)
-        .map_err(|e| ClientUtilsError::HttpProtocol(format!("non-UTF8 HTTP status line: {e}")))?;
+    let status_line = std::str::from_utf8(status_line).ctx(HttpProtocolError::Status, |e| {
+        frame!("http.status_line", byte_offset = e.valid_up_to())
+    })?;
 
     let (version, rest) = status_line
         .split_once(' ')
@@ -495,7 +508,7 @@ pub(super) fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<Http
     };
     let status = status_str
         .parse::<u16>()
-        .map_err(|e| ClientUtilsError::HttpProtocol(format!("invalid HTTP status code: {e}")))?;
+        .ctx(HttpProtocolError::Status, |_| frame!("http.status_code"))?;
 
     let mut headers = Vec::new();
     for line in lines {
@@ -1144,6 +1157,30 @@ mod tests {
         fn on_http_body(&mut self, _: Instant, kind: HttpBodyKind, raw: Bytes) {
             self.wire.extend_from_slice(&raw);
             self.parts.push((kind, raw));
+        }
+    }
+
+    #[test]
+    fn malformed_numbers_keep_the_original_parse_error_and_hide_the_input() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        for (head, op) in [
+            ("HTTP/1.1 PRIVATE_STATUS bad\r\n\r\n", "http.status_code"),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: PRIVATE_LENGTH\r\n\r\n",
+                "http.content_length",
+            ),
+        ] {
+            let mut codec = Http1ClientCodec {
+                state: BodyFraming::WaitingHeaders {
+                    req_method: HttpMethod::Get,
+                },
+            };
+            let err = codec.decode_step(&mut BytesMut::from(head)).unwrap_err();
+            assert!(matches!(err, ClientUtilsError::HttpProtocol(_)));
+            assert!(find_source::<std::num::ParseIntError>(&err).is_some());
+            let report = DiagnosticReport::capture(&err);
+            assert_eq!(report.frames()[0].operation(), op);
+            assert!(!format!("{report} {err} {err:?}").contains("PRIVATE_"));
         }
     }
 

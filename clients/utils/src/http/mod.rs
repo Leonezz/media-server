@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::{
     auth::ClientAuth,
-    errors::{ClientUtilsError, ClientUtilsResult},
+    errors::{ClientUtilsError, ClientUtilsResult, HttpProtocolError},
     tap::WireTap,
     tls::ClientTlsConfig,
 };
@@ -101,9 +101,9 @@ pub trait HttpClientConnection: Send + 'static {
             let mut acc = BytesMut::new();
             while let Some(chunk) = self.next_body_chunk().await? {
                 if acc.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(ClientUtilsError::HttpProtocol(format!(
-                        "HTTP response body exceeded max_bytes ({max_bytes})"
-                    )));
+                    return Err(ClientUtilsError::HttpProtocol(
+                        HttpProtocolError::BodyLimit { limit: max_bytes },
+                    ));
                 }
                 acc.extend_from_slice(&chunk);
             }

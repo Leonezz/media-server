@@ -5,6 +5,53 @@ use yams_diagnostics::{Reason, reason, with_context};
 
 use crate::dial::DialStage;
 
+/// Keep the public protocol classification identical across HTTP backends.
+/// Only a reviewed local explanation can be used for a direct violation.
+#[with_context]
+#[derive(Debug, Error)]
+pub enum HttpProtocolError {
+    #[error("{0}")]
+    Violation(&'static str),
+    #[error("ambiguous Location")]
+    AmbiguousLocation,
+    #[error("HTTP body exceeds {limit} bytes")]
+    BodyLimit { limit: usize },
+    #[error("HTTP {status} body has {actual} bytes for requested range [{start}, {end})")]
+    RangeLength {
+        status: u16,
+        actual: usize,
+        start: usize,
+        end: usize,
+    },
+    #[context]
+    #[error("HTTP handshake failed")]
+    Handshake,
+    #[context]
+    #[error("HTTP connection failed")]
+    Connection,
+    #[context]
+    #[error("HTTP request construction failed")]
+    Request,
+    #[context]
+    #[error("invalid HTTP header")]
+    Header,
+    #[context]
+    #[error("invalid HTTP status")]
+    Status,
+    #[context]
+    #[error("HTTP response failed")]
+    Response,
+    #[context]
+    #[error("HTTP body failed")]
+    Body,
+}
+
+impl From<&'static str> for HttpProtocolError {
+    fn from(message: &'static str) -> Self {
+        Self::Violation(message)
+    }
+}
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum ClientUtilsError {
@@ -14,8 +61,6 @@ pub enum ClientUtilsError {
     InvalidUrl(String),
     #[error("url parse error: {0}")]
     UrlParse(#[from] url::ParseError),
-    #[error("tls error: {0}")]
-    Tls(String),
     #[context]
     #[error("invalid TLS server name")]
     ServerName,
@@ -26,7 +71,7 @@ pub enum ClientUtilsError {
     #[error("TLS handshake failed")]
     TlsHandshake,
     #[error("http protocol error: {0}")]
-    HttpProtocol(String),
+    HttpProtocol(#[from] HttpProtocolError),
     #[error("unexpected http status {status}: {reason}")]
     HttpStatus { status: u16, reason: String },
     #[error("http redirect limit ({0}) exceeded")]
@@ -67,10 +112,35 @@ impl ClientUtilsError {
         match self {
             Self::Io(_) => reason!("client.io"),
             Self::InvalidUrl(_) | Self::UrlParse(_) => reason!("client.invalid_url"),
-            Self::Tls(_) | Self::TlsInit(_) | Self::TlsHandshake(_) | Self::ServerName(_) => {
+            Self::TlsInit(_) | Self::TlsHandshake(_) | Self::ServerName(_) => {
                 reason!("client.tls")
             }
-            Self::HttpProtocol(_) => reason!("http.protocol"),
+            Self::HttpProtocol(err) => match err {
+                HttpProtocolError::AmbiguousLocation => reason!("http.ambiguous_location"),
+                HttpProtocolError::BodyLimit { limit } => {
+                    reason!("http.body_limit", limit = *limit)
+                }
+                HttpProtocolError::RangeLength {
+                    status,
+                    actual,
+                    start,
+                    end,
+                } => reason!(
+                    "http.range_length",
+                    status = *status,
+                    actual = *actual,
+                    start = *start,
+                    end = *end
+                ),
+                HttpProtocolError::Violation(_) => reason!("http.protocol"),
+                HttpProtocolError::Handshake(_) => reason!("http.handshake"),
+                HttpProtocolError::Connection(_) => reason!("http.connection"),
+                HttpProtocolError::Request(_) => reason!("http.request"),
+                HttpProtocolError::Header(_) => reason!("http.header"),
+                HttpProtocolError::Status(_) => reason!("http.invalid_status"),
+                HttpProtocolError::Response(_) => reason!("http.response"),
+                HttpProtocolError::Body(_) => reason!("http.body"),
+            },
             Self::HttpStatus { status, .. } => reason!("http.status", status = *status),
             Self::RedirectLimitExceeded(limit) => reason!("http.redirect_limit", limit = *limit),
             Self::AuthChallenge(_) => reason!("http.auth_challenge"),
