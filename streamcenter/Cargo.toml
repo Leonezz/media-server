@@ -13,7 +13,7 @@ crate-type = ["lib"]
 test-support = []
 
 [dependencies]
-yams-diagnostics = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 futures = { workspace = true }
 thiserror = { workspace = true }

@@ -9,6 +9,8 @@ use tokio::{
     task::{Id, JoinError, JoinSet},
 };
 
+use yams_diagnostics::{ContextError, ResultExt, frame, log_failure, reason};
+
 pub(crate) mod handle;
 mod requests;
 
@@ -54,6 +56,22 @@ pub struct StreamCenter {
     sources: JoinSet<StreamCenterResult<()>>,
     /// A panic or abort must be attributable even when the task returns nothing.
     source_keys: HashMap<Id, PublicationKey>,
+}
+
+// The owner of shutdown reports the first failure. Only report additional
+// failures here, and keep joining until every publication has been released.
+fn record_drain_failure(outcome: &mut StreamCenterResult<()>, error: StreamCenterError) {
+    if outcome.is_ok() {
+        *outcome = Err(error);
+    } else {
+        log_failure!(
+            WARN,
+            "stream.drain",
+            &error,
+            error.reason(),
+            "Additional source drain failure"
+        );
+    }
 }
 
 impl StreamCenter {
@@ -103,7 +121,15 @@ impl StreamCenter {
             tokio::select! {
                 biased;
                 _=&mut stop=>break,
-                Some(result)=self.sources.join_next_with_id(),if !self.sources.is_empty()=>{self.finish_source(result,false);}
+                Some(result) = self.sources.join_next_with_id(), if !self.sources.is_empty() => {
+                    let id = result.as_ref().map(|(id, _)| *id).unwrap_or_else(|e| e.id());
+                    if let Err(error) = self.finish_source(result, false) {
+                        log_failure!(
+                            ERROR, "stream.source", &error, error.reason(), "Stream source failed",
+                            task_id = tracing::field::display(id)
+                        );
+                    }
+                }
                 event=self.event_receiver.recv()=>match event{
                     None=>break,
                     Some(event)=>self.process_event(event),
@@ -127,66 +153,77 @@ impl StreamCenter {
         for stream in self.streams.values_mut() {
             stream.stop(None);
         }
-        let mut success = true;
+        let mut outcome = Ok(());
         while !self.sources.is_empty() {
             match tokio::time::timeout_at(deadline, self.sources.join_next_with_id()).await {
-                Ok(Some(result)) => success &= self.finish_source(result, true),
+                Ok(Some(result)) => {
+                    if let Err(error) = self.finish_source(result, true) {
+                        record_drain_failure(&mut outcome, error);
+                    }
+                }
                 Ok(None) => break,
-                Err(_) => {
-                    tracing::error!(
-                        remaining = self.sources.len(),
-                        "source drain deadline exceeded"
+                Err(elapsed) => {
+                    let frame = frame!("stream.drain", remaining = self.sources.len())
+                        .with_reason(reason!("stream.drain_timeout"));
+                    record_drain_failure(
+                        &mut outcome,
+                        ContextError::with_frame(elapsed, frame)
+                            .into_variant(StreamCenterError::DrainTimeout),
                     );
                     self.sources.abort_all();
-                    success = false;
                     while let Some(result) = self.sources.join_next_with_id().await {
-                        self.finish_source(result, true);
+                        // A source can finish independently just before the abort lands.
+                        let aborted = matches!(&result, Err(e) if e.is_cancelled());
+                        if let Err(error) = self.finish_source(result, true)
+                            && !aborted
+                        {
+                            record_drain_failure(&mut outcome, error);
+                        }
                     }
                 }
             }
         }
-        if success {
-            Ok(())
-        } else {
-            Err(StreamCenterError::SourceFailed)
-        }
+        outcome
     }
 
     fn finish_source(
         &mut self,
         result: Result<(Id, StreamCenterResult<()>), JoinError>,
         shutdown: bool,
-    ) -> bool {
-        let (id, success) = match result {
-            Ok((id, Ok(()))) => (id, true),
-            Ok((id, Err(error))) => {
-                yams_diagnostics::log_failure!(
-                    ERROR,
-                    "stream.source",
-                    &error,
-                    error.reason(),
-                    "stream source failed",
-                    task_id = tracing::field::display(id),
-                    shutdown = shutdown
-                );
-                (id, false)
-            }
+    ) -> StreamCenterResult<()> {
+        let (id, outcome) = match result {
+            Ok((id, result)) => (
+                id,
+                result.ctx(StreamCenterError::Source, |error| {
+                    frame!("stream.source", shutdown).with_reason(error.reason())
+                }),
+            ),
             Err(error) => {
-                yams_diagnostics::log_task_exit!("stream.source", &error);
-                (error.id(), false)
+                let id = error.id();
+                let reason = if error.is_cancelled() {
+                    reason!("task.cancelled")
+                } else {
+                    reason!("task.panicked")
+                };
+                let frame = frame!("stream.join", shutdown).with_reason(reason);
+                (
+                    id,
+                    Err(ContextError::with_frame(error, frame)
+                        .into_variant(StreamCenterError::SourceTask)),
+                )
             }
         };
         let Some(key) = self.source_keys.remove(&id) else {
-            return success;
+            return outcome;
         };
         let Entry::Occupied(entry) = self.streams.entry(key.stream_id) else {
-            return success;
+            return outcome;
         };
         if entry.get().publication_id != key.id || entry.get().task_id != id {
-            return success;
+            return outcome;
         }
         let handles = entry.remove();
-        let reason = if !success {
+        let reason = if outcome.is_err() {
             "source_failed"
         } else if shutdown {
             "shutdown"
@@ -197,8 +234,8 @@ impl StreamCenter {
         };
         handles.obs.close(reason);
         drop(handles.ticket);
-        handles.lifetime.finish(success);
-        success
+        handles.lifetime.finish(outcome.is_ok());
+        outcome
     }
 
     fn process_event(&mut self, command: CenterCommand) {

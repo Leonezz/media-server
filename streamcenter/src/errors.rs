@@ -3,8 +3,9 @@ use std::fmt;
 use media_core::delivery::DeliveryError;
 use stream_types::StreamIdentifier;
 use thiserror::Error;
-use yams_diagnostics::{Reason, reason};
+use yams_diagnostics::{Reason, reason, with_context};
 
+#[with_context]
 #[derive(Error)]
 pub enum StreamCenterError {
     #[error("invalid stream center limits")]
@@ -27,6 +28,15 @@ pub enum StreamCenterError {
     Closed,
     #[error("source or subscription terminated unexpectedly")]
     SourceFailed,
+    #[context]
+    #[error("stream source failed")]
+    Source,
+    #[context]
+    #[error("stream source task did not complete")]
+    SourceTask,
+    #[context]
+    #[error("stream source drain deadline exceeded")]
+    DrainTimeout,
     #[error("publication changed during negotiation")]
     PublicationChanged,
     #[error("negotiated track changed")]
@@ -73,6 +83,11 @@ impl StreamCenterError {
             Self::Busy => reason!("stream.busy"),
             Self::Closed => reason!("stream.closed"),
             Self::SourceFailed => reason!("stream.source_failed"),
+            Self::Source(c) | Self::SourceTask(c) | Self::DrainTimeout(c) => c
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("stream.source_failed")),
             Self::PublicationChanged => reason!("stream.publication_changed"),
             Self::NegotiationStale => reason!("stream.negotiation_stale"),
             Self::TrackUnavailable => reason!("stream.track_unavailable"),

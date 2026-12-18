@@ -609,7 +609,7 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
         Err(StreamCenterError::DuplicateStream(_))
     ));
     let joined = center.sources.join_next_with_id().await.unwrap();
-    center.finish_source(joined, false);
+    center.finish_source(joined, false).unwrap();
     close.await.unwrap();
     let selection = sub.begin_select_layer(None).unwrap();
     let event = center.event_receiver.try_recv().unwrap();
@@ -624,7 +624,7 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
         stale.await,
         Err(StreamCenterError::PublicationChanged)
     ));
-    center.finish_source(Ok((task, Ok(()))), false);
+    center.finish_source(Ok((task, Ok(()))), false).unwrap();
     released.released().await.unwrap();
     assert_eq!(center.streams[&id].publication_id, b.id());
     assert!(!b.is_closed());
@@ -653,7 +653,7 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
     assert!(center.streams.contains_key(&id));
     drop(rx);
     let joined = center.sources.join_next_with_id().await.unwrap();
-    center.finish_source(joined, false);
+    center.finish_source(joined, false).unwrap();
     assert!(center.streams.is_empty());
     let publisher = local_publish(&mut center, &id);
     let mut close = Box::pin(publisher.close());
@@ -662,7 +662,7 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
     center.process_event(event);
     drop(close);
     let joined = center.sources.join_next_with_id().await.unwrap();
-    center.finish_source(joined, false);
+    center.finish_source(joined, false).unwrap();
     let _replacement = local_publish(&mut center, &id);
     center.shutdown().await.unwrap();
 }
@@ -677,7 +677,14 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     center.sources.abort_all();
     let joined = center.sources.join_next_with_id().await.unwrap();
     assert!(joined.is_err());
-    center.finish_source(joined, false);
+    let err = center.finish_source(joined, false).unwrap_err();
+    assert!(matches!(err, StreamCenterError::SourceTask(_)));
+    assert_eq!(err.reason().code(), "task.cancelled");
+    assert!(
+        yams_diagnostics::find_source::<JoinError>(&err)
+            .unwrap()
+            .is_cancelled()
+    );
     assert!(publisher.is_closed());
     assert!(matches!(
         sub.recv().await,
@@ -806,6 +813,58 @@ async fn shutdown_waits_for_preexisting_ingress_permits() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_preserves_the_first_source_failure_and_logs_only_the_secondary_timeout() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut center = StreamCenter::new();
+    center
+        .sources
+        .spawn(async { Err(media_core::delivery::DeliveryError::RecoveryTimeout.into()) });
+    center.sources.spawn(std::future::pending());
+    let error = center.shutdown().await.unwrap_err();
+    assert!(matches!(error, StreamCenterError::Source(_)));
+    assert_eq!(error.reason().code(), "stream.recovery_timeout");
+    assert_eq!(
+        yams_diagnostics::find_source::<media_core::delivery::DeliveryError>(&error),
+        Some(&media_core::delivery::DeliveryError::RecoveryTimeout)
+    );
+    let output = logs.contents();
+    assert_eq!(
+        output
+            .lines()
+            .filter(|s| s.contains("stream.drain_timeout"))
+            .count(),
+        1,
+        "{output}"
+    );
+    assert!(!output.contains("task.cancelled"));
+    assert!(!output.contains("stream.recovery_timeout"));
+    assert!(center.sources.is_empty());
+}
+
+#[tokio::test]
+async fn source_panic_survives_shutdown_without_exporting_the_payload() {
+    let mut center = StreamCenter::new();
+    center.sources.spawn(async { panic!("PRIVATE") });
+    let error = center.shutdown().await.unwrap_err();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "task.panicked");
+    assert!(
+        yams_diagnostics::find_source::<JoinError>(&error)
+            .unwrap()
+            .is_panic()
+    );
+    assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+    assert!(center.sources.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_deadline_aborts_only_the_incomplete_drain() {
     let mut center = StreamCenter::with_limits(
         ObservabilityHub::noop(),
@@ -819,10 +878,12 @@ async fn shutdown_deadline_aborts_only_the_incomplete_drain() {
     let other = local_publish(&mut center, &source_id("other"));
     let frame = make_vframe(17, true, "low");
     let permit = stalled.reserve(&frame).await.unwrap();
-    assert!(matches!(
-        center.shutdown().await,
-        Err(StreamCenterError::SourceFailed)
-    ));
+    let err = center.shutdown().await.unwrap_err();
+    assert!(matches!(err, StreamCenterError::DrainTimeout(_)));
+    assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&err).is_some());
+    let report = yams_diagnostics::DiagnosticReport::capture(&err);
+    assert_eq!(report.code(), "stream.drain_timeout");
+    assert!(report.to_string().contains("remaining=1"));
     assert!(matches!(
         stalled.lifetime().released().await,
         Err(StreamCenterError::SourceFailed)
