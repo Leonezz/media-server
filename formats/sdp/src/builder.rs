@@ -125,13 +125,11 @@ impl SdpBuilder {
                 token("media format", format)?;
             }
             if line.port.range == Some(0) {
-                return Err(SDPError::SyntaxError("empty media port range".into()));
+                return Err(SDPError::SyntaxError("empty media port range"));
             }
             // RFC 8866 §5.7: a session-level c= can cover any number of media.
             if sdp.connection_information.is_none() && media.connection_information.is_empty() {
-                return Err(SDPError::SyntaxError(
-                    "media has no connection information".into(),
-                ));
+                return Err(SDPError::SyntaxError("media has no connection information"));
             }
             validate_fields(
                 media.media_title.as_deref(),
@@ -220,17 +218,17 @@ impl SdpMediaBuilder {
     }
 }
 
-fn text(field: &str, value: &str) -> SDPResult<()> {
+fn text(field: &'static str, value: &str) -> SDPResult<()> {
     if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) {
-        return Err(SDPError::SyntaxError(format!("invalid {field}")));
+        return Err(SDPError::SyntaxError(field));
     }
     Ok(())
 }
 
-fn token(field: &str, value: &str) -> SDPResult<()> {
+fn token(field: &'static str, value: &str) -> SDPResult<()> {
     text(field, value)?;
     if value.contains(char::is_whitespace) {
-        return Err(SDPError::SyntaxError(format!("whitespace in {field}")));
+        return Err(SDPError::SyntaxError(field));
     }
     Ok(())
 }
@@ -262,16 +260,14 @@ fn validate_fields(
             Err(_) => !addr.address.contains('/') && addr.ttl.is_none() && addr.range.is_none(),
         };
         if !valid || addr.range == Some(0) {
-            return Err(SDPError::SyntaxError(
-                "invalid connection address or range".into(),
-            ));
+            return Err(SDPError::SyntaxError("invalid connection address or range"));
         }
     }
     for entry in bandwidth {
         let kind = entry.bw_type.to_string();
         token("bandwidth type", &kind)?;
         if kind.contains(':') {
-            return Err(SDPError::SyntaxError("invalid bandwidth type".into()));
+            return Err(SDPError::SyntaxError("invalid bandwidth type"));
         }
     }
     if let Some(key) = key {
@@ -280,13 +276,13 @@ fn validate_fields(
             text("key", value)?;
         }
         if key.method.contains(':') || key.key.as_deref().is_some_and(|value| value.contains(':')) {
-            return Err(SDPError::SyntaxError("invalid key delimiter".into()));
+            return Err(SDPError::SyntaxError("invalid key delimiter"));
         }
     }
     for attr in attributes {
         token("attribute name", attr.name())?;
         if attr.name().contains(':') {
-            return Err(SDPError::SyntaxError("invalid attribute name".into()));
+            return Err(SDPError::SyntaxError("invalid attribute name"));
         }
         let line = attr.to_string();
         text("attribute", &line)?;

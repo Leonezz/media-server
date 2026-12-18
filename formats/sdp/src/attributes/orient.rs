@@ -18,10 +18,7 @@ impl FromStr for Orient {
             "portrait" => Ok(Self::Portrait),
             "landscape" => Ok(Self::Landscape),
             "seascape" => Ok(Self::Seascape),
-            _ => Err(SDPError::InvalidAttributeLine(format!(
-                "unknown orient: {}",
-                s
-            ))),
+            _ => Err(SDPError::InvalidAttributeLine("orient")),
         }
     }
 }

@@ -23,48 +23,30 @@ impl TextInspect for RtpMap {
         let s = c.remaining_str();
         let (first, second) = s
             .split_once(' ')
-            .ok_or_else(|| SDPError::InvalidAttributeLine(format!("invalid rtpmap: {}", s)))?;
+            .ok_or(SDPError::InvalidAttributeLine("rtpmap"))?;
         let payload_type = c.parse_uint_str::<u8, _, _>(f.payload_type, first, |err| {
-            SDPError::InvalidAttributeLine(format!(
-                "parse rtpmap payload type failed: {}, {}",
-                first, err
-            ))
+            SDPError::integer("rtpmap_payload_type", err)
         })?;
         let mut slash_it = second.split('/');
         let Some(enc_tok) = slash_it.next() else {
-            return Err(SDPError::InvalidAttributeLine(format!(
-                "rtpmap line is invalid: {}",
-                second
-            )));
+            return Err(SDPError::InvalidAttributeLine("rtpmap"));
         };
         let Some(clock_tok) = slash_it.next() else {
-            return Err(SDPError::InvalidAttributeLine(format!(
-                "rtpmap line is invalid: {}",
-                second
-            )));
+            return Err(SDPError::InvalidAttributeLine("rtpmap"));
         };
         let params_tok = slash_it.next();
         if slash_it.next().is_some() {
-            return Err(SDPError::InvalidAttributeLine(format!(
-                "rtpmap line is invalid: {}",
-                second
-            )));
+            return Err(SDPError::InvalidAttributeLine("rtpmap"));
         }
 
         let encoding_name = c.record_str(f.encoding_name, enc_tok).to_owned();
         let clock_rate = c.parse_uint_str::<u64, _, _>(f.clock_rate, clock_tok, |err| {
-            SDPError::InvalidAttributeLine(format!(
-                "parse rtpmap clock rate failed: {}, {}",
-                clock_tok, err
-            ))
+            SDPError::integer("rtpmap_clock_rate", err)
         })?;
         let encoding_params = match params_tok {
             Some(ptok) => Some(
                 c.parse_uint_str::<u64, _, _>(f.encoding_params, ptok, |err| {
-                    SDPError::InvalidAttributeLine(format!(
-                        "parse rtpmap encoding params failed: {}, {}",
-                        ptok, err
-                    ))
+                    SDPError::integer("rtpmap_encoding_params", err)
                 })?,
             ),
             None => None,

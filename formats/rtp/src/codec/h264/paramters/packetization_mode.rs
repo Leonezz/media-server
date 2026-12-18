@@ -19,10 +19,7 @@ impl FromStr for PacketizationMode {
             "0" => Ok(Self::SingleNalu),
             "1" => Ok(Self::NonInterleaved),
             "2" => Ok(Self::Interleaved),
-            _ => Err(RtpH264Error::InvalidPacketizationMode(format!(
-                "unknown packetization mode: {}",
-                s
-            ))),
+            _ => Err(RtpH264Error::UnknownPacketizationMode),
         }
     }
 }

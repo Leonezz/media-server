@@ -15,6 +15,31 @@ mod tests {
     };
 
     #[test]
+    fn rejected_descriptions_never_format_ice_credentials_or_field_values() {
+        use std::error::Error;
+        use wire_codec::TextInspect;
+
+        let header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n";
+        for text in [
+            "a=ice-pwd:PRIVATE_PASSWORD\r\n".to_owned(),
+            format!("{header}a=ptime:PRIVATE_DECIMAL\r\n"),
+            format!("{header}m=video 5000 RTP/AVP 97\r\na=rtpmap:97 H264/PRIVATE_RATE\r\n"),
+        ] {
+            let plain = Sdp::parse(&text).unwrap_err();
+            let inspected = Sdp::inspect_text(&text).parsed.unwrap_err();
+            for err in [&plain, &inspected] {
+                assert!(!format!("{err:?} {err}").contains("PRIVATE_"));
+                if text.contains("PRIVATE_RATE") {
+                    assert!(err.source().unwrap().is::<std::num::ParseIntError>());
+                }
+                if text.contains("PRIVATE_DECIMAL") {
+                    assert!(err.source().unwrap().is::<std::num::ParseFloatError>());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn blank_name_roundtrips_and_inspection_resolves_late_rtpmap() {
         use crate::{attributes::extension::SdpExtensionInspector, builder::SdpBuilder};
         use wire_codec::{InspectTextReader, TextInspectWith};

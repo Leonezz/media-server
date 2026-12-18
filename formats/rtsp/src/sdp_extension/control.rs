@@ -37,8 +37,8 @@ impl SdpAttributeExtension for RtspSDPControl {
     ) -> Result<Self, sdp_formats::errors::SDPError> {
         match attr {
             sdp_formats::attributes::SDPAttribute::Trivial(trivial) => trivial.try_into(),
-            _ => Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                format!("attr {} not match extension {}", attr, Self::attr_name()),
+            _ => Err(sdp_formats::errors::SDPError::UnexpectedAttribute(
+                Self::attr_name(),
             )),
         }
     }
@@ -69,23 +69,22 @@ impl TryFrom<&SDPTrivialAttribute> for RtspSDPControl {
     type Error = sdp_formats::errors::SDPError;
     fn try_from(value: &SDPTrivialAttribute) -> Result<Self, Self::Error> {
         if value.name.ne("control") {
-            return Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                format!("attribute name is not control: {}", value.name),
+            return Err(sdp_formats::errors::SDPError::UnexpectedAttribute(
+                Self::attr_name(),
             ));
         }
         if value.value.is_none() || value.value.as_ref().unwrap().is_empty() {
-            return Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                "the value part of attribute is empty".to_owned(),
+            return Err(sdp_formats::errors::SDPError::MissingAttributeValue(
+                Self::attr_name(),
             ));
         }
 
-        let result = value.value.as_ref().unwrap().parse().map_err(|err| {
-            sdp_formats::errors::SDPError::InvalidAttributeExtension(format!(
-                "parse control attribute failed: {}, {}",
-                value.value.as_ref().unwrap(),
-                err
-            ))
-        })?;
+        let result = value
+            .value
+            .as_ref()
+            .unwrap()
+            .parse()
+            .map_err(|err| sdp_formats::errors::SDPError::extension(Self::attr_name(), err))?;
         Ok(result)
     }
 }

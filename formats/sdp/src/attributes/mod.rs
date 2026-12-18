@@ -110,14 +110,12 @@ impl SDPAttribute {
             "ptime" => Ok(Self::PTime(c.parse_float_str::<f64, _, _>(
                 f.attr_value,
                 v,
-                |err| SDPError::InvalidAttributeLine(format!("parse ptime failed: {}, {}", v, err)),
+                |err| SDPError::decimal("ptime", err),
             )?)),
             "maxptime" => Ok(Self::MaxPTime(c.parse_float_str::<f64, _, _>(
                 f.attr_value,
                 v,
-                |err| {
-                    SDPError::InvalidAttributeLine(format!("parse maxptime failed: {}, {}", v, err))
-                },
+                |err| SDPError::decimal("maxptime", err),
             )?)),
             "rtpmap" => Ok(Self::RtpMap(c.scope_str(
                 f.rtpmap,
@@ -135,31 +133,22 @@ impl SDPAttribute {
             "framerate" => Ok(Self::Framerate(c.parse_float_str::<f64, _, _>(
                 f.attr_value,
                 v,
-                |err| {
-                    SDPError::InvalidAttributeLine(format!(
-                        "parse framerate failed: {}, {}",
-                        v, err
-                    ))
-                },
+                |err| SDPError::decimal("framerate", err),
             )?)),
             "quality" => Ok(Self::Quality(c.parse_uint_str::<u64, _, _>(
                 f.attr_value,
                 v,
-                |err| {
-                    SDPError::InvalidAttributeLine(format!("parse quality failed: {}, {}", v, err))
-                },
+                |err| SDPError::integer("quality", err),
             )?)),
             "fmtp" => {
                 let fp = c.scope_str(f.fmtp, v, |fc| {
                     let fp_f = &FormatParameters::F;
-                    let (first, second) = fc.remaining_str().split_once(' ').ok_or_else(|| {
-                        SDPError::InvalidAttributeLine(format!("invalid fmtp: {}", v))
-                    })?;
+                    let (first, second) = fc
+                        .remaining_str()
+                        .split_once(' ')
+                        .ok_or(SDPError::InvalidAttributeLine("fmtp"))?;
                     let fmt = fc.parse_uint_str::<u8, _, _>(fp_f.fmt, first, |err| {
-                        SDPError::InvalidAttributeLine(format!(
-                            "parse fmtp fmt failed: {}, {}",
-                            first, err
-                        ))
+                        SDPError::integer("fmtp_fmt", err)
                     })?;
                     let params = fc.record_str(fp_f.params, second).to_owned();
                     fc.inspect_with_tracer(|tc| {

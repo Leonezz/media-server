@@ -51,16 +51,14 @@ impl SdpAttributeExtension for Group {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for group".to_owned())
-                })?;
-                raw.parse().map_err(SDPError::InvalidAttributeExtension)
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
+                raw.parse()
+                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }
@@ -121,16 +119,13 @@ impl SdpAttributeExtension for Mid {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for mid".to_owned())
-                })?;
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
                 Ok(Self(raw.trim().to_owned()))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }

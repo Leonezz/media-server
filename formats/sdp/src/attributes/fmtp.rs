@@ -20,10 +20,9 @@ impl TextInspect for FormatParameters {
         let s = c.remaining_str();
         let (first, second) = s
             .split_once(' ')
-            .ok_or_else(|| SDPError::InvalidAttributeLine(format!("invalid fmtp: {}", s)))?;
-        let fmt = c.parse_uint_str::<u8, _, _>(f.fmt, first, |err| {
-            SDPError::InvalidAttributeLine(format!("parse fmtp fmt failed: {}, {}", first, err))
-        })?;
+            .ok_or(SDPError::InvalidAttributeLine("fmtp"))?;
+        let fmt =
+            c.parse_uint_str::<u8, _, _>(f.fmt, first, |err| SDPError::integer("fmtp_fmt", err))?;
         let params = c.record_str(f.params, second).to_owned();
         Ok(Self { fmt, params })
     }

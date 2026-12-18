@@ -7,6 +7,7 @@ use codec_h264::{
 };
 use sdp_formats::{attributes::extension::SdpAttributeExtension, errors::SDPError};
 use wire_codec::WireSchema;
+use yams_diagnostics::{ResultExt, frame};
 
 #[derive(Debug, Clone)]
 pub struct SpropParameterSets {
@@ -49,10 +50,8 @@ pub struct RtpH264Fmtp {
 impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
     type Error = H264SDPError;
     fn try_from(value: &RtpH264Fmtp) -> Result<Self, Self::Error> {
-        let required = |field: &str, value: Option<u8>| {
-            value.ok_or_else(|| {
-                H264SDPError::FmptToAvcDecoderConfigurationRecordError(format!("missing {field}"))
-            })
+        let required = |field: &'static str, value: Option<u8>| {
+            value.ok_or(H264SDPError::MissingDecoderField(field))
         };
         let params = value.sprop_parameter_sets.as_ref();
         Self::try_from_parameter_sets(
@@ -64,7 +63,9 @@ impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
             params.and_then(|p| p.sps.as_ref()),
             params.and_then(|p| p.pps.as_ref()),
         )
-        .map_err(|e| H264SDPError::FmptToAvcDecoderConfigurationRecordError(e.to_string()))
+        .ctx(H264SDPError::BuildDecoderConfig, |_| {
+            frame!("h264.build_avcc", payload_type = value.fmt)
+        })
     }
 }
 
@@ -142,12 +143,10 @@ impl TryFrom<&sdp_formats::attributes::fmtp::FormatParameters> for RtpH264Fmtp {
     fn try_from(
         value: &sdp_formats::attributes::fmtp::FormatParameters,
     ) -> Result<Self, Self::Error> {
-        let mut result: Self = value.params.parse().map_err(|err| {
-            sdp_formats::errors::SDPError::InvalidAttributeExtension(format!(
-                "parse to h264 fmtp failed: {}",
-                err
-            ))
-        })?;
+        let mut result: Self = value
+            .params
+            .parse()
+            .map_err(|err| sdp_formats::errors::SDPError::extension("h264.fmtp", err))?;
         result.fmt = value.fmt;
         Ok(result)
     }
@@ -176,8 +175,8 @@ impl SdpAttributeExtension for RtpH264Fmtp {
     ) -> Result<Self, sdp_formats::errors::SDPError> {
         match attr {
             sdp_formats::attributes::SDPAttribute::Fmtp(fmtp) => Self::try_from(fmtp),
-            _ => Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                format!("{} not match h264 fmtp extension", attr),
+            _ => Err(sdp_formats::errors::SDPError::UnexpectedAttribute(
+                Self::attr_name(),
             )),
         }
     }

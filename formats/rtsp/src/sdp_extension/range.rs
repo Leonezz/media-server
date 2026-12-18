@@ -11,10 +11,7 @@ impl FromStr for Range {
     type Err = sdp_formats::errors::SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self(s.parse().map_err(|err| {
-            sdp_formats::errors::SDPError::InvalidAttributeExtension(format!(
-                "parse time range from {} failed: {}",
-                s, err
-            ))
+            sdp_formats::errors::SDPError::extension(Self::attr_name(), err)
         })?))
     }
 }
@@ -23,13 +20,13 @@ impl TryFrom<&SDPTrivialAttribute> for Range {
     type Error = sdp_formats::errors::SDPError;
     fn try_from(value: &SDPTrivialAttribute) -> Result<Self, Self::Error> {
         if value.name.ne("range") {
-            return Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                format!("attr name {} not match range", value.name),
+            return Err(sdp_formats::errors::SDPError::UnexpectedAttribute(
+                Self::attr_name(),
             ));
         }
         if value.value.is_none() {
-            return Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                "no value in sdp attr provided".to_owned(),
+            return Err(sdp_formats::errors::SDPError::MissingAttributeValue(
+                Self::attr_name(),
             ));
         }
         Self::from_str(value.value.as_ref().unwrap())
@@ -63,8 +60,8 @@ impl SdpAttributeExtension for Range {
     ) -> Result<Self, sdp_formats::errors::SDPError> {
         match attr {
             sdp_formats::attributes::SDPAttribute::Trivial(trivial) => trivial.try_into(),
-            _ => Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                format!("{} not match {} extension", attr, Self::attr_name()),
+            _ => Err(sdp_formats::errors::SDPError::UnexpectedAttribute(
+                Self::attr_name(),
             )),
         }
     }

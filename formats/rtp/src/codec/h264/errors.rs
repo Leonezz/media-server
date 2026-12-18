@@ -19,6 +19,8 @@ pub enum RtpH264Error {
     RtpError(#[from] RtpError),
     #[error("invalid mtu: {0}")]
     InvalidMTU(usize),
+    #[error("unknown H.264 packetization mode")]
+    UnknownPacketizationMode,
     #[error("Invalid packetization mode: {0}")]
     InvalidPacketizationMode(String),
     #[error("invalid packet type for h264: {0}")]

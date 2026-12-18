@@ -181,17 +181,17 @@ impl RtpMpeg4Fmtp {
                 || self.random_access_indication.unwrap_or(false)
                 || self.stream_state_indication.unwrap_or(0) != 0)
         {
-            return Err(RtpMpeg4Error::SyntaxError(format!(
-                "got au-header releated params {} while in {} mode",
-                self, self.mode,
-            )));
+            return Err(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.mode,
+                reason: "unexpected AU header parameters",
+            });
         }
 
         if !self.allow_auxiliary() && (self.auxiliary_data_size_length.unwrap_or(0) != 0) {
-            return Err(RtpMpeg4Error::SyntaxError(format!(
-                "got auxiliary related params {} while in {} mode",
-                self, self.mode
-            )));
+            return Err(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.mode,
+                reason: "unexpected auxiliary parameters",
+            });
         }
 
         if self.must_has_au_headers()
@@ -199,10 +199,10 @@ impl RtpMpeg4Fmtp {
                 || self.index_length.unwrap_or(0) == 0
                 || self.index_delta_length.unwrap_or(0) == 0)
         {
-            return Err(RtpMpeg4Error::SyntaxError(format!(
-                "no au-header related params {} provided while in {} mode",
-                self, self.mode
-            )));
+            return Err(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.mode,
+                reason: "missing AU header parameters",
+            });
         }
 
         if let Mode::CELPcbr = self.mode
@@ -248,12 +248,10 @@ impl TryFrom<&sdp_formats::attributes::fmtp::FormatParameters> for RtpMpeg4Fmtp 
     fn try_from(
         value: &sdp_formats::attributes::fmtp::FormatParameters,
     ) -> Result<Self, Self::Error> {
-        let mut result: Self = value.params.parse().map_err(|err| {
-            sdp_formats::errors::SDPError::InvalidAttributeExtension(format!(
-                "parse to mpeg4 fmtp failed: {}",
-                err
-            ))
-        })?;
+        let mut result: Self = value
+            .params
+            .parse()
+            .map_err(|err| sdp_formats::errors::SDPError::extension("mpeg4.fmtp", err))?;
         result.fmt = value.fmt;
         Ok(result)
     }
@@ -282,8 +280,8 @@ impl SdpAttributeExtension for RtpMpeg4Fmtp {
     ) -> Result<Self, sdp_formats::errors::SDPError> {
         match attr {
             sdp_formats::attributes::SDPAttribute::Fmtp(fmtp) => fmtp.try_into(),
-            _ => Err(sdp_formats::errors::SDPError::InvalidAttributeExtension(
-                format!("{} not match mpeg4 fmtp extension", attr),
+            _ => Err(sdp_formats::errors::SDPError::UnexpectedAttribute(
+                Self::attr_name(),
             )),
         }
     }
