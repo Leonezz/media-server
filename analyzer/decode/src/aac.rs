@@ -48,7 +48,7 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Bytes> 
         return Err(failed("Damaged or empty AAC access unit"));
     }
     match session.format {
-        InputFormat::Flv => {
+        InputFormat::Flv | InputFormat::Mp4 => {
             // A track's latest decoder_config may belong to a later part of the recording.
             let header = session
                 .config_before(frame.track_id, frame.id)

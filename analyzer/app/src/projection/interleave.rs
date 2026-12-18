@@ -267,7 +267,7 @@ impl SessionState {
                     return vec![];
                 }
                 self.byte_domain = None;
-                self.select_anchor(EntityAnchor::Packet(packet), false)
+                self.select_packet_frame(packet, frame, false)
             }
             _ => {
                 let payload = f.payload_range.clone();

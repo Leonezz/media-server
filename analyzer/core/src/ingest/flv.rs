@@ -1,10 +1,8 @@
 use std::ops::Range;
 
+use super::{extract_avcc_ps_subunits, split_length_prefixed_sub_units};
 use codec_av1::av1c::Av1CodecConfigurationRecord;
-use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
-use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
-};
+use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_opus::{
     head::{OpusChannelMapping, OpusHead},
     packet::OpusPacketSummary,
@@ -1073,83 +1071,6 @@ pub(crate) fn classify_audio_header(header: &AudioTagHeader) -> AudioClassificat
                 summary,
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn split_length_prefixed_sub_units(
-    payload_file_start: usize,
-    payload: &Bytes,
-    len_size: u8,
-    is_hevc: bool,
-    frame_id: FrameId,
-    sub_units: &mut crate::SnapshotVec<SubUnit>,
-    out_ids: &mut Vec<SubUnitId>,
-    frame_corrupted: &mut bool,
-) {
-    for unit in length_prefixed_nalus(payload, len_size) {
-        let complete = matches!(unit, LengthPrefixedNalu::Complete(_));
-        let range = match unit {
-            LengthPrefixedNalu::Complete(range) => range,
-            LengthPrefixedNalu::Empty(_) => {
-                *frame_corrupted = true;
-                continue;
-            }
-            LengthPrefixedNalu::Truncated(range) => {
-                *frame_corrupted = true;
-                range
-            }
-            LengthPrefixedNalu::TruncatedPrefix(_) | LengthPrefixedNalu::InvalidWidth(_) => {
-                *frame_corrupted = true;
-                break;
-            }
-        };
-        if !range.is_empty() {
-            let id = SubUnitId(sub_units.len() as u32);
-            let (mut unit, _) = super::index_nalu(
-                id,
-                frame_id,
-                payload_file_start + range.start,
-                &payload[range],
-                is_hevc,
-            );
-            if !complete {
-                // Keep the bytes and the codec inspector, but never publish a
-                // partial parameter set as state for subsequent pictures.
-                unit.kind = SubUnitKind::RawPayload;
-                unit.label.insert_str(0, "Truncated ");
-            }
-            sub_units.push(unit);
-            out_ids.push(id);
-        }
-    }
-}
-
-fn extract_avcc_ps_subunits(
-    payload_file_start: usize,
-    avcc: &[u8],
-    frame_id: FrameId,
-    sub_units: &mut crate::SnapshotVec<SubUnit>,
-    out_ids: &mut Vec<SubUnitId>,
-) {
-    for (kind, idx, range) in AvcDecoderConfigurationRecord::parameter_set_ranges(avcc) {
-        let (name, target) = match kind {
-            NALUType::SPS => ("SPS", InspectTarget::H264Sps),
-            NALUType::PPS => ("PPS", InspectTarget::H264Pps),
-            _ => continue,
-        };
-        let id = SubUnitId(sub_units.len() as u32);
-        sub_units.push(SubUnit {
-            id,
-            frame_id,
-            kind: SubUnitKind::H264Nalu {
-                nal_type: kind.into(),
-            },
-            label: format!("H.264 {name} #{idx} ({}B)", range.len()),
-            byte_range: payload_file_start + range.start..payload_file_start + range.end,
-            inspect_target: target,
-        });
-        out_ids.push(id);
     }
 }
 

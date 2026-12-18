@@ -126,6 +126,7 @@ impl SessionState {
         matches!(
             self.session.format,
             InputFormat::Flv
+                | InputFormat::Mp4
                 | InputFormat::Ivf
                 | InputFormat::AnnexBH264
                 | InputFormat::AnnexBHevc

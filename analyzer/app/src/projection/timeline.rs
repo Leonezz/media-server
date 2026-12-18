@@ -236,6 +236,8 @@ impl TimelineModel {
                     | InspectTarget::Av1SequenceHeader
                     | InspectTarget::IvfHeader
                     | InspectTarget::OpusHead
+                    | InspectTarget::OpusSpecificBox
+                    | InspectTarget::VpCodecConfig
                     | InspectTarget::AacAudioSpecificConfig => TimelineItemCategory::Config,
                     InspectTarget::AacAdtsFrame | InspectTarget::OpusPacket => {
                         TimelineItemCategory::Audio

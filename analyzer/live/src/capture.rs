@@ -30,13 +30,13 @@ use httpfmp4_client::{
     client::{HttpFmp4Client, HttpFmp4ClientConfig},
     errors::HttpFmp4ClientError,
 };
+use media_core::MediaFrame;
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_client::errors::MoqClientError;
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use rtsp_client::errors::RtspClientError;
-use stream_center::gop::MediaFrame;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::bytes::Bytes;
 use url::{Position, Url};
@@ -68,9 +68,9 @@ impl LiveProtocol {
                 if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
                     Ok((Self::Moq, InputFormat::Unknown))
                 } else if path.ends_with(".m3u8") || path.contains("/hls/") {
-                    Ok((Self::Hls, InputFormat::Unknown))
+                    Ok((Self::Hls, InputFormat::Mp4))
                 } else if path.ends_with(".mpd") || path.contains("/dash/") {
-                    Ok((Self::Dash, InputFormat::Unknown))
+                    Ok((Self::Dash, InputFormat::Mp4))
                 } else if path.contains("/fmp4/")
                     || path.contains("/cmaf/")
                     || path.ends_with("/cmaf")
@@ -80,7 +80,7 @@ impl LiveProtocol {
                     || path.ends_with(".cmfv")
                     || path.ends_with(".cmfa")
                 {
-                    Ok((Self::HttpFmp4, InputFormat::Unknown))
+                    Ok((Self::HttpFmp4, InputFormat::Mp4))
                 } else {
                     Ok((Self::HttpFlv, InputFormat::Flv))
                 }
@@ -282,14 +282,14 @@ impl Inbox {
 /// snapshot publisher. It swaps the batch out before parsing, copying or running rules.
 struct Feed {
     inbox: Mutex<Inbox>,
-    flv: bool,
+    format: InputFormat,
     limits: CaptureLimits,
     stop: Notify,
     finished: Condvar,
 }
 
 impl Feed {
-    fn new(flv: bool, limits: CaptureLimits, bytes: usize) -> Self {
+    fn new(format: InputFormat, limits: CaptureLimits, bytes: usize) -> Self {
         Self {
             inbox: Mutex::new(Inbox {
                 pending: Vec::new(),
@@ -302,14 +302,26 @@ impl Feed {
                 full: false,
             }),
             limits,
-            flv,
+            format,
             stop: Notify::new(),
             finished: Condvar::new(),
         }
     }
 
     fn push(&self, input: Input) -> ClientUtilsResult<()> {
-        let (bytes, count) = input.cost();
+        // MP4 payloads are retained in their source boxes. Charge the frame
+        // and its sub-units for metadata, never charge the same bytes twice.
+        let (bytes, count) = match &input {
+            Input::Frame(item) if self.format == InputFormat::Mp4 => {
+                let extra = match &item.frame {
+                    MediaFrame::Video { payload, .. } => payload.units_cnt(),
+                    MediaFrame::VideoConfig { .. } => 3,
+                    _ => 1,
+                };
+                (0, 1 + extra)
+            }
+            _ => input.cost(),
+        };
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.full || inbox.status.is_terminal() {
             return Err(ClientUtilsError::SinkClosed);
@@ -325,7 +337,7 @@ impl Feed {
             Input::Frame(_) => inbox.frames += 1,
             Input::Tap(_, TapEvent::TransportUnit { .. }) => {
                 inbox.packets += 1;
-                if self.flv {
+                if self.format == InputFormat::Flv {
                     inbox.frames += 1;
                 }
             }
@@ -371,7 +383,7 @@ impl WireTap for CaptureWriter {
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         // In a reconstructed FLV, the core's container index establishes exact
         // tag/frame links. Other clients need the separate correlation events.
-        if matches!(&event, TapEvent::Qos(qos) if self.0.flv || !matches!(qos, TapQosEvent::FrameLineage { .. }))
+        if matches!(&event, TapEvent::Qos(qos) if self.0.format == InputFormat::Flv || !matches!(qos, TapQosEvent::FrameLineage { .. }))
         {
             return;
         }
@@ -537,7 +549,9 @@ impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
         self: std::pin::Pin<&mut Self>,
         item: SequencedMediaFrame,
     ) -> ClientUtilsResult<()> {
-        if self.0.flv {
+        if self.0.format == InputFormat::Flv
+            || (self.0.format == InputFormat::Mp4 && item.frame.is_metadata())
+        {
             return Ok(());
         }
         self.0.push(Input::Frame(item))
@@ -604,11 +618,7 @@ impl LiveCaptureHandle {
         }
         let display_name = redact_url(&url);
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
-        let feed = Arc::new(Feed::new(
-            protocol == LiveProtocol::HttpFlv,
-            options.limits,
-            accumulator.stats().2,
-        ));
+        let feed = Arc::new(Feed::new(format, options.limits, accumulator.stats().2));
         let (control_tx, mut control_rx) = mpsc::channel(16);
         let handle = Arc::new(Self {
             display_name,
@@ -907,7 +917,7 @@ mod tests {
         assert_eq!(Input::Frame(config()).cost(), (raw.len(), 2));
         for (max_bytes, max_records) in [(raw.len() - 1, 2), (raw.len(), 1)] {
             let feed = Feed::new(
-                false,
+                InputFormat::Unknown,
                 CaptureLimits {
                     max_bytes,
                     max_records,
@@ -930,7 +940,7 @@ mod tests {
             max_bytes: 13,
             max_records: 0,
         };
-        let feed = Arc::new(Feed::new(true, limits, 13));
+        let feed = Arc::new(Feed::new(InputFormat::Flv, limits, 13));
         let mut writer = FlvTagsOnly(CaptureWriter(feed.clone()));
         let now = Instant::now();
         writer.on_event(
@@ -969,7 +979,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let feed = Arc::new(Feed::new(true, limits, 13));
+            let feed = Arc::new(Feed::new(InputFormat::Flv, limits, 13));
             let mut writer = CaptureWriter(feed.clone());
             let now = Instant::now();
             writer.on_http_body(
@@ -1026,15 +1036,15 @@ mod tests {
     fn from_url_detects_http_fmp4_hls_dash_and_httpflv() {
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/fmp4/v1/live/demo").unwrap(),
-            (LiveProtocol::HttpFmp4, InputFormat::Unknown)
+            (LiveProtocol::HttpFmp4, InputFormat::Mp4)
         );
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8").unwrap(),
-            (LiveProtocol::Hls, InputFormat::Unknown)
+            (LiveProtocol::Hls, InputFormat::Mp4)
         );
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd").unwrap(),
-            (LiveProtocol::Dash, InputFormat::Unknown)
+            (LiveProtocol::Dash, InputFormat::Mp4)
         );
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/live_stream/v1/live/demo.flv").unwrap(),
@@ -1043,7 +1053,7 @@ mod tests {
         for ext in [".fmp4", ".cmfv", ".cmfa"] {
             assert_eq!(
                 LiveProtocol::from_url(&format!("http://127.0.0.1:8000/live/demo{ext}")).unwrap(),
-                (LiveProtocol::HttpFmp4, InputFormat::Unknown)
+                (LiveProtocol::HttpFmp4, InputFormat::Mp4)
             );
         }
         assert_eq!(
@@ -1054,7 +1064,7 @@ mod tests {
 
     #[test]
     fn isobmff_http_tap_retains_manifest_bodies_but_skips_duplicate_binary_segment_bodies() {
-        let feed = Arc::new(Feed::new(false, CaptureLimits::default(), 0));
+        let feed = Arc::new(Feed::new(InputFormat::Mp4, CaptureLimits::default(), 0));
         let mut tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()));
         let now = Instant::now();
 

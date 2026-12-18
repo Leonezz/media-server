@@ -123,6 +123,18 @@ fn inspect_target_bytes(
             framing::inspect(session, target, &slice, frame, parameters)
         }
         InspectTarget::AacAdtsFrame => from_report(&slice, AdtsFrame::inspect_bytes(slice.clone())),
+        InspectTarget::OpusSpecificBox => from_report(
+            &slice,
+            codec_opus::dops::OpusSpecificBox::inspect_bytes(slice.clone()),
+        ),
+        InspectTarget::VpCodecConfig if slice.len() == 8 => from_report(
+            &slice,
+            codec_vp8::vpcc::VpCodecConfigurationRecord::inspect_bytes(slice.clone()),
+        ),
+        InspectTarget::VpCodecConfig => from_report(
+            &slice,
+            codec_vp8::vpcc::VpcCFullBox::inspect_bytes(slice.clone()),
+        ),
         InspectTarget::OpusHead => from_report(&slice, OpusHead::inspect_bytes(slice.clone())),
         InspectTarget::OpusPacket => from_report(&slice, OpusPacket::inspect_bytes(slice.clone())),
         InspectTarget::H264Nalu => from_report(

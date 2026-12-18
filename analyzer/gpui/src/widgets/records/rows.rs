@@ -6,14 +6,22 @@ use super::*;
 pub(super) enum RecordLink {
     Unit(SubUnitId),
     Packet(PacketId),
+    SamplePacket(PacketId, FrameId),
     Frame(FrameId),
 }
 
 impl RecordLink {
+    pub(super) fn command(self) -> AppCommand {
+        match self {
+            Self::SamplePacket(packet, frame) => AppCommand::SelectPacketFrame { packet, frame },
+            _ => AppCommand::SelectAnchor(self.anchor()),
+        }
+    }
+
     pub(super) fn anchor(self) -> EntityAnchor {
         match self {
             Self::Unit(id) => EntityAnchor::SubUnit(id),
-            Self::Packet(id) => EntityAnchor::Packet(id),
+            Self::Packet(id) | Self::SamplePacket(id, _) => EntityAnchor::Packet(id),
             Self::Frame(id) => EntityAnchor::Frame(id),
         }
     }
@@ -405,7 +413,7 @@ impl ListRows {
                 ListDisplayRow::Packet { packet_id } => EntityAnchor::Packet(packet_id),
                 ListDisplayRow::Transport { transport_id } => EntityAnchor::Transport(transport_id),
                 ListDisplayRow::Signaling { signaling_id } => EntityAnchor::Signaling(signaling_id),
-                ListDisplayRow::Linked { target, .. } => target.anchor(),
+                ListDisplayRow::Linked { target, .. } => return Some(target.command()),
                 ListDisplayRow::DetailChild { .. } => continue,
             };
             return Some(AppCommand::SelectAnchor(anchor));
@@ -473,12 +481,14 @@ pub(super) struct FrameChildren<'a> {
 
 impl<'a> FrameChildren<'a> {
     pub(super) fn new(session: &'a AnalysisSession, frame: &'a MediaFrame) -> Self {
-        let packets =
-            if frame.packet_ids.len() > 1 || session.origin == SessionOrigin::LiveTransport {
-                &frame.packet_ids[..]
-            } else {
-                &[]
-            };
+        let packets = if frame.packet_ids.len() > 1
+            || session.origin == SessionOrigin::LiveTransport
+            || session.format == InputFormat::Mp4
+        {
+            &frame.packet_ids[..]
+        } else {
+            &[]
+        };
         Self {
             session,
             frame,
@@ -552,7 +562,11 @@ pub(super) fn build_children(tab: &SessionState, anchor: EntityAnchor) -> Vec<Li
             for (idx, &id) in children.packets.iter().enumerate() {
                 if let Some(pkt) = tab.session.packet(id) {
                     rows.push(ListDisplayRow::Linked {
-                        target: RecordLink::Packet(pkt.id),
+                        target: if pkt.extra_frame_ids.is_empty() {
+                            RecordLink::Packet(pkt.id)
+                        } else {
+                            RecordLink::SamplePacket(pkt.id, frame_id)
+                        },
                         label: format!("{} #{}", pkt.protocol, pkt.index),
                         byte_len: pkt.byte_range.len(),
                         is_last: idx + 1 == children.packets.len(),

@@ -47,6 +47,109 @@ mod tests {
         .unwrap()
     }
 
+    fn sample_fmp4() -> Bytes {
+        use httpflv_client::engine::FlvStreamDemuxEngine;
+        use mp4_adapter::live::Fmp4StreamMuxEngine;
+
+        let mut frames = Vec::new();
+        FlvStreamDemuxEngine::default()
+            .push_bytes(
+                &sample_flv(),
+                Instant::now(),
+                &mut client_utils::tap::NoopTap,
+                &mut frames,
+            )
+            .unwrap();
+        let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+        let mut bytes = Vec::new();
+        for frame in frames {
+            if let Some(data) = mux.push_frame(&frame.frame).unwrap() {
+                bytes.extend_from_slice(&data);
+            }
+        }
+        if let Some(data) = mux.finish_eof().unwrap() {
+            bytes.extend_from_slice(&data);
+        }
+        bytes.into()
+    }
+
+    #[test]
+    fn mp4_samples_keep_their_own_clocks_config_and_exact_source_boxes() {
+        use analyzer_core::FrameKind;
+        use analyzer_decode::{AudioDecoder, SessionAudioDecoder};
+        use client_utils::tap::MemoryTap;
+        use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+
+        let bytes = sample_fmp4();
+        let mut demux = HttpFmp4DemuxEngine::new(Default::default());
+        let mut tap = MemoryTap::new();
+        let mut frames = Vec::new();
+        let now = Instant::now();
+        for chunk in bytes.chunks(7) {
+            demux.push_bytes(chunk, now, &mut tap, &mut frames).unwrap();
+        }
+        demux.finish_eof().unwrap();
+        for tap_first in [true, false] {
+            let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::Mp4);
+            let apply_tap = |acc: &mut accumulator::LiveSessionAccumulator| {
+                for (at, event) in tap.snapshot() {
+                    acc.push_tap_event(at, event);
+                }
+            };
+            if tap_first {
+                apply_tap(&mut acc);
+            }
+            let prefix = acc.snapshot();
+            for item in &frames {
+                acc.push_media_frame(item.clone());
+            }
+            if !tap_first {
+                apply_tap(&mut acc);
+            }
+            let session = acc.snapshot();
+            assert!(prefix.frames.is_empty());
+            assert_eq!(session.source.as_slice(), bytes.as_ref());
+            assert_eq!(
+                session.frames.len(),
+                frames
+                    .iter()
+                    .filter(|item| !item.frame.is_metadata())
+                    .count()
+            );
+            assert_eq!(session.tracks.len(), 2);
+            assert!(session.has_decode_clock());
+            let mut decoder = SessionAudioDecoder::default();
+            let mut decoded = 0;
+            for f in &session.frames {
+                let meta = session.mp4_record(f.id).unwrap();
+                let packet = session.packet(*f.packet_ids.last().unwrap()).unwrap();
+                assert!(packet.all_frame_ids().any(|id| id == f.id));
+                assert!(
+                    packet.byte_range.start <= f.payload_range.start
+                        && f.payload_range.end <= packet.byte_range.end
+                );
+                assert!(session.mp4_config(f.id).is_some());
+                let tag = &bytes[packet.byte_range.start + 4..packet.byte_range.start + 8];
+                if f.kind == FrameKind::Config {
+                    assert_eq!(tag, b"moov");
+                    assert_eq!(meta.init, packet.id);
+                } else {
+                    assert_eq!(tag, b"mdat");
+                    assert!(meta.clock().is_some());
+                    assert_eq!(
+                        session.decode_time_us(f.id),
+                        Some((meta.dts_ns / 1_000) as i64)
+                    );
+                }
+                if f.kind == FrameKind::Audio {
+                    decoder.decode_audio(&session, f.id).unwrap();
+                    decoded += 1;
+                }
+            }
+            assert!(decoded > 1);
+        }
+    }
+
     fn serve_flv(flv_bytes: Bytes) -> String {
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1117,7 +1220,7 @@ mod tests {
         SequencedMediaFrame {
             frame_seq: seq,
             received_at: Instant::now(),
-            frame: stream_center::gop::MediaFrame::Video {
+            frame: media_core::MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::VP8,
                     FrameType::KeyFrame,

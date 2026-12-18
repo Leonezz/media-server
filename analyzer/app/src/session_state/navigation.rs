@@ -203,20 +203,77 @@ impl SessionState {
             .is_ok()
     }
 
-    pub fn timeline_item_visible(&self, item: &TimelineItem) -> bool {
-        if !self.timeline_type_filter.matches(item.category) {
-            return false;
-        }
-        if let EntityAnchor::Packet(id) = item.anchor
-            && let Some(packet) = self.session.packet(id)
-            && packet.frame_id.is_some()
+    /// Choose one sample for a packet row without mixing a kind match on
+    /// one track with a visibility match on another.
+    pub(super) fn packet_frame(
+        &self,
+        packet: analyzer_core::PacketId,
+        preferred: Option<FrameId>,
+    ) -> Option<FrameId> {
+        let packet = self.session.packet(packet)?;
+        let matches = |id: FrameId| {
+            self.timeline_model
+                .frame_items
+                .get(id.0 as usize)
+                .is_some_and(|item| {
+                    self.timeline_type_filter.matches(item.category) && self.frame_visible(id)
+                })
+        };
+        if let Some(id) = preferred
+            && self
+                .session
+                .frame(id)
+                .is_some_and(|f| f.packet_ids.contains(&packet.id))
+            && matches(id)
         {
-            return packet.all_frame_ids().any(|fid| self.frame_visible(fid));
+            return Some(id);
         }
-        !item
-            .track_id
-            .is_some_and(|tid| self.filter.hidden_tracks.contains(&tid))
-            && item.frame_id.is_none_or(|fid| self.frame_visible(fid))
+        packet.all_frame_ids().find(|&f| matches(f))
+    }
+
+    pub fn visible_timeline_item<'a>(
+        &self,
+        item: &'a TimelineItem,
+    ) -> Option<std::borrow::Cow<'a, TimelineItem>> {
+        use std::borrow::Cow;
+        if let EntityAnchor::Packet(id) = item.anchor
+            && self
+                .session
+                .packet(id)
+                .is_some_and(|p| !p.extra_frame_ids.is_empty())
+        {
+            let frame = self.packet_frame(id, None)?;
+            if item.frame_id != Some(frame) {
+                let f = self.timeline_model.frame_items.get(frame.0 as usize)?;
+                return Some(Cow::Owned(TimelineItem {
+                    category: f.category,
+                    video_group: f.video_group,
+                    frame_id: Some(frame),
+                    track_id: f.track_id,
+                    is_keyframe: f.is_keyframe,
+                    is_corrupted: f.is_corrupted,
+                    is_error_propagated: f.is_error_propagated,
+                    severity: self
+                        .session
+                        .issues_for_packet(id)
+                        .map(|d| d.severity)
+                        .chain(f.severity)
+                        .min(),
+                    delta_pts_us: f.delta_pts_us,
+                    ..item.clone()
+                }));
+            }
+        }
+        (self.timeline_type_filter.matches(item.category)
+            && !item
+                .track_id
+                .is_some_and(|tid| self.filter.hidden_tracks.contains(&tid))
+            && item.frame_id.is_none_or(|fid| self.frame_visible(fid)))
+        .then_some(Cow::Borrowed(item))
+    }
+
+    pub fn timeline_item_visible(&self, item: &TimelineItem) -> bool {
+        self.visible_timeline_item(item).is_some()
     }
 
     /// Availability is a property of the source, independent of list filters.

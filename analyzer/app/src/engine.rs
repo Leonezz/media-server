@@ -590,6 +590,13 @@ impl WorkspaceEngine {
                 effects.extend(self.active_tab_mut().select_anchor(anchor, true));
                 self.scroll_to_selection(&mut effects);
             }
+            AppCommand::SelectPacketFrame { packet, frame } => {
+                effects.extend(
+                    self.active_tab_mut()
+                        .select_packet_frame(packet, frame, true),
+                );
+                self.scroll_to_selection(&mut effects);
+            }
             AppCommand::StepFrame(delta) => {
                 effects.extend(self.active_tab_mut().step_frame(delta));
                 self.scroll_to_selection(&mut effects);

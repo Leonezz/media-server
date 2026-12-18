@@ -220,8 +220,12 @@ fn window(
         // fractional end of an AAC block. Probe just the final packet.
         check_cancelled(cancelled)?;
         if let Ok(chunk) = SessionAudioDecoder::default().decode_audio(session, last.id) {
-            let duration = (chunk.samples.len() as i64 * 1_000_000)
-                / (i64::from(chunk.channels) * i64::from(chunk.sample_rate));
+            let samples = chunk.samples.len() / usize::from(chunk.channels);
+            let end = session
+                .mp4_record(last.id)
+                .and_then(|r| r.audible_samples.as_ref())
+                .map_or(samples, |r| r.end.min(samples));
+            let duration = (end as i64 * 1_000_000) / i64::from(chunk.sample_rate);
             let end = last.us.saturating_add(duration).min(limit);
             start = end.saturating_sub(width).max(stamps[0].us);
         }
@@ -294,7 +298,24 @@ fn decode_window(
         }
         let stride = usize::from(pcm.channels);
         let rate = pcm.sample_rate;
-        let max_samples = sample_offset(bounds.end, start_us, rate) as usize;
+        let length = chunk.samples.len() / stride;
+        let audible = session
+            .mp4_record(stamp.id)
+            .and_then(|r| r.audible_samples.as_ref());
+        let first_sample = audible.map_or(0, |r| r.start.min(length));
+        let end_sample = audible.map_or(length, |r| r.end.min(length));
+        if end_sample <= first_sample {
+            // A priming packet has already warmed the decoder. It owns no playback span.
+            error = None;
+            continue;
+        }
+        if audible.is_some() && pcm.samples.is_empty() && error.is_none() {
+            let first_us = stamp
+                .us
+                .saturating_add(first_sample as i64 * 1_000_000 / i64::from(rate));
+            start_us = first_us.max(start_us).min(bounds.end);
+        }
+        let max_samples = sample_offset(bounds.end, start_us, rate).max(0) as usize;
         let written = pcm.samples.len() / stride;
         let mut offset = sample_offset(stamp.us, start_us, rate);
         // FLV's integer millisecond timestamps alternate between e.g. 21
@@ -307,11 +328,10 @@ fn decode_window(
             offset = written as i64;
         }
         error = None;
-        let length = chunk.samples.len() / stride;
         last_length = length;
-        let end = (offset + length as i64).max(0) as usize;
+        let end = (offset + end_sample as i64).max(0) as usize;
         let end = end.min(max_samples);
-        let mut start = offset.max(0) as usize;
+        let mut start = (offset + first_sample as i64).max(0) as usize;
         if start < written && stamp.id <= selected {
             // On an overlap give the selected frame priority. A later frame
             // can never consume samples that belong to the selection.

@@ -38,12 +38,15 @@ impl AnalysisSession {
     /// This bounds cross-track seeks. Only actual decoded spans certify PCM.
     pub fn audio_duration_us(&self, id: FrameId) -> Option<u64> {
         let frame = self.frame(id).filter(|f| f.kind == FrameKind::Audio)?;
+        if let Some(duration) = self.mp4_record(id).and_then(|r| r.duration_us()) {
+            return Some(duration);
+        }
         let fallback = frame
             .duration_ms
             .and_then(|ms| u64::try_from(ms).ok())
             .and_then(|ms| ms.checked_mul(1000));
         match (&frame.codec, self.format) {
-            (CodecKind::Aac, InputFormat::Flv) => {
+            (CodecKind::Aac, InputFormat::Flv | InputFormat::Mp4) => {
                 let Some(header) = self.config_before(frame.track_id, id) else {
                     return fallback;
                 };

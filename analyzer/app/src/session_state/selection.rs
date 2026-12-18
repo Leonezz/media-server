@@ -32,9 +32,18 @@ impl SelectionState {
     pub(super) fn resolve(
         session: &AnalysisSession,
         anchor: EntityAnchor,
-        mut preferred_role: LayerRole,
+        preferred_role: LayerRole,
     ) -> Self {
-        let mut lineage_stack = session.resolve_lineage(anchor);
+        Self::resolve_for(session, anchor, preferred_role, None)
+    }
+
+    pub(super) fn resolve_for(
+        session: &AnalysisSession,
+        anchor: EntityAnchor,
+        mut preferred_role: LayerRole,
+        frame: Option<FrameId>,
+    ) -> Self {
+        let mut lineage_stack = session.resolve_lineage_for(anchor, frame);
         if matches!(anchor, EntityAnchor::Frame(_)) {
             lineage_stack.select_preferred_role(preferred_role);
         }
@@ -53,7 +62,7 @@ impl SelectionState {
             EntityAnchor::Frame(id) => Some(id),
             EntityAnchor::ContainerHeader => None,
             EntityAnchor::SubUnit(id) => session.sub_unit(id).map(|unit| unit.frame_id),
-            EntityAnchor::Packet(id) => session.packet(id).and_then(|packet| packet.frame_id),
+            EntityAnchor::Packet(_) => active.and_then(|node| node.frame_id),
             _ => issue
                 .and_then(|d| d.frame_id)
                 .or_else(|| active.and_then(|n| n.frame_id)),
@@ -86,6 +95,13 @@ impl SelectionState {
 
     /// Late packet links may prepend a transport slot or change the order of siblings.
     /// Restore the actual entity, not the previous slot or sibling index.
+    pub(super) fn stage_anchor(&self) -> EntityAnchor {
+        match (self.anchor, self.selected_frame) {
+            (EntityAnchor::Packet(_), Some(frame)) => EntityAnchor::Frame(frame),
+            _ => self.anchor,
+        }
+    }
+
     pub(super) fn restore_layer(&mut self, previous: &Self) {
         let Some(active) = previous.lineage_stack.active_node() else {
             return;
@@ -352,13 +368,20 @@ impl SessionState {
     pub(super) fn restore_position(&mut self, entry: &NavEntry) -> Vec<AppEffect> {
         self.live.pin();
         let effects = if self.selection.anchor == entry.anchor
+            && self.selection.selected_frame == entry.frame
             && self.selection.preferred_role == entry.role
             && self.selection.active_codec_unit() == entry.codec_unit
             && self.selection.active_layer() == entry.layer
         {
             Vec::new()
         } else {
-            self.resolve_anchor(entry.anchor, entry.role, entry.codec_unit, entry.layer)
+            self.resolve_anchor(
+                entry.anchor,
+                entry.role,
+                entry.codec_unit,
+                entry.layer,
+                entry.frame,
+            )
         };
         self.analysis_view = entry.view;
         self.video_focus = entry.video;
@@ -426,6 +449,36 @@ impl SessionState {
 
     /// Resolve a new anchor atomically. User navigation pins the current live position.
     pub fn select_anchor(&mut self, anchor: EntityAnchor, record_history: bool) -> Vec<AppEffect> {
+        let frame = if let EntityAnchor::Packet(packet) = anchor {
+            self.packet_frame(packet, self.selection.selected_frame)
+        } else {
+            None
+        };
+        self.select_with_frame(anchor, record_history, frame)
+    }
+
+    pub fn select_packet_frame(
+        &mut self,
+        packet: PacketId,
+        frame: FrameId,
+        record_history: bool,
+    ) -> Vec<AppEffect> {
+        if !self
+            .session
+            .packet(packet)
+            .is_some_and(|p| p.all_frame_ids().any(|id| id == frame))
+        {
+            return Vec::new();
+        }
+        self.select_with_frame(EntityAnchor::Packet(packet), record_history, Some(frame))
+    }
+
+    fn select_with_frame(
+        &mut self,
+        anchor: EntityAnchor,
+        record_history: bool,
+        frame: Option<FrameId>,
+    ) -> Vec<AppEffect> {
         if self.transport_view != TransportView::Full
             && matches!(anchor, EntityAnchor::Transport(_))
         {
@@ -433,14 +486,16 @@ impl SessionState {
         }
         if record_history {
             self.live.pin();
-            if self.selection.anchor != anchor {
+            if self.selection.anchor != anchor
+                || frame.is_some_and(|f| Some(f) != self.selection.selected_frame)
+            {
                 self.navigation
                     .history
                     .push(self.position_before_anchor(anchor));
             }
         }
         self.aligned_from = None;
-        let effects = self.resolve_anchor(anchor, self.selection.preferred_role, None, None);
+        let effects = self.resolve_anchor(anchor, self.selection.preferred_role, None, None, frame);
         if self.analysis_view.track_kind().is_some() {
             self.analysis_view = match self.stage_data {
                 StageDataKind::Video { .. } => AnalysisView::Video,
@@ -477,10 +532,11 @@ impl SessionState {
         role: LayerRole,
         codec_unit: Option<SubUnitId>,
         layer: Option<InspectLayer>,
+        frame: Option<FrameId>,
     ) -> Vec<AppEffect> {
         self.snapshot_current_watches();
         let previous = self.selection.selected_frame;
-        self.selection = SelectionState::resolve(&self.session, anchor, role);
+        self.selection = SelectionState::resolve_for(&self.session, anchor, role, frame);
         if self.selection.selected_frame != previous {
             if matches!(
                 self.video_focus.comparison,
@@ -511,7 +567,7 @@ impl SessionState {
             _ => {}
         }
         self.filter.update_cursor(self.selection.selected_frame);
-        self.stage_data = project_stage_data(&self.session, anchor);
+        self.stage_data = project_stage_data(&self.session, self.selection.stage_anchor());
         self.inspector_data_mode = InspectorDataMode::Auto;
         self.refresh_inspect_view();
         self.request_selected_decode()

@@ -634,6 +634,67 @@ mod tests {
     }
 
     #[test]
+    fn multi_sample_packet_preserves_the_visible_sample_in_lineage_and_arrival_search() {
+        use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, ingest};
+
+        let source = ByteSource::from_bytes("mixed.flv", demo::build_demo_flv_bytes());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        let video = draft
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let audio = draft
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .id;
+        let pid = draft.frames[video.0 as usize].packet_ids[0];
+        let packet = &mut draft.packets[pid.0 as usize];
+        packet.arrival_us = 137;
+        packet.extra_frame_ids.push(audio);
+        draft.frames[audio.0 as usize].packet_ids.insert(0, pid);
+        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport)
+            .finish(source, draft);
+        assert_eq!(
+            session.nearest_arrival_match(137, Some(FrameKind::Audio)),
+            Some((pid, audio))
+        );
+        let (mut engine, _) = WorkspaceEngine::new(vec![("mixed".into(), None, session)]);
+        let tab = engine.active_tab_mut();
+        tab.timeline_type_filter.video = false;
+        let row = &tab.timeline_model.packet_items[pid.0 as usize];
+        let visible = tab.visible_timeline_item(row).unwrap();
+        assert_eq!(visible.frame_id, Some(audio));
+        assert_eq!(
+            visible.track_id,
+            tab.session.frame(audio).map(|f| f.track_id)
+        );
+        tab.select_anchor(EntityAnchor::Packet(pid), true);
+        assert_eq!(tab.selection.selected_frame, Some(audio));
+        assert_eq!(
+            tab.selection.lineage_stack.active_node().unwrap().frame_id,
+            Some(audio)
+        );
+        tab.timeline_type_filter.video = true;
+        tab.select_packet_frame(pid, video, true);
+        assert_eq!(tab.selection.selected_frame, Some(video));
+        engine.reduce(AppCommand::SelectPacketFrame {
+            packet: pid,
+            frame: audio,
+        });
+        let tab = engine.active_tab();
+        assert_eq!(tab.selection.selected_frame, Some(audio));
+        assert_eq!(tab.selection.anchor, EntityAnchor::Packet(pid));
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().selection.selected_frame, Some(video));
+        engine.reduce(AppCommand::NavigateForward);
+        assert_eq!(engine.active_tab().selection.selected_frame, Some(audio));
+    }
+
+    #[test]
     fn arrival_sync_uses_the_closest_fragment_for_both_delta_and_reverse_lookup() {
         use analyzer_core::{
             ByteSource, InputFormat, PacketId, SessionBuilder, SessionOrigin, ingest,

@@ -89,6 +89,10 @@ pub enum AppCommand {
 
     // Cross-Layer Selection & Stepping
     SelectAnchor(EntityAnchor),
+    SelectPacketFrame {
+        packet: PacketId,
+        frame: FrameId,
+    },
     StepFrame(isize),
     StepKeyframe {
         forward: bool,

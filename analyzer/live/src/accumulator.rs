@@ -5,14 +5,19 @@ use analyzer_core::{
     HttpPartKind, HttpRecord, InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId,
     PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId,
     SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
-    ingest::{IngestDraft, avc_nalu_label, flv::FlvTagIndexer, hevc_nalu_label},
+    ingest::{
+        IngestDraft, avc_nalu_label,
+        flv::FlvTagIndexer,
+        hevc_nalu_label,
+        mp4::{self, LocatedFrame, Mp4Indexer},
+    },
     source::ByteSourceBuilder,
 };
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-        TapTransportKind, TapUnitId,
+        HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSampleSource,
+        TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
 use codec_common::{
@@ -22,7 +27,7 @@ use codec_common::{
 };
 use codec_opus::packet::OpusPacketSummary;
 use httpflv_client::engine::FlvStreamDemuxConfig;
-use stream_center::gop::MediaFrame as StreamMediaFrame;
+use media_core::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::WireEncode;
 
@@ -33,12 +38,16 @@ struct PendingFrame {
     frame: Option<FrameId>,
     units: Option<Vec<TapUnitId>>,
     missing_fragments: u16,
+    source: Option<TapSampleSource>,
 }
 
 #[derive(Default)]
 struct Lineage {
     packets: HashMap<TapUnitId, PacketId>,
     frames: HashMap<u64, PendingFrame>,
+    // Only frames awaiting their source. Neither published media nor dropped
+    // ABR probe samples need a second copy of an access unit.
+    mp4_media: HashMap<u64, StreamMediaFrame>,
     waiting: HashMap<TapUnitId, Vec<u64>>,
 }
 
@@ -59,6 +68,15 @@ impl CaptureBytes {
     fn append(&mut self, data: &[u8]) -> Range<usize> {
         let start = self.len();
         self.pending.extend_from_slice(data);
+        start..self.len()
+    }
+
+    fn append_shared(&mut self, bytes: Bytes) -> Range<usize> {
+        let start = self.len();
+        if !self.pending.is_empty() {
+            self.frozen.push(self.pending.split().freeze());
+        }
+        self.frozen.push(bytes);
         start..self.len()
     }
 
@@ -221,6 +239,7 @@ pub struct LiveSessionAccumulator {
     draft: IngestDraft,
     builder: SessionBuilder,
     flv: FlvTagIndexer,
+    mp4: Mp4Indexer,
     http: HttpProgress,
     pending_http_req_sig: Option<HttpSignalingKind>,
     lineage: Lineage,
@@ -261,6 +280,7 @@ impl LiveSessionAccumulator {
             draft,
             builder: SessionBuilder::new(format, origin),
             flv: FlvTagIndexer::default(),
+            mp4: Mp4Indexer::default(),
             http: HttpProgress::default(),
             pending_http_req_sig: None,
             lineage: Lineage::default(),
@@ -283,11 +303,70 @@ impl LiveSessionAccumulator {
         )
     }
 
+    fn resolve_mp4(&mut self, seq: u64) {
+        let Some(pending) = self.lineage.frames.get(&seq) else {
+            return;
+        };
+        let (Some(source), Some(units)) = (pending.source, pending.units.as_ref()) else {
+            return;
+        };
+        let Some(&init) = self.lineage.packets.get(&source.init) else {
+            return;
+        };
+        if !self.lineage.mp4_media.contains_key(&seq) {
+            return;
+        }
+        let Some(packets) = units
+            .iter()
+            .map(|p| self.lineage.packets.get(p).copied())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let frame = self
+            .lineage
+            .mp4_media
+            .remove(&seq)
+            .expect("pending MP4 frame");
+        self.lineage.frames.remove(&seq);
+        let bytes = self.wire_buf.snapshot("");
+        let located = LocatedFrame {
+            init,
+            source: source.sample,
+            packets,
+            frame,
+        };
+        match self.mp4.push(&mut self.draft, &bytes, located) {
+            Ok(id)
+                if self.draft.frames[id.0 as usize]
+                    .packet_ids
+                    .iter()
+                    .any(|p| (p.0 as usize) < self.published_packets) =>
+            {
+                self.builder.mark_prefix_changed();
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "Invalid ISO BMFF frame provenance"),
+        }
+    }
+
+    fn record_packet(&mut self, unit: TapUnitId, packet: PacketId) {
+        self.lineage.packets.insert(unit, packet);
+        for seq in self.lineage.waiting.remove(&unit).unwrap_or_default() {
+            self.resolve_frame(seq);
+        }
+    }
+
     fn resolve_frame(&mut self, seq: u64) {
+        if self.format == InputFormat::Mp4 {
+            self.resolve_mp4(seq);
+            return;
+        }
         let Some(PendingFrame {
             frame: Some(id),
             units: Some(units),
             missing_fragments,
+            ..
         }) = self.lineage.frames.get(&seq)
         else {
             return;
@@ -451,6 +530,12 @@ impl LiveSessionAccumulator {
                     }
                     return;
                 }
+                if let TapTransportKind::IsobmffBox { box_type } = kind {
+                    let range = self.wire_buf.append_shared(payload);
+                    let packet = mp4::push_box(&mut self.draft, box_type, range, ts_us);
+                    self.record_packet(id, packet);
+                    return;
+                }
                 let range = if let TapTransportKind::RtmpChunk {
                     raw_header,
                     msg_type_id,
@@ -530,15 +615,7 @@ impl LiveSessionAccumulator {
                         },
                         format!("TURN Data ({}B)", payload.len()),
                     ),
-                    TapTransportKind::IsobmffBox { box_type } => {
-                        let tag = std::str::from_utf8(&box_type).unwrap_or("box ");
-                        (
-                            "ISOBMFF".to_owned(),
-                            Some(self.draft.packets.len() as u32),
-                            InspectTarget::IsobmffBox,
-                            format!("ISO BMFF `{tag}` ({}B)", payload.len()),
-                        )
-                    }
+                    TapTransportKind::IsobmffBox { .. } => unreachable!("indexed above"),
                 };
 
                 let pkt_id = PacketId(self.draft.packets.len() as u32);
@@ -554,18 +631,19 @@ impl LiveSessionAccumulator {
                     inspect_target,
                     summary,
                 });
-                self.lineage.packets.insert(id, pkt_id);
-                for seq in self.lineage.waiting.remove(&id).unwrap_or_default() {
-                    self.resolve_frame(seq);
-                }
+                self.record_packet(id, pkt_id);
             }
             TapEvent::Qos(TapQosEvent::FrameLineage {
                 frame_seq,
                 units,
+                source,
                 missing_fragments,
                 ..
             }) if self.format != InputFormat::Flv => {
-                for &unit in &units {
+                if self.format == InputFormat::Mp4 && source.is_none() {
+                    return; // Derived stream metadata is not an encoded AMF frame.
+                }
+                for &unit in units.iter().chain(source.as_ref().map(|s| &s.init)) {
                     if !self.lineage.packets.contains_key(&unit) {
                         self.lineage
                             .waiting
@@ -577,6 +655,7 @@ impl LiveSessionAccumulator {
                 let pending = self.lineage.frames.entry(frame_seq).or_default();
                 pending.units = Some(units.into_vec());
                 pending.missing_fragments = missing_fragments;
+                pending.source = source;
                 self.resolve_frame(frame_seq);
             }
             TapEvent::Qos(_) => {}
@@ -1056,6 +1135,13 @@ impl LiveSessionAccumulator {
         if self.format == InputFormat::Flv {
             return;
         }
+        if self.format == InputFormat::Mp4 {
+            if !item.frame.is_metadata() {
+                self.lineage.mp4_media.insert(item.frame_seq, item.frame);
+                self.resolve_mp4(item.frame_seq);
+            }
+            return;
+        }
         let dts_ms = item.frame.get_decode_timestamp_ms() as i64;
         let pts_ms = item.frame.get_presentation_timestamp_ms() as i64;
         let cts_ms = pts_ms - dts_ms;
@@ -1078,7 +1164,7 @@ impl LiveSessionAccumulator {
             StreamMediaFrame::VideoConfig {
                 config, layer_id, ..
             } => {
-                let codec = map_video_codec((&*config).into());
+                let codec = CodecKind::from(VideoCodecCommon::from(config.as_ref()));
                 let (tid, gop_index) = self.video_track(&codec, layer_id, false);
                 if let Some((w, h)) = config.dimensions() {
                     let trk = &mut self.draft.tracks[tid.0 as usize];
@@ -1155,7 +1241,7 @@ impl LiveSessionAccumulator {
                 frame_info,
                 payload,
             } => {
-                let codec = map_video_codec(frame_info.codec_id);
+                let codec = CodecKind::from(frame_info.codec_id);
                 let is_key = matches!(frame_info.frame_type, FrameType::KeyFrame)
                     || payload.is_random_access();
                 let (tid, gop_index) = self.video_track(&codec, frame_info.layer_id, is_key);
@@ -1433,23 +1519,10 @@ impl LiveSessionAccumulator {
     }
 }
 
-fn map_video_codec(c: VideoCodecCommon) -> CodecKind {
-    match c {
-        VideoCodecCommon::AVC => CodecKind::H264,
-        VideoCodecCommon::HEVC => CodecKind::Hevc,
-        VideoCodecCommon::AV1 => CodecKind::Av1,
-        VideoCodecCommon::VP8 => CodecKind::Vp8,
-        VideoCodecCommon::VP9 => CodecKind::Vp9,
-        other => CodecKind::Unknown(other.get_codec_name().to_owned()),
-    }
-}
-
 fn map_audio_codec(c: AudioCodecCommon, multistream: bool) -> CodecKind {
     match c {
-        AudioCodecCommon::AAC => CodecKind::Aac,
         AudioCodecCommon::OPUS if multistream => CodecKind::Unknown("Opus multistream".into()),
-        AudioCodecCommon::OPUS => CodecKind::Opus,
-        other => CodecKind::Unknown(other.get_codec_name().to_owned()),
+        other => other.into(),
     }
 }
 

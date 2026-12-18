@@ -11,6 +11,7 @@ use wire_codec::{ByteReader, WireDecode};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InputFormat {
     Flv,
+    Mp4,
     AnnexBH264,
     AnnexBHevc,
     Av1Obu,
@@ -32,6 +33,7 @@ impl InputFormat {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Flv => "FLV",
+            Self::Mp4 => "MP4 / fMP4",
             Self::AnnexBH264 => "H.264 Annex-B",
             Self::AnnexBHevc => "HEVC Annex-B",
             Self::Av1Obu => "AV1 OBU",

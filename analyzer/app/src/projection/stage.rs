@@ -832,10 +832,8 @@ fn frame_clocks(session: &AnalysisSession, frame: FrameId) -> String {
         return "无媒体时间戳".into();
     };
     let pts = super::format_micros(time.micros());
-    if session.format == analyzer_core::InputFormat::Flv
-        && let Some(record) = session.frame(frame)
-    {
-        format!("DTS {} ms · PTS {pts}", record.dts_ms)
+    if let Some(dts) = session.decode_time_us(frame) {
+        format!("DTS {} · PTS {pts}", super::format_micros(dts))
     } else {
         format!("PTS {pts}")
     }
@@ -865,7 +863,8 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 u32::try_from((session.frame_byte_len(frame.id) as u64).saturating_mul(8000) / d)
                     .ok()
             });
-            let nearest = (session.format == analyzer_core::InputFormat::Flv)
+            let nearest = session
+                .has_decode_clock()
                 .then(|| nearest_video_pts(session, frame.pts_ms))
                 .flatten();
             let av_offset_ms = nearest.map(|(_, v_pts)| frame.pts_ms.saturating_sub(v_pts));
@@ -1012,6 +1011,8 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
         | InspectTarget::Av1Config
         | InspectTarget::Av1SequenceHeader
         | InspectTarget::OpusHead
+        | InspectTarget::OpusSpecificBox
+        | InspectTarget::VpCodecConfig
         | InspectTarget::IvfHeader
         | InspectTarget::AacAudioSpecificConfig => StageDataKind::Config {
             title: sub.label.clone(),

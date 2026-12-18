@@ -271,13 +271,17 @@ impl SessionState {
             if selection.anchor == EntityAnchor::ContainerHeader
                 || matches!(self.stage_data, StageDataKind::Audio { .. })
             {
-                self.stage_data = project_stage_data(current, selection.anchor);
+                self.stage_data = project_stage_data(current, selection.stage_anchor());
             }
             return Vec::new();
         }
 
-        let mut updated =
-            SelectionState::resolve(current, selection.anchor, selection.preferred_role);
+        let mut updated = SelectionState::resolve_for(
+            current,
+            selection.anchor,
+            selection.preferred_role,
+            selection.selected_frame,
+        );
         updated.restore_layer(selection);
         let keep_inspector = !header_changed
             && updated
@@ -290,7 +294,7 @@ impl SessionState {
             updated.selected_node_id = selection.selected_node_id;
             updated.selected_byte_offset = selection.selected_byte_offset;
         }
-        self.stage_data = project_stage_data(current, selection.anchor);
+        self.stage_data = project_stage_data(current, updated.stage_anchor());
         let previous_node = selection.selected_node_id;
         self.selection = updated;
         self.filter.update_cursor(self.selection.selected_frame);

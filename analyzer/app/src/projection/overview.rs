@@ -320,6 +320,11 @@ impl SessionState {
         if self.session.format == InputFormat::Flv && !self.session.frames.is_empty() {
             return OverviewClock::DecodeMillis(self.session.summary.duration_ms);
         }
+        if self.session.format == InputFormat::Mp4 && self.session.has_decode_clock() {
+            return OverviewClock::PresentationMicros(
+                self.session.summary.duration_ms.saturating_mul(1000),
+            );
+        }
         let mut extent: Option<(i64, i64)> = None;
         for lane in self.timeline_model.presentation.tracks() {
             if lane.local_clock {
