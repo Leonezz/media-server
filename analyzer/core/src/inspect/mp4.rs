@@ -91,7 +91,7 @@ pub(super) fn inspect_sample(
         CodecKind::Aac => None, // An MP4 AAC access unit does not have an ADTS header.
         _ => {
             // An absent AVC/HEVC configuration must never imply a four-byte length.
-            let width = session.mp4_nalu_length_size(frame.id).unwrap_or(0);
+            let width = session.sample_nalu_length_size(frame.id).unwrap_or(0);
             super::inspect_video_sample(frame.codec.clone(), slice.clone(), width, parameters)
         }
     };

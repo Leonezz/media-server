@@ -36,9 +36,19 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FlvConfig {
-    pub avcc_len_size: u8,
-    pub hvcc_len_size: u8,
+    avcc_len_size: u8,
+    hvcc_len_size: u8,
     pub opus_multistream: bool,
+}
+
+impl FlvConfig {
+    pub(crate) fn nalu_length_size(&self, codec: &CodecKind) -> Option<u8> {
+        match codec {
+            CodecKind::H264 => Some(self.avcc_len_size),
+            CodecKind::Hevc => Some(self.hvcc_len_size),
+            _ => None,
+        }
+    }
 }
 
 impl Default for FlvConfig {
@@ -57,44 +67,6 @@ impl Default for FlvConfig {
 pub(crate) struct FlvConfigs(crate::SnapshotVec<(usize, FlvConfig)>);
 
 impl crate::AnalysisSession {
-    /// Read only the indexed tail's length prefix. This keeps diagnostic lists
-    /// independent of the active inspector and of the size of a coded picture.
-    /// A damaged tag or incomplete prefix alone is not evidence of a short NAL.
-    pub fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
-        let f = self.frame(id)?;
-        if self.format != crate::InputFormat::Flv
-            || !f.is_corrupted
-            || !matches!(f.kind, FrameKind::VideoDelta | FrameKind::VideoKey)
-        {
-            return None;
-        }
-        let config = self.flv_config_at(f.byte_range.start);
-        let width = match f.codec {
-            CodecKind::H264 => config.avcc_len_size,
-            CodecKind::Hevc => config.hvcc_len_size,
-            _ => return None,
-        } as usize;
-        let data = &f.payload_range;
-        let end = match f.sub_units.last().and_then(|&id| self.sub_unit(id)) {
-            Some(unit)
-                if unit.kind == SubUnitKind::RawPayload && unit.byte_range.end == data.end =>
-            {
-                unit.byte_range.start
-            }
-            // A complete length may have arrived without any NAL body.
-            Some(unit) if unit.byte_range.end.checked_add(width) == Some(data.end) => data.end,
-            None if data.len() == width => data.end,
-            _ => return None,
-        };
-        let start = end.checked_sub(width).filter(|&at| at >= data.start)?;
-        let prefix = self.source.slice_bytes(start..end).ok()?;
-        let declared = wire_codec::ByteReader::from_slice(&prefix)
-            .read_uint_be(width)
-            .ok()?;
-        let available = data.end.checked_sub(end)?;
-        (declared > available as u64).then_some((declared, available))
-    }
-
     pub(crate) fn flv_config_at(&self, offset: usize) -> FlvConfig {
         self.container_configs.flv.at(offset)
     }
@@ -541,34 +513,19 @@ fn process_decoded_flv_tag(
                         }
                         _ => {}
                     }
+                } else if let Some(width) = config.nalu_length_size(&codec) {
+                    split_length_prefixed_sub_units(
+                        payload_range.start,
+                        body,
+                        width,
+                        codec == CodecKind::Hevc,
+                        frame_id,
+                        &mut draft.sub_units,
+                        &mut sub_unit_ids,
+                        &mut frame_corrupted,
+                    );
                 } else {
                     match codec {
-                        CodecKind::H264 => {
-                            let len_size = config.avcc_len_size;
-                            split_length_prefixed_sub_units(
-                                payload_range.start,
-                                body,
-                                len_size,
-                                false,
-                                frame_id,
-                                &mut draft.sub_units,
-                                &mut sub_unit_ids,
-                                &mut frame_corrupted,
-                            );
-                        }
-                        CodecKind::Hevc => {
-                            let len_size = config.hvcc_len_size;
-                            split_length_prefixed_sub_units(
-                                payload_range.start,
-                                body,
-                                len_size,
-                                true,
-                                frame_id,
-                                &mut draft.sub_units,
-                                &mut sub_unit_ids,
-                                &mut frame_corrupted,
-                            );
-                        }
                         CodecKind::Av1 => {
                             let (_, malformed) = super::av1::Av1Index::default().collect_payload(
                                 body.clone(),

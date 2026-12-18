@@ -1,4 +1,4 @@
-use analyzer_app::{AppCommand, ByteDomain, SyntaxLayer, WorkspaceEngine};
+use analyzer_app::{AppCommand, ByteDomain, RecordPartKind, SyntaxLayer, WorkspaceEngine};
 use analyzer_core::{FrameKind, HttpDirection, InspectTarget};
 
 use super::*;
@@ -136,6 +136,29 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
         .find(|n| n.name() == "nalu_length")
         .unwrap();
     let start = video.byte_range.start + length.span.byte_range().start;
+    let expected_lengths = coded
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "nalu_length")
+        .map(|n| {
+            let span = n.span.byte_range();
+            video.byte_range.start + span.start..video.byte_range.start + span.end
+        })
+        .collect::<Vec<_>>();
+    let length_fields = |engine: &WorkspaceEngine| {
+        engine
+            .active_tab()
+            .record_map()
+            .unwrap()
+            .lanes
+            .into_iter()
+            .filter(|lane| lane.layer == SyntaxLayer::Codec)
+            .flat_map(|lane| lane.parts)
+            .filter(|part| part.kind == RecordPartKind::NaluLength)
+            .map(|part| part.range)
+            .collect::<Vec<_>>()
+    };
     for split in [None, Some(start + 1)] {
         let stripped = chunked(&raw, split, true);
         let full = chunked(&raw, split, false);
@@ -145,15 +168,18 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
         assert_eq!(spans.len(), if split.is_some() { 2 } else { 1 });
         let record = spans[0].record;
         let (mut engine, _) = WorkspaceEngine::new(vec![("source".into(), None, full)]);
-        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Transport(record)));
-        let view = engine.active_tab().inspect_view.as_ref().unwrap();
-        let packet = view
-            .transport_packet_nodes()
-            .find(|(_, pid)| *pid == mdat)
-            .unwrap()
-            .0;
-        assert_eq!(view.transport_packet(packet), Some((mdat, split.is_none())));
-        engine.reduce(AppCommand::ExpandSyntaxNode(packet));
+        let open_mdat = |engine: &mut WorkspaceEngine| {
+            engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Transport(record)));
+            let view = engine.active_tab().inspect_view.as_ref().unwrap();
+            let packet = view
+                .transport_packet_nodes()
+                .find(|(_, pid)| *pid == mdat)
+                .unwrap()
+                .0;
+            assert_eq!(view.transport_packet(packet), Some((mdat, split.is_none())));
+            engine.reduce(AppCommand::ExpandSyntaxNode(packet));
+        };
+        open_mdat(&mut engine);
         let sample_node = |engine: &WorkspaceEngine, frame| {
             let view = engine.active_tab().inspect_view.as_ref().unwrap();
             view.tree
@@ -168,7 +194,10 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
         assert_eq!(engine.active_tab().inspected_frame(), Some(audio.id));
         assert_eq!(engine.active_tab().record_map().unwrap().frame, audio.id);
         let sample = sample_node(&engine, video.id);
+        engine.reduce(AppCommand::SelectSyntaxNode(sample));
+        assert_eq!(length_fields(&engine), expected_lengths);
         engine.reduce(AppCommand::ExpandSyntaxNode(sample));
+        assert_eq!(length_fields(&engine), expected_lengths);
         let tab = engine.active_tab();
         assert_eq!(tab.selection.anchor, EntityAnchor::Transport(record));
         assert_eq!(tab.inspected_frame(), Some(video.id));
@@ -211,6 +240,20 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
             start
         );
         assert_eq!(tab.inspected_frame(), Some(video.id));
+
+        // Hiding HTTP at the sample itself restores a lazy mdat. Its field
+        // map must still agree with the directly inspected sample.
+        engine.reduce(AppCommand::SetStripTransport(false));
+        open_mdat(&mut engine);
+        let sample = sample_node(&engine, video.id);
+        engine.reduce(AppCommand::ExpandSyntaxNode(sample));
+        engine.reduce(AppCommand::SetStripTransport(true));
+        assert_eq!(
+            engine.active_tab().selection.anchor,
+            EntityAnchor::Packet(mdat)
+        );
+        assert_eq!(engine.active_tab().inspected_frame(), Some(video.id));
+        assert_eq!(length_fields(&engine), expected_lengths);
     }
 }
 

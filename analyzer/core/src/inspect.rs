@@ -320,11 +320,7 @@ fn inspect_flv_payload(
                 return None;
             }
             if !sequence {
-                let width = if codec == CodecKind::Hevc {
-                    config.hvcc_len_size
-                } else {
-                    config.avcc_len_size
-                };
+                let width = config.nalu_length_size(&codec).unwrap_or(0);
                 return inspect_video_sample(codec, body, width, parameters);
             }
             match codec {

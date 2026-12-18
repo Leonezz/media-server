@@ -179,7 +179,7 @@ impl AnalysisSession {
             .map_or(InspectTarget::RawBytes, |unit| unit.inspect_target)
     }
 
-    pub fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8> {
+    pub(super) fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8> {
         match self.mp4_config(id)? {
             Encoded::VideoConfig { config, .. } => config.nalu_length_size(),
             _ => None,

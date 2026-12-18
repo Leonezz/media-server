@@ -294,6 +294,9 @@ mod tests {
             let packet = &session.packets[2 * i + 1];
             let frame = session.frame(packet.frame_id.unwrap()).unwrap();
             assert_eq!(frame.codec, codec);
+            assert_eq!(session.sample_nalu_length_size(frame.id), Some(width as u8));
+            let config = session.packets[2 * i].frame_id.unwrap();
+            assert_eq!(session.sample_nalu_length_size(config), None);
             let units = session.sub_units_of(frame.id);
             assert_eq!(units.len(), 2);
             // 11 bytes of FLV tag header + 5 bytes of AVC or Enhanced video header.

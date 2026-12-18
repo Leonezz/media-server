@@ -169,6 +169,54 @@ fn index_nalu(
     )
 }
 
+impl crate::AnalysisSession {
+    /// Width of the NAL length prefix in this coded sample. Parameter sets in
+    /// configuration records have their own lengths, independent of this width.
+    pub fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
+        let frame = self.frame(id)?;
+        if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+            return None;
+        }
+        match self.format {
+            InputFormat::Flv => self
+                .flv_config_at(frame.byte_range.start)
+                .nalu_length_size(&frame.codec),
+            InputFormat::Mp4 => self.mp4_nalu_length_size(id),
+            _ => None,
+        }
+    }
+
+    /// Read only the indexed tail's length prefix. This keeps diagnostic lists
+    /// independent of the active inspector and of the size of a coded picture.
+    /// A damaged sample or incomplete prefix alone is not evidence of a short NAL.
+    pub fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
+        let f = self.frame(id)?;
+        if !f.is_corrupted {
+            return None;
+        }
+        let width = usize::from(self.sample_nalu_length_size(id)?);
+        let data = &f.payload_range;
+        let end = match f.sub_units.last().and_then(|&id| self.sub_unit(id)) {
+            Some(unit)
+                if unit.kind == SubUnitKind::RawPayload && unit.byte_range.end == data.end =>
+            {
+                unit.byte_range.start
+            }
+            // A complete length may have arrived without any NAL body.
+            Some(unit) if unit.byte_range.end.checked_add(width) == Some(data.end) => data.end,
+            None if data.len() == width => data.end,
+            _ => return None,
+        };
+        let start = end.checked_sub(width).filter(|&at| at >= data.start)?;
+        let prefix = self.source.slice_bytes(start..end).ok()?;
+        let declared = wire_codec::ByteReader::from_slice(&prefix)
+            .read_uint_be(width)
+            .ok()?;
+        let available = data.end.checked_sub(end)?;
+        (declared > available as u64).then_some((declared, available))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn split_length_prefixed_sub_units(
     payload_file_start: usize,
