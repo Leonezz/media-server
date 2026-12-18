@@ -22,7 +22,7 @@ pub const VERSION: &str = match option_env!("YAMS_ANALYZER_VERSION") {
 };
 pub const RELEASES: &str = "https://github.com/Leonezz/media-server/releases";
 const API: &str = "https://api.github.com/repos/Leonezz/media-server/releases";
-const TAG: &str = "analyzer-v";
+const TAG: &str = "v";
 const CHECKSUMS: &str = "SHA256SUMS";
 const SIGNATURE: &str = "SHA256SUMS.sig";
 
@@ -170,8 +170,11 @@ fn newest(releases: Vec<Release>, current: &Version, trusted: bool) -> Option<Up
                 return None;
             }
             let has = |name: &str| release.assets.iter().any(|a| a.name == name);
-            let installable =
-                trusted && has(&archive_name(&candidate)) && has(CHECKSUMS) && has(SIGNATURE);
+            // A shared YAMS tag may have no desktop build for this platform.
+            if !has(&archive_name(&candidate)) {
+                return None;
+            }
+            let installable = trusted && has(CHECKSUMS) && has(SIGNATURE);
             Some(Update {
                 version: candidate,
                 installable,

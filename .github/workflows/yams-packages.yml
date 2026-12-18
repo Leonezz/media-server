@@ -1,0 +1,306 @@
+name: Build and smoke-test YAMS packages
+
+on:
+  workflow_call:
+    secrets:
+      ANALYZER_UPDATE_PRIVATE_KEY:
+        required: false
+      ANALYZER_MAC_CERTIFICATE_BASE64:
+        required: false
+      ANALYZER_MAC_CERTIFICATE_PASSWORD:
+        required: false
+      ANALYZER_NOTARY_KEY_BASE64:
+        required: false
+      ANALYZER_NOTARY_KEY_ID:
+        required: false
+      ANALYZER_NOTARY_ISSUER:
+        required: false
+    outputs:
+      public_key:
+        description: Ed25519 public key embedded in the desktop application, if configured
+        value: ${{ jobs.prepare.outputs.public_key }}
+      version:
+        description: Stable version shared by all packages
+        value: ${{ jobs.prepare.outputs.version }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      public_key: ${{ steps.key.outputs.public_key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Stamp the workspace version for all executables and protocols
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          path = Path("Cargo.toml")
+          source = path.read_text()
+          manifest = tomllib.loads(source)
+          package = manifest["workspace"]["package"]
+          tag_push = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "tag"
+          tag = os.environ["GITHUB_REF_NAME"] if tag_push else "v" + package["version"]
+          if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
+              raise SystemExit("Expected vMAJOR.MINOR.PATCH")
+          version = tag[1:]
+          # Stamp only the disposable build manifest, including CARGO_PKG_VERSION.
+          package["version"] = version
+          before, section, rest = source.partition("[workspace.package]")
+          updated = before + section + re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{version}"', rest, count=1)
+          if tomllib.loads(updated) != manifest:
+              raise SystemExit("Could not set workspace.package.version")
+          path.write_text(updated)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
+          PY
+      - id: key
+        name: Derive the public update key
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        env:
+          SIGNING_KEY: ${{ secrets.ANALYZER_UPDATE_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::warning::No Analyzer update key. This build only supports manual installation."
+            exit 0
+          fi
+          der=$(printf '%s\n' "$SIGNING_KEY" | openssl pkey -pubout -outform DER | openssl base64 -A)
+          # SubjectPublicKeyInfo for Ed25519 has a fixed 12-byte prefix.
+          [[ "$der" == MCowBQYDK2VwAyEA* && "${#der}" == 60 ]] ||
+            { echo "::error::Expected an Ed25519 signing key"; exit 1; }
+          echo "public_key=${der:16}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly
+      - name: Resolve the same dependencies for all platforms
+        run: cargo generate-lockfile
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yams-manifests
+          path: |
+            Cargo.toml
+            Cargo.lock
+          if-no-files-found: error
+
+  cli:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: macos-aarch64
+          - runner: macos-15-intel
+            platform: macos-x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yams-manifests
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly
+      - name: Build the server, client and headless analyzer
+        run: cargo build --locked --release -p yams -p analyzer-cli --bin yam_server --bin yam_client --bin yams-probe
+      - name: Package and test the extracted binaries
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          stage=$(mktemp -d)
+          unpack=$(mktemp -d)
+          for bin in yam_server yam_client yams-probe; do
+            name="$bin-v$VERSION-$PLATFORM"
+            mkdir "$stage/$name"
+            install -m 755 "target/release/$bin" "$stage/$name/$bin"
+            if [[ "$bin" == yam_server ]]; then
+              mkdir "$stage/$name/config"
+              install -m 644 config/config.example.ini "$stage/$name/config/"
+            fi
+            COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "$stage" "$name"
+            tar -xzf "dist/$name.tar.gz" -C "$unpack"
+            test "$("$unpack/$name/$bin" --version)" = "$bin $VERSION"
+          done
+          (cd dist && shasum -a 256 *.tar.gz > "SHA256SUMS-$PLATFORM")
+
+          "$unpack/yams-probe-v$VERSION-$PLATFORM/yams-probe" doctor --demo --format json |
+            jq -e 'any(.diagnostics[]; .code == "DTS_ROLLBACK")'
+          "$unpack/yam_client-v$VERSION-$PLATFORM/yam_client" --format json pipe -i synthetic -o stats --max-frames 60 |
+            jq -e '.frames_forwarded == 60 and .sinks[0].frames_consumed == 60'
+
+          cd "$unpack/yam_server-v$VERSION-$PLATFORM"
+          ./yam_server -c config/config.example.ini --http-port 18080 \
+            --rtmp-port 0 --rtsp-port 0 --webrtc-port 0 --moq-port 0 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for _ in {1..15}; do
+            if rtmp_port=$(curl -fs --noproxy '*' --max-time 3 http://127.0.0.1:18080/rest/v1/server-info |
+              jq -er --arg version "$VERSION" 'select(.version == $version and .rtmp.enabled and .rtmp.port > 0) | .rtmp.port'); then
+              break
+            fi
+            kill -0 "$server"
+            sleep 1
+          done
+          test -n "$rtmp_port" || { echo "::error::No RTMP endpoint announced for version $VERSION"; exit 1; }
+          # Check the origin shipped in the archive, without any CLI override.
+          studio_origin=https://yams.zhuwenq.cc
+          allowed=$(curl -fsS --noproxy '*' --max-time 3 -H "Origin: $studio_origin" \
+            -D - -o /dev/null http://127.0.0.1:18080/rest/v1/server-info |
+            tr -d '\r' | awk 'tolower($1) == "access-control-allow-origin:" { print $2 }')
+          test "$allowed" = "$studio_origin"
+
+          cd "$unpack/yam_client-v$VERSION-$PLATFORM"
+          ./yam_client --format json pipe -i synthetic -o "rtmp://127.0.0.1:$rtmp_port/live/release" --max-frames 8 |
+            jq -e '.frames_forwarded == 8 and .sinks[0].kind == "rtmp-push" and .sinks[0].frames_consumed >= 8 and .sinks[0].bytes_sent > 0'
+          kill -TERM "$server"
+          wait "$server"
+          trap - EXIT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yams-packages-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS-*
+          compression-level: 0
+          if-no-files-found: error
+
+  desktop:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-aarch64
+          - runner: macos-15-intel
+            platform: macos-x86_64
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      YAMS_ANALYZER_VERSION: ${{ needs.prepare.outputs.version }}
+      YAMS_ANALYZER_UPDATE_KEY: ${{ needs.prepare.outputs.public_key }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # opusic-sys builds its bundled static library with CMake.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yams-manifests
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly
+      - name: Install native dependencies
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config cmake librsvg2-bin \
+              libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev \
+              libxcb1-dev libx11-dev desktop-file-utils
+          else
+            command -v rsvg-convert >/dev/null || brew install librsvg
+          fi
+      - name: Build and test the desktop app
+        run: |
+          flags=(--locked --release -p analyzer-gpui --bin yams-analyzer)
+          if [[ "$RUNNER_OS" == Linux ]]; then flags+=(--features linux-desktop); fi
+          cargo build "${flags[@]}"
+          cargo test "${flags[@]}" --lib
+      - name: Package Linux or preview macOS
+        if: runner.os == 'Linux' || github.event_name != 'push' || github.ref_type != 'tag'
+        run: python3 analyzer/gpui/packaging/package.py --version "$YAMS_ANALYZER_VERSION"
+      - name: Package macOS release
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        env:
+          CERTIFICATE: ${{ secrets.ANALYZER_MAC_CERTIFICATE_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.ANALYZER_MAC_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_BASE64: ${{ secrets.ANALYZER_NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.ANALYZER_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.ANALYZER_NOTARY_ISSUER }}
+        run: |
+          args=(--version "$YAMS_ANALYZER_VERSION")
+          if [[ -n "$CERTIFICATE$CERT_PASSWORD$NOTARY_KEY_BASE64$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
+            : "${CERTIFICATE:?Missing Developer ID PKCS12}" "${NOTARY_KEY_BASE64:?Missing App Store Connect P8}"
+            : "${NOTARY_KEY_ID:?Missing key ID}" "${NOTARY_ISSUER:?Missing issuer ID}"
+            umask 077
+            keychain="$RUNNER_TEMP/analyzer.keychain-db"
+            cert="$RUNNER_TEMP/analyzer.p12"
+            export NOTARY_KEY="$RUNNER_TEMP/AuthKey_$NOTARY_KEY_ID.p8"
+            trap 'security delete-keychain "$keychain" || true; rm -f "$cert" "$NOTARY_KEY"' EXIT
+            password=$(openssl rand -hex 32)
+            printf '%s' "$CERTIFICATE" | base64 -D > "$cert"
+            printf '%s' "$NOTARY_KEY_BASE64" | base64 -D > "$NOTARY_KEY"
+            security create-keychain -p "$password" "$keychain"
+            security unlock-keychain -p "$password" "$keychain"
+            security import "$cert" -P "$CERT_PASSWORD" -T /usr/bin/codesign -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
+            security list-keychains -d user -s "$keychain"
+            identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
+            args+=(--identity "${identity:?No Developer ID Application identity}" --notarize)
+            unset CERTIFICATE CERT_PASSWORD NOTARY_KEY_BASE64
+            umask 022
+          else
+            echo "::warning::No Developer ID configured. The macOS app is ad hoc signed and not notarized."
+          fi
+          python3 analyzer/gpui/packaging/package.py "${args[@]}"
+      - name: Verify installed archive
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          zip="target/analyzer-dist/yams-analyzer-v$YAMS_ANALYZER_VERSION-$PLATFORM.zip"
+          scratch=$(mktemp -d)
+          unzip -q "$zip" -d "$scratch"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            HOME="$scratch/home" XDG_DATA_HOME="$scratch/home/.local/share" "$scratch/yams-analyzer/install.sh"
+            desktop-file-validate "$scratch/home/.local/share/applications/cc.zhuwenq.yams-analyzer.desktop"
+            exe="$scratch/home/.local/bin/yams-analyzer"
+          else
+            codesign --verify --strict "$scratch/YAMS Analyzer.app"
+            exe="$scratch/YAMS Analyzer.app/Contents/MacOS/yams-analyzer"
+          fi
+          test "$("$exe" --version)" = "YAMS Analyzer $YAMS_ANALYZER_VERSION"
+          export YAMS_TEST_BINARY="$exe" YAMS_TEST_ARCHIVE="$GITHUB_WORKSPACE/$zip"
+          flags=(--locked --release -p analyzer-gpui --bin yams-analyzer)
+          if [[ "$RUNNER_OS" == Linux ]]; then flags+=(--features linux-desktop); fi
+          cargo test "${flags[@]}" release_archive_roundtrip -- --ignored
+          cd target/analyzer-dist
+          shasum -a 256 *.zip > "SHA256SUMS-desktop-$PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yams-packages-desktop-${{ matrix.platform }}
+          path: |
+            target/analyzer-dist/*.zip
+            target/analyzer-dist/SHA256SUMS-desktop-*
+          compression-level: 0
+          if-no-files-found: error
