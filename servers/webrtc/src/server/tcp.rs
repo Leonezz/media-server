@@ -11,6 +11,7 @@ use tokio::{
 };
 use tokio_util::{bytes::Bytes, codec::Framed};
 use webrtc_formats::rfc4571::Rfc4571Framed;
+use yams_diagnostics::{Diagnostic, log_failure, reason};
 
 use crate::{session::IncomingPacket, transport::TransportId};
 
@@ -57,9 +58,37 @@ async fn drive_connection(
         match time::timeout_at(deadline, framed.next()).await {
             Ok(Some(Ok(frame))) if frame.is_empty() => tokio::task::yield_now().await,
             Ok(Some(Ok(frame))) => break frame,
-            _ => return,
+            Ok(None) => return,
+            Ok(Some(Err(error))) => {
+                log_failure!(
+                    DEBUG,
+                    "webrtc.tcp.first_frame",
+                    &error,
+                    error.diagnostic_or("webrtc.tcp"),
+                    "Invalid initial TCP frame",
+                    connection_id = conn_id
+                );
+                return;
+            }
+            Err(error) => {
+                log_failure!(
+                    DEBUG,
+                    "webrtc.tcp.first_frame",
+                    &error,
+                    reason!("webrtc.tcp_timeout"),
+                    "Timed out waiting for first packet",
+                    connection_id = conn_id
+                );
+                return;
+            }
         }
         if time::Instant::now() >= deadline {
+            tracing::debug!(
+                operation = "webrtc.tcp.first_frame",
+                code = "webrtc.tcp_timeout",
+                conn_id,
+                "Only empty frames before first packet deadline"
+            );
             return;
         }
     };
@@ -96,18 +125,30 @@ async fn drive_connection(
                             break;
                         }
                     }
-                    Some(Err(_)) | None => break,
+                    Some(Err(error)) => {
+                        log_failure!(DEBUG, "webrtc.tcp.read", &error, error.diagnostic_or("webrtc.tcp"),
+                            "TCP frame read failed", connection_id = conn_id);
+                        break;
+                    }
+                    None => break,
                 }
             }
             outbound = out_rx.recv() => {
                 let Some(bytes) = outbound else { break };
                 // A timed-out send can leave a partial RFC 4571 frame on the
                 // wire. Close this connection, never retry the frame.
+                let len = bytes.len();
                 match time::timeout(write_timeout, framed.send(bytes)).await {
                     Ok(Ok(())) if !out_rx.is_closed() => {}
-                    Ok(_) => break,
-                    Err(_) => {
-                        tracing::debug!(conn_id, %peer_addr, "ICE-TCP write timed out");
+                    Ok(Ok(())) => break,
+                    Ok(Err(error)) => {
+                        log_failure!(DEBUG, "webrtc.tcp.write", &error, error.diagnostic_or("webrtc.tcp"),
+                            "TCP frame write failed", connection_id = conn_id, bytes = len);
+                        break;
+                    }
+                    Err(error) => {
+                        log_failure!(DEBUG, "webrtc.tcp.write", &error, reason!("transport_write_timeout"),
+                            "TCP frame write timed out", connection_id = conn_id, bytes = len);
                         break;
                     }
                 }
@@ -118,7 +159,8 @@ async fn drive_connection(
     // Release the socket even if the dispatcher is busy processing another peer.
     drop(framed);
     drop(out_rx);
-    let _ = mux_tx.send(TcpMuxEvent::Closed(conn_id)).await;
+    // Dispatcher shutdown discards all routes, so no acknowledgement is then needed.
+    drop(mux_tx.send(TcpMuxEvent::Closed(conn_id)).await);
 }
 
 #[cfg(test)]

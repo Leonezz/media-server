@@ -22,6 +22,7 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use crate::{
     cert::ServerCertificate,
@@ -135,7 +136,14 @@ impl WebRtcServer {
                 Ok(bound) => bound,
                 Err(e) if policy == IceTcp::Required => return Err(e.into()),
                 Err(e) => {
-                    tracing::warn!(error=%e,"ICE-TCP unavailable");
+                    log_failure!(
+                        WARN,
+                        "webrtc.tcp.bind",
+                        &e,
+                        e.diagnostic_or("webrtc.tcp"),
+                        "Optional ICE-TCP unavailable",
+                        port = udp_port
+                    );
                     (None, None, None)
                 }
             },
@@ -225,6 +233,8 @@ impl WebRtcServer {
             next_conn_id = next_conn_id.wrapping_add(1).max(1);
             id
         };
+        let mut read_failures_v4 = FailureCount::default();
+        let mut read_failures_v6 = FailureCount::default();
         let mut recv_buf_v4 = vec![0u8; 65536];
         let mut recv_buf_v6 = if udp_sockets.v6.is_some() {
             vec![0u8; 65536]
@@ -258,7 +268,10 @@ impl WebRtcServer {
                             );
                         }
                         Err(err) => {
-                            tracing::warn!("WebRtcServer UDPv4 recv_from error: {}", err);
+                            if let Some(count) = read_failures_v4.record() {
+                                log_failure!(WARN, "webrtc.udp.receive", &err, err.diagnostic_or("webrtc.udp"),
+                                    "UDP receive failed", ipv6 = false, count = count);
+                            }
                         }
                     }
                 }
@@ -277,7 +290,10 @@ impl WebRtcServer {
                             );
                         }
                         Err(err) => {
-                            tracing::warn!("WebRtcServer UDPv6 recv_from error: {}", err);
+                            if let Some(count) = read_failures_v6.record() {
+                                log_failure!(WARN, "webrtc.udp.receive", &err, err.diagnostic_or("webrtc.udp"),
+                                    "UDP receive failed", ipv6 = true, count = count);
+                            }
                         }
                     }
                 }
