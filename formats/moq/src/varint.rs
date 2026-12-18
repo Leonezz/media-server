@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::bytes::{Buf, Bytes};
 pub use wire_codec::QUIC_VARINT_MAX;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, FieldSpec, StructSchema, WireCodecError, WireDecode,
-    WireEncode, WireFrame, WireInspect, WireSchema, quic_varint_len,
+    ByteCursor, ByteReader, ByteWriter, FieldSpec, StructSchema, WireDecode, WireEncode, WireFrame,
+    WireInspect, WireSchema, quic_varint_len,
 };
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
@@ -153,10 +153,9 @@ pub fn read_varint_u64_cursor<C: ByteCursor>(
     field: FieldSpec,
     ctx: &'static str,
 ) -> MoqFormatResult<u64> {
-    cursor.quic_varint(field).map_err(|e| match e {
-        WireCodecError::UnexpectedEof { .. } => MoqFormatError::UnexpectedEof(ctx),
-        other => MoqFormatError::Wire(other),
-    })
+    cursor
+        .quic_varint(field)
+        .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
 /// Read a `vi64` length-prefixed [`Bytes`] from `cursor`.
@@ -169,7 +168,7 @@ pub fn read_varint_bytes_cursor<C: ByteCursor>(
     let len = read_varint_u64_cursor(cursor, len_field, ctx)? as usize;
     cursor
         .bytes(bytes_field, len)
-        .map_err(|_| MoqFormatError::UnexpectedEof(ctx))
+        .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
 /// Read a `vi64` length-prefixed UTF-8 string from `cursor`.
@@ -182,7 +181,7 @@ pub fn read_varint_string_cursor<C: ByteCursor>(
     let raw = read_varint_bytes_cursor(cursor, len_field, bytes_field, field_name)?;
     String::from_utf8(raw.to_vec()).map_err(|source| MoqFormatError::InvalidUtf8 {
         field: field_name,
-        source,
+        source: source.utf8_error(),
     })
 }
 
@@ -192,10 +191,9 @@ pub fn read_varint_u64<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
     ctx: &'static str,
 ) -> MoqFormatResult<u64> {
-    reader.read_quic_varint().map_err(|e| match e {
-        WireCodecError::UnexpectedEof { .. } => MoqFormatError::UnexpectedEof(ctx),
-        other => MoqFormatError::Wire(other),
-    })
+    reader
+        .read_quic_varint()
+        .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
 /// Write a `vi64` length-prefixed byte slice.
@@ -214,7 +212,7 @@ pub fn read_varint_bytes<B: Buf + Clone>(
     let len = read_varint_u64(reader, ctx)? as usize;
     reader
         .read_bytes(len)
-        .map_err(|_| MoqFormatError::UnexpectedEof(ctx))
+        .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
 /// Write a `vi64` length-prefixed UTF-8 string.
@@ -229,7 +227,10 @@ pub fn read_varint_string<B: Buf + Clone>(
     field: &'static str,
 ) -> MoqFormatResult<String> {
     let raw = read_varint_bytes(reader, field)?;
-    String::from_utf8(raw.to_vec()).map_err(|source| MoqFormatError::InvalidUtf8 { field, source })
+    String::from_utf8(raw.to_vec()).map_err(|source| MoqFormatError::InvalidUtf8 {
+        field,
+        source: source.utf8_error(),
+    })
 }
 
 #[inline]

@@ -215,7 +215,7 @@ impl WireInspect for UniStreamHeader {
             } else {
                 let p = cursor
                     .u8(f.publisher_priority)
-                    .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_header.priority"))?;
+                    .map_err(|e| MoqFormatError::wire_field("subgroup_header.priority", e))?;
                 Some(PublisherPriority(p))
             };
             return Ok(Self::Subgroup(SubgroupHeader {
@@ -455,12 +455,7 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
                     let mut prop_reader = ByteReader::new(bytes);
                     LocProperty::decode_object_properties_body(&mut prop_reader)
                 })
-                .map_err(|e| match e {
-                    MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
-                        MoqFormatError::UnexpectedEof("subgroup_object.properties")
-                    }
-                    other => other,
-                })?
+                .map_err(|e| e.at_field("subgroup_object.properties"))?
         } else {
             Vec::new()
         };
@@ -478,7 +473,7 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
         } else {
             let data = cursor
                 .bytes(f.payload, payload_len)
-                .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_object.payload"))?;
+                .map_err(|e| MoqFormatError::wire_field("subgroup_object.payload", e))?;
             (ObjectStatus::Normal, data)
         };
         Ok(Self {
@@ -567,7 +562,7 @@ impl WireInspect for FetchObjectRecord {
         let publisher_priority = PublisherPriority(
             cursor
                 .u8(f.publisher_priority)
-                .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.priority"))?,
+                .map_err(|e| MoqFormatError::wire_field("fetch_object.priority", e))?,
         );
         let prop_len = checked_object_len(
             0,
@@ -579,12 +574,7 @@ impl WireInspect for FetchObjectRecord {
                 let mut prop_reader = ByteReader::new(bytes);
                 LocProperty::decode_object_properties_body(&mut prop_reader)
             })
-            .map_err(|e| match e {
-                MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
-                    MoqFormatError::UnexpectedEof("fetch_object.properties")
-                }
-                other => other,
-            })?;
+            .map_err(|e| e.at_field("fetch_object.properties"))?;
 
         let payload_len = checked_object_len(
             0,
@@ -600,7 +590,7 @@ impl WireInspect for FetchObjectRecord {
         } else {
             let data = cursor
                 .bytes(f.payload, payload_len)
-                .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.payload"))?;
+                .map_err(|e| MoqFormatError::wire_field("fetch_object.payload", e))?;
             (ObjectStatus::Normal, data)
         };
 
@@ -745,7 +735,7 @@ impl WireInspect for ObjectDatagram {
         } else {
             let p = cursor
                 .u8(f.publisher_priority)
-                .map_err(|_| MoqFormatError::UnexpectedEof("datagram.priority"))?;
+                .map_err(|e| MoqFormatError::wire_field("datagram.priority", e))?;
             Some(PublisherPriority(p))
         };
         let properties = if (flags & Self::BIT_PROPERTIES) != 0 {
@@ -757,12 +747,7 @@ impl WireInspect for ObjectDatagram {
                     let mut prop_reader = ByteReader::new(bytes);
                     LocProperty::decode_object_properties_body(&mut prop_reader)
                 })
-                .map_err(|e| match e {
-                    MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
-                        MoqFormatError::UnexpectedEof("datagram.properties")
-                    }
-                    other => other,
-                })?
+                .map_err(|e| e.at_field("datagram.properties"))?
         } else {
             Vec::new()
         };

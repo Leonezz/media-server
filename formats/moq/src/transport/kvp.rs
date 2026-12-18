@@ -132,8 +132,8 @@ fn decode_single_delta_kvp<B: Buf + Clone>(
     ctx: &'static str,
 ) -> MoqFormatResult<RawKeyValuePair> {
     let delta = read_varint_u64(reader, ctx).map_err(|e| match e {
-        MoqFormatError::UnexpectedEof(_) => {
-            MoqFormatError::KeyValueFormatting(format!("truncated delta key in {ctx}"))
+        MoqFormatError::UnexpectedEof { field, source } => {
+            MoqFormatError::TruncatedDeltaKey { field, source }
         }
         other => other,
     })?;
@@ -223,7 +223,7 @@ pub fn decode_length_prefixed_kvps<B: Buf + Clone>(
     let len = read_varint_u64(reader, ctx)? as usize;
     let mut sub = reader
         .split_sub_reader(len)
-        .map_err(|_| MoqFormatError::UnexpectedEof(ctx))?;
+        .map_err(|e| MoqFormatError::wire_field(ctx, e))?;
     decode_single_stream_kvps(&mut sub, ctx)
 }
 

@@ -41,11 +41,17 @@ fn raw_extraction_and_frame_decoder_agree_on_partial_headers_and_payloads() {
 fn malformed_bounded_payloads_keep_stream_and_field_context() {
     assert!(matches!(
         ControlStreamMessage::decode_exact(Bytes::from_static(&[0x15, 0, 2, 5])),
-        Err(MoqFormatError::UnexpectedEof("control.message_payload"))
+        Err(MoqFormatError::UnexpectedEof {
+            field: "control.message_payload",
+            ..
+        })
     ));
     assert!(matches!(
         RequestStreamMessage::decode_exact(Bytes::from_static(&[0x16, 0, 0])),
-        Err(MoqFormatError::UnexpectedEof("fetch.request_id"))
+        Err(MoqFormatError::UnexpectedEof {
+            field: "fetch.request_id",
+            ..
+        })
     ));
     assert!(matches!(
         RequestStreamMessage::decode_exact(Bytes::from_static(&[0x1e,0,2,0,2])),

@@ -298,7 +298,7 @@ impl LocProperty {
                 let s = String::from_utf8(b.to_vec()).map_err(|source| {
                     MoqFormatError::InvalidUtf8 {
                         field: "loc.codec_string",
-                        source,
+                        source: source.utf8_error(),
                     }
                 })?;
                 Ok(Self::CodecString(WebCodecsCodec::from_str(&s).unwrap()))

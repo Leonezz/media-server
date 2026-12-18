@@ -227,12 +227,7 @@ impl WireInspect for H3Frame {
                     payload: payload.remaining_bytes(f.frame_payload),
                 }),
             })
-            .map_err(|e| match e {
-                MoqFormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. }) => {
-                    MoqFormatError::UnexpectedEof("h3.frame_payload")
-                }
-                other => other,
-            })
+            .map_err(|e| e.at_field("h3.frame_payload"))
     }
 }
 

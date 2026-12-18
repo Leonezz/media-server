@@ -16,7 +16,7 @@ use moq_formats::{
     },
 };
 use wire_codec::{ByteWriter, WireDecode, WireEncode, WireEncodeWith};
-use yams_diagnostics::{ContextFrame, ResultExt, frame, reason};
+use yams_diagnostics::{ContextFrame, Diagnostic, ResultExt, frame};
 
 use super::{
     ActiveOutboundSubgroup, InboundTrack, InboundUniState, MoqtSessionEngine, MoqtSessionEvent,
@@ -29,13 +29,7 @@ fn object_failure(
     obj: &PackagedMoqObject,
     error: &MoqFormatError,
 ) -> ContextFrame {
-    let reason = match error {
-        MoqFormatError::VarIntOverflow(value) => reason!("moq.varint_overflow", value = *value),
-        MoqFormatError::InvalidLocProperty { property_id, .. } => {
-            reason!("moq.invalid_property", property_id = *property_id)
-        }
-        _ => reason!("moq.object_encoding"),
-    };
+    let reason = error.diagnostic_or("moq.object_encoding");
     frame!(
         operation,
         alias = alias.0,

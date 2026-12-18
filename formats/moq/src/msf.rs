@@ -276,10 +276,7 @@ impl MsfCatalogDocument {
         } else {
             let snap: MsfCatalog = serde_json::from_value(raw_val)?;
             if snap.version != MSF_CATALOG_VERSION {
-                return Err(MoqFormatError::InvalidCatalogSemantics(format!(
-                    "unsupported MSF catalog version {}",
-                    snap.version
-                )));
+                return Err(MoqFormatError::CatalogVersion(snap.version));
             }
             Ok(Self::Snapshot(snap))
         }
@@ -297,19 +294,17 @@ impl MsfCatalog {
     /// Deterministically apply an [`MsfCatalogDelta`] to this snapshot in place.
     pub fn apply_delta(&mut self, delta: &MsfCatalogDelta) -> MoqFormatResult<()> {
         if !delta.delta_update {
-            return Err(MoqFormatError::InvalidCatalogSemantics(
-                "deltaUpdate flag must be true".to_owned(),
-            ));
+            return Err(MoqFormatError::NotDelta);
         }
-        for rem in &delta.remove_tracks {
+        for (index, rem) in delta.remove_tracks.iter().enumerate() {
             let before = self.tracks.len();
             self.tracks
                 .retain(|t| !(t.name == rem.name && t.namespace == rem.namespace));
             if self.tracks.len() == before {
-                return Err(MoqFormatError::InvalidCatalogSemantics(format!(
-                    "cannot remove non-existent track '{}'",
-                    rem.name
-                )));
+                return Err(MoqFormatError::MissingTrack {
+                    action: "remove",
+                    index,
+                });
             }
         }
         for add in &delta.add_tracks {
@@ -323,16 +318,14 @@ impl MsfCatalog {
                 self.tracks.push(add.clone());
             }
         }
-        for cl in &delta.clone_tracks {
+        for (index, cl) in delta.clone_tracks.iter().enumerate() {
             let parent = self
                 .tracks
                 .iter()
                 .find(|t| t.name == cl.parent_name)
-                .ok_or_else(|| {
-                    MoqFormatError::InvalidCatalogSemantics(format!(
-                        "cloneTracks parent '{}' not found",
-                        cl.parent_name
-                    ))
+                .ok_or(MoqFormatError::MissingTrack {
+                    action: "clone",
+                    index,
                 })?
                 .clone();
             let mut derived = parent;
