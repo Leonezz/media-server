@@ -152,7 +152,7 @@ impl StreamSource {
     }
 
     pub async fn run(&mut self) -> StreamCenterResult<()> {
-        tracing::info!("stream is running, stream id: {:?}", self.identifier);
+        tracing::info!(operation = "stream.source", publication_id = %self.timeline.snapshot.publication_id, "Stream source started");
         loop {
             let deadline = self
                 .mix_queue

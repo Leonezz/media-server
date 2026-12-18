@@ -61,14 +61,14 @@ pub type WebRtcServerResult<T> = Result<T, WebRtcServerError>;
 pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
     match err {
         StreamCenterError::Closed | StreamCenterError::Busy => WebRtcSignalingError::Unavailable,
-        StreamCenterError::DuplicateStream(id) => {
-            WebRtcSignalingError::Conflict(format!("stream is already publishing: {id}"))
+        StreamCenterError::DuplicateStream(_) => {
+            WebRtcSignalingError::Conflict("stream is already publishing".into())
         }
-        StreamCenterError::StreamNotFound(id) => {
-            WebRtcSignalingError::NotFound(format!("stream not found: {id}"))
+        StreamCenterError::StreamNotFound(_) => {
+            WebRtcSignalingError::NotFound("stream not found".into())
         }
-        StreamCenterError::SubscriberNotFound(id) => {
-            WebRtcSignalingError::NotFound(format!("subscriber not found: {id}"))
+        StreamCenterError::SubscriberNotFound(_) => {
+            WebRtcSignalingError::NotFound("subscriber not found".into())
         }
         StreamCenterError::PublicationChanged
         | StreamCenterError::NegotiationStale

@@ -66,6 +66,22 @@ fn stream_id() -> StreamIdentifier {
     StreamIdentifier::new("live".into(), "test".into()).unwrap()
 }
 
+#[test]
+fn signaling_status_does_not_echo_a_stream_key() {
+    use crate::errors::signaling_error;
+    use stream_center::errors::StreamCenterError;
+
+    let id = StreamIdentifier::new("live".into(), "PRIVATE".into()).unwrap();
+    assert!(matches!(
+        signaling_error(StreamCenterError::DuplicateStream(id.clone())),
+        WebRtcSignalingError::Conflict(text) if !text.contains("PRIVATE")
+    ));
+    assert!(matches!(
+        signaling_error(StreamCenterError::StreamNotFound(id)),
+        WebRtcSignalingError::NotFound(text) if !text.contains("PRIVATE")
+    ));
+}
+
 async fn build_test_session(
     center: &StreamCenterHandle,
     t0: Instant,

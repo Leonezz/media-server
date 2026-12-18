@@ -386,6 +386,79 @@ fn local_publish(center: &mut StreamCenter, id: &StreamIdentifier) -> Publicatio
     rx.try_recv().unwrap().unwrap()
 }
 
+#[tokio::test]
+async fn stream_errors_and_start_event_only_expose_the_publication_id() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut center = StreamCenter::new();
+    let id = source_id("PRIVATE");
+    let publisher = local_publish(&mut center, &id);
+    for error in [
+        StreamCenterError::DuplicateStream(id.clone()),
+        StreamCenterError::StreamNotFound(id),
+        StreamCenterError::InvalidLayer("PRIVATE".into()),
+    ] {
+        assert!(!format!("{error} {error:?}").contains("PRIVATE"));
+    }
+    center.shutdown().await.unwrap();
+    let output = logs.contents();
+    assert!(output.contains(&publisher.id().to_string()), "{output}");
+    assert!(!output.contains("PRIVATE"));
+}
+
+#[test]
+fn mix_queue_reports_the_exhausted_budget_and_preserves_the_prefix() {
+    use crate::mix_queue::MixQueue;
+
+    let now = std::time::Instant::now();
+    let mut queue = MixQueue::new(1, 1);
+    let frame = make_vframe(1, true, "PRIVATE");
+    let retained = frame.retained_bytes();
+    queue.push(frame.clone(), now).unwrap();
+    let err = queue.push(frame.clone(), now).unwrap_err();
+    assert_eq!(err.reason().code(), "stream.mix_frames");
+    assert!(
+        matches!(err, StreamCenterError::MixQueueFull { frames: 1, frame_limit: 1, bytes, incoming, .. } if bytes == retained && incoming == retained)
+    );
+    assert_eq!(queue.flush().len(), 1);
+
+    let mut queue = MixQueue::new(4, 1);
+    let mut big = frame;
+    if let MediaFrame::Video { payload, .. } = &mut big {
+        *payload = VideoFrameUnit::Vp8 {
+            frame: Bytes::from(vec![0; 16 * 1024 * 1024]),
+        };
+    }
+    let retained = big.retained_bytes();
+    queue.push(big.clone(), now).unwrap();
+    let err = queue.push(big, now).unwrap_err();
+    assert_eq!(err.reason().code(), "stream.mix_bytes");
+    assert!(
+        matches!(err, StreamCenterError::MixQueueFull { frames: 1, frame_limit: 4, bytes, incoming, byte_limit, .. } if bytes == retained && incoming == retained && byte_limit == 32 * 1024 * 1024)
+    );
+    assert_eq!(queue.flush().len(), 1);
+}
+
+#[test]
+fn delivery_causes_have_distinct_stable_reasons() {
+    use media_core::delivery::DeliveryError::*;
+    for (cause, code) in [
+        (FrameTooLarge, "stream.frame_too_large"),
+        (Overloaded, "stream.overloaded"),
+        (RecoveryTimeout, "stream.recovery_timeout"),
+    ] {
+        let err = StreamCenterError::from(cause);
+        assert_eq!(err.reason().code(), code);
+        assert_eq!(yams_diagnostics::find_source(&err), Some(&cause));
+    }
+}
+
 fn local_subscribe(
     center: &mut StreamCenter,
     id: &StreamIdentifier,

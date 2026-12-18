@@ -110,12 +110,17 @@ impl MixQueue {
 
     pub fn push(&mut self, frame: MediaFrame, now: Instant) -> Result<(), StreamCenterError> {
         debug_assert!(!frame.is_sequence_header() && (frame.is_audio() || frame.is_video()));
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
         let bytes = frame.retained_bytes();
-        if self.len() >= self.capacity || self.bytes + bytes > 32 * 1024 * 1024 {
-            return Err(StreamCenterError::MixQueueFull(
-                frame.get_codec_name().to_owned(),
-                self.capacity,
-            ));
+        if self.len() >= self.capacity || bytes > MAX_BYTES.saturating_sub(self.bytes) {
+            return Err(StreamCenterError::MixQueueFull {
+                codec: frame.get_codec_name(),
+                frames: self.len(),
+                frame_limit: self.capacity,
+                bytes: self.bytes,
+                incoming: bytes,
+                byte_limit: MAX_BYTES,
+            });
         }
         self.bytes += bytes;
         let dts = frame.get_decode_timestamp_ns();
