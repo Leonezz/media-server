@@ -179,9 +179,18 @@ fn malformed_restart_fragment_never_returns_remote_credentials_or_candidate() {
         .unwrap_err();
     assert!(matches!(
         error,
-        crate::errors::WebRtcClientError::InvalidIceRestartFragment
+        crate::errors::WebRtcClientError::InvalidIceRestartFragment(_)
     ));
-    assert!(!format!("{error:?} {error}").contains(marker));
+    assert!(matches!(
+        yams_diagnostics::find_source::<sdp_formats::errors::SDPError>(&error),
+        Some(sdp_formats::errors::SDPError::InvalidAttributeExtension(
+            "candidate"
+        ))
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "sdp.invalid_extension");
+    assert_eq!(report.frames()[0].operation(), "ice.restart_response");
+    assert!(!format!("{error:?} {error} {report}").contains(marker));
     assert_eq!(cli_engine.negotiated().remote_pwd, old_pwd);
 }
 

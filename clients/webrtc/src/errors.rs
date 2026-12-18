@@ -31,9 +31,11 @@ pub enum WebRtcClientError {
     #[error("webrtc proto error: {0}")]
     Proto(#[from] webrtc_proto::errors::WebRtcProtoError),
 
+    #[context]
     #[error("invalid remote session description")]
     InvalidRemoteSdp,
 
+    #[context]
     #[error("invalid ICE restart response fragment")]
     InvalidIceRestartFragment,
 
@@ -74,8 +76,8 @@ impl Diagnostic for WebRtcClientError {
             Self::Url(_) => reason!("webrtc.url"),
             Self::Json(_) => reason!("webrtc.json"),
             Self::Proto(error) => error.diagnostic_or("webrtc.transport"),
-            Self::InvalidRemoteSdp => reason!("webrtc.invalid_sdp"),
-            Self::InvalidIceRestartFragment => reason!("webrtc.invalid_restart"),
+            Self::InvalidRemoteSdp(_) => reason!("webrtc.invalid_sdp"),
+            Self::InvalidIceRestartFragment(_) => reason!("webrtc.invalid_restart"),
             Self::RtpFormat(_) => reason!("webrtc.rtp_format"),
             Self::RtpSession(_) => reason!("webrtc.rtp_session"),
             Self::RtpAdapter(_) => reason!("webrtc.rtp_adapter"),

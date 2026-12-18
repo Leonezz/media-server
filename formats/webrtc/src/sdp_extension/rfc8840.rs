@@ -4,12 +4,14 @@ use std::{fmt, str::FromStr};
 
 use iana_formats::media_types::MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
 
+use sdp_formats::errors::SDPError;
+
 use crate::sdp_extension::rfc8445::Candidate;
 
 /// IANA MIME type for Trickle ICE SDP fragments (`application/trickle-ice-sdpfrag`, RFC 8840 §9).
 pub const TRICKLE_ICE_SDPFRAG_MIME: &str = MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct TrickleIceSdpFrag {
     pub ice_ufrag: Option<String>,
     pub ice_pwd: Option<String>,
@@ -18,8 +20,17 @@ pub struct TrickleIceSdpFrag {
     pub end_of_candidates: bool,
 }
 
+impl fmt::Debug for TrickleIceSdpFrag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrickleIceSdpFrag")
+            .field("candidate_count", &self.candidates.len())
+            .field("end_of_candidates", &self.end_of_candidates)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TrickleIceSdpFrag {
-    pub fn parse(input: &str) -> Result<Self, String> {
+    pub fn parse(input: &str) -> Result<Self, SDPError> {
         let mut frag = Self::default();
         for raw_line in input.lines() {
             let line = raw_line.trim();
@@ -34,7 +45,7 @@ impl TrickleIceSdpFrag {
             } else if let Some(val) = attr.strip_prefix("ice-ufrag:") {
                 let v = val.trim();
                 if v.is_empty() {
-                    return Err("empty a=ice-ufrag in sdpfrag".to_owned());
+                    return Err(SDPError::MissingAttributeValue("ice-ufrag"));
                 }
                 if frag.ice_ufrag.is_none() {
                     frag.ice_ufrag = Some(v.to_owned());
@@ -42,7 +53,7 @@ impl TrickleIceSdpFrag {
             } else if let Some(val) = attr.strip_prefix("ice-pwd:") {
                 let v = val.trim();
                 if v.is_empty() {
-                    return Err("empty a=ice-pwd in sdpfrag".to_owned());
+                    return Err(SDPError::MissingAttributeValue("ice-pwd"));
                 }
                 if frag.ice_pwd.is_none() {
                     frag.ice_pwd = Some(v.to_owned());
@@ -84,7 +95,7 @@ impl TrickleIceSdpFrag {
 }
 
 impl FromStr for TrickleIceSdpFrag {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
     }
@@ -117,6 +128,12 @@ a=end-of-candidates\r\n";
         assert_eq!(parsed.mid.as_deref(), Some("0"));
         assert_eq!(parsed.candidates.len(), 1);
         assert!(parsed.end_of_candidates);
+        let debug = format!("{parsed:?}");
+        assert!(
+            !debug.contains("newPassword")
+                && !debug.contains("newUfrag")
+                && !debug.contains("192.168.")
+        );
 
         let built = TrickleIceSdpFrag {
             ice_ufrag: Some("srvUfrag".into()),

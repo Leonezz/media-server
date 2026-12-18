@@ -38,7 +38,7 @@ use webrtc_proto::{
     transport::TransportId,
 };
 use wire_codec::WireEncode;
-use yams_diagnostics::{Diagnostic, FailureCount, log_failure, reason};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
 use crate::errors::{WebRtcClientError, WebRtcClientResult};
 
@@ -266,8 +266,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         now: Instant,
         sdpfrag_body: &str,
     ) -> WebRtcClientResult<()> {
-        let frag = TrickleIceSdpFrag::parse(sdpfrag_body)
-            .map_err(|_| WebRtcClientError::InvalidIceRestartFragment)?;
+        let frag = TrickleIceSdpFrag::parse(sdpfrag_body).ctx(
+            WebRtcClientError::InvalidIceRestartFragment,
+            |e| {
+                frame!("ice.restart_response", bytes = sdpfrag_body.len())
+                    .with_reason(e.diagnostic())
+            },
+        )?;
         let new_rem_ufrag = frag.ice_ufrag.ok_or_else(|| {
             WebRtcClientError::Protocol("ICE restart response missing a=ice-ufrag".into())
         })?;

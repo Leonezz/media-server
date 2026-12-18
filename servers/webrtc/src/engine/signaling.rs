@@ -29,7 +29,9 @@ impl WebRtcPeerEngine {
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
         let normalized_if_match = normalize_etag(if_match);
         let frag = TrickleIceSdpFrag::parse(body)
-            .map_err(|_| WebRtcSignalingError::BadRequest("invalid trickle ICE".into()))?;
+            .ctx(WebRtcSignalingError::InvalidDescription, |e| {
+                frame!("ice.trickle", bytes = body.len()).with_reason(e.diagnostic())
+            })?;
 
         let cur_rem_ufrag = self.negotiated.remote_ufrag.as_str();
         let cur_rem_pwd = self.negotiated.remote_pwd.as_str();

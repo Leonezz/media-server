@@ -27,7 +27,7 @@ use webrtc_proto::{
     },
     transport::WriteError,
 };
-use yams_diagnostics::{Diagnostic, log_failure, reason};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
     WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
@@ -199,8 +199,13 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                     "whep-answer"
                 };
                 self.emit_sdp_tap(kind, TapDir::Rx, &remote_sdp);
-                apply_client_offer_answer(&mut offer, &remote_sdp)
-                    .map_err(|_| WebRtcClientError::InvalidRemoteSdp)?;
+                apply_client_offer_answer(&mut offer, &remote_sdp).ctx(
+                    WebRtcClientError::InvalidRemoteSdp,
+                    |e| {
+                        frame!("webrtc.answer", kind, bytes = body.len())
+                            .with_reason(e.diagnostic())
+                    },
+                )?;
                 offer
             } else {
                 self.emit_sdp_tap("whep-server-offer", TapDir::Rx, &remote_sdp);
@@ -213,7 +218,9 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                     want_video: self.config.want_video,
                     want_audio: self.config.want_audio,
                 })
-                .map_err(|_| WebRtcClientError::InvalidRemoteSdp)?;
+                .ctx(WebRtcClientError::InvalidRemoteSdp, |e| {
+                    frame!("webrtc.server_offer", bytes = body.len()).with_reason(e.diagnostic())
+                })?;
                 ice.set_role(if answer.remote_ice_lite {
                     IceRole::Controlling
                 } else {

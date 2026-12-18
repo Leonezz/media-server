@@ -9,6 +9,9 @@ use std::{
 
 use futures::{StreamExt, stream};
 use tokio::time::{Instant, timeout_at};
+use yams_diagnostics::{
+    Diagnostic, FailureCount, ResultExt, frame, log_failure, reason, with_context,
+};
 
 use crate::{
     ice::ResolvedIceServer,
@@ -32,6 +35,58 @@ pub async fn resolve_ice_servers(
     .await
 }
 
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+enum ResolveError {
+    #[error("invalid ICE server endpoint")]
+    InvalidEndpoint,
+    #[error("ICE lookup budget exhausted")]
+    BudgetExhausted,
+    #[context(from = tokio::time::error::Elapsed)]
+    #[error("ICE name resolution timed out")]
+    Timeout,
+    #[context]
+    #[error("ICE name resolution failed")]
+    Lookup,
+    #[error("no addresses for ICE server")]
+    Empty,
+}
+
+impl ResolveError {
+    fn reason(&self) -> yams_diagnostics::Reason {
+        match self {
+            Self::InvalidEndpoint => reason!("ice.invalid_endpoint"),
+            Self::BudgetExhausted => reason!("ice.dns_budget"),
+            Self::Timeout(_) => reason!("ice.dns_timeout"),
+            Self::Lookup(_) => reason!("ice.dns_lookup"),
+            Self::Empty => reason!("ice.dns_empty"),
+        }
+    }
+}
+
+async fn resolve_one(
+    server: &IceServerConfig,
+    deadline: Instant,
+    lookup: &impl AsyncFn(&str, u16) -> io::Result<Vec<SocketAddr>>,
+) -> Result<Vec<SocketAddr>, ResolveError> {
+    let (host, port) = server.host_port().ok_or(ResolveError::InvalidEndpoint)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if Instant::now() >= deadline {
+        return Err(ResolveError::BudgetExhausted);
+    }
+    let addresses = timeout_at(deadline, lookup(host, port))
+        .await?
+        .ctx(ResolveError::Lookup, |e| {
+            frame!("ice.dns").with_reason(e.diagnostic())
+        })?;
+    if addresses.is_empty() {
+        return Err(ResolveError::Empty);
+    }
+    Ok(addresses)
+}
+
 async fn resolve_with(
     mode: IceMode,
     servers: &[IceServerConfig],
@@ -47,29 +102,33 @@ async fn resolve_with(
     let mut endpoints = Vec::new();
     let lookup = &lookup;
     let mut results = stream::iter(0..servers.len())
-        .map(|index| async move {
-            let server = &servers[index];
-            let addresses = match server.host_port() {
-                Some((host, port)) => match host.parse::<IpAddr>() {
-                    Ok(ip) => vec![SocketAddr::new(ip, port)],
-                    Err(_) if Instant::now() < deadline => timeout_at(deadline, lookup(host, port))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                },
-                None => Vec::new(),
-            };
-            (index, addresses)
-        })
+        .map(|index| async move { (index, resolve_one(&servers[index], deadline, lookup).await) })
         .buffer_unordered(MAX_LOOKUPS)
         .collect::<Vec<_>>()
         .await;
     // A slow first name must not hold up later jobs. Restore input order before deduplication.
     results.sort_unstable_by_key(|(index, _)| *index);
-    for (index, addresses) in results {
+    let mut failures = FailureCount::default();
+    for (index, result) in results {
         let server = &servers[index];
+        let addresses = match result {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                if let Some(count) = failures.record() {
+                    log_failure!(
+                        DEBUG,
+                        "ice.resolve",
+                        &error,
+                        error.reason(),
+                        "Skipping unavailable ICE server",
+                        endpoint_index = index,
+                        turn = server.is_turn(),
+                        count = count
+                    );
+                }
+                continue;
+            }
+        };
         for addr in addresses {
             // The TURN engine demultiplexes by server address. A single UDP allocation
             // has one credential pair. Preserve configured precedence over later Link values.
@@ -196,6 +255,61 @@ mod tests {
         .unwrap();
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].addr, "127.0.0.1:3478".parse().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookup_failures_are_sampled_without_server_names_or_credentials() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default, Clone)]
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writer = Writer::default();
+        let output = writer.0.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let servers = [
+            IceServerConfig::turn("turn:PRIVATE_NAME", "PRIVATE_USER", "PRIVATE_KEY"),
+            IceServerConfig::stun("stun:slow.test"),
+            IceServerConfig::stun("stun:filtered.test"),
+            IceServerConfig::stun("stun:empty.test"),
+            IceServerConfig::stun("stun:127.0.0.1"),
+        ];
+        let resolved = resolve_with(IceMode::Full, &servers, async |host, _| match host {
+            "slow.test" => std::future::pending().await,
+            "empty.test" => Ok(Vec::new()),
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, "PRIVATE_DNS_ERROR")),
+        })
+        .await;
+        assert_eq!(resolved.len(), 1);
+        let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("ice.resolve").count(), 3, "{logged}");
+        for fact in [
+            "io.not_found",
+            "ice.dns_timeout",
+            "ice.dns_empty",
+            "count=4",
+            "turn=true",
+        ] {
+            assert!(logged.contains(fact), "{logged}");
+        }
+        assert!(!logged.contains("PRIVATE_"));
     }
 
     #[tokio::test]

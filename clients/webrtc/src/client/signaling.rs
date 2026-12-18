@@ -141,8 +141,24 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 self.tap.clone(),
             )
             .await?;
-        let _ = conn.collect_body(MAX_SIGNALING_BODY_BYTES).await;
+        // Only the Link headers are used for discovery. A failed drain cannot
+        // invalidate a complete set of headers or prevent the subsequent POST.
+        if let Err(error) = conn.collect_body(MAX_SIGNALING_BODY_BYTES).await {
+            log_failure!(
+                DEBUG,
+                "ice.options_body",
+                &error,
+                error.reason(),
+                "ICE discovery response body was not drained",
+                status = head.status
+            );
+        }
         if !(200..300).contains(&head.status) {
+            tracing::debug!(
+                operation = "ice.options",
+                status = head.status,
+                "ICE discovery unavailable, proceeding without OPTIONS links"
+            );
             return Ok(Vec::new());
         }
         Ok(IceServerConfig::parse_from_link_headers(
