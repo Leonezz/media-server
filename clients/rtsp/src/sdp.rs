@@ -10,6 +10,7 @@ use sdp_formats::{
     session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use url::Url;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     errors::{RtspClientError, RtspClientResult},
@@ -80,12 +81,16 @@ pub fn parse_describe_presentation(
     sdp_text: &str,
     base_url: &Url,
 ) -> RtspClientResult<RtspPresentationPlan> {
-    let sdp: Sdp = sdp_text.parse().map_err(|_| RtspClientError::InvalidSdp)?;
+    let sdp = sdp_text
+        .parse::<Sdp>()
+        .ctx(RtspClientError::ParseSdp, |error| {
+            frame!("rtsp.parse_describe", bytes = sdp_text.len()).with_reason(error.diagnostic())
+        })?;
     let session_control = extract_session_control(&sdp);
     let aggregate_url = resolve_rtsp_control_url(base_url, session_control.as_ref())?;
 
     let mut tracks = Vec::new();
-    for media in &sdp.media_description {
+    for (media_index, media) in sdp.media_description.iter().enumerate() {
         if !matches!(
             media.media_line.media_type,
             SDPMediaType::Audio | SDPMediaType::Video
@@ -93,7 +98,13 @@ pub fn parse_describe_presentation(
             continue;
         }
         let Some(RtpTrackSpec { map: rtpmap, fmtp }) =
-            RtpTrackSpec::select(media).map_err(|_| RtspClientError::InvalidSdp)?
+            RtpTrackSpec::select(media).ctx(RtspClientError::SelectTrack, |error| {
+                let cause = match error {
+                    rtp_adapter::errors::RtpAdapterError::Sdp(source) => source.diagnostic(),
+                    _ => None,
+                };
+                frame!("rtsp.select_track", media_index).with_reason(cause)
+            })?
         else {
             continue;
         };
@@ -161,7 +172,14 @@ pub fn build_announce_presentation(
 
     let sdp = sdp_builder
         .build()
-        .map_err(|_| RtspClientError::InvalidSdp)?;
+        .ctx(RtspClientError::BuildSdp, |error| {
+            frame!(
+                "rtsp.build_announce",
+                audio = tracks_spec.audio.is_some(),
+                video = tracks_spec.video.is_some()
+            )
+            .with_reason(error.diagnostic())
+        })?;
     let sdp_text = sdp.to_string();
     parse_describe_presentation(&sdp_text, base_url)
 }
@@ -231,6 +249,29 @@ mod tests {
     use wire_codec::WireDecode;
 
     use super::*;
+
+    #[test]
+    fn invalid_describe_keeps_the_numeric_source_and_redacts_the_description() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let base = Url::parse("rtsp://host/live?token=PRIVATE_TOKEN").unwrap();
+        let text = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\nm=video 5000 RTP/AVP 97\r\na=rtpmap:97 H264/PRIVATE_FIELD\r\n";
+        let error = parse_describe_presentation(text, &base).unwrap_err();
+        assert!(matches!(error, RtspClientError::ParseSdp(_)));
+        assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "sdp.invalid_integer");
+        let output = format!("{report} {error:?} {error}");
+        for expected in [
+            "rtsp.parse_describe",
+            "rtpmap_clock_rate",
+            "rtpmap.rs",
+            "sdp.rs",
+        ] {
+            assert!(output.contains(expected), "{output}");
+        }
+        assert!(!output.contains("PRIVATE_"));
+    }
 
     #[test]
     fn announce_and_describe_sdp_roundtrip_resolves_per_track_setup_urls() {

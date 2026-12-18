@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use thiserror::Error;
+use yams_diagnostics::with_context;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum RtmpClientError {
     #[error("io error: {0}")]
@@ -14,10 +16,12 @@ pub enum RtmpClientError {
     Handshake(#[from] rtmp_formats::handshake::errors::HandshakeError),
     #[error("RTMP chunk processing failed")]
     ChunkMessage,
-    #[error("flv format error: {0}")]
-    FlvFormat(#[from] flv_formats::errors::FLVError),
-    #[error("flv adapter error: {0}")]
-    FlvAdapter(#[from] flv_adapter::errors::FlvAdapterError),
+    #[context(from = flv_formats::errors::FLVError)]
+    #[error("RTMP FLV tag encoding failed")]
+    FlvFormat,
+    #[context(from = flv_adapter::errors::FlvAdapterError)]
+    #[error("RTMP FLV media conversion failed")]
+    FlvAdapter,
     #[error("AMF processing failed")]
     Amf,
     #[error("wire codec error: {0}")]
