@@ -90,8 +90,8 @@ pub type Mp4AdapterResult<T> = Result<T, Mp4AdapterError>;
 impl Diagnostic for Mp4AdapterError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
-            Self::Io(_) => reason!("mp4.io"),
-            Self::Format(_) => reason!("mp4.format"),
+            Self::Io(ref error) => return error.diagnostic(),
+            Self::Format(ref error) => return error.diagnostic(),
             Self::Wire(ref error) => return error.diagnostic(),
             Self::CodecCommon(ref error) => return error.diagnostic(),
             Self::H264(_) => reason!("mp4.h264"),

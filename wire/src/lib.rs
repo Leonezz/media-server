@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(&r.read_remaining_bytes()[..], b"PAYLOAD");
     }
 
-    fn split_buffer(input: &[u8], split: usize) -> std::collections::VecDeque<u8> {
+    pub(super) fn split_buffer(input: &[u8], split: usize) -> std::collections::VecDeque<u8> {
         let mut buf = std::collections::VecDeque::with_capacity(input.len());
         buf.resize(input.len() - split, 0);
         buf.extend(&input[..split]);

@@ -2,6 +2,7 @@ use std::io;
 
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::fourcc::FourCC;
 
@@ -46,8 +47,76 @@ pub enum Mp4FormatError {
         reason: String,
     },
 
+    #[error("invalid UTF-8 in {box_type}.{field}: {source}")]
+    InvalidUtf8 {
+        box_type: FourCC,
+        field: &'static str,
+        #[source]
+        source: std::str::Utf8Error,
+    },
+
     #[error("size overflow while encoding {0}")]
     SizeOverflow(&'static str),
 }
 
 pub type Mp4FormatResult<T> = Result<T, Mp4FormatError>;
+
+impl Diagnostic for Mp4FormatError {
+    fn diagnostic(&self) -> Option<Reason> {
+        // Unknown FourCCs are untrusted bytes. Emit their big-endian numeric values.
+        Some(match *self {
+            Self::Io(ref error) => return error.diagnostic(),
+            Self::Wire(ref error) => return error.diagnostic(),
+            Self::InvalidBoxSize {
+                box_type,
+                size,
+                header_size,
+            } => reason!(
+                "mp4.invalid_box_size",
+                fourcc = box_type.to_be_u32(),
+                size,
+                header_size
+            ),
+            Self::BoxTruncated {
+                box_type,
+                expected,
+                actual,
+            } => reason!(
+                "mp4.truncated_box",
+                fourcc = box_type.to_be_u32(),
+                expected,
+                actual
+            ),
+            Self::UnexpectedBoxType { expected, actual } => reason!(
+                "mp4.unexpected_box",
+                expected = expected.to_be_u32(),
+                actual = actual.to_be_u32()
+            ),
+            Self::MissingRequiredBox { parent, child } => reason!(
+                "mp4.missing_box",
+                parent = parent.to_be_u32(),
+                child = child.to_be_u32()
+            ),
+            Self::UnsupportedVersion { box_type, version } => reason!(
+                "mp4.unsupported_version",
+                fourcc = box_type.to_be_u32(),
+                version
+            ),
+            Self::InvalidDescriptor { tag, .. } => reason!("mp4.invalid_descriptor", tag),
+            Self::InvalidField {
+                box_type, field, ..
+            } => reason!("mp4.invalid_field", fourcc = box_type.to_be_u32(), field),
+            Self::InvalidUtf8 {
+                box_type,
+                field,
+                source,
+            } => reason!(
+                "mp4.invalid_utf8",
+                fourcc = box_type.to_be_u32(),
+                field,
+                field_byte_offset = source.valid_up_to()
+            ),
+            Self::SizeOverflow(_) => reason!("mp4.size_overflow"),
+        })
+    }
+}
