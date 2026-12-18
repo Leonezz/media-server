@@ -1008,3 +1008,42 @@ fn empty_or_whitespace_required_attributes_rejected_symmetrically_across_plain_a
         assert!(!report.tree.diagnostics.is_empty(), "{xml}");
     }
 }
+
+#[test]
+fn signed_templates_report_the_token_byte_offset_without_rendering_the_url() {
+    use dash_formats::errors::TemplateError;
+    use std::num::ParseIntError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let prefix = "目录/$$/$RepresentationID$/$Number$?sig=PRIVATE&part=";
+    for (bad, code) in [
+        ("$PRIVATE", "dash.template_unclosed"),
+        ("$PRIVATE$", "dash.template_identifier"),
+        ("$Time$", "dash.template_missing_value"),
+        ("$Number%0中$", "dash.template_format"),
+        ("$Number%0PRIVATEd$", "dash.template_width"),
+        ("$Number%065d$", "dash.template_width_limit"),
+        (
+            "$Number%09999999999999999999999999d$",
+            "dash.template_width_overflow",
+        ),
+    ] {
+        let template = format!("{prefix}{bad}");
+        let error = expand_segment_template(&template, "PRIVATE", None, Some(7), None).unwrap_err();
+        assert!(matches!(error, DashFormatError::InvalidTemplate(_)));
+        assert!(find_source::<TemplateError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), code);
+        assert!(!report.truncated());
+        assert!(
+            report
+                .to_string()
+                .contains(&format!("byte_offset={}", prefix.len()))
+        );
+        assert_eq!(
+            find_source::<ParseIntError>(&error).is_some(),
+            code == "dash.template_width_overflow"
+        );
+        assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+    }
+}

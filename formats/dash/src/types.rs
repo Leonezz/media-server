@@ -4,7 +4,9 @@ use std::{fmt, str::FromStr};
 
 use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::errors::{DashFormatError, DashFormatResult};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::errors::{DashFormatError, DashFormatResult, TemplateError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum MpdType {
@@ -447,60 +449,34 @@ pub fn expand_segment_template(
     let mut rest = template;
 
     while let Some(dollar) = rest.find('$') {
+        let byte_offset = template.len() - rest.len() + dollar;
+        let context = |error: &TemplateError| {
+            frame!("dash.expand_template", byte_offset).with_reason(error.diagnostic())
+        };
         out.push_str(&rest[..dollar]);
         let after = &rest[dollar + 1..];
-        let Some(end) = after.find('$') else {
-            return Err(DashFormatError::InvalidTemplate(format!(
-                "unclosed `$` in `{template}`"
-            )));
-        };
+        let end = after
+            .find('$')
+            .ok_or(TemplateError::Unclosed)
+            .ctx(DashFormatError::InvalidTemplate, context)?;
         let token = &after[..end];
         rest = &after[end + 1..];
-
-        if token.is_empty() {
-            out.push('$');
-            continue;
+        match token {
+            "" => out.push('$'),
+            "RepresentationID" => out.push_str(rep_id),
+            _ => {
+                let (name, spec) = token.split_at(token.find('%').unwrap_or(token.len()));
+                let value = match name {
+                    "Bandwidth" => bandwidth.ok_or(TemplateError::MissingValue("Bandwidth")),
+                    "Number" => number.ok_or(TemplateError::MissingValue("Number")),
+                    "Time" => time.ok_or(TemplateError::MissingValue("Time")),
+                    _ => Err(TemplateError::Identifier),
+                };
+                value
+                    .and_then(|v| format_template_u64(&mut out, v, spec))
+                    .ctx(DashFormatError::InvalidTemplate, context)?;
+            }
         }
-        if token == "RepresentationID" {
-            out.push_str(rep_id);
-            continue;
-        }
-        if let Some(fmt_spec) = token.strip_prefix("Bandwidth")
-            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
-        {
-            let bw = bandwidth.ok_or_else(|| {
-                DashFormatError::InvalidTemplate(format!(
-                    "`$Bandwidth$` requested without representation bandwidth in `{template}`"
-                ))
-            })?;
-            format_template_u64(&mut out, bw, fmt_spec, template)?;
-            continue;
-        }
-        if let Some(fmt_spec) = token.strip_prefix("Number")
-            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
-        {
-            let num = number.ok_or_else(|| {
-                DashFormatError::InvalidTemplate(format!(
-                    "`$Number$` requested without segment number in `{template}`"
-                ))
-            })?;
-            format_template_u64(&mut out, num, fmt_spec, template)?;
-            continue;
-        }
-        if let Some(fmt_spec) = token.strip_prefix("Time")
-            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
-        {
-            let t = time.ok_or_else(|| {
-                DashFormatError::InvalidTemplate(format!(
-                    "`$Time$` requested without segment time in `{template}`"
-                ))
-            })?;
-            format_template_u64(&mut out, t, fmt_spec, template)?;
-            continue;
-        }
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "unsupported template identifier `${token}$` in `{template}`"
-        )));
     }
     out.push_str(rest);
     Ok(out)
@@ -508,67 +484,39 @@ pub fn expand_segment_template(
 
 const MAX_TEMPLATE_FORMAT_WIDTH: usize = 64;
 
-fn format_template_u64(
-    out: &mut String,
-    val: u64,
-    fmt_spec: &str,
-    template: &str,
-) -> DashFormatResult<()> {
+fn format_template_u64(out: &mut String, val: u64, spec: &str) -> Result<(), TemplateError> {
     use std::fmt::Write;
-    if fmt_spec.is_empty() {
-        let _ = write!(out, "{val}");
+
+    if spec.is_empty() {
+        write!(out, "{val}")?;
         return Ok(());
     }
-    let Some(after_pct) = fmt_spec.strip_prefix('%') else {
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "unsupported format specifier `{fmt_spec}` in `{template}`"
-        )));
-    };
-    if after_pct.is_empty() {
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "incomplete format specifier `{fmt_spec}` in `{template}`"
-        )));
-    }
-    let conv = after_pct.as_bytes()[after_pct.len() - 1] as char;
+    let format = spec.strip_prefix('%').ok_or(TemplateError::Format)?;
+    let mut chars = format.chars();
+    let conv = chars.next_back().ok_or(TemplateError::Format)?;
     if !matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X' | 'o') {
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "unsupported format specifier `{fmt_spec}` in `{template}`"
-        )));
+        return Err(TemplateError::Format);
     }
-    let width_part = &after_pct[..after_pct.len() - 1];
-    let width = if width_part.is_empty() {
-        0usize
+    let digits = chars.as_str();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TemplateError::Width);
+    }
+    let width = if digits.is_empty() {
+        0
     } else {
-        if !width_part.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DashFormatError::InvalidTemplate(format!(
-                "invalid format width `{fmt_spec}` in `{template}`"
-            )));
-        }
-        let parsed = width_part.parse::<usize>().map_err(|_| {
-            DashFormatError::InvalidTemplate(format!(
-                "format width overflow `{fmt_spec}` in `{template}`"
-            ))
-        })?;
-        if parsed > MAX_TEMPLATE_FORMAT_WIDTH {
-            return Err(DashFormatError::InvalidTemplate(format!(
-                "format width {parsed} exceeds max {MAX_TEMPLATE_FORMAT_WIDTH} in `{template}`"
-            )));
-        }
-        parsed
+        digits.parse::<usize>()?
     };
+    if width > MAX_TEMPLATE_FORMAT_WIDTH {
+        return Err(TemplateError::WidthLimit {
+            width,
+            max: MAX_TEMPLATE_FORMAT_WIDTH,
+        });
+    }
     match conv {
-        'd' | 'i' | 'u' => {
-            let _ = write!(out, "{val:0width$}");
-        }
-        'x' => {
-            let _ = write!(out, "{val:0width$x}");
-        }
-        'X' => {
-            let _ = write!(out, "{val:0width$X}");
-        }
-        'o' => {
-            let _ = write!(out, "{val:0width$o}");
-        }
+        'd' | 'i' | 'u' => write!(out, "{val:0width$}")?,
+        'x' => write!(out, "{val:0width$x}")?,
+        'X' => write!(out, "{val:0width$X}")?,
+        'o' => write!(out, "{val:0width$o}")?,
         _ => unreachable!(),
     }
     Ok(())

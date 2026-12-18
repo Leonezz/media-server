@@ -2,7 +2,44 @@
 
 use thiserror::Error;
 use wire_codec::xml::XmlError;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[derive(Debug, Error)]
+pub enum TemplateError {
+    #[error("unclosed template identifier")]
+    Unclosed,
+    #[error("unsupported template identifier")]
+    Identifier,
+    #[error("missing template value for {0}")]
+    MissingValue(&'static str),
+    #[error("unsupported numeric format")]
+    Format,
+    #[error("invalid format width")]
+    Width,
+    #[error("format width overflow")]
+    Overflow(#[from] std::num::ParseIntError),
+    #[error("format width {width} exceeds maximum {max}")]
+    WidthLimit { width: usize, max: usize },
+    #[error("template output failed")]
+    Write(#[from] std::fmt::Error),
+}
+
+impl Diagnostic for TemplateError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Unclosed => reason!("dash.template_unclosed"),
+            Self::Identifier => reason!("dash.template_identifier"),
+            Self::MissingValue(field) => reason!("dash.template_missing_value", field),
+            Self::Format => reason!("dash.template_format"),
+            Self::Width => reason!("dash.template_width"),
+            Self::Overflow(_) => reason!("dash.template_width_overflow"),
+            Self::WidthLimit { width, max } => reason!("dash.template_width_limit", width, max),
+            Self::Write(_) => reason!("dash.template_write"),
+        })
+    }
+}
+
+#[with_context]
 #[derive(Debug, Error)]
 pub enum DashFormatError {
     #[error("wire codec error: {0}")]
@@ -45,8 +82,9 @@ pub enum DashFormatError {
         context: &'static str,
         detail: String,
     },
-    #[error("invalid SegmentTemplate pattern: {0}")]
-    InvalidTemplate(String),
+    #[context]
+    #[error("invalid SegmentTemplate pattern")]
+    InvalidTemplate,
 }
 
 pub type DashFormatResult<T> = Result<T, DashFormatError>;
