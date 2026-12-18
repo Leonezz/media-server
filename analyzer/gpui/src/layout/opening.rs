@@ -137,6 +137,9 @@ fn stage(phase: IndexPhase) -> String {
     match phase {
         IndexPhase::Opening => "正在打开来源…".to_owned(),
         IndexPhase::Reading { offset, bytes } => format!("读取 · {} / {} B", offset, bytes),
+        IndexPhase::Resources { bytes, packets } => {
+            format!("读取清单与分片 · {bytes} B · {packets} 个 Box")
+        }
         IndexPhase::Packets { processed, count } => {
             format!("重组数据包 · {processed} / {count}")
         }
@@ -406,7 +409,7 @@ impl AnalyzerWindow {
     fn source_actions(&self, live: bool, cx: &Context<Self>) -> gpui::Div {
         let engine = &self.services.engine;
         let paths = engine.read(cx).engine.retry_paths();
-        let hint = "拖入媒体或抓包文件。分析独立 fMP4 分片时，请同时选择初始化文件和一个媒体分片。";
+        let hint = "拖入媒体、抓包文件或本地点播清单（.m3u8 / .mpd）。独立 fMP4 分片可与初始化文件一起打开。";
         let buttons = div()
             .flex()
             .flex_wrap()

@@ -77,7 +77,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct InputArgs {
-    /// Path to a recording or bitstream (MP4, fMP4, CMAF segment, FLV, .h264, .h265).
+    /// Path to a recording or bitstream (MP4, fMP4, CMAF, local VOD .m3u8/.mpd, FLV, .h264, .h265).
     #[arg(value_name = "FILE", required_unless_present = "demo")]
     file: Option<PathBuf>,
     /// Matching initialization file for a media-only CMAF/fMP4 segment.
@@ -126,7 +126,7 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
                 )
             });
     }
-    AnalysisSession::open_file(path)
+    analyzer_live::open_recording(path)
 }
 
 fn run(cli: Cli) -> AnalyzerResult<()> {
@@ -311,7 +311,15 @@ fn render_inspect_report(
     let view = inspect_lineage_node(session, layer)?;
     let location = match &view.backing {
         ByteBacking::StreamSlice { layer_range, .. } => {
-            format!("file offset {}..{}", layer_range.start, layer_range.end)
+            if let Some((file, at)) = session.source.relative_file_position(layer_range.start) {
+                let name = file.display();
+                format!(
+                    "{name} +{at}, media offset {}..{}",
+                    layer_range.start, layer_range.end
+                )
+            } else {
+                format!("file offset {}..{}", layer_range.start, layer_range.end)
+            }
         }
         ByteBacking::Reassembled { source_ranges, .. } => {
             format!("reassembled from {} fragments", source_ranges.len())

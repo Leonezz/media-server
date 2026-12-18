@@ -447,6 +447,7 @@ pub struct HlsPullEngine {
     mode: HlsPullMode,
     preferred_layer: Option<String>,
     require_complete: bool,
+    static_manifest_required: bool,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
 
@@ -475,6 +476,7 @@ impl HlsPullEngine {
             mode,
             preferred_layer,
             require_complete: false,
+            static_manifest_required: false,
             primary: HlsTrackState::new(HlsTrackRole::Primary, demux_config.clone()),
             demux_config,
             sequencer: TapSequencer::new(),
@@ -495,6 +497,11 @@ impl HlsPullEngine {
     /// Require complete ordered delivery without segment or partial-segment gaps (`DeliveryPolicy::Ordered`).
     pub fn with_require_complete(mut self, require_complete: bool) -> Self {
         self.require_complete = require_complete;
+        self
+    }
+
+    pub(crate) fn with_static_manifest_required(mut self, required: bool) -> Self {
+        self.static_manifest_required = required;
         self
     }
 
@@ -658,6 +665,11 @@ impl HlsPullEngine {
                 Ok(())
             }
             HlsPlaylist::Media(media) => {
+                if self.static_manifest_required && !media.end_list {
+                    return Err(HlsClientError::InvalidPlaylist(
+                        "missing EXT-X-ENDLIST. Open a live URL for a playlist still being updated",
+                    ));
+                }
                 if self.is_variant_probe(role) {
                     return self.stage_candidate(role, fetched_url, &media);
                 }

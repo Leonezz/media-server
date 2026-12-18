@@ -107,7 +107,7 @@ impl FileRequest {
                 published: false,
                 last: FileProgress::default(),
             };
-            match AnalysisSession::open_observed(&path, &mut observer) {
+            match analyzer_live::open_recording_observed(&path, &mut observer) {
                 Ok(session) => {
                     if self.cancelled() {
                         break;
@@ -151,7 +151,7 @@ impl IndexObserver for Reader<'_> {
         self.last = FileProgress {
             file: self.file,
             bytes: match phase {
-                IndexPhase::Reading { bytes, .. } => bytes,
+                IndexPhase::Reading { bytes, .. } | IndexPhase::Resources { bytes, .. } => bytes,
                 _ => self.last.bytes,
             },
             phase,

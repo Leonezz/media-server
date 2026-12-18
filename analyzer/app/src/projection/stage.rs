@@ -42,6 +42,7 @@ pub enum SignalingDirection {
     ClientToServer,
     ServerToClient,
     LocalMeta,
+    LocalFile,
     NetworkPacket,
 }
 
@@ -51,6 +52,7 @@ impl SignalingDirection {
             Self::ClientToServer => "客户端 → 服务端",
             Self::ServerToClient => "服务端 → 客户端",
             Self::LocalMeta => "容器元数据",
+            Self::LocalFile => "本地文件",
             Self::NetworkPacket => "网络控制",
         }
     }
@@ -248,6 +250,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                     SignalingDirection::ServerToClient
                 }
                 "STREAM" => SignalingDirection::LocalMeta,
+                "FILE" => SignalingDirection::LocalFile,
                 _ => SignalingDirection::NetworkPacket,
             };
             let (source, preview) = if let Some(text) = sig.redacted_transcript() {
@@ -261,10 +264,10 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                     sig.raw_text.clone().map(|t| ("事件摘要", t)),
                 )
             } else {
-                let label = if dir == SignalingDirection::LocalMeta {
-                    "已解析的元数据"
-                } else {
-                    "报文原文"
+                let label = match dir {
+                    SignalingDirection::LocalMeta => "已解析的元数据",
+                    SignalingDirection::LocalFile => "清单原文",
+                    _ => "报文原文",
                 };
                 (
                     format!("{} B · 源字节", sig.byte_range.len()),
@@ -284,9 +287,16 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                             key: "协议".to_owned(),
                             value: sig.protocol.clone(),
                         },
-                        SummaryRow {
-                            key: "方向".to_owned(),
-                            value: sig.direction.clone(),
+                        if dir == SignalingDirection::LocalFile {
+                            SummaryRow {
+                                key: "来源".to_owned(),
+                                value: dir.badge().to_owned(),
+                            }
+                        } else {
+                            SummaryRow {
+                                key: "方向".to_owned(),
+                                value: sig.direction.clone(),
+                            }
                         },
                         SummaryRow {
                             key: "时间戳".to_owned(),

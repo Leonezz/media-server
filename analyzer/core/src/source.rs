@@ -2,7 +2,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -23,6 +23,16 @@ use crate::{
 pub struct ByteSource {
     name: String,
     backing: Backing,
+    /// A combined recording has a continuous media address space, but
+    /// each manifest, initialization and segment keeps its original offset.
+    files: Arc<[FileExtent]>,
+}
+
+#[derive(Clone)]
+struct FileExtent {
+    start: usize,
+    path: PathBuf,
+    offset: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +95,7 @@ impl ByteSourceBuilder {
         }
         ByteSource {
             name: name.into(),
+            files: Arc::default(),
             backing: Backing::Chunks(Arc::new(Chunks {
                 preamble,
                 body: self.clone(),
@@ -196,6 +207,7 @@ impl ByteSource {
         if len == 0 {
             return Ok(Self {
                 name,
+                files: Arc::default(),
                 backing: Backing::Contiguous(Bytes::new()),
             });
         }
@@ -205,6 +217,7 @@ impl ByteSource {
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         Ok(Self {
             name,
+            files: Arc::default(),
             backing: Backing::Contiguous(Bytes::from_owner(mmap)),
         })
     }
@@ -213,6 +226,7 @@ impl ByteSource {
     pub fn from_bytes(name: impl Into<String>, bytes: Bytes) -> Self {
         Self {
             name: name.into(),
+            files: Arc::default(),
             backing: Backing::Contiguous(bytes),
         }
     }
@@ -220,6 +234,67 @@ impl ByteSource {
     #[inline]
     pub fn display_name(&self) -> &str {
         &self.name
+    }
+
+    /// Attach the file ranges in the same order as they were read. A
+    /// partial map must not label unrelated bytes as belonging to a file.
+    pub fn with_file_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = (PathBuf, Range<u64>)>,
+    ) -> AnalyzerResult<Self> {
+        let mut start = 0usize;
+        let mut files = Vec::new();
+        let invalid =
+            || AnalyzerError::InvalidRange("file ranges do not cover the recording".into());
+        for (path, range) in ranges {
+            let length = range
+                .end
+                .checked_sub(range.start)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n != 0)
+                .ok_or_else(invalid)?;
+            files.push(FileExtent {
+                start,
+                path,
+                offset: range.start,
+            });
+            start = start.checked_add(length).ok_or_else(invalid)?;
+        }
+        if start != self.len() {
+            return Err(invalid());
+        }
+        self.files = files.into();
+        Ok(self)
+    }
+
+    pub fn input_files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().map(|file| &file.path)
+    }
+
+    /// Translate a byte in a composite source into its original file address.
+    pub fn file_position(&self, byte: usize) -> Option<(&Path, u64)> {
+        if byte >= self.len() {
+            return None;
+        }
+        let i = self.files.partition_point(|file| file.start <= byte);
+        let file = self.files.get(i.checked_sub(1)?)?;
+        Some((&file.path, file.offset + (byte - file.start) as u64))
+    }
+
+    /// File coordinates for presentation. Keep subdirectories so sibling
+    /// renditions with identical segment names are distinguishable. An
+    /// explicit init/fragment pair may cross unrelated directories.
+    pub fn relative_file_position(&self, byte: usize) -> Option<(&Path, u64)> {
+        let (file, offset) = self.file_position(byte)?;
+        let name = self
+            .files
+            .first()?
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .and_then(|dir| file.strip_prefix(dir).ok())
+            .or_else(|| file.file_name().map(Path::new))?;
+        Some((name, offset))
     }
 
     /// Freeze a capture revision by sharing its already completed byte chunks.
@@ -319,6 +394,25 @@ impl ByteSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_files_keep_their_own_offsets_even_inside_a_single_chunk() {
+        let make = || ByteSource::from_bytes("clip", Bytes::from_static(b"abcdefgh"));
+        let source = make()
+            .with_file_ranges([
+                ("list".into(), 0..3),
+                ("media".into(), 73..76),
+                ("media".into(), 11..13),
+            ])
+            .unwrap();
+        assert_eq!(source.file_position(2), Some((Path::new("list"), 2)));
+        assert_eq!(source.file_position(3), Some((Path::new("media"), 73)));
+        assert_eq!(source.file_position(7), Some((Path::new("media"), 12)));
+        assert!(source.file_position(8).is_none());
+        for size in [0, 7, 9] {
+            assert!(make().with_file_ranges([("bad".into(), 0..size)]).is_err());
+        }
+    }
 
     #[test]
     fn capture_revisions_share_the_index_and_preserve_their_preambles() {

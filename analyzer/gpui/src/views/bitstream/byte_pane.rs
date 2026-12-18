@@ -38,6 +38,19 @@ impl BitstreamView {
                 bytes.source.len()
             ),
         };
+        let local = tab.selection.selected_byte_offset.or_else(|| {
+            let node = selected_node?;
+            (node.span.effective_bits > 0).then(|| node.span.byte_range().start)
+        });
+        let backing_label = if let Some((file, at)) = bytes
+            .to_display(local.unwrap_or(0))
+            .and_then(|offset| bytes.source.relative_file_position(offset))
+        {
+            let name = file.display();
+            format!("{name} · 文件 0x{at:X} · {backing_label}")
+        } else {
+            backing_label
+        };
         let layout = self.hex_layout;
         let inline_bits = self.inline_bits;
         let height = self.hex_height;
@@ -142,11 +155,16 @@ impl BitstreamView {
                     })
                     .child(
                         div()
+                            .id("inspector-byte-source")
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_color(colors::text_secondary())
-                            .when(alt.is_none() || show_text, |el| el.child(backing_label)),
+                            .when(alt.is_none() || show_text, |el| {
+                                el.role(gpui::Role::Label)
+                                    .aria_label(backing_label.clone())
+                                    .child(backing_label)
+                            }),
                     )
                     .when(is_text, |el| {
                         el.child(

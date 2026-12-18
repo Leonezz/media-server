@@ -4,6 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod recording;
+pub use recording::{open_recording, open_recording_observed};
+
 use analyzer_core::{AnalysisSession, InputFormat};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
@@ -177,6 +180,25 @@ enum Input {
 }
 
 impl Input {
+    // A file recording has no network arrival clock. Its reader supplies
+    // the same instant for all events, preserving the encoded media clock.
+    fn apply(self, accumulator: &mut LiveSessionAccumulator, recorded_at: Option<Instant>) -> bool {
+        match self {
+            Self::Tap(now, event) => accumulator.push_tap_event(recorded_at.unwrap_or(now), event),
+            Self::HttpBody(now, kind, raw) => return accumulator.push_http_body(now, kind, raw),
+            Self::HttpMedia(window) => {
+                accumulator.begin_http_media(window);
+                return false;
+            }
+            Self::HttpBox(now, id, kind, len) => accumulator.push_http_box(now, id, kind, len),
+            Self::Manifest(now, kind, raw) => {
+                accumulator.push_manifest(recorded_at.unwrap_or(now), kind, raw)
+            }
+            Self::Frame(frame) => accumulator.push_media_frame(frame),
+        }
+        true
+    }
+
     /// Bound both payload bytes and metadata (including fan-out and fragments).
     fn cost(&self) -> (usize, usize) {
         match self {
@@ -755,25 +777,7 @@ impl LiveCaptureHandle {
         };
         let mut changed = false;
         for item in pending {
-            match item {
-                Input::Tap(now, event) => publisher.accumulator.push_tap_event(now, event),
-                Input::HttpBody(now, kind, raw) => {
-                    changed |= publisher.accumulator.push_http_body(now, kind, raw);
-                    continue;
-                }
-                Input::HttpMedia(window) => {
-                    publisher.accumulator.begin_http_media(window);
-                    continue;
-                }
-                Input::HttpBox(now, id, kind, len) => {
-                    publisher.accumulator.push_http_box(now, id, kind, len)
-                }
-                Input::Manifest(now, kind, raw) => {
-                    publisher.accumulator.push_manifest(now, kind, raw)
-                }
-                Input::Frame(frame) => publisher.accumulator.push_media_frame(frame),
-            }
-            changed = true;
+            changed |= item.apply(&mut publisher.accumulator, None);
         }
         // A previous poll can have drained all pending fragments before the
         // terminal status arrives, including a stop or capture limit.

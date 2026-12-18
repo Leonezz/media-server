@@ -152,6 +152,11 @@ impl RecordList {
             };
         let narrow = self.columns.get() == ListColumns::Narrow;
         let handshake = direction == "HANDSHAKE";
+        let direction = if direction == "FILE" {
+            "本地"
+        } else {
+            direction.as_str()
+        };
         let timestamp = analyzer_app::event_time(&tab.session, timestamp_us);
         let wire_size = match anchor {
             EntityAnchor::Transport(id) => tab
@@ -196,7 +201,7 @@ impl RecordList {
                         .flex_none()
                         .whitespace_nowrap()
                         .child(StatusBadge::custom(
-                            direction.clone(),
+                            direction.to_owned(),
                             colors::bg_elevated(),
                             colors::text_primary(),
                         )),

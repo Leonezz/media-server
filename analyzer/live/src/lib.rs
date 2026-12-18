@@ -4,7 +4,7 @@ pub mod errors;
 
 pub use capture::{
     CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol, LiveStatus,
-    redact_url,
+    open_recording, open_recording_observed, redact_url,
 };
 pub use errors::{LiveCaptureError, LiveCaptureResult};
 
@@ -312,7 +312,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(media, segment);
-            assert_eq!(combined.mp4_initialization_path(), Some(init.as_path()));
+            assert_eq!(combined.source.file_position(0), Some((init.as_path(), 0)));
+            assert_eq!(combined.source.file_position(start), Some((media, 0)));
             assert_eq!(combined.frames, full.frames);
             assert_eq!(combined.packets, full.packets);
             assert_eq!(combined.source.as_slice(), bytes.as_ref());

@@ -267,10 +267,7 @@ fn timing_cells_select_the_requested_track_and_never_invent_timestamp_bytes() {
     }
 }
 
-#[tokio::test]
-async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
-    let bytes = sample_fmp4();
-    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+fn manifests(local: &AnalysisSession, size: usize) -> (usize, String, &'static str) {
     let boundary = local
         .packets
         .iter()
@@ -278,19 +275,27 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
         .unwrap()
         .byte_range
         .start;
-    // This origin serves the entire file for both Range requests. The media
-    // view must contain each box once even with both copies on the wire.
     let hls = format!(
         "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n\
          #EXT-X-MAP:URI=\"object\",BYTERANGE=\"{boundary}@0\"\n#EXTINF:2,\n\
          #EXT-X-BYTERANGE:{}@{boundary}\nobject\n#EXT-X-ENDLIST\n",
-        bytes.len() - boundary
+        size - boundary
     );
     let dash = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
         <Period id="0"><AdaptationSet id="0" contentType="video" mimeType="video/mp4">
         <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init" media="$Number$"/>
         <Representation id="v0" bandwidth="1000000"/>
         </AdaptationSet></Period></MPD>"#;
+    (boundary, hls, dash)
+}
+
+#[tokio::test]
+async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
+    let bytes = sample_fmp4();
+    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let (boundary, hls, dash) = manifests(&local, bytes.len());
+    // This origin serves the entire file for both Range requests. The media
+    // view must contain each box once even with both copies on the wire.
     for (path, manifest, target, init, media) in [
         (
             "/hls/live",
@@ -437,4 +442,215 @@ fn signed_manifest_is_available_locally_without_copying_it_into_reports_or_logs(
     ] {
         assert!(!public.contains("signed-child-key"));
     }
+}
+
+#[test]
+fn recordings_keep_original_resource_offsets_sample_clocks_and_protect_all_files() {
+    use std::fs;
+
+    let bytes = sample_fmp4();
+    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let (boundary, hls, dash) = manifests(&local, bytes.len());
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let object = root.join("媒体 file.mp4");
+    let hls = hls.replace("object", "媒体%20file.mp4");
+    let init = root.join("init");
+    let part = root.join("1");
+    fs::write(&object, &bytes).unwrap();
+    fs::write(&init, &bytes[..boundary]).unwrap();
+    fs::write(&part, &bytes[boundary..]).unwrap();
+    for (name, text, head, body, offset, target) in [
+        (
+            "vod.M3U8",
+            hls.as_str(),
+            &object,
+            &object,
+            boundary as u64,
+            InspectTarget::HlsPlaylist,
+        ),
+        ("vod.mpd", dash, &init, &part, 0, InspectTarget::DashMpd),
+    ] {
+        let manifest = root.join(name);
+        fs::write(&manifest, text).unwrap();
+        let session = open_recording(&manifest).unwrap();
+        assert_eq!(session.origin, SessionOrigin::Recording);
+        assert!(!session.has_packet_arrivals);
+        assert!(session.transport.is_empty());
+        assert!(session.packets.iter().all(|p| p.arrival_us == 0));
+        let event = &session.signaling[0];
+        assert_eq!(event.inspect_target, target);
+        assert_eq!(session.signaling_text(event.id).unwrap(), text);
+        assert_eq!(event.timestamp_us, 0);
+        assert_eq!(event.direction, "FILE");
+        assert_eq!(event.summary, format!("{name} ({}B)", text.len()));
+        assert!(matches!(
+            analyzer_app::project_stage_data(&session, EntityAnchor::Signaling(event.id)),
+            analyzer_app::StageDataKind::Signaling {
+                direction: analyzer_app::SignalingDirection::LocalFile,
+                preview: Some(("清单原文", _)),
+                ..
+            }
+        ));
+        assert_eq!(
+            session.source.file_position(0),
+            Some((manifest.as_path(), 0))
+        );
+        assert_eq!(
+            session.source.file_position(text.len()),
+            Some((head.as_path(), 0))
+        );
+        assert_eq!(
+            session.source.file_position(text.len() + boundary),
+            Some((body.as_path(), offset))
+        );
+        assert_eq!(session.source.as_slice()[text.len()..], bytes[..]);
+        assert_eq!(session.frames.len(), local.frames.len());
+        for (f, original) in session.frames.iter().zip(local.frames.iter()) {
+            assert_eq!(f.kind, original.kind);
+            assert_eq!(session.frame_time(f.id), local.frame_time(original.id));
+            let origin = session.source.file_position(f.byte_range.start).unwrap();
+            let distance = original.byte_range.start;
+            let expected = if distance >= boundary {
+                (body.as_path(), offset + (distance - boundary) as u64)
+            } else {
+                (head.as_path(), distance as u64)
+            };
+            assert_eq!(origin, expected);
+        }
+        let range = ExportRange {
+            start_frame: 0,
+            end_frame: session.frames.len() - 1,
+            snap_to_gop_idr: false,
+        };
+        let alias = root.join(format!("{name}.alias"));
+        fs::hard_link(body, &alias).unwrap();
+        for destination in [&manifest, head, body, &alias] {
+            let err =
+                analyzer_core::export::write_sample(&session, range, destination, &[]).unwrap_err();
+            assert!(err.to_string().contains("open recording"), "{err}");
+        }
+        let exported = root.join("out.mp4");
+        analyzer_core::export::write_sample(&session, range, &exported, &[]).unwrap();
+        assert_eq!(
+            open_recording(&exported).unwrap().frames.len(),
+            local.frames.len()
+        );
+    }
+}
+
+#[test]
+fn master_and_nested_rendition_keep_distinct_local_labels() {
+    use std::fs;
+
+    let bytes = sample_fmp4();
+    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let (_, hls, _) = manifests(&local, bytes.len());
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("video");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("object"), &bytes).unwrap();
+    fs::write(nested.join("index.m3u8"), &hls).unwrap();
+    let master = dir.path().join("index.m3u8");
+    fs::write(
+        &master,
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nvideo/index.m3u8\n",
+    )
+    .unwrap();
+    let session = open_recording(&master).unwrap();
+    assert_eq!(session.signaling.len(), 2);
+    let (file, offset) = session
+        .source
+        .relative_file_position(session.packets[0].byte_range.start)
+        .unwrap();
+    assert_eq!(file, std::path::Path::new("video").join("object"));
+    assert_eq!(offset, 0);
+    assert!(session.signaling[0].summary.starts_with("index.m3u8 "));
+    assert!(session.signaling[1].summary.starts_with(&format!(
+        "{} ",
+        std::path::Path::new("video").join("index.m3u8").display()
+    )));
+    assert_eq!(
+        session.signaling_text(session.signaling[1].id).unwrap(),
+        hls
+    );
+    assert_eq!(session.frames.len(), local.frames.len());
+}
+
+#[test]
+fn local_manifests_reject_external_resources_missing_files_and_live_or_cyclic_playlists() {
+    use std::fs;
+    let bytes = sample_fmp4();
+    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let (_, hls, dash) = manifests(&local, bytes.len());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("recording");
+    fs::create_dir(&root).unwrap();
+    fs::write(dir.path().join("object"), &bytes).unwrap();
+    fs::write(root.join("short"), &bytes[..4]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../object", root.join("link")).unwrap();
+    let rejected = |name: &str, text: &str, expected: &str| {
+        let manifest = root.join(name);
+        fs::write(&manifest, text).unwrap();
+        let err = open_recording(&manifest).unwrap_err().to_string();
+        assert!(err.contains(expected), "{name}: {err}");
+        assert!(!err.contains("private-token"));
+    };
+    for (url, reason) in [
+        ("object", "cannot open object"),
+        ("short", "byte range"),
+        ("../object", "outside"),
+        ("%2e%2e/object", "outside"),
+        (
+            "https://example.invalid/clip?key=private-token",
+            "local files",
+        ),
+        #[cfg(unix)]
+        ("link", "outside"),
+    ] {
+        rejected("vod.m3u8", &hls.replace("object", url), reason);
+    }
+    rejected(
+        "vod.m3u8",
+        &hls.replace("#EXT-X-ENDLIST", ""),
+        "EXT-X-ENDLIST",
+    );
+    rejected(
+        "vod.m3u8",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nvod.m3u8\n",
+        "cyclic",
+    );
+    rejected("vod.mpd", &dash.replace("static", "dynamic"), "dynamic MPD");
+    rejected(
+        "vod.mpd",
+        &dash.replace("initialization=\"init\"", "initialization=\"../object\""),
+        "outside",
+    );
+}
+
+#[test]
+fn file_worker_can_cancel_between_a_manifest_and_its_children() {
+    use analyzer_core::{AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase};
+
+    struct Cancel;
+    impl IndexObserver for Cancel {
+        fn checkpoint(&mut self, phase: IndexPhase) -> AnalyzerResult<()> {
+            match phase {
+                IndexPhase::Resources { .. } => Err(AnalyzerError::Cancelled),
+                _ => Ok(()),
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recording.m3u8");
+    std::fs::write(
+        &path,
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nmissing.m3u8\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        open_recording_observed(&path, &mut Cancel),
+        Err(AnalyzerError::Cancelled)
+    ));
 }

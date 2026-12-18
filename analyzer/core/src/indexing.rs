@@ -16,6 +16,11 @@ pub enum IndexPhase {
         offset: usize,
         bytes: usize,
     },
+    /// A local playlist has no trustworthy total before resolving its children.
+    Resources {
+        bytes: usize,
+        packets: usize,
+    },
     Packets {
         processed: usize,
         count: usize,
@@ -102,9 +107,12 @@ impl AnalysisSession {
                 init.slice_bytes(0..init.len())?,
                 media.slice_bytes(0..media.len())?,
             ],
-        );
-        let mut draft = ingest::ingest_observed(&source, InputFormat::Mp4, observer)?;
-        draft.container_configs.mp4.init_path = Some(init_path.to_owned());
+        )
+        .with_file_ranges([
+            (init_path.to_owned(), 0..init.len() as u64),
+            (path.to_owned(), 0..media.len() as u64),
+        ])?;
+        let draft = ingest::ingest_observed(&source, InputFormat::Mp4, observer)?;
         let session = SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
             .finish_observed(source, draft, observer)?;
         observer.checkpoint(IndexPhase::Preparing)?;

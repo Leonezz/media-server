@@ -1547,6 +1547,38 @@ impl LiveSessionAccumulator {
         self.resolve_frame(item.frame_seq);
     }
 
+    pub(crate) fn finish_recording(
+        mut self,
+        files: Vec<(std::path::PathBuf, Range<u64>)>,
+        delivered: usize,
+        observer: &mut dyn analyzer_core::IndexObserver,
+    ) -> analyzer_core::AnalyzerResult<AnalysisSession> {
+        if self.draft.frames.len() != delivered || !self.lineage.mp4_media.is_empty() {
+            return Err(analyzer_core::AnalyzerError::InvalidRange(
+                "a delivered sample could not be linked to its original boxes".into(),
+            ));
+        }
+        if !self
+            .draft
+            .frames
+            .iter()
+            .any(|f| f.kind != FrameKind::Config)
+        {
+            return Err(analyzer_core::AnalyzerError::UnsupportedFormat(
+                "the recording contains no fMP4 media samples".into(),
+            ));
+        }
+        let source = self.wire_buf.snapshot(&self.name).with_file_ranges(files)?;
+        for event in self.draft.signaling.iter_mut() {
+            event.direction = "FILE".to_owned();
+            if let Some((name, _)) = source.relative_file_position(event.byte_range.start) {
+                event.summary = format!("{} ({}B)", name.display(), event.byte_range.len());
+            }
+        }
+        SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
+            .finish_observed(source, self.draft, observer)
+    }
+
     pub fn snapshot(&mut self) -> AnalysisSession {
         let source = self.wire_buf.snapshot(&self.name);
         self.published_frames = self.draft.frames.len();

@@ -61,12 +61,16 @@ pub fn write_sample(
 ) -> AnalyzerResult<usize> {
     let plan = session.export_plan(range)?;
     let mut written = 0;
-    write_atomic(path, inputs, |output| {
-        let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
-        written = emit(session, &plan, &mut buffered)?;
-        buffered.flush()?;
-        Ok(())
-    })?;
+    write_atomic(
+        path,
+        inputs.iter().chain(session.source.input_files()),
+        |output| {
+            let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
+            written = emit(session, &plan, &mut buffered)?;
+            buffered.flush()?;
+            Ok(())
+        },
+    )?;
     Ok(written)
 }
 
@@ -220,9 +224,9 @@ pub fn write_export(
     write_atomic(path, inputs, |output| Ok(output.write_all(data)?))
 }
 
-fn write_atomic(
+fn write_atomic<'a>(
     path: &std::path::Path,
-    inputs: &[std::path::PathBuf],
+    inputs: impl IntoIterator<Item = &'a std::path::PathBuf>,
     write: impl FnOnce(&mut std::fs::File) -> AnalyzerResult<()>,
 ) -> AnalyzerResult<()> {
     use std::io;

@@ -84,7 +84,6 @@ pub(crate) struct Mp4Records {
     configs: imbl::HashMap<FrameId, Arc<Encoded>>,
     presentation_span: Option<Range<u64>>,
     recording_duration_ns: Option<u64>,
-    pub(crate) init_path: Option<std::path::PathBuf>,
     box_only: Option<(PacketId, &'static str, String)>,
 }
 
@@ -127,10 +126,6 @@ impl Mp4Records {
 }
 
 impl AnalysisSession {
-    pub fn mp4_initialization_path(&self) -> Option<&std::path::Path> {
-        self.container_configs.mp4.init_path.as_deref()
-    }
-
     pub fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]> {
         let p = self.packet(id)?;
         if p.inspect_target != InspectTarget::IsobmffBox || p.byte_range.len() < 8 {
