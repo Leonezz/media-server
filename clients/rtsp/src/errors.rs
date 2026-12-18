@@ -53,6 +53,10 @@ pub enum RtspClientError {
     #[error("could not queue RTCP BYE")]
     Bye,
 
+    #[context]
+    #[error("RTSP teardown failed")]
+    Teardown,
+
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] RtpError),
 
@@ -121,6 +125,7 @@ impl Diagnostic for RtspClientError {
             Self::SelectTrack(_) => reason!("rtsp.select_track"),
             Self::BuildSdp(_) => reason!("rtsp.build_sdp"),
             Self::Bye(_) => reason!("rtsp.bye_failed"),
+            Self::Teardown(_) => reason!("rtsp.teardown"),
             Self::RtpFormat(e) => return e.diagnostic(),
             Self::RtpSession(e) => return e.diagnostic(),
             Self::RtpAdapter(e) => return e.diagnostic(),
