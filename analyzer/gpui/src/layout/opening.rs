@@ -406,7 +406,7 @@ impl AnalyzerWindow {
     fn source_actions(&self, live: bool, cx: &Context<Self>) -> gpui::Div {
         let engine = &self.services.engine;
         let paths = engine.read(cx).engine.retry_paths();
-        let hint = "将媒体文件或抓包文件拖到这里。打开后，可从同一个位置检查时序、码流和音视频。";
+        let hint = "拖入媒体或抓包文件。分析独立 fMP4 分片时，请同时选择初始化文件和一个媒体分片。";
         let buttons = div()
             .flex()
             .flex_wrap()

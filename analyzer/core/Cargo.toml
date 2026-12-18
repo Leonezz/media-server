@@ -21,6 +21,7 @@ wire-codec.workspace = true
 flv-formats.workspace = true
 amf-formats.workspace = true
 mp4-formats.workspace = true
+mp4-adapter.workspace = true
 media-core.workspace = true
 codec-common.workspace = true
 hls-formats.workspace = true

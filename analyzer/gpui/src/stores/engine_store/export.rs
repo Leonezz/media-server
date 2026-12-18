@@ -85,6 +85,7 @@ impl EngineStore {
             Export::Slice(range) => {
                 let ext = match session.format {
                     InputFormat::Flv => "flv",
+                    InputFormat::Mp4 => "mp4",
                     InputFormat::AnnexBH264 => "h264",
                     InputFormat::AnnexBHevc => "h265",
                     InputFormat::Av1Obu => "obu",

@@ -55,6 +55,7 @@ impl ExportIndex {
         if !matches!(
             format,
             InputFormat::Flv
+                | InputFormat::Mp4
                 | InputFormat::Ivf
                 | InputFormat::AacAdts
                 | InputFormat::AnnexBH264
@@ -128,6 +129,7 @@ impl ExportIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Layout {
+    Mp4,
     Flv {
         header: usize,
         configs: Vec<FrameId>,
@@ -148,6 +150,8 @@ pub struct ExportPlan {
     pub requested_start: usize,
     /// Inclusive media records. Headers and addressable prefix units are separate.
     pub output: ExportRange,
+    /// Exact file length for copy plans, source sample bytes for a remux.
+    /// The muxer computes the sizes of the new tables on completion.
     pub total_bytes: usize,
     pub config_count: usize,
     pub prefix_units: usize,
@@ -160,6 +164,10 @@ pub struct ExportPlan {
 }
 
 impl ExportPlan {
+    pub fn is_remux(&self) -> bool {
+        matches!(self.layout, Layout::Mp4)
+    }
+
     pub fn flv_configs(&self) -> &[FrameId] {
         match &self.layout {
             Layout::Flv { configs, .. } => configs,
@@ -207,6 +215,11 @@ impl AnalysisSession {
         let mut config_count = 0;
         let mut prefix_units = 0;
         let layout = match self.format {
+            InputFormat::Mp4 => {
+                total_bytes -= b.config_bytes - a.config_bytes;
+                config_count = super::mp4::plan(session, snapped_start..=end)?;
+                Layout::Mp4
+            }
             InputFormat::Flv => {
                 let raw = session.source.slice_bytes(0..9)?;
                 let header = session

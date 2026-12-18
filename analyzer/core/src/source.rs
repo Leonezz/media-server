@@ -1,5 +1,6 @@
 use std::{
     fs::File,
+    io::{self, Read, Seek, SeekFrom},
     ops::Range,
     path::Path,
     sync::{Arc, OnceLock},
@@ -120,7 +121,49 @@ impl Chunks {
     }
 }
 
+/// Seek across immutable source chunks without materializing a joined stream.
+struct SourceReader<'a> {
+    source: &'a ByteSource,
+    offset: u64,
+}
+
+impl Read for SourceReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.offset >= self.source.len() as u64 {
+            return Ok(0);
+        }
+        let begin = self.offset as usize;
+        let count = out.len().min(self.source.len() - begin);
+        let data = self
+            .source
+            .slice_bytes(begin..begin + count)
+            .map_err(io::Error::other)?;
+        out[..count].copy_from_slice(&data);
+        self.offset += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for SourceReader<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.offset = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => (self.source.len() as u64).checked_add_signed(n),
+            SeekFrom::Current(n) => self.offset.checked_add_signed(n),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek offset"))?;
+        Ok(self.offset)
+    }
+}
+
 impl ByteSource {
+    pub(crate) fn reader(&self) -> impl Read + Seek + '_ {
+        SourceReader {
+            source: self,
+            offset: 0,
+        }
+    }
+
     /// Open a file using memory mapping (`mmap`), falling back to an empty owned buffer if 0 bytes.
     pub fn from_file(path: impl AsRef<Path>) -> AnalyzerResult<Self> {
         let path = path.as_ref();

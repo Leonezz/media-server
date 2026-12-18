@@ -96,7 +96,7 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                     OpenFile,
                     "打开媒体文件…",
                     IconName::FolderOpen,
-                    &["open", "file", "flv", "pcap", "h264"],
+                    &["open", "file", "flv", "mp4", "fmp4", "m4s", "pcap", "h264"],
                 ),
                 item(CloseSource, "关闭当前来源", IconName::X, &["tab", "close"]),
                 item(

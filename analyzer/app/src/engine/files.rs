@@ -35,6 +35,11 @@ impl WorkspaceEngine {
             )
             .cloned()
             .collect();
+        paths.extend(
+            self.tabs
+                .iter()
+                .filter_map(|t| t.session.mp4_initialization_path().map(|p| p.to_owned())),
+        );
         paths.sort_unstable();
         paths.dedup();
         paths

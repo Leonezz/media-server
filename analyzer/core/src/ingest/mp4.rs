@@ -65,6 +65,11 @@ impl Mp4Record {
         Some(self.pts_ns.saturating_add(start)..self.pts_ns.saturating_add(end))
     }
 
+    pub(crate) fn sample_offset(&self, rate: u32) -> Option<u64> {
+        let clock = self.clock()?;
+        u64::try_from(to_pcm(clock, rate, clock.dts.into())).ok()
+    }
+
     pub fn duration_us(&self) -> Option<u64> {
         let clock = self.clock()?;
         (clock.duration > 0)
@@ -78,12 +83,37 @@ pub(crate) struct Mp4Records {
     // Only configurations are retained. The compressed samples already belong to ByteSource.
     configs: imbl::HashMap<FrameId, Arc<Encoded>>,
     presentation_span: Option<Range<u64>>,
+    recording_duration_ns: Option<u64>,
+    pub(crate) init_path: Option<std::path::PathBuf>,
+    box_only: Option<(PacketId, &'static str, String)>,
 }
 
 impl Mp4Records {
+    pub(crate) fn has_samples(&self) -> bool {
+        self.frames.len() > self.configs.len()
+    }
+
     pub(crate) fn duration_ms(&self) -> Option<i64> {
+        if let Some(ns) = self.recording_duration_ns {
+            return Some((ns / 1_000_000) as i64);
+        }
         let extent = self.presentation_span.as_ref()?;
         Some(((extent.end - extent.start) / 1_000_000) as i64)
+    }
+
+    pub(crate) fn report_box_only(&self, issues: &mut Vec<crate::DiagnosticIssue>) {
+        if let Some((packet, code, detail)) = &self.box_only {
+            issues.push(crate::DiagnosticIssue {
+                id: crate::DiagnosticId(issues.len() as u32),
+                code: (*code).to_owned(),
+                severity: crate::DiagnosticSeverity::Warning,
+                title: "Only ISO BMFF boxes are available".into(),
+                detail: detail.clone(),
+                packet_id: Some(*packet),
+                frame_id: None,
+                timestamp_ms: None,
+            });
+        }
     }
 
     fn insert(&mut self, id: FrameId, record: Mp4Record, sample_rate: Option<u32>) {
@@ -97,6 +127,24 @@ impl Mp4Records {
 }
 
 impl AnalysisSession {
+    pub fn mp4_initialization_path(&self) -> Option<&std::path::Path> {
+        self.container_configs.mp4.init_path.as_deref()
+    }
+
+    pub fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]> {
+        let p = self.packet(id)?;
+        if p.inspect_target != InspectTarget::IsobmffBox || p.byte_range.len() < 8 {
+            return None;
+        }
+        let offset = p.byte_range.start + 4;
+        self.source
+            .slice_bytes(offset..offset + 4)
+            .ok()?
+            .as_ref()
+            .try_into()
+            .ok()
+    }
+
     pub fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record> {
         self.container_configs.mp4.frames.get(&id)
     }
@@ -139,6 +187,100 @@ impl From<AudioCodecCommon> for CodecKind {
             other => Self::Unknown(other.get_codec_name().to_owned()),
         }
     }
+}
+
+/// Files and live captures feed the same sample indexer. The adapter owns
+/// sample tables, track selection, edits and implicit fragment data offsets.
+pub(super) fn ingest_observed(
+    bytes: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
+    use mp4_adapter::{demux::Mp4File, errors::Mp4AdapterError};
+    use mp4_formats::fourcc::FourCC;
+
+    let file = Mp4File::scan(bytes.reader())?;
+    let mut draft = IngestDraft::default();
+    let mut init = None;
+    let mut first_media = None;
+    for (index, loc) in file.boxes().iter().enumerate() {
+        if index.is_multiple_of(128) {
+            observer.checkpoint(crate::IndexPhase::Packets {
+                processed: index,
+                count: file.boxes().len(),
+            })?;
+        }
+        let id = push_box(
+            &mut draft,
+            *loc.box_type.as_bytes(),
+            loc.start as usize..loc.end as usize,
+            0,
+        );
+        match loc.box_type {
+            FourCC::MOOV => {
+                init.get_or_insert(id);
+            }
+            FourCC::MOOF | FourCC::MDAT => {
+                first_media.get_or_insert(id);
+            }
+            _ => {}
+        }
+    }
+    let Some(init) = init else {
+        let media = first_media.ok_or(Mp4AdapterError::MissingMoov)?;
+        draft.container_configs.mp4.box_only = Some((media,"MP4_MISSING_INIT",
+            "This fragment has no moov. Select both files together, use --init with the matching initialization segment, or open its HLS/DASH URL.".into()));
+        return Ok(draft);
+    };
+    let mut demux = match file.demux(Default::default()) {
+        Ok(demux) => demux,
+        Err(e @ (Mp4AdapterError::NoSupportedTracks | Mp4AdapterError::UnsupportedCodec(_))) => {
+            draft.container_configs.mp4.box_only =
+                Some((init, "MP4_UNSUPPORTED_TRACKS", e.to_string()));
+            return Ok(draft);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut indexer = Mp4Indexer::default();
+    let mut offset = 0;
+    let mut repeated_init = false;
+    while let Some(sample) = demux.next_frame_with_source()? {
+        let Some(source) = sample.source else {
+            continue;
+        };
+        let packet = |i: usize| PacketId(i as u32);
+        let packets = sample
+            .fragment_box
+            .into_iter()
+            .chain(sample.media_box)
+            .map(packet)
+            .collect();
+        let init_box = packet(sample.init_box);
+        repeated_init |= init_box != init;
+        let id = indexer.push(
+            &mut draft,
+            bytes,
+            LocatedFrame {
+                init: init_box,
+                source,
+                packets,
+                frame: sample.frame,
+            },
+        )?;
+        if id.0.is_multiple_of(128) {
+            if matches!(source.payload, SamplePayload::Data { .. }) {
+                offset = offset.max(draft.frames[id.0 as usize].byte_range.end);
+            }
+            observer.checkpoint(crate::IndexPhase::Reading {
+                offset,
+                bytes: bytes.len(),
+            })?;
+        }
+    }
+    let duration = demux.file_info().duration_ns;
+    if duration > 0 && !repeated_init {
+        draft.container_configs.mp4.recording_duration_ns = Some(duration);
+    }
+    Ok(draft)
 }
 
 pub fn push_box(
@@ -448,6 +590,11 @@ impl Mp4Indexer {
     }
 }
 
+fn to_pcm(clock: SampleClock, rate: u32, ticks: u128) -> u128 {
+    let scale = u128::from(clock.timescale.get());
+    (ticks * u128::from(rate) + scale / 2) / scale
+}
+
 /// The decoder still consumes each full packet. Only playback and context
 /// waveforms clip the PCM. Convert absolute boundaries, never sums of rounded durations.
 fn audible_samples(
@@ -455,13 +602,13 @@ fn audible_samples(
     rate: u32,
     presentation: Option<AudioPresentation>,
 ) -> Option<Range<usize>> {
-    let to_pcm = |ticks: u128| {
-        let scale = u128::from(clock.timescale.get());
-        (ticks * u128::from(rate) + scale / 2) / scale
-    };
-    let start = to_pcm(clock.dts.into());
+    let start = to_pcm(clock, rate, clock.dts.into());
     let end = if clock.duration > 0 {
-        to_pcm(u128::from(clock.dts) + u128::from(clock.duration))
+        to_pcm(
+            clock,
+            rate,
+            u128::from(clock.dts) + u128::from(clock.duration),
+        )
     } else {
         u128::MAX
     };

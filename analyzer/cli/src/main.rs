@@ -70,9 +70,12 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct InputArgs {
-    /// Path to recording/bitstream file (FLV, .h264, .h265).
+    /// Path to a recording or bitstream (MP4, fMP4, CMAF segment, FLV, .h264, .h265).
     #[arg(value_name = "FILE", required_unless_present = "demo")]
     file: Option<PathBuf>,
+    /// Matching initialization file for a media-only CMAF/fMP4 segment.
+    #[arg(long, value_name = "INIT_MP4", conflicts_with = "demo")]
+    init: Option<PathBuf>,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.
     #[arg(long, default_value_t = false)]
     demo: bool,
@@ -105,6 +108,17 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
         .file
         .as_ref()
         .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
+    if let Some(init) = &input.init {
+        return AnalysisSession::try_open_mp4_pair(init, path, &mut ())?
+            .filter(|(media, _)| *media == path)
+            .map(|(_, session)| session)
+            .ok_or_else(|| {
+                AnalyzerError::InvalidRange(
+                    "expected --init with an initialization file and a separate media fragment"
+                        .into(),
+                )
+            });
+    }
     AnalysisSession::open_file(path)
 }
 
@@ -138,12 +152,8 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
                 end_frame: end,
                 snap_to_gop_idr: !no_snap_idr,
             };
-            let inputs = if input.demo {
-                &[][..]
-            } else {
-                input.file.as_slice()
-            };
-            let length = analyzer_core::export::write_sample(&session, range, &output, inputs)?;
+            let inputs: Vec<_> = input.file.into_iter().chain(input.init).collect();
+            let length = analyzer_core::export::write_sample(&session, range, &output, &inputs)?;
             println!(
                 "Extracted {} bytes to {} (snap_to_gop_idr={})",
                 length,

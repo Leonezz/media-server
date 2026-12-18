@@ -67,7 +67,8 @@ pub(crate) fn ingest_observed(
         InputFormat::PcapNg => pcap::ingest_pcapng_observed(source, observer),
         InputFormat::Rtsp => signaling::ingest_rtsp_observed(source, observer),
         InputFormat::Sdp => signaling::ingest_sdp(source),
-        InputFormat::Mp4 | InputFormat::Unknown => Err(AnalyzerError::UnsupportedFormat(
+        InputFormat::Mp4 => mp4::ingest_observed(source, observer),
+        InputFormat::Unknown => Err(AnalyzerError::UnsupportedFormat(
             "unrecognized input format".to_owned(),
         )),
     }

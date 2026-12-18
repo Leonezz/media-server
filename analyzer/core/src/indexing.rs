@@ -52,6 +52,65 @@ pub trait IndexObserver {
 impl IndexObserver for () {}
 
 impl AnalysisSession {
+    /// Pair a media-only fragment with exactly one explicitly selected
+    /// initialization. Two complete movies retain their ordinary tab behavior.
+    /// The returned path is the media file, regardless of selection order.
+    pub fn try_open_mp4_pair<'a>(
+        first: &'a Path,
+        second: &'a Path,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<Option<(&'a Path, Self)>> {
+        use mp4_adapter::demux::Mp4File;
+        use mp4_formats::fourcc::FourCC;
+
+        enum Part {
+            Init,
+            Media,
+        }
+        let classify = |bytes: &ByteSource, path: &Path| -> AnalyzerResult<Option<Part>> {
+            if detect_format(bytes.as_slice(), Some(path)) != InputFormat::Mp4 {
+                return Ok(None);
+            }
+            let file = Mp4File::scan(bytes.reader())?;
+            let has = |kind| file.boxes().iter().any(|b| b.box_type == kind);
+            Ok(
+                match (has(FourCC::MOOV), has(FourCC::MOOF), has(FourCC::MDAT)) {
+                    (true, false, false) => Some(Part::Init),
+                    (false, true, true) => Some(Part::Media),
+                    _ => None,
+                },
+            )
+        };
+        observer.checkpoint(IndexPhase::Opening)?;
+        let a = ByteSource::from_file(first)?;
+        let Some(part) = classify(&a, first)? else {
+            return Ok(None);
+        };
+        let b = ByteSource::from_file(second)?;
+        let (init, media, init_path, path) = match (part, classify(&b, second)?) {
+            (Part::Init, Some(Part::Media)) => (a, b, first, second),
+            (Part::Media, Some(Part::Init)) => (b, a, second, first),
+            _ => return Ok(None),
+        };
+        let bytes = init.len().checked_add(media.len()).ok_or_else(|| {
+            crate::AnalyzerError::InvalidRange("combined MP4 input too large".into())
+        })?;
+        observer.checkpoint(IndexPhase::Reading { offset: 0, bytes })?;
+        let source = ByteSource::from_chunks(
+            format!("{} + {}", init.display_name(), media.display_name()),
+            vec![
+                init.slice_bytes(0..init.len())?,
+                media.slice_bytes(0..media.len())?,
+            ],
+        );
+        let mut draft = ingest::ingest_observed(&source, InputFormat::Mp4, observer)?;
+        draft.container_configs.mp4.init_path = Some(init_path.to_owned());
+        let session = SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
+            .finish_observed(source, draft, observer)?;
+        observer.checkpoint(IndexPhase::Preparing)?;
+        Ok(Some((path, session)))
+    }
+
     pub fn open_observed(path: &Path, observer: &mut dyn IndexObserver) -> AnalyzerResult<Self> {
         observer.checkpoint(IndexPhase::Opening)?;
         let source = ByteSource::from_file(path)?;

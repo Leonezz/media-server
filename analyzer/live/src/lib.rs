@@ -150,6 +150,184 @@ mod tests {
         }
     }
 
+    #[test]
+    fn seekable_mp4_roundtrips_media_and_clips_with_its_own_description() {
+        use analyzer_core::{FrameKind, detect_format};
+        let input = sample_fmp4();
+        assert_eq!(detect_format(&input, None), InputFormat::Mp4);
+        let recording = AnalysisSession::from_bytes("movie", input.clone(), None).unwrap();
+        assert_eq!(recording.origin, SessionOrigin::Recording);
+        assert!(!recording.has_packet_arrivals);
+        assert_eq!(recording.export_capability(), ExportCapability::RemuxMp4);
+        let samples = |s: &AnalysisSession| {
+            s.frames
+                .iter()
+                .filter(|f| f.kind != FrameKind::Config)
+                .map(|f| {
+                    let rec = s.mp4_record(f.id).unwrap();
+                    (
+                        f.kind,
+                        f.codec.clone(),
+                        s.source.slice_bytes(f.payload_range.clone()).unwrap(),
+                        rec.dts_ns,
+                        rec.pts_ns,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let whole = ExportRange {
+            start_frame: 0,
+            end_frame: recording.frames.len() - 1,
+            snap_to_gop_idr: false,
+        };
+        let out = export_sample_bytes(&recording, whole).unwrap();
+        let standard = AnalysisSession::from_bytes("clip.mp4", out, None).unwrap();
+        let moov = standard
+            .packets
+            .iter()
+            .find(|p| standard.mp4_box_type(p.id) == Some(*b"moov"))
+            .unwrap();
+        assert!(
+            moov.byte_range.start
+                > standard
+                    .frames
+                    .iter()
+                    .find(|f| f.kind != FrameKind::Config)
+                    .unwrap()
+                    .byte_range
+                    .start
+        );
+        let before = samples(&recording);
+        let after = samples(&standard);
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(&after) {
+            assert_eq!((&a.0, &a.1, &a.2), (&b.0, &b.1, &b.2));
+            assert!(
+                (i128::from(a.4) - i128::from(a.3)).abs_diff(i128::from(b.4) - i128::from(b.3))
+                    < 12_000
+            );
+        }
+        let audio = standard
+            .frames
+            .iter()
+            .rfind(|f| f.kind == FrameKind::Audio)
+            .unwrap();
+        let range = ExportRange {
+            start_frame: audio.index,
+            end_frame: audio.index,
+            snap_to_gop_idr: false,
+        };
+        let plan = standard.export_plan(range).unwrap();
+        assert!(plan.is_remux());
+        assert_eq!(plan.config_count, 1);
+        assert_eq!(plan.total_bytes, audio.payload_range.len());
+        let clip = AnalysisSession::from_bytes(
+            "one.m4a",
+            export_sample_bytes(&standard, range).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(clip.tracks.len(), 1);
+        assert_eq!(clip.frames.len(), 2);
+        assert_eq!(
+            samples(&clip)[0].2,
+            standard
+                .source
+                .slice_bytes(audio.payload_range.clone())
+                .unwrap()
+        );
+        assert_eq!(clip.frames[0].kind, FrameKind::Config);
+        assert!(
+            export_sample_bytes(
+                &standard,
+                ExportRange {
+                    end_frame: 0,
+                    ..whole
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn media_only_fragments_still_expose_the_wire_boxes_and_explain_the_missing_init() {
+        let bytes = sample_fmp4();
+        let complete = AnalysisSession::from_bytes("full", bytes.clone(), None).unwrap();
+        let start = complete
+            .packets
+            .iter()
+            .find(|p| complete.mp4_box_type(p.id) == Some(*b"moof"))
+            .unwrap()
+            .byte_range
+            .start;
+        let media = AnalysisSession::from_bytes("segment", bytes.slice(start..), None).unwrap();
+        assert_eq!(media.format, InputFormat::Mp4);
+        assert!(media.frames.is_empty());
+        assert_eq!(media.export_capability(), ExportCapability::Unavailable);
+        assert_eq!(media.diagnostics[0].code, "MP4_MISSING_INIT");
+        assert_eq!(media.diagnostics[0].packet_id, Some(PacketId(0)));
+        let lineage = media.resolve_lineage(EntityAnchor::Packet(PacketId(0)));
+        let view = inspect_lineage_node(&media, lineage.active_node().unwrap()).unwrap();
+        assert!(view.error_message.is_none());
+        assert!(
+            AnalysisSession::from_bytes("truncated", bytes.slice(..bytes.len() - 1), None).is_err()
+        );
+        let mut twice = bytes.to_vec();
+        twice.extend_from_slice(&bytes);
+        let repeated = AnalysisSession::from_bytes("reinit", twice.into(), None).unwrap();
+        assert_eq!(repeated.tracks.len(), complete.tracks.len() * 2);
+        assert_eq!(repeated.frames.len(), complete.frames.len() * 2);
+        assert!(
+            repeated
+                .export_plan(ExportRange {
+                    start_frame: 0,
+                    end_frame: repeated.frames.len() - 1,
+                    snap_to_gop_idr: false
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn explicitly_paired_init_and_media_use_both_sources_in_either_order() {
+        let bytes = sample_fmp4();
+        let full = AnalysisSession::from_bytes("full", bytes.clone(), None).unwrap();
+        let start = full
+            .packets
+            .iter()
+            .find(|p| full.mp4_box_type(p.id) == Some(*b"moof"))
+            .unwrap()
+            .byte_range
+            .start;
+        let dir = tempfile::tempdir().unwrap();
+        let init = dir.path().join("init.mp4");
+        let segment = dir.path().join("part.m4s");
+        let movie = dir.path().join("full.mp4");
+        std::fs::write(&init, &bytes[..start]).unwrap();
+        std::fs::write(&segment, &bytes[start..]).unwrap();
+        std::fs::write(&movie, &bytes).unwrap();
+        for (first, second) in [(&init, &segment), (&segment, &init)] {
+            let (media, combined) = AnalysisSession::try_open_mp4_pair(first, second, &mut ())
+                .unwrap()
+                .unwrap();
+            assert_eq!(media, segment);
+            assert_eq!(combined.mp4_initialization_path(), Some(init.as_path()));
+            assert_eq!(combined.frames, full.frames);
+            assert_eq!(combined.packets, full.packets);
+            assert_eq!(combined.source.as_slice(), bytes.as_ref());
+        }
+        assert!(
+            AnalysisSession::try_open_mp4_pair(&init, &movie, &mut ())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            AnalysisSession::try_open_mp4_pair(&segment, &movie, &mut ())
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn serve_flv(flv_bytes: Bytes) -> String {
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

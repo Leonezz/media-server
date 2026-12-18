@@ -101,6 +101,32 @@ fn mux_and_demux_fmp4_non_seekable_roundtrip() {
 }
 
 #[test]
+fn reinitialized_recording_rewinds_the_description_and_box_identity_together() {
+    let mut bytes = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut bytes, Fmp4MuxConfig::default());
+    for frame in build_h264_and_opus_test_frames() {
+        mux.write_frame(&frame).unwrap();
+    }
+    mux.finish().unwrap();
+    let len = bytes.len();
+    bytes.extend_from_within(..);
+    let mut demux = Mp4Demuxer::open(Cursor::new(bytes), Default::default()).unwrap();
+    for _ in 0..2 {
+        let mut counts = [0; 2];
+        while let Some(sample) = demux.next_frame_with_source().unwrap() {
+            let init = demux.boxes()[sample.init_box];
+            let epoch = usize::from(init.start >= len as u64);
+            if let Some(mdat) = sample.media_box {
+                assert_eq!(epoch, usize::from(demux.boxes()[mdat].start >= len as u64));
+                counts[epoch] += 1;
+            }
+        }
+        assert_eq!(counts, [8, 8]);
+        demux.rewind().unwrap();
+    }
+}
+
+#[test]
 fn sans_io_live_fmp4_mux_and_byte_by_byte_demux_roundtrip() {
     let frames = build_h264_and_opus_test_frames();
     let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();

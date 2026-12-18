@@ -70,6 +70,30 @@ impl FileRequest {
 
     pub fn run(&self, paths: Vec<PathBuf>) -> FileBatch {
         let mut result = FileBatch::default();
+        if let [first, second] = paths.as_slice() {
+            let mut observer = Reader {
+                job: self,
+                file: 0,
+                path: first,
+                single: false,
+                published: false,
+                last: FileProgress::default(),
+            };
+            // Non-pairs and individually damaged files go through ordinary
+            // opening so a failure never hides a healthy second selection.
+            if let Ok(Some((path, session))) =
+                AnalysisSession::try_open_mp4_pair(first, second, &mut observer)
+            {
+                if !self.cancelled() {
+                    result.sessions.push((
+                        session.name.clone(),
+                        Some(path.to_owned()),
+                        PreparedSession::new(session),
+                    ));
+                }
+                return result;
+            }
+        }
         let single = paths.len() == 1;
         for (file, path) in paths.into_iter().enumerate() {
             if self.cancelled() {

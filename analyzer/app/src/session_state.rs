@@ -177,9 +177,22 @@ impl SessionState {
                 .or_else(|| session.frames.first())
                 .map(|f| f.id)
         };
-        let anchor = first_frame
-            .map(EntityAnchor::Frame)
-            .unwrap_or(EntityAnchor::ContainerHeader);
+        let boxes_only = session.format == analyzer_core::InputFormat::Mp4
+            && first_frame.is_none()
+            && !session.packets.is_empty();
+        let anchor = if boxes_only {
+            EntityAnchor::Packet(
+                session
+                    .diagnostics
+                    .iter()
+                    .find_map(|d| d.packet_id)
+                    .unwrap_or(PacketId(0)),
+            )
+        } else {
+            first_frame
+                .map(EntityAnchor::Frame)
+                .unwrap_or(EntityAnchor::ContainerHeader)
+        };
         let selection = SelectionState::resolve(&session, anchor, LayerRole::CodecUnit);
         filter.update_cursor(selection.selected_frame);
         let timeline_dimension = if !timeline_model.presentation.is_empty() || is_live {
@@ -226,7 +239,11 @@ impl SessionState {
             pending_decode_frame: None,
             decode_summary: None,
             decoded_audio_frame: None,
-            list_tab: ListViewTab::MediaFrames,
+            list_tab: if boxes_only {
+                ListViewTab::Packets
+            } else {
+                ListViewTab::MediaFrames
+            },
             inspector_tab: InspectorTab::SyntaxHex,
             timeline_axis: TimelineAxisMode::Decode,
             timing_mode: crate::TimingMode::default(),
