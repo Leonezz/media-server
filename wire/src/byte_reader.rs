@@ -78,6 +78,7 @@ impl<B: Buf + Clone> ByteReader<B> {
     }
 
     #[inline]
+    #[track_caller]
     pub fn ensure_remaining(&self, needed: usize) -> WireCodecResult<()> {
         let rem = self.buf.remaining();
         if rem < needed {

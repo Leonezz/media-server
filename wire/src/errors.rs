@@ -1,6 +1,7 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, SourceLocation, reason};
 
 #[derive(Debug, Error)]
 pub enum WireCodecError {
@@ -9,6 +10,7 @@ pub enum WireCodecError {
         needed: usize,
         remaining: usize,
         unit: &'static str,
+        origin: SourceLocation,
     },
 
     #[error("unexpected {0} trailing bytes")]
@@ -38,21 +40,46 @@ pub enum WireCodecError {
 
 impl WireCodecError {
     #[inline]
+    #[track_caller]
     pub const fn eof_bytes(needed: usize, remaining: usize) -> Self {
         Self::UnexpectedEof {
             needed,
             remaining,
             unit: "bytes",
+            origin: SourceLocation::caller(),
         }
     }
 
     #[inline]
+    #[track_caller]
     pub const fn eof_bits(needed: usize, remaining: usize) -> Self {
         Self::UnexpectedEof {
             needed,
             remaining,
             unit: "bits",
+            origin: SourceLocation::caller(),
         }
+    }
+}
+
+impl Diagnostic for WireCodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::UnexpectedEof {
+                needed,
+                remaining,
+                unit,
+                origin,
+            } => reason!("wire.unexpected_eof", needed, remaining, unit).with_origin(origin),
+            Self::TrailingBytes(remaining) => reason!("wire.trailing_bytes", remaining),
+            Self::LengthOverflow { value, max } => reason!("wire.length_overflow", value, max),
+            Self::InvalidBitCount { count, max } => reason!("wire.invalid_bit_count", count, max),
+            Self::VarIntOverflow(_) => reason!("wire.varint_overflow"),
+            Self::InvalidUtf8(_) => reason!("wire.invalid_utf8"),
+            Self::InvalidData(_) => reason!("wire.invalid_data"),
+            Self::Malformed(_) => reason!("wire.malformed"),
+            Self::Io(_) => reason!("wire.io"),
+        })
     }
 }
 

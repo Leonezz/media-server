@@ -15,3 +15,5 @@ yams-diagnostics-macros = { workspace = true, optional = true }
 
 [dev-dependencies]
 thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

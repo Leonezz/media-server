@@ -1,5 +1,5 @@
 //! Exercise the diagnostics boundary with real AVCC input, without changing
-//! the parser's return type, cursor policy or normal dependencies.
+//! the parser's return type or cursor policy.
 
 use std::error::Error;
 
@@ -7,8 +7,7 @@ use thiserror::Error;
 
 use wire_codec::{ByteReader, WireCodecError, nalu::split_length_prefixed_nalus};
 use yams_diagnostics::{
-    ContextError, Diagnostic, DiagnosticReport, Reason, ResultExt, Value, frame, reason,
-    with_context,
+    ContextError, Diagnostic, DiagnosticReport, Reason, ResultExt, Value, frame, with_context,
 };
 
 #[derive(Debug, Error)]
@@ -19,14 +18,8 @@ enum CodecError {
 
 impl Diagnostic for CodecError {
     fn diagnostic(&self) -> Option<Reason> {
-        match *self {
-            Self::Wire(WireCodecError::UnexpectedEof {
-                needed,
-                remaining,
-                unit,
-            }) => Some(reason!("wire.unexpected_eof", needed, remaining, unit)),
-            _ => None,
-        }
+        let Self::Wire(error) = self;
+        error.diagnostic()
     }
 }
 
@@ -88,6 +81,7 @@ fn truncated_nalus_keep_their_track_and_the_original_wire_error() {
         assert_eq!(video.fields()[2].value, Value::from(width));
         assert_eq!(video.fields()[3].value, Value::Label("avc"));
         let reason = report.reason().unwrap();
+        assert!(reason.origin().unwrap().file().ends_with("byte_reader.rs"));
         assert_eq!(reason.fields()[0].value, Value::Unsigned(4));
         assert_eq!(reason.fields()[1].value, Value::Unsigned(3));
         assert_eq!(reason.fields()[2].value, Value::Label("bytes"));
@@ -106,9 +100,21 @@ fn truncated_nalus_keep_their_track_and_the_original_wire_error() {
             Some(WireCodecError::UnexpectedEof {
                 needed: 4,
                 remaining: 3,
-                unit: "bytes"
+                unit: "bytes",
+                ..
             })
         ));
     }
     decode(&[0, 3, 9, 8, 7], 2, 7, 42_000).unwrap();
+}
+
+#[test]
+fn eof_captures_its_origin_without_exporting_input() {
+    let line = line!() + 1;
+    let error = WireCodecError::eof_bits(7, 3);
+    let reason = error.diagnostic().unwrap();
+    assert_eq!(reason.origin().unwrap().line(), line);
+    assert_eq!(reason.fields()[2].value, Value::Label("bits"));
+    let malformed = WireCodecError::Malformed("AUTH_PRIVATE".into());
+    assert!(!format!("{:?}", malformed.diagnostic()).contains("AUTH_PRIVATE"));
 }
