@@ -249,8 +249,19 @@ impl<T: WireTap> Session<'_, T> {
         };
         self.engine.close(clock_now(), reason);
         // A setup timeout must still send its CONNECTION_CLOSE.
-        if let Err(error) = self.flush_datagrams().await {
-            log_secondary("moq.connection.close", &error);
+        if let Err(error) = self.flush_datagrams().await
+            && !matches!(
+                error,
+                MoqClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
+            )
+        {
+            log_failure!(
+                WARN,
+                "moq.connection.close",
+                &error,
+                error.diagnostic_or("client.moq"),
+                "could not flush MoQ connection close"
+            );
         }
         result
     }
@@ -264,23 +275,6 @@ fn check_datagram(result: std::io::Result<usize>, expected: usize) -> MoqClientR
         return Err(MoqClientError::ShortDatagram { written, expected });
     }
     Ok(())
-}
-
-fn log_secondary(stage: &'static str, error: &MoqClientError) {
-    if matches!(
-        error,
-        MoqClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
-    ) {
-        return;
-    }
-    log_failure!(
-        WARN,
-        "moq.cleanup",
-        error,
-        error.diagnostic_or("client.moq"),
-        "secondary failure during MoQ session shutdown",
-        stage = stage
-    );
 }
 
 fn clock_now() -> Instant {

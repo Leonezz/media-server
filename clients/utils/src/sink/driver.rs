@@ -9,6 +9,38 @@ use std::{
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::log_failure;
+
+/// A parser or transport can fail after producing a valid prefix. Return
+/// that first error even if the Sink fails while accepting or draining it.
+/// After a clean upstream result, the Sink owns the outcome.
+pub fn settle_delivery<T, E: From<ClientUtilsError>>(
+    stage: &'static str,
+    upstream: Result<(), E>,
+    delivery: ClientUtilsResult<T>,
+) -> Result<T, E> {
+    match upstream {
+        Ok(()) => delivery.map_err(Into::into),
+        Err(primary) => {
+            if let Err(error) = delivery
+                && !matches!(
+                    error,
+                    ClientUtilsError::Cancelled | ClientUtilsError::SinkClosed
+                )
+            {
+                log_failure!(
+                    WARN,
+                    "client.delivery",
+                    &error,
+                    error.reason(),
+                    "secondary failure delivering the accepted prefix",
+                    stage = stage
+                );
+            }
+            Err(primary)
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
@@ -88,6 +120,8 @@ pub struct DeliveryDriver<S> {
     flush_due: Option<Instant>,
     feedback: bool,
     submitted: u64,
+    // Never poll a failed or closed Sink again, even from an error drain.
+    terminated: bool,
 }
 
 impl<S: FrameSink> DeliveryDriver<S> {
@@ -113,6 +147,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
             flush_due: None,
             feedback: false,
             submitted: 0,
+            terminated: false,
         })
     }
     /// Start the first-keyframe deadline only for a confirmed active track.
@@ -133,6 +168,9 @@ impl<S: FrameSink> DeliveryDriver<S> {
     }
 
     pub fn offer(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
+        if self.terminated {
+            return Err(ClientUtilsError::SinkClosed);
+        }
         let now = tokio::time::Instant::now().into_std();
         match &mut self.queue {
             Queue::Live(q) => {
@@ -160,6 +198,9 @@ impl<S: FrameSink> DeliveryDriver<S> {
     /// A pausable transport can keep the next frame outside the driver and
     /// continue to service cancellation while ordered delivery drains.
     pub fn can_accept(&self, item: &SequencedMediaFrame) -> bool {
+        if self.terminated {
+            return false;
+        }
         match &self.queue {
             Queue::Live(_) => true,
             Queue::Ordered { items, bytes } => {
@@ -172,6 +213,10 @@ impl<S: FrameSink> DeliveryDriver<S> {
     }
     pub fn submitted(&self) -> u64 {
         self.submitted
+    }
+    /// A terminal Sink no longer accepts work, even if a prefix remains queued.
+    pub fn is_terminated(&self) -> bool {
+        self.terminated
     }
     pub fn is_idle(&self) -> bool {
         self.empty() && self.flush_due.is_none()
@@ -244,6 +289,9 @@ impl<S: FrameSink> DeliveryDriver<S> {
         Poll::Ready(Ok(DeliveryProgress::Advanced))
     }
     pub async fn progress(&mut self) -> ClientUtilsResult<DeliveryProgress> {
+        if self.terminated {
+            return Ok(DeliveryProgress::ConsumerClosed);
+        }
         loop {
             // Keep the original readiness deadline across cancelled progress
             // futures. Waiting for capacity is part of an ordered sink stall.
@@ -256,22 +304,28 @@ impl<S: FrameSink> DeliveryDriver<S> {
             }
             let deadline = self.deadline();
             tokio::select! {
-                result=poll_fn(|cx|self.poll_sink(cx))=>return match result{
-                    Err(ClientUtilsError::SinkClosed)=>Ok(DeliveryProgress::ConsumerClosed),
-                    result=>result,
+                result = poll_fn(|cx| self.poll_sink(cx)) => {
+                    self.terminated = result.is_err();
+                    return match result {
+                        Err(ClientUtilsError::SinkClosed) => Ok(DeliveryProgress::ConsumerClosed),
+                        result => result,
+                    };
                 },
                 _=async{tokio::time::sleep_until(deadline.unwrap().into()).await},if deadline.is_some()=>{}
             }
         }
     }
     pub async fn drain(&mut self, owned: bool) -> ClientUtilsResult<()> {
+        if self.terminated {
+            return Ok(());
+        }
         let limit = match self.policy {
             DeliveryPolicy::Ordered { stall_timeout, .. } => stall_timeout,
             DeliveryPolicy::Live {
                 recovery_timeout, ..
             } => recovery_timeout,
         };
-        tokio::time::timeout(limit, async {
+        let result = tokio::time::timeout(limit, async {
             while !self.is_idle() {
                 if self.progress().await? == DeliveryProgress::ConsumerClosed {
                     return Ok(());
@@ -285,7 +339,9 @@ impl<S: FrameSink> DeliveryDriver<S> {
             Ok(())
         })
         .await
-        .map_err(|_| ClientUtilsError::DeliveryTimeout)?
+        .unwrap_or(Err(ClientUtilsError::DeliveryTimeout));
+        self.terminated |= owned || result.is_err();
+        result
     }
 }
 
@@ -307,6 +363,45 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn only_a_secondary_failure_is_logged_and_never_its_payload() {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let first = || Err::<(), _>(ClientUtilsError::DeliveryTimeout);
+        let io_error = || {
+            Err::<(), _>(ClientUtilsError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "PRIVATE",
+            )))
+        };
+        assert!(matches!(
+            settle_delivery("test.prefix", first(), io_error()),
+            Err(ClientUtilsError::DeliveryTimeout)
+        ));
+        assert!(matches!(
+            settle_delivery::<_, ClientUtilsError>("test.eof", Ok(()), io_error()),
+            Err(ClientUtilsError::Io(_))
+        ));
+        for expected in [ClientUtilsError::Cancelled, ClientUtilsError::SinkClosed] {
+            assert!(matches!(
+                settle_delivery("test.stopped", first(), Err::<(), _>(expected)),
+                Err(ClientUtilsError::DeliveryTimeout)
+            ));
+        }
+        let output = logs.contents();
+        assert_eq!(output.matches("test.prefix").count(), 1, "{output}");
+        assert!(output.contains("io.broken_pipe"), "{output}");
+        for marker in ["test.eof", "test.stopped", "PRIVATE"] {
+            assert!(!output.contains(marker), "{output}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn silence_times_out_only_after_video_is_confirmed() {
         let (sink, _rx) = crate::sink::frame_channel(1);
@@ -378,6 +473,18 @@ mod tests {
             } else {
                 assert!(matches!(outcome, Err(ClientUtilsError::Io(_))))
             }
+            assert!(driver.is_terminated());
+            assert!(!driver.can_accept(&frame(2)));
+            assert!(matches!(
+                driver.offer(frame(2)),
+                Err(ClientUtilsError::SinkClosed)
+            ));
+            driver.drain(true).await.unwrap();
+            assert_eq!(
+                driver.progress().await.unwrap(),
+                DeliveryProgress::ConsumerClosed
+            );
+            assert_eq!(driver.submitted(), 1);
         }
     }
     #[tokio::test]

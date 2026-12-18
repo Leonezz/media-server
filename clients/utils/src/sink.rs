@@ -14,7 +14,7 @@ use media_core::MediaFrame;
 
 use crate::errors::ClientUtilsError;
 mod driver;
-pub use driver::{DeliveryDriver, DeliveryProgress, SessionOptions};
+pub use driver::{DeliveryDriver, DeliveryProgress, SessionOptions, settle_delivery};
 /// Bound shared by the five protocol drivers. Acceptance and flush semantics
 /// come exclusively from futures::Sink.
 pub trait FrameSink:
