@@ -3,27 +3,29 @@
 use std::fmt::Write;
 
 use crate::{
-    errors::{HlsFormatError, HlsFormatResult},
+    errors::{HlsFormatError, HlsFormatResult, NumberError},
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::{InitMap, PartialSegment, PreloadHint, RenditionReport, ServerControl, SkipInfo},
 };
 
-fn check_quoted_attr(name: &str, value: &str) -> HlsFormatResult<()> {
+fn check_quoted_attr(name: &'static str, value: &str) -> HlsFormatResult<()> {
     if value.chars().any(|c| matches!(c, '"' | '\r' | '\n' | '\0')) {
         return Err(HlsFormatError::InvalidAttribute {
-            name: name.to_owned(),
-            detail: "quoted HLS attribute must not contain quotes or line breaks".to_owned(),
+            name,
+            detail: "quoted HLS attribute must not contain quotes or line breaks",
+            byte_offset: None,
         });
     }
     Ok(())
 }
 
-fn check_non_empty_quoted_attr(name: &str, value: &str) -> HlsFormatResult<()> {
+fn check_non_empty_quoted_attr(name: &'static str, value: &str) -> HlsFormatResult<()> {
     check_quoted_attr(name, value)?;
     if value.trim().is_empty() {
         return Err(HlsFormatError::InvalidAttribute {
-            name: name.to_owned(),
-            detail: format!("quoted HLS attribute `{name}` must not be empty"),
+            name,
+            detail: "quoted HLS attribute must not be empty",
+            byte_offset: None,
         });
     }
     Ok(())
@@ -33,7 +35,8 @@ fn check_line_value(tag: &'static str, value: &str) -> HlsFormatResult<()> {
     if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
         return Err(HlsFormatError::InvalidTag {
             tag,
-            detail: "HLS tag value or URI must not contain line breaks or NUL bytes".to_owned(),
+            detail: "HLS tag value or URI must not contain line breaks or NUL bytes",
+            byte_offset: None,
         });
     }
     Ok(())
@@ -45,13 +48,15 @@ fn check_uri_line(tag: &'static str, value: &str) -> HlsFormatResult<()> {
     if trimmed.is_empty() {
         return Err(HlsFormatError::InvalidTag {
             tag,
-            detail: "HLS URI line must not be empty or whitespace-only".to_owned(),
+            detail: "HLS URI line must not be empty or whitespace-only",
+            byte_offset: None,
         });
     }
     if trimmed.starts_with('#') {
         return Err(HlsFormatError::InvalidTag {
             tag,
-            detail: "HLS URI line must not start with `#`".to_owned(),
+            detail: "HLS URI line must not start with `#`",
+            byte_offset: None,
         });
     }
     Ok(())
@@ -59,20 +64,14 @@ fn check_uri_line(tag: &'static str, value: &str) -> HlsFormatResult<()> {
 
 fn check_non_negative_f64(context: &'static str, value: f64) -> HlsFormatResult<()> {
     if !value.is_finite() || (value.is_sign_negative() && value != 0.0) {
-        return Err(HlsFormatError::InvalidNumber {
-            context,
-            detail: format!("expected finite float >= 0.0, got `{value}`"),
-        });
+        return Err(HlsFormatError::number(context, NumberError::NonNegative));
     }
     Ok(())
 }
 
 fn check_positive_f64(context: &'static str, value: f64) -> HlsFormatResult<()> {
     if !value.is_finite() || value <= 0.0 {
-        return Err(HlsFormatError::InvalidNumber {
-            context,
-            detail: format!("expected finite float > 0.0, got `{value}`"),
-        });
+        return Err(HlsFormatError::number(context, NumberError::Positive));
     }
     Ok(())
 }

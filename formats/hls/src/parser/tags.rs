@@ -30,7 +30,10 @@ impl TextInspect for MediaRendition {
         while let Some(attr) = attrs.next(c)? {
             match attr.name {
                 "TYPE" => {
-                    media_type = Some(c.try_map_str(f.media_type, attr.value, MediaType::parse)?)
+                    media_type = Some(
+                        c.try_map_str(f.media_type, attr.value, MediaType::parse)
+                            .map_err(|e| e.at_byte(c.byte_offset_of(attr.value)))?,
+                    )
                 }
                 "GROUP-ID" => group_id = Some(attr.nonempty(c, f.group_id)?),
                 "NAME" => name = Some(attr.nonempty(c, f.name)?),
@@ -262,8 +265,10 @@ impl TextInspect for PreloadHint {
         while let Some(attr) = attrs.next(c)? {
             match attr.name {
                 "TYPE" => {
-                    hint_type =
-                        Some(c.try_map_str(f.hint_type, attr.value, PreloadHintType::parse)?)
+                    hint_type = Some(
+                        c.try_map_str(f.hint_type, attr.value, PreloadHintType::parse)
+                            .map_err(|e| e.at_byte(c.byte_offset_of(attr.value)))?,
+                    )
                 }
                 "URI" => uri = Some(attr.nonempty(c, f.uri)?),
                 "BYTERANGE-START" => {

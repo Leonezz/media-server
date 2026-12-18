@@ -5,12 +5,11 @@ use wire_codec::{FieldSpec, InspectLabel, TextCursor, TextInspect};
 
 use super::reject;
 use crate::{
-    errors::{HlsFormatError, HlsFormatResult},
+    errors::{HlsFormatError, HlsFormatResult, NumberError},
     types::ByteRange,
 };
 
 pub(super) struct Attributes<'a> {
-    raw: &'a str,
     remaining: Option<&'a str>,
     seen: HashSet<&'a str>,
     unknown: FieldSpec,
@@ -27,7 +26,6 @@ pub(super) struct Attribute<'a> {
 impl<'a> Attributes<'a> {
     pub(super) fn new(raw: &'a str, unknown: FieldSpec) -> Self {
         Self {
-            raw,
             remaining: Some(raw),
             seen: HashSet::new(),
             unknown,
@@ -62,10 +60,15 @@ impl<'a> Attributes<'a> {
             } else {
                 "empty attribute in attribute-list"
             };
-            return reject(c, self.unknown, self.raw, invalid(self.raw, reason));
+            return reject(c, self.unknown, span, invalid(self.unknown, reason));
         }
         let Some((name, value)) = span.split_once('=') else {
-            return reject(c, self.unknown, span, invalid(span, "expected KEY=VALUE"));
+            return reject(
+                c,
+                self.unknown,
+                span,
+                invalid(self.unknown, "expected KEY=VALUE"),
+            );
         };
         let name = name.trim();
         let value = value.trim();
@@ -78,7 +81,7 @@ impl<'a> Attributes<'a> {
                 c,
                 self.unknown,
                 span,
-                invalid(name, "invalid HLS attribute name"),
+                invalid(self.unknown, "invalid HLS attribute name"),
             );
         }
         if value.is_empty() {
@@ -86,11 +89,11 @@ impl<'a> Attributes<'a> {
                 c,
                 self.unknown,
                 span,
-                invalid(name, "empty HLS attribute value"),
+                invalid(self.unknown, "empty HLS attribute value"),
             );
         }
         if value.contains('"')
-            && let Err(err) = unquote(value, name)
+            && let Err(err) = unquote(value, self.unknown)
         {
             return reject(c, self.unknown, value, err);
         }
@@ -99,10 +102,7 @@ impl<'a> Attributes<'a> {
                 c,
                 self.unknown,
                 span,
-                invalid(
-                    name,
-                    format!("duplicate attribute `{name}` in attribute-list"),
-                ),
+                invalid(self.unknown, "duplicate attribute in attribute-list"),
             );
         }
         Ok(Some(Attribute { span, name, value }))
@@ -114,22 +114,23 @@ impl<'a> Attributes<'a> {
     }
 }
 
-fn invalid(name: &str, detail: impl Into<String>) -> HlsFormatError {
+fn invalid(field: FieldSpec, detail: &'static str) -> HlsFormatError {
     HlsFormatError::InvalidAttribute {
-        name: name.to_owned(),
-        detail: detail.into(),
+        name: field.descriptor().name,
+        detail,
+        byte_offset: None,
     }
 }
 
-fn unquote<'a>(raw: &'a str, name: &str) -> HlsFormatResult<&'a str> {
+fn unquote(raw: &str, field: FieldSpec) -> HlsFormatResult<&str> {
     let inner = raw
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(|| invalid(name, format!("expected quoted string, got `{raw}`")))?;
+        .ok_or_else(|| invalid(field, "expected quoted string"))?;
     if inner.contains('"') {
         return Err(invalid(
-            name,
-            format!("quoted string must not contain interior quotes: `{raw}`"),
+            field,
+            "quoted string must not contain interior quotes",
         ));
     }
     Ok(inner)
@@ -141,9 +142,8 @@ impl<'a> Attribute<'a> {
         c: &mut impl TextCursor<'a>,
         field: FieldSpec,
     ) -> HlsFormatResult<String> {
-        c.try_map_str(field, self.value, |s| {
-            unquote(s, self.name).map(str::to_owned)
-        })
+        c.try_map_str(field, self.value, |s| unquote(s, field).map(str::to_owned))
+            .map_err(|error| error.at_byte(c.byte_offset_of(self.value)))
     }
 
     pub(super) fn nonempty(
@@ -152,15 +152,13 @@ impl<'a> Attribute<'a> {
         field: FieldSpec,
     ) -> HlsFormatResult<String> {
         c.try_map_str(field, self.value, |s| {
-            let inner = unquote(s, self.name)?;
+            let inner = unquote(s, field)?;
             if inner.trim().is_empty() {
-                return Err(invalid(
-                    self.name,
-                    format!("{} must not be empty", self.name),
-                ));
+                return Err(invalid(field, "value must not be empty"));
             }
             Ok(inner.to_owned())
         })
+        .map_err(|error| error.at_byte(c.byte_offset_of(self.value)))
     }
 
     pub(super) fn byte_range(
@@ -168,7 +166,7 @@ impl<'a> Attribute<'a> {
         c: &mut impl TextCursor<'a>,
         field: FieldSpec,
     ) -> HlsFormatResult<ByteRange> {
-        match unquote(self.value, self.name) {
+        match unquote(self.value, field) {
             Ok(inner) => c.scope_str(field, inner, ByteRange::decode_text),
             Err(error) => reject(c, field, self.value, error),
         }
@@ -182,8 +180,9 @@ impl<'a> Attribute<'a> {
         c.try_map_str(field, self.value, |s| match s {
             "YES" => Ok(true),
             "NO" => Ok(false),
-            _ => Err(invalid(self.name, format!("expected YES or NO, got `{s}`"))),
+            _ => Err(invalid(field, "expected YES or NO")),
         })
+        .map_err(|error| error.at_byte(c.byte_offset_of(self.value)))
     }
 }
 
@@ -192,15 +191,10 @@ where
     N: FromStr<Err = ParseIntError>,
 {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HlsFormatError::InvalidNumber {
-            context,
-            detail: format!("expected unsigned decimal digits, got `{raw}`"),
-        });
+        return Err(HlsFormatError::number(context, NumberError::Unsigned));
     }
-    raw.parse::<N>().map_err(|e| HlsFormatError::InvalidNumber {
-        context,
-        detail: e.to_string(),
-    })
+    raw.parse::<N>()
+        .map_err(|e| HlsFormatError::number(context, e))
 }
 
 fn is_unsigned_decimal_float(raw: &str) -> bool {
@@ -234,6 +228,7 @@ where
         let val = parse_unsigned_uint::<N>(s, context)?;
         Ok((val.into(), val))
     })
+    .map_err(|e: HlsFormatError| e.at_byte(c.byte_offset_of(raw)))
 }
 
 pub(super) fn float<'a, C: TextCursor<'a>>(
@@ -242,28 +237,7 @@ pub(super) fn float<'a, C: TextCursor<'a>>(
     raw: &'a str,
     context: &'static str,
 ) -> HlsFormatResult<f64> {
-    c.try_map_float_str(field, raw, |s| {
-        if !is_unsigned_decimal_float(s) {
-            return Err(HlsFormatError::InvalidNumber {
-                context,
-                detail: format!("expected unsigned decimal float, got `{s}`"),
-            });
-        }
-        let val = s
-            .parse::<f64>()
-            .map_err(|e| HlsFormatError::InvalidNumber {
-                context,
-                detail: e.to_string(),
-            })?;
-        if !val.is_finite() || val < 0.0 {
-            return Err(HlsFormatError::InvalidNumber {
-                context,
-                detail: format!("non-finite or negative float `{s}`"),
-            });
-        }
-        let val = if val == 0.0 { 0.0 } else { val };
-        Ok((val, val))
-    })
+    decimal(c, field, raw, context, false)
 }
 
 pub(super) fn positive_float<'a, C: TextCursor<'a>>(
@@ -272,25 +246,34 @@ pub(super) fn positive_float<'a, C: TextCursor<'a>>(
     raw: &'a str,
     context: &'static str,
 ) -> HlsFormatResult<f64> {
+    decimal(c, field, raw, context, true)
+}
+
+fn decimal<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    context: &'static str,
+    positive: bool,
+) -> HlsFormatResult<f64> {
     c.try_map_float_str(field, raw, |s| {
         if !is_unsigned_decimal_float(s) {
-            return Err(HlsFormatError::InvalidNumber {
-                context,
-                detail: format!("expected unsigned positive decimal float, got `{s}`"),
-            });
+            return Err(HlsFormatError::number(context, NumberError::Decimal));
         }
         let val = s
             .parse::<f64>()
-            .map_err(|e| HlsFormatError::InvalidNumber {
+            .map_err(|e| HlsFormatError::number(context, e))?;
+        if !val.is_finite() || val < 0.0 || (positive && val == 0.0) {
+            return Err(HlsFormatError::number(
                 context,
-                detail: e.to_string(),
-            })?;
-        if !val.is_finite() || val <= 0.0 {
-            return Err(HlsFormatError::InvalidNumber {
-                context,
-                detail: format!("expected positive float > 0.0, got `{s}`"),
-            });
+                if positive {
+                    NumberError::Positive
+                } else {
+                    NumberError::NonNegative
+                },
+            ));
         }
         Ok((val, val))
     })
+    .map_err(|e| e.at_byte(c.byte_offset_of(raw)))
 }

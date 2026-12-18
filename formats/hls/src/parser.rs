@@ -100,7 +100,8 @@ fn singleton<'a>(
         raw,
         HlsFormatError::InvalidTag {
             tag,
-            detail: format!("duplicate {tag} tag in playlist"),
+            detail: "duplicate tag in playlist",
+            byte_offset: None,
         },
     )
 }
@@ -228,19 +229,13 @@ impl<'a> Preamble<'a> {
                             self.version = Some(v);
                             self.deferred.push(PreambleItem::Version(val));
                         }
-                        Err(_) => {
+                        Err(error) => {
                             self.flush(
                                 c,
                                 MasterPlaylist::F.version,
                                 MasterPlaylist::F.independent_segments,
                             );
-                            attributes::uint::<u8>(
-                                c,
-                                MasterPlaylist::F.version,
-                                val,
-                                "#EXT-X-VERSION",
-                            )?;
-                            unreachable!("invalid #EXT-X-VERSION token must fail")
+                            return reject(c, MasterPlaylist::F.version, val, error);
                         }
                     }
                 }
@@ -271,9 +266,8 @@ fn unexpected_uri<'a, T>(c: &mut impl TextCursor<'a>, uri: &'a str) -> HlsFormat
         uri,
         HlsFormatError::InvalidTag {
             tag: "#EXTINF",
-            detail: format!(
-                "unexpected standalone URI line `{uri}` without preceding #EXTINF or #EXT-X-STREAM-INF"
-            ),
+            detail: "standalone URI without preceding #EXTINF or #EXT-X-STREAM-INF",
+            byte_offset: None,
         },
     )
 }
@@ -284,6 +278,7 @@ fn reject<'a, T>(
     raw: &'a str,
     error: HlsFormatError,
 ) -> HlsFormatResult<T> {
+    let error = error.at_byte(c.byte_offset_of(raw));
     c.try_map_str::<(), _, _>(field, raw, |_| Err(error))?;
     unreachable!("a rejected token cannot produce a value")
 }
