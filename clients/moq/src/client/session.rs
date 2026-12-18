@@ -21,11 +21,12 @@ use tokio::{
     time,
 };
 use tokio_util::bytes::BytesMut;
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use super::{MoqClient, MoqClientConfig};
 use crate::{
     engine::{MoqClientEngine, MoqClientEngineParams, MoqSessionMode},
-    errors::{MoqClientError, MoqClientResult},
+    errors::{MoqClientError, MoqClientResult, TimeoutStage},
     url::MoqTargetUrl,
 };
 
@@ -69,10 +70,12 @@ impl<T: WireTap> MoqClient<T> {
 
         let resolved: Vec<SocketAddr> = lookup_host(target.socket_lookup_target())
             .await
-            .map_err(|e| MoqClientError::DnsResolution(format!("{}: {e}", target.authority)))?
+            .ctx(MoqClientError::DnsResolution, |error| {
+                frame!("moq.dns.resolve", port = target.port).with_reason(error.diagnostic())
+            })?
             .collect();
         if resolved.is_empty() {
-            return Err(MoqClientError::DnsResolution(target.authority.clone()));
+            return Err(MoqClientError::NoAddresses);
         }
 
         let remote_addr = match self.config.bind_address {
@@ -92,8 +95,19 @@ impl<T: WireTap> MoqClient<T> {
             }
         });
 
-        let udp = UdpSocket::bind(bind_addr).await?;
-        let local_addr = udp.local_addr()?;
+        let udp = UdpSocket::bind(bind_addr)
+            .await
+            .ctx(MoqClientError::Socket, |error| {
+                frame!(
+                    "moq.udp.bind",
+                    ipv6 = bind_addr.is_ipv6(),
+                    port = bind_addr.port()
+                )
+                .with_reason(error.diagnostic())
+            })?;
+        let local_addr = udp.local_addr().ctx(MoqClientError::Socket, |error| {
+            frame!("moq.udp.local_address").with_reason(error.diagnostic())
+        })?;
 
         let server_name = self
             .config
@@ -155,7 +169,13 @@ impl<T: WireTap> Session<'_, T> {
 
     /// Receive a bounded batch. No await after consuming the first datagram.
     async fn receive(&mut self) -> MoqClientResult<()> {
-        let mut packet = self.udp.recv_from(&mut self.rx).await?;
+        let mut packet = self
+            .udp
+            .recv_from(&mut self.rx)
+            .await
+            .ctx(MoqClientError::Socket, |error| {
+                frame!("moq.udp.receive", received = 0).with_reason(error.diagnostic())
+            })?;
         for i in 0..32 {
             let (len, from) = packet;
             let now = clock_now();
@@ -166,9 +186,10 @@ impl<T: WireTap> Session<'_, T> {
                 break;
             }
             packet = match self.udp.try_recv_from(&mut self.rx) {
-                Ok(next) => next,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
+                result => result.ctx(MoqClientError::Socket, |error| {
+                    frame!("moq.udp.receive", received = i + 1).with_reason(error.diagnostic())
+                })?,
             };
         }
         Ok(())
@@ -194,22 +215,20 @@ impl<T: WireTap> Session<'_, T> {
                 return Ok(self.engine.next_timeout(clock_now()));
             };
             let packet = &self.tx[..size];
-            match self.udp.try_send_to(packet, dst) {
+            let sent = match self.udp.try_send_to(packet, dst) {
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     self.config
                         .session
                         .until_cancelled(async {
                             time::timeout(self.config.idle_timeout, self.udp.send_to(packet, dst))
                                 .await
-                                .map_err(|_| MoqClientError::Timeout("datagram write"))??;
-                            Ok::<_, MoqClientError>(())
+                                .map_err(|_| MoqClientError::Timeout(TimeoutStage::DatagramWrite))
                         })
-                        .await?;
+                        .await?
                 }
-                other => {
-                    other?;
-                }
-            }
+                other => other,
+            };
+            check_datagram(sent, size)?;
         }
         Ok(Some(clock_now()))
     }
@@ -230,9 +249,38 @@ impl<T: WireTap> Session<'_, T> {
         };
         self.engine.close(clock_now(), reason);
         // A setup timeout must still send its CONNECTION_CLOSE.
-        let _ = self.flush_datagrams().await;
+        if let Err(error) = self.flush_datagrams().await {
+            log_secondary("moq.connection.close", &error);
+        }
         result
     }
+}
+
+fn check_datagram(result: std::io::Result<usize>, expected: usize) -> MoqClientResult<()> {
+    let written = result.ctx(MoqClientError::Socket, |error| {
+        frame!("moq.udp.send", expected).with_reason(error.diagnostic())
+    })?;
+    if written != expected {
+        return Err(MoqClientError::ShortDatagram { written, expected });
+    }
+    Ok(())
+}
+
+fn log_secondary(stage: &'static str, error: &MoqClientError) {
+    if matches!(
+        error,
+        MoqClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
+    ) {
+        return;
+    }
+    log_failure!(
+        WARN,
+        "moq.cleanup",
+        error,
+        error.diagnostic_or("client.moq"),
+        "secondary failure during MoQ session shutdown",
+        stage = stage
+    );
 }
 
 fn clock_now() -> Instant {

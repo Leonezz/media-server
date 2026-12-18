@@ -66,7 +66,7 @@ use futures::{Sink, StreamExt};
 use moq_client::{
     client::{MoqClient, MoqClientConfig},
     engine::MoqPublishMode,
-    errors::MoqClientError,
+    errors::{MoqClientError, TimeoutStage},
 };
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
@@ -951,7 +951,10 @@ async fn loss_of_the_final_quic_ack_is_not_a_successful_short_publication() {
         .await
         .expect("retransmissions must not renew the drain timeout");
     assert!(
-        matches!(result, Err(MoqClientError::Timeout("publish drain"))),
+        matches!(
+            result,
+            Err(MoqClientError::Timeout(TimeoutStage::PublishDrain))
+        ),
         "{result:?}"
     );
     env.tasks.shutdown().await;
@@ -1100,6 +1103,14 @@ async fn upstream_eof_preserves_the_sink_close_error() {
 
 #[tokio::test]
 async fn server_shutdown_is_not_upstream_eof_and_preserves_the_primary_error() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let env = TestMoqEnv::start(None).await;
     let url = env.raw_quic_url("live", "shutdown");
     // Keep the publication independent of the MoQ server so shutdown cannot
@@ -1140,6 +1151,13 @@ async fn server_shutdown_is_not_upstream_eof_and_preserves_the_primary_error() {
     closed
         .try_recv()
         .expect("the accepted prefix must still drain");
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("moq.subscription.drain").count(),
+        1,
+        "{output}"
+    );
+    assert!(output.contains("client.delivery_timeout"), "{output}");
     assert!(
         matches!(
             result,

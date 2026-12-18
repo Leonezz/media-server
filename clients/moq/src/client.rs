@@ -31,15 +31,15 @@ use tokio::{sync::mpsc, time};
 use self::control::{PendingControls, SetupOutcome, await_setup_with_controls};
 use crate::{
     engine::{MoqFetchBatch, MoqPublishMode, MoqSessionMode},
-    errors::{MoqClientError, MoqClientResult},
+    errors::{MoqClientError, MoqClientResult, TimeoutStage},
 };
 
 impl MoqSessionMode {
-    fn setup_stage(&self) -> &'static str {
+    fn setup_stage(&self) -> TimeoutStage {
         match self {
-            Self::PullSubscribe { .. } => "subscribe setup",
-            Self::PullFetch { .. } => "fetch setup",
-            Self::Push { .. } => "publish setup",
+            Self::PullSubscribe { .. } => TimeoutStage::SubscribeSetup,
+            Self::PullFetch { .. } => TimeoutStage::FetchSetup,
+            Self::Push { .. } => TimeoutStage::PublishSetup,
         }
     }
 }

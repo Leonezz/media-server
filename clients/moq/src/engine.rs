@@ -199,9 +199,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             return Err(MoqClientError::InvalidCredential);
         }
         if params.transport_path.contains(['?', '#']) {
-            return Err(MoqClientError::InvalidUrl(
-                "invalid transport route".to_owned(),
-            ));
+            return Err(MoqClientError::InvalidUrl("invalid transport route"));
         }
         let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
         let (ch, conn) = ep

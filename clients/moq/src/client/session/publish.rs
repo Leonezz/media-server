@@ -7,7 +7,7 @@ use super::{Session, clock_now, sleep_until_optional};
 use crate::{
     client::control,
     engine::{MoqClientEngineEvent, PublishDrain},
-    errors::{MoqClientError, MoqClientResult},
+    errors::{MoqClientError, MoqClientResult, TimeoutStage},
 };
 
 impl<T: WireTap> Session<'_, T> {
@@ -61,7 +61,7 @@ impl<T: WireTap> Session<'_, T> {
                     .publish_negotiation_deadline(self.config.setup_timeout)?
                 {
                     if now >= neg_deadline {
-                        return Err(MoqClientError::Timeout("publish acceptance"));
+                        return Err(MoqClientError::Timeout(TimeoutStage::PublishAcceptance));
                     }
                     next_deadline =
                         Some(next_deadline.map_or(neg_deadline, |d| d.min(neg_deadline)));
@@ -71,7 +71,7 @@ impl<T: WireTap> Session<'_, T> {
                         return Ok(());
                     }
                     if now >= deadline {
-                        return Err(MoqClientError::Timeout("publish drain"));
+                        return Err(MoqClientError::Timeout(TimeoutStage::PublishDrain));
                     }
                     next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
                 } else if !self.engine.can_accept_push_frame() {
@@ -80,7 +80,7 @@ impl<T: WireTap> Session<'_, T> {
                         .get_or_insert_with(|| PublishDrain::new(now, progress))
                         .deadline(now, progress, self.config.idle_timeout)?;
                     if now >= stall_dl {
-                        return Err(MoqClientError::Timeout("publish drain"));
+                        return Err(MoqClientError::Timeout(TimeoutStage::PublishDrain));
                     }
                     next_deadline = Some(next_deadline.map_or(stall_dl, |d| d.min(stall_dl)));
                 } else {

@@ -5,7 +5,7 @@ use tokio::time;
 use super::{Session, clock_now, sleep_until_optional};
 use crate::{
     engine::{MoqClientEngineEvent, MoqFetchBatch},
-    errors::{MoqClientError, MoqClientResult},
+    errors::{MoqClientError, MoqClientResult, TimeoutStage},
 };
 
 impl<T: WireTap> Session<'_, T> {
@@ -46,7 +46,7 @@ impl<T: WireTap> Session<'_, T> {
 
             let now = clock_now();
             if now >= overall_deadline {
-                return Err(MoqClientError::Timeout("standalone FETCH"));
+                return Err(MoqClientError::Timeout(TimeoutStage::StandaloneFetch));
             }
 
             self.engine.drive(now);

@@ -40,7 +40,15 @@ impl<T: WireTap> Session<'_, T> {
                 let drained =
                     drain_delivery_before_exit(&config.session, &mut delivery, &mut control_rx)
                         .await;
-                result.and(drained)
+                match result {
+                    Ok(()) => drained,
+                    Err(primary) => {
+                        if let Err(error) = drained {
+                            super::log_secondary("moq.subscription.drain", &error);
+                        }
+                        Err(primary)
+                    }
+                }
             }
             immediate => self.finish(immediate.map(drop)).await,
         }

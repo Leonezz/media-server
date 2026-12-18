@@ -8,7 +8,7 @@ use tokio::{sync::mpsc, time};
 use super::MoqControl;
 use crate::{
     engine::{MAX_PENDING_FETCHES, MoqClientEngine},
-    errors::{MoqClientError, MoqClientResult},
+    errors::{MoqClientError, MoqClientResult, TimeoutStage},
 };
 
 pub(super) async fn receive<C>(rx: &mut Option<mpsc::Receiver<C>>) -> Option<C> {
@@ -76,7 +76,7 @@ pub(super) async fn await_setup_with_controls<V, C: Into<MoqControl>>(
     session: &client_utils::sink::SessionOptions,
     control_rx: &mut Option<mpsc::Receiver<C>>,
     controls: &mut PendingControls,
-    timeout_stage: &'static str,
+    timeout_stage: TimeoutStage,
     fut: impl std::future::Future<Output = MoqClientResult<V>>,
 ) -> MoqClientResult<SetupOutcome<V>> {
     tokio::pin!(fut);
@@ -156,7 +156,7 @@ mod tests {
             &session,
             &mut control_rx,
             &mut early,
-            "subscribe setup",
+            TimeoutStage::SubscribeSetup,
             pending::<MoqClientResult<()>>(),
         )
         .await
@@ -172,7 +172,7 @@ mod tests {
             &cancel_session,
             &mut no_ctrl,
             &mut PendingControls::default(),
-            "publish setup",
+            TimeoutStage::PublishSetup,
             pending::<MoqClientResult<()>>(),
         )
         .await

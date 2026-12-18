@@ -1,6 +1,6 @@
 use moq_formats::errors::MoqFormatError;
 use thiserror::Error;
-use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, with_context};
+use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -43,6 +43,29 @@ impl MoqProtoError {
     pub(crate) fn decode(error: MoqFormatError, operation: &'static str) -> Self {
         let frame = ContextFrame::new(operation).with_reason(error.diagnostic());
         ContextError::with_frame(error, frame).into_variant(Self::Decode)
+    }
+}
+
+impl Diagnostic for MoqProtoError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::EncodeSubgroupHeader(_) => reason!("moq.encode_subgroup_header"),
+            Self::EncodeObject(_) => reason!("moq.encode_object"),
+            Self::EncodeDatagram(_) => reason!("moq.encode_datagram"),
+            Self::TimeoutOverflow(stage) => reason!("moq.timeout_overflow", stage = *stage),
+            Self::Format(error) => return error.diagnostic(),
+            Self::EmptyPins => reason!("moq.empty_pins"),
+            Self::Tls(_) => reason!("moq.tls"),
+            Self::QuicConfig(_) => reason!("moq.quic_config"),
+            Self::Connect(_) => reason!("moq.connect"),
+            Self::Protocol(_) => reason!("moq.protocol"),
+            Self::Decode(cause) => cause
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("moq.decode")),
+            Self::ConnectRejected(status) => reason!("moq.connect_rejected", status = *status),
+        })
     }
 }
 

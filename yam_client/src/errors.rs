@@ -222,9 +222,6 @@ impl ClientError {
             | Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }
-            Self::Moq(moq_client::errors::MoqClientError::Timeout(_)) => {
-                reason!("client.timeout")
-            }
             Self::HttpFlv(_) => reason!("client.httpflv"),
             Self::HttpFmp4(_) => reason!("client.httpfmp4"),
             Self::Cmaf(_) => reason!("client.cmaf"),
@@ -233,7 +230,7 @@ impl ClientError {
             Self::Rtsp(error) => error.diagnostic_or("client.rtsp"),
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
-            Self::Moq(_) => reason!("client.moq"),
+            Self::Moq(error) => error.diagnostic_or("client.moq"),
             Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
                 .and_then(Diagnostic::diagnostic)
                 .unwrap_or_else(|| reason!("client.turn")),
@@ -275,6 +272,10 @@ mod tests {
             detail: "PRIVATE_USER".into(),
         });
         assert_eq!(err.public_message(), "rtsp.authentication method=DESCRIBE");
+        let err = ClientError::Moq(moq_client::errors::MoqClientError::Timeout(
+            moq_client::errors::TimeoutStage::PublishDrain,
+        ));
+        assert_eq!(err.public_message(), "client.timeout stage=publish_drain");
     }
 
     #[test]

@@ -1,8 +1,34 @@
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 use moq_formats::transport::error_codes::{RequestErrorCode, StreamResetErrorCode};
 use moq_proto::{connection_driver::ConnectionClose, moqt_engine::OutboundSubgroupKey};
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutStage {
+    PublishSetup,
+    FetchSetup,
+    SubscribeSetup,
+    PublishAcceptance,
+    PublishDrain,
+    StandaloneFetch,
+    DatagramWrite,
+}
+
+impl TimeoutStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::PublishSetup => "publish_setup",
+            Self::FetchSetup => "fetch_setup",
+            Self::SubscribeSetup => "subscribe_setup",
+            Self::PublishAcceptance => "publish_acceptance",
+            Self::PublishDrain => "publish_drain",
+            Self::StandaloneFetch => "standalone_fetch",
+            Self::DatagramWrite => "datagram_write",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Error)]
 pub enum PublishFailure {
@@ -25,19 +51,27 @@ pub enum PublishFailure {
     },
 }
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum MoqClientError {
     #[error("expected a non-empty native MOQT USE_VALUE credential")]
     InvalidCredential,
 
     #[error("invalid MoQ URL: {0}")]
-    InvalidUrl(String),
-
-    #[error("DNS resolution failed for '{0}'")]
-    DnsResolution(String),
-
-    #[error("io error: {0}")]
-    Io(#[from] io::Error),
+    InvalidUrl(&'static str),
+    #[context]
+    #[error("invalid MoQ target")]
+    ParseTarget,
+    #[context]
+    #[error("MoQ DNS lookup failed")]
+    DnsResolution,
+    #[error("MoQ DNS lookup returned no addresses")]
+    NoAddresses,
+    #[context]
+    #[error("MoQ socket operation failed")]
+    Socket,
+    #[error("sent {written} of {expected} MoQ datagram bytes")]
+    ShortDatagram { written: usize, expected: usize },
 
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
@@ -60,8 +94,8 @@ pub enum MoqClientError {
     #[error("MoQ media stream reset before FIN ({0:?})")]
     MediaInterrupted(StreamResetErrorCode),
 
-    #[error("MoQ operation timed out during {0}")]
-    Timeout(&'static str),
+    #[error("MoQ operation timed out during {}", .0.label())]
+    Timeout(TimeoutStage),
 
     #[error("MoQ publish failed: {0}")]
     PublishFailed(#[from] PublishFailure),
@@ -73,6 +107,46 @@ pub enum MoqClientError {
 impl From<moq_proto::errors::MoqProtoError> for MoqClientError {
     fn from(error: moq_proto::errors::MoqProtoError) -> Self {
         Self::Proto(Arc::new(error))
+    }
+}
+
+impl Diagnostic for MoqClientError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::InvalidCredential => reason!("moq.invalid_credential"),
+            Self::InvalidUrl(_) | Self::ParseTarget(_) => reason!("moq.invalid_url"),
+            Self::DnsResolution(_) => reason!("moq.dns"),
+            Self::NoAddresses => reason!("moq.no_addresses"),
+            Self::Socket(_) => reason!("moq.socket"),
+            Self::ShortDatagram { written, expected } => reason!(
+                "moq.short_datagram",
+                written = *written,
+                expected = *expected
+            ),
+            Self::ClientUtils(error) => error.reason(),
+            Self::Format(error) => return error.diagnostic(),
+            Self::Adapter(error) => error.reason(),
+            Self::Proto(error) => return error.diagnostic(),
+            Self::ControlQueueFull => reason!("moq.control_queue_full"),
+            Self::RequestRejected { code } => {
+                reason!("moq.request_rejected", status = code.to_code())
+            }
+            Self::MediaInterrupted(code) => {
+                reason!("moq.media_interrupted", status = code.to_code())
+            }
+            Self::Timeout(stage) => reason!("client.timeout", stage = stage.label()),
+            Self::PublishFailed(error) => match error {
+                PublishFailure::Encoding(error) => return error.diagnostic(),
+                PublishFailure::StreamStopped { code, .. } => {
+                    reason!("moq.publish_stopped", status = code.to_code())
+                }
+                PublishFailure::QueueFull => reason!("moq.publish_queue_full"),
+                PublishFailure::InputClosed => reason!("moq.publish_input_closed"),
+                PublishFailure::RequestUnavailable => reason!("moq.publish_request_unavailable"),
+                PublishFailure::ObjectUnavailable => reason!("moq.publish_object_unavailable"),
+            },
+            Self::ConnectionClosed(close) => close.reason(),
+        })
     }
 }
 
