@@ -12,11 +12,12 @@ use std::{
 };
 
 use client_utils::{
+    errors::ClientUtilsError,
     http::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
         HttpMethod, HttpResponseHead,
     },
-    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
+    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, settle_delivery},
     tap::{NoopTap, WireTap},
 };
 use flv_formats::header::FLVHeader;
@@ -165,53 +166,57 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
         let idle_timeout = self.config.read_idle_timeout;
 
         let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
-        'body: loop {
-            // Keep one body read alive across media wakeups. Its idle deadline
-            // must never restart merely because the consumer made progress.
-            let read = timeout(idle_timeout, conn.next_body_chunk());
-            tokio::pin!(read);
-            let chunk = loop {
-                tokio::select! {
-                    _=session.cancellation.cancelled()=>break 'body,
-                    command=recv_control(&mut control_rx)=>{
-                        if command==Some(ClientControl::Stop){break 'body}
-                    }
-                    result=delivery.progress()=>{
-                        if result?==DeliveryProgress::ConsumerClosed{break 'body}
-                    }
-                    result=&mut read=>break result.map_err(|_| HttpFlvClientError::ReadIdleTimeout(idle_timeout))??,
-                }
-            };
-            let Some(chunk) = chunk else {
-                demux.finish_eof()?;
-                let drain = delivery.drain(false);
-                tokio::pin!(drain);
-                loop {
+        let read_body = async {
+            loop {
+                // Keep the read and its original idle deadline across Sink wakeups.
+                let read = timeout(idle_timeout, conn.next_body_chunk());
+                tokio::pin!(read);
+                let chunk = loop {
                     tokio::select! {
-                        _=session.cancellation.cancelled()=>break 'body,
-                        command=recv_control(&mut control_rx)=>if command==Some(ClientControl::Stop){break 'body},
-                        result=&mut drain=>{result?;break 'body}
+                        result = delivery.progress() => {
+                            if result? == DeliveryProgress::ConsumerClosed { return Ok(()); }
+                        }
+                        result = &mut read => break result.map_err(|_| HttpFlvClientError::ReadIdleTimeout(idle_timeout))??,
                     }
+                };
+                let Some(chunk) = chunk else {
+                    return demux.finish_eof();
+                };
+                let awaiting_header = demux.flv_header().is_none();
+                let decoded = demux.push_bytes(&chunk, Instant::now(), &mut shared_tap, &mut batch);
+                if awaiting_header && demux.flv_header().is_some_and(|h| h.has_video()) {
+                    delivery.set_video_track(true);
                 }
-            };
-            batch.clear();
-            let awaiting_header = demux.flv_header().is_none();
-            demux.push_bytes(&chunk, Instant::now(), &mut shared_tap, &mut batch)?;
-            if awaiting_header && demux.flv_header().is_some_and(|h| h.has_video()) {
-                delivery.set_video_track(true);
+                let offered = async {
+                    for item in batch.drain(..) {
+                        while !delivery.can_accept(&item) {
+                            if delivery.progress().await? == DeliveryProgress::ConsumerClosed {
+                                return Ok(false);
+                            }
+                        }
+                        delivery.offer(item)?;
+                    }
+                    Ok(true)
+                }
+                .await;
+                if !settle_delivery("httpflv.prefix", decoded, offered)? {
+                    return Ok(());
+                }
             }
-            for item in batch.drain(..) {
-                while !delivery.can_accept(&item) {
-                    tokio::select! {
-                        _=session.cancellation.cancelled()=>break 'body,
-                        command=recv_control(&mut control_rx)=>if command==Some(ClientControl::Stop){break 'body},
-                        result=delivery.progress()=>if result?==DeliveryProgress::ConsumerClosed{break 'body},
-                    }
-                }
-                delivery.offer(item)?;
+        };
+        let upstream = session.until_stopped(&mut control_rx, read_body).await;
+        // Active HTTP-FLV cancellation, like explicit Stop, ends the pull
+        // without turning a partial input into an EOF validation failure.
+        if !matches!(upstream, Ok(None)) {
+            let drained = session
+                .until_stopped(&mut control_rx, delivery.drain(false))
+                .await;
+            match settle_delivery("httpflv.drain", upstream.map(drop), drained.map(drop)) {
+                Err(HttpFlvClientError::ClientUtils(ClientUtilsError::Cancelled))
+                    if session.cancellation.is_cancelled() => {}
+                result => result?,
             }
         }
-
         Ok(HttpFlvPullReport {
             final_url,
             response_head,
@@ -220,20 +225,5 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
             frames_emitted: demux.frames_emitted(),
             bytes_received: demux.bytes_received(),
         })
-    }
-}
-
-async fn recv_control(
-    control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
-) -> Option<ClientControl> {
-    match control_rx.as_deref_mut() {
-        Some(rx) => match rx.recv().await {
-            Some(cmd) => Some(cmd),
-            None => {
-                *control_rx = None;
-                std::future::pending().await
-            }
-        },
-        None => std::future::pending().await,
     }
 }

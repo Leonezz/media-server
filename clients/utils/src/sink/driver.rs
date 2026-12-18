@@ -72,19 +72,35 @@ impl SessionOptions {
         controls: &mut Option<&mut tokio::sync::mpsc::Receiver<super::ClientControl>>,
         operation: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
+        self.until_stopped(controls, operation)
+            .await?
+            .ok_or_else(|| ClientUtilsError::Cancelled.into())
+    }
+
+    /// Keep one operation in flight when feedback no longer applies. A Stop
+    /// is a clean interruption (None), independent of hard cancellation.
+    pub async fn until_stopped<T, E: From<ClientUtilsError>>(
+        &self,
+        controls: &mut Option<&mut tokio::sync::mpsc::Receiver<super::ClientControl>>,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> Result<Option<T>, E> {
         tokio::pin!(operation);
         loop {
+            if self.cancellation.is_cancelled() {
+                return Err(ClientUtilsError::Cancelled.into());
+            }
             tokio::select! {
-                _=self.cancellation.cancelled()=>return Err(ClientUtilsError::Cancelled.into()),
-                command=async{controls.as_deref_mut().unwrap().recv().await},if controls.is_some()=>match command{
-                    Some(super::ClientControl::Stop)=>return Err(ClientUtilsError::Cancelled.into()),
-                    Some(_)=>{},
-                    None=>*controls=None,
+                _ = self.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled.into()),
+                command = async { controls.as_deref_mut().unwrap().recv().await }, if controls.is_some() => match command {
+                    Some(super::ClientControl::Stop) => return Ok(None),
+                    Some(_) => {},
+                    None => *controls = None,
                 },
-                result=&mut operation=>return result,
+                result = &mut operation => return result.map(Some),
             }
         }
     }
+
     pub async fn until_cancelled<T, E: From<ClientUtilsError>>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
