@@ -5,7 +5,7 @@ use bytes::Bytes;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo},
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    video::{InbandParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use media_core::MediaFrame;
 use mp4_formats::boxes::{HandlerType, MovieBox, MovieFragmentBox, TrackBox, TrackExtendsBox};
@@ -19,10 +19,7 @@ use crate::{
         IndexedSample, PresentationEdit, compute_edit_shift_ns, expand_track_samples,
         normalize_timelines, ticks_to_ns,
     },
-    track::{
-        DecodedTrackConfig, build_stream_metadata, decode_sample_entry, extract_inband_h264_config,
-        extract_inband_hevc_config,
-    },
+    track::{DecodedTrackConfig, build_stream_metadata, decode_sample_entry},
 };
 
 // Description tables are immutable and shared with a pending fragment. Only the
@@ -32,6 +29,7 @@ struct SelectedTrack {
     descriptions: Arc<[DecodedTrackConfig]>,
     active_slot: usize,
     inband_config: Option<Arc<VideoConfig>>,
+    parameters: Option<InbandParameterSets>,
     edit: Option<PresentationEdit>,
     frag: TrackFragmentDefaults,
 }
@@ -73,6 +71,7 @@ impl SelectedTrack {
             descriptions: descriptions.into(),
             active_slot: initial_slot,
             inband_config: None,
+            parameters: None,
             edit: PresentationEdit::from_track(trak, moov.mvhd.timescale, stbl_end_dts_ticks),
             frag,
         })
@@ -132,25 +131,25 @@ impl SelectedTrack {
                 )?;
                 if changed {
                     self.inband_config = None;
+                    self.parameters = None;
                 }
                 if *inband_parameter_sets {
-                    let updated = match &unit {
-                        VideoFrameUnit::H264 { nal_units } => extract_inband_h264_config(nal_units),
-                        VideoFrameUnit::Hevc { nal_units } => extract_inband_hevc_config(nal_units),
-                        _ => None,
-                    };
-                    if let Some(new_config) = updated
+                    if self.parameters.is_none() {
+                        self.parameters = InbandParameterSets::from_config(config);
+                    }
+                    if let Some(sets) = &mut self.parameters
+                        && let Some(updated) = sets.observe(config, &unit)?
                         && !self
                             .inband_config
                             .as_deref()
                             .unwrap_or(config)
-                            .same_decoder_config(&new_config)
+                            .same_decoder_config(&updated)
                     {
-                        self.inband_config = Some(Arc::new(new_config));
+                        self.inband_config = Some(Arc::new(updated));
                         emit_config = true;
                     }
                 }
-                let is_key = unit.has_idr()
+                let is_key = unit.is_random_access()
                     || (sample.is_sync
                         && (flags_explicit
                             || !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC)));

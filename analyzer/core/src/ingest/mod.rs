@@ -115,7 +115,7 @@ fn index_nalu(
         let nal_type = ty.as_u8();
         let frame_kind = if ty.is_parameter_set() {
             FrameKind::Config
-        } else if matches!(nal_type, 16..=21) {
+        } else if ty.is_random_access() {
             FrameKind::VideoKey
         } else if ty.is_vcl() {
             FrameKind::VideoDelta

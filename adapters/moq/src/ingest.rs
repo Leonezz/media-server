@@ -402,7 +402,7 @@ impl MoqIngestEngine {
                     }
 
                     let unit = VideoFrameUnit::H264 { nal_units };
-                    let is_key = marked_key || unit.has_idr();
+                    let is_key = marked_key || unit.is_random_access();
 
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
@@ -430,7 +430,7 @@ impl MoqIngestEngine {
                         });
                     }
                     let unit = VideoFrameUnit::Hevc { nal_units };
-                    let is_key = marked_key || unit.has_idr();
+                    let is_key = marked_key || unit.is_random_access();
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
                             VideoCodecCommon::HEVC,

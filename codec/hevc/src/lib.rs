@@ -43,6 +43,11 @@ mod tests {
         assert!(HevcNaluType::IdrWRadl.is_vcl());
         assert!(HevcNaluType::IdrWRadl.is_irap());
         assert!(HevcNaluType::IdrWRadl.is_idr());
+        for t in 0..=63 {
+            let kind = HevcNaluType::try_from(t).unwrap();
+            assert_eq!(kind.is_irap(), (16..=23).contains(&t));
+            assert_eq!(kind.is_random_access(), (16..=21).contains(&t));
+        }
 
         assert!(matches!(
             HevcNaluHeader::try_from([0xC0, 0x01]),

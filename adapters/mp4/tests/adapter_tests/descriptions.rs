@@ -365,6 +365,61 @@ fn summarize(frames: &[MediaFrame]) -> Vec<String> {
 }
 
 #[test]
+fn avc3_pps_only_update_uses_declared_sps_and_resets_with_description() {
+    let mut wire = description_init(2);
+    let at = wire.windows(4).rposition(|tag| tag == b"avc1").unwrap();
+    wire[at..at + 4].copy_from_slice(b"avc3");
+    let mut pps = higher_level_avcc()
+        .picture_parameter_sets
+        .remove(0)
+        .parameter_set;
+    pps.pic_init_qp_minus26 += 1;
+    let updated = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+    let mut sample = (updated.len() as u16).to_be_bytes().to_vec();
+    sample.extend_from_slice(&updated);
+    sample.extend(two_byte_idr());
+    wire.extend(description_fragment(1, Some(2), &sample, true));
+    wire.extend(description_fragment(2, Some(2), &sample, true));
+    wire.extend(description_fragment(
+        3,
+        Some(1),
+        &len_prefixed_sample(TEST_IDR_NALU),
+        true,
+    ));
+    wire.extend(description_fragment(4, Some(2), &two_byte_idr(), true));
+    let mut reader = Mp4Demuxer::open(Cursor::new(&wire), Mp4DemuxConfig::default()).unwrap();
+    let original = higher_level_avcc().picture_parameter_sets[0]
+        .parameter_set
+        .pic_init_qp_minus26;
+    for _ in 0..2 {
+        let mut configs = vec![];
+        while let Some(frame) = reader.next_frame().unwrap() {
+            if let MediaFrame::VideoConfig { config, .. } = frame {
+                config.validate_parameter_sets().unwrap();
+                let VideoConfig::H264(c) = *config else {
+                    panic!()
+                };
+                let avcc = c.avc_decoder_configuration_record.unwrap();
+                configs.push((
+                    avcc.length_size_minus_one + 1,
+                    c.pps.unwrap().pic_init_qp_minus26,
+                ));
+            }
+        }
+        assert_eq!(
+            configs,
+            [
+                (2, original),
+                (2, original + 1),
+                (4, original),
+                (2, original)
+            ]
+        );
+        reader.rewind().unwrap();
+    }
+}
+
+#[test]
 fn fragmented_description_changes_reconfigure_all_demuxers() {
     let mut fmp4_multi = description_init(1);
     fmp4_multi.extend(description_fragment(

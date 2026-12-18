@@ -1156,8 +1156,8 @@ impl LiveSessionAccumulator {
                 payload,
             } => {
                 let codec = map_video_codec(frame_info.codec_id);
-                let is_key =
-                    matches!(frame_info.frame_type, FrameType::KeyFrame) || payload.has_idr();
+                let is_key = matches!(frame_info.frame_type, FrameType::KeyFrame)
+                    || payload.is_random_access();
                 let (tid, gop_index) = self.video_track(&codec, frame_info.layer_id, is_key);
                 let mut sub_units = Vec::new();
                 let frame_start = self.wire_buf.len();

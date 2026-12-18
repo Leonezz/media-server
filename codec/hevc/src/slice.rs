@@ -12,16 +12,16 @@ use std::sync::Arc;
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     BitCursor, FieldSpec, InspectLabel, RbspBitReader, SyntaxTree, SyntaxValue, WireCodecError,
-    WireCodecResult, WireDecode, WireSchema,
+    WireCodecResult, WireDecode, WireEncode, WireSchema,
     inspect::{OwnedRbspBitReader, TracedBitSource},
     inspect_rbsp,
 };
 
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
-    hvcc::HevcDecoderConfigurationRecord,
+    hvcc::{HevcDecoderConfigurationRecord, HevcParameterSetArray, HevcTemporalLayerCount},
     nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType},
-    params::{HevcChromaFormatIdc, HevcPpsId, HevcVps},
+    params::{HevcChromaFormatIdc, HevcPps, HevcPpsId, HevcSps, HevcVps},
     ptl::HevcProfileIdc,
 };
 
@@ -59,7 +59,7 @@ fn update<T: Clone, const N: usize>(
     }
     Arc::make_mut(table)[i] = Some(StoredSet {
         parsed: Arc::new(value),
-        nalu: nalu.clone(),
+        nalu: HevcNalUnit::new(nalu.header, Bytes::copy_from_slice(&nalu.payload)),
     });
     true
 }
@@ -144,8 +144,103 @@ impl HevcParameterSets {
         HevcNalUnit::decode_exact(raw).is_ok_and(|nalu| self.observe(&nalu))
     }
 
-    pub(crate) fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
-        if nalu.header.layer_id != HevcLayerId::BASE {
+    /// Update only the base-layer entries we parsed. Keep SEI, extension
+    /// arrays, original array ordering, framing and non-base-layer NALs.
+    pub fn decoder_record(
+        &self,
+        base: &HevcDecoderConfigurationRecord,
+    ) -> HevcCodecResult<Option<HevcDecoderConfigurationRecord>> {
+        fn merge<T, const N: usize>(
+            record: &mut HevcDecoderConfigurationRecord,
+            kind: HevcNaluType,
+            table: &SetTable<T, N>,
+            id: impl Fn(&HevcNalUnit) -> Option<u8>,
+        ) -> HevcCodecResult<()> {
+            let Some(table) = table else { return Ok(()) };
+            let mut seen = [false; N];
+            for array in record.arrays.iter_mut().filter(|a| a.nal_unit_type == kind) {
+                for bytes in &mut array.nalus {
+                    let unit = HevcNalUnit::decode_exact(bytes.clone())?;
+                    if unit.header.layer_id == HevcLayerId::BASE
+                        && let Some(i) = id(&unit).map(usize::from)
+                        && let Some(replacement) = &table[i]
+                    {
+                        *bytes = replacement.nalu.encode_to_bytes()?;
+                        seen[i] = true;
+                    }
+                }
+            }
+            for (i, entry) in table.iter().enumerate() {
+                if let Some(entry) = entry
+                    && !seen[i]
+                {
+                    let bytes = entry.nalu.encode_to_bytes()?;
+                    if let Some(array) = record.arrays.iter_mut().find(|a| a.nal_unit_type == kind)
+                    {
+                        array.nalus.push(bytes);
+                    } else {
+                        record.arrays.push(HevcParameterSetArray {
+                            array_completeness: false,
+                            nal_unit_type: kind,
+                            nalus: vec![bytes],
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        // A new PPS (or SPS) may precede its dependency in an earlier AU.
+        // Keep that update pending without publishing an invalid hvcC.
+        if self
+            .pps
+            .iter()
+            .flat_map(|t| t.iter().flatten())
+            .any(|p| self.decoder_parameters(p.parsed.pps.pps_id.get()).is_none())
+            || self.vps.as_ref().is_some_and(|v| {
+                self.sequences()
+                    .any(|s| v[usize::from(s.sps.vps_id.get())].is_none())
+            })
+        {
+            return Ok(None);
+        }
+        let mut record = base.clone();
+        merge(&mut record, HevcNaluType::VpsNut, &self.vps, |n| {
+            HevcVps::from_nalu(n).ok().map(|p| p.vps_id.get())
+        })?;
+        merge(&mut record, HevcNaluType::SpsNut, &self.sps, |n| {
+            HevcSps::from_nalu(n).ok().map(|p| p.sps_id.get())
+        })?;
+        merge(&mut record, HevcNaluType::PpsNut, &self.pps, |n| {
+            HevcPps::from_nalu(n).ok().map(|p| p.pps_id.get())
+        })?;
+        let Some(pps) = record
+            .first_nalu_of_type(HevcNaluType::PpsNut)
+            .and_then(|n| HevcPps::from_nalu(&n).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(s) = self
+            .sps
+            .as_ref()
+            .and_then(|sets| sets[usize::from(pps.sps_id.get())].as_ref())
+        else {
+            return Ok(None);
+        };
+        let s = &s.parsed.sps;
+        record.profile_tier_level = s.profile_tier_level;
+        record.chroma_format = s.chroma_format_idc;
+        record.bit_depth_luma = s.bit_depth_luma;
+        record.bit_depth_chroma = s.bit_depth_chroma;
+        record.num_temporal_layers =
+            HevcTemporalLayerCount::from_3bits(s.max_sub_layers_minus1.get() + 1);
+        record.temporal_id_nested = s.temporal_id_nesting_flag;
+        Ok(Some(record))
+    }
+
+    pub fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
+        if nalu.header.layer_id != HevcLayerId::BASE
+            || nalu.payload.len() > usize::from(u16::MAX) - 2
+        {
             return false;
         }
         match nalu.header.nal_unit_type {
@@ -866,6 +961,20 @@ mod tests {
         .unwrap();
         assert!(newer.observe_bytes(updated.clone()));
         let active = newer.decoder_parameters(0).unwrap();
+        let mut base = cfg.clone();
+        base.length_size = crate::hvcc::HevcNaluLengthSize::TwoBytes;
+        base.avg_frame_rate = 123;
+        let refreshed = newer.decoder_record(&base).unwrap().unwrap();
+        assert_eq!(
+            refreshed.first_raw_of_type(HevcNaluType::PpsNut),
+            Some(&updated)
+        );
+        assert_eq!(refreshed.length_size, base.length_size);
+        assert_eq!(refreshed.avg_frame_rate, 123);
+        assert_eq!(
+            refreshed.first_raw_of_type(HevcNaluType::SpsNut),
+            base.first_raw_of_type(HevcNaluType::SpsNut)
+        );
         assert_eq!(active.pps.encode_to_bytes().unwrap(), updated);
         assert_ne!(sets.decoder_parameters(0).unwrap().pps, active.pps);
         assert!(newer.decoder_parameters(u8::MAX).is_none());

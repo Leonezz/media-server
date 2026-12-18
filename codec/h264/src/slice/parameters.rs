@@ -11,8 +11,11 @@ use wire_codec::{
 
 use super::invalid_escape;
 use crate::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    errors::H264CodecError,
+    avc_decoder_configuration_record::{
+        AvcDecoderConfigurationRecord, ParameterSetInAvcDecoderConfigurationRecord as Entry,
+        SpsExtRelated,
+    },
+    errors::{H264CodecError, H264CodecResult},
     nalu::NalUnit,
     nalu_type::NALUType,
     pps::Pps,
@@ -183,9 +186,69 @@ impl AvcParameterSets {
         NalUnit::decode_exact(raw).is_ok_and(|n| self.observe(&n))
     }
 
-    pub(crate) fn observe(&mut self, n: &NalUnit) -> bool {
+    /// Export every effective ID while preserving the original primary PPS and
+    /// NAL framing. An SPS-only update may leave its PPS pending until a later AU.
+    pub fn decoder_record(
+        &self,
+        base: &AvcDecoderConfigurationRecord,
+    ) -> H264CodecResult<Option<AvcDecoderConfigurationRecord>> {
+        let mut pictures: Vec<_> = self.pictures.values().map(|(_, p)| p.as_ref()).collect();
+        let mut sequences: Vec<_> = self.sequences().collect();
+        pictures.sort_by_key(|p| {
+            base.picture_parameter_sets
+                .iter()
+                .position(|v| v.parameter_set.pic_parameter_set_id == p.pic_parameter_set_id)
+                .unwrap_or(usize::MAX)
+        });
+        sequences.sort_by_key(|s| {
+            base.sequence_parameter_sets
+                .iter()
+                .position(|v| v.parameter_set.seq_parameter_set_id == s.seq_parameter_set_id)
+                .unwrap_or(usize::MAX)
+        });
+        let Some(&pps) = pictures.first() else {
+            return Ok(None);
+        };
+        let Some((_, sps)) = self.sequences.get(&pps.seq_parameter_set_id) else {
+            return Ok(None);
+        };
+        let mut record = AvcDecoderConfigurationRecord::try_from((sps.as_ref(), pps))?;
+        record.length_size_minus_one = base.length_size_minus_one;
+        record.num_of_sequence_parameter_sets = u8::try_from(sequences.len())
+            .ok()
+            .filter(|n| *n <= 31)
+            .ok_or_else(|| H264CodecError::SyntaxError("too many SPS in avcC".into()))?;
+        record.num_of_picture_parameter_sets = u8::try_from(pictures.len())
+            .map_err(|_| H264CodecError::SyntaxError("too many PPS in avcC".into()))?;
+        record.sequence_parameter_sets = sequences
+            .into_iter()
+            .map(Entry::<Sps>::try_new)
+            .collect::<H264CodecResult<_>>()?;
+        record.picture_parameter_sets = pictures
+            .into_iter()
+            .map(Entry::<Pps>::try_new)
+            .collect::<H264CodecResult<_>>()?;
+        if let (Some(fields), Some(ext)) = (&mut record.sps_ext_related, &base.sps_ext_related) {
+            *fields = SpsExtRelated::try_new(
+                fields.chroma_format_idc,
+                fields.bit_depth_luma_minus8().into(),
+                fields.bit_depth_chroma_minus8().into(),
+                ext.extensions()
+                    .iter()
+                    .filter(|e| {
+                        u8::try_from(e.seq_parameter_set_id)
+                            .is_ok_and(|id| self.sequences.contains_key(&id))
+                    })
+                    .cloned()
+                    .collect(),
+            )?;
+        }
+        Ok(Some(record))
+    }
+
+    pub fn observe(&mut self, n: &NalUnit) -> bool {
         if n.header.nal_ref_idc == 0
-            || n.body.len() > u16::MAX as usize
+            || n.body.len() >= usize::from(u16::MAX)
             || invalid_escape(&n.body).is_some()
         {
             return false;

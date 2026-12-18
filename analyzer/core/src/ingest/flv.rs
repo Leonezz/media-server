@@ -459,11 +459,10 @@ fn process_decoded_flv_tag(
                                 config.avcc_len_size =
                                     avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
                                 draft.container_configs.flv.record(tag_range.start, config);
-                                if let Some(sps) = avcc.sequence_parameter_sets.first() {
+                                if let Some(sps) = avcc.primary_sps() {
                                     let track = &mut draft.tracks[track_id.0 as usize];
-                                    track.width = Some(sps.parameter_set.get_video_width() as u32);
-                                    track.height =
-                                        Some(sps.parameter_set.get_video_height() as u32);
+                                    track.width = Some(sps.get_video_width() as u32);
+                                    track.height = Some(sps.get_video_height() as u32);
                                     track.decoder_config = Some(body.clone());
                                 }
                             } else {
@@ -1092,6 +1091,10 @@ fn split_length_prefixed_sub_units(
         let complete = matches!(unit, LengthPrefixedNalu::Complete(_));
         let range = match unit {
             LengthPrefixedNalu::Complete(range) => range,
+            LengthPrefixedNalu::Empty(_) => {
+                *frame_corrupted = true;
+                continue;
+            }
             LengthPrefixedNalu::Truncated(range) => {
                 *frame_corrupted = true;
                 range
@@ -1268,6 +1271,19 @@ mod tests {
         }
         assert!(draft.frames[5].is_corrupted);
         assert!(draft.frames[6].is_corrupted);
+    }
+
+    #[test]
+    fn empty_nal_is_diagnosed_without_losing_the_following_slice() {
+        let mut draft = IngestDraft::default();
+        let mut indexer = FlvTagIndexer::default();
+        let tag = Bytes::from_static(&[
+            9, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0x17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x65, 0x88,
+        ]);
+        indexer.push_tag(&mut draft, &tag, 13).unwrap();
+        assert!(draft.frames[0].is_corrupted);
+        assert_eq!(draft.frames[0].sub_units.len(), 1);
+        assert_eq!(draft.sub_units[0].byte_range, 37..39);
     }
 
     #[test]
