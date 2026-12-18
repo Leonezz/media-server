@@ -57,6 +57,67 @@ async fn rejected(session: &mut Session, message: Message, code: RequestErrorCod
 }
 
 #[tokio::test]
+async fn center_rejections_hide_stream_keys_and_sample_client_and_internal_failures_separately() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut session = Session::new().await;
+    for id in [0, 2, 4] {
+        rejected(
+            &mut session,
+            subscribe(id, "PRIVATE", "video"),
+            RequestErrorCode::TrackDoesNotExist,
+        )
+        .await;
+    }
+    let publication = session
+        .center
+        .publish(CenterPublish::new(
+            PublishProtocol::RTMP,
+            StreamIdentifier::new("live".into(), "PRIVATE".into()).unwrap(),
+        ))
+        .await
+        .unwrap();
+    rejected(
+        &mut session,
+        announce(6, "PRIVATE"),
+        RequestErrorCode::InternalError,
+    )
+    .await;
+    publication.close().await.unwrap();
+
+    // A rejection must not pin the request alias or publication.
+    assert!(matches!(
+        session.request(announce(8, "other")).await.0,
+        Message::RequestOk(_)
+    ));
+    session.bindings.close().await;
+    let output = logs.contents();
+    assert!(!output.contains("PRIVATE"));
+    assert_eq!(
+        output
+            .lines()
+            .filter(|s| s.contains("stream.not_found") && s.contains("moq.subscribe"))
+            .count(),
+        2,
+        "{output}"
+    );
+    assert_eq!(
+        output
+            .lines()
+            .filter(|s| s.contains("stream.duplicate") && s.contains("moq.publish"))
+            .count(),
+        1,
+        "{output}"
+    );
+}
+
+#[tokio::test]
 async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
     let mut session = Session::with_auth(
         AdmissionService::new(Arc::new(RequireNativeToken), Arc::new(RequireNativeToken)),

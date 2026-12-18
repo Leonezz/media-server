@@ -1,5 +1,5 @@
 //! Bound authentication and center preparation independently of transport I/O.
-use super::{RequestResult, SessionBindings};
+use super::{Rejection, RequestResult, SessionBindings};
 use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
     primitives::{Location, RequestId, TrackNamespace},
@@ -11,8 +11,8 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent, TokenScope};
 use server_utils::auth::{
-    AdmissionService, AuthCredential, AuthProtocol, Grant, MoqOperation, MoqTarget, PlayIntent,
-    PublishIntent, RequestMeta, authorize,
+    AdmissionService, AuthCredential, AuthError, AuthProtocol, Grant, MoqOperation, MoqTarget,
+    PlayIntent, PublishIntent, RequestMeta, authorize,
 };
 use std::time::Instant;
 use stream_center::{
@@ -22,6 +22,7 @@ use stream_center::{
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier};
+use yams_diagnostics::{frame, log_task_exit, reason};
 const MAX_ADMISSIONS: usize = 32;
 
 pub(in crate::session) struct Admission {
@@ -35,7 +36,15 @@ pub(in crate::session) struct Admission {
 
 impl Admission {
     async fn evaluate(&self, auth: &AdmissionService) -> RequestResult<Grant> {
-        let denied = |_| (RequestErrorCode::Unauthorized, "unauthorized".to_owned());
+        let denied = |error: AuthError| {
+            let reason = match error {
+                AuthError::Unauthorized { .. } => reason!("auth.unauthorized"),
+                AuthError::Forbidden { .. } => reason!("auth.forbidden"),
+                AuthError::Unavailable => reason!("auth.unavailable"),
+            };
+            Rejection::new(RequestErrorCode::Unauthorized, "unauthorized")
+                .caused_by(error, frame!("moq.authorize").with_reason(reason))
+        };
         let stream = self.stream.clone();
         match self.scope {
             TokenScope::Publish(_) => Ok(authorize(
@@ -216,10 +225,13 @@ impl Admissions {
         if self.order.len() >= MAX_ADMISSIONS
             || self.tasks.len() + self.waiting.len() >= MAX_ADMISSIONS
         {
-            moqt.reject_request(
+            bindings.reject(
+                moqt,
                 id,
-                RequestErrorCode::InternalError,
-                "admission capacity exhausted",
+                Rejection::new(
+                    RequestErrorCode::InternalError,
+                    "admission capacity exhausted",
+                ),
             );
             return;
         }
@@ -248,8 +260,8 @@ impl Admissions {
             let event = slot.event.take().unwrap();
             let work = match bindings.prepare(moqt, event) {
                 Ok(work) => work,
-                Err((code, reason)) => {
-                    moqt.reject_request(id, code, reason);
+                Err(error) => {
+                    bindings.reject(moqt, id, error);
                     continue;
                 }
             };
@@ -258,8 +270,16 @@ impl Admissions {
                 let result =
                     tokio::time::timeout(std::time::Duration::from_secs(5), work.evaluate(&auth))
                         .await
-                        .unwrap_or_else(|_| {
-                            Err((RequestErrorCode::InternalError, "admission timeout".into()))
+                        .unwrap_or_else(|error| {
+                            Err(Rejection::new(
+                                RequestErrorCode::InternalError,
+                                "admission timeout",
+                            )
+                            .caused_by(
+                                error,
+                                frame!("moq.admission")
+                                    .with_reason(reason!("moq.admission_timeout")),
+                            ))
                         });
                 (id, work, result, None)
             });
@@ -289,6 +309,7 @@ impl Admissions {
             Ok(item) => item,
             Err(error) => {
                 if !error.is_cancelled() {
+                    log_task_exit!("moq.admission", &error);
                     moqt.close_session("admission task failed");
                 }
                 return;
@@ -308,8 +329,8 @@ impl Admissions {
         self.live.remove(&id);
         let grant = match bindings.validate(moqt, &work, result, prepared.is_none()) {
             Ok(grant) => grant,
-            Err((code, reason)) => {
-                moqt.reject_request(id, code, reason);
+            Err(error) => {
+                bindings.reject(moqt, id, error);
                 return;
             }
         };
@@ -322,19 +343,26 @@ impl Admissions {
                 let deadline = grant.expires_at.map_or(deadline, |t| t.min(deadline));
                 let result = tokio::time::timeout_at(deadline, work.bind(center, current, &grant))
                     .await
-                    .unwrap_or_else(|_| {
-                        Err((RequestErrorCode::InternalError, "binding timeout".into()))
+                    .unwrap_or_else(|error| {
+                        Err(
+                            Rejection::new(RequestErrorCode::InternalError, "binding timeout")
+                                .caused_by(
+                                    error,
+                                    frame!("moq.binding")
+                                        .with_reason(reason!("moq.binding_timeout")),
+                                ),
+                        )
                     });
                 (id, work, Ok(grant), Some(result))
             });
             self.live.insert(id, handle);
             return;
         }
-        if let Err((code, reason)) = prepared
+        if let Err(error) = prepared
             .unwrap_or(Ok(Prepared::Existing))
             .and_then(|resource| bindings.commit(moqt, work, grant, resource))
         {
-            moqt.reject_request(id, code, reason);
+            bindings.reject(moqt, id, error);
         }
     }
 }
@@ -355,7 +383,10 @@ impl Admission {
                     ..PublishRequest::new(PublishProtocol::MoQ, self.stream.clone())
                 })
                 .await
-                .map_err(|e| (RequestErrorCode::InternalError, e.to_string()))?;
+                .map_err(|error| {
+                    Rejection::new(RequestErrorCode::InternalError, "publication failed")
+                        .center(error, "moq.publish")
+                })?;
             return Ok(Prepared::Published(Box::new(publication)));
         }
         let intent = play_intent(self.stream.clone());
@@ -373,7 +404,7 @@ impl Admission {
                 StreamCenterError::Closed => RequestErrorCode::GoingAway,
                 _ => RequestErrorCode::InternalError,
             };
-            (code, error.to_string())
+            Rejection::new(code, "subscription failed").center(error, "moq.subscribe")
         })?;
         Ok(Prepared::Subscribed(Box::new(subscription)))
     }
@@ -409,9 +440,9 @@ impl SessionBindings {
                     _ => (None, None),
                 };
                 if matches!((start,end_group),(Some((g,_)),Some(end)) if g>end) {
-                    return Err((
+                    return Err(Rejection::new(
                         RequestErrorCode::InvalidRange,
-                        "inverted subscription".into(),
+                        "inverted subscription",
                     ));
                 }
                 (
@@ -437,17 +468,17 @@ impl SessionBindings {
                         joining_request_id, ..
                     }) => {
                         let invalid = || {
-                            (
+                            Rejection::new(
                                 RequestErrorCode::InvalidJoiningRequestId,
-                                "unknown joining_request_id".to_owned(),
+                                "unknown joining_request_id",
                             )
                         };
                         let egress = self.egress().ok_or_else(invalid)?;
                         let (kind, start, end) = egress.joining_range(mode).ok_or_else(invalid)?;
                         if !egress.permits_join(*joining_request_id, start, end) {
-                            return Err((
+                            return Err(Rejection::new(
                                 RequestErrorCode::InvalidRange,
-                                "FETCH outside parent range".into(),
+                                "FETCH outside parent range",
                             ));
                         }
                         let stream = &egress.subscription.publication().stream_id;
@@ -461,9 +492,9 @@ impl SessionBindings {
                     }
                 };
                 if start > end {
-                    return Err((
+                    return Err(Rejection::new(
                         RequestErrorCode::InvalidRange,
-                        "inverted FETCH range".into(),
+                        "inverted FETCH range",
                     ));
                 }
                 fetch = Some((kind, start, end));
@@ -485,9 +516,9 @@ impl SessionBindings {
         };
         let stream = self.resolve_stream(namespace, code)?;
         if self.is_egress_draining() && matches!(scope, TokenScope::Publish(_)) {
-            return Err((
+            return Err(Rejection::new(
                 RequestErrorCode::GoingAway,
-                "session is draining".to_owned(),
+                "session is draining",
             ));
         }
         let (_, params) = request(&event).unwrap();
@@ -543,12 +574,12 @@ impl SessionBindings {
         if self.is_egress_draining()
             && (matches!(scope, TokenScope::Publish(_)) || self.needs_binding(work))
         {
-            return Err((
+            return Err(Rejection::new(
                 RequestErrorCode::GoingAway,
-                "session is draining".to_owned(),
+                "session is draining",
             ));
         }
-        let denied = || (RequestErrorCode::Unauthorized, "unauthorized".to_owned());
+        let denied = || Rejection::new(RequestErrorCode::Unauthorized, "unauthorized");
         if first
             && &credential(
                 moqt.preview_authorization(scope.clone(), params)
@@ -592,9 +623,9 @@ impl SessionBindings {
                     .egress()
                     .is_some_and(|e| e.is_subscribed(joining_request_id)))
         {
-            return Err((
+            return Err(Rejection::new(
                 RequestErrorCode::InvalidJoiningRequestId,
-                "parent no longer active".into(),
+                "parent no longer active",
             ));
         }
         if let MoqtSessionEvent::SubscribeRequested { request, .. } = event {
@@ -609,17 +640,13 @@ impl SessionBindings {
         Ok(grant)
     }
 }
-fn invalid_token(code: RequestErrorCode) -> (RequestErrorCode, String) {
-    (code, "invalid authorization token".to_owned())
+fn invalid_token(code: RequestErrorCode) -> Rejection {
+    Rejection::new(code, "invalid authorization token")
 }
 
 pub(super) fn standard_track(name: &str) -> RequestResult<MoqStandardTrackKind> {
-    MoqStandardTrackKind::from_track_name(name).ok_or_else(|| {
-        (
-            RequestErrorCode::TrackDoesNotExist,
-            "unknown track".to_owned(),
-        )
-    })
+    MoqStandardTrackKind::from_track_name(name)
+        .ok_or_else(|| Rejection::new(RequestErrorCode::TrackDoesNotExist, "unknown track"))
 }
 
 fn credential(value: Option<(u64, tokio_util::bytes::Bytes)>) -> AuthCredential {

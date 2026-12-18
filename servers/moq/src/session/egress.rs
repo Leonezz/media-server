@@ -75,6 +75,7 @@ pub(super) struct Egress {
     tracks: Vec<SubscriberTrack>,
     ended: bool,
     packaging_failures: FailureCount,
+    keyframe_failures: FailureCount,
 }
 
 impl Egress {
@@ -91,6 +92,7 @@ impl Egress {
             tracks: Vec::new(),
             ended: false,
             packaging_failures: FailureCount::default(),
+            keyframe_failures: FailureCount::default(),
         };
         out.dispatch_pending(moqt, None)?;
         // An empty snapshot is valid. The session loop will receive the first
@@ -171,9 +173,19 @@ impl Egress {
         self.tracks.retain(|t| t.request_id != request_id);
     }
 
-    pub(super) fn request_keyframe(&self) {
-        if let Err(error) = self.subscription.request_keyframe() {
-            tracing::debug!(%error, "MoQ keyframe request was not delivered");
+    pub(super) fn request_keyframe(&mut self) {
+        if let Err(error) = self.subscription.request_keyframe()
+            && let Some(count) = self.keyframe_failures.record()
+        {
+            log_failure!(
+                DEBUG,
+                "moq.keyframe",
+                &error,
+                error.reason(),
+                "MoQ keyframe request was not delivered",
+                count = count,
+                subscription_id = tracing::field::display(self.subscription.id())
+            );
         }
     }
 
