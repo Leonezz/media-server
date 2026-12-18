@@ -1,7 +1,9 @@
 use super::*;
 
-#[tokio::test]
-async fn ordered_hls_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
+async fn pull_segment(
+    sink: &mut impl client_utils::sink::FrameSink,
+    malformed_tail: bool,
+) -> Result<(), hls_client::errors::HlsClientError> {
     let (init, segments) = build_video_only_fmp4_segments(&[(6, 640, 6)]);
     let manifest = br#"#EXTM3U
 #EXT-X-VERSION:7
@@ -11,7 +13,10 @@ async fn ordered_hls_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
 seg-1.m4s
 #EXT-X-ENDLIST
 "#;
-    let body = [segments[0].as_ref(), b"\0\0\0\x04moof"].concat();
+    let mut body = segments[0].to_vec();
+    if malformed_tail {
+        body.extend_from_slice(b"\0\0\0\x04moof");
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!(
         "http://{}/index.m3u8",
@@ -27,15 +32,33 @@ seg-1.m4s
         session: SessionOptions::ordered(),
         ..Default::default()
     });
-    let (mut sink, mut rx) = frame_channel(16);
     let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
             client_utils::http::serve_get_responses(listener, responses),
-            client.pull_into_sink(&url, &mut sink)
+            client.pull_into_sink(&url, sink)
         )
     })
     .await
     .unwrap();
+    result.map(drop)
+}
+
+#[tokio::test]
+async fn ordered_hls_returns_the_first_flush_error_without_polling_the_sink_again() {
+    let mut sink = client_utils::sink::FailVideoFlush::default();
+    let result = pull_segment(&mut sink, false).await;
+    assert!(
+        matches!(result, Err(hls_client::errors::HlsClientError::ClientUtils(
+        client_utils::errors::ClientUtilsError::Io(ref error)
+    )) if error.kind() == std::io::ErrorKind::BrokenPipe),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn ordered_hls_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
+    let (mut sink, mut rx) = frame_channel(16);
+    let result = pull_segment(&mut sink, true).await;
     assert!(
         matches!(
             result,

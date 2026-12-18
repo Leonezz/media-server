@@ -13,7 +13,9 @@ use client_utils::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
         HttpMethod, HttpResponseHead, redact_url_for_debug,
     },
-    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions},
+    sink::{
+        ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions, settle_delivery,
+    },
     tap::{NoopTap, WireTap},
 };
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
@@ -203,13 +205,6 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
                 };
                 let Some(chunk) = chunk else {
                     demux.finish_eof()?;
-                    let _ = drain_delivery_interruptible(
-                        &mut delivery,
-                        session,
-                        &mut control_rx,
-                        &mut ctrl_state,
-                    )
-                    .await?;
                     break 'body;
                 };
 
@@ -242,19 +237,10 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
         }
         .await;
 
-        if let Err(error) = result {
-            // Flush accepted valid prefix frames before returning truncation, parse, or timeout errors.
-            if !session.cancellation.is_cancelled() {
-                let _ = drain_delivery_interruptible(
-                    &mut delivery,
-                    session,
-                    &mut control_rx,
-                    &mut ctrl_state,
-                )
+        let drained =
+            drain_delivery_interruptible(&mut delivery, session, &mut control_rx, &mut ctrl_state)
                 .await;
-            }
-            return Err(error);
-        }
+        settle_delivery("httpfmp4.drain", result, drained)?;
 
         Ok(HttpFmp4PullReport {
             final_url,

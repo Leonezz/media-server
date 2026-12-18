@@ -14,7 +14,7 @@ use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult, HttpProtocolError},
     sink::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
-        SessionOptions,
+        SessionOptions, settle_delivery,
     },
     tap::{ManifestKind, WireTap},
 };
@@ -100,15 +100,23 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         self.state.take_pending_layer()
     }
 
-    pub async fn drain(&mut self) -> ClientUtilsResult<()> {
-        drain_delivery_interruptible(
+    /// Consume the session so an EOF flush failure can't start another drain.
+    pub async fn finish<E: From<ClientUtilsError>>(
+        mut self,
+        upstream: Result<(), E>,
+    ) -> Result<(), E> {
+        let stage = match self.config.manifest {
+            ManifestKind::HlsPlaylist => "hls.drain",
+            ManifestKind::DashMpd => "dash.drain",
+        };
+        let drained = drain_delivery_interruptible(
             &mut self.delivery,
             self.config.session,
             &mut self.controls,
             &mut self.state,
         )
-        .await?;
-        Ok(())
+        .await;
+        settle_delivery(stage, upstream, drained.map(drop))
     }
 
     /// Return any unexpired delay when a layer control interrupts a pending reload.

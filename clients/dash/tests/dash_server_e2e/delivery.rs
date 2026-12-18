@@ -1,13 +1,18 @@
 use super::*;
 
-#[tokio::test]
-async fn ordered_dash_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
+async fn pull_segment(
+    sink: &mut impl client_utils::sink::FrameSink,
+    malformed_tail: bool,
+) -> Result<(), dash_client::errors::DashClientError> {
     let (init, segments) = build_video_only_dash_segments(&[(6, 6)]);
     let manifest = br#"<MPD type="static" minBufferTime="PT1S" profiles="live" mediaPresentationDuration="PT1S">
         <Period><AdaptationSet contentType="video"><Representation id="video" bandwidth="100">
         <SegmentTemplate timescale="1" duration="1" startNumber="1" initialization="init.mp4"
           media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
-    let body = [segments[0].as_ref(), b"\0\0\0\x04moof"].concat();
+    let mut body = segments[0].to_vec();
+    if malformed_tail {
+        body.extend_from_slice(b"\0\0\0\x04moof");
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!(
         "http://{}/manifest.mpd",
@@ -23,15 +28,33 @@ async fn ordered_dash_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
         session: SessionOptions::ordered(),
         ..Default::default()
     });
-    let (mut sink, mut rx) = frame_channel(16);
     let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
             client_utils::http::serve_get_responses(listener, responses),
-            client.pull_into_sink(&url, &mut sink)
+            client.pull_into_sink(&url, sink)
         )
     })
     .await
     .unwrap();
+    result.map(drop)
+}
+
+#[tokio::test]
+async fn ordered_dash_returns_the_first_flush_error_without_polling_the_sink_again() {
+    let mut sink = client_utils::sink::FailVideoFlush::default();
+    let result = pull_segment(&mut sink, false).await;
+    assert!(
+        matches!(result, Err(dash_client::errors::DashClientError::ClientUtils(
+        client_utils::errors::ClientUtilsError::Io(ref error)
+    )) if error.kind() == std::io::ErrorKind::BrokenPipe),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn ordered_dash_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
+    let (mut sink, mut rx) = frame_channel(16);
+    let result = pull_segment(&mut sink, true).await;
     assert!(
         matches!(
             result,

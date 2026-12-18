@@ -200,7 +200,6 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                 let (role, url, number, chunked) = match engine.next_action()? {
                     DashAction::Finished => {
                         engine.finish_eof()?;
-                        driver.drain().await?;
                         break;
                     }
                     DashAction::WaitThenReload { delay, url } => {
@@ -271,11 +270,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
             Ok(())
         }
         .await;
-        if let Err(error) = result {
-            // Preserve the original failure while flushing the accepted ordered prefix.
-            let _ = driver.drain().await;
-            return Err(error);
-        }
+        driver.finish(result).await?;
         let final_url = engine
             .manifest_url()
             .cloned()
