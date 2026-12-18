@@ -118,39 +118,24 @@ mod tests {
 
     #[tokio::test]
     async fn only_unexpected_session_exits_log_an_error_and_hide_panic_payloads() {
-        use std::sync::{Arc, Mutex};
-
-        struct Writer(Arc<Mutex<Vec<u8>>>);
-        impl io::Write for Writer {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         let crashed = tokio::spawn(async { panic!("PRIVATE_PANIC_CONTENT") }).await;
         let cancelled = tokio::spawn(std::future::pending::<()>());
         cancelled.abort();
         let cancelled = cancelled.await;
 
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let buffer = bytes.clone();
+        let logs = yams_diagnostics::testing::LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
             .with_max_level(tracing::Level::WARN)
-            .with_writer(move || Writer(buffer.clone()))
+            .with_writer(logs.writer())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             observe_session_exit(Ok(()));
             observe_session_exit(cancelled);
             observe_session_exit(crashed);
         });
-        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let output = logs.contents();
         assert_eq!(output.lines().count(), 1);
         for token in ["ERROR", "tcp.session", "task_id=", "task.panicked"] {
             assert!(output.contains(token), "{output}");

@@ -52,30 +52,14 @@ use super::{build_cmaf_vp8_aac_wire, inspect_fmp4_fragments, request};
 #[tokio::test]
 async fn failure_after_headers_preserves_the_source_and_logs_only_once() {
     use mp4_adapter::errors::Mp4AdapterError;
-    use std::{
-        io,
-        sync::{Arc, Mutex},
-    };
     use yams_diagnostics::find_source;
 
-    struct Writer(Arc<Mutex<Vec<u8>>>);
-    impl io::Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let bytes = Arc::new(Mutex::new(Vec::new()));
-    let buffer = bytes.clone();
+    let logs = yams_diagnostics::testing::LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
-        .with_writer(move || Writer(buffer.clone()))
+        .with_writer(logs.writer())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
     let response = crate::routes::media::live_response(
@@ -92,14 +76,14 @@ async fn failure_after_headers_preserves_the_source_and_logs_only_once() {
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
     assert_eq!(stream.next().await.unwrap().unwrap(), "prefix");
-    assert!(bytes.lock().unwrap().is_empty());
+    assert!(logs.contents().is_empty());
     let error = stream.next().await.unwrap().unwrap_err();
     assert!(matches!(
         find_source::<Mp4AdapterError>(&error),
         Some(Mp4AdapterError::InvalidFragment(_))
     ));
     assert!(stream.next().await.is_none());
-    let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    let output = logs.contents();
     assert_eq!(output.lines().count(), 1);
     for token in ["http.live_body", "mp4.invalid_fragment", "test-session"] {
         assert!(output.contains(token), "{output}");

@@ -69,6 +69,41 @@ pub use report::{
     DiagnosticReport, FailureCount, FailureSink, MAX_CHAIN_DEPTH, causes, find_source, typed_causes,
 };
 
+/// Test-only writer for asserting what a real subscriber emitted. The
+/// subscriber is chosen and installed by the test, never by this crate.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone, Default)]
+    pub struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        pub fn writer(&self) -> impl Fn() -> Self + use<> {
+            let buffer = self.clone();
+            move || buffer.clone()
+        }
+
+        pub fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
 #[cfg(feature = "macros")]
 /// A transparent wrapper would skip the context in `Error::source`.
 ///

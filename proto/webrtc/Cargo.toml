@@ -43,6 +43,7 @@ wire-codec = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 turn-formats = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
