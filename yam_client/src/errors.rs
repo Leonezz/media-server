@@ -133,38 +133,6 @@ pub enum ClientError {
 
 pub type ClientResult<T> = Result<T, ClientError>;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use client_utils::errors::ClientUtilsError;
-
-    #[test]
-    fn public_output_keeps_status_codes_and_excludes_unreviewed_sources() {
-        let err = ClientError::ClientUtils(ClientUtilsError::HttpStatus {
-            status: 401,
-            reason: "PRIVATE_CHALLENGE".into(),
-        });
-        assert_eq!(err.public_message(), "http.status status=401");
-        let err = ClientError::Io(io::Error::other("PRIVATE_URL"));
-        assert!(!err.public_message().contains("PRIVATE_"));
-        let err = ClientError::Rtsp(rtsp_client::errors::RtspClientError::AuthenticationFailed {
-            method: "DESCRIBE",
-            detail: "PRIVATE_USER".into(),
-        });
-        assert_eq!(err.public_message(), "rtsp.authentication method=DESCRIBE");
-    }
-
-    #[test]
-    fn cancellation_survives_an_io_payload_and_dial_wrapper() {
-        let inner = ClientUtilsError::Dial {
-            stage: client_utils::dial::DialStage::Connect,
-            source: Box::new(ClientUtilsError::Cancelled),
-        };
-        assert!(ClientError::Io(io::Error::other(inner)).is_cancelled());
-        assert!(!ClientError::Io(io::Error::other("cancelled")).is_cancelled());
-    }
-}
-
 impl ClientError {
     pub fn is_cancelled(&self) -> bool {
         typed_causes::<ClientUtilsError>(self)
@@ -285,5 +253,37 @@ impl ClientError {
             Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
             _ => reason!("client.failure"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client_utils::errors::ClientUtilsError;
+
+    #[test]
+    fn public_output_keeps_status_codes_and_excludes_unreviewed_sources() {
+        let err = ClientError::ClientUtils(ClientUtilsError::HttpStatus {
+            status: 401,
+            reason: "PRIVATE_CHALLENGE".into(),
+        });
+        assert_eq!(err.public_message(), "http.status status=401");
+        let err = ClientError::Io(io::Error::other("PRIVATE_URL"));
+        assert!(!err.public_message().contains("PRIVATE_"));
+        let err = ClientError::Rtsp(rtsp_client::errors::RtspClientError::AuthenticationFailed {
+            method: "DESCRIBE",
+            detail: "PRIVATE_USER".into(),
+        });
+        assert_eq!(err.public_message(), "rtsp.authentication method=DESCRIBE");
+    }
+
+    #[test]
+    fn cancellation_survives_an_io_payload_and_dial_wrapper() {
+        let inner = ClientUtilsError::Dial {
+            stage: client_utils::dial::DialStage::Connect,
+            source: Box::new(ClientUtilsError::Cancelled),
+        };
+        assert!(ClientError::Io(io::Error::other(inner)).is_cancelled());
+        assert!(!ClientError::Io(io::Error::other("cancelled")).is_cancelled());
     }
 }

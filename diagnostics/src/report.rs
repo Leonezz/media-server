@@ -198,6 +198,22 @@ macro_rules! log_failure {
     }};
 }
 
+/// Report a task exit to the caller's tracing subscriber. A Tokio JoinError's
+/// Display and Debug may contain the panic payload. Neither is inspected here.
+#[macro_export]
+macro_rules! log_task_exit {
+    ($operation:literal, $error:expr) => {{
+        let error = $error;
+        if error.is_cancelled() {
+            ::tracing::debug!(operation = $operation, task_id = %error.id(),
+                code = "task.cancelled", "task cancelled");
+        } else {
+            ::tracing::error!(operation = $operation, task_id = %error.id(),
+                code = "task.panicked", "task panicked");
+        }
+    }};
+}
+
 /// A synchronous owner-side destination for reports. Propagating or dropping
 /// errors never emits events. The boundary that handles the failure decides
 /// whether to record it. Exporters own their I/O and serialized byte budgets.

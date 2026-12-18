@@ -11,6 +11,8 @@ use tokio::{
     net::TcpStream,
 };
 
+use yams_diagnostics::{ResultExt, frame, log_failure, reason};
+
 use crate::{
     config::RtmpSessionConfig,
     engine::{RtmpSessionEngine, RtmpTimeoutKind},
@@ -48,7 +50,9 @@ impl RtmpSession {
         auth: AdmissionService,
     ) -> Self {
         let peer_addr = io.peer_addr().ok();
-        let _ = io.set_nodelay(true);
+        if let Err(error) = io.set_nodelay(true) {
+            tracing::debug!(operation = "rtmp.nodelay", kind = ?error.kind(), "TCP_NODELAY unavailable");
+        }
         Self {
             peer_addr,
             io,
@@ -72,6 +76,10 @@ impl RtmpSession {
         }
         self.obs = obs;
         self
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        self.obs.session_id()
     }
 
     pub async fn run(&mut self) -> RtmpServerResult<()> {
@@ -100,7 +108,7 @@ impl RtmpSession {
             {
                 work += 1;
                 if let Err(err) = self.handle_engine_event(event).await {
-                    let _ = self.flush_all_outbound().await;
+                    self.flush_after_exit().await;
                     return Err(err);
                 }
             }
@@ -163,7 +171,7 @@ impl RtmpSession {
                             Ok(n) => LoopAction::OutboundWritten(n),
                             Err(err) if Self::is_transient_io(&err) => continue,
                             Err(err) if Self::is_peer_disconnect(&err) => {
-                                tracing::info!("rtmp peer disconnected during write: {}", err);
+                                tracing::debug!(operation = "rtmp.write", kind = ?err.kind(), session_id = self.session_id(), "RTMP peer disconnected");
                                 LoopAction::PeerClosed
                             }
                             Err(err) => return Err(RtmpServerError::Io(err)),
@@ -177,7 +185,7 @@ impl RtmpSession {
                             Ok(n) => LoopAction::InboundRead(n),
                             Err(err) if Self::is_transient_io(&err) => continue,
                             Err(err) if Self::is_peer_disconnect(&err) => {
-                                tracing::info!("rtmp peer disconnected during read: {}", err);
+                                tracing::debug!(operation = "rtmp.read", kind = ?err.kind(), session_id = self.session_id(), "RTMP peer disconnected");
                                 LoopAction::PeerClosed
                             }
                             Err(err) => return Err(RtmpServerError::Io(err)),
@@ -201,7 +209,27 @@ impl RtmpSession {
                     self.obs.sync_engine(&self.engine.stats());
                 }
                 LoopAction::PlayFramesReceived(0) => {
-                    let _ = self.flush_all_outbound().await;
+                    let flushed = self.flush_all_outbound().await;
+                    if flushed.as_ref().is_err_and(Self::is_peer_disconnect) {
+                        tracing::debug!(
+                            session_id = self.session_id(),
+                            "RTMP peer closed during final flush"
+                        );
+                        return Ok(());
+                    }
+                    flushed.ctx(RtmpServerError::Flush, |error| {
+                        frame!(
+                            "rtmp.finish_play",
+                            pending_bytes = self.engine.pending_outbound_len()
+                        )
+                        .with_reason(
+                            if error.kind() == io::ErrorKind::TimedOut {
+                                reason!("rtmp.flush_timeout")
+                            } else {
+                                reason!("rtmp.flush")
+                            },
+                        )
+                    })?;
                     tracing::info!(
                         "rtmp play stream ended because publisher closed (peer={:?})",
                         self.peer_addr
@@ -224,8 +252,8 @@ impl RtmpSession {
                 }
                 LoopAction::DeadlineReached => {}
                 LoopAction::PeerClosed => {
-                    let _ = self.flush_all_outbound().await;
-                    tracing::info!("rtmp connection closed cleanly by peer");
+                    self.flush_after_exit().await;
+                    tracing::debug!(session_id = self.session_id(), "RTMP peer closed");
                     return Ok(());
                 }
             }
@@ -323,13 +351,31 @@ impl RtmpSession {
             }
             ActiveStreamRole::Publishing(publication) => {
                 tracing::info!(
-                    "publish stats: stream={}, rx_bytes={}, tx_bytes={}",
-                    publication.key().stream_id,
+                    "publish stats: publication_id={}, rx_bytes={}, tx_bytes={}",
+                    publication.id(),
                     stats.total_rx_bytes,
                     stats.total_tx_bytes
                 );
             }
             ActiveStreamRole::Idle => {}
+        }
+    }
+
+    // A failed command or peer close already determined the session outcome.
+    async fn flush_after_exit(&mut self) {
+        if let Err(error) = self.flush_all_outbound().await
+            && !Self::is_peer_disconnect(&error)
+        {
+            log_failure!(
+                WARN,
+                "rtmp.flush_on_exit",
+                &error,
+                reason!("rtmp.flush"),
+                "RTMP final flush failed",
+                session_id = self.session_id(),
+                pending_bytes = self.engine.pending_outbound_len(),
+                kind = tracing::field::debug(error.kind())
+            );
         }
     }
 

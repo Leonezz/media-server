@@ -160,11 +160,19 @@ impl StreamCenter {
         let (id, success) = match result {
             Ok((id, Ok(()))) => (id, true),
             Ok((id, Err(error))) => {
-                tracing::error!(%error,"stream source failed");
+                yams_diagnostics::log_failure!(
+                    ERROR,
+                    "stream.source",
+                    &error,
+                    error.reason(),
+                    "stream source failed",
+                    task_id = tracing::field::display(id),
+                    shutdown = shutdown
+                );
                 (id, false)
             }
             Err(error) => {
-                tracing::error!(%error,"stream source task failed");
+                yams_diagnostics::log_task_exit!("stream.source", &error);
                 (error.id(), false)
             }
         };

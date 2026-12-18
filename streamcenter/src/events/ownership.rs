@@ -103,7 +103,7 @@ impl SubscribeRequest {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum PublishError {
     #[error("publication queue is full")]
     Full(Box<MediaFrame>),
@@ -111,6 +111,24 @@ pub enum PublishError {
     FrameTooLarge(Box<MediaFrame>),
     #[error("publication is closed")]
     Closed(Box<MediaFrame>),
+}
+
+impl PublishError {
+    pub fn reason(&self) -> yams_diagnostics::Reason {
+        match self {
+            Self::Full(_) => yams_diagnostics::reason!("publication.full"),
+            Self::FrameTooLarge(_) => yams_diagnostics::reason!("publication.frame_too_large"),
+            Self::Closed(_) => yams_diagnostics::reason!("publication.closed"),
+        }
+    }
+}
+
+// Ownership of rejected frames is returned for retries. Formatting an error
+// must never dump their encoded bytes, metadata or codec configuration.
+impl std::fmt::Debug for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Sole owner of the ingress sender. Cancellation or Drop closes ingress by EOF.

@@ -33,7 +33,7 @@ impl TcpAcceptor {
             match self.listener.accept().await {
                 Ok((socket, addr)) => {
                     if let Err(error) = socket.set_nodelay(true) {
-                        tracing::warn!(%error, "failed to disable Nagle on accepted TCP stream");
+                        tracing::warn!(operation = "tcp.nodelay", kind = ?error.kind(), "failed to disable Nagle on accepted TCP stream");
                         continue;
                     }
                     return Ok((socket, addr));
@@ -45,7 +45,11 @@ impl TcpAcceptor {
 
     fn retry(&mut self, err: io::Error) -> io::Result<()> {
         if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
-            tracing::warn!(%err, "TCP accept paused for descriptor exhaustion");
+            tracing::warn!(
+                operation = "tcp.accept",
+                os_code = err.raw_os_error(),
+                "TCP accept paused for descriptor exhaustion"
+            );
             self.retry_at = Some(Instant::now() + Duration::from_millis(200));
         } else if !matches!(
             err.kind(),
@@ -104,13 +108,55 @@ where
 
 fn observe_session_exit(result: Result<(), JoinError>) {
     if let Err(err) = result {
-        tracing::warn!(%err, "TCP session task failed");
+        yams_diagnostics::log_task_exit!("tcp.session", &err);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_unexpected_session_exits_log_an_error_and_hide_panic_payloads() {
+        use std::sync::{Arc, Mutex};
+
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let crashed = tokio::spawn(async { panic!("PRIVATE_PANIC_CONTENT") }).await;
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        let cancelled = cancelled.await;
+
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let buffer = bytes.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || Writer(buffer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            observe_session_exit(Ok(()));
+            observe_session_exit(cancelled);
+            observe_session_exit(crashed);
+        });
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        for token in ["ERROR", "tcp.session", "task_id=", "task.panicked"] {
+            assert!(output.contains(token), "{output}");
+        }
+        assert!(!output.contains("PRIVATE_"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn descriptor_backoff_survives_cancelled_accepts_without_blocking_other_work() {

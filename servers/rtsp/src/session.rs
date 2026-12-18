@@ -93,6 +93,10 @@ where
         self
     }
 
+    pub(crate) fn session_id(&self) -> &str {
+        self.obs.session_id()
+    }
+
     pub fn finish_observability(&mut self, reason: &str) {
         self.obs.close(reason);
     }
@@ -106,7 +110,20 @@ where
         let run_res = self
             .event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
             .await;
-        run_res.and(self.cleanup_stream_role().await)
+        let cleanup = self.cleanup_stream_role().await;
+        if run_res.is_err()
+            && let Err(error) = &cleanup
+        {
+            yams_diagnostics::log_failure!(
+                WARN,
+                "rtsp.cleanup",
+                error,
+                error.reason(),
+                "RTSP role closure was not confirmed after session failure",
+                session_id = self.session_id()
+            );
+        }
+        run_res.and(cleanup)
     }
 
     async fn event_loop(
@@ -253,7 +270,14 @@ where
                 if let ActiveRtspRole::Playing(subscription) = &self.role
                     && let Err(error) = subscription.request_keyframe()
                 {
-                    tracing::debug!(%error, "rtsp keyframe request was not delivered");
+                    yams_diagnostics::log_failure!(
+                        DEBUG,
+                        "rtsp.keyframe",
+                        &error,
+                        error.reason(),
+                        "RTSP keyframe request was not delivered",
+                        session_id = self.session_id()
+                    );
                 }
             }
             RtspEngineEvent::ControlRequest(request) => self.respond(request).await?,

@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 rtmp-formats = { workspace = true }
 amf-formats = { workspace = true }
