@@ -34,6 +34,8 @@ members = [
     "analyzer/*",
     "clients/*",
     "codec/*",
+    "diagnostics",
+    "diagnostics/macros",
     "formats/*",
     "proto/*",
     "servers/*",
@@ -161,6 +163,8 @@ analyzer-live = { path = "analyzer/live" }
 analyzer-runtime = { path = "analyzer/runtime" }
 
 observability = { path = "observability" }
+yams-diagnostics = { path = "diagnostics", default-features = false }
+yams-diagnostics-macros = { path = "diagnostics/macros" }
 
 codec-aac = { path = "codec/aac" }
 codec-common = { path = "codec/common" }

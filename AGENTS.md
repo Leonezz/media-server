@@ -20,6 +20,7 @@
 | `proto/*`、协议私有 `engine` | 同步协议状态机、合法转换、动作与期限 | 双端确有共享语义才提取到 `proto/`。不持有 Socket、任务或中心资源 |
 | `servers/*`、`clients/*` | 协议入口、会话驱动、传输、错误映射与清理 | 分别复用 `servers/utils`、`clients/utils` 的接入能力，避免跨协议复制控制循环 |
 | `streamcenter/` | 发布代次、注册、订阅、时间线、回放和分发 | 只接收类型化业务输入。路由、原始参数与协议格式留在入口 |
+| `diagnostics/` | 错误上下文、源码位置、安全报告和属性宏 | 保留标准错误源链。无全局日志、协议或运行时依赖 |
 | `observability/`、`analyzer/*` | 运行事实与诊断采集 | 观测可关闭，业务行为和资源身份不受影响 |
 | `yam_server/`、`yam_client/`、`src/` | 配置合并、依赖装配、命令和进程生命周期 | 库接收最小依赖集。宿主拥有全局运行时、日志和信号 |
 
@@ -109,6 +110,46 @@
 
 例如用两字节长度前缀解析 [AVCC 样本](codec/h264/src/avcc.rs) `00 02 09 F0 00`。首个长度占 `0..2`，NAL 占 `2..4`。第二个长度 `entry[1].nalu_length` 仅有 `4..5`，状态为 `Truncated`。树中保留完整首项，普通游标和 `inspect_prefix_with` 都应留下未消费的末字节 `00`。
 
+### 错误设计、传播与日志
+
+新增或修改失败路径时，从出错点追到最终处理者。每层补上只有本层知道的事实。评审时必须能回答失败了什么、在哪里失败、哪次操作受影响、谁决定如何恢复或结束、在哪里能查到这次失败。参照 [诊断接口](diagnostics/src/lib.rs) 和 [截断 NALU 的跨层测试](wire/tests/diagnostics.rs)。
+
+**按处理方式设计错误。** 模块用 `thiserror` 定义 `*Error` / `*Result`。调用方需要区分的取消、超时、截断、非法输入、过载、部分提交等必须能按类型或变体匹配。保留原始 `Error::source()`，禁止用 `to_string()`、`format!` 或通用 `Other(String)` 替代已有错误，禁止解析错误文案决定重试、协议响应或退出。回滚、关闭失败单独记录，保留触发清理的首个错误。
+
+**在语义边界补上下文。** 用 `yams-diagnostics = { workspace = true, features = ["macros"] }` 和 `ResultExt`。把 `#[with_context]` 写在 `#[derive(Debug, thiserror::Error)]` 前，每个标记的单元变体各自生成 `#[source] ContextError`。保留独立的业务变体，禁止把所有失败收进一个 `Context` 变体。需要直接匹配下层类型时保留具体字段和普通 `#[from]`。
+
+| 失败路径 | 要求 |
+| --- | --- |
+| 首次发现错误 | 保留实际值、预期值、单位和输入偏移等可用事实。需要记录创建位置时，在 `#[track_caller]` 构造函数中保存 `SourceLocation::caller()`，通过 `Reason::with_origin` 传出。源码行号和输入偏移分开记录 |
+| 一个来源唯一对应上层变体 | 用 `#[context(from = LowerError)]`，直接 `?` 或 `.await?` 记录转换位置。避免 `map_err(UpperError::from)` 丢失调用位置 |
+| 同一来源可能对应多个操作 | 各变体标 `#[context]`，用 `.at(AdapterError::DecodeVideo)?` 选定变体并记录位置 |
+| 本层掌握额外事实 | 用 `.ctx(...)` 在失败时补充轨道、阶段、序号、已写字节等定位信息。经 `Diagnostic` 显式挑选安全原因码和字段，避免依赖下层错误文案 |
+| 同类型向上传递 | 无新信息时用 `?`。需要区分调用点时用 `.here()?`。它只给已有上下文追加位置，普通同类型 `?` 不会自动记一层。成功路径禁止提前格式化、复制载荷或构造诊断字段 |
+
+**在决定结果的地方输出一次。** 中间层继续返回错误时不重复打印。请求、会话、后台任务或进程的最终处理者必须处理失败，尤其检查脱离调用栈的任务、通道接收端、重试耗尽、回退和清理路径。禁止用 `let _ =`、`.ok()`、空分支或默认值静默丢弃意外错误。可忽略的结果须能说明原因和资源状态。
+
+- 预期的取消、正常 EOF、等待更多输入和常规拒绝按协议处理，按需计数或用 `debug!`。影响交付的降级、丢弃和可恢复异常用 `warn!`。意外终止、启动失败、重试耗尽和不可恢复的内部故障用 `error!`。重复故障限频或聚合并保留次数，禁止逐包、逐帧刷日志。
+- 确认日志级别或接收端启用后再调用 `DiagnosticReport::capture(&err)`。由所有者通过 `FailureSink` 或 `tracing` 输出操作、结果、原因码、报告、截断标志和可公开的关联 ID。无上下文时也要给出操作与安全分类。不能只写 “failed”。指标仅用低基数标签，位置和实例 ID 留在日志里。遵守接收端字节预算，关闭观测不得改变控制流、错误类型或资源清理。
+- 按[请求安全约束](docs/design/02-request-context.md)逐字段选择。禁止直接输出未经审查的 `%err`、`?err`、整条源链、请求、凭据、签名 URL、原始 SDP 和媒体载荷。静态字符串也须审查。对端只接收协议允许的安全错误信息。
+
+例如解码层只补充本次操作的事实。会话所有者确认异常终止后再输出一次，预期取消等分支在此前单独处理。
+
+```rust
+// 解码层
+decode_nalus().ctx(AdapterError::DecodeVideo, |e| {
+    frame!("flv.decode_video", track_id, dts_ms).with_reason(e.diagnostic())
+})?;
+
+// 会话终止处理分支
+if tracing::enabled!(tracing::Level::ERROR) {
+    let report = DiagnosticReport::capture(&err);
+    tracing::error!(operation = "session.run", session_id, code = report.code(),
+        truncated = report.truncated(), error = %report, "session terminated unexpectedly");
+}
+```
+
+**验收失败路径。** 用真实失败输入断言上层变体、原始错误向下转型、关键字段和调用位置。涉及日志时用测试接收端断言最终失败只记录一次、预期退出不误报、敏感样本不出现。覆盖相关的重试、回退或清理分支，不能仅断言 `is_err()`。
+
 ### 观测与生命周期 · [Topic 06](docs/design/06-observability.md) · [Topic 09](docs/design/09-service-composition-and-lifecycle.md)
 
 - 资源所有者通过领域 Probe 一次报告已确认事实。Observer 只做本地同步只读通知，不能改变控制流或等待 I/O。指标使用有限标签，快照、事件游标和关闭按实例隔离。原始 WireTap 独立启用、限制成本，保留包到帧的关联。
@@ -117,7 +158,7 @@
 
 ## 开发与评审检查
 
-- crate 用 kebab-case，模块用 snake_case，类型用 CamelCase。按标准库、外部、工作区、本模块分组导入。按需开启 Cargo features。用 `thiserror`、模块化 `*Error` / `*Result` 和 `?` 保留错误源，用 `tracing` 记录安全上下文。
+- crate 用 kebab-case，模块用 snake_case，类型用 CamelCase。按标准库、外部、工作区、本模块分组导入。按需开启 Cargo features。逐条检查[错误设计、传播与日志](#错误设计传播与日志)，确认没有丢失错误源、静默失败或重复记录。
 - 新协议先测纯状态机，再测驱动与真实端点。覆盖慢消费者、半写、取消、超时、旧结果晚到、同名重建、鉴权失败和关停。新编码和格式优先用属性测试覆盖往返、拆包、尾随、越界、部分失败回滚及 Inspect 一致性。修复先增加能复现原问题的回归。
 - 涉及媒体时核对配置、轨道、帧数、关键帧、时间戳和实际解码。区分单测、回环、第三方互通与真实负载的证据。涉及新 crate 或可选后端时，更新并运行 [依赖和特性检查](.github/workflows/ci.yml)，同时验证默认与最小构建。
 - 按变更范围选用以下命令，提交前检查实际 diff。评审定位到具体版本、文件和行，说明触发条件、影响、修复边界和回归用例。
