@@ -470,7 +470,7 @@ fn process_decoded_flv_tag(
                             });
                             sub_unit_ids.push(id);
                             if let Ok(record) =
-                                Av1CodecConfigurationRecord::decode_from_bytes(body.clone())
+                                Av1CodecConfigurationRecord::decode_exact(body.clone())
                             {
                                 draft.tracks[track_id.0 as usize].decoder_config =
                                     Some(body.clone());

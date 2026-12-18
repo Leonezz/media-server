@@ -336,7 +336,7 @@ mod tests {
         );
         let raw = record.encode_to_bytes().unwrap();
         assert_eq!(
-            HevcDecoderConfigurationRecord::decode_from_bytes(raw.clone()).unwrap(),
+            HevcDecoderConfigurationRecord::decode_exact(raw.clone()).unwrap(),
             record
         );
         let nested = HevcDecoderConfigurationRecord::inspect_bytes(raw);

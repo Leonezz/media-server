@@ -41,6 +41,25 @@ pub struct AdtsHeader {
 impl AdtsHeader {
     pub const LEN: usize = 7;
 
+    /// Recognize the syncword and zero layer bits before checking the rest of a header.
+    pub fn has_syncword(bytes: &[u8]) -> bool {
+        matches!(bytes, [0xff, next, ..] if next & 0xf6 == 0xf0)
+    }
+
+    /// Decoder configuration with default GA flags. A program config element
+    /// would require more than the two bytes derivable from the ADTS header.
+    pub fn audio_specific_config(self) -> Option<[u8; 2]> {
+        let rate = self.sampling_frequency_index;
+        let channels = self.channel_configuration;
+        if self.profile > 3 || rate > 12 || !(1..=7).contains(&channels) {
+            return None;
+        }
+        Some([
+            ((self.profile + 1) << 3) | (rate >> 1),
+            (rate << 7) | (channels << 3),
+        ])
+    }
+
     /// Read the fixed and variable headers only, even when the frame is incomplete.
     pub fn parse(bytes: &[u8]) -> AACCodecResult<Self> {
         Self::read(&mut ByteReader::new(bytes), false)
@@ -250,7 +269,7 @@ impl WireInspect for AdtsFrame {
 
 #[cfg(test)]
 mod tests {
-    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, WireCodecError};
 
     use super::*;
 
@@ -265,9 +284,27 @@ mod tests {
     #[test]
     fn seven_byte_header_uses_exact_bit_spans_and_stops_at_frame_end() {
         let stream = [SINGLE.as_slice(), MULTI.as_slice()].concat();
-        let report = AdtsFrame::inspect_slice(&stream);
+        assert!(AdtsHeader::has_syncword(&stream));
+        assert!(!AdtsHeader::has_syncword(&[0xff, 0xf6]));
+        assert!(matches!(
+            AdtsFrame::inspect_slice(&stream).parsed,
+            Err(AACCodecError::Wire(WireCodecError::TrailingBytes(n))) if n == MULTI.len()
+        ));
+        let expected = AdtsFrame::parse(&stream).unwrap();
+        let (report, suffix) = AdtsFrame::inspect_prefix(stream.into());
         let frame = report.parsed.unwrap();
-        assert_eq!(frame, AdtsFrame::parse(&stream).unwrap());
+        assert_eq!(frame, expected);
+        assert_eq!(&suffix[..], MULTI.as_slice());
+        assert!(report.tree.diagnostics.is_empty());
+        assert_eq!(frame.header.audio_specific_config(), Some([0x11, 0x90]));
+        assert_eq!(
+            AdtsHeader {
+                channel_configuration: 0,
+                ..frame.header
+            }
+            .audio_specific_config(),
+            None
+        );
         assert_eq!(frame.header.sample_rate, 48_000);
         assert_eq!(frame.header.channels(), Some(2));
         assert_eq!(frame.header.payload_offset(), 7);

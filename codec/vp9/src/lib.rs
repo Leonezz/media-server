@@ -202,11 +202,23 @@ mod tests {
         assert_eq!(decoded, kf);
         assert_eq!(reader.remaining(), 1024);
 
-        let (report, suffix) = Vp9FrameHeader::inspect_prefix(raw.into());
+        let frame = Bytes::from(raw);
+        let (report, suffix) = Vp9FrameHeader::inspect_prefix(frame.clone());
         assert_eq!(&suffix[..], tail);
         assert!(report.is_ok());
         let hdr_bits = report.tree.find_by_path("header_bits").unwrap();
         assert_eq!(hdr_bits.span.byte_range(), 0..header_len);
         assert!(hdr_bits.span.byte_range().len() < 16);
+
+        // Sample inspection reads only the header of each compressed frame.
+        let packed = pack_superframe(&[frame.clone(), frame.clone()]).unwrap();
+        for sample in [frame, packed] {
+            let report = Vp9Superframe::inspect_sample(sample.clone());
+            assert_eq!(
+                report.parsed.unwrap().frames,
+                split_superframe(sample).unwrap()
+            );
+            assert!(report.tree.diagnostics.is_empty());
+        }
     }
 }

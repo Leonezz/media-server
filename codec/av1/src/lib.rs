@@ -104,7 +104,7 @@ mod tests {
         };
         let raw = truncated.encode_to_bytes().unwrap();
         assert_eq!(
-            Av1CodecConfigurationRecord::decode_from_bytes(raw.clone()).unwrap(),
+            Av1CodecConfigurationRecord::decode_exact(raw.clone()).unwrap(),
             truncated
         );
         let child = Av1ObuStream::inspect_bytes(truncated.config_obus);

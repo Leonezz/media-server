@@ -42,7 +42,7 @@ impl Vp9Superframe {
         };
         let mut error = None;
         for (index, frame) in sample.frames.iter().enumerate() {
-            let header = Vp9FrameHeader::inspect_bytes(frame.clone());
+            let (header, _) = Vp9FrameHeader::inspect_prefix(frame.clone());
             if frame.len() == len {
                 report.tree = header.tree;
                 error = header.parsed.err();
