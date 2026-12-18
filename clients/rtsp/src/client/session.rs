@@ -112,55 +112,59 @@ struct Session<S = TransportStream> {
 }
 
 impl<T: WireTap> RtspClient<T> {
-    pub(super) async fn run_session(
+    // Prove Send here while Media is generic. Both pull and push borrow their
+    // media endpoints and controls across awaits in a spawned task.
+    pub(super) fn run_session(
         mut self,
         target: RtspTargetUrl,
         mut media: impl Media,
         mut controls: Option<&mut mpsc::Receiver<ClientControl>>,
-    ) -> RtspClientResult<RtspSessionReport> {
+    ) -> impl Future<Output = RtspClientResult<RtspSessionReport>> + Send {
         if self.config.engine.base_local_ssrc == RtspClientEngineConfig::default().base_local_ssrc {
             self.config.engine.base_local_ssrc = rand::rng().random();
         }
-        if target.url_credentials.is_some() && self.config.engine.auth.is_some() {
-            return Err(RtspClientError::InvalidUrl(
-                "conflicting credentials".into(),
-            ));
-        }
-        let mut forced_tcp = false;
-        loop {
-            let mut session = self
-                .config
-                .session
-                .setup(
-                    &mut controls,
-                    Session::connect(&target, &self.config, media.tracks(), &mut self.tap),
-                )
-                .await?;
-            let exit = session
-                .drive(&self.config, &mut self.tap, &mut media, &mut controls)
-                .await;
-            let exit = match exit {
-                Ok(exit) => exit,
-                Err(error) => {
-                    if session.can_teardown_on_error(&error) {
-                        let mut scratch = [0; 8192];
-                        session
-                            .teardown(&self.config, &mut scratch, &mut self.tap, &mut controls)
-                            .await;
+        async move {
+            if target.url_credentials.is_some() && self.config.engine.auth.is_some() {
+                return Err(RtspClientError::InvalidUrl(
+                    "conflicting credentials".into(),
+                ));
+            }
+            let mut forced_tcp = false;
+            loop {
+                let mut session = self
+                    .config
+                    .session
+                    .setup(
+                        &mut controls,
+                        Session::connect(&target, &self.config, media.tracks(), &mut self.tap),
+                    )
+                    .await?;
+                let exit = session
+                    .drive(&self.config, &mut self.tap, &mut media, &mut controls)
+                    .await;
+                let exit = match exit {
+                    Ok(exit) => exit,
+                    Err(error) => {
+                        if session.can_teardown_on_error(&error) {
+                            let mut scratch = [0; 8192];
+                            session
+                                .teardown(&self.config, &mut scratch, &mut self.tap, &mut controls)
+                                .await;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
-            match exit {
-                Exit::Complete => return Ok(session.report(target, forced_tcp)),
-                Exit::RetryOverTcp => {
-                    media.set_video_track(false);
-                    tracing::warn!(
-                        "no UDP RTP packets arrived within {:?}, falling back to TCP Interleaved",
-                        self.config.udp_media_fallback_timeout
-                    );
-                    forced_tcp = true;
-                    self.config.engine.transport = RtspTransportPreference::TcpInterleaved;
+                };
+                match exit {
+                    Exit::Complete => return Ok(session.report(target, forced_tcp)),
+                    Exit::RetryOverTcp => {
+                        media.set_video_track(false);
+                        tracing::warn!(
+                            "no UDP RTP packets arrived within {:?}, falling back to TCP Interleaved",
+                            self.config.udp_media_fallback_timeout
+                        );
+                        forced_tcp = true;
+                        self.config.engine.transport = RtspTransportPreference::TcpInterleaved;
+                    }
                 }
             }
         }
