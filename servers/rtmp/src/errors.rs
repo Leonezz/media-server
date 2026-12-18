@@ -38,11 +38,7 @@ pub enum RtmpServerError {
 impl RtmpServerError {
     pub(crate) fn reason(&self) -> Reason {
         match self {
-            Self::Io(err) => match err.raw_os_error() {
-                Some(os_code) => reason!("rtmp.io", os_code),
-                None if err.kind() == io::ErrorKind::TimedOut => reason!("rtmp.timeout"),
-                None => reason!("rtmp.io"),
-            },
+            Self::Io(err) => err.diagnostic().unwrap_or_else(|| reason!("rtmp.io")),
             Self::Flush(_) => reason!("rtmp.flush"),
             Self::Wire(error) => error.diagnostic().unwrap_or_else(|| reason!("rtmp.wire")),
             Self::HandshakeFailed(_) => reason!("rtmp.handshake"),

@@ -86,7 +86,12 @@ fn no_file_uses_defaults_but_an_explicit_missing_path_fails() {
         ),
     ] {
         let err = rejected(load(&args, &env));
-        assert!(matches!(err, AppError::InvalidConfig { origin: actual, .. } if actual == origin));
+        assert!(matches!(err, AppError::ReadConfig(_)));
+        let source = yams_diagnostics::find_source::<std::io::Error>(&err).unwrap();
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        let message = err.public_message();
+        assert!(message.contains(origin) && message.contains("io.not_found"));
+        assert!(!message.contains("missing-yams-config"));
     }
 }
 

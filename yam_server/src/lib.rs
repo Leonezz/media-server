@@ -9,6 +9,7 @@ use rtsp_server::server::RtspServer;
 use stream_center::stream_center::StreamCenter;
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::{ResultExt, log_failure};
 
 pub mod cli;
 pub mod config;
@@ -34,7 +35,7 @@ pub async fn app_run_with_observability(
     // Dropping the startup future releases any resources acquired so far.
     let app = tokio::select! {
         biased;
-        signal = &mut shutdown => return signal.map_err(AppError::Signal),
+        signal = &mut shutdown => return signal.at(AppError::Signal),
         prepared = Application::start(config, obs_hub) => prepared?,
     };
     app.run_until(shutdown).await
@@ -83,11 +84,11 @@ async fn bind_tcp(
         Some(listener) => listener,
         None => TcpListener::bind(endpoint.config)
             .await
-            .map_err(AppError::service(name))?,
+            .map_err(|error| AppError::service(name, "bind", error))?,
     };
     let port = listener
         .local_addr()
-        .map_err(AppError::service(name))?
+        .map_err(|error| AppError::service(name, "local_address", error))?
         .port();
     Ok((Some(listener), ProtocolEndpointInfo { enabled, port }))
 }
@@ -122,12 +123,13 @@ impl Startup {
                 if result.is_pending()
                     && let Some(ack) = first_poll.take()
                 {
+                    // A closed receiver means startup itself was cancelled.
                     let _ = ack.send(());
                 }
                 result
             })
             .await
-            .map_err(AppError::service(name))?;
+            .map_err(|error| AppError::service(name, "run", error))?;
             Ok(name)
         });
     }
@@ -206,7 +208,7 @@ impl Application {
                     .with_observability(obs_hub.clone())
                     .prepare(&startup)
                     .await
-                    .map_err(AppError::service("MoQ"))?,
+                    .map_err(|error| AppError::service("MoQ", "prepare", error))?,
             )
         } else {
             None
@@ -221,7 +223,7 @@ impl Application {
                 .with_observability(obs_hub.clone())
                 .prepare()
                 .await
-                .map_err(AppError::service("WebRTC"))?,
+                .map_err(|error| AppError::service("WebRTC", "prepare", error))?,
             )
         } else {
             None
@@ -271,7 +273,7 @@ impl Application {
                     webrtc.as_ref().map(|s| s.signaling()),
                     auth.clone(),
                 )
-                .map_err(AppError::service("HTTP"))
+                .map_err(|error| AppError::service("HTTP", "prepare", error))
             })
             .transpose()?;
         let mut app = Self {
@@ -364,8 +366,8 @@ impl Application {
     }
 
     async fn run_until(mut self, stop: impl Future<Output = io::Result<()>>) -> AppResult<()> {
-        let result = tokio::select! {
-            signal = stop => signal.map_err(AppError::Signal),
+        let mut result = tokio::select! {
+            signal = stop => signal.at(AppError::Signal),
             Some(exit) = self.protocols.join_next() => Err(unexpected_exit(exit)),
             Some(exit) = self.center.join_next() => Err(unexpected_exit(exit)),
         };
@@ -375,34 +377,59 @@ impl Application {
         // cannot drain. Never wait unboundedly for a cancelled task to join.
         let center_budget = SHUTDOWN_TIMEOUT / 5;
         self.stop_protocols.cancel();
-        let protocols = drain(&mut self.protocols, SHUTDOWN_TIMEOUT - center_budget).await;
+        drain(
+            &mut self.protocols,
+            SHUTDOWN_TIMEOUT - center_budget,
+            "protocols",
+            &mut result,
+        )
+        .await;
         self.stop_center.cancel();
-        let center = drain(&mut self.center, center_budget).await;
-        result.and(protocols).and(center)
+        drain(&mut self.center, center_budget, "center", &mut result).await;
+        result
     }
 }
 
-async fn drain(tasks: &mut Services, budget: Duration) -> AppResult<()> {
-    let mut first_error = None;
-    let result = timeout(budget, async {
+// Only the owner of the application result reports the first error. Later
+// failures must remain visible even when shutdown was triggered by a failure.
+fn record_shutdown_error(result: &mut AppResult<()>, stage: &'static str, error: AppError) {
+    if result.is_ok() {
+        *result = Err(error);
+    } else {
+        log_failure!(
+            WARN,
+            "server.shutdown",
+            &error,
+            error.reason(),
+            "Additional failure during shutdown",
+            stage = stage
+        );
+    }
+}
+
+async fn drain(
+    tasks: &mut Services,
+    budget: Duration,
+    stage: &'static str,
+    result: &mut AppResult<()>,
+) {
+    let joined = timeout(budget, async {
         while let Some(exit) = tasks.join_next().await {
-            if let Err(err) = exit.map_err(AppError::Task).and_then(|out| out) {
-                tracing::error!(%err, "service failed during shutdown");
-                first_error.get_or_insert(err);
+            if let Err(error) = exit.map_err(AppError::from).and_then(|out| out) {
+                record_shutdown_error(result, stage, error);
             }
         }
     })
     .await;
-    if result.is_err() {
+    if joined.is_err() {
         tasks.abort_all();
-        first_error.get_or_insert(AppError::ShutdownTimeout);
+        record_shutdown_error(result, stage, AppError::ShutdownTimeout);
     }
-    first_error.map_or(Ok(()), Err)
 }
 
 fn unexpected_exit(exit: Result<AppResult<&'static str>, tokio::task::JoinError>) -> AppError {
     match exit {
-        Err(err) => AppError::Task(err),
+        Err(err) => AppError::from(err),
         Ok(Err(err)) => err,
         Ok(Ok(name)) => AppError::UnexpectedExit(name),
     }
@@ -543,6 +570,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn failed_signal_survives_a_service_failure_and_a_drain_timeout() {
+        let mut app = Application {
+            protocols: JoinSet::new(),
+            center: JoinSet::new(),
+            stop_protocols: CancellationToken::new(),
+            stop_center: CancellationToken::new(),
+            discovery: watch::channel(ServerProtocolsInfo::from_http_port(1234)).0,
+        };
+        let shutdown = app.stop_protocols.clone();
+        app.protocols.spawn(async move {
+            shutdown.cancelled().await;
+            Err(AppError::service(
+                "HTTP",
+                "run",
+                io::Error::other("PRIVATE_CLEANUP"),
+            ))
+        });
+        app.center.spawn(std::future::pending());
+        let error = app
+            .run_until(async {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PRIVATE_SIGNAL",
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Signal(_)));
+        assert_eq!(error.reason().code(), "io.permission_denied");
+        assert!(!format!("{error:?} {}", error.public_message()).contains("PRIVATE_"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn slow_protocol_cannot_consume_the_centers_deadline() {
         let mut app = Application {
             protocols: JoinSet::new(),
@@ -648,10 +708,14 @@ mod tests {
         config.rtmp_server.config.set_port(rtmp_port);
         drop(first);
         let result = Application::start(config, ObservabilityHub::noop()).await;
-        assert!(matches!(
-            result,
-            Err(AppError::Service { name: "HTTP", .. })
-        ));
+        let error = result.err().expect("occupied HTTP port must fail");
+        assert!(matches!(error, AppError::Service { name: "HTTP", .. }));
+        let io = yams_diagnostics::find_source::<io::Error>(&error).unwrap();
+        assert_eq!(io.kind(), io::ErrorKind::AddrInUse);
+        let message = error.public_message();
+        for token in ["io.address_in_use", "service=HTTP", "stage=bind", "lib.rs"] {
+            assert!(message.contains(token), "{message}");
+        }
         TcpListener::bind((LOCAL, rtmp_port)).await.unwrap();
     }
 

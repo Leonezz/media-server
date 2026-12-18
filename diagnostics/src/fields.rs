@@ -96,6 +96,36 @@ pub trait Diagnostic {
     fn diagnostic(&self) -> Option<Reason>;
 }
 
+/// Project an I/O failure without formatting its path or custom payload.
+impl Diagnostic for std::io::Error {
+    fn diagnostic(&self) -> Option<Reason> {
+        use std::io::ErrorKind;
+        let code = match self.kind() {
+            ErrorKind::NotFound => "io.not_found",
+            ErrorKind::PermissionDenied => "io.permission_denied",
+            ErrorKind::AddrInUse => "io.address_in_use",
+            ErrorKind::AddrNotAvailable => "io.address_unavailable",
+            ErrorKind::ConnectionRefused => "io.connection_refused",
+            ErrorKind::ConnectionReset => "io.connection_reset",
+            ErrorKind::ConnectionAborted => "io.connection_aborted",
+            ErrorKind::BrokenPipe => "io.broken_pipe",
+            ErrorKind::TimedOut => "io.timeout",
+            ErrorKind::UnexpectedEof => "io.unexpected_eof",
+            ErrorKind::WriteZero => "io.write_zero",
+            ErrorKind::InvalidData => "io.invalid_data",
+            ErrorKind::InvalidInput => "io.invalid_input",
+            ErrorKind::StorageFull => "io.storage_full",
+            ErrorKind::AlreadyExists => "io.already_exists",
+            _ => "io.failure",
+        };
+        let reason = Reason::new(code);
+        Some(match self.raw_os_error() {
+            Some(number) => reason.field("os_code", number),
+            None => reason,
+        })
+    }
+}
+
 /// A stable failure code and safe details about the cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reason {

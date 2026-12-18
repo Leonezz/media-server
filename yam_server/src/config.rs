@@ -80,7 +80,7 @@ impl AppConfig {
         };
         let actual = listener
             .local_addr()
-            .map_err(AppError::service("TCP listener"))?;
+            .map_err(|error| AppError::service("TCP", "adopt_listener", error))?;
         if self.listeners.contains_key(&endpoint)
             || !expected.enable
             || actual.ip() != expected.config.ip()
