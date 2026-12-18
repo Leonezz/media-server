@@ -13,6 +13,16 @@ use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 pub enum RtspClientError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[context]
+    #[error("RTSP UDP operation failed")]
+    Datagram,
+    #[error("RTSP track {track} sent {written} of {expected} UDP bytes")]
+    ShortDatagram {
+        track: usize,
+        rtcp: bool,
+        expected: usize,
+        written: usize,
+    },
 
     #[error("client utils error: {0}")]
     ClientUtils(#[from] ClientUtilsError),
@@ -91,6 +101,19 @@ impl Diagnostic for RtspClientError {
         let millis = |duration: &Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         Some(match self {
             Self::Io(e) => return e.diagnostic(),
+            Self::Datagram(_) => reason!("rtsp.udp"),
+            Self::ShortDatagram {
+                track,
+                rtcp,
+                expected,
+                written,
+            } => reason!(
+                "rtsp.short_datagram",
+                track = *track,
+                rtcp = *rtcp,
+                expected = *expected,
+                written = *written
+            ),
             Self::ClientUtils(e) => e.reason(),
             Self::InvalidUrl(_) | Self::UrlSyntax(_) => reason!("rtsp.url"),
             Self::RtspMessage(e) => return e.diagnostic(),

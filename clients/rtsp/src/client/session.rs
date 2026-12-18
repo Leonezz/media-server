@@ -282,7 +282,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let reading = self.pending.is_none();
             if reading
                 && tcp_eof
-                && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)
+                && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)?
             {
                 self.engine.handle_udp_datagram(
                     now_std(),
@@ -516,6 +516,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             && !matches!(
                 error,
                 RtspClientError::Io(_)
+                    | RtspClientError::Datagram(_)
+                    | RtspClientError::ShortDatagram { .. }
                     | RtspClientError::WriteStallTimeout(_)
                     | RtspClientError::ReadIdleTimeout(_)
                     | RtspClientError::UnexpectedEof(_)
