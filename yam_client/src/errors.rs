@@ -139,6 +139,13 @@ pub enum ClientError {
     #[error("pipeline timed out: {0}")]
     Timeout(&'static str),
 
+    #[error("pipeline timed out: {phase}")]
+    TimeoutWithCleanup {
+        phase: &'static str,
+        #[source]
+        cleanup: Box<ClientError>,
+    },
+
     #[error("assertions failed: {}", .0.join("; "))]
     AssertionFailed(Vec<String>),
 
@@ -177,6 +184,9 @@ impl ClientError {
             | Self::AssertionFailed(_)
             | Self::SinkClosed
             | Self::DiscoveryStatus { .. } => return self.to_string(),
+            Self::TimeoutWithCleanup { cleanup, .. } => {
+                return format!("{self}. Cleanup failed: {}", cleanup.public_message());
+            }
             Self::RecordingRollback { source, failures } => {
                 // The operator needs the retained backup locations to recover files.
                 let mut message = format!("recording publication failed ({:?})", source.kind());
@@ -188,27 +198,30 @@ impl ClientError {
             }
             _ => {}
         }
-        let reason = if let Some(utils) = find_source::<ClientUtilsError>(self) {
-            utils.reason()
-        } else if let Some(reason) =
-            find_source::<wire_codec::WireCodecError>(self).and_then(Diagnostic::diagnostic)
-        {
-            reason
-        } else if let Some(err) = find_source::<io::Error>(self) {
-            return format!(
-                "{} ({:?})",
-                DiagnosticReport::capture(self).with_fallback(reason!("client.io")),
-                err.kind()
-            );
-        } else {
-            self.reason()
-        };
         DiagnosticReport::capture(self)
-            .with_fallback(reason)
+            .with_fallback(self.reason())
             .to_string()
     }
 
-    fn reason(&self) -> Reason {
+    /// Log projections never expose local backup paths or argument text.
+    pub(crate) fn reason(&self) -> Reason {
+        if let Self::RecordingRollback { failures, .. } = self {
+            return reason!("recording.rollback", failures = failures.len());
+        }
+        if matches!(self, Self::Timeout(_) | Self::TimeoutWithCleanup { .. }) {
+            return reason!("client.timeout");
+        }
+        if let Some(utils) = find_source::<ClientUtilsError>(self) {
+            return utils.reason();
+        }
+        if let Some(reason) =
+            find_source::<wire_codec::WireCodecError>(self).and_then(Diagnostic::diagnostic)
+        {
+            return reason;
+        }
+        if let Some(error) = find_source::<io::Error>(self) {
+            return error.diagnostic_or("client.io");
+        }
         match self {
             Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
@@ -240,6 +253,12 @@ impl ClientError {
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
             Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
+            Self::SinkClosed => reason!("client.sink_closed"),
+            Self::InvalidArgument(_) => reason!("client.invalid_argument"),
+            Self::InvalidUrl(_) => reason!("client.invalid_url"),
+            Self::DiscoveryStatus { status } => reason!("http.status", status = *status),
+            Self::MatrixFailed(count) => reason!("client.matrix", cases = *count),
+            Self::AssertionFailed(items) => reason!("client.assertion", failures = items.len()),
             _ => reason!("client.failure"),
         }
     }
@@ -258,7 +277,12 @@ mod tests {
         });
         assert_eq!(err.public_message(), "http.status status=401");
         let err = ClientError::Io(io::Error::other("PRIVATE_URL"));
-        assert!(!err.public_message().contains("PRIVATE_"));
+        assert_eq!(err.public_message(), "io.failure");
+        let err = ClientError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PRIVATE_PATH",
+        ));
+        assert_eq!(err.public_message(), "io.permission_denied");
         let err = ClientError::Rtsp(rtsp_client::errors::RtspClientError::AuthenticationFailed {
             method: "DESCRIBE",
             detail: "PRIVATE_USER".into(),

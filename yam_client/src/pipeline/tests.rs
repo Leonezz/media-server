@@ -515,6 +515,14 @@ async fn later_sink_failure_while_waiting_for_the_first_permit() {
 
 #[tokio::test(start_paused = true)]
 async fn cleanup_timeout_should_not_hide_first_failure() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let cancel = CancellationToken::new();
     let (src_tx, src_rx) = mpsc::channel(1);
     drop(src_tx);
@@ -548,6 +556,14 @@ async fn cleanup_timeout_should_not_hide_first_failure() {
     };
     let result = run_fanout_pump(source, vec![sink0, sink1], None, None, cancel).await;
     assert!(matches!(result,Err(ClientError::InvalidArgument(msg)) if msg == "second sink failed"));
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("client.pipeline_cleanup").count(),
+        1,
+        "{output}"
+    );
+    assert!(output.contains("client.timeout") && output.contains("output=1"));
+    assert!(!output.contains("second sink failed"));
 }
 
 #[tokio::test(start_paused = true)]
