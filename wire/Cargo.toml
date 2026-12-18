@@ -20,3 +20,6 @@ quick-xml = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"], optional = true }
 wire-macros = { workspace = true }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }

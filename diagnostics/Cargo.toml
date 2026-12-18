@@ -1,0 +1,17 @@
+[package]
+name = "yams-diagnostics"
+description = "Typed error context and bounded failure reports for YAMS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = ["macros"]
+macros = ["dep:yams-diagnostics-macros"]
+
+[dependencies]
+yams-diagnostics-macros = { workspace = true, optional = true }
+
+[dev-dependencies]
+thiserror = { workspace = true }

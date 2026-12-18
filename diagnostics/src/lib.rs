@@ -1,0 +1,82 @@
+//! Typed context at error boundaries, with no runtime or logging dependencies.
+//!
+//! `#[with_context]` runs before `thiserror`. Mark only the variants that need
+//! context. Unmarked fields and conversions retain their original types.
+//!
+//! ```
+//! # #[cfg(feature = "macros")]
+//! # {
+//! use yams_diagnostics::{with_context, frame, reason, DiagnosticReport, ResultExt};
+//!
+//! #[with_context]
+//! #[derive(Debug, thiserror::Error)]
+//! enum DecodeError {
+//!     #[context]
+//!     #[error("video decode failed")]
+//!     Video,
+//!     #[context]
+//!     #[error("audio decode failed")]
+//!     Audio,
+//! }
+//!
+//! #[with_context]
+//! #[derive(Debug, thiserror::Error)]
+//! enum ClientError {
+//!     #[context(from = DecodeError)]
+//!     #[error("decode failed")]
+//!     Decode,
+//! }
+//!
+//! fn read(track_id: u8) -> Result<(), ClientError> {
+//!     let result = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+//!     result.ctx(DecodeError::Video, |_| {
+//!         frame!("flv.decode_video", track_id).with_reason(reason!("io.eof"))
+//!     })?;
+//!     Ok(())
+//! }
+//!
+//! let error = read(7).unwrap_err();
+//! let report = DiagnosticReport::capture(&error);
+//! assert_eq!(report.code(), "io.eof");
+//! assert_eq!(report.frames()[0].variant(), Some("ClientError::Decode"));
+//! assert_eq!(report.frames()[1].operation(), "flv.decode_video");
+//! # }
+//! ```
+//!
+//! Use `.at(DecodeError::Video)?` for a location alone. `#[context(from = E)]`
+//! captures conversions made by `?` (including `.await?`). Use `.here()?` when
+//! propagating an existing context within the same error type. When a helper
+//! forwards a location, annotate it with `#[track_caller]` and call it directly.
+//! A function pointer such as `map_err(Error::from)` loses the caller.
+//!
+//! A leaf constructor can also store [`SourceLocation::caller`] and expose it
+//! through [`Reason::with_origin`]. A conversion cannot infer a previous site.
+//!
+//! Workspace dependencies opt in to `features = ["macros"]` for the enum
+//! attribute. [`ContextError`], [`frame!`], [`reason!`] and the report API
+//! are always available. Report only explicitly reviewed, non-sensitive facts.
+//! A formatted third-party error or an arbitrary outer enum may include secrets.
+
+mod context;
+mod fields;
+mod report;
+
+pub use context::{
+    Context, ContextError, HasContext, MAX_PROPAGATION_SITES, ResultExt, SourceLocation,
+};
+pub use fields::{ContextFrame, Diagnostic, Field, MAX_FIELDS, Reason, Value};
+pub use report::{DiagnosticReport, FailureSink, MAX_CHAIN_DEPTH};
+
+#[cfg(feature = "macros")]
+/// A transparent wrapper would skip the context in `Error::source`.
+///
+/// ```compile_fail
+/// #[yams_diagnostics::with_context]
+/// #[derive(Debug, thiserror::Error)]
+/// enum Failure {
+///     #[context]
+///     #[error(transparent)]
+///     Read,
+/// }
+/// ```
+pub use yams_diagnostics_macros::with_context;
