@@ -370,10 +370,10 @@ impl WebRtcSession {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             cmd.reject_closed();
         }
-        let closed = WebRtcSignalingError::NotFound("session closed".into());
-        selections.fail_all(closed.clone());
+        let closed = || WebRtcSignalingError::NotFound("session closed".into());
+        selections.fail_all(closed);
         if let Some(answer) = answer {
-            answer.complete(&mut self, Err(closed));
+            answer.complete(&mut self, Err(closed()));
         }
         self.cleanup(close_override).await;
     }

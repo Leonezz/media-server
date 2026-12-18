@@ -2,7 +2,7 @@ use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 use webrtc_proto::errors::WebRtcProtoError;
 use webrtc_signaling::WebRtcSignalingError;
-use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -78,6 +78,9 @@ pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
         StreamCenterError::InvalidLayer(_) => {
             WebRtcSignalingError::BadRequest("invalid simulcast layer".into())
         }
-        other => WebRtcSignalingError::Internal(other.to_string()),
+        other => {
+            let frame = frame!("webrtc.stream").with_reason(other.reason());
+            ContextError::with_frame(other, frame).into_variant(WebRtcSignalingError::Internal)
+        }
     }
 }

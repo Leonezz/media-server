@@ -2,6 +2,7 @@
 use ice_formats::IceMode;
 use std::time::Instant;
 use webrtc_signaling::{WebRtcPatchSessionResponse, WebRtcSignalingError};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{
     dtls::DtlsSession,
@@ -115,7 +116,10 @@ impl WebRtcPeerEngine {
 
             if !frag.candidates.is_empty() {
                 self.drive_transport(now, TransportInput::Candidates(&frag.candidates))
-                    .map_err(|e| WebRtcSignalingError::Internal(e.to_string()))?;
+                    .ctx(WebRtcSignalingError::Internal, |e| {
+                        frame!("webrtc.trickle", candidates = frag.candidates.len())
+                            .with_reason(e.diagnostic())
+                    })?;
             }
             Ok(WebRtcPatchSessionResponse::NoContent)
         }
@@ -148,10 +152,10 @@ impl WebRtcPeerEngine {
 
         let mut accepted = self.negotiated.clone();
         apply_whep_answer(&mut accepted, answer_sdp)
-            .map_err(|_| WebRtcSignalingError::BadRequest("invalid SDP answer".into()))?;
-        super::validate_media(&accepted).map_err(|_| {
-            WebRtcSignalingError::BadRequest("invalid RTP format parameters".into())
-        })?;
+            .ctx(WebRtcSignalingError::InvalidDescription, |e| {
+                frame!("whep.answer", bytes = answer_sdp.len()).with_reason(e.diagnostic())
+            })?;
+        super::validate_media(&accepted).at(WebRtcSignalingError::InvalidDescription)?;
         Ok(accepted)
     }
 
@@ -161,18 +165,24 @@ impl WebRtcPeerEngine {
         accepted: NegotiatedSession,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
         let outbound_rtx = tracks::outbound_rtx(&accepted)
-            .map_err(|_| WebRtcSignalingError::BadRequest("invalid RTX payload type".into()))?;
+            .ctx(WebRtcSignalingError::InvalidDescription, |_| {
+                frame!("whep.rtx").with_reason(reason!("webrtc.invalid_rtx"))
+            })?;
         let replacement = if accepted.dtls_setup == SetupRole::Active && self.is_dtls_server() {
             Some(
                 DtlsSession::new_client(self.cert_for_reinit.clone(), now)
-                    .map_err(|e| WebRtcSignalingError::Internal(e.to_string()))?,
+                    .ctx(WebRtcSignalingError::Internal, |e| {
+                        frame!("whep.dtls_client").with_reason(e.diagnostic())
+                    })?,
             )
         } else {
             None
         };
         self.transport
             .set_answer(accepted.remote_fingerprint.clone(), replacement)
-            .map_err(|e| WebRtcSignalingError::Internal(e.to_string()))?;
+            .ctx(WebRtcSignalingError::Internal, |e| {
+                frame!("whep.commit_answer").with_reason(e.diagnostic())
+            })?;
         self.negotiated = accepted;
         tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated, outbound_rtx);
         self.egress.retain_accepted(&self.negotiated, &self.obs);
@@ -191,6 +201,8 @@ impl WebRtcPeerEngine {
                 candidates: &candidates,
             },
         )
-        .map_err(|e| WebRtcSignalingError::Internal(e.to_string()))
+        .ctx(WebRtcSignalingError::Internal, |e| {
+            frame!("webrtc.remote_ice", candidates = candidates.len()).with_reason(e.diagnostic())
+        })
     }
 }

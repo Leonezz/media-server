@@ -594,6 +594,58 @@ async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn interrupted_signaling_body_keeps_the_io_error_and_never_dispatches() {
+    use futures::{FutureExt, stream};
+    use std::io;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+    let interrupted = || {
+        Body::from_stream(stream::iter([
+            Ok(Bytes::from_static(b"v=0\r\n")),
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "a=ice-pwd:private",
+            )),
+        ]))
+    };
+    let error = super::whip::bounded_body(interrupted(), 4096)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        find_source::<io::Error>(&error).unwrap().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    let report = DiagnosticReport::capture(&error).with_fallback(error.reason());
+    assert!(report.to_string().contains("limit=4096"));
+    assert!(!format!("{error:?} {report}").contains("private"));
+
+    let (bus, mut commands) = channel();
+    let app = router(
+        AdmissionService::local_development(),
+        bus,
+        &StreamCenter::new(),
+    );
+    let pending = Body::from_stream(stream::pending::<io::Result<Bytes>>());
+    for (body, status) in [
+        (interrupted(), StatusCode::BAD_REQUEST),
+        (pending, StatusCode::REQUEST_TIMEOUT),
+    ] {
+        let mut req = request(Method::POST, "/webrtc/v1/whip/live/x", body);
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/sdp".parse().unwrap());
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert!(
+            to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(commands.recv().now_or_never().is_none());
+    }
+}
+
 #[tokio::test]
 async fn flv_rejects_incompatible_output_before_response_headers() {
     let mut center = StreamCenter::new();

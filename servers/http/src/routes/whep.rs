@@ -9,8 +9,10 @@ use server_utils::auth::{AuthorizedRequest, ResourceIntent};
 use stream_types::{LayerId, LayerSelection};
 use webrtc_signaling::{WebRtcSelectLayerRequest, WebRtcSelectLayerResponse, WhepPlayRequest};
 
+use yams_diagnostics::{ResultExt, frame, reason};
+
 use crate::{
-    errors::{HttpServerResult, signaling_status},
+    errors::{HttpServerError, HttpServerResult, signaling_status},
     server::HttpServerContext,
 };
 
@@ -105,8 +107,18 @@ pub(crate) async fn select_layer(
     }
     let body = bounded_body(req.into_body(), 4096).await?;
     let parsed: SelectLayerBody =
-        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let id = LayerId::new(parsed.layer).map_err(|_| StatusCode::BAD_REQUEST)?;
+        serde_json::from_slice(&body).ctx(HttpServerError::SignalingBody, |e| {
+            frame!(
+                "whep.layer",
+                bytes = body.len(),
+                line = e.line(),
+                column = e.column()
+            )
+            .with_reason(reason!("webrtc.layer_json"))
+        })?;
+    let id = LayerId::new(parsed.layer).ctx(HttpServerError::SignalingBody, |_| {
+        frame!("whep.layer").with_reason(reason!("webrtc.invalid_layer"))
+    })?;
     dispatch_layer_selection(ctx, authorization, LayerSelection::Fixed(id)).await
 }
 

@@ -88,7 +88,7 @@ impl LayerSelections {
             return;
         }
         if session.cancel.is_cancelled() {
-            self.fail_all(WebRtcSignalingError::NotFound("session closed".into()));
+            self.fail_all(|| WebRtcSignalingError::NotFound("session closed".into()));
             return;
         }
         while let Some(request) = self.waiting.pop_front() {
@@ -148,7 +148,7 @@ impl LayerSelections {
         reply: Option<SelectionResult>,
     ) -> Result<(), ()> {
         if session.cancel.is_cancelled() {
-            self.fail_all(WebRtcSignalingError::NotFound("session closed".into()));
+            self.fail_all(|| WebRtcSignalingError::NotFound("session closed".into()));
             return Ok(());
         }
         let Some(reply) = reply else {
@@ -163,7 +163,7 @@ impl LayerSelections {
             if let Some(responder) = self.active.as_mut().and_then(|a| a.responder.take()) {
                 let _ = responder.send(Err(timed_out()));
             }
-            self.fail_all(WebRtcSignalingError::Unavailable);
+            self.fail_all(|| WebRtcSignalingError::Unavailable);
             return Ok(());
         };
         let active = self
@@ -183,12 +183,12 @@ impl LayerSelections {
         Ok(())
     }
 
-    pub(super) fn fail_all(&mut self, error: WebRtcSignalingError) {
+    pub(super) fn fail_all(&mut self, error: fn() -> WebRtcSignalingError) {
         if let Some(responder) = self.active.as_mut().and_then(|a| a.responder.take()) {
-            let _ = responder.send(Err(error.clone()));
+            let _ = responder.send(Err(error()));
         }
         for request in self.waiting.drain(..) {
-            let _ = request.responder.send(Err(error.clone()));
+            let _ = request.responder.send(Err(error()));
         }
     }
 }
