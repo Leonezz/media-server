@@ -324,10 +324,17 @@ async fn test_dtls_fingerprint_mismatch_aborts_session() {
         }
     }
 
-    assert!(
-        mismatch_err.is_some(),
-        "expected DTLS fingerprint mismatch error"
+    let err = mismatch_err.expect("expected DTLS fingerprint mismatch error");
+    assert_eq!(
+        yams_diagnostics::Diagnostic::diagnostic(&err)
+            .unwrap()
+            .code(),
+        "dtls_fingerprint_mismatch"
     );
+    let formatted = format!("{err:?} {err}");
+    for cert in [&wrong_cert, &client_cert] {
+        assert!(!formatted.contains(&cert.sha256_fingerprint));
+    }
     assert!(
         session.engine.is_closed(),
         "engine must be marked closed on mismatch"

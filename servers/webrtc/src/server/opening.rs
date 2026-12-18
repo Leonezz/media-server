@@ -481,9 +481,13 @@ fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError
         WebRtcServerError::SessionNotFound(id) => {
             WebRtcSignalingError::NotFound(format!("session not found: {id}"))
         }
-        WebRtcServerError::Negotiation(_) | WebRtcServerError::Sdp(_) => {
-            WebRtcSignalingError::BadRequest("invalid or incompatible SDP".into())
-        }
+        WebRtcServerError::Negotiation(_)
+        | WebRtcServerError::Sdp(_)
+        | WebRtcServerError::MediaParameters(_)
+        | WebRtcServerError::Proto(
+            webrtc_proto::errors::WebRtcProtoError::Negotiation(_)
+            | webrtc_proto::errors::WebRtcProtoError::Sdp(_),
+        ) => WebRtcSignalingError::BadRequest("invalid or incompatible SDP".into()),
         _ => WebRtcSignalingError::Internal("session setup failed".into()),
     }
 }

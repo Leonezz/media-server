@@ -2,7 +2,9 @@ use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 use webrtc_proto::errors::WebRtcProtoError;
 use webrtc_signaling::WebRtcSignalingError;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum WebRtcServerError {
     #[error("authorization expired or out of scope")]
@@ -21,12 +23,11 @@ pub enum WebRtcServerError {
     RtpSession(#[from] rtp_session::errors::RtpSessionError),
     #[error("stream center error: {0}")]
     StreamCenter(#[from] StreamCenterError),
-    #[error("certificate generation error: {0}")]
-    Cert(String),
-    #[error("dtls error: {0}")]
-    Dtls(String),
-    #[error("srtp error: {0}")]
-    Srtp(String),
+    #[error("WebRTC transport failed")]
+    Proto(#[from] WebRtcProtoError),
+    #[context]
+    #[error("invalid RTP format parameters")]
+    MediaParameters,
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
     #[error("ice error: {0}")]
@@ -35,19 +36,23 @@ pub enum WebRtcServerError {
     SessionNotFound(String),
 }
 
-impl From<WebRtcProtoError> for WebRtcServerError {
-    fn from(err: WebRtcProtoError) -> Self {
-        match err {
-            WebRtcProtoError::Io(e) => Self::Io(e),
-            WebRtcProtoError::Sdp(e) => Self::Sdp(e),
-            WebRtcProtoError::Stun(e) => Self::Stun(e),
-            WebRtcProtoError::RtpFormat(e) => Self::RtpFormat(e),
-            WebRtcProtoError::Cert(msg) => Self::Cert(msg),
-            WebRtcProtoError::Dtls(msg) => Self::Dtls(msg),
-            WebRtcProtoError::Srtp(msg) => Self::Srtp(msg),
-            WebRtcProtoError::Negotiation(msg) => Self::Negotiation(msg),
-            WebRtcProtoError::Ice(msg) => Self::Ice(msg),
-        }
+impl Diagnostic for WebRtcServerError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Io(error) => error.diagnostic_or("webrtc.io"),
+            Self::Proto(error) => error.diagnostic_or("webrtc.transport"),
+            Self::Stun(error) => error.diagnostic_or("webrtc.stun"),
+            Self::StreamCenter(error) => error.reason(),
+            Self::Forbidden => reason!("webrtc.forbidden"),
+            Self::Sdp(_) => reason!("webrtc.sdp"),
+            Self::RtpAdapter(_) => reason!("webrtc.rtp_adapter"),
+            Self::RtpFormat(_) => reason!("webrtc.rtp_format"),
+            Self::RtpSession(_) => reason!("webrtc.rtp_session"),
+            Self::MediaParameters(_) => reason!("webrtc.rtp_parameters"),
+            Self::Negotiation(_) => reason!("webrtc.negotiation"),
+            Self::Ice(_) => reason!("webrtc.ice"),
+            Self::SessionNotFound(_) => reason!("webrtc.session_not_found"),
+        })
     }
 }
 

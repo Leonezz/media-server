@@ -73,7 +73,7 @@ impl Diagnostic for WebRtcClientError {
             Self::Socket(_) => reason!("webrtc.socket"),
             Self::Url(_) => reason!("webrtc.url"),
             Self::Json(_) => reason!("webrtc.json"),
-            Self::Proto(_) => reason!("webrtc.transport"),
+            Self::Proto(error) => error.diagnostic_or("webrtc.transport"),
             Self::InvalidRemoteSdp => reason!("webrtc.invalid_sdp"),
             Self::InvalidIceRestartFragment => reason!("webrtc.invalid_restart"),
             Self::RtpFormat(_) => reason!("webrtc.rtp_format"),

@@ -38,7 +38,7 @@ use webrtc_proto::{
     transport::TransportId,
 };
 use wire_codec::WireEncode;
-use yams_diagnostics::{FailureCount, log_failure, reason};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure, reason};
 
 use crate::errors::{WebRtcClientError, WebRtcClientResult};
 
@@ -443,14 +443,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 .push_back(WebRtcClientEvent::Closed(reason.as_str())),
             _ => {}
         });
-        if let Err(err) = result {
-            return Err(match err {
-                webrtc_proto::errors::WebRtcProtoError::Dtls(message) if self.is_closed() => {
-                    WebRtcClientError::Protocol(message)
-                }
-                err => err.into(),
-            });
-        }
+        result?;
         if !was_ready && self.can_send_media() {
             self.next_maintenance_at = Some(now + MAINTENANCE_INTERVAL);
             self.next_rtcp_report_at = Some(now + RTCP_REPORT_INTERVAL);
@@ -507,7 +500,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                         DEBUG,
                         "webrtc.unprotect",
                         &e,
-                        reason!("webrtc.srtp"),
+                        e.diagnostic_or("webrtc.srtp"),
                         "Dropping invalid or replayed packet",
                         is_rtcp = is_rtcp,
                         count = count

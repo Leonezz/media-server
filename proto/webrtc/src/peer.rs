@@ -282,9 +282,7 @@ impl TransportEngine {
         replacement: Option<DtlsSession>,
     ) -> WebRtcProtoResult<()> {
         if self.closed || self.srtp.is_some() || self.dtls.peer_fingerprint().is_some() {
-            return Err(WebRtcProtoError::Dtls(
-                "cannot replace an active DTLS association".into(),
-            ));
+            return Err(WebRtcProtoError::DtlsActive);
         }
         if let Some(dtls) = replacement {
             self.dtls = dtls;
@@ -503,7 +501,7 @@ impl TransportEngine {
                     src_addr: route.1,
                     raw_len: data.len(),
                     is_rtcp,
-                    plaintext,
+                    plaintext: plaintext.map_err(WebRtcProtoError::from),
                 });
             }
             DemuxKind::Stun | DemuxKind::Unknown => {}
@@ -521,15 +519,15 @@ impl TransportEngine {
         if let Some(actual) = poll.peer_fingerprint.as_deref() {
             let Some(expected) = self.expected_fingerprint.as_deref() else {
                 self.terminate(CloseReason::FingerprintMissing, observe);
-                return Err(WebRtcProtoError::Dtls(
-                    "missing expected remote DTLS fingerprint in SDP".into(),
+                return Err(WebRtcProtoError::DtlsClosed(
+                    CloseReason::FingerprintMissing,
                 ));
             };
             if !expected.eq_ignore_ascii_case(actual) {
-                let error =
-                    format!("DTLS peer fingerprint mismatch: expected {expected}, got {actual}");
                 self.terminate(CloseReason::FingerprintMismatch, observe);
-                return Err(WebRtcProtoError::Dtls(error));
+                return Err(WebRtcProtoError::DtlsClosed(
+                    CloseReason::FingerprintMismatch,
+                ));
             }
         }
         for packet in poll.outgoing_packets {
@@ -546,8 +544,8 @@ impl TransportEngine {
                     .is_some_and(|expected| expected.eq_ignore_ascii_case(actual))
             }) else {
                 self.terminate(CloseReason::FingerprintUnverified, observe);
-                return Err(WebRtcProtoError::Dtls(
-                    "peer certificate fingerprint not verified".into(),
+                return Err(WebRtcProtoError::DtlsClosed(
+                    CloseReason::FingerprintUnverified,
                 ));
             };
             self.srtp = Some(SrtpContextPair::from_dtls_keying_material(
