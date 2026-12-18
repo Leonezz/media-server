@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{net::IpAddr, process::ExitCode};
 use stun_server::config::AppConfig;
 use time::macros::format_description;
 use tracing_subscriber::{
@@ -6,7 +6,7 @@ use tracing_subscriber::{
 };
 mod signal;
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
     let app = clap::builder::Command::new("stun server")
         .version("0.1.0")
         .author("zhuwenq <zhuwenqa@outlook.com>")
@@ -55,11 +55,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let matches = app.get_matches();
     let config = AppConfig {
-        protocol: matches.get_one::<String>("protocol").unwrap().parse()?,
+        protocol: matches
+            .get_one::<String>("protocol")
+            .unwrap()
+            .parse()
+            .expect("clap validates the transport"),
         local_addr: matches.get_one::<IpAddr>("localaddr").unwrap().to_owned(),
         local_port: matches.get_one::<u16>("localport").unwrap().to_owned(),
     };
-    config.validate()?;
 
     let loglevel = if let Some(level) = matches.get_one::<String>("loglevel") {
         if level.eq("none") {
@@ -86,8 +89,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
         registry.init();
-        tracing::debug!("running with {:?}", config);
     }
-    stun_server::app_run(config, signal::stop()).await?;
-    Ok(())
+    signal::run("stun_server", |stop| stun_server::app_run(config, stop)).await
 }

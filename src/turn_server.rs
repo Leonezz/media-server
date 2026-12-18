@@ -1,3 +1,5 @@
+use std::process::ExitCode;
+
 use time::macros::format_description;
 use tracing_appender::rolling::Rotation;
 use tracing_subscriber::{
@@ -7,12 +9,22 @@ use tracing_subscriber::{
 mod signal;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let writer = tracing_appender::rolling::Builder::new()
+async fn main() -> ExitCode {
+    let writer = match tracing_appender::rolling::Builder::new()
         .filename_prefix("turn_server")
         .rotation(Rotation::HOURLY)
         .build("./logs/turn")
-        .expect("build log writer for turn server");
+    {
+        Ok(writer) => writer,
+        Err(error) => {
+            use yams_diagnostics::{Diagnostic, find_source, reason};
+            let reason = find_source::<std::io::Error>(&error)
+                .and_then(Diagnostic::diagnostic)
+                .unwrap_or_else(|| reason!("turn.log_writer"));
+            eprintln!("turn_server log initialization failed: {}", reason.code());
+            return ExitCode::FAILURE;
+        }
+    };
     let (nonblocking_writer, _guard) = tracing_appender::non_blocking(writer);
 
     let registry = tracing_subscriber::registry()
@@ -33,6 +45,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
     registry.init();
-    turn_server::app_run(signal::stop()).await?;
-    Ok(())
+    signal::run("turn_server", turn_server::app_run).await
 }

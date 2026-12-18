@@ -94,6 +94,11 @@ impl Fields {
 /// that has no safe classification can return `None`.
 pub trait Diagnostic {
     fn diagnostic(&self) -> Option<Reason>;
+
+    /// Use a reviewed operation code when the cause has no public projection.
+    fn diagnostic_or(&self, code: &'static str) -> Reason {
+        self.diagnostic().unwrap_or_else(|| Reason::new(code))
+    }
 }
 
 /// Project an I/O failure without formatting its path or custom payload.

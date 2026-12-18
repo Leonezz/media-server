@@ -12,6 +12,9 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn validate(&self) -> Result<(), AppError> {
+        if self.server.trim().is_empty() {
+            return Err(AppError::InvalidServer);
+        }
         Ok(())
     }
 }

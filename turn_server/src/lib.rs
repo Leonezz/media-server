@@ -3,12 +3,13 @@ use server_utils::auth::{
     StunSecret,
 };
 use std::{
-    fmt, io,
+    fmt,
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
-use turn_server_core::{errors::TurnSessionResult, server::TurnServer};
+use turn_server_core::server::TurnServer;
+use yams_diagnostics::{Diagnostic, Reason, ResultExt, find_source, frame, reason, with_context};
 
 struct LocalAccount {
     username: String,
@@ -33,16 +34,54 @@ impl StunCredentialProvider for LocalAccount {
     }
 }
 
-pub async fn app_run<F>(stop: F) -> TurnSessionResult<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let required = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("missing {name}")))
-    };
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[context]
+    #[error("required TURN setting is unavailable")]
+    Setting,
+    #[error("required TURN setting {0} is empty")]
+    EmptySetting(&'static str),
+    #[context]
+    #[error("could not bind TURN listener")]
+    Bind,
+    #[context]
+    #[error("could not read TURN listener address")]
+    LocalAddress,
+    #[context]
+    #[error("TURN listener failed")]
+    Serve,
+}
+
+impl Diagnostic for AppError {
+    fn diagnostic(&self) -> Option<Reason> {
+        if let Some(io) = find_source::<std::io::Error>(self) {
+            return io.diagnostic();
+        }
+        Some(match self {
+            Self::Setting(_) => reason!("turn.setting"),
+            Self::EmptySetting(key) => reason!("turn.empty_setting", key = *key),
+            Self::Bind(_) => reason!("turn.bind"),
+            Self::LocalAddress(_) => reason!("turn.local_address"),
+            Self::Serve(_) => reason!("turn.serve"),
+        })
+    }
+}
+
+fn required(key: &'static str) -> Result<String, AppError> {
+    let value = std::env::var(key).ctx(AppError::Setting, |error| {
+        frame!("turn.setting", key).with_reason(match error {
+            std::env::VarError::NotPresent => reason!("turn.missing_setting"),
+            std::env::VarError::NotUnicode(_) => reason!("turn.invalid_setting"),
+        })
+    })?;
+    if value.is_empty() {
+        return Err(AppError::EmptySetting(key));
+    }
+    Ok(value)
+}
+
+pub async fn app_run(shutdown: CancellationToken) -> Result<(), AppError> {
     let username = required("YAM_TURN_USERNAME")?;
     let nonce = uuid::Uuid::new_v4().to_string();
     let material = StunSecret::long_term_from_password(
@@ -58,15 +97,14 @@ where
     });
     let ipv4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     let ipv6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+    let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5799);
     let server = TurnServer::new(ipv4, ipv6, account)
-        .bind_udp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5799).into())
-        .await?;
-    tracing::info!(address=%server.local_addr()?,"TURN listener ready");
-    let stop_token = CancellationToken::new();
-    let run = server.serve(stop_token.clone());
-    tokio::pin!(run);
-    tokio::select! {
-        result=&mut run=>result,
-        _=stop=>{stop_token.cancel();run.await}
-    }
+        .bind_udp(listener.into())
+        .await
+        .ctx(AppError::Bind, |_| {
+            frame!("turn.bind", port = listener.port(), transport = "udp")
+        })?;
+    let address = server.local_addr().at(AppError::LocalAddress)?;
+    tracing::info!(%address, "TURN listener ready");
+    server.serve(shutdown).await.at(AppError::Serve)
 }
