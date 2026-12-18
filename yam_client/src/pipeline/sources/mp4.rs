@@ -21,7 +21,15 @@ use crate::{
     pipeline::{MediaSourceHandle, SourceReport, join_result, sources::pacing::LoopPacer},
 };
 
-#[derive(Debug, Clone)]
+crate::cli::debug_options!(
+    Mp4SourceConfig,
+    loop_input,
+    pace,
+    video_track_id,
+    audio_track_id
+);
+
+#[derive(Clone)]
 pub struct Mp4SourceConfig {
     pub input: String,
     pub loop_input: bool,

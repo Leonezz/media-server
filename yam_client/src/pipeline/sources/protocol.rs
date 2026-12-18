@@ -36,7 +36,17 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
+crate::cli::debug_options!(
+    ProtocolPullConfig,
+    protocol,
+    rtsp_transport,
+    whep_mode,
+    ice_policy,
+    moq_underlay,
+    ordered
+);
+
+#[derive(Clone)]
 pub struct ProtocolPullConfig {
     pub url: String,
     pub protocol: ProtocolKind,
