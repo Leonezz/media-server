@@ -23,7 +23,14 @@ httpfmp4-client.workspace = true
 rtmp-client.workspace = true
 rtsp-client.workspace = true
 moq-client.workspace = true
-stream-center.workspace = true
+media-core.workspace = true
+mp4-adapter.workspace = true
 codec-common.workspace = true
 codec-opus.workspace = true
 wire-codec.workspace = true
+
+[dev-dependencies]
+analyzer-app.workspace = true
+tempfile.workspace = true
+client-utils = { workspace = true, features = ["test-support"] }
+analyzer-decode.workspace = true

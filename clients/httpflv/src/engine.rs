@@ -244,6 +244,7 @@ impl FlvStreamDemuxEngine {
                     tap.on_event(
                         now,
                         TapEvent::Qos(TapQosEvent::FrameLineage {
+                            source: None,
                             frame_seq,
                             units: smallvec![unit_id],
                             missing_fragments: 0,

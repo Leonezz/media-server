@@ -227,7 +227,7 @@ impl Render for RecordList {
             .when(visible_len == 0, |el| {
                 let hint = match active_tab {
                     ListViewTab::Transport => {
-                        "没有传输记录。采集 HTTP-FLV 时可保留请求、响应和分块。"
+                        "没有传输记录。采集 HTTP 媒体流时可保留请求、响应和分块。"
                     }
                     ListViewTab::Signaling => "没有协议控制信令。FLV 元数据可在帧或数据包中查看。",
                     _ => "当前没有可见记录，请检查筛选条件。",

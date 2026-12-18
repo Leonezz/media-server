@@ -10,7 +10,7 @@ use wire_codec::{
     WireCodecResult, WireInspectWith, WireSchema,
 };
 
-use crate::{AnalysisSession, ByteBacking, HttpPartKind, InspectTarget, PacketId, SourceId};
+use crate::{AnalysisSession, ByteBacking, HttpPartKind, InspectTarget, PacketId};
 
 use super::InspectView;
 
@@ -55,21 +55,13 @@ pub(super) fn inspect(kind: HttpPartKind, bytes: &Bytes) -> (Bytes, SyntaxTree, 
 
 #[derive(Clone, Debug)]
 pub(super) struct Payload {
-    source: SourceId,
-    // Same configuration transitions as the stream, in this HTTP part's coordinates.
-    configs: crate::ingest::flv::FlvConfigs,
-    parameters: crate::index::parameters::ParameterTimeline,
     node: NodeId,
     indexed_end: usize,
     expanded: HashSet<NodeId>,
 }
 
 impl Payload {
-    pub(super) fn new(
-        session: &AnalysisSession,
-        target: InspectTarget,
-        tree: &SyntaxTree,
-    ) -> Option<Self> {
+    pub(super) fn new(target: InspectTarget, tree: &SyntaxTree) -> Option<Self> {
         let InspectTarget::Http(kind) = target else {
             return None;
         };
@@ -84,9 +76,6 @@ impl Payload {
             .iter()
             .find(|n| n.parent == Some(root) && n.desc == field.descriptor())?;
         Some(Self {
-            source: session.source_id,
-            configs: Default::default(),
-            parameters: Default::default(),
             node: data.id,
             indexed_end: 0,
             expanded: HashSet::new(),
@@ -113,7 +102,7 @@ impl InspectView {
         else {
             return false;
         };
-        if payload.source != session.source_id {
+        if self.source != session.source_id {
             return false;
         }
         let packets = session.transport_packet_range(transport_id);
@@ -143,26 +132,11 @@ impl InspectView {
             let Some(local) = session.verified_packet_overlap(http, packet) else {
                 continue;
             };
-            // A full packet is a lazily expandable group. A cross-chunk fragment
-            // is a normal byte leaf, not a malformed or truncated FLV tag.
+            // Complete packets use a lazy group. A split tag or box keeps
+            // its actual extent here and opens a branch in media coordinates.
             let (coding, value, meaning) = if local.len() == packet.byte_range.len() {
-                payload
-                    .configs
-                    .record(local.start, session.flv_config_at(packet.byte_range.start));
-                if packet
-                    .frame_id
-                    .and_then(|id| session.frame(id))
-                    .is_some_and(|frame| {
-                        matches!(frame.codec, crate::CodecKind::H264 | crate::CodecKind::Hevc)
-                    })
-                {
-                    payload.parameters.record(
-                        local.start,
-                        session.video_parameters(packet.frame_id, packet.byte_range.start),
-                    );
-                }
-                // Common tag types need no per-packet heap allocation.
                 let protocol = match packet.protocol.as_str() {
+                    "ISOBMFF" => Cow::Owned(packet.summary.clone()),
                     "FLV-Audio" => Cow::Borrowed("FLV-Audio"),
                     "FLV-Video" => Cow::Borrowed("FLV-Video"),
                     "FLV-Script" => Cow::Borrowed("FLV-Script"),
@@ -177,7 +151,14 @@ impl InspectView {
                         start: local.start as u32,
                         len: local.len() as u32,
                     },
-                    Cow::Owned(format!("{} · partial", packet.protocol)),
+                    Cow::Owned(format!(
+                        "{} · partial",
+                        if packet.inspect_target == InspectTarget::IsobmffBox {
+                            &packet.summary
+                        } else {
+                            &packet.protocol
+                        }
+                    )),
                 )
             };
             self.tree.nodes.push(SyntaxNode {
@@ -215,29 +196,40 @@ impl InspectView {
             .filter_map(|node| self.transport_packet(node.id).map(|(id, _)| (node.id, id)))
     }
 
-    /// Mount the same FLV syntax used by standalone packet inspection. All
-    /// offsets remain local to the HTTP record, including nested codec fields.
-    pub fn expand_transport_packet(&mut self, node: NodeId) -> bool {
-        let Some((_, true)) = self.transport_packet(node) else {
+    /// Use the same demux and codec context as standalone packet inspection,
+    /// then translate the entire tree into this record's wire coordinates.
+    pub fn expand_transport_packet(&mut self, session: &AnalysisSession, node: NodeId) -> bool {
+        let Some((id, true)) = self.transport_packet(node) else {
             return false;
         };
         let Some(payload) = &mut self.transport else {
             return false;
         };
-        if payload.expanded.contains(&node) {
+        if self.source != session.source_id || payload.expanded.contains(&node) {
             return false;
         }
+        let Some(packet) = session.packet(id) else {
+            return false;
+        };
         let span = self.tree.nodes[node.index()].span;
-        let config = payload.configs.at(span.start.byte as usize);
-        let (_, tag, _) = super::inspect_flv_tag_tree(
-            &self.raw_bytes.slice(span.byte_range()),
-            config,
-            payload.parameters.at(span.start.byte as usize),
-        );
-        if self
-            .tree
-            .mount_subtree(node, span.start.byte, tag)
-            .is_none()
+        let backing = ByteBacking::StreamSlice {
+            layer_range: packet.byte_range.clone(),
+            outer_range: packet.byte_range.clone(),
+        };
+        let Ok(child) = super::inspect_target_bytes(
+            session,
+            packet.inspect_target,
+            &packet.summary,
+            backing,
+            packet.frame_id,
+        ) else {
+            return false;
+        };
+        if child.raw_bytes.len() != span.byte_range().len()
+            || self
+                .tree
+                .mount_subtree(node, span.start.byte, child.tree)
+                .is_none()
         {
             return false;
         }
@@ -731,7 +723,10 @@ mod tests {
                 kind: HttpPartKind::Body,
                 chunk_number: None,
                 data_range: 0..bytes.len(),
-                media_range: Some(start..last.end),
+                media: Some(crate::HttpMediaMapping {
+                    wire_start: 0,
+                    source: start..last.end,
+                }),
                 bytes: bytes.into(),
             }),
         });
@@ -765,7 +760,7 @@ mod tests {
             v.tree.node_at_bit(BitPos::from_byte(last.start - start)),
             BitHit::Node(payload)
         );
-        assert!(v.expand_transport_packet(full));
+        assert!(v.expand_transport_packet(&session, full));
         assert_eq!(v.transport_payload(), Some(payload));
         let tag_type = v
             .tree

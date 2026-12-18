@@ -47,7 +47,7 @@ pub(crate) fn command(
         SelectSyntaxNode(_)
         | TogglePathCollapsed { .. }
         | SetSyntaxScope(_)
-        | ExpandTransportPacket(_)
+        | ExpandSyntaxNode(_)
         | FoldSyntaxRoots => operation!("Navigate syntax"),
         SelectDisplayByte(_) | SelectByteOffset(_) | SelectBit(_) => operation!("Select bytes"),
         SetFilterInput(_) | ApplyFilterPreset(_) | ClearFilter => operation!("Update filter"),

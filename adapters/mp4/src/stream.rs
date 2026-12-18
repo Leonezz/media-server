@@ -76,13 +76,9 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 moov = Some(MovieBox::decode_exact(bytes)?);
                 break;
             } else if header.box_type == FourCC::MOOF {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered moof before initialization moov in stream".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoov);
             } else if header.box_type == FourCC::MDAT {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "non-seekable stdin/stream cannot read mdat before moov (re-mux with -movflags empty_moov+frag_keyframe)".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoof);
             } else {
                 let is_open_ended = header.payload_size.is_none();
                 discard_box_payload(&mut reader, header.payload_size)?;
@@ -134,6 +130,10 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     Mp4AdapterError::InvalidFragment("open-ended moof box in stream".into())
                 })?;
                 let bytes = read_box_payload(&mut self.reader, FourCC::MOOF, len)?;
+                crate::fragment::precheck_moof_sample_limit(
+                    &bytes,
+                    crate::fragment::MAX_FILE_FRAGMENT_SAMPLES,
+                )?;
                 let moof = MovieFragmentBox::decode_exact(bytes)?;
                 let pending = self.tracks.prepare_fragment(&moof, box_start)?;
                 if !pending.has_payload() {
@@ -175,7 +175,13 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     }
                 };
                 let mut frames = Vec::new();
-                self.tracks = pending.decode_mdat(payload_start, mdat_bytes, &mut frames)?;
+                self.tracks = pending.decode_mdat(
+                    payload_start,
+                    mdat_bytes,
+                    &mut frames,
+                    &mut self.file_info,
+                    None,
+                )?;
                 self.queued = frames.into();
                 return Ok(());
             } else if header.box_type == FourCC::MOOF {

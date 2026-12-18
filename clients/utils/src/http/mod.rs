@@ -31,7 +31,9 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
-pub use message::{HttpEndpoint, HttpMethod, HttpRequest, HttpResponseHead, redact_url_for_debug};
+pub use message::{
+    HttpEndpoint, HttpMediaRoute, HttpMethod, HttpRequest, HttpResponseHead, redact_url_for_debug,
+};
 pub use policy::CredentialScope;
 use policy::{Next, RequestPolicy};
 

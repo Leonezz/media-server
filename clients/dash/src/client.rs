@@ -17,7 +17,8 @@ use client_utils::{
     tap::{NoopTap, WireTap},
 };
 use httpfmp4_client::segmented::{
-    ManifestFetchOutcome, SegmentKind, SegmentStreamOutcome, SegmentedConfig, SegmentedDriver,
+    ManifestFetchOutcome, SegmentKind, SegmentSource, SegmentStreamOutcome, SegmentedConfig,
+    SegmentedDriver,
 };
 use media_core::delivery::DeliveryPolicy;
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
@@ -148,6 +149,19 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> DashClientResult<DashPullReport> {
         let http_client = HttpClient::<B>::new(self.config.http.clone(), url)?;
+        self.pull_with_source(url, http_client, sink, control_rx)
+            .await
+    }
+
+    /// Drive the same selection, ordering, and fragment engine on a supplied
+    /// source. The source is responsible for constraining every resource URI.
+    pub async fn pull_with_source<S: FrameSink>(
+        self,
+        url: &Url,
+        source: impl SegmentSource<T>,
+        sink: &mut S,
+        control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+    ) -> DashClientResult<DashPullReport> {
         let session = &self.config.session;
         let mode = if self.config.low_latency {
             DashPullMode::AutoLowLatency
@@ -159,7 +173,10 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         let mut engine =
             DashPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux)
                 .with_require_complete(require_complete)
-                .with_http_scope(http_client.scope().clone());
+                .with_static_manifest_required(source.requires_static_manifest());
+        if let Some(scope) = source.http_scope() {
+            engine = engine.with_http_scope(scope.clone());
+        }
 
         let config = SegmentedConfig {
             session,
@@ -167,10 +184,10 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
             idle_timeout: self.config.read_idle_timeout,
             max_segment_bytes: self.config.max_segment_bytes,
             max_manifest_bytes: self.config.max_manifest_bytes,
-            manifest_accept: "application/dash+xml, */*",
+            manifest: client_utils::tap::ManifestKind::DashMpd,
             segment_accept: "video/mp4, audio/mp4, */*",
         };
-        let mut driver = SegmentedDriver::new(config, http_client, self.tap, sink, control_rx)?;
+        let mut driver = SegmentedDriver::new(config, source, self.tap, sink, control_rx)?;
         let (first_url, body) = driver.setup(url).await?;
         engine.schedule_manifest_at(&first_url, manifest_text(&body)?, now_unix_ms())?;
         let result: DashClientResult<()> = async {

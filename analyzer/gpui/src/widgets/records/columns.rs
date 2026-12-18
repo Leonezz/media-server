@@ -24,7 +24,7 @@ impl RecordClock {
         if tab.session.format.is_annex_b() {
             Self::Poc
         } else if tab.analysis_view == analyzer_app::AnalysisView::Timing
-            && tab.session.format == InputFormat::Flv
+            && tab.session.has_decode_clock()
         {
             Self::Dts
         } else {

@@ -27,8 +27,10 @@
 
 ## 从哪里开始迭代
 
+新增或修改报文、清单、容器或编码语法时，同步落实 [Wire Inspect 接入与验收](#wire-inspect-接入与验收)。只改写出路径时，也要用实际生成的字节验证。
+
 - **新协议**　沿 [RTMP Engine](servers/rtmp/src/engine/session_engine.rs) 和 [Session](servers/rtmp/src/session.rs) 查看状态机与驱动如何分工。独立请求可以直接用函数处理。HTTP 流式输出参考 [HTTP-FLV Body](servers/http/src/sessions/httpflv/session.rs) 按需拉取，避免额外的无界生产任务。
-- **新编码或容器**　先定义有效配置、样本表示和可支持的组合，再沿输入解析、媒体映射、输出协商、初始化数据、样本写出逐段接入。检查录制、回放、切层和 Analyzer 是否需要支持。无法表示的组合在交付前明确拒绝。参考 [Wire 契约](wire/src/traits.rs) 和 [FLV 单一解析入口](formats/flv/src/tag/reader.rs)。
+- **新编码或容器**　先定义有效配置、样本表示和可支持的组合，再沿输入解析、媒体映射、输出协商、初始化数据、样本写出逐段接入。检查录制、回放与切层。无法表示的组合在交付前明确拒绝。参考 [Wire 契约](wire/src/traits.rs) 和 [FLV 单一解析入口](formats/flv/src/tag/reader.rs)。
 - **新公共能力**　先确定策略归属，再复用机制。例如 [客户端交付驱动](clients/utils/src/sink/driver.rs) 管理 Sink 进度和背压，[中心资源对象](streamcenter/src/events/ownership.rs) 管理发布与订阅，[信令交接](servers/signaling/src/handoff.rs) 管理建会结果的领取和撤销。不要在每个协议再实现一个同义版本。
 
 ## 模式选择与必须保持的约束
@@ -70,11 +72,42 @@
 ### 编解码和封装 · [Topic 10](docs/design/10-wire-codec-and-adapters.md)
 
 - 先确定输入边界。完整记录用 `decode_exact`，允许剩余输入时用 `decode_prefix` 并处理余量。区分等待更多、截断与非法输入。校验长度、深度、计数、整数运算与展开后的累计预算，再分配或循环。
-- 字节、位、文本解析共用相应游标语法。普通与 Inspect 路径的值、消费量、错误类别和位置一致。检查树可裁剪，不能改变业务解析结果。
 - 对内存缓冲使用 [`ByteWriter::transaction`](wire/src/byte_writer.rs) 等方式保护整条记录。长度、偏移与计数从实际写入派生。失败保留原有前缀，不提前提交封装状态。对已写入网络的字节保留真实进度。
 - 每条轨道和层用同一份有效配置生成初始化数据、样本、编解码声明和分片属性。按声明解释载荷。配置切换与依赖样本有明确边界，等待、跳过、丢失与失败可区分。
 - RTP 在同一 SDP 媒体段内按 PT 关联 `rtpmap` 和 `fmtp`，用 [RtpTrackSpec](adapters/rtp/src/sdp.rs) 校验协商结果。收发沿用选定的参数。时间戳按访问单元确定，序号按包推进，配置更新本身不消耗序号。
 - 分清 DTS、PTS、有符号合成偏移、媒体时基和单调期限。保留精度并检查溢出。用实际样本验证时间线、独立解码声明和音视频尾部。
+
+### Wire Inspect 接入与验收
+
+`wire/` 提供游标和追踪机制，`formats/*`、`codec/*` 各自描述本层语法。**每个已消费的比特都有明确归属，每个读取的字段都能定位回原始输入。** 这项能力随基础库交付，用所属 crate 的测试验收。Analyzer 独立开发，基础库不依赖它的代码或开发进度。
+
+**普通解析和 Inspect 共用一份语法。** 按[游标契约](wire/src/inspect/mod.rs)写泛型解析函数，生产入口直接委托。新增游标操作时同时实现普通与追踪路径。两者在相同输入、上下文和限制下，值、已提交的输入长度、余量、错误类别及失败位置须一致。
+
+| 输入 | 接入方式 |
+| --- | --- |
+| 字节 | 实现 `WireInspect` 的 `decode_wire<C: ByteCursor>`，让 `WireDecode::decode` 调用 `Self::decode_wire(reader)`。依赖版本、长度字段宽度或参数集时用 `WireInspectWith<Ctx>` 显式传入。见 [FLV Tag](formats/flv/src/tag/reader.rs)。 |
+| 位 | 用 `BitInspect` 或共享的 `BitCursor` 函数。用 `msb_fields`、`lsb_fields`、`msb_bits` 或 `rbsp_bits` 进入子结构。逐个读取标志和位段，避免只记录一个整数再用掩码拆字段。见 [VP8 帧头](codec/vp8/src/frame.rs)。 |
+| 文本 | `TextInspect` 的 `parse_text` 和 `inspect_text` 共用 `decode_text`。用 `TextCursor` 的 `scope_str`、`record_str`、`try_map_str` 等记录原文子切片。偏移按 UTF-8 字节计算，禁止从规范化文本或首次匹配位置反推。见 [SDP 字段取值](formats/sdp/src/attributes/rtpmap.rs)。 |
+
+**字段随读取记录。** 用 [WireSchema](wire/macros/src/lib.rs) 派生 `Self::F` 和 `Self::SCHEMA`，读取时传入字段句柄，如 `c.u16_be(Self::F.length)?`。仅派生元数据不会产生节点。使用稳定的语法名，保留原始值的类型和单位。条件字段按实际分支记录，重复项用 `scope_indexed` 或相应的索引读取方法。
+
+- 长度前缀、类型标记、保留位、对齐填充、分隔符和尾位即使不存入业务对象，也用 `#[wire_transient(...)]` 对应的字段读取。派生值用 `#[wire_computed(...)]` 和 `computed`，占零位，不能替代原始字段。
+- 组合结构用 `scope`，纯分组可声明 `#[wire_scope(...)]`。有长度边界的子记录用 `sub_bytes`，在闭包返回前显式处理子游标余量。父游标已跨过声明长度，不能据此认定子结构已读完。
+- 禁止用跳过、裸切片另读或整段 `payload` 掩盖本层已知语法。未知扩展、加密内容或属于另一层的载荷保留明确的原始范围和可用的类型、长度及上下文，供独立解析。
+
+**校准位置与连续性。** [BitSpan](wire/src/inspect/tree/span.rs) 使用相对本棵树原始输入的半开区间 `[start, end)`。按实际字节序、位序、符号和变长编码读取。RBSP 保留物理位置、`0x03` 转义表和逻辑 `effective_bits`，不能用去转义后的下标冒充原始偏移。
+
+- 同一原始输入的连续子切片可用 `mount_subtree_here` 按真实起点挂载，偏移只换算一次，连同诊断和转义位置一起校验。Base64、解压等转换后的数据用 `attach_decoded_to_last` 保留独立字节和坐标。分片重组逐段保留来源，禁止把不相邻的区间合成连续原始范围。
+- 用 `try_map_*` 等把非法值定位到具体字段。失败时保留已解析前缀、可用的原始位和诊断，区分 `Invalid` 与 `Truncated`。诊断可覆盖尝试读取但未提交的字节，不能借下一条记录补齐。
+- 影响接受或拒绝输入的校验放在共享路径。`C::TRACING` 只控制附加解释。关闭时不建树、不为诊断分配或格式化。附加解释失败或[检查树预算](wire/src/inspect/tree/builder.rs)耗尽时显式报告，保持业务解析结果和游标进度。
+
+**库内验收要同时断言 `InspectReport` 的 `parsed` 和 `tree`。**
+
+1. 用独立字节向量或规范样例，通过 [`find_by_path` 和 `node_at_bit`](wire/src/inspect/tree.rs) 核对字段值、索引、位范围、原始切片及反向定位。仅测读写往返或根节点总长度不足以验收。
+2. 对未裁剪的成功输入逐层检查覆盖。子项须落在父范围内，同层顺序消费的字段从起点到终点无空洞、无重复计数。单独核对转义位置，排除零位派生值和同一载荷的附加解释。
+3. 按适用性覆盖分段输入、逐处截断、非法值、尾随数据和写出再读。完整记录对照 `decode_exact` 与 `inspect_bytes`，前缀对照 `decode_prefix` 与 `inspect_prefix` 的余量。失败时断言具体节点的状态、诊断范围及已保留的前缀。
+
+例如用两字节长度前缀解析 [AVCC 样本](codec/h264/src/avcc.rs) `00 02 09 F0 00`。首个长度占 `0..2`，NAL 占 `2..4`。第二个长度 `entry[1].nalu_length` 仅有 `4..5`，状态为 `Truncated`。树中保留完整首项，普通游标和 `inspect_prefix_with` 都应留下未消费的末字节 `00`。
 
 ### 观测与生命周期 · [Topic 06](docs/design/06-observability.md) · [Topic 09](docs/design/09-service-composition-and-lifecycle.md)
 

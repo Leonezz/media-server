@@ -53,6 +53,7 @@ pub struct SegmentContinuation<'a> {
     after: MediaProgress,
     progress: Option<&'a mut MediaProgress>,
     timestamp_shift_ns: i128,
+    discontinuity_sequence: Option<u64>,
     probe: Option<&'a mut AccessPointProbe>,
 }
 
@@ -68,8 +69,15 @@ impl<'a> SegmentContinuation<'a> {
             after: *progress,
             progress: Some(progress),
             timestamp_shift_ns,
+            discontinuity_sequence: None,
             probe: None,
         }
+    }
+
+    /// Identify this response's source clock without retiming its samples.
+    pub fn with_discontinuity_sequence(mut self, sequence: u64) -> Self {
+        self.discontinuity_sequence = Some(sequence);
+        self
     }
 
     pub fn with_access_point_probe(mut self, probe: &'a mut AccessPointProbe) -> Self {
@@ -246,9 +254,14 @@ impl TrackInput<'_> {
     ) -> HttpFmp4ClientResult<()> {
         let initial = out.len();
         let init_before = self.demux.init_boxes_received();
-        let decoded = self
-            .demux
-            .push_bytes_with_sequencer(bytes, now, self.sequencer, tap, out);
+        let decoded = self.demux.push_bytes_with_sequencer(
+            bytes,
+            now,
+            self.sequencer,
+            self.continuation.discontinuity_sequence,
+            tap,
+            out,
+        );
         if self.demux.init_boxes_received() > init_before
             && self
                 .demux

@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{Seek, SeekFrom, Write},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
 };
 
 use super::{
@@ -18,11 +18,11 @@ use crate::{
 };
 use bytes::Bytes;
 use codec_common::{
-    FrameType,
-    audio::AudioFrameInfo,
+    FrameType, MediaFrameTimestamp,
+    audio::{AudioCodecCommon, AudioFrameInfo, AudioPresentation},
     video::{VideoCodecCommon, VideoFrameInfo},
 };
-use media_core::MediaFrame;
+use media_core::{MediaFrame, sample::SampleClock};
 use mp4_formats::{
     boxes::{
         ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV0, CttsEntryV1, EditBox,
@@ -120,6 +120,18 @@ fn rle_ctts(negative: bool, offsets: &[i64]) -> Mp4AdapterResult<CompositionOffs
         full_header: FullBoxHeader::new(version, 0),
         entries,
     })
+}
+
+/// One indexed ISO BMFF sample to copy into a new movie. The original clock
+/// supplies the terminal duration, while DTS/PTS include edits and any
+/// alignment already applied by the segmented client.
+pub struct RemuxSample {
+    pub payload: Bytes,
+    pub clock: SampleClock,
+    pub dts_ns: u64,
+    pub pts_ns: u64,
+    pub is_sync: bool,
+    pub presentation: Option<AudioPresentation>,
 }
 
 struct PreparedTrackTiming {
@@ -307,6 +319,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         &mut self,
         info: &VideoFrameInfo,
         payload: &Bytes,
+        duration: Option<u32>,
     ) -> Mp4AdapterResult<()> {
         self.ensure_file_header()?;
         let dts_ns = info.timestamp.dts();
@@ -335,7 +348,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             dts_ticks,
             pts_ticks,
             is_sync: info.frame_type == FrameType::KeyFrame,
-            intrinsic_duration_ticks: None,
+            intrinsic_duration_ticks: duration,
             sample_description_index: self.video_active_desc_index,
         });
         Ok(())
@@ -409,6 +422,89 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         Ok(())
     }
 
+    /// Remux an access unit with its original sample description. Supply
+    /// each effective configuration through write_frame before its samples.
+    /// Preserve bytes verbatim unless NAL lengths require normalization.
+    pub fn write_sample(
+        &mut self,
+        config: &MediaFrame,
+        sample: RemuxSample,
+    ) -> Mp4AdapterResult<()> {
+        let missing =
+            || Mp4AdapterError::InvalidSampleTable("missing active sample description".into());
+        let duration = crate::timeline::u_ticks_to_ns(
+            u64::from(sample.clock.duration),
+            sample.clock.timescale,
+        );
+        match config {
+            MediaFrame::VideoConfig {
+                config, layer_id, ..
+            } => {
+                let active = self
+                    .video_cfg
+                    .as_ref()
+                    .filter(|a| a.selected_layer == *layer_id)
+                    .ok_or_else(missing)?;
+                let codec = VideoCodecCommon::from(config.as_ref());
+                require_codec(active.codec, codec)?;
+                let frame_type = if sample.is_sync {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                };
+                let info = VideoFrameInfo::new(
+                    codec,
+                    frame_type,
+                    MediaFrameTimestamp::new(sample.pts_ns, sample.dts_ns),
+                );
+                let payload = match config.nalu_length_size() {
+                    Some(len_bytes) if len_bytes != 4 => {
+                        let unit = codec_common::video::reader::parse_nal_units_zero_copy(
+                            sample.payload,
+                            codec,
+                            wire_codec::NaluPackaging::LengthPrefixed { len_bytes },
+                        )?;
+                        encode_video_sample_payload(codec, &unit)?
+                    }
+                    _ => sample.payload,
+                };
+                let duration_ticks = if duration > 0 {
+                    Some(
+                        u32::try_from(rescale_ns_to_ticks(duration, VIDEO_TIMESCALE).max(1))
+                            .map_err(|_| {
+                                Mp4AdapterError::InvalidSampleTable(
+                                    "video duration exceeds u32 ticks".into(),
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                self.write_video_sample(&info, &payload, duration_ticks)
+            }
+            MediaFrame::AudioConfig {
+                config,
+                audio_format,
+                ..
+            } => {
+                let codec = AudioCodecCommon::from(config.as_ref());
+                require_codec(self.audio_cfg.as_ref().ok_or_else(missing)?.codec, codec)?;
+                let mut info = AudioFrameInfo::new(
+                    codec,
+                    FrameType::CodedFrames,
+                    audio_format.sample_rate,
+                    audio_format.sample_format,
+                    audio_format.channels,
+                    sample.dts_ns,
+                );
+                info.duration_nano = NonZeroU64::new(duration);
+                info.presentation = sample.presentation;
+                self.write_audio_sample(&info, &sample.payload)
+            }
+            _ => Err(missing()),
+        }
+    }
+
     /// Push one [`MediaFrame`] into the muxer.
     pub fn write_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<()> {
         match frame {
@@ -436,7 +532,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     });
                     while let Some((info, payload)) = self.pending_video.pop_front() {
                         self.pending_bytes -= payload.len();
-                        self.write_video_sample(&info, &payload)?;
+                        self.write_video_sample(&info, &payload, None)?;
                     }
                 } else {
                     if let Some(existing) = &self.video_cfg {
@@ -509,7 +605,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 }
                 let payload = encode_video_sample_payload(frame_info.codec_id, payload)?;
                 if self.video_cfg.is_some() {
-                    self.write_video_sample(frame_info, &payload)?;
+                    self.write_video_sample(frame_info, &payload, None)?;
                 } else {
                     self.reserve_pending(self.pending_video.len(), 128, payload.len())?;
                     self.pending_video.push_back((frame_info.clone(), payload));

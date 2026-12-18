@@ -295,6 +295,7 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
             .iter()
             .find_map(|(_, ev)| match ev {
                 TapEvent::Qos(TapQosEvent::FrameLineage {
+                    source: None,
                     frame_seq,
                     units,
                     missing_fragments,

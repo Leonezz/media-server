@@ -69,7 +69,7 @@ pub(crate) struct SessionIndex {
     regions: SnapshotVec<Region>,
     // Keep a video frame addressable when config/audio has exactly the same DTS.
     by_dts: TimeIndex<FrameId>,
-    by_arrival: TimeIndex<PacketId>,
+    by_arrival: TimeIndex<(PacketId, FrameId)>,
     keys: usize,
     errors: usize,
     warnings: usize,
@@ -156,7 +156,16 @@ impl SessionIndex {
             if !fragmented(format, frame) {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));
             }
-            index.by_dts.push(frame.kind, frame.dts_ms, frame.id);
+            let dts_us = draft
+                .container_configs
+                .mp4
+                .frames
+                .get(&frame.id)
+                .map_or_else(
+                    || frame.dts_ms.saturating_mul(1000),
+                    |r| (r.dts_ns / 1000) as i64,
+                );
+            index.by_dts.push(frame.kind, dts_us, frame.id);
             index
                 .track_frames
                 .entry(frame.track_id)
@@ -176,7 +185,7 @@ impl SessionIndex {
                 && frame.codec == crate::CodecKind::Aac
                 && frame.payload_range.is_empty();
             if frame.kind == FrameKind::Config && !placeholder {
-                if format == InputFormat::Flv
+                if matches!(format, InputFormat::Flv | InputFormat::Mp4)
                     && frame.codec == crate::CodecKind::Aac
                     && !frame.is_corrupted
                     && let Some(duration) = audio::asc_duration(source, frame)
@@ -208,14 +217,15 @@ impl SessionIndex {
                 })?;
             }
             // A file demuxer's synthesized packet time is not an arrival.
-            if has_packet_arrivals
-                && let Some(frame) = packet
-                    .frame_id
-                    .and_then(|id| draft.frames.get(id.0 as usize))
-            {
-                index
-                    .by_arrival
-                    .push(frame.kind, packet.arrival_us, packet.id);
+            if has_packet_arrivals {
+                for frame in packet
+                    .all_frame_ids()
+                    .filter_map(|id| draft.frames.get(id.0 as usize))
+                {
+                    index
+                        .by_arrival
+                        .push(frame.kind, packet.arrival_us, (packet.id, frame.id));
+                }
             }
             add(&packet.byte_range, EntityAnchor::Packet(packet.id));
         }
@@ -288,7 +298,11 @@ impl SessionIndex {
         total_bytes: usize,
         draft: &IngestDraft,
     ) -> SessionSummary {
-        let duration_ms = self.by_dts.span();
+        let duration_ms = draft
+            .container_configs
+            .mp4
+            .duration_ms()
+            .unwrap_or(self.by_dts.span() / 1000);
         SessionSummary {
             format,
             total_bytes,
@@ -310,7 +324,31 @@ impl AnalysisSession {
     /// Match within a media kind for A/B comparisons. Keyframes and delta
     /// pictures form one video stream, independent of each stream's GOP layout.
     pub fn nearest_decode_time_for(&self, dts_ms: i64, kind: Option<FrameKind>) -> Option<FrameId> {
-        self.index.by_dts.nearest(dts_ms, kind)
+        self.nearest_decode_us(dts_ms.saturating_mul(1000), kind)
+    }
+
+    pub fn nearest_decode_us(&self, dts_us: i64, kind: Option<FrameKind>) -> Option<FrameId> {
+        self.index.by_dts.nearest(dts_us, kind)
+    }
+
+    pub fn decode_time_us(&self, id: FrameId) -> Option<i64> {
+        if let Some(record) = self.mp4_record(id) {
+            return Some((record.dts_ns / 1000) as i64);
+        }
+        let frame = self.frame(id)?;
+        (self.format == InputFormat::Flv).then(|| frame.dts_ms.saturating_mul(1000))
+    }
+
+    pub fn has_decode_clock(&self) -> bool {
+        self.format == InputFormat::Flv || !self.container_configs.mp4.frames.is_empty()
+    }
+
+    pub fn nearest_arrival_match(
+        &self,
+        us: i64,
+        kind: Option<FrameKind>,
+    ) -> Option<(PacketId, FrameId)> {
+        self.index.by_arrival.nearest(us, kind)
     }
 
     pub fn nearest_arrival_packet(
@@ -318,11 +356,11 @@ impl AnalysisSession {
         arrival_us: i64,
         kind: Option<FrameKind>,
     ) -> Option<&crate::PacketRecord> {
-        self.packet(self.index.by_arrival.nearest(arrival_us, kind)?)
+        self.packet(self.nearest_arrival_match(arrival_us, kind)?.0)
     }
 
     pub fn nearest_arrival(&self, arrival_us: i64) -> Option<FrameId> {
-        self.nearest_arrival_packet(arrival_us, None)?.frame_id
+        Some(self.nearest_arrival_match(arrival_us, None)?.1)
     }
 
     pub fn issues_for_frame(&self, id: FrameId) -> Vec<&DiagnosticIssue> {
@@ -475,6 +513,17 @@ impl AnalysisSession {
     }
 
     pub fn frame_time(&self, id: FrameId) -> Option<FrameTime> {
+        if let Some(record) = self.mp4_record(id) {
+            return Some(FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000_000,
+                },
+                ticks: record.pts_ns,
+                elapsed_ticks: record.pts_ns.into(),
+                numerator: 1,
+                denominator: 1_000_000_000,
+            });
+        }
         if let Some(time) = self.frame_times.get(&id) {
             return Some(*time);
         }
@@ -572,6 +621,25 @@ impl AnalysisSession {
         }
         start += (offset - start) / PAGE * PAGE;
         Some((start..end.min(start.saturating_add(PAGE)), None))
+    }
+
+    /// Samples in storage order, independent of decode order and track interleaving.
+    pub(crate) fn frames_in_bytes(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = &crate::MediaFrame> {
+        let regions = &self.index.regions;
+        let first = regions.partition_point(|r| r.range.start < range.start);
+        let last = regions.partition_point(|r| r.range.start < range.end);
+        regions.range(first..last.max(first)).filter_map(move |r| {
+            if let EntityAnchor::Frame(id) = r.anchor
+                && !r.range.is_empty()
+                && r.range.end <= range.end
+            {
+                return self.frame(id);
+            }
+            None
+        })
     }
 
     /// Prefer the narrowest enclosing entity, with a deterministic tie-break at identical ranges.

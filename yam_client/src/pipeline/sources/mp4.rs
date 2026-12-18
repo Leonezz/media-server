@@ -1,13 +1,14 @@
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::BufReader,
     path::{Path, PathBuf},
     time::Instant,
 };
 
 use media_core::MediaFrame;
 use mp4_adapter::{
-    demux::{Mp4DemuxConfig, Mp4Demuxer, Mp4FileInfo},
+    Mp4FileKind,
+    demux::{Mp4DemuxConfig, Mp4Demuxer, Mp4FileInfo, looks_like_mp4},
     stream::Fmp4StreamDemuxer,
 };
 use tokio::sync::mpsc;
@@ -28,26 +29,14 @@ pub struct Mp4SourceConfig {
     pub audio_track_id: Option<u32>,
 }
 
-/// Detect whether `path` refers to an MP4 / fMP4 / QuickTime ISOBMFF file by extension or `ftyp`/`styp` magic bytes.
+/// Detect recordings and individual CMAF fragments by name or the first box.
 pub fn is_mp4_file_path(path: &str) -> bool {
     let p = Path::new(path);
-    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-        let lower = ext.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "mp4" | "m4v" | "m4a" | "m4s" | "mov" | "cmfv" | "cmfa"
-        ) {
-            return true;
-        }
-    }
-    if let Ok(mut file) = File::open(p) {
-        let mut head = [0u8; 8];
-        if file.read_exact(&mut head).is_ok() && (&head[4..8] == b"ftyp" || &head[4..8] == b"styp")
-        {
-            return true;
-        }
-    }
-    false
+    p.extension()
+        .and_then(|e| e.to_str())
+        .and_then(Mp4FileKind::from_extension)
+        .is_some()
+        || File::open(p).is_ok_and(looks_like_mp4)
 }
 
 enum Mp4StreamEvent {
@@ -71,6 +60,8 @@ fn info_to_detail(info: Option<&Mp4FileInfo>) -> serde_json::Value {
             "sample_rate": info.sample_rate,
             "channels": info.channels,
             "has_b_frames": info.has_b_frames,
+            "total_video_samples": info.total_video_samples,
+            "total_audio_samples": info.total_audio_samples,
         }),
         None => serde_json::json!({}),
     }
@@ -149,6 +140,14 @@ pub fn spawn_mp4_source(
                             }
                         }
                     }
+                    if loop_idx == 0
+                        && demux.file_info().is_fragmented
+                        && raw_tx
+                            .blocking_send(Ok(Mp4StreamEvent::Info(demux.file_info().clone())))
+                            .is_err()
+                    {
+                        return;
+                    }
                     if !loop_input || reader_cancel.is_cancelled() {
                         break;
                     }
@@ -194,6 +193,7 @@ pub fn spawn_mp4_source(
                         }
                     }
                 }
+                let _ = raw_tx.blocking_send(Ok(Mp4StreamEvent::Info(stream.file_info().clone())));
                 let _ = raw_tx.blocking_send(Ok(Mp4StreamEvent::BytesRead(stream.bytes_read())));
             }
         });

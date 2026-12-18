@@ -39,10 +39,10 @@ pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };
 pub use model::{
-    AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, HttpPartKind,
-    HttpRecord, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, SessionSummary,
-    SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId, TrackKind,
-    TransportEvent, TransportId,
+    AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, HttpMediaMapping,
+    HttpPartKind, HttpRecord, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
+    SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
+    TrackKind, TransportEvent, TransportId,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,
@@ -73,7 +73,7 @@ mod tests {
                     b"GET /?token=secret HTTP/1.1\r\n\r\n",
                 ),
                 data_range: 0..0,
-                media_range: None,
+                media: None,
             }),
         };
         let serialized = serde_json::to_value(&event).unwrap();
@@ -98,8 +98,11 @@ mod tests {
             kind: HttpPartKind::Chunk,
             chunk_number: Some(1),
             bytes: wire.into(),
+            media: Some(HttpMediaMapping {
+                wire_start: data_range.end - media_range.len(),
+                source: media_range,
+            }),
             data_range,
-            media_range: Some(media_range),
         };
         draft.transport.push(TransportEvent {
             id: TransportId(0),
@@ -205,7 +208,7 @@ mod tests {
             view.tree.node_at_bit(BitPos::from_byte(local_start)),
             BitHit::Node(packet)
         );
-        assert!(view.expand_transport_packet(packet));
+        assert!(view.expand_transport_packet(&old, packet));
         let event = view
             .tree
             .find_by_path("script_data.value[0].string")
@@ -241,9 +244,9 @@ mod tests {
         let order = view.tree.preorder_ids();
         assert!(order.ends_with(&[fragment, delimiter]));
         assert!(!view.append_transport_packets(&new, 0));
-        assert!(!view.expand_transport_packet(packet));
-        assert!(!view.expand_transport_packet(fragment));
-        assert!(!view.expand_transport_packet(delimiter));
+        assert!(!view.expand_transport_packet(&new, packet));
+        assert!(!view.expand_transport_packet(&new, fragment));
+        assert!(!view.expand_transport_packet(&new, delimiter));
         assert_eq!(view.tree.preorder_ids(), order);
         assert_eq!(
             new.with_origin(SessionOrigin::Recording)
@@ -291,6 +294,9 @@ mod tests {
             let packet = &session.packets[2 * i + 1];
             let frame = session.frame(packet.frame_id.unwrap()).unwrap();
             assert_eq!(frame.codec, codec);
+            assert_eq!(session.sample_nalu_length_size(frame.id), Some(width as u8));
+            let config = session.packets[2 * i].frame_id.unwrap();
+            assert_eq!(session.sample_nalu_length_size(config), None);
             let units = session.sub_units_of(frame.id);
             assert_eq!(units.len(), 2);
             // 11 bytes of FLV tag header + 5 bytes of AVC or Enhanced video header.
@@ -312,7 +318,7 @@ mod tests {
                 .unwrap()
                 .0;
             let before = chunk.tree.nodes.len();
-            assert!(chunk.expand_transport_packet(packet_node));
+            assert!(chunk.expand_transport_packet(&session, packet_node));
 
             for (nodes, base) in [
                 (&tag.tree.nodes[..], 0),
@@ -598,7 +604,7 @@ mod tests {
                 .unwrap()
                 .0;
             let before = chunk.tree.nodes.len();
-            assert!(chunk.expand_transport_packet(node));
+            assert!(chunk.expand_transport_packet(&session, node));
             let offset = http.data_range.start + packet.byte_range.start;
             let fields = |nodes: &[wire_codec::SyntaxNode]| {
                 let widths = nodes
@@ -683,7 +689,7 @@ mod tests {
                 .find(|&(_, id)| id == packet.id)
                 .unwrap()
                 .0;
-            assert!(chunk.expand_transport_packet(node));
+            assert!(chunk.expand_transport_packet(&session, node));
             for (view, start) in [
                 (&nal, 0),
                 (&tag, sei.byte_range.start - packet.byte_range.start),

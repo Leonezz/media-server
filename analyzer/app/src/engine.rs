@@ -590,6 +590,13 @@ impl WorkspaceEngine {
                 effects.extend(self.active_tab_mut().select_anchor(anchor, true));
                 self.scroll_to_selection(&mut effects);
             }
+            AppCommand::SelectPacketFrame { packet, frame } => {
+                effects.extend(
+                    self.active_tab_mut()
+                        .select_packet_frame(packet, frame, true),
+                );
+                self.scroll_to_selection(&mut effects);
+            }
             AppCommand::StepFrame(delta) => {
                 effects.extend(self.active_tab_mut().step_frame(delta));
                 self.scroll_to_selection(&mut effects);
@@ -656,8 +663,8 @@ impl WorkspaceEngine {
                 self.scroll_to_selection(&mut effects);
             }
             AppCommand::LeavePacket => self.active_tab_mut().leave_packet(),
-            AppCommand::ExpandTransportPacket(id) => {
-                if self.active_tab_mut().expand_transport_packet(id) {
+            AppCommand::ExpandSyntaxNode(id) => {
+                if self.active_tab_mut().expand_syntax_node(id) {
                     self.scroll_to_selection(&mut effects);
                 }
             }

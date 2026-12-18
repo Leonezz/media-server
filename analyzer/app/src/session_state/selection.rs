@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use analyzer_core::{
     AnalysisSession, DiagnosticId, EntityAnchor, FrameId, InspectTarget, LayerRole, LineageNode,
-    LineageStack, PacketId, SessionOrigin, SignalingId, SubUnitId, inspect_lineage_node,
+    LineageStack, PacketId, SignalingId, SubUnitId, inspect_lineage_node,
 };
 use wire_codec::{BitHit, BitPos, NodeId};
 
@@ -32,9 +32,18 @@ impl SelectionState {
     pub(super) fn resolve(
         session: &AnalysisSession,
         anchor: EntityAnchor,
-        mut preferred_role: LayerRole,
+        preferred_role: LayerRole,
     ) -> Self {
-        let mut lineage_stack = session.resolve_lineage(anchor);
+        Self::resolve_for(session, anchor, preferred_role, None)
+    }
+
+    pub(super) fn resolve_for(
+        session: &AnalysisSession,
+        anchor: EntityAnchor,
+        mut preferred_role: LayerRole,
+        frame: Option<FrameId>,
+    ) -> Self {
+        let mut lineage_stack = session.resolve_lineage_for(anchor, frame);
         if matches!(anchor, EntityAnchor::Frame(_)) {
             lineage_stack.select_preferred_role(preferred_role);
         }
@@ -53,7 +62,7 @@ impl SelectionState {
             EntityAnchor::Frame(id) => Some(id),
             EntityAnchor::ContainerHeader => None,
             EntityAnchor::SubUnit(id) => session.sub_unit(id).map(|unit| unit.frame_id),
-            EntityAnchor::Packet(id) => session.packet(id).and_then(|packet| packet.frame_id),
+            EntityAnchor::Packet(_) => active.and_then(|node| node.frame_id),
             _ => issue
                 .and_then(|d| d.frame_id)
                 .or_else(|| active.and_then(|n| n.frame_id)),
@@ -86,6 +95,13 @@ impl SelectionState {
 
     /// Late packet links may prepend a transport slot or change the order of siblings.
     /// Restore the actual entity, not the previous slot or sibling index.
+    pub(super) fn stage_anchor(&self) -> EntityAnchor {
+        match (self.anchor, self.selected_frame) {
+            (EntityAnchor::Packet(_), Some(frame)) => EntityAnchor::Frame(frame),
+            _ => self.anchor,
+        }
+    }
+
     pub(super) fn restore_layer(&mut self, previous: &Self) {
         let Some(active) = previous.lineage_stack.active_node() else {
             return;
@@ -120,9 +136,9 @@ impl SelectionState {
         Some(
             self.lineage_stack
                 .slots
-                .first()
-                .and_then(|s| s.active_node())
-                .filter(|outer| {
+                .iter()
+                .filter_map(|slot| slot.active_node())
+                .find(|outer| {
                     outer.target.embeds_sub_units()
                         && outer.byte_range.start <= active.byte_range.start
                         && active.byte_range.end <= outer.byte_range.end
@@ -211,9 +227,9 @@ impl SessionState {
     }
 
     /// Hiding a retained HTTP layer changes the view only. Switch an active
-    /// HTTP field to its corresponding FLV byte where one exists.
+    /// HTTP field to its corresponding media byte where one exists.
     pub(crate) fn set_strip_transport(&mut self, strip: bool) -> Vec<AppEffect> {
-        if self.session.origin != SessionOrigin::ReconstructedFlv
+        if !self.session.supports_http_mapping()
             || self.transport_view == TransportView::NotCaptured
             || self.session.transport.is_empty()
         {
@@ -288,7 +304,7 @@ impl SessionState {
         }
     }
 
-    /// Resolve the same field in standalone FLV coordinates. A byte offset
+    /// Resolve the same field in standalone packet coordinates. A byte offset
     /// alone is ambiguous for adjacent bit fields such as Filter and TagType.
     pub(super) fn mounted_packet_field(&self) -> Option<(PacketId, FieldPosition)> {
         let tree = &self.inspect_view.as_ref()?.tree;
@@ -307,7 +323,7 @@ impl SessionState {
         Some((
             packet,
             FieldPosition {
-                target: InspectTarget::FlvTag,
+                target: self.session.packet(packet)?.inspect_target,
                 path,
                 byte,
                 embedded_packet: None,
@@ -352,13 +368,20 @@ impl SessionState {
     pub(super) fn restore_position(&mut self, entry: &NavEntry) -> Vec<AppEffect> {
         self.live.pin();
         let effects = if self.selection.anchor == entry.anchor
+            && self.selection.selected_frame == entry.frame
             && self.selection.preferred_role == entry.role
             && self.selection.active_codec_unit() == entry.codec_unit
             && self.selection.active_layer() == entry.layer
         {
             Vec::new()
         } else {
-            self.resolve_anchor(entry.anchor, entry.role, entry.codec_unit, entry.layer)
+            self.resolve_anchor(
+                entry.anchor,
+                entry.role,
+                entry.codec_unit,
+                entry.layer,
+                entry.frame,
+            )
         };
         self.analysis_view = entry.view;
         self.video_focus = entry.video;
@@ -380,7 +403,43 @@ impl SessionState {
         effects
     }
 
-    fn restore_field(&mut self, field: &FieldPosition) {
+    // Only the group and sample containing the chosen byte or field are
+    // materialized. HTTP packet expansion must already have resolved its offsets.
+    fn reveal_mp4(&mut self, byte: Option<usize>, path: Option<&str>) {
+        if self.session.format != analyzer_core::InputFormat::Mp4 {
+            return;
+        }
+        let Some(view) = &mut self.inspect_view else {
+            return;
+        };
+        for _ in 0..2 {
+            let node = view
+                .tree
+                .nodes
+                .iter()
+                .rev()
+                .find(|n| {
+                    if !view.expandable_mp4(n.id) {
+                        return false;
+                    }
+                    if let Some(path) = path {
+                        return path
+                            .strip_prefix(&view.tree.node_path(n.id))
+                            .is_some_and(|rest| rest.starts_with('.'));
+                    }
+                    byte.is_some_and(|b| n.span.byte_range().contains(&b))
+                })
+                .map(|n| n.id);
+            let Some(node) = node else {
+                break;
+            };
+            if !Arc::make_mut(view).expand_mp4(&self.session, node) {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn restore_field(&mut self, field: &FieldPosition) {
         let Some(view) = self.inspect_view.as_ref() else {
             return;
         };
@@ -389,8 +448,9 @@ impl SessionState {
                 .find_map(|(node, id)| (id == packet).then_some(node))
         });
         if let Some(node) = packet_node {
-            self.expand_transport_packet(node);
+            self.expand_syntax_node(node);
         }
+        self.reveal_mp4(None, Some(&field.path));
         if let Some(view) = &self.inspect_view
             && view.target == field.target
             && let Some(node) = view.tree.find_by_path(&field.path)
@@ -426,6 +486,36 @@ impl SessionState {
 
     /// Resolve a new anchor atomically. User navigation pins the current live position.
     pub fn select_anchor(&mut self, anchor: EntityAnchor, record_history: bool) -> Vec<AppEffect> {
+        let frame = if let EntityAnchor::Packet(packet) = anchor {
+            self.packet_frame(packet, self.selection.selected_frame)
+        } else {
+            None
+        };
+        self.select_with_frame(anchor, record_history, frame)
+    }
+
+    pub fn select_packet_frame(
+        &mut self,
+        packet: PacketId,
+        frame: FrameId,
+        record_history: bool,
+    ) -> Vec<AppEffect> {
+        if !self
+            .session
+            .packet(packet)
+            .is_some_and(|p| p.all_frame_ids().any(|id| id == frame))
+        {
+            return Vec::new();
+        }
+        self.select_with_frame(EntityAnchor::Packet(packet), record_history, Some(frame))
+    }
+
+    fn select_with_frame(
+        &mut self,
+        anchor: EntityAnchor,
+        record_history: bool,
+        frame: Option<FrameId>,
+    ) -> Vec<AppEffect> {
         if self.transport_view != TransportView::Full
             && matches!(anchor, EntityAnchor::Transport(_))
         {
@@ -433,14 +523,16 @@ impl SessionState {
         }
         if record_history {
             self.live.pin();
-            if self.selection.anchor != anchor {
+            if self.selection.anchor != anchor
+                || frame.is_some_and(|f| Some(f) != self.selection.selected_frame)
+            {
                 self.navigation
                     .history
                     .push(self.position_before_anchor(anchor));
             }
         }
         self.aligned_from = None;
-        let effects = self.resolve_anchor(anchor, self.selection.preferred_role, None, None);
+        let effects = self.resolve_anchor(anchor, self.selection.preferred_role, None, None, frame);
         if self.analysis_view.track_kind().is_some() {
             self.analysis_view = match self.stage_data {
                 StageDataKind::Video { .. } => AnalysisView::Video,
@@ -477,10 +569,11 @@ impl SessionState {
         role: LayerRole,
         codec_unit: Option<SubUnitId>,
         layer: Option<InspectLayer>,
+        frame: Option<FrameId>,
     ) -> Vec<AppEffect> {
         self.snapshot_current_watches();
         let previous = self.selection.selected_frame;
-        self.selection = SelectionState::resolve(&self.session, anchor, role);
+        self.selection = SelectionState::resolve_for(&self.session, anchor, role, frame);
         if self.selection.selected_frame != previous {
             if matches!(
                 self.video_focus.comparison,
@@ -511,7 +604,7 @@ impl SessionState {
             _ => {}
         }
         self.filter.update_cursor(self.selection.selected_frame);
-        self.stage_data = project_stage_data(&self.session, anchor);
+        self.stage_data = project_stage_data(&self.session, self.selection.stage_anchor());
         self.inspector_data_mode = InspectorDataMode::Auto;
         self.refresh_inspect_view();
         self.request_selected_decode()
@@ -631,6 +724,7 @@ impl SessionState {
     /// A byte-range action can refer to a container with a more specific field
     /// at its first byte. Prefer the whole matching span for this action.
     pub(crate) fn inspect_byte_range(&mut self, range: std::ops::Range<usize>) -> Option<NodeId> {
+        self.reveal_mp4(Some(range.start), None);
         let view = self.inspect_view.as_ref()?;
         if range.is_empty() || range.end > view.raw_bytes.len() {
             return None;
@@ -658,6 +752,7 @@ impl SessionState {
 
     pub(crate) fn select_bit(&mut self, pos: BitPos) -> Option<NodeId> {
         let byte_idx = pos.byte as usize;
+        self.reveal_mp4(Some(byte_idx), None);
         let view = self.inspect_view.as_ref()?;
         if pos.bit >= 8 || byte_idx >= view.raw_bytes.len() {
             return None;
@@ -881,7 +976,7 @@ mod tests {
                     chunk_number: (kind == HttpPartKind::Chunk).then_some(1),
                     bytes: raw.into(),
                     data_range,
-                    media_range: None,
+                    media: None,
                 }),
             });
         }

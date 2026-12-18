@@ -81,7 +81,7 @@ fn layout(session: &AnalysisSession, frame: &MediaFrame, packet: &Packet) -> Dec
         channels: packet.channels,
         gain: Q7_8Db::UNITY,
     };
-    if session.origin == SessionOrigin::LiveTransport {
+    if session.origin == SessionOrigin::LiveTransport && session.format != InputFormat::Mp4 {
         return Ok(inferred);
     }
     let configs = session.track_configs(frame.track_id);
@@ -99,7 +99,11 @@ fn layout(session: &AnalysisSession, frame: &MediaFrame, packet: &Packet) -> Dec
         .source
         .slice_bytes(header.payload_range.clone())
         .map_err(failed)?;
-    let head = OpusHead::decode_exact(bytes).map_err(failed)?;
+    let head = if session.format == InputFormat::Mp4 {
+        OpusHead::from(codec_opus::dops::OpusSpecificBox::decode_exact(bytes).map_err(failed)?)
+    } else {
+        OpusHead::decode_exact(bytes).map_err(failed)?
+    };
     if !matches!(head.channel_mapping, OpusChannelMapping::Family0) {
         return Err(DecodeError::UnsupportedTrack(
             "Only mono and stereo Opus streams are supported".into(),
@@ -181,9 +185,11 @@ impl AudioDecoder for OpusDecoder {
         let frame = session
             .frame(frame_id)
             .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
-        if session.format != InputFormat::Flv && session.origin != SessionOrigin::LiveTransport {
+        if !matches!(session.format, InputFormat::Flv | InputFormat::Mp4)
+            && session.origin != SessionOrigin::LiveTransport
+        {
             return Err(DecodeError::UnsupportedTrack(
-                "Opus requires Enhanced FLV or a demuxed live packet".into(),
+                "Opus requires MP4, Enhanced FLV or a demuxed live packet".into(),
             ));
         }
         let target = packet(session, frame)?;

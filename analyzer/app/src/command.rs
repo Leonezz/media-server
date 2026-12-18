@@ -89,6 +89,10 @@ pub enum AppCommand {
 
     // Cross-Layer Selection & Stepping
     SelectAnchor(EntityAnchor),
+    SelectPacketFrame {
+        packet: PacketId,
+        frame: FrameId,
+    },
     StepFrame(isize),
     StepKeyframe {
         forward: bool,
@@ -120,8 +124,8 @@ pub enum AppCommand {
     RevealSyntaxField,
     FoldSyntaxRoots,
     LeavePacket,
-    /// Lazily inspect a complete FLV packet, even when it crosses HTTP chunks.
-    ExpandTransportPacket(NodeId),
+    /// Expand a packet across HTTP chunks, an MP4 sample group or a codec access unit.
+    ExpandSyntaxNode(NodeId),
     MoveWithinTree {
         expand: bool,
     },

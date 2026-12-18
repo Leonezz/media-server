@@ -1,5 +1,8 @@
 use std::num::NonZeroU32;
 
+use mp4_formats::{fourcc::FourCC, header::BoxHeader};
+use wire_codec::{ByteReader, WireDecode};
+
 use mp4_formats::boxes::{MovieFragmentBox, SampleFlags, TrackExtendsBox, TrackRunBox};
 
 use crate::{
@@ -174,8 +177,15 @@ pub fn resolve_moof_samples(
                     };
 
                     let dts_ns = ticks_to_ns(dts_ticks, state.timescale) + state.edit_shift_ns;
-                    let cts_ticks = dts_ticks + i128::from(s.composition_time_offset.unwrap_or(0));
-                    let pts_ns = ticks_to_ns(cts_ticks, state.timescale) + state.edit_shift_ns;
+                    let clock = media_core::sample::SampleClock {
+                        timescale: state.timescale,
+                        dts: u64::try_from(dts_ticks).map_err(|_| {
+                            Mp4AdapterError::InvalidFragment("fragment decode time overflow".into())
+                        })?,
+                        composition_offset: s.composition_time_offset.unwrap_or(0),
+                        duration: dur,
+                    };
+                    let pts_ns = ticks_to_ns(clock.pts(), state.timescale) + state.edit_shift_ns;
                     let duration_ns = u_ticks_to_ns(u64::from(dur), state.timescale);
 
                     let next_cursor =
@@ -186,6 +196,7 @@ pub fn resolve_moof_samples(
                     out.push(FragmentSample {
                         kind,
                         sample: IndexedSample {
+                            clock,
                             file_offset: trun_cursor,
                             size,
                             dts_ns,
@@ -220,4 +231,64 @@ pub fn resolve_moof_samples(
         track.next_dts_ticks = next_audio;
     }
     Ok(out)
+}
+
+// A seekable recording can have longer fragments than a low-latency live session.
+pub(crate) const MAX_FILE_FRAGMENT_SAMPLES: usize = 1_000_000;
+
+/// Pre-scan raw `moof` child boxes (`traf` -> `trun`) before `MovieFragmentBox::decode_exact` so
+/// zero-field `trun` boxes with huge `sample_count` cannot amplify allocations before checking
+/// `max_samples_per_fragment`.
+pub(crate) fn precheck_moof_sample_limit(
+    moof_payload: &[u8],
+    max_samples: usize,
+) -> Mp4AdapterResult<()> {
+    let mut reader = ByteReader::from_slice(moof_payload);
+    let mut total_samples = 0usize;
+    while reader.has_remaining() {
+        let Ok(hdr) = BoxHeader::decode(&mut reader) else {
+            break;
+        };
+        let payload_len = match hdr.payload_size {
+            Some(sz) => match usize::try_from(sz) {
+                Ok(n) if n <= reader.remaining() => n,
+                _ => break,
+            },
+            None => reader.remaining(),
+        };
+        let Ok(mut sub) = reader.split_sub_reader(payload_len) else {
+            break;
+        };
+        if hdr.box_type != FourCC::TRAF {
+            continue;
+        }
+        while sub.has_remaining() {
+            let Ok(child_hdr) = BoxHeader::decode(&mut sub) else {
+                break;
+            };
+            let child_len = match child_hdr.payload_size {
+                Some(sz) => match usize::try_from(sz) {
+                    Ok(n) if n <= sub.remaining() => n,
+                    _ => break,
+                },
+                None => sub.remaining(),
+            };
+            let Ok(mut trun_sub) = sub.split_sub_reader(child_len) else {
+                break;
+            };
+            if child_hdr.box_type == FourCC::TRUN && trun_sub.remaining() >= 8 {
+                let _version_flags = trun_sub.read_u32_be()?;
+                let sample_count = trun_sub.read_u32_be()? as usize;
+                total_samples = total_samples.checked_add(sample_count).ok_or_else(|| {
+                    Mp4AdapterError::InvalidFragment("moof sample count overflow".into())
+                })?;
+                if total_samples > max_samples {
+                    return Err(Mp4AdapterError::InvalidFragment(format!(
+                        "moof sample count {total_samples} exceeds max_samples_per_fragment ({max_samples})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }

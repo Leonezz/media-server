@@ -1,7 +1,11 @@
 use std::ops::Range;
 
-use codec_h264::nalu_type::NALUType;
+use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
+};
 use codec_hevc::nalu::HevcNaluType;
+use tokio_util::bytes::Bytes;
 
 use crate::{
     detect::InputFormat,
@@ -18,6 +22,7 @@ pub mod annexb;
 pub mod av1;
 pub mod flv;
 pub mod ivf;
+pub mod mp4;
 pub mod pcap;
 pub mod signaling;
 
@@ -26,6 +31,7 @@ pub mod signaling;
 #[derive(Debug, Clone, Default)]
 pub struct ContainerConfigs {
     flv: flv::FlvConfigs,
+    pub(crate) mp4: mp4::Mp4Records,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,6 +67,7 @@ pub(crate) fn ingest_observed(
         InputFormat::PcapNg => pcap::ingest_pcapng_observed(source, observer),
         InputFormat::Rtsp => signaling::ingest_rtsp_observed(source, observer),
         InputFormat::Sdp => signaling::ingest_sdp(source),
+        InputFormat::Mp4 => mp4::ingest_observed(source, observer),
         InputFormat::Unknown => Err(AnalyzerError::UnsupportedFormat(
             "unrecognized input format".to_owned(),
         )),
@@ -115,7 +122,7 @@ fn index_nalu(
         let nal_type = ty.as_u8();
         let frame_kind = if ty.is_parameter_set() {
             FrameKind::Config
-        } else if matches!(nal_type, 16..=21) {
+        } else if ty.is_random_access() {
             FrameKind::VideoKey
         } else if ty.is_vcl() {
             FrameKind::VideoDelta
@@ -160,4 +167,129 @@ fn index_nalu(
         },
         frame_kind,
     )
+}
+
+impl crate::AnalysisSession {
+    /// Width of the NAL length prefix in this coded sample. Parameter sets in
+    /// configuration records have their own lengths, independent of this width.
+    pub fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
+        let frame = self.frame(id)?;
+        if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+            return None;
+        }
+        match self.format {
+            InputFormat::Flv => self
+                .flv_config_at(frame.byte_range.start)
+                .nalu_length_size(&frame.codec),
+            InputFormat::Mp4 => self.mp4_nalu_length_size(id),
+            _ => None,
+        }
+    }
+
+    /// Read only the indexed tail's length prefix. This keeps diagnostic lists
+    /// independent of the active inspector and of the size of a coded picture.
+    /// A damaged sample or incomplete prefix alone is not evidence of a short NAL.
+    pub fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
+        let f = self.frame(id)?;
+        if !f.is_corrupted {
+            return None;
+        }
+        let width = usize::from(self.sample_nalu_length_size(id)?);
+        let data = &f.payload_range;
+        let end = match f.sub_units.last().and_then(|&id| self.sub_unit(id)) {
+            Some(unit)
+                if unit.kind == SubUnitKind::RawPayload && unit.byte_range.end == data.end =>
+            {
+                unit.byte_range.start
+            }
+            // A complete length may have arrived without any NAL body.
+            Some(unit) if unit.byte_range.end.checked_add(width) == Some(data.end) => data.end,
+            None if data.len() == width => data.end,
+            _ => return None,
+        };
+        let start = end.checked_sub(width).filter(|&at| at >= data.start)?;
+        let prefix = self.source.slice_bytes(start..end).ok()?;
+        let declared = wire_codec::ByteReader::from_slice(&prefix)
+            .read_uint_be(width)
+            .ok()?;
+        let available = data.end.checked_sub(end)?;
+        (declared > available as u64).then_some((declared, available))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_length_prefixed_sub_units(
+    payload_file_start: usize,
+    payload: &Bytes,
+    len_size: u8,
+    is_hevc: bool,
+    frame_id: FrameId,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+    frame_corrupted: &mut bool,
+) {
+    for unit in length_prefixed_nalus(payload, len_size) {
+        let complete = matches!(unit, LengthPrefixedNalu::Complete(_));
+        let range = match unit {
+            LengthPrefixedNalu::Complete(range) => range,
+            LengthPrefixedNalu::Empty(_) => {
+                *frame_corrupted = true;
+                continue;
+            }
+            LengthPrefixedNalu::Truncated(range) => {
+                *frame_corrupted = true;
+                range
+            }
+            LengthPrefixedNalu::TruncatedPrefix(_) | LengthPrefixedNalu::InvalidWidth(_) => {
+                *frame_corrupted = true;
+                break;
+            }
+        };
+        if !range.is_empty() {
+            let id = SubUnitId(sub_units.len() as u32);
+            let (mut unit, _) = index_nalu(
+                id,
+                frame_id,
+                payload_file_start + range.start,
+                &payload[range],
+                is_hevc,
+            );
+            if !complete {
+                // Keep the bytes and the codec inspector, but never publish a
+                // partial parameter set as state for subsequent pictures.
+                unit.kind = SubUnitKind::RawPayload;
+                unit.label.insert_str(0, "Truncated ");
+            }
+            sub_units.push(unit);
+            out_ids.push(id);
+        }
+    }
+}
+
+fn extract_avcc_ps_subunits(
+    payload_file_start: usize,
+    avcc: &[u8],
+    frame_id: FrameId,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+) {
+    for (kind, idx, range) in AvcDecoderConfigurationRecord::parameter_set_ranges(avcc) {
+        let (name, target) = match kind {
+            NALUType::SPS => ("SPS", InspectTarget::H264Sps),
+            NALUType::PPS => ("PPS", InspectTarget::H264Pps),
+            _ => continue,
+        };
+        let id = SubUnitId(sub_units.len() as u32);
+        sub_units.push(SubUnit {
+            id,
+            frame_id,
+            kind: SubUnitKind::H264Nalu {
+                nal_type: kind.into(),
+            },
+            label: format!("H.264 {name} #{idx} ({}B)", range.len()),
+            byte_range: payload_file_start + range.start..payload_file_start + range.end,
+            inspect_target: target,
+        });
+        out_ids.push(id);
+    }
 }

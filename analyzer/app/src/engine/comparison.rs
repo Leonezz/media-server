@@ -97,7 +97,7 @@ impl WorkspaceEngine {
             }),
             SyncMode::Dts => [primary, secondary]
                 .into_iter()
-                .all(|tab| tab.session.format == analyzer_core::InputFormat::Flv),
+                .all(|tab| tab.session.has_decode_clock()),
             SyncMode::ArrivalUs => {
                 primary.session.has_packet_arrivals && secondary.session.has_packet_arrivals
             }
@@ -168,11 +168,11 @@ impl WorkspaceEngine {
                 )
             }
             SyncMode::Dts => {
-                let target =
-                    other.frame(other.nearest_decode_time_for(frame.dts_ms, Some(frame.kind))?)?;
+                let at = primary.session.decode_time_us(frame.id)?;
+                let target = other.nearest_decode_us(at, Some(frame.kind))?;
                 (
-                    EntityAnchor::Frame(target.id),
-                    (i128::from(target.dts_ms) - i128::from(frame.dts_ms)) * 1000,
+                    EntityAnchor::Frame(target),
+                    i128::from(other.decode_time_us(target)?) - i128::from(at),
                 )
             }
             SyncMode::ArrivalUs => {
@@ -180,11 +180,15 @@ impl WorkspaceEngine {
                     .inspected_packet()
                     .or_else(|| frame.packet_ids.first().copied())?;
                 let arrival = primary.session.packet(packet)?.arrival_us;
-                let target = other.nearest_arrival_packet(arrival, Some(frame.kind))?;
-                (
-                    EntityAnchor::Packet(target.id),
-                    i128::from(target.arrival_us) - i128::from(arrival),
-                )
+                let (id, matched) = other.nearest_arrival_match(arrival, Some(frame.kind))?;
+                let target = other.packet(id)?;
+                // An aggregate packet alone does not identify the matched track.
+                let anchor = if target.extra_frame_ids.is_empty() {
+                    EntityAnchor::Packet(id)
+                } else {
+                    EntityAnchor::Frame(matched)
+                };
+                (anchor, i128::from(target.arrival_us) - i128::from(arrival))
             }
         };
         Some(ComparisonMatch { anchor, delta })

@@ -162,6 +162,9 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
             });
         }
 
+        if T::ENABLED && T::HTTP_BODY {
+            shared_tap.on_http_media(0..usize::MAX);
+        }
         let mut demux = HttpFmp4DemuxEngine::new(self.config.demux);
         let mut batch = Vec::with_capacity(16);
         let idle_timeout = self.config.read_idle_timeout;

@@ -457,7 +457,7 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
         let has_irap = self
             .nal_units
             .iter()
-            .any(|n| n.header.nal_unit_type.is_irap());
+            .any(|n| n.header.nal_unit_type.is_random_access());
         let mut frame_nalus = Vec::with_capacity(self.nal_units.len() + 3);
         if has_irap {
             frame_nalus.extend(
@@ -600,7 +600,7 @@ impl RtpHevcSequencer {
             }
             _ => {}
         }
-        let is_irap = nalu.header.nal_unit_type.is_irap();
+        let is_irap = nalu.header.nal_unit_type.is_random_access();
         let au = self
             .current_au
             .get_or_insert_with(|| InProgressHevcAccessUnit {

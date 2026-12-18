@@ -98,6 +98,7 @@ pub struct TimelineLayout {
     scanned: usize,
     rows_per_bin: usize,
     pub rows: Vec<usize>,
+    filtered_packets: std::collections::HashMap<usize, TimelineItem>,
     pub spans: Vec<(f32, f32)>,
     pub total_width: f32,
     pub max_bytes: usize,
@@ -137,6 +138,7 @@ impl TimelineLayout {
             scanned: 0,
             rows_per_bin: 1,
             rows: Vec::new(),
+            filtered_packets: Default::default(),
             spans: Vec::new(),
             total_width: 0.,
             max_bytes: 1,
@@ -150,13 +152,16 @@ impl TimelineLayout {
 
     fn extend(&mut self, tab: &SessionState, raw: &[TimelineItem]) {
         for (i, item) in raw.iter().enumerate().skip(self.scanned) {
-            if !tab.timeline_item_visible(item) {
+            let Some(item) = tab.visible_timeline_item(item) else {
                 continue;
-            }
-            self.push_overview(item);
+            };
+            self.push_overview(&item);
             self.rows.push(i);
             self.total_width = append_timeline_item(&mut self.spans, item.category);
             self.max_bytes = self.max_bytes.max(item.byte_len);
+            if let std::borrow::Cow::Owned(representative) = item {
+                self.filtered_packets.insert(i, representative);
+            }
         }
         self.scanned = raw.len();
     }
@@ -188,8 +193,11 @@ impl TimelineLayout {
         self.key == LayoutKey::new(tab)
     }
 
-    pub fn item<'a>(&self, tab: &'a SessionState, row: usize) -> Option<&'a TimelineItem> {
-        raw_items(tab).get(*self.rows.get(row)?)
+    pub fn item<'a>(&'a self, tab: &'a SessionState, row: usize) -> Option<&'a TimelineItem> {
+        let index = *self.rows.get(row)?;
+        self.filtered_packets
+            .get(&index)
+            .or_else(|| raw_items(tab).get(index))
     }
 
     pub fn mode_changed(&self, tab: &SessionState) -> bool {

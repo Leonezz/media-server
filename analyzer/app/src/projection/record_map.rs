@@ -126,6 +126,7 @@ impl SessionState {
         matches!(
             self.session.format,
             InputFormat::Flv
+                | InputFormat::Mp4
                 | InputFormat::Ivf
                 | InputFormat::AnnexBH264
                 | InputFormat::AnnexBHevc
@@ -151,7 +152,7 @@ impl SessionState {
                 .as_ref()
                 .is_some_and(|view| view.transport_packet(id).is_some())
         {
-            self.expand_transport_packet(id);
+            self.expand_syntax_node(id);
         }
         let local = |tab: &Self| {
             let p = tab.media_projection()?;
@@ -220,10 +221,16 @@ impl SessionState {
         map.lane(SyntaxLayer::Transport, "HTTP", http);
         let mut header_end = None;
         let mut prefixes = vec![];
-        if let (Some(view), Some(p)) = (view, projection.as_ref()) {
+        // Configuration arrays and damaged samples can have a length field
+        // with no indexed NAL body. Preserve any such fields from the trace.
+        let trace_lengths = f.kind == FrameKind::Config || f.is_corrupted;
+        if (self.session.format == InputFormat::Flv || trace_lengths)
+            && let (Some(view), Some(p)) = (view, projection.as_ref())
+        {
             for node in &view.tree.nodes {
-                if !matches!(node.name(), "tag_header" | "nalu_length")
-                    || node.span.effective_bits == 0
+                if node.span.effective_bits == 0
+                    || !(node.name() == "tag_header"
+                        || trace_lengths && node.name() == "nalu_length")
                 {
                     continue;
                 }
@@ -242,6 +249,16 @@ impl SessionState {
                     prefixes.push(RecordPart::media(RecordPartKind::NaluLength, span));
                 }
             }
+        }
+        if let Some((_, label)) = self.session.mp4_sample_box(f) {
+            map.lane(
+                SyntaxLayer::Container,
+                label,
+                vec![RecordPart::media(
+                    RecordPartKind::Stored,
+                    f.byte_range.clone(),
+                )],
+            );
         }
         if matches!(self.session.format, InputFormat::Flv | InputFormat::Ivf) {
             let mut parts = vec![];
@@ -351,6 +368,9 @@ impl SessionState {
         } else {
             RecordPartKind::Payload
         };
+        // A lazily mounted sample has exactly the same framing before and
+        // after expansion, including when HTTP splits a length in two.
+        let width = self.session.sample_nalu_length_size(f.id).map(usize::from);
         for part in parts {
             if part.range.start < cursor {
                 continue;
@@ -359,6 +379,12 @@ impl SessionState {
                 let bytes = cursor..part.range.start;
                 let kind = if annex {
                     RecordPartKind::StartCode
+                } else if matches!(
+                    part.kind,
+                    RecordPartKind::Nalu | RecordPartKind::TruncatedNalu
+                ) && width == Some(bytes.len())
+                {
+                    RecordPartKind::NaluLength
                 } else {
                     other
                 };

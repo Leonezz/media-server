@@ -16,6 +16,8 @@ use wire_codec::{
 pub enum LengthPrefixedNalu {
     /// Complete NAL bytes, excluding the length prefix.
     Complete(Range<usize>),
+    /// Zero length, including the exact range of the offending prefix.
+    Empty(Range<usize>),
     /// Available NAL bytes, possibly empty if only the length was received.
     Truncated(Range<usize>),
     /// Remaining bytes of an incomplete length prefix.
@@ -24,34 +26,32 @@ pub enum LengthPrefixedNalu {
     InvalidWidth(u8),
 }
 
-/// Walk a sample without copying. Ranges are relative to `data`. Empty NALs
-/// are skipped, and a malformed tail is reported once after all complete NALs.
+/// Walk a sample without copying. Only a known boundary permits recovery.
 pub fn length_prefixed_nalus(data: &[u8], width: u8) -> impl Iterator<Item = LengthPrefixedNalu> {
     let mut cursor = Some(ByteReader::from_slice(data));
     std::iter::from_fn(move || {
-        // Resume only after a complete NAL. Every error is terminal.
         let mut reader = cursor.take()?;
         if !matches!(width, 1..=4) {
             return Some(LengthPrefixedNalu::InvalidWidth(width));
         }
-        while reader.has_remaining() {
-            let Ok(len) = reader.read_uint_be(width.into()) else {
-                return Some(LengthPrefixedNalu::TruncatedPrefix(
-                    data.len() - reader.remaining()..data.len(),
-                ));
-            };
-            if len == 0 {
-                continue;
+        if reader.is_empty() {
+            return None;
+        }
+        let prefix = data.len() - reader.remaining();
+        let length = wire_codec::nalu::read_nalu_length(&mut reader, width);
+        let start = data.len() - reader.remaining();
+        let unit = match length {
+            Err(_) if prefix == start => {
+                return Some(LengthPrefixedNalu::TruncatedPrefix(prefix..data.len()));
             }
-            let start = data.len() - reader.remaining();
-            if reader.advance(len as usize).is_err() {
+            Err(_) => LengthPrefixedNalu::Empty(prefix..start),
+            Ok(len) if reader.advance(len).is_err() => {
                 return Some(LengthPrefixedNalu::Truncated(start..data.len()));
             }
-            let end = data.len() - reader.remaining();
-            cursor = Some(reader);
-            return Some(LengthPrefixedNalu::Complete(start..end));
-        }
-        None
+            Ok(len) => LengthPrefixedNalu::Complete(start..start + len),
+        };
+        cursor = Some(reader);
+        Some(unit)
     })
 }
 
@@ -452,8 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn length_prefixes_skip_empty_nalus_and_preserve_relative_offsets() {
-        use LengthPrefixedNalu::Complete;
+    fn length_prefixes_diagnose_empty_nalus_and_preserve_relative_offsets() {
+        use LengthPrefixedNalu::{Complete, Empty};
 
         for width in 1..=4usize {
             let mut data = vec![0; width];
@@ -463,13 +463,14 @@ mod tests {
             data.push(0x41);
             let first = 2 * width;
             let second = first + 2 + width;
-            assert!(
-                length_prefixed_nalus(&data, width as u8)
-                    .eq([Complete(first..first + 2), Complete(second..second + 1)])
-            );
+            assert!(length_prefixed_nalus(&data, width as u8).eq([
+                Empty(0..width),
+                Complete(first..first + 2),
+                Complete(second..second + 1)
+            ]));
         }
         assert!(length_prefixed_nalus(&[], 4).next().is_none());
-        assert!(length_prefixed_nalus(&[0; 8], 4).next().is_none());
+        assert!(length_prefixed_nalus(&[0; 8], 4).eq([Empty(0..4), Empty(4..8)]));
     }
 
     #[test]

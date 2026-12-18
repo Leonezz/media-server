@@ -14,10 +14,12 @@ use client_utils::{
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 mod driver;
+mod source;
 mod track;
 pub use driver::{
     ManifestFetchOutcome, SegmentKind, SegmentStreamOutcome, SegmentedConfig, SegmentedDriver,
 };
+pub use source::{ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentSource};
 pub use track::{AccessPointProbe, MediaProgress, SegmentContinuation, TrackInput};
 
 /// Maximum byte slice fed into [`crate::engine::HttpFmp4DemuxEngine`] in one synchronous step.

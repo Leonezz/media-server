@@ -291,6 +291,8 @@ pub enum InspectTarget {
     AacAudioSpecificConfig,
     AacAdtsFrame,
     OpusHead,
+    OpusSpecificBox,
+    VpCodecConfig,
     OpusPacket,
     RtpPacket,
     RtpH264Packet,
@@ -302,6 +304,7 @@ pub enum InspectTarget {
     RtspInterleaved,
     SdpSession,
     IsobmffBox,
+    Mp4Sample,
     HlsPlaylist,
     DashMpd,
     RawBytes,
@@ -314,6 +317,7 @@ impl InspectTarget {
         matches!(
             self,
             Self::FlvTag
+                | Self::Mp4Sample
                 | Self::AnnexB
                 | Self::IvfFrame
                 | Self::H264AvccConfig
@@ -338,6 +342,8 @@ pub enum SubUnitKind {
     Vp9Frame,
     AacAdtsFrame,
     OpusHead,
+    OpusSpecificBox,
+    VpCodecConfig,
     OpusPacket,
     AvcDecoderConfig,
     HevcDecoderConfig,
@@ -450,6 +456,14 @@ impl HttpPartKind {
     }
 }
 
+/// A contiguous part of one HTTP record consumed by the media reader.
+/// Servers may ignore Range and return bytes both before and after the requested span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpMediaMapping {
+    pub wire_start: usize,
+    pub source: Range<usize>,
+}
+
 /// Local HTTP bytes can contain credentials. Do not put them into session
 /// reports, debug logs or the reconstructed media source.
 #[derive(Clone, PartialEq, Eq)]
@@ -461,36 +475,41 @@ pub struct HttpRecord {
     pub bytes: Bytes,
     /// Available payload in local wire coordinates, excluding all chunk framing.
     pub data_range: Range<usize>,
-    /// Reconstructed FLV offsets for the mapped suffix of data_range. The
-    /// original FLV header can differ in length from the generated preamble.
-    pub media_range: Option<Range<usize>>,
+    pub media: Option<HttpMediaMapping>,
 }
 
 impl HttpRecord {
-    /// Translate a local data byte into the reconstructed source, excluding
-    /// headers, chunk framing and any replaced FLV preamble.
-    pub fn media_offset(&self, local_offset: usize) -> Option<usize> {
-        let media = self.media_range.as_ref()?;
-        if !self.data_range.contains(&local_offset) {
-            return None;
-        }
-        let offset = media.end.checked_sub(self.data_range.end - local_offset)?;
-        media.contains(&offset).then_some(offset)
+    /// Local wire extent of the mapping, excluding framing and skipped body bytes.
+    pub fn mapped_data(&self) -> Option<Range<usize>> {
+        let mapping = self.media.as_ref()?;
+        let end = mapping.wire_start.checked_add(mapping.source.len())?;
+        (!mapping.source.is_empty()
+            && self.data_range.start <= mapping.wire_start
+            && end <= self.data_range.end
+            && self.data_range.end <= self.bytes.len())
+        .then_some(mapping.wire_start..end)
     }
 
-    /// Intersection with a reconstructed FLV packet in local HTTP coordinates.
+    pub fn media_range(&self) -> Option<Range<usize>> {
+        self.mapped_data()?;
+        Some(self.media.as_ref()?.source.clone())
+    }
+
+    pub fn media_offset(&self, local_offset: usize) -> Option<usize> {
+        let local = self.mapped_data()?;
+        let media = &self.media.as_ref()?.source;
+        local
+            .contains(&local_offset)
+            .then(|| media.start + (local_offset - local.start))
+    }
+
     pub fn packet_overlap(&self, packet: &PacketRecord) -> Option<Range<usize>> {
-        let media = self.media_range.as_ref()?;
+        let local = self.mapped_data()?;
+        let media = &self.media.as_ref()?.source;
         let start = media.start.max(packet.byte_range.start);
         let end = media.end.min(packet.byte_range.end);
-        if start >= end {
-            return None;
-        }
-        let local_start = self.data_range.end.checked_sub(media.end - start)?;
-        let local_end = self.data_range.end - (media.end - end);
-        self.data_range
-            .contains(&local_start)
-            .then_some(local_start..local_end)
+        (start < end)
+            .then(|| (local.start + (start - media.start))..(local.start + (end - media.start)))
     }
 }
 
@@ -719,18 +738,24 @@ impl AnalysisSession {
         self.transport.get(id.0 as usize)
     }
 
-    /// FLV packets are non-overlapping tags in byte order. A chunk may carry
-    /// several tags, and a tag may span several chunks. Resolve the dense packet
-    /// indices per snapshot so old chunks can link to newly completed tags.
+    pub fn supports_http_mapping(&self) -> bool {
+        matches!(
+            (self.origin, self.format),
+            (SessionOrigin::ReconstructedFlv, InputFormat::Flv)
+                | (SessionOrigin::LiveTransport, InputFormat::Mp4)
+        )
+    }
+
+    /// Tags and top-level boxes are disjoint in source byte order. Resolve in
+    /// the current snapshot as later chunks may have completed more packets.
     pub fn transport_packet_range(&self, id: TransportId) -> Range<usize> {
-        if self.origin != SessionOrigin::ReconstructedFlv || self.format != InputFormat::Flv {
+        if !self.supports_http_mapping() {
             return 0..0;
         }
         let Some(range) = self
             .transport_event(id)
             .and_then(|event| event.http.as_ref())
-            .and_then(|http| http.media_range.as_ref())
-            .filter(|range| !range.is_empty())
+            .and_then(HttpRecord::media_range)
         else {
             return 0..0;
         };
@@ -743,14 +768,14 @@ impl AnalysisSession {
         if first < end { first..end } else { 0..0 }
     }
 
-    /// Resolve a picked HTTP byte to a complete FLV packet. Framing, the FLV
+    /// Resolve a picked HTTP byte to a complete tag or box. Framing, the FLV
     /// preamble, PreviousTagSize fields and incomplete tags have no packet.
     pub fn transport_packet_at(
         &self,
         id: TransportId,
         local_offset: usize,
     ) -> Option<&PacketRecord> {
-        if self.origin != SessionOrigin::ReconstructedFlv || self.format != InputFormat::Flv {
+        if !self.supports_http_mapping() {
             return None;
         }
         let http = self.transport_event(id)?.http.as_ref()?;
@@ -789,6 +814,19 @@ impl AnalysisSession {
         self.signaling.get(id.0 as usize)
     }
 
+    /// Read a playlist locally without duplicating signed child URIs into
+    /// serializable signaling events or debug output.
+    pub fn signaling_text(&self, id: SignalingId) -> Option<&str> {
+        let event = self.signaling_event(id)?;
+        if matches!(
+            event.inspect_target,
+            InspectTarget::HlsPlaylist | InspectTarget::DashMpd
+        ) {
+            return std::str::from_utf8(self.source.slice(event.byte_range.clone()).ok()?).ok();
+        }
+        event.raw_text.as_deref()
+    }
+
     pub fn sub_units_of(&self, frame_id: FrameId) -> Vec<&SubUnit> {
         let Some(frame) = self.frame(frame_id) else {
             return Vec::new();
@@ -824,6 +862,8 @@ pub const fn sub_unit_badge(kind: &SubUnitKind) -> &'static str {
         SubUnitKind::Vp9Frame => "VP9",
         SubUnitKind::AacAdtsFrame => "ADTS",
         SubUnitKind::OpusHead => "OpusHead",
+        SubUnitKind::OpusSpecificBox => "dOps",
+        SubUnitKind::VpCodecConfig => "vpcC",
         SubUnitKind::OpusPacket => "Opus",
         SubUnitKind::AvcDecoderConfig => "avcC",
         SubUnitKind::HevcDecoderConfig => "hvcC",

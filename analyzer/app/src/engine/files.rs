@@ -35,6 +35,11 @@ impl WorkspaceEngine {
             )
             .cloned()
             .collect();
+        paths.extend(
+            self.tabs
+                .iter()
+                .flat_map(|t| t.session.source.input_files().cloned()),
+        );
         paths.sort_unstable();
         paths.dedup();
         paths

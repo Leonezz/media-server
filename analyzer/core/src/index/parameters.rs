@@ -57,22 +57,33 @@ pub(super) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
     }
 }
 
-/// One entry per change, shared across snapshots and projected onto the local
-/// offsets of an HTTP chunk when its packet list becomes available.
+/// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ParameterTimeline(imbl::OrdMap<usize, VideoParameters>);
+pub(crate) struct ParameterTimeline(imbl::OrdMap<(FrameId, usize), VideoParameters>);
 
 impl ParameterTimeline {
-    pub(crate) fn at(&self, start: usize) -> &VideoParameters {
+    #[cfg(test)]
+    fn at(&self, start: usize) -> &VideoParameters {
+        self.at_frame(FrameId(0), start)
+    }
+
+    // Byte position alone cannot order a file with mdat before moov, or
+    // two changes that select the same sample description again.
+    pub(crate) fn at_frame(&self, frame: FrameId, start: usize) -> &VideoParameters {
         self.0
-            .get_prev(&start)
+            .get_prev(&(frame, start))
             .map_or(&VideoParameters::Missing, |(_, params)| params)
     }
 
-    pub(crate) fn record(&mut self, offset: usize, next: &VideoParameters) {
+    #[cfg(test)]
+    fn record(&mut self, offset: usize, next: &VideoParameters) {
+        self.record_frame(FrameId(0), offset, next);
+    }
+
+    fn record_frame(&mut self, frame: FrameId, offset: usize, next: &VideoParameters) {
         // An in-band NAL can end at the start of a configuration record.
         // The later snapshot owns that offset. Late inserts stay in wire order.
-        let previous = self.at(offset);
+        let previous = self.at_frame(frame, offset);
         let unchanged = match (previous, next) {
             (VideoParameters::Missing, VideoParameters::Missing) => true,
             (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
@@ -80,7 +91,7 @@ impl ParameterTimeline {
             _ => false,
         };
         if !unchanged {
-            self.0.insert(offset, next.clone());
+            self.0.insert((frame, offset), next.clone());
         }
     }
 
@@ -93,7 +104,7 @@ impl ParameterTimeline {
         // Their packet links can arrive after the media frame, so use the track
         // snapshot at the record's offset even during a full index rebuild.
         let prior_config = || match format {
-            InputFormat::Rtsp => self.at(unit.byte_range.start),
+            InputFormat::Rtsp => self.at_frame(unit.frame_id, unit.byte_range.start),
             _ => &VideoParameters::Missing,
         };
         let next = match unit.kind {
@@ -112,14 +123,20 @@ impl ParameterTimeline {
                 })
                 .unwrap_or_default(),
             SubUnitKind::H264Nalu { .. } => {
-                let mut sets = self.at(unit.byte_range.start).avc().clone();
+                let mut sets = self
+                    .at_frame(unit.frame_id, unit.byte_range.start)
+                    .avc()
+                    .clone();
                 if !sets.observe_bytes(bytes) {
                     return;
                 }
                 VideoParameters::Avc(Arc::new(sets))
             }
             SubUnitKind::HevcNalu { .. } => {
-                let mut sets = self.at(unit.byte_range.start).hevc().clone();
+                let mut sets = self
+                    .at_frame(unit.frame_id, unit.byte_range.start)
+                    .hevc()
+                    .clone();
                 if !sets.observe_bytes(bytes) {
                     return;
                 }
@@ -134,7 +151,7 @@ impl ParameterTimeline {
             SubUnitKind::AvcDecoderConfig | SubUnitKind::HevcDecoderConfig => unit.byte_range.start,
             _ => unit.byte_range.end,
         };
-        self.record(offset, &next);
+        self.record_frame(unit.frame_id, offset, &next);
     }
 }
 
@@ -144,10 +161,15 @@ impl AnalysisSession {
         frame: Option<FrameId>,
         start: usize,
     ) -> &VideoParameters {
-        frame
-            .and_then(|id| self.frame(id))
-            .and_then(|frame| self.index.parameters.get(&frame.track_id))
-            .map_or(&VideoParameters::Missing, |changes| changes.at(start))
+        let Some(frame) = frame.and_then(|id| self.frame(id)) else {
+            return &VideoParameters::Missing;
+        };
+        self.index
+            .parameters
+            .get(&frame.track_id)
+            .map_or(&VideoParameters::Missing, |changes| {
+                changes.at_frame(frame.id, start)
+            })
     }
 }
 
@@ -227,7 +249,7 @@ mod tests {
                 }
                 assert_eq!(active(timeline.at(0)), [true, false]);
                 assert_eq!(
-                    active(timeline.at(split)),
+                    active(timeline.at_frame(FrameId(1), split)),
                     [format == InputFormat::Rtsp, true]
                 );
             }

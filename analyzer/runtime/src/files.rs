@@ -70,6 +70,30 @@ impl FileRequest {
 
     pub fn run(&self, paths: Vec<PathBuf>) -> FileBatch {
         let mut result = FileBatch::default();
+        if let [first, second] = paths.as_slice() {
+            let mut observer = Reader {
+                job: self,
+                file: 0,
+                path: first,
+                single: false,
+                published: false,
+                last: FileProgress::default(),
+            };
+            // Non-pairs and individually damaged files go through ordinary
+            // opening so a failure never hides a healthy second selection.
+            if let Ok(Some((path, session))) =
+                AnalysisSession::try_open_mp4_pair(first, second, &mut observer)
+            {
+                if !self.cancelled() {
+                    result.sessions.push((
+                        session.name.clone(),
+                        Some(path.to_owned()),
+                        PreparedSession::new(session),
+                    ));
+                }
+                return result;
+            }
+        }
         let single = paths.len() == 1;
         for (file, path) in paths.into_iter().enumerate() {
             if self.cancelled() {
@@ -83,7 +107,7 @@ impl FileRequest {
                 published: false,
                 last: FileProgress::default(),
             };
-            match AnalysisSession::open_observed(&path, &mut observer) {
+            match analyzer_live::open_recording_observed(&path, &mut observer) {
                 Ok(session) => {
                     if self.cancelled() {
                         break;
@@ -127,7 +151,7 @@ impl IndexObserver for Reader<'_> {
         self.last = FileProgress {
             file: self.file,
             bytes: match phase {
-                IndexPhase::Reading { bytes, .. } => bytes,
+                IndexPhase::Reading { bytes, .. } | IndexPhase::Resources { bytes, .. } => bytes,
                 _ => self.last.bytes,
             },
             phase,

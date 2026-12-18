@@ -14,8 +14,8 @@ use client_utils::{
 };
 use hls_formats::types::ByteRange;
 use httpfmp4_client::segmented::{
-    ByteSliceRange, ManifestFetchOutcome, SegmentKind, SegmentStreamOutcome, SegmentedConfig,
-    SegmentedDriver,
+    ByteSliceRange, ManifestFetchOutcome, SegmentKind, SegmentSource, SegmentStreamOutcome,
+    SegmentedConfig, SegmentedDriver,
 };
 use media_core::delivery::DeliveryPolicy;
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
@@ -151,6 +151,19 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> HlsClientResult<HlsPullReport> {
         let http_client = HttpClient::<B>::new(self.config.http.clone(), url)?;
+        self.pull_with_source(url, http_client, sink, control_rx)
+            .await
+    }
+
+    /// Drive the same selection, ordering, and fragment engine on a supplied
+    /// source. The source is responsible for constraining every resource URI.
+    pub async fn pull_with_source<S: FrameSink>(
+        self,
+        url: &Url,
+        source: impl SegmentSource<T>,
+        sink: &mut S,
+        control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+    ) -> HlsClientResult<HlsPullReport> {
         let session = &self.config.session;
         let mode = if self.config.low_latency {
             HlsPullMode::AutoLowLatency
@@ -161,7 +174,8 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
 
         let mut engine =
             HlsPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux)
-                .with_require_complete(require_complete);
+                .with_require_complete(require_complete)
+                .with_static_manifest_required(source.requires_static_manifest());
 
         let config = SegmentedConfig {
             session,
@@ -169,10 +183,10 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
             idle_timeout: self.config.read_idle_timeout,
             max_segment_bytes: self.config.max_segment_bytes,
             max_manifest_bytes: self.config.max_playlist_bytes,
-            manifest_accept: "application/vnd.apple.mpegurl, */*",
+            manifest: client_utils::tap::ManifestKind::HlsPlaylist,
             segment_accept: "video/mp4, */*",
         };
-        let mut driver = SegmentedDriver::new(config, http_client, self.tap, sink, control_rx)?;
+        let mut driver = SegmentedDriver::new(config, source, self.tap, sink, control_rx)?;
         let (first_url, body) = driver.setup(url).await?;
         engine.schedule_playlist_for(HlsTrackRole::Primary, &first_url, playlist_text(&body)?)?;
         let result: HlsClientResult<()> = async {

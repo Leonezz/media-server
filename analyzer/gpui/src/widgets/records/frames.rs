@@ -286,7 +286,7 @@ impl RecordList {
         let tab = self.services.engine.read(cx).active_tab();
         let (kind, ink) = match target {
             RecordLink::Frame(_) => ("帧", colors::field()),
-            RecordLink::Packet(_) => ("包", colors::config()),
+            RecordLink::Packet(_) | RecordLink::SamplePacket(..) => ("包", colors::config()),
             RecordLink::Unit(id) => {
                 let Some(unit) = tab.session.sub_unit(id) else {
                     return div().into_any_element();
@@ -311,7 +311,7 @@ impl RecordList {
             .bg(colors::bg_canvas())
             .selected(position.selected)
             .on_click(move |_, w, cx| {
-                svc.dispatch(AppCommand::SelectAnchor(target.anchor()), Some(w), cx);
+                svc.dispatch(target.command(), Some(w), cx);
             })
             .into_any_element()
     }

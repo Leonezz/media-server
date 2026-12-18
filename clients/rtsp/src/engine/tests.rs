@@ -342,6 +342,7 @@ a=control:control=video\r\n";
         .iter()
         .find_map(|(_, e)| match e {
             TapEvent::Qos(TapQosEvent::FrameLineage {
+                source: None,
                 frame_seq,
                 units,
                 missing_fragments,

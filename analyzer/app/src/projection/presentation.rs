@@ -50,6 +50,9 @@ pub(super) fn picture_label(
 }
 
 pub(super) fn declared_duration(session: &AnalysisSession, frame: &MediaFrame) -> Option<i64> {
+    if let Some(us) = session.mp4_record(frame.id).and_then(|r| r.duration_us()) {
+        return i64::try_from(us).ok();
+    }
     if frame.kind == FrameKind::Audio
         && let Some(us) = session.audio_duration_us(frame.id)
         && us > 0

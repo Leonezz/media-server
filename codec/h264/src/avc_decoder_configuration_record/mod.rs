@@ -29,13 +29,13 @@ impl<T: Clone> ParameterSetInAvcDecoderConfigurationRecord<T> {
 }
 
 impl ParameterSetInAvcDecoderConfigurationRecord<Sps> {
-    fn try_new(parameter_set: &Sps) -> H264CodecResult<Self> {
+    pub(crate) fn try_new(parameter_set: &Sps) -> H264CodecResult<Self> {
         Self::try_from_encoded(parameter_set, parameter_set.try_to_nalu()?)
     }
 }
 
 impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
-    fn try_new(parameter_set: &Pps) -> H264CodecResult<Self> {
+    pub(crate) fn try_new(parameter_set: &Pps) -> H264CodecResult<Self> {
         Self::try_from_encoded(parameter_set, parameter_set.try_to_nalu()?)
     }
 }
@@ -148,6 +148,17 @@ pub struct AvcDecoderConfigurationRecord {
 }
 
 impl AvcDecoderConfigurationRecord {
+    /// The convenience SPS belongs to the first picture's dependency chain.
+    pub fn primary_sps(&self) -> Option<&Sps> {
+        let first = self.picture_parameter_sets.first();
+        self.sequence_parameter_sets
+            .iter()
+            .map(|s| &s.parameter_set)
+            .find(|s| {
+                first.is_none_or(|p| p.parameter_set.seq_parameter_set_id == s.seq_parameter_set_id)
+            })
+    }
+
     /// Construct avcC from the advertised profile, compatibility and level bytes.
     /// The parameter sets can be absent when signalled out of band.
     pub fn try_from_parameter_sets(

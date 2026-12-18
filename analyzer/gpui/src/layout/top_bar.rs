@@ -324,6 +324,7 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
 fn format_badge(format: InputFormat) -> &'static str {
     match format {
         InputFormat::Flv => "FLV",
+        InputFormat::Mp4 => "MP4 / fMP4",
         InputFormat::AnnexBH264 => "H264",
         InputFormat::AnnexBHevc => "HEVC",
         InputFormat::Ivf => "IVF",

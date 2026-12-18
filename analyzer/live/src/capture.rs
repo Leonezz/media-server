@@ -1,16 +1,20 @@
 use std::{
+    ops::Range,
     sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
+mod recording;
+pub use recording::{open_recording, open_recording_observed};
+
 use analyzer_core::{AnalysisSession, InputFormat};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
-    http::native::NativeHttp1Backend,
+    http::{HttpMediaRoute, native::NativeHttp1Backend},
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
-        HttpBodyKind, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-        TapTransportKind, WireTap,
+        HttpBodyKind, ManifestKind, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
+        TapTransportKind, TapUnitId, WireTap,
     },
 };
 use codec_common::video::VideoConfig;
@@ -30,13 +34,14 @@ use httpfmp4_client::{
     client::{HttpFmp4Client, HttpFmp4ClientConfig},
     errors::HttpFmp4ClientError,
 };
+use media_core::MediaFrame;
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_client::errors::MoqClientError;
+use mp4_adapter::errors::Mp4AdapterError;
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use rtsp_client::errors::RtspClientError;
-use stream_center::gop::MediaFrame;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::bytes::Bytes;
 use url::{Position, Url};
@@ -59,32 +64,28 @@ pub enum LiveProtocol {
 }
 
 impl LiveProtocol {
+    pub const fn supports_strip(self) -> bool {
+        matches!(
+            self,
+            Self::HttpFlv | Self::HttpFmp4 | Self::Hls | Self::Dash
+        )
+    }
+
     pub fn from_url(raw: &str) -> LiveCaptureResult<(Self, InputFormat)> {
         let parsed = Url::parse(raw).map_err(|e| LiveCaptureError::InvalidUrl(e.to_string()))?;
-        let scheme = parsed.scheme().to_ascii_lowercase();
-        let path = parsed.path().to_ascii_lowercase();
-        match scheme.as_str() {
-            "http" | "https" => {
-                if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
-                    Ok((Self::Moq, InputFormat::Unknown))
-                } else if path.ends_with(".m3u8") || path.contains("/hls/") {
-                    Ok((Self::Hls, InputFormat::Unknown))
-                } else if path.ends_with(".mpd") || path.contains("/dash/") {
-                    Ok((Self::Dash, InputFormat::Unknown))
-                } else if path.contains("/fmp4/")
-                    || path.contains("/cmaf/")
-                    || path.ends_with("/cmaf")
-                    || path.ends_with(".mp4")
-                    || path.ends_with(".m4s")
-                    || path.ends_with(".fmp4")
-                    || path.ends_with(".cmfv")
-                    || path.ends_with(".cmfa")
-                {
-                    Ok((Self::HttpFmp4, InputFormat::Unknown))
-                } else {
-                    Ok((Self::HttpFlv, InputFormat::Flv))
+        match parsed.scheme() {
+            "http" | "https" => match HttpMediaRoute::from_url(&parsed) {
+                Some(HttpMediaRoute::MoqWebTransport) => Ok((Self::Moq, InputFormat::Unknown)),
+                Some(HttpMediaRoute::Hls) => Ok((Self::Hls, InputFormat::Mp4)),
+                Some(HttpMediaRoute::Dash) => Ok((Self::Dash, InputFormat::Mp4)),
+                Some(HttpMediaRoute::Cmaf | HttpMediaRoute::Fmp4) => {
+                    Ok((Self::HttpFmp4, InputFormat::Mp4))
                 }
-            }
+                Some(HttpMediaRoute::Whip | HttpMediaRoute::Whep) => {
+                    Err(LiveCaptureError::UnsupportedWebRtc)
+                }
+                Some(HttpMediaRoute::Flv) | None => Ok((Self::HttpFlv, InputFormat::Flv)),
+            },
             "rtmp" | "rtmps" => Ok((Self::Rtmp, InputFormat::Unknown)),
             "rtsp" | "rtsps" => Ok((Self::Rtsp, InputFormat::Rtsp)),
             "moq" | "moqt" | "quic" | "wt" => Ok((Self::Moq, InputFormat::Unknown)),
@@ -172,14 +173,37 @@ pub struct CaptureOptions {
 enum Input {
     Tap(Instant, TapEvent),
     HttpBody(Instant, HttpBodyKind, Bytes),
+    HttpMedia(Range<usize>),
+    HttpBox(Instant, TapUnitId, [u8; 4], usize),
+    Manifest(Instant, ManifestKind, Bytes),
     Frame(SequencedMediaFrame),
 }
 
 impl Input {
+    // A file recording has no network arrival clock. Its reader supplies
+    // the same instant for all events, preserving the encoded media clock.
+    fn apply(self, accumulator: &mut LiveSessionAccumulator, recorded_at: Option<Instant>) -> bool {
+        match self {
+            Self::Tap(now, event) => accumulator.push_tap_event(recorded_at.unwrap_or(now), event),
+            Self::HttpBody(now, kind, raw) => return accumulator.push_http_body(now, kind, raw),
+            Self::HttpMedia(window) => {
+                accumulator.begin_http_media(window);
+                return false;
+            }
+            Self::HttpBox(now, id, kind, len) => accumulator.push_http_box(now, id, kind, len),
+            Self::Manifest(now, kind, raw) => {
+                accumulator.push_manifest(recorded_at.unwrap_or(now), kind, raw)
+            }
+            Self::Frame(frame) => accumulator.push_media_frame(frame),
+        }
+        true
+    }
+
     /// Bound both payload bytes and metadata (including fan-out and fragments).
     fn cost(&self) -> (usize, usize) {
         match self {
-            Self::HttpBody(_, _, raw) => (raw.len(), 1),
+            Self::HttpBody(_, _, raw) | Self::Manifest(_, _, raw) => (raw.len(), 1),
+            Self::HttpMedia(_) | Self::HttpBox(..) => (0, 1),
             Self::Frame(item) => {
                 match &item.frame {
                     MediaFrame::Video { payload, .. } => {
@@ -282,14 +306,14 @@ impl Inbox {
 /// snapshot publisher. It swaps the batch out before parsing, copying or running rules.
 struct Feed {
     inbox: Mutex<Inbox>,
-    flv: bool,
+    format: InputFormat,
     limits: CaptureLimits,
     stop: Notify,
     finished: Condvar,
 }
 
 impl Feed {
-    fn new(flv: bool, limits: CaptureLimits, bytes: usize) -> Self {
+    fn new(format: InputFormat, limits: CaptureLimits, bytes: usize) -> Self {
         Self {
             inbox: Mutex::new(Inbox {
                 pending: Vec::new(),
@@ -302,14 +326,26 @@ impl Feed {
                 full: false,
             }),
             limits,
-            flv,
+            format,
             stop: Notify::new(),
             finished: Condvar::new(),
         }
     }
 
     fn push(&self, input: Input) -> ClientUtilsResult<()> {
-        let (bytes, count) = input.cost();
+        // MP4 payloads are retained in their source boxes. Charge the frame
+        // and its sub-units for metadata, never charge the same bytes twice.
+        let (bytes, count) = match &input {
+            Input::Frame(item) if self.format == InputFormat::Mp4 => {
+                let extra = match &item.frame {
+                    MediaFrame::Video { payload, .. } => payload.units_cnt(),
+                    MediaFrame::VideoConfig { .. } => 3,
+                    _ => 1,
+                };
+                (0, 1 + extra)
+            }
+            _ => input.cost(),
+        };
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.full || inbox.status.is_terminal() {
             return Err(ClientUtilsError::SinkClosed);
@@ -323,9 +359,9 @@ impl Feed {
         }
         match &input {
             Input::Frame(_) => inbox.frames += 1,
-            Input::Tap(_, TapEvent::TransportUnit { .. }) => {
+            Input::HttpBox(..) | Input::Tap(_, TapEvent::TransportUnit { .. }) => {
                 inbox.packets += 1;
-                if self.flv {
+                if self.format == InputFormat::Flv {
                     inbox.frames += 1;
                 }
             }
@@ -371,7 +407,7 @@ impl WireTap for CaptureWriter {
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         // In a reconstructed FLV, the core's container index establishes exact
         // tag/frame links. Other clients need the separate correlation events.
-        if matches!(&event, TapEvent::Qos(qos) if self.0.flv || !matches!(qos, TapQosEvent::FrameLineage { .. }))
+        if matches!(&event, TapEvent::Qos(qos) if self.0.format == InputFormat::Flv || !matches!(qos, TapQosEvent::FrameLineage { .. }))
         {
             return;
         }
@@ -400,24 +436,17 @@ impl WireTap for FlvTagsOnly {
     }
 }
 
-/// For ISO BMFF HTTP transports (`HttpFmp4`, `Hls`, `Dash`), every binary box (`ftyp`, `moov`,
-/// `moof`, `mdat`, ...) is already captured once via `TapTransportKind::IsobmffBox`. Suppress
-/// duplicate raw `HTTP_BODY` chunks for 2xx binary media responses so `mdat` bytes are not
-/// triple-buffered against `CaptureLimits::max_bytes`, while still retaining text playlists /
-/// manifests (`.m3u8`, `.mpd`) and non-2xx error bodies.
+/// Retain each media byte once. Full captures share the original HTTP body,
+/// stripped captures retain complete demuxed boxes. A manifest is protocol
+/// signaling in either mode, regardless of URL spelling or HTTP content type.
 struct IsobmffHttpTap {
     inner: CaptureWriter,
-    last_req_is_manifest: bool,
-    retain_response_body: bool,
+    strip: bool,
 }
 
 impl IsobmffHttpTap {
-    fn new(inner: CaptureWriter) -> Self {
-        Self {
-            inner,
-            last_req_is_manifest: false,
-            retain_response_body: false,
-        }
+    fn new(inner: CaptureWriter, strip: bool) -> Self {
+        Self { inner, strip }
     }
 }
 
@@ -425,92 +454,44 @@ impl WireTap for IsobmffHttpTap {
     const ENABLED: bool = true;
     const HTTP_BODY: bool = true;
 
+    fn on_http_media(&mut self, window: Range<usize>) {
+        if !self.strip {
+            let _ = self.inner.0.push(Input::HttpMedia(window));
+        }
+    }
+
+    fn on_manifest(&mut self, now: Instant, kind: ManifestKind, raw: Bytes) {
+        let _ = self.inner.0.push(Input::Manifest(now, kind, raw));
+    }
+
     fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
-        if self.retain_response_body {
+        if !self.strip {
             self.inner.on_http_body(now, kind, raw);
         }
     }
 
     fn on_event(&mut self, now: Instant, event: TapEvent) {
-        if let TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
-            direction,
-            status_code,
-            ref raw_head,
-        }) = event
-        {
-            if direction == client_utils::tap::TapDir::Tx {
-                self.last_req_is_manifest = http_request_targets_manifest(raw_head);
-                self.retain_response_body = false;
-            } else {
-                self.retain_response_body = should_retain_isobmff_http_body(
-                    status_code,
-                    raw_head,
-                    self.last_req_is_manifest,
-                );
-                self.last_req_is_manifest = false;
+        match &event {
+            TapEvent::TransportUnit {
+                id,
+                kind: TapTransportKind::IsobmffBox { box_type },
+                payload,
+                ..
+            } => {
+                if !self.strip {
+                    let _ = self
+                        .inner
+                        .0
+                        .push(Input::HttpBox(now, *id, *box_type, payload.len()));
+                    return;
+                }
             }
+            TapEvent::Qos(TapQosEvent::FrameLineage { .. }) => {}
+            _ if self.strip => return,
+            _ => {}
         }
         self.inner.on_event(now, event);
     }
-}
-
-fn http_request_targets_manifest(raw_head: &[u8]) -> bool {
-    let Some(first_line) = raw_head.split(|&b| b == b'\n').next() else {
-        return false;
-    };
-    let Some(target) = std::str::from_utf8(first_line)
-        .ok()
-        .and_then(|l| l.split_ascii_whitespace().nth(1))
-    else {
-        return false;
-    };
-    let path = target
-        .split('?')
-        .next()
-        .unwrap_or(target)
-        .to_ascii_lowercase();
-    path.ends_with(".m3u8") || path.ends_with(".mpd")
-}
-
-fn should_retain_isobmff_http_body(
-    status_code: Option<u16>,
-    raw_head: &[u8],
-    req_is_manifest: bool,
-) -> bool {
-    if status_code.is_some_and(|s| !(200..300).contains(&s)) {
-        return true;
-    }
-    for raw_line in raw_head.split(|&b| b == b'\n').skip(1) {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line.is_empty() {
-            break;
-        }
-        let Some((name, val)) = std::str::from_utf8(line)
-            .ok()
-            .and_then(|l| l.split_once(':'))
-        else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("content-type") {
-            let ct = val.trim().to_ascii_lowercase();
-            if ct.contains("mpegurl")
-                || ct.contains("dash+xml")
-                || ct.contains("xml")
-                || ct.starts_with("text/")
-                || ct.contains("json")
-            {
-                return true;
-            }
-            if ct.starts_with("video/")
-                || ct.starts_with("audio/")
-                || ct.contains("mp4")
-                || ct.contains("iso.segment")
-            {
-                return false;
-            }
-        }
-    }
-    req_is_manifest
 }
 
 impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
@@ -537,7 +518,9 @@ impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
         self: std::pin::Pin<&mut Self>,
         item: SequencedMediaFrame,
     ) -> ClientUtilsResult<()> {
-        if self.0.flv {
+        if self.0.format == InputFormat::Flv
+            || (self.0.format == InputFormat::Mp4 && item.frame.is_metadata())
+        {
             return Ok(());
         }
         self.0.push(Input::Frame(item))
@@ -594,7 +577,7 @@ impl LiveCaptureHandle {
     ) -> LiveCaptureResult<Arc<Self>> {
         let url = url.into();
         let (protocol, format) = LiveProtocol::from_url(&url)?;
-        if options.strip_transport && protocol != LiveProtocol::HttpFlv {
+        if options.strip_transport && !protocol.supports_strip() {
             return Err(LiveCaptureError::StripTransportUnsupported);
         }
         let parsed_url =
@@ -604,11 +587,7 @@ impl LiveCaptureHandle {
         }
         let display_name = redact_url(&url);
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
-        let feed = Arc::new(Feed::new(
-            protocol == LiveProtocol::HttpFlv,
-            options.limits,
-            accumulator.stats().2,
-        ));
+        let feed = Arc::new(Feed::new(format, options.limits, accumulator.stats().2));
         let (control_tx, mut control_rx) = mpsc::channel(16);
         let handle = Arc::new(Self {
             display_name,
@@ -654,12 +633,18 @@ impl LiveCaptureHandle {
                             ..Default::default()
                         },
                     )
-                    .with_tap(IsobmffHttpTap::new(tap))
+                    .with_tap(IsobmffHttpTap::new(tap, options.strip_transport))
                     .pull(&parsed_url, &mut sink, Some(&mut control_rx))
                     .await
                     .map(|_| ())
                     .or_else(|e| match e {
                         HttpFmp4ClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::MissingMoov) => {
+                            Err(crate::errors::MISSING_INIT.to_owned())
+                        }
+                        HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::MissingMoof) => {
+                            Err(crate::errors::MISSING_FRAGMENT.to_owned())
+                        }
                         HttpFmp4ClientError::UnexpectedHttpStatus { status, .. }
                         | HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpStatus {
                             status,
@@ -674,7 +659,7 @@ impl LiveCaptureHandle {
                         session: SessionOptions::ordered(),
                         ..Default::default()
                     })
-                    .with_tap(IsobmffHttpTap::new(tap))
+                    .with_tap(IsobmffHttpTap::new(tap, options.strip_transport))
                     .pull(&parsed_url, &mut sink, Some(&mut control_rx))
                     .await
                     .map(|_| ())
@@ -694,7 +679,7 @@ impl LiveCaptureHandle {
                         session: SessionOptions::ordered(),
                         ..Default::default()
                     })
-                    .with_tap(IsobmffHttpTap::new(tap))
+                    .with_tap(IsobmffHttpTap::new(tap, options.strip_transport))
                     .pull(&parsed_url, &mut sink, Some(&mut control_rx))
                     .await
                     .map(|_| ())
@@ -792,15 +777,7 @@ impl LiveCaptureHandle {
         };
         let mut changed = false;
         for item in pending {
-            match item {
-                Input::Tap(now, event) => publisher.accumulator.push_tap_event(now, event),
-                Input::HttpBody(now, kind, raw) => {
-                    changed |= publisher.accumulator.push_http_body(now, kind, raw);
-                    continue;
-                }
-                Input::Frame(frame) => publisher.accumulator.push_media_frame(frame),
-            }
-            changed = true;
+            changed |= item.apply(&mut publisher.accumulator, None);
         }
         // A previous poll can have drained all pending fragments before the
         // terminal status arrives, including a stop or capture limit.
@@ -907,7 +884,7 @@ mod tests {
         assert_eq!(Input::Frame(config()).cost(), (raw.len(), 2));
         for (max_bytes, max_records) in [(raw.len() - 1, 2), (raw.len(), 1)] {
             let feed = Feed::new(
-                false,
+                InputFormat::Unknown,
                 CaptureLimits {
                     max_bytes,
                     max_records,
@@ -930,7 +907,7 @@ mod tests {
             max_bytes: 13,
             max_records: 0,
         };
-        let feed = Arc::new(Feed::new(true, limits, 13));
+        let feed = Arc::new(Feed::new(InputFormat::Flv, limits, 13));
         let mut writer = FlvTagsOnly(CaptureWriter(feed.clone()));
         let now = Instant::now();
         writer.on_event(
@@ -969,7 +946,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let feed = Arc::new(Feed::new(true, limits, 13));
+            let feed = Arc::new(Feed::new(InputFormat::Flv, limits, 13));
             let mut writer = CaptureWriter(feed.clone());
             let now = Instant::now();
             writer.on_http_body(
@@ -1026,24 +1003,33 @@ mod tests {
     fn from_url_detects_http_fmp4_hls_dash_and_httpflv() {
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/fmp4/v1/live/demo").unwrap(),
-            (LiveProtocol::HttpFmp4, InputFormat::Unknown)
+            (LiveProtocol::HttpFmp4, InputFormat::Mp4)
         );
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8").unwrap(),
-            (LiveProtocol::Hls, InputFormat::Unknown)
+            (LiveProtocol::Hls, InputFormat::Mp4)
         );
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd").unwrap(),
-            (LiveProtocol::Dash, InputFormat::Unknown)
+            (LiveProtocol::Dash, InputFormat::Mp4)
         );
         assert_eq!(
             LiveProtocol::from_url("http://127.0.0.1:8000/live_stream/v1/live/demo.flv").unwrap(),
             (LiveProtocol::HttpFlv, InputFormat::Flv)
         );
-        for ext in [".fmp4", ".cmfv", ".cmfa"] {
+        assert_eq!(
+            LiveProtocol::from_url("https://host/live_stream/v1/hls/main.flv").unwrap(),
+            (LiveProtocol::HttpFlv, InputFormat::Flv)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("https://host/dash/init.mp4?token=a.mpd").unwrap(),
+            (LiveProtocol::HttpFmp4, InputFormat::Mp4)
+        );
+        assert!(LiveProtocol::from_url("https://host/webrtc/v1/whep/live/s").is_err());
+        for ext in [".fmp4", ".cmfv", ".cmfa", ".cmf", ".cmfs"] {
             assert_eq!(
                 LiveProtocol::from_url(&format!("http://127.0.0.1:8000/live/demo{ext}")).unwrap(),
-                (LiveProtocol::HttpFmp4, InputFormat::Unknown)
+                (LiveProtocol::HttpFmp4, InputFormat::Mp4)
             );
         }
         assert_eq!(
@@ -1053,63 +1039,56 @@ mod tests {
     }
 
     #[test]
-    fn isobmff_http_tap_retains_manifest_bodies_but_skips_duplicate_binary_segment_bodies() {
-        let feed = Arc::new(Feed::new(false, CaptureLimits::default(), 0));
-        let mut tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()));
-        let now = Instant::now();
-
-        // 1. HLS `.m3u8` response body IS retained.
-        tap.on_event(
-            now,
-            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
-                direction: client_utils::tap::TapDir::Tx,
-                status_code: None,
-                raw_head: Bytes::from_static(b"GET /hls/index.m3u8 HTTP/1.1\r\n\r\n"),
-            }),
-        );
-        tap.on_event(
-            now,
-            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
-                direction: client_utils::tap::TapDir::Rx,
-                status_code: Some(200),
-                raw_head: Bytes::from_static(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n\r\n",
-                ),
-            }),
-        );
-        tap.on_http_body(
-            now,
-            HttpBodyKind::Body,
-            Bytes::from_static(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n"),
-        );
-        let bytes_after_playlist = feed.inbox.lock().unwrap().bytes;
-
-        // 2. Binary `video/mp4` segment `HTTP_BODY` is NOT duplicated into `Feed` (only its `HttpRawHead` + `IsobmffBox` count!).
-        let req_seg = Bytes::from_static(b"GET /hls/seg_1.m4s HTTP/1.1\r\n\r\n");
-        let resp_seg = Bytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n");
-        tap.on_event(
-            now,
-            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
-                direction: client_utils::tap::TapDir::Tx,
-                status_code: None,
-                raw_head: req_seg.clone(),
-            }),
-        );
-        tap.on_event(
-            now,
-            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
-                direction: client_utils::tap::TapDir::Rx,
-                status_code: Some(200),
-                raw_head: resp_seg.clone(),
-            }),
-        );
-        tap.on_http_body(now, HttpBodyKind::Body, Bytes::from(vec![0xAB; 4096]));
-
-        let bytes_after_seg_body = feed.inbox.lock().unwrap().bytes;
-        assert_eq!(
-            bytes_after_seg_body,
-            bytes_after_playlist + req_seg.len() + resp_seg.len(),
-            "binary segment HTTP_BODY must not consume duplicate Feed byte budget"
-        );
+    fn mp4_capture_charges_media_once_and_preserves_protocol_signaling() {
+        for strip in [false, true] {
+            let feed = Arc::new(Feed::new(InputFormat::Mp4, CaptureLimits::default(), 0));
+            let mut tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), strip);
+            let now = Instant::now();
+            let playlist = Bytes::from_static(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+            tap.on_http_body(now, HttpBodyKind::Body, playlist.clone());
+            tap.on_manifest(now, ManifestKind::HlsPlaylist, playlist.clone());
+            let payload = Bytes::from(vec![0xAB; 4096]);
+            tap.on_http_media(0..usize::MAX);
+            tap.on_http_body(now, HttpBodyKind::Body, payload.clone());
+            tap.on_event(
+                now,
+                TapEvent::TransportUnit {
+                    id: TapUnitId(0),
+                    kind: TapTransportKind::IsobmffBox { box_type: *b"mdat" },
+                    direction: client_utils::tap::TapDir::Rx,
+                    payload,
+                },
+            );
+            let inbox = feed.inbox.lock().unwrap();
+            assert_eq!(inbox.packets, 1);
+            assert_eq!(
+                inbox.bytes,
+                4096 + if strip {
+                    playlist.len()
+                } else {
+                    playlist.len() * 2
+                }
+            );
+            assert!(
+                inbox
+                    .pending
+                    .iter()
+                    .any(|i| matches!(i, Input::Manifest(..)))
+            );
+            assert_eq!(
+                inbox
+                    .pending
+                    .iter()
+                    .any(|i| matches!(i, Input::HttpBody(..))),
+                !strip
+            );
+            assert_eq!(
+                inbox
+                    .pending
+                    .iter()
+                    .any(|i| matches!(i, Input::HttpBox(..))),
+                !strip
+            );
+        }
     }
 }

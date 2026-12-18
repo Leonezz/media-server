@@ -1,6 +1,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use codec_common::audio::AudioPresentation;
+use media_core::sample::SampleClock;
 use mp4_formats::boxes::{CttsEntries, EditListEntry, TrackBox};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
@@ -10,6 +11,7 @@ use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 pub struct IndexedSample {
     pub file_offset: u64,
     pub size: u32,
+    pub clock: SampleClock,
     pub dts_ns: i128,
     pub pts_ns: i128,
     pub duration_ns: u64,
@@ -73,6 +75,39 @@ pub fn expand_track_samples(
         }
     }
 
+    // Uniform stsz can describe billions of samples using only eight bytes.
+    // Check the expanded allocation and timing coverage before reserving it.
+    if sample_count > (512 * 1024 * 1024) / size_of::<IndexedSample>() {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {track_id} sample index exceeds 512 MiB"
+        )));
+    }
+    let verify_count = |table: &str, count: u64| {
+        if count == sample_count as u64 {
+            Ok(())
+        } else {
+            Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {track_id} {table} covers {count} samples, expected {sample_count}"
+            )))
+        }
+    };
+    verify_count(
+        "stts",
+        stbl.stts
+            .entries
+            .iter()
+            .map(|e| u64::from(e.sample_count))
+            .sum(),
+    )?;
+    if let Some(ctts) = &stbl.ctts {
+        verify_count(
+            "ctts",
+            match &ctts.entries {
+                CttsEntries::V0(entries) => entries.iter().map(|e| u64::from(e.sample_count)).sum(),
+                CttsEntries::V1(entries) => entries.iter().map(|e| u64::from(e.sample_count)).sum(),
+            },
+        )?;
+    }
     let mut samples = Vec::with_capacity(sample_count);
     let mut sample_idx = 0usize;
     let mut stsc_idx = 0usize;
@@ -113,6 +148,12 @@ pub fn expand_track_samples(
             samples.push(IndexedSample {
                 file_offset: cursor_offset,
                 size,
+                clock: SampleClock {
+                    timescale: track.mdia.mdhd.timescale,
+                    dts: 0,
+                    composition_offset: 0,
+                    duration: 0,
+                },
                 dts_ns: 0,
                 pts_ns: 0,
                 duration_ns: 0,
@@ -134,49 +175,40 @@ pub fn expand_track_samples(
 
     // 2. Compute raw DTS + sample duration from stts.
     let timescale = track.mdia.mdhd.timescale;
-    let mut dts_ticks: i128 = 0;
+    let mut dts_ticks: u64 = 0;
     let mut idx = 0usize;
     for entry in &stbl.stts.entries {
         for _ in 0..entry.sample_count {
-            if idx >= sample_count {
-                break;
-            }
-            let dts_ns = ticks_to_ns(dts_ticks, timescale);
+            samples[idx].clock.dts = dts_ticks;
+            samples[idx].clock.duration = entry.sample_delta;
+            let dts_ns = ticks_to_ns(i128::from(dts_ticks), timescale);
             let dur_ns = u_ticks_to_ns(u64::from(entry.sample_delta), timescale);
             samples[idx].dts_ns = dts_ns;
             samples[idx].pts_ns = dts_ns;
             samples[idx].duration_ns = dur_ns;
-            dts_ticks += i128::from(entry.sample_delta);
+            dts_ticks += u64::from(entry.sample_delta);
             idx += 1;
         }
     }
 
-    // 3. Apply CompositionOffsetBox (ctts v0 unsigned or v1 signed negative offset).
+    // Add the signed offset in track ticks and round once, just like trun.
     if let Some(ctts) = &stbl.ctts {
-        let mut idx = 0usize;
+        let mut it = samples.iter_mut();
+        let mut run = |count: u32, offset: i64| {
+            for sample in it.by_ref().take(count as usize) {
+                sample.clock.composition_offset = offset;
+                sample.pts_ns = ticks_to_ns(sample.clock.pts(), timescale);
+            }
+        };
         match &ctts.entries {
             CttsEntries::V0(entries) => {
                 for entry in entries {
-                    let off_ns = ticks_to_ns(i128::from(entry.sample_offset), timescale);
-                    for _ in 0..entry.sample_count {
-                        if idx >= sample_count {
-                            break;
-                        }
-                        samples[idx].pts_ns = samples[idx].dts_ns + off_ns;
-                        idx += 1;
-                    }
+                    run(entry.sample_count, i64::from(entry.sample_offset));
                 }
             }
             CttsEntries::V1(entries) => {
                 for entry in entries {
-                    let off_ns = ticks_to_ns(i128::from(entry.sample_offset), timescale);
-                    for _ in 0..entry.sample_count {
-                        if idx >= sample_count {
-                            break;
-                        }
-                        samples[idx].pts_ns = samples[idx].dts_ns + off_ns;
-                        idx += 1;
-                    }
+                    run(entry.sample_count, i64::from(entry.sample_offset));
                 }
             }
         }

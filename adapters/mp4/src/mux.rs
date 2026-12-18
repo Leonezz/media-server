@@ -5,7 +5,7 @@ mod timing;
 mod tracks;
 
 pub use boxes::encode_styp_box;
-pub use file::Mp4Muxer;
+pub use file::{Mp4Muxer, RemuxSample};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 

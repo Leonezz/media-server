@@ -219,9 +219,23 @@ impl SessionState {
     fn refresh_snapshot_selection(&mut self, previous: &AnalysisSession) -> Vec<AppEffect> {
         let current = &self.session;
         let selection = &self.selection;
-        // A chunk may be published before its last FLV tag is complete. Attach
+        // A chunk may be published before its last tag or box is complete. Attach
         // just the new spans, preserving mounted fields, the byte cursor and folds.
         if let EntityAnchor::Transport(id) = selection.anchor {
+            // A box can arrive before delivery associates its samples. Its
+            // byte coordinates stay stable but the opened tree needs new rows.
+            if current.format == analyzer_core::InputFormat::Mp4
+                && !current.extends_revision(previous.revision)
+                && let Some(packet) = self.inspected_packet()
+                && previous.packet(packet) != current.packet(packet)
+            {
+                let field = self.current_position().field;
+                self.refresh_inspect_view();
+                if let Some(field) = field {
+                    self.restore_field(&field);
+                }
+                return Vec::new();
+            }
             if current.transport_packet_range(id) != previous.transport_packet_range(id)
                 && let Some(view) = self
                     .packet_branch
@@ -271,15 +285,20 @@ impl SessionState {
             if selection.anchor == EntityAnchor::ContainerHeader
                 || matches!(self.stage_data, StageDataKind::Audio { .. })
             {
-                self.stage_data = project_stage_data(current, selection.anchor);
+                self.stage_data = project_stage_data(current, selection.stage_anchor());
             }
             return Vec::new();
         }
 
-        let mut updated =
-            SelectionState::resolve(current, selection.anchor, selection.preferred_role);
+        let mut updated = SelectionState::resolve_for(
+            current,
+            selection.anchor,
+            selection.preferred_role,
+            selection.selected_frame,
+        );
         updated.restore_layer(selection);
         let keep_inspector = !header_changed
+            && !(packet_changed && current.format == analyzer_core::InputFormat::Mp4)
             && updated
                 .inspect_root()
                 .zip(self.inspect_view.as_ref())
@@ -290,24 +309,16 @@ impl SessionState {
             updated.selected_node_id = selection.selected_node_id;
             updated.selected_byte_offset = selection.selected_byte_offset;
         }
-        self.stage_data = project_stage_data(current, selection.anchor);
-        let previous_node = selection.selected_node_id;
+        self.stage_data = project_stage_data(current, updated.stage_anchor());
+        let pin = (!keep_inspector)
+            .then(|| self.current_position().field)
+            .flatten();
         self.selection = updated;
         self.filter.update_cursor(self.selection.selected_frame);
         if !keep_inspector {
-            // The reconstructed FLV header gains audio/video flags as tracks arrive.
-            // Keep a field pin by path when its underlying bytes have changed.
-            let pin = self
-                .inspect_view
-                .as_ref()
-                .and_then(|view| previous_node.map(|id| (view.target, view.tree.node_path(id))));
             self.refresh_inspect_view();
-            if let Some((target, path)) = pin
-                && let Some(view) = &self.inspect_view
-                && target == view.target
-                && let Some(node) = view.tree.find_by_path(&path)
-            {
-                self.selection.selected_node_id = Some(node.id);
+            if let Some(field) = pin {
+                self.restore_field(&field);
             }
         }
         if frame_changed
@@ -452,7 +463,10 @@ mod tests {
                 chunk_number: None,
                 bytes: live.source.slice_bytes(media.clone()).unwrap(),
                 data_range: 0..media.len(),
-                media_range: Some(media),
+                media: Some(analyzer_core::HttpMediaMapping {
+                    wire_start: 0,
+                    source: media,
+                }),
             }),
         });
         live.push(FrameKind::Script, 0, None, 0);
@@ -463,7 +477,7 @@ mod tests {
         assert!(!tab.visible_syntax_nodes().contains(&packet));
         tab.toggle_path_collapsed(view.target, "body".into());
         assert!(tab.visible_syntax_nodes().contains(&packet));
-        assert!(tab.expand_transport_packet(packet));
+        assert!(tab.expand_syntax_node(packet));
         let view = tab.inspect_view.clone().unwrap();
         let text = view
             .tree

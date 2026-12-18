@@ -527,7 +527,11 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
         .map(|offset| offset + 2)
         .unwrap_or(bytes.len() / 2);
     let mut next_chunk = 1;
-    let mut push = |kind, summary: String, bytes, data_range, media_range| {
+    let mut push = |kind,
+                    summary: String,
+                    bytes,
+                    data_range: std::ops::Range<usize>,
+                    media_range: Option<std::ops::Range<usize>>| {
         let chunk_number = (kind == HttpPartKind::Chunk).then(|| {
             let i = next_chunk;
             next_chunk += 1;
@@ -552,8 +556,11 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
                 kind,
                 chunk_number,
                 bytes,
+                media: media_range.map(|source| crate::HttpMediaMapping {
+                    wire_start: data_range.end - source.len(),
+                    source,
+                }),
                 data_range,
-                media_range,
             }),
         });
     };

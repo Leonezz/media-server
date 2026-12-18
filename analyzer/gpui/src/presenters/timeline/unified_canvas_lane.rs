@@ -164,8 +164,12 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 let is_selected = ctx.selected_idx == Some(i)
                     || (dim == TimelineDimension::Packets
                         && tab.inspected_packet().is_none()
-                        && item.frame_id.is_some()
-                        && item.frame_id == tab.inspected_frame());
+                        && tab
+                            .inspected_frame()
+                            .and_then(|id| tab.session.frame(id))
+                            .is_some_and(|f| {
+                                item.packet_id.is_some_and(|p| f.packet_ids.contains(&p))
+                            }));
                 let in_mark =
                     mark_range.is_some_and(|range| in_marked_range(&tab.session, item, range));
 

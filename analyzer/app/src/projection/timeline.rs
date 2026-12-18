@@ -236,6 +236,8 @@ impl TimelineModel {
                     | InspectTarget::Av1SequenceHeader
                     | InspectTarget::IvfHeader
                     | InspectTarget::OpusHead
+                    | InspectTarget::OpusSpecificBox
+                    | InspectTarget::VpCodecConfig
                     | InspectTarget::AacAudioSpecificConfig => TimelineItemCategory::Config,
                     InspectTarget::AacAdtsFrame | InspectTarget::OpusPacket => {
                         TimelineItemCategory::Audio
@@ -251,6 +253,7 @@ impl TimelineModel {
                     InspectTarget::H264Nalu
                     | InspectTarget::AnnexB
                     | InspectTarget::IvfFrame
+                    | InspectTarget::Mp4Sample
                     | InspectTarget::HevcNalu
                     | InspectTarget::Av1Obu
                     | InspectTarget::Vp8Frame

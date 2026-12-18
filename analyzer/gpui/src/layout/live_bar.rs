@@ -1,5 +1,4 @@
 use analyzer_app::{AppCommand, LiveState, SessionId, TransportView};
-use analyzer_core::SessionOrigin;
 use analyzer_live::{CaptureUsage, LiveProtocol, LiveStatus, redact_url};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement, ParentElement,
@@ -47,20 +46,18 @@ fn connect_command(raw: &str, strip_transport: bool) -> Option<AppCommand> {
     let protocol = stream_protocol(raw)?;
     Some(AppCommand::StartLiveCapture {
         url: raw.trim().to_owned(),
-        strip_transport: strip_transport && protocol == LiveProtocol::HttpFlv,
+        strip_transport: strip_transport && protocol.supports_strip(),
     })
 }
 
 // The live handle is released after the final snapshot. The session still knows
 // whether it kept HTTP records, even when they are currently hidden.
 fn capture_transport_view(
-    origin: SessionOrigin,
+    supports_http: bool,
     has_records: bool,
     view: TransportView,
 ) -> Option<TransportView> {
-    (origin == SessionOrigin::ReconstructedFlv
-        && (has_records || view == TransportView::NotCaptured))
-        .then_some(view)
+    (supports_http && (has_records || view == TransportView::NotCaptured)).then_some(view)
 }
 
 fn capacity(bytes: usize) -> String {
@@ -105,6 +102,15 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
 // Never put free-form protocol errors (which may quote a signed URL or server
 // response) in a label or tooltip.
 fn failure_reason(error: &str) -> String {
+    match error {
+        analyzer_live::errors::MISSING_INIT => {
+            return "缺少 moov，请打开 HLS/DASH 清单或同时选择本地初始化段与媒体分片".into();
+        }
+        analyzer_live::errors::MISSING_FRAGMENT => {
+            return "缺少 moof，请在本地打开普通 MP4 或使用 fMP4 流".into();
+        }
+        _ => {}
+    }
     for prefix in [
         "HTTP-FLV request returned HTTP ",
         "HTTP-fMP4 request returned HTTP ",
@@ -321,8 +327,8 @@ impl LiveBar {
             }
             InputEvent::Change => {
                 if self.strip_transport
-                    && stream_protocol(&self.url_input.read(cx).value())
-                        != Some(LiveProtocol::HttpFlv)
+                    && !stream_protocol(&self.url_input.read(cx).value())
+                        .is_some_and(LiveProtocol::supports_strip)
                 {
                     self.strip_transport = false;
                 }
@@ -366,9 +372,9 @@ impl LiveBar {
         let protocol = stream_protocol(&url);
         let enabled = protocol.is_some() && !pending;
         let invalid = !url.trim().is_empty() && protocol.is_none();
-        let http = protocol == Some(LiveProtocol::HttpFlv);
+        let http = protocol.is_some_and(LiveProtocol::supports_strip);
         let warning = if self.strip_transport && http {
-            "仅保留 FLV。采集后无法恢复 HTTP 请求、响应、分块和尾部字段。"
+            "保留媒体和播放清单。采集后无法恢复 HTTP 请求、响应、分块和尾部字段。"
         } else if http {
             "保留完整 HTTP 字节。查看时可随时隐藏传输层。"
         } else if invalid {
@@ -491,7 +497,7 @@ impl LiveBar {
         let connected = running && !matches!(status, LiveStatus::Connecting);
         let keyframe = matches!(protocol, Some(LiveProtocol::Rtsp | LiveProtocol::Moq));
         let transport = capture_transport_view(
-            tab.session.origin,
+            tab.session.supports_http_mapping(),
             !tab.session.transport.is_empty(),
             tab.transport_view,
         );
@@ -672,7 +678,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_capture_is_opt_in_and_only_applies_to_http_flv() {
+    fn strip_capture_is_opt_in_for_http_media_protocols() {
         for scheme in [
             "http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "moq", "moqt",
         ] {
@@ -713,7 +719,7 @@ mod tests {
                 connect_command(url, true),
                 Some(AppCommand::StartLiveCapture {
                     url: url.to_owned(),
-                    strip_transport: false,
+                    strip_transport: expected != LiveProtocol::Moq,
                 })
             );
         }
@@ -721,21 +727,16 @@ mod tests {
 
     #[test]
     fn strip_view_distinguishes_hidden_records_from_an_omitted_capture() {
-        use SessionOrigin::{LiveTransport, ReconstructedFlv, Recording};
         use TransportView::{Full, MediaOnly, NotCaptured};
 
-        assert_eq!(capture_transport_view(ReconstructedFlv, false, Full), None);
+        assert_eq!(capture_transport_view(true, false, Full), None);
         assert_eq!(
-            capture_transport_view(ReconstructedFlv, false, NotCaptured),
+            capture_transport_view(true, false, NotCaptured),
             Some(NotCaptured)
         );
         for view in [Full, MediaOnly] {
-            assert_eq!(
-                capture_transport_view(ReconstructedFlv, true, view),
-                Some(view)
-            );
-            assert_eq!(capture_transport_view(LiveTransport, true, view), None);
-            assert_eq!(capture_transport_view(Recording, true, view), None);
+            assert_eq!(capture_transport_view(true, true, view), Some(view));
+            assert_eq!(capture_transport_view(false, true, view), None);
         }
     }
 
@@ -747,6 +748,8 @@ mod tests {
         for invalid in ["", "not a URL", "ftp://example.org/private", "rtsp:///path"] {
             assert!(stream_protocol(invalid).is_none());
         }
+        assert!(failure_reason(analyzer_live::errors::MISSING_INIT).contains("moov"));
+        assert!(failure_reason(analyzer_live::errors::MISSING_FRAGMENT).contains("moof"));
         let error = failure_reason(&format!("Connection refused for {url}"));
         assert_eq!(error, "服务器拒绝连接");
         assert_eq!(

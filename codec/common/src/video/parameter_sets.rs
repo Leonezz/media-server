@@ -3,15 +3,16 @@
 //! resolve, and an explicit parsed parameter must match its own ID in the record.
 use std::collections::HashMap;
 
-use codec_h264::errors::H264CodecError;
+use codec_h264::{errors::H264CodecError, slice::AvcParameterSets};
 use codec_hevc::{
     nalu::{HevcNalUnit, HevcNaluType},
     params::{HevcPps, HevcSps, HevcVps},
+    slice::HevcParameterSets,
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode};
 
-use super::{H264VideoConfig, HevcVideoConfig, VideoConfig};
+use super::{H264VideoConfig, HevcVideoConfig, VideoConfig, VideoFrameUnit};
 use crate::errors::{CodecCommonError::InvalidParameterSets, CodecCommonResult};
 
 impl VideoConfig {
@@ -202,5 +203,105 @@ impl HevcVideoConfig {
             return Err(InvalidParameterSets("unknown HEVC parameter set reference"));
         }
         Ok(())
+    }
+}
+
+/// Per-description decoder state for streams that permit parameter NALs in
+/// samples. A later parameter set cannot retroactively change the first slice.
+#[derive(Clone)]
+pub struct InbandParameterSets {
+    sets: Sets,
+    pending: bool,
+}
+
+#[derive(Clone)]
+enum Sets {
+    Avc(AvcParameterSets),
+    Hevc(HevcParameterSets),
+}
+
+impl InbandParameterSets {
+    pub fn from_config(config: &VideoConfig) -> Option<Self> {
+        let sets = match config {
+            VideoConfig::H264(c) => Sets::Avc(AvcParameterSets::from_avcc(
+                c.avc_decoder_configuration_record.as_ref()?,
+            )),
+            VideoConfig::Hevc(c) => Sets::Hevc(HevcParameterSets::from_hvcc(c.hvcc.as_ref()?)),
+            _ => return None,
+        };
+        Some(Self {
+            sets,
+            pending: false,
+        })
+    }
+
+    /// Only complete dependency chains become decoder records. A new SPS
+    /// can arrive in an earlier access unit than its matching PPS.
+    pub fn observe(
+        &mut self,
+        base: &VideoConfig,
+        unit: &VideoFrameUnit,
+    ) -> CodecCommonResult<Option<VideoConfig>> {
+        let mut changed = std::mem::take(&mut self.pending);
+        let next = match (&mut self.sets, base, unit) {
+            (Sets::Avc(sets), VideoConfig::H264(c), VideoFrameUnit::H264 { nal_units }) => {
+                let (prefix, tail) = nal_units.split_at(
+                    nal_units
+                        .iter()
+                        .position(|n| n.header.nal_unit_type.is_vcl())
+                        .unwrap_or(nal_units.len()),
+                );
+                for n in prefix {
+                    changed |= sets.observe(n);
+                }
+                let next = if changed {
+                    let record = c
+                        .avc_decoder_configuration_record
+                        .as_ref()
+                        .ok_or(InvalidParameterSets("missing avcC"))?;
+                    sets.decoder_record(record)?.map(VideoConfig::from)
+                } else {
+                    None
+                };
+                for n in tail {
+                    if matches!(
+                        n.header.nal_unit_type,
+                        codec_h264::nalu_type::NALUType::SPS | codec_h264::nalu_type::NALUType::PPS
+                    ) {
+                        self.pending |= sets.observe(n);
+                    }
+                }
+                next
+            }
+            (Sets::Hevc(sets), VideoConfig::Hevc(c), VideoFrameUnit::Hevc { nal_units }) => {
+                let (prefix, tail) = nal_units.split_at(
+                    nal_units
+                        .iter()
+                        .position(|n| n.header.nal_unit_type.is_vcl())
+                        .unwrap_or(nal_units.len()),
+                );
+                for n in prefix {
+                    changed |= sets.observe(n);
+                }
+                let next = if changed {
+                    let record = c
+                        .hvcc
+                        .as_ref()
+                        .ok_or(InvalidParameterSets("missing hvcC"))?;
+                    sets.decoder_record(record)?.map(VideoConfig::from)
+                } else {
+                    None
+                };
+                for n in tail {
+                    self.pending |= sets.observe(n);
+                }
+                next
+            }
+            _ => return Err(InvalidParameterSets("parameter set codec mismatch")),
+        };
+        if let Some(config) = &next {
+            config.validate_parameter_sets()?;
+        }
+        Ok(next)
     }
 }

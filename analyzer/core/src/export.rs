@@ -1,3 +1,4 @@
+mod mp4;
 mod plan;
 pub(crate) use plan::ExportIndex;
 pub use plan::ExportPlan;
@@ -18,6 +19,7 @@ use crate::{
 pub enum ExportCapability {
     Original,
     ReconstructedFlv,
+    RemuxMp4,
     Unavailable,
 }
 
@@ -30,6 +32,7 @@ impl AnalysisSession {
                 Original
             }
             (SessionOrigin::ReconstructedFlv, Flv) => ReconstructedFlv,
+            (_, Mp4) if self.container_configs.mp4.has_samples() => RemuxMp4,
             _ => Unavailable,
         }
     }
@@ -45,9 +48,9 @@ pub struct ExportRange {
 /// Materialize a clip in memory. File destinations use write_sample instead.
 pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> AnalyzerResult<Bytes> {
     let plan = session.export_plan(range)?;
-    let mut out = Vec::with_capacity(plan.total_bytes);
+    let mut out = std::io::Cursor::new(Vec::with_capacity(plan.total_bytes));
     emit(session, &plan, &mut out)?;
-    Ok(out.into())
+    Ok(out.into_inner().into())
 }
 
 pub fn write_sample(
@@ -57,20 +60,25 @@ pub fn write_sample(
     inputs: &[std::path::PathBuf],
 ) -> AnalyzerResult<usize> {
     let plan = session.export_plan(range)?;
-    write_atomic(path, inputs, |output| {
-        let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
-        emit(session, &plan, &mut buffered)?;
-        buffered.flush()?;
-        Ok(())
-    })?;
-    Ok(plan.total_bytes)
+    let mut written = 0;
+    write_atomic(
+        path,
+        inputs.iter().chain(session.source.input_files()),
+        |output| {
+            let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
+            written = emit(session, &plan, &mut buffered)?;
+            buffered.flush()?;
+            Ok(())
+        },
+    )?;
+    Ok(written)
 }
 
 fn emit(
     session: &AnalysisSession,
     plan: &ExportPlan,
-    output: &mut impl std::io::Write,
-) -> AnalyzerResult<()> {
+    output: &mut (impl std::io::Write + std::io::Seek),
+) -> AnalyzerResult<usize> {
     let source = &session.source;
     let start = plan.output.start_frame;
     let end = plan.output.end_frame;
@@ -80,6 +88,7 @@ fn emit(
         Ok(())
     };
     match &plan.layout {
+        Layout::Mp4 => return mp4::emit(session, plan.output, output),
         Layout::Flv { header, configs } => {
             output.write_all(&source.slice_bytes(0..*header)?)?;
             output.write_all(&[0; 4])?;
@@ -131,7 +140,7 @@ fn emit(
             }
         }
     }
-    Ok(())
+    Ok(plan.total_bytes)
 }
 
 #[derive(Serialize)]
@@ -215,9 +224,9 @@ pub fn write_export(
     write_atomic(path, inputs, |output| Ok(output.write_all(data)?))
 }
 
-fn write_atomic(
+fn write_atomic<'a>(
     path: &std::path::Path,
-    inputs: &[std::path::PathBuf],
+    inputs: impl IntoIterator<Item = &'a std::path::PathBuf>,
     write: impl FnOnce(&mut std::fs::File) -> AnalyzerResult<()>,
 ) -> AnalyzerResult<()> {
     use std::io;

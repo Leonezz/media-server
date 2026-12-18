@@ -42,6 +42,7 @@ pub enum SignalingDirection {
     ClientToServer,
     ServerToClient,
     LocalMeta,
+    LocalFile,
     NetworkPacket,
 }
 
@@ -51,6 +52,7 @@ impl SignalingDirection {
             Self::ClientToServer => "客户端 → 服务端",
             Self::ServerToClient => "服务端 → 客户端",
             Self::LocalMeta => "容器元数据",
+            Self::LocalFile => "本地文件",
             Self::NetworkPacket => "网络控制",
         }
     }
@@ -248,6 +250,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                     SignalingDirection::ServerToClient
                 }
                 "STREAM" => SignalingDirection::LocalMeta,
+                "FILE" => SignalingDirection::LocalFile,
                 _ => SignalingDirection::NetworkPacket,
             };
             let (source, preview) = if let Some(text) = sig.redacted_transcript() {
@@ -261,14 +264,16 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                     sig.raw_text.clone().map(|t| ("事件摘要", t)),
                 )
             } else {
-                let label = if dir == SignalingDirection::LocalMeta {
-                    "已解析的元数据"
-                } else {
-                    "报文原文"
+                let label = match dir {
+                    SignalingDirection::LocalMeta => "已解析的元数据",
+                    SignalingDirection::LocalFile => "清单原文",
+                    _ => "报文原文",
                 };
                 (
                     format!("{} B · 源字节", sig.byte_range.len()),
-                    sig.raw_text.clone().map(|t| (label, t)),
+                    session
+                        .signaling_text(sig_id)
+                        .map(|t| (label, t.to_owned())),
                 )
             };
             StageDataKind::Signaling {
@@ -282,9 +287,16 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                             key: "协议".to_owned(),
                             value: sig.protocol.clone(),
                         },
-                        SummaryRow {
-                            key: "方向".to_owned(),
-                            value: sig.direction.clone(),
+                        if dir == SignalingDirection::LocalFile {
+                            SummaryRow {
+                                key: "来源".to_owned(),
+                                value: dir.badge().to_owned(),
+                            }
+                        } else {
+                            SummaryRow {
+                                key: "方向".to_owned(),
+                                value: sig.direction.clone(),
+                            }
                         },
                         SummaryRow {
                             key: "时间戳".to_owned(),
@@ -832,10 +844,8 @@ fn frame_clocks(session: &AnalysisSession, frame: FrameId) -> String {
         return "无媒体时间戳".into();
     };
     let pts = super::format_micros(time.micros());
-    if session.format == analyzer_core::InputFormat::Flv
-        && let Some(record) = session.frame(frame)
-    {
-        format!("DTS {} ms · PTS {pts}", record.dts_ms)
+    if let Some(dts) = session.decode_time_us(frame) {
+        format!("DTS {} · PTS {pts}", super::format_micros(dts))
     } else {
         format!("PTS {pts}")
     }
@@ -865,7 +875,8 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 u32::try_from((session.frame_byte_len(frame.id) as u64).saturating_mul(8000) / d)
                     .ok()
             });
-            let nearest = (session.format == analyzer_core::InputFormat::Flv)
+            let nearest = session
+                .has_decode_clock()
                 .then(|| nearest_video_pts(session, frame.pts_ms))
                 .flatten();
             let av_offset_ms = nearest.map(|(_, v_pts)| frame.pts_ms.saturating_sub(v_pts));
@@ -1012,6 +1023,8 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
         | InspectTarget::Av1Config
         | InspectTarget::Av1SequenceHeader
         | InspectTarget::OpusHead
+        | InspectTarget::OpusSpecificBox
+        | InspectTarget::VpCodecConfig
         | InspectTarget::IvfHeader
         | InspectTarget::AacAudioSpecificConfig => StageDataKind::Config {
             title: sub.label.clone(),

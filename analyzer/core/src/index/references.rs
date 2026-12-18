@@ -226,7 +226,8 @@ impl ReferenceIndex {
                     // A publisher can repeat its sequence header between pictures.
                     // The tracker checks the SPS in use at the next slice and
                     // applies IDR/IRAP semantics there, including open-GOP CRA.
-                    let config = parameters.map(|p| p.at(unit.byte_range.start));
+                    let config =
+                        parameters.map(|p| p.at_frame(unit.frame_id, unit.byte_range.start));
                     if !matches!(
                         (self.tracks.get(&track), config),
                         (Some(Tracker::Avc(..)), Some(VideoParameters::Avc(_)))
@@ -316,7 +317,7 @@ impl Tracker {
         }
         let data = units.iter().map(|unit| {
             let params = parameters.map_or(&VideoParameters::Missing, |timeline| {
-                timeline.at(unit.byte_range.start)
+                timeline.at_frame(unit.frame_id, unit.byte_range.start)
             });
             (params, source.slice_bytes(unit.byte_range.clone()))
         });

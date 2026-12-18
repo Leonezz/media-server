@@ -266,6 +266,16 @@ impl LineageStack {
 impl AnalysisSession {
     /// Resolve any [`EntityAnchor`] into a full outer-to-inner [`LineageStack`] with 1:N siblings.
     pub fn resolve_lineage(&self, anchor: EntityAnchor) -> LineageStack {
+        self.resolve_lineage_for(anchor, None)
+    }
+
+    /// A container packet can carry multiple samples on different tracks.
+    /// Only accept a frame hint that is actually linked to this packet.
+    pub fn resolve_lineage_for(
+        &self,
+        anchor: EntityAnchor,
+        frame: Option<FrameId>,
+    ) -> LineageStack {
         match anchor {
             EntityAnchor::ContainerHeader => self.resolve_container_header_lineage(),
             EntityAnchor::TrackTime { .. } => LineageStack::default(),
@@ -338,7 +348,10 @@ impl AnalysisSession {
                 let Some(pkt) = self.packet(pkt_id) else {
                     return LineageStack::default();
                 };
-                if let Some(fid) = pkt.frame_id {
+                if let Some(fid) = frame
+                    .filter(|&f| pkt.all_frame_ids().any(|id| id == f))
+                    .or(pkt.frame_id)
+                {
                     let mut stack = self.resolve_frame_lineage(fid);
                     for (slot_idx, slot) in stack.slots.iter_mut().enumerate() {
                         if let Some(sib_idx) = slot
@@ -353,11 +366,11 @@ impl AnalysisSession {
                         }
                     }
                     // Prepend standalone packet slot if frame didn't include packets
-                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone());
+                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone(), Some(fid));
                     stack.slots.insert(
                         0,
                         LineageSlot {
-                            role: LayerRole::Transport,
+                            role: pkt_node.role,
                             active_idx: 0,
                             siblings: vec![pkt_node],
                         },
@@ -365,10 +378,10 @@ impl AnalysisSession {
                     stack.active_slot = 0;
                     stack
                 } else {
-                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone());
+                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone(), None);
                     LineageStack {
                         slots: vec![LineageSlot {
-                            role: LayerRole::Transport,
+                            role: pkt_node.role,
                             active_idx: 0,
                             siblings: vec![pkt_node],
                         }],
@@ -586,7 +599,7 @@ impl AnalysisSession {
                     .packets_of(frame_id)
                     .into_iter()
                     .map(|p| {
-                        let mut node = make_packet_node(p, outer.clone());
+                        let mut node = make_packet_node(p, outer.clone(), Some(frame_id));
                         node.role = LayerRole::Frame;
                         node
                     })
@@ -637,7 +650,7 @@ impl AnalysisSession {
                 if !pkts.is_empty() {
                     let siblings: Vec<LineageNode> = pkts
                         .into_iter()
-                        .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone()))
+                        .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone(), Some(frame_id)))
                         .collect();
                     slots.push(LineageSlot {
                         role: LayerRole::Transport,
@@ -656,20 +669,27 @@ impl AnalysisSession {
         // A grouped Annex B frame already has one packet node per NAL.
         // A duplicate transport slot would break the packet/codec pairing.
         if !grouped_annex_b
-            && self.origin == crate::SessionOrigin::LiveTransport
+            && (self.origin == crate::SessionOrigin::LiveTransport
+                || self.format == InputFormat::Mp4)
             && !frame.packet_ids.is_empty()
         {
             let siblings = self
                 .packets_of(frame_id)
                 .into_iter()
-                .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone()))
+                .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone(), Some(frame_id)))
                 .collect::<Vec<_>>();
-            if !siblings.is_empty() && !slots.iter().any(|slot| slot.role == LayerRole::Transport) {
+            if let Some(first) = siblings.first()
+                && !slots.iter().any(|slot| slot.role == first.role)
+            {
                 slots.insert(
                     0,
                     LineageSlot {
-                        role: LayerRole::Transport,
-                        active_idx: 0,
+                        role: first.role,
+                        active_idx: if self.format == InputFormat::Mp4 {
+                            siblings.len() - 1
+                        } else {
+                            0
+                        },
                         siblings,
                     },
                 );
@@ -778,7 +798,12 @@ impl AnalysisSession {
 
         // Framed elementary streams already contain the nested codec tree.
         // Start at the complete frame unless the caller selected a sub-unit.
-        let active_slot = if self.format.is_annex_b() || self.format == InputFormat::Ivf {
+        let active_slot = if self.format == InputFormat::Mp4 {
+            slots
+                .iter()
+                .position(|slot| slot.role == LayerRole::Frame)
+                .unwrap_or(0)
+        } else if self.format.is_annex_b() || self.format == InputFormat::Ivf {
             0
         } else {
             slots.len().saturating_sub(1)
@@ -787,16 +812,28 @@ impl AnalysisSession {
     }
 }
 
-fn make_packet_node(pkt: &crate::model::PacketRecord, outer: Range<usize>) -> LineageNode {
+fn make_packet_node(
+    pkt: &crate::model::PacketRecord,
+    outer: Range<usize>,
+    frame_id: Option<FrameId>,
+) -> LineageNode {
     let outer_range = if outer.is_empty() {
         pkt.byte_range.clone()
     } else {
         outer
     };
     LineageNode {
-        label: format!("{} #{}", pkt.protocol, pkt.index),
+        label: if pkt.inspect_target == InspectTarget::IsobmffBox {
+            pkt.summary.clone()
+        } else {
+            format!("{} #{}", pkt.protocol, pkt.index)
+        },
         badge: pkt.protocol.clone(),
-        role: LayerRole::Transport,
+        role: if pkt.inspect_target == InspectTarget::IsobmffBox {
+            LayerRole::Container
+        } else {
+            LayerRole::Transport
+        },
         byte_range: pkt.byte_range.clone(),
         backing: ByteBacking::StreamSlice {
             outer_range,
@@ -804,7 +841,7 @@ fn make_packet_node(pkt: &crate::model::PacketRecord, outer: Range<usize>) -> Li
         },
         target: pkt.inspect_target,
         payload_kind: PayloadKind::for_target(pkt.inspect_target),
-        frame_id: pkt.frame_id,
+        frame_id,
         packet_id: Some(pkt.id),
         sub_unit_id: None,
     }
@@ -833,7 +870,11 @@ fn default_frame_slot(session: &AnalysisSession, frame: &crate::model::MediaFram
                 outer_range: frame.byte_range.clone(),
                 layer_range: frame.byte_range.clone(),
             },
-            target: packet.map_or(InspectTarget::RawBytes, |p| p.inspect_target),
+            target: if session.format == InputFormat::Mp4 {
+                session.mp4_inspect_target(frame)
+            } else {
+                packet.map_or(InspectTarget::RawBytes, |p| p.inspect_target)
+            },
             payload_kind: PayloadKind::Binary,
             frame_id: Some(frame.id),
             packet_id: packet.map(|p| p.id),

@@ -226,7 +226,7 @@ impl SessionState {
                 if let Some(media) = session
                     .transport_event(*transport_id)
                     .and_then(|e| e.http.as_ref())
-                    .and_then(|h| h.media_range.clone())
+                    .and_then(|h| h.media_range())
                 {
                     if requested == Some(ByteDomain::Media) {
                         let segments = session

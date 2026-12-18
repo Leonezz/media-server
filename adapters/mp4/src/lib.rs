@@ -10,3 +10,21 @@ pub mod mux;
 pub mod stream;
 pub mod timeline;
 pub mod track;
+
+/// File name hint used by recording inputs and by the default output muxer.
+/// Input parsers still determine fragmentation from the actual boxes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mp4FileKind {
+    Standard,
+    Fragmented,
+}
+
+impl Mp4FileKind {
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        match extension.to_ascii_lowercase().as_str() {
+            "mp4" | "m4v" | "m4a" | "mov" => Some(Self::Standard),
+            "m4s" | "fmp4" | "cmfv" | "cmfa" | "cmfs" | "cmf" => Some(Self::Fragmented),
+            _ => None,
+        }
+    }
+}

@@ -125,6 +125,8 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 | SubUnitKind::AvcDecoderConfig
                 | SubUnitKind::HevcDecoderConfig
                 | SubUnitKind::Av1DecoderConfig
+                | SubUnitKind::OpusSpecificBox
+                | SubUnitKind::VpCodecConfig
                 | SubUnitKind::OpusHead
                 | SubUnitKind::AudioSpecificConfig => ("CFG", colors::config()),
                 SubUnitKind::Vp8Frame => ("VP8", colors::keyframe()),
@@ -167,6 +169,8 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 InspectTarget::AacAudioSpecificConfig => "ASC",
                 InspectTarget::AacAdtsFrame => "ADTS",
                 InspectTarget::OpusHead => "OpusHead",
+                InspectTarget::OpusSpecificBox => "dOps",
+                InspectTarget::VpCodecConfig => "vpcC",
                 InspectTarget::OpusPacket => "Opus",
                 InspectTarget::RtpPacket | InspectTarget::RtpH264Packet => "RTP",
                 InspectTarget::RtcpCompound => "RTCP",
@@ -176,6 +180,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 InspectTarget::RtspInterleaved => "RTSP-$",
                 InspectTarget::SdpSession => "SDP",
                 InspectTarget::IsobmffBox => "BMFF",
+                InspectTarget::Mp4Sample => "Sample",
                 InspectTarget::HlsPlaylist => "HLS",
                 InspectTarget::DashMpd => "DASH",
                 InspectTarget::Http(_) => "HTTP",

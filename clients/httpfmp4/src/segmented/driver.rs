@@ -1,4 +1,4 @@
-//! One serial HTTP and delivery owner per segmented pull session.
+//! One serial resource and delivery owner per segmented pull session.
 
 use std::{
     future::Future,
@@ -12,17 +12,17 @@ use url::Url;
 
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
-    http::{HttpClient, HttpClientBackend, HttpClientConnection, HttpMethod},
     sink::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
         SessionOptions,
     },
-    tap::WireTap,
+    tap::{ManifestKind, WireTap},
 };
 use mp4_adapter::errors::Mp4AdapterError;
 
 use super::{
-    ByteSliceRange, DEMUX_CHUNK_STEP_BYTES, SegmentContinuation, SegmentedControlState, TrackInput,
+    ByteSliceRange, DEMUX_CHUNK_STEP_BYTES, ResourceBody, ResourceKind, ResourceRequest,
+    ResourceResponse, SegmentContinuation, SegmentSource, SegmentedControlState, TrackInput,
     drain_delivery_interruptible, drain_ready_controls, offer_decoded_prefix, recv_control,
 };
 use crate::errors::{HttpFmp4ClientError, HttpFmp4ClientResult};
@@ -30,7 +30,7 @@ use crate::errors::{HttpFmp4ClientError, HttpFmp4ClientResult};
 pub struct SegmentedConfig<'a> {
     pub session: &'a SessionOptions,
     pub extra_headers: &'a [(String, String)],
-    pub manifest_accept: &'static str,
+    pub manifest: ManifestKind,
     pub segment_accept: &'static str,
     pub idle_timeout: Duration,
     pub max_manifest_bytes: usize,
@@ -59,9 +59,9 @@ pub enum SegmentStreamOutcome {
     Stopped,
 }
 
-pub struct SegmentedDriver<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink> {
+pub struct SegmentedDriver<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> {
     config: SegmentedConfig<'a>,
-    http: HttpClient<B>,
+    source: R,
     tap: Arc<Mutex<T>>,
     batch: Vec<SequencedMediaFrame>,
     delivery: DeliveryDriver<&'a mut S>,
@@ -69,12 +69,10 @@ pub struct SegmentedDriver<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: Frame
     state: SegmentedControlState,
 }
 
-impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
-    SegmentedDriver<'a, 'ctrl, B, T, S>
-{
+impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'a, 'ctrl, R, T, S> {
     pub fn new(
         config: SegmentedConfig<'a>,
-        http: HttpClient<B>,
+        source: R,
         tap: T,
         sink: &'a mut S,
         controls: Option<&'ctrl mut mpsc::Receiver<ClientControl>>,
@@ -82,7 +80,7 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         Ok(Self {
             delivery: DeliveryDriver::new(sink, config.session.delivery, false)?,
             config,
-            http,
+            source,
             tap: Arc::new(Mutex::new(tap)),
             batch: Vec::with_capacity(16),
             controls,
@@ -135,36 +133,40 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         }
     }
 
-    fn headers(&self, accept: &str) -> Vec<(String, String)> {
-        let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 2);
-        headers.push(("Accept".to_owned(), accept.to_owned()));
-        headers.extend(self.config.extra_headers.iter().cloned());
-        headers
+    fn manifest_accept(&self) -> &'static str {
+        match self.config.manifest {
+            ManifestKind::HlsPlaylist => "application/vnd.apple.mpegurl, */*",
+            ManifestKind::DashMpd => "application/dash+xml, */*",
+        }
     }
 
     /// Setup treats a stop as cancellation. Once a stream is active, stopping is a clean exit.
     pub async fn setup(&mut self, url: &Url) -> HttpFmp4ClientResult<(Url, Bytes)> {
-        let headers = self.headers(self.config.manifest_accept);
         let idle = self.config.idle_timeout;
-        let request = self.http.execute_with_tap(
-            url,
-            HttpMethod::Get,
-            headers,
-            Bytes::new(),
+        let request = self.source.fetch(
+            ResourceRequest {
+                url,
+                kind: ResourceKind::Manifest,
+                accept: self.manifest_accept(),
+                extra_headers: self.config.extra_headers,
+            },
             self.tap.clone(),
         );
         self.config
             .session
             .setup(&mut self.controls, async {
-                let (final_url, head, mut conn) = timeout(idle, request)
+                let (final_url, mut conn) = timeout(idle, request)
                     .await
-                    .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??;
-                if head.status != 200 {
-                    return Err(HttpFmp4ClientError::UnexpectedHttpStatus {
-                        status: head.status,
-                    });
-                }
+                    .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??
+                    .into_manifest()?;
                 let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
+                if T::ENABLED {
+                    self.tap.on_manifest(
+                        std::time::Instant::now(),
+                        self.config.manifest,
+                        body.clone(),
+                    );
+                }
                 Ok((final_url, body))
             })
             .await
@@ -189,30 +191,35 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         blocking_timeout: Option<Duration>,
         interruptible: bool,
     ) -> HttpFmp4ClientResult<ManifestFetchOutcome> {
-        let headers = self.headers(self.config.manifest_accept);
         let idle = self.config.idle_timeout;
         let head_timeout = blocking_timeout.unwrap_or(idle).max(idle);
-        let http = &self.http;
-        let request = http.execute_with_tap(
-            url,
-            HttpMethod::Get,
-            headers,
-            Bytes::new(),
+        let request = self.source.fetch(
+            ResourceRequest {
+                url,
+                kind: ResourceKind::Manifest,
+                accept: self.manifest_accept(),
+                extra_headers: self.config.extra_headers,
+            },
             self.tap.clone(),
         );
         let operation = async {
-            let (final_url, head, mut conn) = timeout(head_timeout, request)
+            let response = timeout(head_timeout, request)
                 .await
                 .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(head_timeout))??;
-            if blocking_timeout.is_some() && matches!(head.status, 400 | 501) {
+            if blocking_timeout.is_some()
+                && matches!(response, ResourceResponse::Rejected(400 | 501))
+            {
                 return Ok(ManifestFetchOutcome::BlockingReloadRejected);
             }
-            if head.status != 200 {
-                return Err(HttpFmp4ClientError::UnexpectedHttpStatus {
-                    status: head.status,
-                });
-            }
+            let (final_url, mut conn) = response.into_manifest()?;
             let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
+            if T::ENABLED {
+                self.tap.on_manifest(
+                    std::time::Instant::now(),
+                    self.config.manifest,
+                    body.clone(),
+                );
+            }
             Ok(ManifestFetchOutcome::Ok { final_url, body })
         };
         match wait_with_delivery(
@@ -283,19 +290,16 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             None
         };
 
-        let mut headers = self.headers(self.config.segment_accept);
-        if let Some(br) = byte_range {
-            let end = br.offset.saturating_add(br.length.saturating_sub(1));
-            headers.push(("Range".to_owned(), format!("bytes={}-{end}", br.offset)));
-        }
-        let request = self.http.execute_with_tap(
-            url,
-            HttpMethod::Get,
-            headers,
-            Bytes::new(),
+        let request = self.source.fetch(
+            ResourceRequest {
+                url,
+                kind: ResourceKind::Segment { range: byte_range },
+                accept: self.config.segment_accept,
+                extra_headers: self.config.extra_headers,
+            },
             self.tap.clone(),
         );
-        let (_, head, mut conn) = match wait_segment_io(
+        let response = match wait_segment_io(
             request,
             &input.continuation,
             &self.config,
@@ -309,14 +313,27 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected),
             Wait::Stopped => return Ok(SegmentStreamOutcome::Stopped),
         };
-        if head.status == 404 && kind == SegmentKind::Media {
-            return Ok(SegmentStreamOutcome::Missing);
-        }
-        if !(head.status == 200 || (byte_range.is_some() && head.status == 206)) {
-            return Err(HttpFmp4ClientError::UnexpectedHttpStatus {
-                status: head.status,
+        // A source may return an entire object or exactly the requested
+        // range. Capture and demux must select the same bytes in either case.
+        let (mut conn, partial, window) = match (response, expected_range) {
+            (ResourceResponse::Complete { body, .. }, range) => (
+                body,
+                false,
+                range.map_or(0..usize::MAX, |(lo, hi, _)| lo..hi),
+            ),
+            (ResourceResponse::Range(body), Some((_, _, len))) => (body, true, 0..len),
+            (ResourceResponse::Rejected(404), _) if kind == SegmentKind::Media => {
+                return Ok(SegmentStreamOutcome::Missing);
             }
-            .into());
+            (ResourceResponse::Range(_), None) => {
+                return Err(HttpFmp4ClientError::UnexpectedHttpStatus { status: 206 }.into());
+            }
+            (ResourceResponse::Rejected(status), _) => {
+                return Err(HttpFmp4ClientError::UnexpectedHttpStatus { status }.into());
+            }
+        };
+        if T::ENABLED && T::HTTP_BODY {
+            self.tap.on_http_media(window.clone());
         }
         let mut raw_body_bytes = 0usize;
         if input.primary
@@ -328,7 +345,7 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         }
         loop {
             let chunk = match wait_segment_io(
-                conn.next_body_chunk(),
+                conn.next_chunk(),
                 &input.continuation,
                 &self.config,
                 &mut self.delivery,
@@ -350,8 +367,8 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             }
             let prev_raw = raw_body_bytes;
             raw_body_bytes = raw_body_bytes.saturating_add(chunk.len());
-            let max_allowed = match (head.status, expected_range) {
-                (200, Some((_, end, _))) => max_bytes.max(end),
+            let max_allowed = match (partial, expected_range) {
+                (false, Some((_, end, _))) => max_bytes.max(end),
                 _ => max_bytes,
             };
             if raw_body_bytes > max_allowed {
@@ -361,19 +378,12 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
                 .into());
             }
 
-            let effective_slice: &[u8] = match (head.status, expected_range) {
-                (200, Some((start, end, _))) => {
-                    let chunk_start = prev_raw;
-                    let chunk_end = raw_body_bytes;
-                    if chunk_end <= start || chunk_start >= end {
-                        continue;
-                    }
-                    let rel_start = start.saturating_sub(chunk_start);
-                    let rel_end = end.min(chunk_end) - chunk_start;
-                    &chunk[rel_start..rel_end]
-                }
-                _ => &chunk,
-            };
+            let first = prev_raw.max(window.start);
+            let last = raw_body_bytes.min(window.end);
+            if first >= last {
+                continue;
+            }
+            let effective_slice = &chunk[first - prev_raw..last - prev_raw];
 
             for piece in effective_slice.chunks(DEMUX_CHUNK_STEP_BYTES) {
                 self.batch.clear();
@@ -428,14 +438,14 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             }
         }
         if let Some((start, end, expected_len)) = expected_range {
-            if head.status == 206 && raw_body_bytes != expected_len {
+            if partial && raw_body_bytes != expected_len {
                 return Err(ClientUtilsError::HttpProtocol(format!(
                     "HTTP 206 Partial Content length {} did not match requested BYTERANGE {}",
                     raw_body_bytes, expected_len
                 ))
                 .into());
             }
-            if head.status == 200 && raw_body_bytes < end {
+            if !partial && raw_body_bytes < end {
                 return Err(ClientUtilsError::HttpProtocol(format!(
                     "HTTP 200 body ({} B) shorter than requested BYTERANGE ({}..{})",
                     raw_body_bytes, start, end
@@ -569,14 +579,14 @@ async fn wait_with_delivery<O, S: FrameSink>(
     }
 }
 
-async fn read_manifest<C: HttpClientConnection>(
+async fn read_manifest<C: ResourceBody>(
     conn: &mut C,
     max_bytes: usize,
     idle_timeout: Duration,
 ) -> HttpFmp4ClientResult<Bytes> {
     let mut acc = BytesMut::new();
     loop {
-        let next = timeout(idle_timeout, conn.next_body_chunk())
+        let next = timeout(idle_timeout, conn.next_chunk())
             .await
             .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle_timeout))??;
         let Some(chunk) = next else {
@@ -643,7 +653,7 @@ mod tests {
         let config = SegmentedConfig {
             session: &session,
             extra_headers: &[],
-            manifest_accept: "",
+            manifest: ManifestKind::HlsPlaylist,
             segment_accept: "",
             idle_timeout: Duration::from_secs(30),
             max_manifest_bytes: 1024,

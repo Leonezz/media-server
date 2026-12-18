@@ -59,24 +59,39 @@ pub fn split_annexb_nalus(data: Bytes) -> Vec<Bytes> {
     out
 }
 
-/// Split an AVCC / HVCC length-prefixed byte stream into zero-copy NAL unit [`Bytes`] slices.
-pub fn split_length_prefixed_nalus<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-    len_bytes: u8,
-) -> WireCodecResult<Vec<Bytes>> {
-    if !matches!(len_bytes, 1..=4) {
+fn validate_length_width(width: u8) -> WireCodecResult<()> {
+    if !matches!(width, 1..=4) {
         return Err(WireCodecError::InvalidData(
             "NALU length prefix size must be 1, 2, 3, or 4 bytes",
         ));
     }
-    let width = len_bytes as usize;
+    Ok(())
+}
+
+/// A malformed empty unit consumes its prefix. Inspectors can continue at
+/// the next boundary, while strict decoders propagate the same error.
+pub fn read_nalu_length<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    width: u8,
+) -> WireCodecResult<usize> {
+    validate_length_width(width)?;
+    let len = reader.read_uint_be(usize::from(width))? as usize;
+    if len == 0 {
+        return Err(WireCodecError::InvalidData("zero-length NAL unit"));
+    }
+    Ok(len)
+}
+
+/// Split an AVCC / HVCC length-prefixed byte stream into zero-copy NAL unit slices.
+pub fn split_length_prefixed_nalus<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    len_bytes: u8,
+) -> WireCodecResult<Vec<Bytes>> {
+    validate_length_width(len_bytes)?;
     let mut out = Vec::new();
     while !reader.is_empty() {
-        let nalu_len = reader.read_uint_be(width)? as usize;
-        if nalu_len == 0 {
-            return Err(WireCodecError::InvalidData("zero-length NAL unit"));
-        }
-        out.push(reader.read_bytes(nalu_len)?);
+        let len = read_nalu_length(reader, len_bytes)?;
+        out.push(reader.read_bytes(len)?);
     }
     Ok(out)
 }
@@ -96,11 +111,7 @@ pub fn write_length_prefixed_bytes(
     payload: &[u8],
     len_bytes: u8,
 ) -> WireCodecResult<()> {
-    if !matches!(len_bytes, 1..=4) {
-        return Err(WireCodecError::InvalidData(
-            "NALU length prefix size must be 1, 2, 3, or 4 bytes",
-        ));
-    }
+    validate_length_width(len_bytes)?;
     writer.write_uint_be(len_bytes as usize, payload.len() as u64)?;
     writer.write_slice(payload);
     Ok(())

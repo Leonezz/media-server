@@ -2,8 +2,8 @@ use std::{path::PathBuf, time::Duration};
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    FrameId, demo, export_doctor_json, export_doctor_markdown, format_syntax_tree_text,
-    inspect_lineage_node,
+    FrameId, PacketId, SignalingId, demo, export_doctor_json, export_doctor_markdown,
+    format_syntax_tree_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -27,15 +27,22 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
     },
-    /// Inspect bit-accurate WireInspect syntax tree & EBSP escape offsets for a frame layer.
+    /// Inspect a frame, container packet (including MP4 boxes), or signaling message.
     Inspect {
         #[command(flatten)]
         input: InputArgs,
-        #[arg(long, default_value_t = 0)]
-        frame: u32,
-        /// Lineage layer index (0 = container tag, 1 = codec sub-unit).
-        #[arg(long, default_value_t = 0)]
-        layer: usize,
+        /// Zero-based frame number (defaults to 0 when no packet or signaling is selected).
+        #[arg(long, group = "anchor")]
+        frame: Option<u32>,
+        /// Zero-based packet number. Also works on initialization-only and media-only files.
+        #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
+        packet: Option<u32>,
+        /// Zero-based signaling message number.
+        #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
+        signaling: Option<u32>,
+        /// Override the selected layer (0 = outermost, increasing toward codec units).
+        #[arg(long)]
+        layer: Option<usize>,
         /// Optional sub-unit index inside the frame to build lineage from.
         #[arg(long)]
         sub_unit: Option<usize>,
@@ -53,11 +60,11 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Pull and diagnose a live stream URL (http(s) FLV, rtmp(s), rtsp(s), moq(t)).
+    /// Pull and diagnose HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP or MoQ.
     Capture {
         #[arg(value_name = "URL")]
         url: String,
-        /// Keep only media tags when capturing HTTP(S)-FLV. Omit connection and HTTP records.
+        /// Omit HTTP and connection records. Keep FLV tags or MP4 boxes and HLS/DASH manifests.
         #[arg(long)]
         strip_transport: bool,
         /// Maximum capture duration in seconds before stopping cleanly.
@@ -70,9 +77,12 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct InputArgs {
-    /// Path to recording/bitstream file (FLV, .h264, .h265).
+    /// Path to a recording or bitstream (MP4, fMP4, CMAF, local VOD .m3u8/.mpd, FLV, .h264, .h265).
     #[arg(value_name = "FILE", required_unless_present = "demo")]
     file: Option<PathBuf>,
+    /// Matching initialization file for a media-only CMAF/fMP4 segment.
+    #[arg(long, value_name = "INIT_MP4", conflicts_with = "demo")]
+    init: Option<PathBuf>,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.
     #[arg(long, default_value_t = false)]
     demo: bool,
@@ -105,7 +115,18 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
         .file
         .as_ref()
         .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
-    AnalysisSession::open_file(path)
+    if let Some(init) = &input.init {
+        return AnalysisSession::try_open_mp4_pair(init, path, &mut ())?
+            .filter(|(media, _)| *media == path)
+            .map(|(_, session)| session)
+            .ok_or_else(|| {
+                AnalyzerError::InvalidRange(
+                    "expected --init with an initialization file and a separate media fragment"
+                        .into(),
+                )
+            });
+    }
+    analyzer_live::open_recording(path)
 }
 
 fn run(cli: Cli) -> AnalyzerResult<()> {
@@ -118,11 +139,20 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
         Command::Inspect {
             input,
             frame,
+            packet,
+            signaling,
             layer,
             sub_unit,
         } => {
             let session = load_session(&input)?;
-            let out = render_inspect_report(&session, FrameId(frame), sub_unit, layer)?;
+            let anchor = if let Some(id) = packet {
+                EntityAnchor::Packet(PacketId(id))
+            } else if let Some(id) = signaling {
+                EntityAnchor::Signaling(SignalingId(id))
+            } else {
+                EntityAnchor::Frame(FrameId(frame.unwrap_or(0)))
+            };
+            let out = render_inspect_report(&session, anchor, sub_unit, layer)?;
             print!("{out}");
         }
         Command::Extract {
@@ -138,12 +168,8 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
                 end_frame: end,
                 snap_to_gop_idr: !no_snap_idr,
             };
-            let inputs = if input.demo {
-                &[][..]
-            } else {
-                input.file.as_slice()
-            };
-            let length = analyzer_core::export::write_sample(&session, range, &output, inputs)?;
+            let inputs: Vec<_> = input.file.into_iter().chain(input.init).collect();
+            let length = analyzer_core::export::write_sample(&session, range, &output, &inputs)?;
             println!(
                 "Extracted {} bytes to {} (snap_to_gop_idr={})",
                 length,
@@ -243,11 +269,11 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
 
 fn render_inspect_report(
     session: &AnalysisSession,
-    frame_id: FrameId,
+    selection: EntityAnchor,
     sub_unit_idx: Option<usize>,
-    layer_idx: usize,
+    layer_idx: Option<usize>,
 ) -> AnalyzerResult<String> {
-    let anchor = if let Some(su_idx) = sub_unit_idx {
+    let anchor = if let (EntityAnchor::Frame(frame_id), Some(su_idx)) = (selection, sub_unit_idx) {
         let subs = session.sub_units_of(frame_id);
         let sub = subs.get(su_idx).ok_or_else(|| {
             AnalyzerError::InvalidRange(format!(
@@ -258,10 +284,19 @@ fn render_inspect_report(
         })?;
         EntityAnchor::SubUnit(sub.id)
     } else {
-        EntityAnchor::Frame(frame_id)
+        selection
     };
 
     let stack = session.resolve_lineage(anchor);
+    if stack.slots.is_empty() {
+        return Err(AnalyzerError::InvalidRange(format!(
+            "no syntax for {anchor:?} ({} frames, {} packets, {} signaling messages)",
+            session.frames.len(),
+            session.packets.len(),
+            session.signaling.len()
+        )));
+    }
+    let layer_idx = layer_idx.unwrap_or(stack.active_slot);
     let layer = stack
         .slots
         .get(layer_idx)
@@ -276,7 +311,15 @@ fn render_inspect_report(
     let view = inspect_lineage_node(session, layer)?;
     let location = match &view.backing {
         ByteBacking::StreamSlice { layer_range, .. } => {
-            format!("file offset {}..{}", layer_range.start, layer_range.end)
+            if let Some((file, at)) = session.source.relative_file_position(layer_range.start) {
+                let name = file.display();
+                format!(
+                    "{name} +{at}, media offset {}..{}",
+                    layer_range.start, layer_range.end
+                )
+            } else {
+                format!("file offset {}..{}", layer_range.start, layer_range.end)
+            }
         }
         ByteBacking::Reassembled { source_ranges, .. } => {
             format!("reassembled from {} fragments", source_ranges.len())
@@ -293,6 +336,39 @@ fn render_inspect_report(
     if let Some(err) = &view.error_message {
         out.push_str(&format!("Parse status: ERROR ({err})\n"));
     }
+    if let EntityAnchor::Frame(frame_id) = selection {
+        append_frame_context(&mut out, session, frame_id);
+    }
+    out.push_str(&format_syntax_tree_text(&view.tree));
+    Ok(out)
+}
+
+fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: FrameId) {
+    use std::fmt::Write as _;
+
+    if let Some(rec) = session.mp4_record(frame_id) {
+        let _ = writeln!(
+            out,
+            "Track {} · description {} · initialization packet #{}",
+            rec.source.track_id, rec.source.description_index, rec.init.0
+        );
+        if let Some(clock) = rec.clock() {
+            let _ = writeln!(
+                out,
+                "Source ticks (1/{} s) · DTS {} · PTS {} · duration {} · composition offset {:+}",
+                clock.timescale,
+                clock.dts,
+                clock.pts(),
+                clock.duration,
+                clock.composition_offset
+            );
+            let _ = writeln!(
+                out,
+                "Timeline · DTS {} ns · PTS {} ns",
+                rec.dts_ns, rec.pts_ns
+            );
+        }
+    }
     let codec = session
         .frame(frame_id)
         .map_or("Video", |frame| frame.codec.short_name());
@@ -301,7 +377,6 @@ fn render_inspect_report(
         out.push_str(&format!("  {}\n", picture.dpb));
         let dependents = session.reference_dependents(frame_id);
         if !dependents.is_empty() {
-            use std::fmt::Write as _;
             let _ = write!(out, "  Listed as a candidate by ({})", dependents.len());
             for id in dependents {
                 let _ = write!(out, " #{}", id.0);
@@ -326,8 +401,6 @@ fn render_inspect_report(
     } else if let Some(reason) = session.reference_error(frame_id) {
         out.push_str(&format!("{codec} references unavailable: {reason}\n"));
     }
-    out.push_str(&format_syntax_tree_text(&view.tree));
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -349,6 +422,40 @@ mod tests {
     }
 
     #[test]
+    fn inspect_packet_works_without_frames_and_rejects_conflicting_selectors() {
+        for args in [
+            ["--frame", "0", "--packet", "0"],
+            ["--signaling", "0", "--packet", "0"],
+            ["--packet", "0", "--sub-unit", "0"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["yams-probe", "inspect", "test.m4s"]
+                        .into_iter()
+                        .chain(args)
+                )
+                .is_err()
+            );
+        }
+        let cli =
+            Cli::try_parse_from(["yams-probe", "inspect", "test.m4s", "--packet", "0"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Inspect {
+                packet: Some(0),
+                layer: None,
+                ..
+            }
+        ));
+        let bytes = b"\0\0\0\x14stypmsdh\0\0\0\x01iso6\0\0\0\x0cmdatdata";
+        let session = AnalysisSession::from_bytes("part.m4s", bytes.to_vec().into(), None).unwrap();
+        assert!(session.frames.is_empty());
+        let report =
+            render_inspect_report(&session, EntityAnchor::Packet(PacketId(0)), None, None).unwrap();
+        assert!(report.contains("major_brand"), "{report}");
+    }
+
+    #[test]
     fn inspect_lists_each_later_picture_once_across_multiple_slices() {
         let bytes = vec![
             0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x25, 0xb0, 0x11, 0, 0, 3, 0, 1, 0, 0, 3, 0,
@@ -362,10 +469,12 @@ mod tests {
             Some(std::path::Path::new("two-slices.h264")),
         )
         .unwrap();
-        let key = render_inspect_report(&session, FrameId(2), None, 0).unwrap();
+        let key = render_inspect_report(&session, EntityAnchor::Frame(FrameId(2)), None, Some(0))
+            .unwrap();
         assert!(key.contains("Reference DPB 0 → 1 · IDR reset · + #2 ST 0"));
         assert!(key.contains("Listed as a candidate by (1) #3\n"));
-        let p = render_inspect_report(&session, FrameId(3), None, 0).unwrap();
+        let p = render_inspect_report(&session, EntityAnchor::Frame(FrameId(3)), None, Some(0))
+            .unwrap();
         assert_eq!(p.matches("L0 [#2]").count(), 2);
         assert!(!p.contains("Listed as a candidate"));
     }
@@ -383,11 +492,15 @@ mod tests {
         assert!(json.contains("DTS_ROLLBACK"));
 
         // Inspect frame #1 layer #1 (avcC sequence header) -> verify bit-accurate syntax tree output
-        let tree_txt = render_inspect_report(&session, FrameId(1), None, 1).unwrap();
+        let tree_txt =
+            render_inspect_report(&session, EntityAnchor::Frame(FrameId(1)), None, Some(1))
+                .unwrap();
         assert!(tree_txt.contains("AVCProfileIndication: 100"));
 
         // Inspect sub-unit #1 (SPS) of frame #1 -> verify EBSP 0x03 escapes printed
-        let sps_txt = render_inspect_report(&session, FrameId(1), Some(1), 1).unwrap();
+        let sps_txt =
+            render_inspect_report(&session, EntityAnchor::Frame(FrameId(1)), Some(1), Some(1))
+                .unwrap();
         assert!(sps_txt.contains("EBSP 0x03 escapes at bytes"));
 
         // Verify capture CLI parsing

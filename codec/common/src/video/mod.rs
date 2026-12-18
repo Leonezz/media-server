@@ -1,4 +1,5 @@
 mod parameter_sets;
+pub use parameter_sets::InbandParameterSets;
 pub mod reader;
 pub mod writer;
 
@@ -382,17 +383,7 @@ impl From<AvcDecoderConfigurationRecord> for VideoConfig {
             .picture_parameter_sets
             .first()
             .map(|v| v.parameter_set.clone());
-        // Anchor the convenience fields to one complete dependency chain.
-        // Keep every set in avcC, including the ones not selected here.
-        let sps = value
-            .sequence_parameter_sets
-            .iter()
-            .find(|entry| {
-                pps.as_ref().is_none_or(|p| {
-                    p.seq_parameter_set_id == entry.parameter_set.seq_parameter_set_id
-                })
-            })
-            .map(|v| v.parameter_set.clone());
+        let sps = value.primary_sps().cloned();
         let sps_ext = value
             .sps_ext_related
             .as_ref()
@@ -540,12 +531,14 @@ impl VideoFrameUnit {
         }
     }
 
-    pub fn has_idr(&self) -> bool {
+    pub fn is_random_access(&self) -> bool {
         match self {
             Self::H264 { nal_units } => nal_units
                 .iter()
                 .any(|v| matches!(v.header.nal_unit_type, NALUType::IDRSlice)),
-            Self::Hevc { nal_units } => nal_units.iter().any(|v| v.header.nal_unit_type.is_irap()),
+            Self::Hevc { nal_units } => nal_units
+                .iter()
+                .any(|v| v.header.nal_unit_type.is_random_access()),
             Self::Av1 { frame } => {
                 inspect_av1_sample(frame.clone()).is_ok_and(|info| info.is_keyframe)
             }

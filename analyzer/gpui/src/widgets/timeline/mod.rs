@@ -308,14 +308,19 @@ impl Render for Timeline {
                 } else {
                     format!("{}/{total}", layout.rows.len())
                 };
-                if tab.session.format != analyzer_core::InputFormat::Flv {
+                if !tab.session.has_decode_clock() {
                     return format!(
                         "{count} {unit} · {}",
                         crate::components::bytes(tab.session.summary.total_bytes)
                     );
                 }
                 format!(
-                    "{count} {unit} · DTS 跨度 {} · {}",
+                    "{count} {unit} · {} {} · {}",
+                    if tab.session.format == analyzer_core::InputFormat::Mp4 {
+                        "媒体时长"
+                    } else {
+                        "DTS 跨度"
+                    },
                     crate::components::duration(tab.session.summary.duration_ms),
                     crate::components::bytes(tab.session.summary.total_bytes)
                 )

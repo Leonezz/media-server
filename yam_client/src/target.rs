@@ -3,8 +3,8 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 use client_utils::{
     auth::ClientAuth,
     http::{
-        DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod,
-        redact_url_for_debug,
+        DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMediaRoute,
+        HttpMethod, redact_url_for_debug,
     },
     tap::NoopTap,
     tls::ClientTlsConfig,
@@ -127,41 +127,24 @@ pub fn detect_protocol(
         return validate_protocol_direction(kind.into(), direction, raw_url);
     }
     let url = Url::parse(raw_url)?;
-    let scheme = url.scheme().to_ascii_lowercase();
-    let path = url.path().to_ascii_lowercase();
-    let detected = match scheme.as_str() {
+    let detected = match url.scheme() {
         "rtmp" | "rtmps" => ProtocolKind::Rtmp,
         "rtsp" | "rtsps" => ProtocolKind::Rtsp,
         "moqt" | "moq" | "quic" => ProtocolKind::MoqRawQuic,
         "wt" => ProtocolKind::MoqWebTransport,
-        "http" | "https" => {
-            if path.ends_with(".flv") || path.contains("/live_stream/") {
-                ProtocolKind::HttpFlv
-            } else if path.ends_with(".m3u8") || path.contains("/hls/") {
-                ProtocolKind::Hls
-            } else if path.ends_with(".mpd") || path.contains("/dash/") {
-                ProtocolKind::Dash
-            } else if path.contains("/fmp4/") {
-                ProtocolKind::Httpfmp4
-            } else if path.contains("/cmaf/")
-                || path.ends_with("/cmaf")
-                || path.ends_with(".mp4")
-                || path.ends_with(".m4s")
-                || path.ends_with(".fmp4")
-                || path.ends_with(".cmfv")
-                || path.ends_with(".cmfa")
-            {
-                match direction {
-                    Direction::Push => ProtocolKind::Cmaf,
-                    Direction::Pull => ProtocolKind::Httpfmp4,
-                }
-            } else if path.contains("/whip/") || path.ends_with("/whip") {
-                ProtocolKind::Whip
-            } else if path.contains("/whep/") || path.ends_with("/whep") {
-                ProtocolKind::Whep
-            } else if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
-                ProtocolKind::MoqWebTransport
-            } else {
+        "http" | "https" => match HttpMediaRoute::from_url(&url) {
+            Some(HttpMediaRoute::Flv) => ProtocolKind::HttpFlv,
+            Some(HttpMediaRoute::Fmp4) => ProtocolKind::Httpfmp4,
+            Some(HttpMediaRoute::Cmaf) => match direction {
+                Direction::Push => ProtocolKind::Cmaf,
+                Direction::Pull => ProtocolKind::Httpfmp4,
+            },
+            Some(HttpMediaRoute::Hls) => ProtocolKind::Hls,
+            Some(HttpMediaRoute::Dash) => ProtocolKind::Dash,
+            Some(HttpMediaRoute::Whip) => ProtocolKind::Whip,
+            Some(HttpMediaRoute::Whep) => ProtocolKind::Whep,
+            Some(HttpMediaRoute::MoqWebTransport) => ProtocolKind::MoqWebTransport,
+            None => {
                 return match direction {
                     Direction::Push => Err(ClientError::InvalidArgument(format!(
                         "cannot infer push protocol from '{}'; pass --protocol whip, --protocol cmaf, or --protocol moq-wt",
@@ -173,7 +156,7 @@ pub fn detect_protocol(
                     ))),
                 };
             }
-        }
+        },
         other => {
             return Err(ClientError::InvalidArgument(format!(
                 "unsupported URL scheme '{other}' in '{}'",
@@ -566,7 +549,12 @@ mod tests {
             .unwrap(),
             ProtocolKind::Whip
         );
-        for ext in [".fmp4", ".cmfv", ".cmfa"] {
+        assert_eq!(
+            detect_protocol("https://host/moq/live/s.mp4", None, Direction::Pull).unwrap(),
+            ProtocolKind::MoqWebTransport
+        );
+        assert!(detect_protocol("http://host/fmp4/v1/live/s.mp4", None, Direction::Push).is_err());
+        for ext in [".fmp4", ".cmfv", ".cmfa", ".cmfs", ".cmf"] {
             let u = format!("http://127.0.0.1:8000/stream{ext}");
             assert_eq!(
                 detect_protocol(&u, None, Direction::Pull).unwrap(),

@@ -11,6 +11,7 @@ use crate::{AnalysisView, AppCommand, ListViewTab, SessionState, TransportView};
 pub enum OverviewClock {
     DecodeMillis(i64),
     PresentationMicros(i64),
+    MediaDuration { millis: i64, presentations: usize },
     TrackLocal,
     Unavailable,
 }
@@ -38,6 +39,8 @@ pub struct OverviewImages {
 
 pub struct OverviewTrack<'a> {
     pub track: &'a MediaTrack,
+    /// Distinguishes repeated MP4 track IDs across initialization segments.
+    pub initialization: Option<analyzer_core::PacketId>,
     pub records: usize,
     pub open: AppCommand,
 }
@@ -210,6 +213,11 @@ impl SessionState {
                 };
                 OverviewTrack {
                     track,
+                    initialization: records
+                        .first()
+                        .filter(|_| multiple)
+                        .and_then(|id| session.mp4_record(*id))
+                        .map(|r| r.init),
                     records: records.len(),
                     open,
                 }
@@ -320,6 +328,12 @@ impl SessionState {
         if self.session.format == InputFormat::Flv && !self.session.frames.is_empty() {
             return OverviewClock::DecodeMillis(self.session.summary.duration_ms);
         }
+        if self.session.format == InputFormat::Mp4 && self.session.has_decode_clock() {
+            return OverviewClock::MediaDuration {
+                millis: self.session.summary.duration_ms,
+                presentations: self.session.mp4_presentation_count(),
+            };
+        }
         let mut extent: Option<(i64, i64)> = None;
         for lane in self.timeline_model.presentation.tracks() {
             if lane.local_clock {
@@ -367,7 +381,9 @@ impl SessionState {
                 .any(|d| d.code == "DTS_ROLLBACK");
             actions.push(EvidenceAction {
                 label: if rollback { "DTS rollback" } else { "Timing" }.into(),
-                command: if rollback && self.session.format == InputFormat::Flv {
+                command: if rollback
+                    && matches!(self.session.format, InputFormat::Flv | InputFormat::Mp4)
+                {
                     AppCommand::TraceDecodeTime(frame)
                 } else {
                     AppCommand::OpenInView {

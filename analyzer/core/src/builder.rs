@@ -98,6 +98,12 @@ impl SessionBuilder {
             }
         }
         let before_packets = self.issues.len();
+        if self.packets_seen == 0 {
+            draft
+                .container_configs
+                .mp4
+                .report_box_only(&mut self.issues);
+        }
         self.doctor
             .push_packets(draft.packets.range(self.packets_seen..), &mut self.issues);
         for issue in &mut self.issues[before_packets..] {
@@ -191,7 +197,7 @@ impl SessionBuilder {
         self.finish_observed(source, draft, &mut ())
             .expect("an unobserved session cannot be cancelled")
     }
-    pub(crate) fn finish_observed(
+    pub fn finish_observed(
         mut self,
         source: ByteSource,
         mut draft: IngestDraft,

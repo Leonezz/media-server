@@ -204,6 +204,7 @@ impl HlsPullEngine {
                         }),
                 );
                 SegmentContinuation::resume(&mut progress.samples)
+                    .with_discontinuity_sequence(disc_seq)
             }
         };
         TrackInput {

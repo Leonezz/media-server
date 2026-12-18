@@ -350,6 +350,7 @@ impl RtspClientEngine {
             tap.on_event(
                 now,
                 TapEvent::Qos(TapQosEvent::FrameLineage {
+                    source: None,
                     frame_seq,
                     units: sample.units,
                     missing_fragments: 0,
@@ -675,6 +676,7 @@ impl RtspClientEngine {
                 tap.on_event(
                     now,
                     TapEvent::Qos(TapQosEvent::FrameLineage {
+                        source: None,
                         frame_seq,
                         units,
                         missing_fragments,

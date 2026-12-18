@@ -62,7 +62,7 @@ impl SessionState {
         if self.transport_view != TransportView::Full {
             return vec![];
         }
-        if self.session.format == InputFormat::Flv {
+        if self.session.supports_http_mapping() {
             return self
                 .frame_http_spans(f)
                 .into_iter()
@@ -114,7 +114,9 @@ impl SessionState {
             EntityAnchor::Transport(id) => {
                 return Some(TimingField::Http(self.mounted_byte_record().unwrap_or(id)));
             }
-            EntityAnchor::Packet(id) if self.session.has_packet_arrivals => {
+            EntityAnchor::Packet(id)
+                if self.session.has_packet_arrivals && self.session.format != InputFormat::Mp4 =>
+            {
                 return Some(TimingField::Packet(id));
             }
             _ => {}
@@ -123,10 +125,14 @@ impl SessionState {
         let node = view.tree.get(self.selection.selected_node_id?)?;
         node.parent?;
         match node.name() {
-            "timestamp_low24" | "timestamp_extended" | "effective_timestamp_ms" => {
-                Some(TimingField::Decode)
+            "source_dts"
+            | "decode_time_ns"
+            | "timestamp_low24"
+            | "timestamp_extended"
+            | "effective_timestamp_ms" => Some(TimingField::Decode),
+            "presentation_time_ns" | "composition_offset" | "composition_time" | "timestamp" => {
+                Some(TimingField::Presentation)
             }
-            "composition_time" | "timestamp" => Some(TimingField::Presentation),
             _ => match self.selected_syntax_layer()? {
                 SyntaxLayer::Codec => Some(TimingField::Codec),
                 SyntaxLayer::Container => Some(TimingField::Container),
@@ -157,6 +163,7 @@ impl SessionState {
                     TrackKind::Script => "Script",
                     TrackKind::Signaling => "Control",
                 }),
+                InputFormat::Mp4 => session.mp4_sample_box(f).map(|(_, label)| label),
                 InputFormat::Ivf => Some("Frame"),
                 _ => None,
             };
@@ -192,7 +199,7 @@ impl SessionState {
             records,
             selected: selected - start,
             layers,
-            transport: if session.format == InputFormat::Flv {
+            transport: if session.supports_http_mapping() {
                 "HTTP"
             } else {
                 "数据包"
@@ -205,7 +212,8 @@ impl SessionState {
         let Some(f) = self.session.frame(frame) else {
             return Vec::new();
         };
-        if self.session.format != InputFormat::Flv {
+        let format = self.session.format;
+        if !matches!(format, InputFormat::Flv | InputFormat::Mp4) {
             return Vec::new();
         }
         let payload = f.payload_range.clone();
@@ -215,7 +223,7 @@ impl SessionState {
         self.timing_mode = crate::TimingMode::Track;
         self.inspector_tab = InspectorTab::SyntaxHex;
         self.inspector_data_mode = InspectorDataMode::ForceHex;
-        self.select_record_field(TimingField::Decode, InputFormat::Flv, payload);
+        self.select_record_field(TimingField::Decode, format, payload);
         self.ensure_field_visible();
         effects
     }
@@ -259,6 +267,19 @@ impl SessionState {
                 self.inspect_payload_byte(part.wire.start - wire.start);
                 effects
             }
+            TimingField::Container if self.session.format == InputFormat::Mp4 => {
+                let Some((packet, _)) = self.session.mp4_sample_box(f) else {
+                    return vec![];
+                };
+                self.byte_domain = None;
+                let effects = self.select_packet_frame(packet, frame, false);
+                if let Some(view) = &self.inspect_view
+                    && let Some(node) = view.tree.nodes.iter().find(|n| n.name() == "box_type")
+                {
+                    self.select_syntax_node(node.id);
+                }
+                effects
+            }
             TimingField::Packet(packet) => {
                 if self.transport_view != TransportView::Full
                     || !self.session.has_packet_arrivals
@@ -267,7 +288,7 @@ impl SessionState {
                     return vec![];
                 }
                 self.byte_domain = None;
-                self.select_anchor(EntityAnchor::Packet(packet), false)
+                self.select_packet_frame(packet, frame, false)
             }
             _ => {
                 let payload = f.payload_range.clone();
@@ -297,6 +318,17 @@ impl SessionState {
         payload: std::ops::Range<usize>,
     ) {
         use TimingField::*;
+        if format == InputFormat::Mp4
+            && let Some(slot) = self
+                .selection
+                .lineage_stack
+                .slots
+                .iter()
+                .position(|s| s.role == analyzer_core::LayerRole::Frame)
+            && slot != self.selection.lineage_stack.active_slot
+        {
+            self.select_lineage_slot(slot);
+        }
         let Some(view) = &self.inspect_view else {
             return;
         };
@@ -306,6 +338,8 @@ impl SessionState {
             (InputFormat::Flv, Decode) => &["timestamp_low24"],
             (InputFormat::Flv, Presentation) => &["composition_time", "timestamp_low24"],
             (InputFormat::Ivf, Presentation) => &["timestamp"],
+            (InputFormat::Mp4, Decode) => &["decode_time_ns"],
+            (InputFormat::Mp4, Presentation) => &["presentation_time_ns"],
             (_, Codec) => {
                 if let Some((id, ..)) = self.damaged_length() {
                     self.select_syntax_node(id);

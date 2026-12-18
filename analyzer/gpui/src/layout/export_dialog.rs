@@ -86,6 +86,7 @@ fn source_hint(tab: &SessionState) -> String {
     let format = session.format.short_label();
     let source = match session.export_capability() {
         ExportCapability::ReconstructedFlv => "从采集快照重建 FLV",
+        ExportCapability::RemuxMp4 => "按原编码重新封装为 MP4，保留音视频时间关系",
         ExportCapability::Original => "使用原始媒体记录",
         ExportCapability::Unavailable => "此来源不支持导出媒体，可导出分析报告",
     };
@@ -205,8 +206,24 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
         ));
     }
     details
-        .child(row("另带配置", configs, false))
-        .child(row("预计大小", size, false))
+        .child(row(
+            if plan.is_remux() {
+                "轨道配置"
+            } else {
+                "另带配置"
+            },
+            configs,
+            false,
+        ))
+        .child(row(
+            if plan.is_remux() {
+                "样本净大小"
+            } else {
+                "预计大小"
+            },
+            size,
+            false,
+        ))
         .children(
             plan_warnings(session, &plan)
                 .into_iter()

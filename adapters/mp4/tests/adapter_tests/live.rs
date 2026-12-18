@@ -199,14 +199,18 @@ fn fmp4_stream_demux_traced_rollback_boundary_max_samples_reinit_and_empty_moof(
     let mut bad_frag = Vec::new();
     bad_frag.extend_from_slice(&moof_2_bytes);
     bad_frag.extend_from_slice(&bad_mdat);
-    let err = rollback_demux.push_bytes_traced(
+    let mut sources = vec![None];
+    let err = rollback_demux.push_bytes_with_sources(
         &bad_frag,
         &mut rollback_out,
+        Some(&mut sources),
         |cc, raw_bytes: &Bytes, box_frames| {
             traced_callbacks.push((cc, raw_bytes.len(), box_frames.len()));
         },
     );
     assert!(err.is_err());
+    assert_eq!(sources, [None]);
+    assert_eq!(rollback_demux.file_info().unwrap().total_video_samples, 0);
     assert_eq!(
         rollback_out.len(),
         count_before_frag,

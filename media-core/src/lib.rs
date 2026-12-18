@@ -1,6 +1,7 @@
 //! Protocol-neutral encoded media. Shared payloads can be cloned without copying their bytes.
 
 pub mod delivery;
+pub mod sample;
 
 use std::time::Instant;
 

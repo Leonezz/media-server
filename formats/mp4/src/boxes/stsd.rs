@@ -655,6 +655,24 @@ impl WireInspectWith<FourCC> for SampleEntry {
 }
 
 impl SampleEntry {
+    /// The original decoder record payload, excluding box and descriptor headers.
+    pub fn decoder_record(&self) -> Option<&Bytes> {
+        match self {
+            Self::Avc { avcc, .. } => Some(avcc),
+            Self::Hevc { hvcc, .. } => Some(hvcc),
+            Self::Av1 { av1c, .. } => Some(av1c),
+            Self::Vp8 { vpcc, .. } | Self::Vp9 { vpcc, .. } => Some(vpcc),
+            Self::Mp4a { esds, .. } => esds
+                .es_descriptor
+                .decoder_config
+                .as_ref()?
+                .decoder_specific_info
+                .as_ref(),
+            Self::Opus { dops, .. } => Some(dops),
+            _ => None,
+        }
+    }
+
     pub fn format(&self) -> FourCC {
         match self {
             Self::Avc { kind, .. } => kind.fourcc(),

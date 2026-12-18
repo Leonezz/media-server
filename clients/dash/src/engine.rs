@@ -156,6 +156,7 @@ pub struct DashPullEngine {
     pending_layer: Option<switch::PendingLayer>,
     http_scope: Option<CredentialScope>,
     require_complete: bool,
+    static_manifest_required: bool,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
 
@@ -194,6 +195,7 @@ impl DashPullEngine {
             pending_layer: None,
             http_scope: None,
             require_complete: false,
+            static_manifest_required: false,
             demux_config,
             sequencer: TapSequencer::new(),
             primary,
@@ -218,6 +220,11 @@ impl DashPullEngine {
     /// Require complete ordered delivery without segment gaps (`DeliveryPolicy::Ordered`).
     pub fn with_require_complete(mut self, require_complete: bool) -> Self {
         self.require_complete = require_complete;
+        self
+    }
+
+    pub(crate) fn with_static_manifest_required(mut self, required: bool) -> Self {
+        self.static_manifest_required = required;
         self
     }
 
@@ -325,6 +332,11 @@ impl DashPullEngine {
     ) -> DashClientResult<()> {
         self.manifests_fetched += 1;
         let mpd = parse_mpd(body)?;
+        if self.static_manifest_required && mpd.mpd_type == MpdType::Dynamic {
+            return Err(DashClientError::InvalidManifest(
+                "dynamic MPD requires a live URL. Open a static MPD for offline analysis",
+            ));
+        }
         if !self.try_pending_layer(fetched_url, &mpd, now_unix_ms)? {
             let refresh =
                 self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;

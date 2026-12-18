@@ -1,16 +1,16 @@
 use bytes::{Bytes, BytesMut};
 
-use media_core::MediaFrame;
+use media_core::{MediaFrame, sample::SampleSource};
 use mp4_formats::{
     boxes::{FileTypeBox, MovieBox, MovieFragmentBox, TrackExtendsBox},
     fourcc::FourCC,
-    header::BoxHeader,
 };
-use wire_codec::{ByteReader, WireDecode};
+use wire_codec::WireDecode;
 
 use crate::{
-    demux::{DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment},
+    demux::{DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace},
     errors::{Mp4AdapterError, Mp4AdapterResult},
+    fragment::precheck_moof_sample_limit,
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
@@ -132,6 +132,21 @@ impl Fmp4StreamDemuxEngine {
         &mut self,
         chunk: &[u8],
         out: &mut Vec<MediaFrame>,
+        on_box: F,
+    ) -> Mp4AdapterResult<usize>
+    where
+        F: FnMut(FourCC, &Bytes, &[MediaFrame]),
+    {
+        self.push_bytes_with_sources(chunk, out, None, on_box)
+    }
+
+    /// When requested, append one source per committed frame, in delivery order.
+    /// A malformed box rolls back its entire frame and source batch together.
+    pub fn push_bytes_with_sources<F>(
+        &mut self,
+        chunk: &[u8],
+        out: &mut Vec<MediaFrame>,
+        mut sources: Option<&mut Vec<Option<SampleSource>>>,
         mut on_box: F,
     ) -> Mp4AdapterResult<usize>
     where
@@ -164,12 +179,23 @@ impl Fmp4StreamDemuxEngine {
             let payload = raw_box.slice(header_size..total_size);
             let payload_start = box_start + header_size as u64;
             let box_frame_start = out.len();
-            match self.handle_box(box_type, box_start, payload_start, payload, out) {
+            let trace_start = sources.as_ref().map_or(0, |s| s.len());
+            match self.handle_box(
+                box_type,
+                box_start,
+                payload_start,
+                payload,
+                out,
+                sources.as_deref_mut(),
+            ) {
                 Ok(()) => {
                     on_box(box_type, &raw_box, &out[box_frame_start..]);
                 }
                 Err(err) => {
                     out.truncate(box_frame_start);
+                    if let Some(sources) = sources {
+                        sources.truncate(trace_start);
+                    }
                     on_box(box_type, &raw_box, &[]);
                     return Err(err);
                 }
@@ -251,6 +277,7 @@ impl Fmp4StreamDemuxEngine {
         payload_start: u64,
         payload: Bytes,
         out: &mut Vec<MediaFrame>,
+        sources: Option<&mut Vec<Option<SampleSource>>>,
     ) -> Mp4AdapterResult<()> {
         if box_type == FourCC::FTYP || box_type == FourCC::STYP {
             self.allow_optional_empty_mdat = false;
@@ -276,9 +303,13 @@ impl Fmp4StreamDemuxEngine {
                         .into(),
                 ));
             }
-            let moov = MovieBox::decode_exact(payload)?;
-            let (tracks, file_info, startup_frames) =
+            let moov = MovieBox::decode_exact(payload.clone())?;
+            let (mut tracks, file_info, startup_frames) =
                 DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
+            if let Some(sources) = sources {
+                tracks.bind_records(&moov, &payload, payload_start - box_start);
+                sources.extend(tracks.startup_sources());
+            }
             self.pending_moof = None;
             self.allow_optional_empty_mdat = false;
             self.file_info = Some(file_info);
@@ -290,9 +321,7 @@ impl Fmp4StreamDemuxEngine {
         if box_type == FourCC::MOOF {
             self.allow_optional_empty_mdat = false;
             if self.file_info.is_none() {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered moof before initialization moov in stream".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoov);
             }
             if self.pending_moof.is_some() {
                 return Err(Mp4AdapterError::InvalidFragment(
@@ -322,71 +351,20 @@ impl Fmp4StreamDemuxEngine {
                     self.allow_optional_empty_mdat = false;
                     return Ok(());
                 }
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered mdat before initialization moov / moof".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoof);
             };
-            self.tracks = pending.decode_mdat(payload_start, payload, out)?;
+            let info = self
+                .file_info
+                .as_mut()
+                .expect("a pending fragment has initialization");
+            let trace = sources.map(|sources| SampleTrace { box_start, sources });
+            self.tracks = pending.decode_mdat(payload_start, payload, out, info, trace)?;
             return Ok(());
         }
 
         // Auxiliary boxes (`free`, `skip`, `sidx`, `prft`, `emsg`, `mfra`, `uuid`, etc.) are skipped safely.
         Ok(())
     }
-}
-
-/// Pre-scan raw `moof` child boxes (`traf` -> `trun`) before `MovieFragmentBox::decode_exact` so
-/// zero-field `trun` boxes with huge `sample_count` cannot amplify allocations before checking
-/// `max_samples_per_fragment`.
-fn precheck_moof_sample_limit(moof_payload: &[u8], max_samples: usize) -> Mp4AdapterResult<()> {
-    let mut reader = ByteReader::from_slice(moof_payload);
-    let mut total_samples = 0usize;
-    while reader.has_remaining() {
-        let Ok(hdr) = BoxHeader::decode(&mut reader) else {
-            break;
-        };
-        let payload_len = match hdr.payload_size {
-            Some(sz) => match usize::try_from(sz) {
-                Ok(n) if n <= reader.remaining() => n,
-                _ => break,
-            },
-            None => reader.remaining(),
-        };
-        let Ok(mut sub) = reader.split_sub_reader(payload_len) else {
-            break;
-        };
-        if hdr.box_type != FourCC::TRAF {
-            continue;
-        }
-        while sub.has_remaining() {
-            let Ok(child_hdr) = BoxHeader::decode(&mut sub) else {
-                break;
-            };
-            let child_len = match child_hdr.payload_size {
-                Some(sz) => match usize::try_from(sz) {
-                    Ok(n) if n <= sub.remaining() => n,
-                    _ => break,
-                },
-                None => sub.remaining(),
-            };
-            let Ok(mut trun_sub) = sub.split_sub_reader(child_len) else {
-                break;
-            };
-            if child_hdr.box_type == FourCC::TRUN && trun_sub.remaining() >= 8 {
-                let _version_flags = trun_sub.read_u32_be()?;
-                let sample_count = trun_sub.read_u32_be()? as usize;
-                total_samples = total_samples.checked_add(sample_count).ok_or_else(|| {
-                    Mp4AdapterError::InvalidFragment("moof sample count overflow".into())
-                })?;
-                if total_samples > max_samples {
-                    return Err(Mp4AdapterError::InvalidFragment(format!(
-                        "moof sample count {total_samples} exceeds max_samples_per_fragment ({max_samples})"
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn count_moof_samples_and_bytes(

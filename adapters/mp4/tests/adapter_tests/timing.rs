@@ -641,7 +641,8 @@ fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overf
         vec![
             (0, 66_666_666),
             (33_333_333, 33_333_333),
-            (66_666_666, 99_999_999),
+            // 6000 + 3000 ticks at 90 kHz, rounded once.
+            (66_666_666, 100_000_000),
         ]
     );
 

@@ -1,6 +1,6 @@
 //! All clock values refer to one track. The window is bounded in record order,
 //! including before a timestamp rollback. Sorting changes the lower row only.
-use analyzer_core::{AnalysisSession, FrameId, FrameKind, InputFormat, TrackId};
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackId};
 
 use crate::{SessionState, TimelineAxisMode as Axis};
 
@@ -56,9 +56,7 @@ impl TimingPoint {
         let pts = session.frame_time(id).map(|t| t.micros());
         // The RTP media clock and IVF timestamps are not DTS. The
         // demuxer's nominal timestamps for elementary streams aren't clocks.
-        let dts = (session.format == InputFormat::Flv)
-            .then(|| pts.map(|p| p.saturating_sub(f.cts_ms.saturating_mul(1000))))
-            .flatten();
+        let dts = session.decode_time_us(id);
         let arrival = if session.has_packet_arrivals {
             f.packet_ids
                 .first()

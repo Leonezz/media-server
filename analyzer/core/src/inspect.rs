@@ -1,5 +1,6 @@
 mod framing;
 mod http;
+mod mp4;
 
 use std::fmt::Write;
 
@@ -24,7 +25,6 @@ use codec_vp9::superframe::Vp9Superframe;
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
-use mp4_formats::mp4_box::Mp4Box;
 use rtp_formats::{
     codec::h264::packet::RtpH264Packet, packet::RtpTrivialPacket,
     rtcp::compound_packet::RtcpCompoundPacket,
@@ -61,6 +61,7 @@ pub struct InspectView {
     pub raw_bytes: Bytes,
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
+    source: crate::SourceId,
     transport: Option<http::Payload>,
 }
 
@@ -98,6 +99,7 @@ fn inspect_target_bytes(
         (
             ByteBacking::StreamSlice { layer_range, .. },
             InspectTarget::FlvTag
+            | InspectTarget::Mp4Sample
             | InspectTarget::AnnexB
             | InspectTarget::H264Nalu
             | InspectTarget::H264Pps
@@ -123,6 +125,18 @@ fn inspect_target_bytes(
             framing::inspect(session, target, &slice, frame, parameters)
         }
         InspectTarget::AacAdtsFrame => from_report(&slice, AdtsFrame::inspect_bytes(slice.clone())),
+        InspectTarget::OpusSpecificBox => from_report(
+            &slice,
+            codec_opus::dops::OpusSpecificBox::inspect_bytes(slice.clone()),
+        ),
+        InspectTarget::VpCodecConfig if slice.len() == 8 => from_report(
+            &slice,
+            codec_vp8::vpcc::VpCodecConfigurationRecord::inspect_bytes(slice.clone()),
+        ),
+        InspectTarget::VpCodecConfig => from_report(
+            &slice,
+            codec_vp8::vpcc::VpcCFullBox::inspect_bytes(slice.clone()),
+        ),
         InspectTarget::OpusHead => from_report(&slice, OpusHead::inspect_bytes(slice.clone())),
         InspectTarget::OpusPacket => from_report(&slice, OpusPacket::inspect_bytes(slice.clone())),
         InspectTarget::H264Nalu => from_report(
@@ -190,7 +204,8 @@ fn inspect_target_bytes(
         InspectTarget::RtspRequest => inspect_text_bytes::<RtspRequest>(&slice),
         InspectTarget::RtspResponse => inspect_text_bytes::<RtspResponse>(&slice),
         InspectTarget::SdpSession => inspect_text_bytes::<Sdp>(&slice),
-        InspectTarget::IsobmffBox => from_report(&slice, Mp4Box::inspect_bytes(slice.clone())),
+        InspectTarget::IsobmffBox => mp4::inspect_box(session, &backing, &slice),
+        InspectTarget::Mp4Sample => mp4::inspect_sample(session, frame, &slice, parameters),
         InspectTarget::HlsPlaylist => inspect_text_bytes::<HlsPlaylist>(&slice),
         InspectTarget::DashMpd => inspect_text_bytes::<Mpd>(&slice),
         InspectTarget::Http(kind) => http::inspect(kind, &slice),
@@ -213,7 +228,8 @@ fn inspect_target_bytes(
     }
 
     let mut view = InspectView {
-        transport: http::Payload::new(session, target, &tree),
+        source: session.source_id,
+        transport: http::Payload::new(target, &tree),
         target,
         label: label.to_owned(),
         backing,
@@ -268,6 +284,30 @@ fn trace<T, E: std::fmt::Display>(report: InspectReport<T, E>) -> (SyntaxTree, O
     (report.tree, report.parsed.err().map(|e| e.to_string()))
 }
 
+/// Length prefixes, in-band parameter changes and codec syntax belong to
+/// the video sample regardless of the enclosing container.
+fn inspect_video_sample(
+    codec: CodecKind,
+    body: Bytes,
+    width: u8,
+    parameters: &VideoParameters,
+) -> Option<(SyntaxTree, Option<String>)> {
+    Some(match codec {
+        CodecKind::H264 => trace(AvccNaluStream::inspect_bytes_with(
+            body,
+            (width, parameters.avc()),
+        )),
+        CodecKind::Hevc => trace(HvccNaluStream::inspect_bytes_with(
+            body,
+            (width, parameters.hevc()),
+        )),
+        CodecKind::Av1 => trace(Av1ObuStream::inspect_bytes(body)),
+        CodecKind::Vp8 => trace(Vp8Frame::inspect_bytes(body)),
+        CodecKind::Vp9 => trace(Vp9Superframe::inspect_sample(body)),
+        _ => return None,
+    })
+}
+
 fn inspect_flv_payload(
     body: FLVTagBody,
     config: FlvConfig,
@@ -279,25 +319,14 @@ fn inspect_flv_payload(
             if kind == FrameKind::Signaling {
                 return None;
             }
-            match (codec, sequence) {
-                (CodecKind::H264, true) => {
-                    trace(AvcDecoderConfigurationRecord::inspect_bytes(body))
-                }
-                (CodecKind::H264, false) => trace(AvccNaluStream::inspect_bytes_with(
-                    body,
-                    (config.avcc_len_size, parameters.avc()),
-                )),
-                (CodecKind::Hevc, true) => {
-                    trace(HevcDecoderConfigurationRecord::inspect_bytes(body))
-                }
-                (CodecKind::Hevc, false) => trace(HvccNaluStream::inspect_bytes_with(
-                    body,
-                    (config.hvcc_len_size, parameters.hevc()),
-                )),
-                (CodecKind::Av1, true) => trace(Av1CodecConfigurationRecord::inspect_bytes(body)),
-                (CodecKind::Av1, false) => trace(Av1ObuStream::inspect_bytes(body)),
-                (CodecKind::Vp8, false) => trace(Vp8Frame::inspect_bytes(body)),
-                (CodecKind::Vp9, false) => trace(Vp9Superframe::inspect_sample(body)),
+            if !sequence {
+                let width = config.nalu_length_size(&codec).unwrap_or(0);
+                return inspect_video_sample(codec, body, width, parameters);
+            }
+            match codec {
+                CodecKind::H264 => trace(AvcDecoderConfigurationRecord::inspect_bytes(body)),
+                CodecKind::Hevc => trace(HevcDecoderConfigurationRecord::inspect_bytes(body)),
+                CodecKind::Av1 => trace(Av1CodecConfigurationRecord::inspect_bytes(body)),
                 _ => return None,
             }
         }

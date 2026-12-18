@@ -371,6 +371,15 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
     assert!(active.decoder_ebsp(0).is_some());
     assert!(active.decoder_ebsp(9).is_some());
     assert!(initial.decoder_ebsp(9).is_none());
+    let base = avcc(&s, &p);
+    let record = active.decoder_record(&base).unwrap().unwrap();
+    assert_eq!(record.num_of_picture_parameter_sets, 2);
+    assert_eq!(
+        record.picture_parameter_sets[0]
+            .parameter_set
+            .pic_parameter_set_id,
+        9
+    );
 
     // A new SPS chroma format changes how scaling lists in the PPS are read.
     s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;

@@ -164,6 +164,12 @@ impl HevcNaluType {
         t >= 16 && t <= 23
     }
 
+    /// BLA, IDR or CRA. Reserved IRAP syntax alone does not start a GOP.
+    #[inline]
+    pub const fn is_random_access(self) -> bool {
+        matches!(self.as_u8(), 16..=21)
+    }
+
     #[inline]
     pub const fn is_idr(self) -> bool {
         matches!(self, Self::IdrWRadl | Self::IdrNLp)

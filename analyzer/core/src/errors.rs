@@ -10,6 +10,9 @@ pub enum AnalyzerError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
+    #[error("ISO BMFF: {0}")]
+    Mp4(#[from] mp4_adapter::errors::Mp4AdapterError),
+
     #[error("unsupported or unrecognized input format: {0}")]
     UnsupportedFormat(String),
 
