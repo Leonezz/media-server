@@ -175,6 +175,16 @@ fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div
     let summary = model.summary;
     let (clock, span) = match model.clock {
         OverviewClock::DecodeMillis(ms) => ("DTS 跨度", duration(ms)),
+        OverviewClock::MediaDuration {
+            millis,
+            presentations,
+        } => {
+            let mut span = duration(millis);
+            if presentations > 1 {
+                span.push_str(&format!(" · {presentations} 段"));
+            }
+            ("媒体时长", span)
+        }
         OverviewClock::PresentationMicros(us) if us % 1000 == 0 => {
             ("PTS 跨度", duration(us / 1000))
         }

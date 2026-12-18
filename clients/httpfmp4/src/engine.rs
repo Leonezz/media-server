@@ -136,18 +136,19 @@ impl HttpFmp4DemuxEngine {
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
         let mut seq = std::mem::take(&mut self.sequencer);
-        let res = self.push_bytes_with_sequencer(chunk, now, &mut seq, tap, out);
+        let res = self.push_bytes_with_sequencer(chunk, now, &mut seq, None, tap, out);
         self.sequencer = seq;
         res
     }
 
     /// Demux `chunk` using a caller-owned [`TapSequencer`] (used by multi-track HLS/DASH sessions
     /// so separate video and audio demuxers share one monotonic `TapUnitId` / `frame_seq` space).
-    pub fn push_bytes_with_sequencer<T: WireTap>(
+    pub(crate) fn push_bytes_with_sequencer<T: WireTap>(
         &mut self,
         chunk: &[u8],
         now: Instant,
         sequencer: &mut TapSequencer,
+        discontinuity_sequence: Option<u64>,
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
@@ -238,11 +239,13 @@ impl HttpFmp4DemuxEngine {
                         now,
                         TapEvent::Qos(TapQosEvent::FrameLineage {
                             frame_seq,
-                            source: sources
-                                .next()
-                                .flatten()
-                                .zip(init)
-                                .map(|(sample, init)| TapSampleSource { init, sample }),
+                            source: sources.next().flatten().zip(init).map(|(sample, init)| {
+                                TapSampleSource {
+                                    init,
+                                    sample,
+                                    discontinuity_sequence,
+                                }
+                            }),
                             units: units.clone(),
                             missing_fragments: 0,
                             is_keyframe,

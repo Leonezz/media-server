@@ -11,6 +11,7 @@ use crate::{AnalysisView, AppCommand, ListViewTab, SessionState, TransportView};
 pub enum OverviewClock {
     DecodeMillis(i64),
     PresentationMicros(i64),
+    MediaDuration { millis: i64, presentations: usize },
     TrackLocal,
     Unavailable,
 }
@@ -328,9 +329,10 @@ impl SessionState {
             return OverviewClock::DecodeMillis(self.session.summary.duration_ms);
         }
         if self.session.format == InputFormat::Mp4 && self.session.has_decode_clock() {
-            return OverviewClock::PresentationMicros(
-                self.session.summary.duration_ms.saturating_mul(1000),
-            );
+            return OverviewClock::MediaDuration {
+                millis: self.session.summary.duration_ms,
+                presentations: self.session.mp4_presentation_count(),
+            };
         }
         let mut extent: Option<(i64, i64)> = None;
         for lane in self.timeline_model.presentation.tracks() {

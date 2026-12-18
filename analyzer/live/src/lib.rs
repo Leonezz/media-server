@@ -48,9 +48,8 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_fmp4() -> Bytes {
+    fn sample_frames() -> Vec<SequencedMediaFrame> {
         use httpflv_client::engine::FlvStreamDemuxEngine;
-        use mp4_adapter::live::Fmp4StreamMuxEngine;
 
         let mut frames = Vec::new();
         FlvStreamDemuxEngine::default()
@@ -61,7 +60,21 @@ mod tests {
                 &mut frames,
             )
             .unwrap();
-        let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+        frames
+    }
+
+    fn sample_fmp4() -> Bytes {
+        mux_fmp4(sample_frames())
+    }
+
+    fn mux_fmp4(frames: Vec<SequencedMediaFrame>) -> Bytes {
+        use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+
+        let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_audio: frames.iter().any(|item| item.frame.is_audio()),
+            ..Default::default()
+        })
+        .unwrap();
         let mut bytes = Vec::new();
         for frame in frames {
             if let Some(data) = mux.push_frame(&frame.frame).unwrap() {

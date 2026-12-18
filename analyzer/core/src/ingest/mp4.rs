@@ -28,6 +28,8 @@ use crate::{
 pub struct Mp4Record {
     pub init: PacketId,
     pub source: SampleSource,
+    /// HLS clock shared by all renditions in the same discontinuity sequence.
+    pub discontinuity_sequence: Option<u64>,
     pub dts_ns: u64,
     pub pts_ns: u64,
     pub config: Option<FrameId>,
@@ -82,8 +84,8 @@ pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
     configs: imbl::HashMap<FrameId, Arc<Encoded>>,
-    presentation_span: Option<Range<u64>>,
-    recording_duration_ns: Option<u64>,
+    presentation_spans: imbl::HashMap<Option<u64>, Range<u64>>,
+    duration_ns: Option<u128>,
     box_only: Option<(PacketId, &'static str, String)>,
 }
 
@@ -93,11 +95,8 @@ impl Mp4Records {
     }
 
     pub(crate) fn duration_ms(&self) -> Option<i64> {
-        if let Some(ns) = self.recording_duration_ns {
-            return Some((ns / 1_000_000) as i64);
-        }
-        let extent = self.presentation_span.as_ref()?;
-        Some(((extent.end - extent.start) / 1_000_000) as i64)
+        self.duration_ns
+            .map(|ns| i64::try_from(ns / 1_000_000).unwrap_or(i64::MAX))
     }
 
     pub(crate) fn report_box_only(&self, issues: &mut Vec<crate::DiagnosticIssue>) {
@@ -117,7 +116,17 @@ impl Mp4Records {
 
     fn insert(&mut self, id: FrameId, record: Mp4Record, sample_rate: Option<u32>) {
         if let Some(span) = record.presentation_span(sample_rate) {
-            let extent = self.presentation_span.get_or_insert_with(|| span.clone());
+            // Only an explicit discontinuity starts another clock. A second
+            // moov can describe concurrent audio or a rendition switch.
+            // Extend either end so late audio and reordered pictures count
+            // once, even when an earlier sequence finishes after a later one.
+            let extent = self
+                .presentation_spans
+                .entry(record.discontinuity_sequence)
+                .or_insert(span.start..span.start);
+            *self.duration_ns.get_or_insert(0) +=
+                u128::from(extent.start.saturating_sub(span.start))
+                    + u128::from(span.end.saturating_sub(extent.end));
             extent.start = extent.start.min(span.start);
             extent.end = extent.end.max(span.end);
         }
@@ -126,6 +135,10 @@ impl Mp4Records {
 }
 
 impl AnalysisSession {
+    pub fn mp4_presentation_count(&self) -> usize {
+        self.container_configs.mp4.presentation_spans.len()
+    }
+
     pub fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]> {
         let p = self.packet(id)?;
         if p.inspect_target != InspectTarget::IsobmffBox || p.byte_range.len() < 8 {
@@ -263,7 +276,6 @@ pub(super) fn ingest_observed(
     };
     let mut indexer = Mp4Indexer::default();
     let mut offset = 0;
-    let mut repeated_init = false;
     while let Some(sample) = demux.next_frame_with_source()? {
         let Some(source) = sample.source else {
             continue;
@@ -276,13 +288,13 @@ pub(super) fn ingest_observed(
             .map(packet)
             .collect();
         let init_box = packet(sample.init_box);
-        repeated_init |= init_box != init;
         let id = indexer.push(
             &mut draft,
             bytes,
             LocatedFrame {
                 init: init_box,
                 source,
+                discontinuity_sequence: None,
                 packets,
                 frame: sample.frame,
             },
@@ -297,9 +309,13 @@ pub(super) fn ingest_observed(
             })?;
         }
     }
-    let duration = demux.file_info().duration_ns;
-    if duration > 0 && !repeated_init {
-        draft.container_configs.mp4.recording_duration_ns = Some(duration);
+    // A flat movie can have edits outside its sample span. For fragments the
+    // movie header may describe an entire presentation, and a demuxer's end
+    // timestamp may include an initial composition delay. Use the same
+    // captured sample extents as HTTP, including for an init + fragment pair.
+    let info = demux.file_info();
+    if !info.is_fragmented && info.duration_ns > 0 {
+        draft.container_configs.mp4.duration_ns = Some(info.duration_ns.into());
     }
     Ok(draft)
 }
@@ -396,6 +412,7 @@ fn classify(frame: &Encoded) -> (TrackKind, CodecKind, FrameKind) {
 pub struct LocatedFrame {
     pub init: PacketId,
     pub source: SampleSource,
+    pub discontinuity_sequence: Option<u64>,
     pub packets: Vec<PacketId>,
     pub frame: Encoded,
 }
@@ -410,6 +427,7 @@ impl Mp4Indexer {
         let LocatedFrame {
             init,
             source,
+            discontinuity_sequence,
             mut packets,
             frame,
         } = located;
@@ -502,6 +520,7 @@ impl Mp4Indexer {
         let mut record = Mp4Record {
             init,
             source,
+            discontinuity_sequence,
             dts_ns,
             pts_ns,
             config: state

@@ -422,6 +422,13 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
                 let expected = local.mp4_record(f.id).unwrap();
                 assert_eq!((rec.dts_ns, rec.pts_ns), (expected.dts_ns, expected.pts_ns));
                 assert_eq!(rec.init, expected.init);
+                if rec.clock().is_some() {
+                    assert_eq!(expected.discontinuity_sequence, None);
+                    assert_eq!(
+                        rec.discontinuity_sequence,
+                        (target == InspectTarget::HlsPlaylist).then_some(0)
+                    );
+                }
             }
         }
     }
@@ -485,6 +492,96 @@ fn signed_manifest_is_available_locally_without_copying_it_into_reports_or_logs(
     ] {
         assert!(!public.contains("signed-child-key"));
     }
+}
+
+#[test]
+fn fragment_duration_excludes_the_initial_composition_delay() {
+    let mut frames = sample_frames();
+    frames.retain(|item| item.frame.is_video());
+    for item in &mut frames {
+        let frame = &mut item.frame;
+        if !frame.is_sequence_header() {
+            frame.set_presentation_timestamp_ns(frame.get_decode_timestamp_ns() + 80_000_000);
+        }
+    }
+    let bytes = mux_fmp4(frames);
+    let file = AnalysisSession::from_bytes("delayed.m4s", bytes.clone(), None).unwrap();
+    let stream = chunked(&bytes, None, true);
+    let first = file
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap();
+    let sample = file.mp4_record(first.id).unwrap();
+    assert_eq!(sample.pts_ns - sample.dts_ns, 80_000_000);
+    assert!(stream.summary.duration_ms > 0);
+    assert_eq!(file.summary.duration_ms, stream.summary.duration_ms);
+}
+
+#[test]
+fn hls_discontinuities_count_each_presentation_once_without_rewriting_clocks() {
+    use std::fs;
+
+    let bytes = sample_fmp4();
+    let input = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let (_, text, _) = manifests(&input, bytes.len());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replay.m3u8");
+    fs::write(dir.path().join("object"), &bytes).unwrap();
+    fs::write(&path, &text).unwrap();
+    let single = open_recording(&path).unwrap();
+    assert!(single.summary.duration_ms > 0);
+    assert_eq!(single.tracks.len(), 2);
+
+    // Replay the very same byte ranges and timestamps after a discontinuity.
+    // Both tracks share each clock, even if the playlist starts above zero.
+    let (header, body) = text.split_at(text.find("#EXT-X-MAP").unwrap());
+    let segment = body.strip_suffix("#EXT-X-ENDLIST\n").unwrap();
+    fs::write(
+        &path,
+        format!("{header}#EXT-X-DISCONTINUITY-SEQUENCE:7\n{segment}#EXT-X-DISCONTINUITY\n{body}"),
+    )
+    .unwrap();
+    let replay = open_recording(&path).unwrap();
+    assert_eq!(replay.frames.len(), 2 * single.frames.len());
+    assert_eq!(single.mp4_presentation_count(), 1);
+    assert_eq!(replay.mp4_presentation_count(), 2);
+    let twice = 2 * single.summary.duration_ms;
+    assert!(
+        (twice..=twice + 1).contains(&replay.summary.duration_ms),
+        "one presentation is {} ms, two are {} ms",
+        single.summary.duration_ms,
+        replay.summary.duration_ms
+    );
+    for (i, frame) in replay.frames.iter().enumerate() {
+        let prior = &single.frames[i % single.frames.len()];
+        let expected = single.mp4_record(prior.id).unwrap();
+        let record = replay.mp4_record(frame.id).unwrap();
+        assert_eq!(frame.kind, prior.kind);
+        assert_eq!(record.clock(), expected.clock());
+        assert_eq!(
+            (record.dts_ns, record.pts_ns),
+            (expected.dts_ns, expected.pts_ns)
+        );
+        if record.clock().is_some() {
+            let sequence = 7 + (i / single.frames.len()) as u64;
+            assert_eq!(record.discontinuity_sequence, Some(sequence));
+            let chain = replay.resolve_lineage(EntityAnchor::Frame(frame.id));
+            let sample = inspect_lineage_node(&replay, chain.active_node().unwrap()).unwrap();
+            let field = sample.tree.find_by_path("discontinuity_sequence").unwrap();
+            assert_eq!(field.value, wire_codec::SyntaxValue::UInt(sequence));
+            assert_eq!(field.span.effective_bits, 0);
+        }
+    }
+    let millis = replay.summary.duration_ms;
+    let (engine, _) = WorkspaceEngine::new(vec![("replay".into(), None, replay)]);
+    assert_eq!(
+        engine.active_tab().overview().clock,
+        analyzer_app::OverviewClock::MediaDuration {
+            millis,
+            presentations: 2
+        }
+    );
 }
 
 #[test]

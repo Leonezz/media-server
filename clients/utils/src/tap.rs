@@ -240,6 +240,9 @@ pub enum TapTransportKind {
 pub struct TapSampleSource {
     pub init: TapUnitId,
     pub sample: media_core::sample::SampleSource,
+    /// HLS media in the same discontinuity sequence shares one presentation
+    /// clock, including separate audio renditions. Absent for plain ISO BMFF.
+    pub discontinuity_sequence: Option<u64>,
 }
 
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.

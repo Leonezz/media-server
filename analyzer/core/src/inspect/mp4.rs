@@ -27,6 +27,7 @@ struct Samples;
 #[wire(name = "mp4_sample")]
 #[wire_computed(track_id)]
 #[wire_computed(sample_description_index)]
+#[wire_computed(discontinuity_sequence)]
 #[wire_computed(timescale, unit = "ticks/s")]
 #[wire_computed(source_dts, unit = "ticks")]
 #[wire_computed(composition_offset, unit = "ticks")]
@@ -51,6 +52,11 @@ impl WireInspectWith<&Mp4Record> for Sample {
         c.computed(f.sample_description_index, || {
             (SyntaxValue::UInt(r.source.description_index.into()), None)
         });
+        if let Some(sequence) = r.discontinuity_sequence {
+            c.computed(f.discontinuity_sequence, || {
+                (SyntaxValue::UInt(sequence), None)
+            });
+        }
         c.computed(f.timescale, || {
             (SyntaxValue::UInt(clock.timescale.get().into()), None)
         });

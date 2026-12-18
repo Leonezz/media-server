@@ -362,6 +362,7 @@ impl LiveSessionAccumulator {
         let located = LocatedFrame {
             init,
             source: source.sample,
+            discontinuity_sequence: source.discontinuity_sequence,
             packets,
             frame,
         };
