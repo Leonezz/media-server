@@ -13,6 +13,7 @@ use moq_formats::{
     },
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
+use observability::VideoProgress;
 use server_utils::auth::Grant;
 use stream_center::{
     errors::StreamCenterResult,
@@ -49,6 +50,7 @@ pub(super) struct Egress {
     pub(super) grant: Grant,
     pub(super) subscription: Subscription,
     packager: MoqEgressEngine,
+    video_progress: VideoProgress,
     tracks: Vec<SubscriberTrack>,
     ended: bool,
 }
@@ -63,6 +65,7 @@ impl Egress {
             grant,
             subscription,
             packager: MoqEgressEngine::default(),
+            video_progress: VideoProgress::default(),
             tracks: Vec::new(),
             ended: false,
         };
@@ -267,7 +270,18 @@ impl Egress {
                     if bytes > 0
                         && let Some(obs) = obs
                     {
-                        obs.on_media_sent(Instant::now(), bytes, frame.ingested_at());
+                        let video = if obj.track == MoqStandardTrackKind::Video {
+                            frame.coded_video_timing()
+                        } else {
+                            None
+                        };
+                        obs.on_media_sent(
+                            Instant::now(),
+                            bytes,
+                            frame.ingested_at(),
+                            video,
+                            &mut self.video_progress,
+                        );
                     }
                 }
             }

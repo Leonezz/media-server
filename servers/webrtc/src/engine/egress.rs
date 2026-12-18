@@ -5,7 +5,10 @@ use webrtc_signaling::WebRtcSelectLayerResponse;
 use codec_common::video::VideoCodecCommon;
 use rtp_adapter::{RtpEgressTrackEngine, sdp::RtpTrackSpec};
 use rtp_formats::packet::RtpTrivialPacket;
-use stream_center::{events::LayerSelectionResult, gop::MediaFrame};
+use stream_center::{
+    events::LayerSelectionResult,
+    gop::{CodedVideoTiming, MediaFrame},
+};
 
 use super::WebRtcPeerEngine;
 use crate::{
@@ -18,7 +21,7 @@ pub(super) const WEBRTC_MTU: usize = 1200;
 struct PendingEgress {
     ingested_at: Option<Instant>,
     is_video: bool,
-    is_keyframe: bool,
+    video: Option<CodedVideoTiming>,
 }
 
 #[derive(Default)]
@@ -206,7 +209,7 @@ impl WebRtcPeerEngine {
 
         let ingested_at = frame.ingested_at();
         let is_video = frame.is_video() && !frame.is_sequence_header();
-        let is_keyframe = frame.is_video_key_frame();
+        let video = frame.coded_video_timing();
 
         let Some(packetizer) = self.egress.track(is_video) else {
             return Ok(());
@@ -218,7 +221,7 @@ impl WebRtcPeerEngine {
         self.egress.pending = Some(PendingEgress {
             ingested_at,
             is_video,
-            is_keyframe,
+            video,
         });
         self.advance_egress(now)
     }
@@ -266,8 +269,7 @@ impl WebRtcPeerEngine {
             self.obs.on_egress_frame_sent(
                 now,
                 frame.ingested_at,
-                frame.is_video,
-                frame.is_keyframe,
+                frame.video,
                 &self.mux_engine,
                 &self.negotiated,
             );

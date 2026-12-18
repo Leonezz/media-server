@@ -6,8 +6,11 @@ use std::{
 };
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use observability::{NodeGuard, ObservabilityHub};
-use stream_center::{events::SubscriptionId, gop::MediaFrame};
+use observability::{NodeGuard, ObservabilityHub, VideoProgress};
+use stream_center::{
+    events::SubscriptionId,
+    gop::{CodedVideoTiming, MediaFrame},
+};
 use uuid::Uuid;
 
 use crate::engine::{RtmpEngineStats, session_engine::RtmpConnectInfo};
@@ -21,7 +24,7 @@ use super::{
 struct Egress {
     end: u64,
     ingested_at: Option<Instant>,
-    video: bool,
+    video: Option<CodedVideoTiming>,
     audio: bool,
 }
 
@@ -34,6 +37,7 @@ pub struct RtmpSessionObs {
     prev_read_bytes: u64,
     prev_wrote_bytes: u64,
     pending: VecDeque<Egress>,
+    progress: VideoProgress,
 }
 
 impl RtmpSessionObs {
@@ -45,6 +49,7 @@ impl RtmpSessionObs {
             prev_read_bytes: 0,
             prev_wrote_bytes: 0,
             pending: VecDeque::new(),
+            progress: VideoProgress::default(),
         }
     }
 
@@ -70,6 +75,7 @@ impl RtmpSessionObs {
             prev_read_bytes: 0,
             prev_wrote_bytes: 0,
             pending: VecDeque::new(),
+            progress: VideoProgress::default(),
         }
     }
 
@@ -130,9 +136,14 @@ impl RtmpSessionObs {
                     obs.pipeline_latency
                         .record(now.saturating_duration_since(t0));
                 }
-                if frame.video {
+                if let Some(video) = frame.video {
                     obs.video_frames.add_at(1, now);
-                    obs.delivery_stall.beat_at(now, 250);
+                    self.progress.observe_at(
+                        now,
+                        video.dts_ns,
+                        video.keyframe,
+                        &obs.delivery_stall,
+                    );
                 } else if frame.audio {
                     obs.audio_frames.add_at(1, now);
                 }
@@ -288,7 +299,7 @@ impl RtmpSessionObs {
             self.pending.push_back(Egress {
                 end,
                 ingested_at: frame.ingested_at(),
-                video: frame.is_video() && !frame.is_sequence_header(),
+                video: frame.coded_video_timing(),
                 audio: frame.is_audio() && !frame.is_sequence_header(),
             });
         }
@@ -309,6 +320,20 @@ mod tests {
     fn partial_write_only_completes_frames_at_their_final_byte() {
         let hub = ObservabilityHub::with_defaults();
         let mut probe = RtmpSessionObs::register(&hub, None, 4096);
+        probe
+            .guard
+            .as_ref()
+            .unwrap()
+            .mode_role
+            .set(RtmpModeRole::Play {
+                stream_id: "live/test".into(),
+                subscribe_id: "sub".into(),
+            });
+        let report = || {
+            hub.get_node(Some("rtmp_session"), probe.session_id(), false)
+                .unwrap()
+        };
+        assert!(report().snapshot["mode"].get("delivery_stall").is_none());
         let mut stats = RtmpEngineStats {
             total_rx_bytes: 0,
             total_tx_bytes: 0,
@@ -321,7 +346,10 @@ mod tests {
             probe.pending.push_back(Egress {
                 end,
                 ingested_at: None,
-                video: true,
+                video: Some(CodedVideoTiming {
+                    dts_ns: (end - 7) * 10_000_000,
+                    keyframe: end == 7,
+                }),
                 audio: false,
             });
         }
@@ -334,5 +362,9 @@ mod tests {
             );
         }
         assert!(probe.pending.is_empty());
+        let report = hub
+            .get_node(Some("rtmp_session"), probe.session_id(), false)
+            .unwrap();
+        assert_eq!(report.snapshot["mode"]["delivery_stall"]["stall_count"], 0);
     }
 }

@@ -75,7 +75,8 @@ pub enum RtspTrackDirectionSnapshot {
         #[serde(skip_serializing_if = "Option::is_none")]
         rtp: Option<RtpOutboundTrackSnapshot>,
         pipeline_latency: LatencyStats,
-        delivery_stall: StallStats,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery_stall: Option<StallStats>,
     },
 }
 

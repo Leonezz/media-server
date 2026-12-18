@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use observability::VideoProgress;
 use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestTrackEngine};
 use rtp_formats::{
     packet::RtpTrivialPacket,
@@ -12,7 +13,7 @@ use rtp_formats::{
 use rtp_session::{clock::ClockAnchor, mux::RtpFeedbackEvent, track_engine::RtpTrackEngine};
 use rtsp_formats::{header::transport::TransportHeader, interleaved::RtspInterleavedPacket};
 use sdp_formats::session::{SDPBandwidthType, SDPMediaDescription, SDPMediaType};
-use stream_center::gop::MediaFrame;
+use stream_center::gop::{CodedVideoTiming, MediaFrame};
 
 use wire_codec::WireEncode;
 
@@ -23,7 +24,7 @@ use crate::{SERVER_AGENT, errors::RtspServerResult, obs::RtspTrackObs};
 pub(super) struct PendingSample {
     index: usize,
     ingested_at: Option<Instant>,
-    is_coded_video: bool,
+    video: Option<CodedVideoTiming>,
     failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -47,6 +48,7 @@ pub(super) struct RtspTrackState {
     pipeline: TrackCodecPipeline,
     remote_ssrc: Option<u32>,
     pub(super) track_obs: Arc<RtspTrackObs>,
+    pub(super) video_progress: VideoProgress,
     first_obs_synced: bool,
     last_obs_sync: Instant,
 }
@@ -127,6 +129,7 @@ impl RtspTrackState {
             pipeline,
             remote_ssrc: None,
             track_obs,
+            video_progress: VideoProgress::default(),
             first_obs_synced: false,
             last_obs_sync: now,
         })
@@ -310,7 +313,7 @@ impl RtspServerEngine {
         let is_video = frame.is_video();
         let is_audio = frame.is_audio();
         let ingested_at = frame.ingested_at();
-        let is_coded_video = matches!(&frame, MediaFrame::Video { .. });
+        let video = frame.coded_video_timing();
 
         let matching_indices: Vec<usize> = self
             .tracks
@@ -339,7 +342,7 @@ impl RtspServerEngine {
                     self.pending_samples.push_back(PendingSample {
                         index: idx,
                         ingested_at,
-                        is_coded_video,
+                        video,
                         failed: Arc::default(),
                     });
                 }
@@ -373,8 +376,7 @@ impl RtspServerEngine {
             let raw = pkt.encode_to_bytes()?;
             let completion = Completion::Rtp {
                 packet: pkt,
-                frame_end: (!more && i + 1 == count)
-                    .then_some((sample.ingested_at, sample.is_coded_video)),
+                frame_end: (!more && i + 1 == count).then_some((sample.ingested_at, sample.video)),
                 failed: sample.failed.clone(),
             };
             self.enqueue_track_packet(sample.index, now, raw, completion)?;

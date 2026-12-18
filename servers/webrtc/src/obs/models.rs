@@ -134,7 +134,8 @@ pub enum WebRtcMediaModeSnapshot {
         tx_bitrate_kbps: f64,
         pipeline_latency: LatencyStats,
         pli_freeze_recovery: LatencyStats,
-        delivery_stall: StallStats,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery_stall: Option<StallStats>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         available_layers: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]

@@ -3,9 +3,12 @@ use std::{
     time::Instant,
 };
 
-use observability::{Counter, Introspectable, LatencyWindow, StallTracker, StateCell};
+use observability::{
+    Counter, Introspectable, LatencyWindow, StallTracker, StateCell, VideoProgress,
+};
 use rtp_session::snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot};
 use rtsp_formats::header::transport::TransportHeader;
+use stream_center::gop::CodedVideoTiming;
 
 use super::models::{
     RtspMethodCountersSnapshot, RtspSessionSnapshot, RtspStandardState, RtspTrackDirectionSnapshot,
@@ -80,14 +83,15 @@ impl RtspTrackObs {
         &self,
         now: Instant,
         ingested_at: Option<Instant>,
-        is_coded_video: bool,
+        video: Option<CodedVideoTiming>,
+        progress: &mut VideoProgress,
     ) {
         if let Some(t0) = ingested_at {
             self.pipeline_latency
                 .record(now.saturating_duration_since(t0));
         }
-        if is_coded_video {
-            self.delivery_stall.beat(250);
+        if let Some(video) = video {
+            progress.observe_at(now, video.dts_ns, video.keyframe, &self.delivery_stall);
         }
     }
 
@@ -123,7 +127,7 @@ impl RtspTrackObs {
             RtspTrackDirectionSnapshot::Play {
                 rtp: self.outbound_rtp.get_cloned(),
                 pipeline_latency: self.pipeline_latency.snapshot(),
-                delivery_stall: self.delivery_stall.snapshot(now),
+                delivery_stall: self.delivery_stall.snapshot_if_started(now),
             }
         };
 
@@ -219,5 +223,49 @@ impl Introspectable for RtspSessionNode {
             },
             tracks,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use observability::ObservabilityHub;
+
+    #[test]
+    fn audio_and_unstarted_video_do_not_claim_zero_video_stalls() {
+        let hub = ObservabilityHub::with_defaults();
+        let session = hub.register_simple("sample", RtspSessionNode::new("peer".into()));
+        for (kind, codec) in [("audio", "opus"), ("video", "H264")] {
+            session.add_track(Arc::new(RtspTrackObs::new(
+                kind.into(),
+                codec.into(),
+                96,
+                false,
+                &TransportHeader::default(),
+            )));
+        }
+        let report = hub.get_node(Some("rtsp_session"), "sample", false).unwrap();
+        let tracks = report.snapshot["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 2);
+        for track in tracks {
+            assert!(track["media"].get("delivery_stall").is_none());
+        }
+        let mut progress = VideoProgress::default();
+        let now = Instant::now();
+        let tracks = session.tracks.lock().unwrap();
+        for i in 0..25 {
+            let sample = CodedVideoTiming {
+                dts_ns: i * 40_000_000,
+                keyframe: i == 0,
+            };
+            tracks[1].on_egress_frame_sent(now, None, Some(sample), &mut progress);
+        }
+        let media = tracks[1]
+            .inspect(now + std::time::Duration::from_millis(900))
+            .media;
+        let RtspTrackDirectionSnapshot::Play { delivery_stall, .. } = media else {
+            unreachable!()
+        };
+        assert_eq!(delivery_stall.unwrap().current_freeze_ms, 0);
     }
 }

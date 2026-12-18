@@ -95,7 +95,7 @@ impl Introspectable for RtmpSessionNode {
                 video_fps_tx: self.video_frames.snapshot(now).per_sec,
                 audio_fps_tx: self.audio_frames.snapshot(now).per_sec,
                 pipeline_latency: self.pipeline_latency.snapshot(),
-                delivery_stall: self.delivery_stall.snapshot(now),
+                delivery_stall: self.delivery_stall.snapshot_if_started(now),
             },
         };
 
