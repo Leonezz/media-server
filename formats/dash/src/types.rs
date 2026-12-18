@@ -6,7 +6,7 @@ use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::errors::{DashFormatError, DashFormatResult, TemplateError};
+use crate::errors::{DashFormatError, DashFormatResult, DurationError, TemplateError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum MpdType {
@@ -28,9 +28,10 @@ impl MpdType {
         match raw.trim() {
             "static" => Ok(Self::Static),
             "dynamic" => Ok(Self::Dynamic),
-            other => Err(DashFormatError::InvalidAttribute {
-                name: "type".to_owned(),
-                detail: format!("expected `static` or `dynamic`, got `{other}`"),
+            _ => Err(DashFormatError::InvalidAttribute {
+                name: "type",
+                detail: "expected static or dynamic",
+                byte_offset: None,
             }),
         }
     }
@@ -82,7 +83,9 @@ pub struct IsoDuration {
 impl IsoDuration {
     pub fn try_from_secs_f64(seconds: f64) -> DashFormatResult<Self> {
         if !seconds.is_finite() || seconds < 0.0 {
-            return Err(DashFormatError::InvalidDuration(seconds.to_string()));
+            return Err(DurationError::OutOfRange).ctx(DashFormatError::InvalidDuration, |error| {
+                frame!("dash.duration").with_reason(error.diagnostic())
+            });
         }
         Ok(Self {
             seconds: if seconds == 0.0 { 0.0 } else { seconds },
@@ -104,10 +107,17 @@ impl IsoDuration {
         raw: &'a str,
         value: &str,
     ) -> DashFormatResult<Self> {
-        let secs = c.try_map_float_str(Self::F.seconds, raw, |_| {
-            let parsed = Self::try_from_secs_f64(parse_iso8601_duration(value)?)?;
-            Ok::<_, DashFormatError>((parsed.seconds, parsed.seconds))
-        })?;
+        let secs = c
+            .try_map_float_str(Self::F.seconds, raw, |_| {
+                parse_iso8601_duration(value).map(|seconds| (seconds, seconds))
+            })
+            .ctx(DashFormatError::InvalidDuration, |e| {
+                let frame = frame!("dash.duration").with_reason(e.diagnostic());
+                match c.byte_offset_of(raw) {
+                    Some(byte_offset) => frame.field("byte_offset", byte_offset),
+                    None => frame,
+                }
+            })?;
         Ok(Self { seconds: secs })
     }
 
@@ -150,9 +160,9 @@ pub(crate) fn format_decimal(val: f64) -> String {
     }
 }
 
-fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Option<f64> {
+fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Result<f64, DurationError> {
     if num_str.is_empty() {
-        return None;
+        return Err(DurationError::Component);
     }
     if let Some((int_part, frac_part)) = num_str.split_once('.') {
         if !allow_fraction
@@ -161,28 +171,31 @@ fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Option<f64>
             || !int_part.bytes().all(|b| b.is_ascii_digit())
             || !frac_part.bytes().all(|b| b.is_ascii_digit())
         {
-            return None;
+            return Err(DurationError::Component);
         }
     } else if !num_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Err(DurationError::Component);
     }
-    let val = num_str.parse::<f64>().ok()?;
-    (val.is_finite() && val >= 0.0).then_some(val)
+    let val = num_str.parse::<f64>()?;
+    if !val.is_finite() {
+        return Err(DurationError::OutOfRange);
+    }
+    Ok(val)
 }
 
-fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
+fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
     let s = raw.trim();
     let Some(rest) = s.strip_prefix('P') else {
-        return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+        return Err(DurationError::Syntax);
     };
     if rest.is_empty() {
-        return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+        return Err(DurationError::Syntax);
     }
 
     let (date_part, time_part) = match rest.split_once('T') {
         Some((d, t)) => {
             if t.is_empty() {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+                return Err(DurationError::Syntax);
             }
             (d, Some(t))
         }
@@ -203,20 +216,19 @@ fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
                 'Y' => (1u8, 365.0 * 86_400.0),
                 'M' => (2u8, 30.0 * 86_400.0),
                 'D' => (3u8, 86_400.0),
-                _ => return Err(DashFormatError::InvalidDuration(raw.to_owned())),
+                _ => return Err(DurationError::Syntax),
             };
             if rank <= last_rank {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+                return Err(DurationError::Syntax);
             }
-            let val = parse_unsigned_digits_f64(&date_part[num_start..i], false)
-                .ok_or_else(|| DashFormatError::InvalidDuration(raw.to_owned()))?;
+            let val = parse_unsigned_digits_f64(&date_part[num_start..i], false)?;
             last_rank = rank;
             total_secs += val * factor;
             saw_component = true;
             num_start = i + ch.len_utf8();
         }
         if num_start != date_part.len() {
-            return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+            return Err(DurationError::Syntax);
         }
     }
 
@@ -231,25 +243,27 @@ fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
                 'H' => (1u8, 3_600.0, false),
                 'M' => (2u8, 60.0, false),
                 'S' => (3u8, 1.0, true),
-                _ => return Err(DashFormatError::InvalidDuration(raw.to_owned())),
+                _ => return Err(DurationError::Syntax),
             };
             if rank <= last_rank {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+                return Err(DurationError::Syntax);
             }
-            let val = parse_unsigned_digits_f64(&t[num_start..i], allow_frac)
-                .ok_or_else(|| DashFormatError::InvalidDuration(raw.to_owned()))?;
+            let val = parse_unsigned_digits_f64(&t[num_start..i], allow_frac)?;
             last_rank = rank;
             total_secs += val * factor;
             saw_component = true;
             num_start = i + ch.len_utf8();
         }
         if num_start != t.len() {
-            return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+            return Err(DurationError::Syntax);
         }
     }
 
-    if !saw_component || !total_secs.is_finite() {
-        return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+    if !total_secs.is_finite() {
+        return Err(DurationError::OutOfRange);
+    }
+    if !saw_component {
+        return Err(DurationError::Syntax);
     }
     Ok(total_secs)
 }

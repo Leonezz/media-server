@@ -1001,7 +1001,7 @@ fn empty_or_whitespace_required_attributes_rejected_symmetrically_across_plain_a
         assert!(
             matches!(
                 plain_err,
-                DashFormatError::InvalidAttribute { ref name, .. } if name == expected_attr
+                DashFormatError::InvalidAttribute { name, .. } if name == expected_attr
             ),
             "expected InvalidAttribute({expected_attr}), got {plain_err:?}"
         );
@@ -1046,4 +1046,69 @@ fn signed_templates_report_the_token_byte_offset_without_rendering_the_url() {
         );
         assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
     }
+}
+
+#[test]
+fn malformed_mpd_diagnostics_do_not_echo_xml_values_or_unknown_names() {
+    use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
+    for text in [
+        "<PRIVATE/>",
+        "<MPD type='PRIVATE'/>",
+        "<MPD minBufferTime='PTPRIVATES'/>",
+        "<MPD profiles='p' minBufferTime='PT1S'><Period></PRIVATE></MPD>",
+        "<MPD profiles='https://x/?sig=PRIVATE&amp;&PRIVATE;'/>",
+        "<MPD profiles='p' minBufferTime='PT1S'><Period><AdaptationSet audioSamplingRate='48000 44100 PRIVATE'/></Period></MPD>",
+        "<MPD profiles='p' minBufferTime='PT1S'><Period><SegmentTemplate availabilityTimeComplete='PRIVATE'/></Period></MPD>",
+        "<MPD profiles='p' minBufferTime='PT1S'><Period><SegmentTemplate availabilityTimeOffset='PRIVATE'/></Period></MPD>",
+    ] {
+        let plain = parse_mpd(text).unwrap_err();
+        let inspected = Mpd::inspect_text(text);
+        let error = inspected.parsed.unwrap_err();
+        let plain_report =
+            DiagnosticReport::capture(&plain).with_fallback(plain.diagnostic().unwrap());
+        let report = DiagnosticReport::capture(&error).with_fallback(error.diagnostic().unwrap());
+        assert_eq!(plain_report.code(), report.code());
+        assert!(!report.truncated(), "{report}");
+        assert!(!inspected.tree.diagnostics.is_empty(), "{text}");
+        assert!(report.to_string().contains("byte_offset="), "{report}");
+        let rendered = format!(
+            "{plain} {plain:?} {plain_report} {error} {error:?} {report} {:?}",
+            inspected.tree.diagnostics
+        );
+        assert!(!rendered.contains("PRIVATE"), "{rendered}");
+    }
+}
+
+#[test]
+fn numeric_diagnostics_point_at_raw_xml_before_entity_expansion() {
+    use std::num::{IntErrorKind, ParseIntError};
+    use yams_diagnostics::{Diagnostic, Value, find_source};
+
+    let token = "&#57;999999999999999999999999";
+    let xml = format!(
+        "<MPD profiles='中' minBufferTime='PT1S'><Period><AdaptationSet><Representation id='v' bandwidth='{token}'/></AdaptationSet></Period></MPD>"
+    );
+    let inspected = Mpd::inspect_text(&xml);
+    let offset = xml.find(token).unwrap();
+    for error in [parse_mpd(&xml).unwrap_err(), inspected.parsed.unwrap_err()] {
+        assert_eq!(
+            find_source::<ParseIntError>(&error).unwrap().kind(),
+            &IntErrorKind::PosOverflow
+        );
+        let reason = error.diagnostic().unwrap();
+        assert_eq!(reason.code(), "dash.invalid_number");
+        assert!(
+            reason
+                .fields()
+                .iter()
+                .any(|f| f.key == "byte_offset" && f.value == Value::from(offset))
+        );
+    }
+    let field = inspected
+        .tree
+        .find_by_path("period[0].adaptation_sets[0].representations[0].bandwidth")
+        .unwrap();
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(field.span.byte_range(), offset..offset + token.len());
 }
