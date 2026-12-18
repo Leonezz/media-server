@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use analyzer_core::{FrameKind, InspectTarget, SubUnitKind};
+use analyzer_core::{DiagnosticSeverity, FrameKind, InspectTarget, SubUnitKind};
 use gpui::Hsla;
 
 use crate::theme::colors;
@@ -18,7 +18,7 @@ pub struct VisualToken {
 pub enum StyleTarget<'a> {
     Frame {
         kind: FrameKind,
-        is_corrupted: bool,
+        severity: Option<DiagnosticSeverity>,
         is_propagated: bool,
     },
     SubUnit(&'a SubUnitKind),
@@ -63,20 +63,26 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
     match target {
         StyleTarget::Frame {
             kind,
-            is_corrupted,
+            severity,
             is_propagated,
         } => {
-            if *is_corrupted {
+            if *severity == Some(DiagnosticSeverity::Error) {
                 VisualToken {
                     badge: kind.short_badge(),
                     accent: colors::error_crimson(),
                     surface: colors::error_crimson_dim(),
                 }
-            } else if *is_propagated {
+            } else if *is_propagated || *severity == Some(DiagnosticSeverity::Warning) {
                 VisualToken {
                     badge: kind.short_badge(),
                     accent: colors::warn_amber(),
                     surface: colors::warn_amber_dim(),
+                }
+            } else if *severity == Some(DiagnosticSeverity::Info) {
+                VisualToken {
+                    badge: kind.short_badge(),
+                    accent: colors::config_cyan(),
+                    surface: colors::bg_panel(),
                 }
             } else {
                 match kind {

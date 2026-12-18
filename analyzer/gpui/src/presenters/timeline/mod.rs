@@ -7,7 +7,7 @@ use crate::{
     theme::colors,
 };
 use analyzer_app::{AppCommand, SessionState, TimelineDimension, TimelineItem, TimelineTypeFilter};
-use analyzer_core::FrameId;
+use analyzer_core::{DiagnosticSeverity, FrameId};
 use gpui::{AnyElement, App, IntoElement, Window};
 use gpui::{
     Bounds, InteractiveElement, MouseButton, ParentElement, Styled, canvas, div, fill, point, px,
@@ -63,19 +63,27 @@ impl LayoutKey {
     }
 }
 
+fn severity_color(severity: DiagnosticSeverity) -> gpui::Hsla {
+    match severity {
+        DiagnosticSeverity::Error => colors::error_crimson(),
+        DiagnosticSeverity::Warning => colors::warn_amber(),
+        DiagnosticSeverity::Info => colors::config_cyan(),
+    }
+}
+
 const MAX_BINS: usize = 512;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Bin {
     peak: usize,
-    issue: bool,
+    severity: Option<DiagnosticSeverity>,
     key: bool,
 }
 
 impl Bin {
     fn merge(&mut self, other: Self) {
         self.peak = self.peak.max(other.peak);
-        self.issue |= other.issue;
+        self.severity = self.severity.into_iter().chain(other.severity).min();
         self.key |= other.key;
     }
 }
@@ -169,7 +177,7 @@ impl TimelineLayout {
         }
         self.bins.last_mut().unwrap().merge(Bin {
             peak: item.byte_len,
-            issue: item.has_issue,
+            severity: item.severity,
             key: item.is_keyframe,
         });
     }
@@ -234,7 +242,7 @@ impl TimelineLayout {
         )
     }
 
-    /// Index overview. Each bin preserves errors and keyframes regardless of zoom.
+    /// Index overview. Each bin preserves peak severity and keyframes regardless of zoom.
     pub fn overview(
         self: &Rc<Self>,
         services: &AppServices,
@@ -296,8 +304,8 @@ impl TimelineLayout {
                             let h = (bin.peak as f32 / layout.max_bytes as f32).sqrt()
                                 * (height - 3.).max(0.)
                                 + 2.;
-                            let color = if bin.issue {
-                                colors::error_crimson()
+                            let color = if let Some(severity) = bin.severity {
+                                severity_color(severity)
                             } else if bin.key {
                                 colors::keyframe_indigo()
                             } else {
@@ -365,7 +373,12 @@ mod tests {
             &original,
             &TimelineLayout::cached(&mut cache, &tab)
         ));
-        assert!(original.bins.iter().any(|bin| bin.issue));
+        assert!(
+            original
+                .bins
+                .iter()
+                .any(|bin| bin.severity == Some(DiagnosticSeverity::Error))
+        );
         assert!(original.bins.iter().any(|bin| bin.key));
         let last = tab.session.frames.last().unwrap().id;
         let pos = original.frame_position(&tab, last).unwrap();
@@ -454,7 +467,16 @@ mod tests {
         for i in 0..(MAX_BINS * 4 + 3) {
             let mut item = template.clone();
             item.byte_len = i % 61;
-            item.has_issue = i % 67 == 0;
+            item.severity = if i % 67 == 0 {
+                Some(DiagnosticSeverity::Error)
+            } else if i % 11 == 0 {
+                Some(DiagnosticSeverity::Warning)
+            } else if i % 17 == 0 {
+                Some(DiagnosticSeverity::Info)
+            } else {
+                None
+            };
+            item.has_issue = item.severity.is_some();
             item.is_keyframe = i % 23 == 0;
             raw.push(item);
             layout.extend(&tab, &raw);
@@ -471,7 +493,10 @@ mod tests {
                 items.iter().map(|item| item.byte_len).max().unwrap()
             );
             assert_eq!(bin.key, items.iter().any(|item| item.is_keyframe));
-            assert_eq!(bin.issue, items.iter().any(|item| item.has_issue));
+            assert_eq!(
+                bin.severity,
+                items.iter().filter_map(|item| item.severity).min()
+            );
         }
     }
 

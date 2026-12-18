@@ -162,6 +162,9 @@ fn synthesize_yuv420_test_frame(
     }
 
     DecodedVideoFrame {
+        blocks: None,
+        block_error: None,
+        source_bit_depth: 8,
         width: W,
         height: H,
         y_plane,

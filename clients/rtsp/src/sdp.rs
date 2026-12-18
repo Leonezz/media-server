@@ -42,6 +42,21 @@ impl std::fmt::Debug for RtspPresentationPlan {
     }
 }
 
+impl RtspPresentationPlan {
+    /// Keep single-video presentations unlayered. A SETUP index is stable across
+    /// RTP source changes and also identifies configurations with no RTP packet.
+    pub(crate) fn video_layer_id(&self, track_index: usize) -> Option<String> {
+        if self.tracks.get(track_index)?.media_type != SDPMediaType::Video {
+            return None;
+        }
+        self.tracks
+            .iter()
+            .enumerate()
+            .any(|(i, track)| i != track_index && track.media_type == SDPMediaType::Video)
+            .then(|| format!("rtsp-{track_index}"))
+    }
+}
+
 /// Outbound media tracks announced by an RTSP publisher (`ANNOUNCE` + `SETUP;mode=record` + `RECORD`).
 #[derive(Debug, Clone, Default)]
 pub struct RtspPublishTracks {
@@ -224,7 +239,7 @@ mod tests {
             Some(VideoConfig::Vp9(Vp9VideoConfig::default())),
             Some(AudioConfig::Opus(OpusConfig::default())),
         );
-        let plan = build_announce_presentation(&base_url, &tracks).unwrap();
+        let mut plan = build_announce_presentation(&base_url, &tracks).unwrap();
         assert_eq!(plan.aggregate_url, base_url);
         assert_eq!(plan.tracks.len(), 2);
         assert_eq!(plan.tracks[0].media_type, SDPMediaType::Audio);
@@ -237,6 +252,11 @@ mod tests {
             plan.tracks[1].setup_url.as_str(),
             "rtsp://127.0.0.1:8554/live/multi/streamid=1"
         );
+        assert_eq!(plan.video_layer_id(1), None);
+        plan.tracks.push(plan.tracks[1].clone());
+        assert_eq!(plan.video_layer_id(0), None);
+        assert_eq!(plan.video_layer_id(1).as_deref(), Some("rtsp-1"));
+        assert_eq!(plan.video_layer_id(2).as_deref(), Some("rtsp-2"));
 
         // Video-only VP8 SDP also roundtrips cleanly
         let vp8_only =
@@ -244,6 +264,7 @@ mod tests {
         let vp8_plan = build_announce_presentation(&base_url, &vp8_only).unwrap();
         assert_eq!(vp8_plan.tracks.len(), 1);
         assert_eq!(vp8_plan.tracks[0].rtpmap.encoding_name, "VP8");
+        assert_eq!(vp8_plan.video_layer_id(0), None);
     }
 
     fn audio_source(config: AudioConfig) -> StreamDescription {

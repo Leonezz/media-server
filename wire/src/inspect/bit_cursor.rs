@@ -229,6 +229,9 @@ impl<R: BitRead + ?Sized> BitCursor for BitReadCursor<'_, R> {}
 
 pub trait TracedBitSource: BitRead {
     const BIT_ORDER: BitOrder;
+    /// Streaming readers stop at the actual failed read, which may be the
+    /// end of a bounded child rather than the end of its enclosing stream.
+    const CONSUMES_ON_EOF: bool = false;
 
     fn wire_pos(&self, base_byte: u32) -> BitPos;
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32);

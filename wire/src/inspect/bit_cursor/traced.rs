@@ -11,12 +11,12 @@ use crate::{
     },
 };
 
-use super::{BitCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource};
+use super::{BitCursor, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource};
 
 /// Traced bit cursor recording exact [`BitSpan`]s, [`FieldDescriptor`] pointers, and diagnostics.
 #[derive(Debug)]
 pub struct InspectBitReader<S> {
-    source: S,
+    pub(super) source: S,
     base_byte: u32,
     builder: SyntaxTreeBuilder,
 }
@@ -39,6 +39,19 @@ impl<S: TracedBitSource> InspectBitReader<S> {
     #[inline]
     pub fn current_pos(&self) -> BitPos {
         self.source.wire_pos(self.base_byte)
+    }
+
+    /// Number of data bits consumed, excluding emulation prevention bytes.
+    #[inline]
+    pub fn logical_bits_read(&self) -> u32 {
+        self.source.logical_bits_read()
+    }
+
+    /// Whether the tree has started omitting output. Standalone inspectors
+    /// can stop optional work at a record boundary. Shared decoders must
+    /// still consume their input and produce the same result.
+    pub fn output_omitted(&self) -> bool {
+        self.builder.output_omitted()
     }
 
     /// Keep wire and logical offsets synchronized even if the read crosses an escape or fails.
@@ -92,6 +105,38 @@ impl<S: TracedBitSource> InspectBitReader<S> {
                 Err(err)
             }
         }
+    }
+
+    /// Trace a byte-aligned field of variable logical length as one node,
+    /// including any emulation prevention bytes inside its physical span.
+    /// The non-tracing cursor must start and finish on a byte boundary.
+    pub fn byte_field<T>(
+        &mut self,
+        field: FieldSpec,
+        read: impl FnOnce(&mut BitReadCursor<'_, S>) -> WireCodecResult<T>,
+        render: impl FnOnce(&T, BitSpan) -> (SyntaxValue, Option<Cow<'static, str>>),
+    ) -> WireCodecResult<T> {
+        let (value, span) = self.read_spanned(field, BitCoding::Blob, |source| {
+            if !source.is_byte_aligned() {
+                return Err(WireCodecError::InvalidData("unaligned byte field start"));
+            }
+            let value = read(&mut BitReadCursor::new(source))?;
+            if !source.is_byte_aligned() {
+                return Err(WireCodecError::InvalidData("unaligned byte field end"));
+            }
+            Ok(value)
+        })?;
+        let (raw, meaning) = render(&value, span);
+        self.builder.push_node(
+            field.descriptor(),
+            None,
+            span,
+            BitCoding::Blob,
+            raw,
+            meaning,
+            NodeStatus::Ok,
+        );
+        Ok(value)
     }
 
     fn trace_primitive<T, F>(
@@ -162,7 +207,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         } else {
             None
         };
-        let (end, end_logical) = if failed == Some(NodeStatus::Truncated) {
+        let (end, end_logical) = if failed == Some(NodeStatus::Truncated) && !S::CONSUMES_ON_EOF {
             self.source.eof_pos(self.base_byte)
         } else {
             (

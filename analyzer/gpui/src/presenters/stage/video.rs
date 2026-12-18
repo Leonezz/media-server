@@ -1,5 +1,8 @@
+mod blocks;
+mod references;
+
 use analyzer_app::AppCommand;
-use analyzer_app::{StageDataKind, VideoMetaSummary};
+use analyzer_app::{StageDataKind, VideoMetaSummary, project_reference_graph};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
@@ -116,8 +119,11 @@ fn render_video_stage(
     let zoom_label = zoom
         .filter(|&z| z != 1.)
         .map_or_else(String::new, |z| format!("{:.0}% · ", z * 100.));
+    let conversion = decoded
+        .filter(|f| f.source_bit_depth > 8)
+        .map_or_else(String::new, |f| format!("{}→8 bit · ", f.source_bit_depth));
     let right_info = format!(
-        "{zoom_label}{dim_str} · {} · {} · GOP #{}",
+        "{conversion}{zoom_label}{dim_str} · {} · {} · GOP #{}",
         meta.kind_badge, meta.codec, meta.gop_index
     );
 
@@ -129,9 +135,17 @@ fn render_video_stage(
     else {
         return div().into_any_element();
     };
+    let tab = services.engine.read(cx).active_tab();
+    let graph = project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack);
+    if let Some(graph) = &graph
+        && let Some(view) = vp
+            .video
+            .reference_graph
+            .filter(|view| view.source == tab.session.source_id)
+    {
+        return references::render_graph(services, tab, graph, view, contributions);
+    }
     let (track_id, nalu_chips) = {
-        let store = services.engine.read(cx);
-        let tab = store.active_tab();
         let track_id = tab.session.frame(frame_id).map(|f| f.track_id);
         let chips: Vec<_> = tab
             .session
@@ -200,12 +214,28 @@ fn render_video_stage(
                 }),
         );
     }
+    if let Some(graph) = &graph {
+        body = body.child(references::render_strip(services, tab, graph));
+    } else if let Some(reason) = tab.session.reference_error(frame_id) {
+        let label = format!("References unavailable · {reason}");
+        body = body.child(
+            div()
+                .id("video-reference-error")
+                .w_full()
+                .flex_none()
+                .truncate()
+                .text_xs()
+                .text_color(colors::text_secondary())
+                .child(label.clone())
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+        );
+    }
     if let Some(diag) = diag_card {
         body = body.child(diag);
     }
     let body = body.child(render_viewport_content(services, cx));
 
-    let shell = StageShell::new(body)
+    let mut shell = StageShell::new(body)
         .header_left(
             ButtonGroup::new("video-channel-group")
                 .xsmall()
@@ -302,7 +332,23 @@ fn render_video_stage(
                     "Zoom in",
                     &ZoomIn,
                 )),
-        )
+        );
+    if let Some(frame) = decoded {
+        if frame.blocks.is_some() {
+            shell = shell.header_left(blocks::buttons(services, vp.video.blocks));
+        } else if let Some(reason) = frame.block_error.clone() {
+            shell = shell.header_left(
+                div()
+                    .id("video-blocks-unavailable")
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .text_color(colors::text_secondary())
+                    .child("Blocks unavailable")
+                    .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx)),
+            );
+        }
+    }
+    let shell = shell
         .header_right(
             div()
                 .min_w_0()
@@ -400,7 +446,7 @@ fn update_video(
     viewport.update(cx, |state, cx| {
         let before = state.video;
         change(&mut state.video);
-        if before != state.video {
+        if state.video.needs_repaint(before) {
             cx.notify();
         }
     });
@@ -409,12 +455,11 @@ fn update_video(
 fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let store = services.engine.read(cx);
     let cached_image = store.active_render_image();
-    let dims = store
-        .active_decode_state()
-        .and_then(DecodeState::frame)
-        .map(|f| (f.width, f.height))
-        .unwrap_or_default();
+    let decoded = store.active_decode_state().and_then(DecodeState::frame);
+    let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
+    let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth)));
     let vp = &services.viewport;
+    let engine = services.engine.clone();
     let vp_layout = vp.clone();
     let vp_move = vp.clone();
     let vp_press = vp.clone();
@@ -494,9 +539,16 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                             update_video(&vp_layout, cx, |state| state.layout(bounds, dims, scale));
                         });
                     }
-                    video
+                    // Use the actual visible area after layout. At high zoom
+                    // there is no need to rasterize the rest of the picture.
+                    let store = engine.read(cx);
+                    let overview = store
+                        .active_decode_state()
+                        .and_then(DecodeState::frame)
+                        .and_then(|frame| blocks::qp_overview(store, &video, frame));
+                    (video, overview)
                 },
-                move |bounds, video, window, _cx| {
+                move |bounds, (video, overview), window, _cx| {
                     let (Some(img), Some(image)) = (cached_image, video.geometry()) else {
                         return;
                     };
@@ -510,6 +562,9 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                         0,
                         false,
                     );
+                    if let Some((map, depth)) = blocks {
+                        blocks::paint(window, bounds, &video, &image, &map, depth, overview);
+                    }
                     if let Some(center) = video.probe().and_then(|p| image.pixel_center(p))
                         && bounds.contains(&center)
                     {
@@ -537,13 +592,11 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
 fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElement {
     let store = services.engine.read(cx);
     let vp = services.viewport.read(cx);
-    let sample = store
-        .active_decode_state()
-        .and_then(DecodeState::frame)
-        .and_then(|frame| {
-            let (x, y) = vp.video.probe()?;
-            frame.probe_pixel(x, y)
-        });
+    let decoded = store.active_decode_state().and_then(DecodeState::frame);
+    let sample = decoded.and_then(|frame| {
+        let (x, y) = vp.video.probe()?;
+        frame.probe_pixel(x, y)
+    });
     let hist = if vp.show_histogram {
         store.active_histogram()
     } else {
@@ -645,6 +698,10 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                             }),
                     )
                 }),
+        )
+        .when_some(
+            decoded.and_then(|frame| blocks::readout(services, cx, frame)),
+            |el, row| el.child(row),
         )
         .when_some(hist, |el, h| {
             let (label, bins) = match store.active_channel_view() {

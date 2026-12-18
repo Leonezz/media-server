@@ -9,6 +9,7 @@ use crate::{
     nalu_header::NaluHeader,
     nalu_type::NALUType,
     pps::Pps,
+    slice::{AvcParameterSets, SliceHeader},
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 
@@ -18,22 +19,51 @@ impl WireInspect for NalUnit {
 
     #[inline]
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Self::read_nalu(cursor, None)
+    }
+}
+
+impl WireInspectWith<&AvcParameterSets> for NalUnit {
+    type Error = H264CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        sets: &AvcParameterSets,
+    ) -> Result<Self, Self::Error> {
+        Self::read_nalu(cursor, Some(sets))
+    }
+}
+
+impl NalUnit {
+    pub(crate) fn read_nalu<C: ByteCursor>(
+        cursor: &mut C,
+        sets: Option<&AvcParameterSets>,
+    ) -> Result<Self, H264CodecError> {
+        Self::read_with_chroma(cursor, sets, |body| sets.and_then(|s| s.pps_chroma(body)))
+    }
+
+    pub(crate) fn read_with_chroma<C: ByteCursor>(
+        cursor: &mut C,
+        sets: Option<&AvcParameterSets>,
+        chroma: impl FnOnce(&[u8]) -> Option<ChromaFormatIdc>,
+    ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
         let header = cursor.scope(f.header, NaluHeader::decode_wire)?;
         let body_start = cursor.current_byte_offset();
         let body = cursor.remaining_bytes(f.body);
-        if C::TRACING && !body.is_empty() {
-            match header.nal_unit_type {
-                NALUType::SPS => {
-                    let rep = Sps::inspect_bytes(body.clone());
-                    cursor.mount_subtree_here(body_start as u32, rep.tree);
+        if C::TRACING {
+            let tree = match header.nal_unit_type {
+                NALUType::SPS => Sps::inspect_bytes(body.clone()).tree,
+                NALUType::PPS => Pps::inspect_bytes_with(body.clone(), chroma(&body)).tree,
+                NALUType::NonIDRSlice | NALUType::IDRSlice => {
+                    SliceHeader::inspect_ebsp(header, &body, sets).tree
                 }
-                NALUType::PPS => {
-                    let rep = Pps::inspect_bytes_with(body.clone(), ChromaFormatIdc::Chroma420);
-                    cursor.mount_subtree_here(body_start as u32, rep.tree);
-                }
-                _ => {}
-            }
+                NALUType::SEI => crate::sei::inspect(&body, sets),
+                NALUType::AccessUnitDelimiter => codec_h26x::inspect_aud(&body, false),
+                _ => return Ok(Self { header, body }),
+            };
+            cursor.mount_subtree_here(body_start as u32, tree);
         }
         Ok(Self { header, body })
     }

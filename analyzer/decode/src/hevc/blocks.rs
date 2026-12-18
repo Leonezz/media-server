@@ -1,0 +1,396 @@
+//! Retain only the selected picture's block metadata. No reconstructed planes,
+//! reference picture handles or decoder scratch buffers escape into this map.
+
+use analyzer_core::model::{BlockRect, MotionVector, Prediction};
+use rusty_h265::{
+    decoder::{CurrentPicture, RefLists},
+    intra::MODE_DC,
+    pic::{Cell as DecodedCell, Motion, PRED_INTER, PRED_INTRA, PRED_SKIP},
+    ps::Sps,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HevcBlock {
+    pub ctu: BlockRect,
+    pub cu: BlockRect,
+    /// Visible part of the decoder's 4×4 luma sample grid, independent of PU and TU sizes.
+    pub cell: BlockRect,
+    /// Nominal sizes before clipping, in luma samples.
+    pub ctu_size: u32,
+    pub cu_size: u32,
+    /// Raster-scan CTU address in the uncropped picture.
+    pub ctu_address: u32,
+    pub tile_id: u32,
+    /// Zero-based slice segment index in decoding order.
+    pub slice_index: usize,
+    pub qp_y: i8,
+    pub slice_qp_y: i8,
+    pub mode: Prediction,
+    /// Derived luma prediction mode (0 planar, 1 DC, 2..=34 angular).
+    /// Unavailable for inter prediction and cells indistinguishable from PCM.
+    pub intra_mode: Option<u8>,
+    /// Whether the containing luma transform block carries coded coefficients.
+    /// False for skip, unknown for possible PCM. Does not describe chroma.
+    pub luma_cbf: Option<bool>,
+    /// L0 and L1 use at the queried position. Motion can vary within one CU.
+    pub motion: [Option<MotionVector>; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ctu {
+    tile_id: u32,
+    slice_index: u16,
+    slice_qp_y: i8,
+}
+
+// The mode (0..=34) and coded-block flag fit in the padding of a Cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Luma(u8);
+
+impl Luma {
+    const CODED: u8 = 1 << 7;
+    const POSSIBLE_PCM: Self = Self(u8::MAX);
+
+    fn from_cell(cell: &DecodedCell, sps: &Sps) -> Self {
+        // PCM samples bypass the transform tree. The decoder leaves them
+        // marked as intra with its default DC mode and no coefficients.
+        // Filter bypass alone is also possible in a transquant-bypass CU.
+        if sps.pcm_enabled
+            && cell.pred_mode == PRED_INTRA
+            && cell.intra_mode == MODE_DC
+            && cell.nz == 0
+            && (!sps.pcm_loop_filter_disabled || cell.filter_bypass != 0)
+            && (sps.log2_min_pcm_cb_size..=sps.log2_max_pcm_cb_size)
+                .contains(&(sps.log2_ctb_size - cell.ct_depth))
+        {
+            return Self::POSSIBLE_PCM;
+        }
+        Self(cell.intra_mode | if cell.nz != 0 { Self::CODED } else { 0 })
+    }
+
+    fn intra_mode(self, prediction: Prediction) -> Option<u8> {
+        (prediction == Prediction::Intra && self != Self::POSSIBLE_PCM)
+            .then_some(self.0 & !Self::CODED)
+    }
+
+    fn cbf(self) -> Option<bool> {
+        (self != Self::POSSIBLE_PCM).then_some(self.0 & Self::CODED != 0)
+    }
+}
+
+// One record per 4×4 luma area. Preserve the decoder's full motion resolution
+// even for partitions narrower than the coding unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cell {
+    cu_size: u8,
+    qp_y: i8,
+    mode: Prediction,
+    luma: Luma,
+    // The decoder uses -1 for an unused list. Keep this compact form until
+    // the query so a pair of Option discriminants isn't stored for every cell.
+    ref_idx: [i8; 2],
+    mv: [[i16; 2]; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HevcBlockMap {
+    crop: BlockRect,
+    ctu_size: u32,
+    ctu_stride: u32,
+    cell_stride: u32,
+    ctus: Box<[Ctu]>,
+    cells: Box<[Cell]>,
+}
+
+impl HevcBlockMap {
+    pub(super) fn from_picture(cur: &CurrentPicture) -> Result<Self, String> {
+        let st = &cur.state;
+        let (x, y, width, height) = cur.pic.crop;
+        if width == 0
+            || height == 0
+            || x.checked_add(width).is_none_or(|right| right > st.width)
+            || y.checked_add(height)
+                .is_none_or(|bottom| bottom > st.height)
+        {
+            return Err("Invalid HEVC conformance window".into());
+        }
+        let mut ctus = Vec::with_capacity(st.ctb_slice.len());
+        for (address, &slice_index) in st.ctb_slice.iter().enumerate() {
+            let header = cur
+                .headers
+                .get(usize::from(slice_index))
+                .ok_or("Missing CTU slice header")?;
+            ctus.push(Ctu {
+                tile_id: st.tile_id[address],
+                slice_index,
+                slice_qp_y: i8::try_from(header.slice_qp).map_err(|_| "Invalid HEVC slice QP")?,
+            });
+        }
+        let mut cells = Vec::with_capacity(st.cell.len());
+        for (i, cell) in st.cell.iter().enumerate() {
+            let mode = match cell.pred_mode {
+                PRED_INTRA => Prediction::Intra,
+                PRED_INTER => Prediction::Inter,
+                PRED_SKIP => Prediction::Skip,
+                _ => return Err("Undecoded HEVC coding unit".into()),
+            };
+            let motion = &st.motion[i];
+            let ref_idx = if mode == Prediction::Intra {
+                [-1; 2]
+            } else {
+                let address = st.ctb_of((i % st.w4) * 4, (i / st.w4) * 4);
+                let slice = usize::from(ctus[address].slice_index);
+                let lists = cur
+                    .ref_lists
+                    .get(slice)
+                    .ok_or("Missing HEVC slice reference lists")?;
+                reference_indices(motion, lists)?
+            };
+            cells.push(Cell {
+                cu_size: (cur.sps.ctb_size >> cell.ct_depth) as u8,
+                qp_y: cell.qp_y,
+                mode,
+                luma: Luma::from_cell(cell, &cur.sps),
+                ref_idx,
+                mv: motion.mv,
+            });
+        }
+        Ok(Self {
+            crop: BlockRect {
+                x: x as u32,
+                y: y as u32,
+                width: width as u32,
+                height: height as u32,
+            },
+            ctu_size: cur.sps.ctb_size,
+            ctu_stride: st.ctb_w as u32,
+            cell_stride: st.w4 as u32,
+            ctus: ctus.into_boxed_slice(),
+            cells: cells.into_boxed_slice(),
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.crop.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.crop.height
+    }
+
+    /// Look up a displayed pixel on the original coded grid. Both grids start
+    /// at the coded origin, even when cropping cuts through a coding unit.
+    pub fn at(&self, x: u32, y: u32) -> Option<HevcBlock> {
+        if x >= self.width() || y >= self.height() {
+            return None;
+        }
+        let x = x + self.crop.x;
+        let y = y + self.crop.y;
+        let address = (y / self.ctu_size) * self.ctu_stride + x / self.ctu_size;
+        let ctu = self.ctus[address as usize];
+        let cell = self.cells[((y / 4) * self.cell_stride + x / 4) as usize];
+        let visible = |size: u32| {
+            let left = x / size * size;
+            let top = y / size * size;
+            let x = left.saturating_sub(self.crop.x);
+            let y = top.saturating_sub(self.crop.y);
+            BlockRect {
+                x,
+                y,
+                width: (left + size - self.crop.x).min(self.width()) - x,
+                height: (top + size - self.crop.y).min(self.height()) - y,
+            }
+        };
+        let cu_size = u32::from(cell.cu_size);
+        Some(HevcBlock {
+            ctu: visible(self.ctu_size),
+            cu: visible(cu_size),
+            cell: visible(4),
+            ctu_size: self.ctu_size,
+            cu_size,
+            ctu_address: address,
+            tile_id: ctu.tile_id,
+            slice_index: usize::from(ctu.slice_index),
+            qp_y: cell.qp_y,
+            slice_qp_y: ctu.slice_qp_y,
+            mode: cell.mode,
+            intra_mode: cell.luma.intra_mode(cell.mode),
+            luma_cbf: cell.luma.cbf(),
+            motion: std::array::from_fn(|i| {
+                let ref_idx = u8::try_from(cell.ref_idx[i]).ok()?;
+                let [dx, dy] = cell.mv[i];
+                Some(MotionVector { dx, dy, ref_idx })
+            }),
+        })
+    }
+}
+
+fn reference_indices(motion: &Motion, lists: &RefLists) -> Result<[i8; 2], String> {
+    let mut out = [-1; 2];
+    for (i, list) in [&lists.l0, &lists.l1].into_iter().enumerate() {
+        if motion.pred_flags & (1 << i) == 0 {
+            continue;
+        }
+        let ref_idx =
+            usize::try_from(motion.ref_idx[i]).map_err(|_| "Negative HEVC reference index")?;
+        let reference = list
+            .get(ref_idx)
+            .ok_or("HEVC reference index outside slice list")?;
+        if reference.poc != motion.ref_poc[i] {
+            return Err("Motion reference POC differs from slice list".into());
+        }
+        out[i] = motion.ref_idx[i];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_h265::{Picture, decoder::RefPic};
+
+    #[test]
+    fn crop_clips_both_grids_and_preserves_motion_inside_a_cu() {
+        let intra = Cell {
+            cu_size: 8,
+            mode: Prediction::Intra,
+            luma: Luma(MODE_DC),
+            qp_y: -3,
+            ref_idx: [-1; 2],
+            mv: [[0; 2]; 2],
+        };
+        let mut cells = vec![intra; 16 * 8];
+        cells[1].luma = Luma(26 | Luma::CODED);
+        let mv = MotionVector {
+            dx: -7,
+            dy: 3,
+            ref_idx: 0,
+        };
+        cells[8..10].fill(Cell {
+            mode: Prediction::Inter,
+            ref_idx: [0, -1],
+            mv: [[-7, 3]; 2],
+            ..intra
+        });
+        cells[9].ref_idx = [-1, 0];
+        let first = Ctu {
+            tile_id: 0,
+            slice_index: 0,
+            slice_qp_y: 5,
+        };
+        let map = HevcBlockMap {
+            crop: BlockRect {
+                x: 2,
+                y: 2,
+                width: 60,
+                height: 28,
+            },
+            ctu_size: 32,
+            ctu_stride: 2,
+            cell_stride: 16,
+            ctus: Box::new([
+                first,
+                Ctu {
+                    tile_id: 1,
+                    slice_index: 1,
+                    ..first
+                },
+            ]),
+            cells: cells.into_boxed_slice(),
+        };
+        let top = map.at(0, 0).unwrap();
+        assert_eq!((top.cu.width, top.cu.height), (6, 6));
+        assert_eq!((top.cell.width, top.cell.height), (2, 2));
+        assert_eq!((top.intra_mode, top.luma_cbf), (Some(1), Some(false)));
+        let adjacent = map.at(2, 1).unwrap();
+        assert_eq!(adjacent.cu, top.cu);
+        assert_eq!((adjacent.cell.x, adjacent.cell.width), (2, 4));
+        assert_eq!(
+            (adjacent.intra_mode, adjacent.luma_cbf),
+            (Some(26), Some(true))
+        );
+        assert_eq!((top.qp_y, top.slice_qp_y), (-3, 5));
+        assert_eq!(map.at(29, 0).unwrap().ctu_address, 0);
+        let next = map.at(30, 0).unwrap();
+        assert_eq!(
+            (next.ctu_address, next.slice_index, next.tile_id),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            next.ctu,
+            BlockRect {
+                x: 30,
+                y: 0,
+                width: 30,
+                height: 28
+            }
+        );
+        assert_eq!(next.cu, map.at(34, 0).unwrap().cu);
+        assert_eq!(map.at(33, 0).unwrap().motion, [Some(mv), None]);
+        assert_eq!(map.at(34, 0).unwrap().motion, [None, Some(mv)]);
+        let last = map.at(59, 27).unwrap();
+        assert_eq!((last.cu.width, last.cu.height), (6, 6));
+        assert_eq!((last.cell.width, last.cell.height), (2, 2));
+        assert!(map.at(60, 0).is_none());
+        assert!(map.at(0, 28).is_none());
+    }
+
+    #[test]
+    fn possible_pcm_does_not_claim_a_dc_prediction_or_coded_block_flag() {
+        let mut sps = Sps {
+            log2_ctb_size: 5,
+            pcm_enabled: true,
+            log2_min_pcm_cb_size: 4,
+            log2_max_pcm_cb_size: 5,
+            ..Default::default()
+        };
+        let mut cell = DecodedCell {
+            pred_mode: PRED_INTRA,
+            intra_mode: MODE_DC,
+            ..Default::default()
+        };
+        let luma = Luma::from_cell(&cell, &sps);
+        assert_eq!(luma.intra_mode(Prediction::Intra), None);
+        assert_eq!(luma.cbf(), None);
+
+        // A DC block with coefficients cannot be PCM.
+        cell.nz = 1;
+        let luma = Luma::from_cell(&cell, &sps);
+        assert_eq!(luma.intra_mode(Prediction::Intra), Some(MODE_DC));
+        assert_eq!(luma.cbf(), Some(true));
+        cell.nz = 0;
+        sps.pcm_loop_filter_disabled = true;
+        assert_eq!(Luma::from_cell(&cell, &sps).cbf(), Some(false));
+        cell.filter_bypass = 1;
+        assert_eq!(Luma::from_cell(&cell, &sps).cbf(), None);
+        cell.ct_depth = 2;
+        assert_eq!(Luma::from_cell(&cell, &sps).cbf(), Some(false));
+    }
+
+    #[test]
+    fn motion_requires_a_matching_slot_in_each_used_list() {
+        let reference = |poc| RefPic {
+            poc,
+            pic: Picture::new(8, 8, 1, 8, 8).into(),
+            is_long_term: false,
+        };
+        let lists = RefLists {
+            l0: vec![reference(0), reference(2)],
+            l1: vec![reference(4)],
+        };
+        let mut m = Motion {
+            pred_flags: 3,
+            ref_poc: [2, 4],
+            ref_idx: [1, 0],
+            mv: [[-11, 5], [0, 0]],
+            ..Default::default()
+        };
+        assert_eq!(reference_indices(&m, &lists).unwrap(), [1, 0]);
+        m.ref_poc[0] = 0;
+        assert!(reference_indices(&m, &lists).is_err());
+        m.ref_idx[0] = -1;
+        assert!(reference_indices(&m, &lists).is_err());
+        m.pred_flags = 2;
+        assert_eq!(reference_indices(&m, &lists).unwrap(), [-1, 0]);
+    }
+}

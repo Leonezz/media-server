@@ -1,0 +1,578 @@
+use std::sync::Arc;
+
+use tokio_util::bytes::Bytes;
+use wire_codec::{
+    BitEncode, BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, WireDecode, WireEncode,
+    WireInspect, WireInspectWith,
+};
+
+use super::{parameters::valid_sps, *};
+use crate::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, avcc::AvccNaluStream,
+    nalu::NalUnit, pps::Pps,
+};
+
+const SPS: &[u8] = &[
+    0x67, 0x64, 0, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 1, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 3,
+    0xc0, 0xf1, 0x83, 0x19, 0x60,
+];
+const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+
+fn params() -> (Sps, Pps) {
+    let mut s = Sps::try_from(&NalUnit::decode_exact(SPS).unwrap()).unwrap();
+    let mut p = Pps::try_from((
+        ChromaFormatIdc::Chroma420,
+        &NalUnit::decode_exact(PPS).unwrap(),
+    ))
+    .unwrap();
+    s.log2_max_frame_num_minus4 = 0;
+    s.log2_max_pic_order_cnt_lsb_minus4 = Some(0);
+    s.pic_order_cnt_type = 0;
+    p.entropy_coding_mode_flag = true;
+    p.pic_init_qp_minus26 = -3;
+    p.num_ref_idx_10_default_active_minus1 = 0;
+    p.num_ref_idx_11_default_active_minus1 = 0;
+    p.weighted_pred_flag = false;
+    p.weighted_bipred_idc = 1;
+    p.deblocking_filter_control_present_flag = true;
+    (s, p)
+}
+
+fn avcc(sps: &Sps, pps: &Pps) -> AvcDecoderConfigurationRecord {
+    AvcDecoderConfigurationRecord::try_from((sps, pps)).unwrap()
+}
+
+fn sets() -> AvcParameterSets {
+    let (s, p) = params();
+    AvcParameterSets::from_avcc(&avcc(&s, &p))
+}
+
+fn coded(kind: u64) -> (Bytes, usize) {
+    let mut w = MsbBitWriter::new();
+    w.write_ue(0).unwrap();
+    w.write_ue(kind).unwrap();
+    w.write_ue(0).unwrap();
+    w.write_bits(4, 0).unwrap();
+    if kind == 7 {
+        w.write_ue(3).unwrap();
+    }
+    w.write_bits(4, 5).unwrap();
+    if kind == 1 {
+        w.write_bit(true);
+    }
+    if kind < 2 {
+        w.write_bit(false); // default reference counts
+        w.write_bit(true);
+        for op in [0, 1, 3] {
+            w.write_ue(op).unwrap();
+        } // modify L0 then stop
+        if kind == 1 {
+            w.write_bit(false); // no L1 modifications
+            w.write_ue(0).unwrap();
+            w.write_ue(0).unwrap();
+            for _ in 0..2 {
+                w.write_bit(true);
+                w.write_se(1).unwrap();
+                w.write_se(-1).unwrap();
+                w.write_bit(false);
+            }
+        }
+    }
+    if kind == 7 {
+        w.write_bits(2, 0).unwrap();
+    } else if kind == 0 {
+        w.write_bit(true);
+        for op in [3, 0, 2, 0] {
+            w.write_ue(op).unwrap();
+        }
+    }
+    if kind < 2 {
+        w.write_ue(2).unwrap();
+    }
+    w.write_se(-2).unwrap();
+    w.write_ue(0).unwrap();
+    w.write_se(1).unwrap();
+    w.write_se(-3).unwrap();
+    let end = w.bits_written();
+    w.write_bits(16, 0xffff).unwrap(); // slice data is not part of the header
+    let h = match kind {
+        7 => 0x65,
+        0 => 0x41,
+        _ => 0x01,
+    };
+    (Bytes::from([&[h][..], &w.into_ebsp_bytes()].concat()), end)
+}
+
+#[test]
+fn idr_p_b_and_non_idr_i_stop_before_slice_data() {
+    let sets = sets();
+    for kind in [7, 0, 1, 2] {
+        let (raw, bits) = coded(kind);
+        let (slice, sps) = sets.parse_slice(&raw).unwrap();
+        assert!(std::ptr::eq(sps, sets.sequences().next().unwrap()));
+        let traced = SliceHeader::inspect_ebsp(
+            NaluHeader::try_from(raw[0]).unwrap(),
+            &raw[1..],
+            Some(&sets),
+        );
+        assert_eq!(traced.parsed.unwrap(), slice);
+        assert_eq!(slice.nal_ref_idc, raw[0] >> 5);
+        assert_eq!(slice.active_refs, [u8::from(kind < 2), u8::from(kind == 1)]);
+        assert_eq!(slice.delta_pic_order_cnt_bottom, 0);
+        assert_eq!(slice.delta_pic_order_cnt, [0; 2]);
+        assert_eq!(slice.bottom_field_flag, None);
+        let report = NalUnit::inspect_bytes_with(raw, &sets);
+        assert!(
+            report.tree.diagnostics.is_empty(),
+            "{kind}: {:?}",
+            report.tree.diagnostics
+        );
+        let node = |path| report.tree.find_by_path(path).unwrap();
+        assert_eq!(node("slice_header").span.effective_bits, bits as u32);
+        assert_eq!(node("slice_qp_delta").value, SyntaxValue::Int(-2));
+        assert_eq!(node("slice_qp_y").value, SyntaxValue::Int(21));
+        assert_eq!(node("slice_beta_offset_div2").value, SyntaxValue::Int(-3));
+        let field = node("frame_num");
+        assert_eq!(
+            report.tree.node_at_bit(field.span.start),
+            BitHit::Node(field.id)
+        );
+        match kind {
+            7 => {
+                assert_eq!(node("idr_pic_id").value, SyntaxValue::UInt(3));
+                assert_eq!(slice.marking, RefMarking::Idr { long_term: false });
+            }
+            0 => {
+                assert_eq!(node("long_term_frame_idx").value, SyntaxValue::UInt(2));
+                assert_eq!(node("abs_diff_pic_num_minus1").value, SyntaxValue::UInt(1));
+                assert_eq!(slice.modifications[0], [RefModification::Subtract(2)]);
+                assert_eq!(
+                    slice.marking,
+                    RefMarking::Adaptive(vec![Mmco::AssignLong {
+                        difference: 1,
+                        index: 2,
+                    }])
+                );
+            }
+            1 => assert_eq!(node("luma_offset_l1").value, SyntaxValue::Int(-1)),
+            _ => assert!(report.tree.find_by_path("idr_pic_id").is_none()),
+        }
+    }
+}
+
+#[test]
+fn b_slice_retains_ordered_overrides_both_lists_and_mmco_operands() {
+    let (mut s, mut p) = params();
+    s.max_num_ref_frames = 4;
+    p.weighted_bipred_idc = 0;
+    p.bottom_field_pic_order_in_frame_present_flag = true;
+    let sets = AvcParameterSets::from_avcc(&avcc(&s, &p));
+    let build = |difference: u64, operations: Option<&[u64]>| {
+        let mut w = MsbBitWriter::new();
+        for value in [0, 1, 0] {
+            w.write_ue(value).unwrap();
+        }
+        w.write_bits(8, 0x65).unwrap(); // frame 6, POC LSB 5
+        w.write_se(-2).unwrap();
+        w.write_bit(true); // direct prediction
+        w.write_bit(true); // override counts
+        w.write_ue(1).unwrap();
+        w.write_ue(0).unwrap();
+        w.write_bit(true);
+        for value in [1, difference, 2, 1, 3] {
+            w.write_ue(value).unwrap();
+        }
+        w.write_bit(true);
+        for value in [0, 2, 3] {
+            w.write_ue(value).unwrap();
+        }
+        w.write_bit(operations.is_some());
+        for &op in operations.unwrap_or_default() {
+            w.write_ue(op).unwrap();
+        }
+        w.write_ue(1).unwrap(); // CABAC
+        w.write_se(0).unwrap();
+        w.write_ue(1).unwrap(); // no deblocking
+        w.write_rbsp_trailing_bits();
+        [&[0x41][..], &w.into_ebsp_bytes()].concat()
+    };
+    let nal = build(15, Some(&[4, 3, 1, 0, 2, 1, 3, 1, 1, 6, 2, 0]));
+    let (slice, _) = sets.parse_slice(&nal).unwrap();
+    assert_eq!(slice.active_refs, [2, 1]);
+    assert_eq!(slice.delta_pic_order_cnt_bottom, -2);
+    assert_eq!(
+        slice.modifications[0],
+        [RefModification::Add(16), RefModification::LongTerm(1)]
+    );
+    assert_eq!(slice.modifications[1], [RefModification::Subtract(3)]);
+    assert_eq!(
+        slice.marking,
+        RefMarking::Adaptive(vec![
+            Mmco::SetMaxLongPlusOne(3),
+            Mmco::ForgetShort(1),
+            Mmco::ForgetLong(1),
+            Mmco::AssignLong {
+                difference: 2,
+                index: 1
+            },
+            Mmco::MarkLong(2),
+        ])
+    );
+    assert_eq!(
+        sets.parse_slice(&build(0, None)).unwrap().0.marking,
+        RefMarking::Sliding
+    );
+    assert_eq!(
+        sets.parse_slice(&build(0, Some(&[5, 0])))
+            .unwrap()
+            .0
+            .marking,
+        RefMarking::Adaptive(vec![Mmco::Reset])
+    );
+    assert!(sets.parse_slice(&build(16, None)).is_err());
+    for ops in [
+        [1, u64::MAX - 1, 0],
+        [1, 15, 0],
+        [2, 4, 0],
+        [4, 5, 0],
+        [6, 4, 0],
+    ] {
+        assert!(sets.parse_slice(&build(0, Some(&ops))).is_err());
+    }
+}
+
+#[test]
+fn first_vcl_test_compares_picture_identity_not_macroblock_or_reference_priority() {
+    let (mut s, mut p) = params();
+    s.pic_order_cnt_type = 1;
+    s.log2_max_pic_order_cnt_lsb_minus4 = None;
+    s.pic_order_cnt_type_1 = Some(
+        crate::sps::PicOrderCntType1::decode_bits_cursor(&mut OwnedRbspBitReader::new([0x70]))
+            .unwrap(),
+    );
+    p.bottom_field_pic_order_in_frame_present_flag = true;
+    let sets = AvcParameterSets::from_avcc(&avcc(&s, &p));
+    let mut w = MsbBitWriter::new();
+    for value in [0, 2, 0] {
+        w.write_ue(value).unwrap();
+    }
+    w.write_bits(4, 5).unwrap();
+    w.write_se(-5).unwrap();
+    w.write_se(4).unwrap();
+    w.write_bit(false);
+    w.write_se(0).unwrap();
+    w.write_ue(1).unwrap();
+    w.write_rbsp_trailing_bits();
+    let nal = [&[0x41][..], &w.into_ebsp_bytes()].concat();
+    let (slice, _) = sets.parse_slice(&nal).unwrap();
+    assert_eq!(slice.delta_pic_order_cnt, [-5, 4]);
+    let mut next = slice.clone();
+    next.first_mb_in_slice = 7;
+    next.nal_ref_idc = 1;
+    next.slice_type = SliceType::P;
+    assert!(slice.same_picture(&next));
+    let changes: &[fn(&mut SliceHeader)] = &[
+        |s| s.nal_ref_idc = 0,
+        |s| s.frame_num += 1,
+        |s| s.pic_parameter_set_id += 1,
+        |s| s.field_pic_flag = Some(true),
+        |s| s.delta_pic_order_cnt[0] += 1,
+        |s| s.delta_pic_order_cnt[1] += 1,
+        |s| s.idr_pic_id = Some(0),
+    ];
+    for change in changes {
+        let mut changed = next.clone();
+        change(&mut changed);
+        assert!(!slice.same_picture(&changed));
+    }
+    let sets = self::sets();
+    let (idr, _) = sets.parse_slice(&coded(7).0).unwrap();
+    let mut changed = idr.clone();
+    changed.idr_pic_id = Some(4);
+    assert!(!idr.same_picture(&changed));
+    changed = idr.clone();
+    changed.pic_order_cnt_lsb = Some(6);
+    assert!(!idr.same_picture(&changed));
+    changed = idr.clone();
+    changed.delta_pic_order_cnt_bottom = 1;
+    assert!(!idr.same_picture(&changed));
+    changed.field_pic_flag = Some(true);
+    changed.bottom_field_flag = Some(true);
+    let mut top = changed.clone();
+    top.bottom_field_flag = Some(false);
+    assert!(!top.same_picture(&changed));
+}
+
+#[test]
+fn fast_parser_rejects_invalid_prefixes_but_does_not_scan_slice_data() {
+    let sets = sets();
+    for bytes in [&[][..], SPS, PPS, &[0x81], &[0x65, 0x80], &[0x05, 0xff]] {
+        assert!(sets.parse_slice(bytes).is_err());
+    }
+    let error = sets.parse_slice(&[0x41, 0, 0, 3, 8, 0xff]).unwrap_err();
+    assert!(error.to_string().contains("EBSP"));
+    let (nal, _) = coded(0);
+    let with_tail = [nal.as_ref(), &[0, 0, 3, 8]].concat();
+    assert_eq!(
+        sets.parse_slice(&nal).unwrap().0,
+        sets.parse_slice(&with_tail).unwrap().0
+    );
+}
+
+#[test]
+fn missing_context_and_truncation_keep_readable_fields() {
+    let (raw, _) = coded(7);
+    let report = NalUnit::inspect_bytes(raw.clone());
+    assert!(report.tree.find_by_path("pic_parameter_set_id").is_some());
+    assert!(report.tree.find_by_path("frame_num").is_none());
+    assert!(
+        report.tree.diagnostics[0]
+            .message
+            .contains("missing H.264 PPS #0")
+    );
+    for len in 1..=3 {
+        let report = NalUnit::inspect_bytes_with(raw.slice(..len), &sets());
+        assert_eq!(
+            report.tree.find_by_path("slice_header").unwrap().status,
+            NodeStatus::Truncated
+        );
+        assert!(report.tree.diagnostics[0].span.byte_range().end <= len);
+    }
+}
+
+#[test]
+fn decoder_configuration_replays_every_parameter_set_in_dependency_order() {
+    let mut sets = AvcParameterSets::default();
+    let (mut s, mut p) = params();
+    s.seq_parameter_set_id = 1;
+    p.seq_parameter_set_id = 1;
+    p.pic_parameter_set_id = 9;
+    let another_sps = NalUnit::from(&s).encode_to_bytes().unwrap();
+    let another_pps = NalUnit::from(&p).encode_to_bytes().unwrap();
+    assert!(sets.observe_bytes(another_sps.clone()));
+    assert!(sets.observe_bytes(another_pps.clone()));
+    assert!(sets.observe_bytes(Bytes::from_static(SPS)));
+    assert!(sets.observe_bytes(Bytes::from_static(PPS)));
+    let mut expected = Vec::new();
+    for nal in [SPS, &another_sps, PPS, &another_pps] {
+        expected.extend_from_slice(&[0, 0, 0, 1]);
+        expected.extend_from_slice(nal);
+    }
+    assert_eq!(sets.annex_b(), expected);
+}
+
+#[test]
+fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
+    let mut active = sets();
+    let initial = active.clone();
+    let (mut s, mut p) = params();
+    p.pic_parameter_set_id = 9;
+    active.update_from_avcc(&avcc(&s, &p));
+    assert!(active.decoder_ebsp(0).is_some());
+    assert!(active.decoder_ebsp(9).is_some());
+    assert!(initial.decoder_ebsp(9).is_none());
+
+    // A new SPS chroma format changes how scaling lists in the PPS are read.
+    s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
+    active.update_from_avcc(&avcc(&s, &p));
+    assert!(active.decoder_ebsp(0).is_none());
+    assert!(active.decoder_ebsp(9).is_some());
+    assert!(initial.decoder_ebsp(0).is_some());
+}
+
+#[test]
+fn invalid_crop_cannot_replace_an_active_sps() {
+    let (mut s, _) = params();
+    let mut sets = sets();
+    let before = sets.annex_b();
+    for (left, bottom) in [(0x7fff_ffff, 0), (0, 360)] {
+        s.frame_cropping = Some(crate::sps::FrameCropping {
+            frame_crop_left_offset: left,
+            frame_crop_right_offset: 1,
+            frame_crop_top_offset: 0,
+            frame_crop_bottom_offset: bottom,
+        });
+        assert!(!valid_sps(&s));
+        assert!(!sets.observe_bytes(NalUnit::from(&s).encode_to_bytes().unwrap()));
+        assert_eq!(sets.annex_b(), before);
+    }
+    s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
+    assert!(valid_sps(&s));
+    assert_eq!(s.get_video_height(), 360);
+}
+
+#[test]
+fn context_is_id_scoped_complete_and_copy_on_write() {
+    let mut sets = AvcParameterSets::default();
+    assert!(!sets.observe_bytes(Bytes::from_static(PPS)));
+    assert!(sets.observe_bytes(Bytes::from_static(SPS)));
+    assert_eq!(sets.pps_chroma(&PPS[1..]), Some(ChromaFormatIdc::Chroma420));
+    assert!(sets.observe_bytes(Bytes::from_static(PPS)));
+    assert!(!sets.observe_bytes(Bytes::from_static(PPS)));
+    assert!(!sets.observe_bytes(Bytes::from_static(SPS)));
+    assert!(!sets.observe_bytes(Bytes::copy_from_slice(&SPS[..SPS.len() - 1])));
+    assert!(!sets.observe_bytes(Bytes::copy_from_slice(&PPS[..PPS.len() - 1])));
+    let before = sets.clone();
+    let (s, mut p) = params();
+    p.seq_parameter_set_id = 1;
+    assert!(!sets.observe_bytes(NalUnit::from(&p).encode_to_bytes().unwrap()));
+    assert!(sets.observe_bytes(NalUnit::from(&s).encode_to_bytes().unwrap()));
+    assert!(!Arc::ptr_eq(&before.sequences, &sets.sequences));
+    assert!(Arc::ptr_eq(&before.pictures, &sets.pictures));
+}
+
+#[test]
+fn avcc_only_applies_in_band_parameters_to_subsequent_nalus() {
+    let (s, p) = params();
+    let (raw, _) = coded(7);
+    let mut sample = Vec::new();
+    for nalu in [
+        raw.clone(),
+        NalUnit::from(&s).encode_to_bytes().unwrap(),
+        NalUnit::from(&p).encode_to_bytes().unwrap(),
+        raw,
+    ] {
+        sample.push(nalu.len() as u8);
+        sample.extend_from_slice(&nalu);
+    }
+    let sets = AvcParameterSets::default();
+    let report = AvccNaluStream::inspect_bytes_with(sample.into(), (1, &sets));
+    assert!(report.parsed.is_ok());
+    assert_eq!(report.tree.diagnostics.len(), 1);
+    assert!(
+        report
+            .tree
+            .find_by_path("entry[0].nalu.slice_header.frame_num")
+            .is_none()
+    );
+    assert!(
+        report
+            .tree
+            .find_by_path("entry[3].nalu.slice_header.slice_qp_delta")
+            .is_some()
+    );
+    assert!(sets.pictures.is_empty());
+}
+
+#[test]
+fn avcc_uses_the_referenced_sps_for_high_444_scaling_lists() {
+    let (mut s, mut p) = params();
+    s.seq_parameter_set_id = 1;
+    let profile = s.profile_idc_related.as_mut().unwrap();
+    profile.chroma_format_idc = ChromaFormatIdc::Chroma444;
+    profile.separate_colour_plane_flag = Some(false);
+    let sps = NalUnit::from(&s).encode_to_bytes().unwrap();
+    p.seq_parameter_set_id = 1;
+    p.more_data = None;
+    let mut w = MsbBitWriter::new();
+    p.encode_bits(&mut w).unwrap();
+    w.write_bit(true); // transform_8x8_flag
+    w.write_bit(true); // pic_scaling_matrix_present_flag
+    w.write_bits(12, 0).unwrap();
+    w.write_se(2).unwrap();
+    w.write_rbsp_trailing_bits();
+    let pps = [&[0x68][..], &w.into_ebsp_bytes()].concat();
+    let missing = NalUnit::inspect_slice(&pps);
+    assert!(
+        missing.tree.diagnostics[0]
+            .message
+            .contains("missing SPS chroma")
+    );
+    assert!(
+        missing
+            .tree
+            .find_by_path("second_chroma_qp_index_offset")
+            .is_none()
+    );
+    let mut config = vec![1, 100, 0, 31, 0xff, 0xe2];
+    for nal in [SPS, sps.as_ref()] {
+        config.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        config.extend_from_slice(nal);
+    }
+    config.push(1);
+    config.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    config.extend_from_slice(&pps);
+    let report = AvcDecoderConfigurationRecord::inspect_slice(&config);
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("second_chroma_qp_index_offset")
+            .unwrap()
+            .value,
+        SyntaxValue::Int(2)
+    );
+    let record = report.parsed.unwrap();
+    let decoded = &record.picture_parameter_sets[0].parameter_set;
+    assert_eq!(
+        decoded
+            .more_data
+            .as_ref()
+            .unwrap()
+            .second_chroma_qp_index_offset,
+        2
+    );
+    let mut state = AvcParameterSets::from_avcc(&record);
+    assert_eq!(
+        state.pps_chroma(&pps[1..]),
+        Some(ChromaFormatIdc::Chroma444)
+    );
+    assert!(!state.observe_bytes(pps.into()));
+}
+
+#[test]
+fn bad_or_missing_headers_do_not_change_plain_nal_decoding() {
+    for raw in [&[][..], &[0x81], &[0xe5, 0x80]] {
+        assert!(NalUnit::decode_exact(raw).is_err());
+        assert!(NalUnit::inspect_slice_with(raw, &sets()).parsed.is_err());
+    }
+    let slice = [0x65, 0x80];
+    assert_eq!(
+        NalUnit::decode_exact(slice.as_slice())
+            .unwrap()
+            .body
+            .as_ref(),
+        &slice[1..]
+    );
+    let report = NalUnit::inspect_slice_with(&slice, &sets());
+    assert_eq!(
+        report.tree.find_by_path("slice_type").unwrap().status,
+        NodeStatus::Truncated
+    );
+    let aud = NalUnit::inspect_slice(&[9, 0xf0]);
+    assert_eq!(
+        aud.tree
+            .find_by_path("primary_pic_type")
+            .unwrap()
+            .span
+            .start,
+        BitPos::from_byte(1)
+    );
+    let sei = NalUnit::inspect_slice(&[
+        6, 5, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x80,
+    ]);
+    assert_eq!(
+        sei.tree.find_by_path("payload_type").unwrap().span.start,
+        BitPos::from_byte(1)
+    );
+}
+
+#[test]
+fn escaped_prefix_maps_back_to_physical_byte_and_rejects_bad_escape() {
+    let mut w = MsbBitWriter::new();
+    w.write_ue(1 << 22).unwrap();
+    w.write_ue(2).unwrap();
+    w.write_ue(0).unwrap();
+    let ebsp = w.into_ebsp_bytes();
+    let header = NaluHeader::try_from(0x41).unwrap();
+    let report = SliceHeader::inspect_ebsp(header, &ebsp, None);
+    assert!(matches!(
+        report.tree.node_at_bit(BitPos::new(2, 0)),
+        BitHit::EmulationPreventionByte { .. }
+    ));
+    assert_eq!(
+        report.tree.find_by_path("slice_type").unwrap().value,
+        SyntaxValue::UInt(2)
+    );
+    let bad = SliceHeader::inspect_ebsp(header, &[0, 0, 3, 8, 0xff], None);
+    assert!(bad.tree.diagnostics[0].message.contains("EBSP"));
+}

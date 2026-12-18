@@ -62,7 +62,7 @@ impl Request {
         session: &AnalysisSession,
         data: Option<&AudioContext>,
     ) -> bool {
-        (self.revision == session.revision || session.append_base_revision() == Some(self.revision))
+        (self.revision == session.revision || session.extends_revision(self.revision))
             && Target {
                 anchor: target.anchor,
                 ..self.target

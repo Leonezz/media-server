@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     path::PathBuf,
     sync::{
@@ -32,6 +33,13 @@ struct DisplayFrame {
     key: DecodeKey,
     picture: DecodedPicture,
     image: Option<Arc<RenderImage>>,
+    qp_overview: OnceCell<Arc<RenderImage>>,
+}
+
+impl DisplayFrame {
+    fn images(self) -> impl Iterator<Item = Arc<RenderImage>> {
+        self.image.into_iter().chain(self.qp_overview.into_inner())
+    }
 }
 
 #[derive(Default)]
@@ -121,6 +129,21 @@ impl EngineStore {
         self.frame_for(self.active_tab())?.image.clone()
     }
 
+    /// The QP texture is independent of the pointer and zoom. Keep it for
+    /// exactly the lifetime of the displayed picture, including GPU eviction.
+    pub fn active_qp_overview(
+        &self,
+        build: impl FnOnce() -> RgbaImage,
+    ) -> Option<Arc<RenderImage>> {
+        let frame = self.frame_for(self.active_tab())?;
+        Some(
+            frame
+                .qp_overview
+                .get_or_init(|| render_image(build()))
+                .clone(),
+        )
+    }
+
     pub fn comparison_picture(
         &self,
         tab: &SessionState,
@@ -194,7 +217,7 @@ impl EngineStore {
             handle.stop();
         }
         if let Some(cache) = self.caches.remove(&sid) {
-            if let Some(img) = cache.frame.and_then(|frame| frame.image) {
+            for img in cache.frame.into_iter().flat_map(DisplayFrame::images) {
                 cx.drop_image(img, window.as_deref_mut());
             }
             if let Some(images) = cache.thumbnails {
@@ -420,8 +443,14 @@ impl EngineStore {
             key,
             picture: result.picture,
             image: result.bgra.map(render_image),
+            qp_overview: OnceCell::new(),
         };
-        if let Some(old) = cache.frame.replace(new_frame).and_then(|frame| frame.image) {
+        for old in cache
+            .frame
+            .replace(new_frame)
+            .into_iter()
+            .flat_map(DisplayFrame::images)
+        {
             cx.drop_image(old, None);
         }
         cx.notify();

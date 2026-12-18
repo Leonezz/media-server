@@ -91,6 +91,9 @@ pub struct TimelineItem {
     pub is_corrupted: bool,
     pub is_error_propagated: bool,
     pub has_issue: bool,
+    /// Most severe linked diagnostic. Corrupt media always displays as an error.
+    #[serde(default)]
+    pub severity: Option<DiagnosticSeverity>,
     pub label: String,
     pub dts_ms: i64,
     pub pts_ms: i64,
@@ -260,7 +263,12 @@ impl TimelineModel {
         self.progress
             .dts
             .finish(frame.dts_ms.saturating_add(frame.duration_ms.unwrap_or(0)));
-        let has_issue = frame.is_corrupted || session.has_frame_issue(frame.id);
+        let severity = if frame.is_corrupted {
+            Some(DiagnosticSeverity::Error)
+        } else {
+            session.frame_severity(frame.id)
+        };
+        let has_issue = severity.is_some();
         let byte_len = session.frame_byte_len(frame.id);
         let delta_pts_ms = if matches!(
             frame.kind,
@@ -373,6 +381,7 @@ impl TimelineModel {
             is_corrupted: frame.is_corrupted,
             is_error_propagated: frame.is_error_propagated,
             has_issue,
+            severity,
             label: format!(
                 "#{} {} {}",
                 frame.index,
@@ -414,8 +423,8 @@ impl TimelineModel {
             .max(1_000);
         let byte_len = pkt.byte_range.len();
         let linked_frame = pkt.frame_id.and_then(|fid| session.frame(fid));
-        let pkt_issues = session.has_packet_issue(pkt.id);
-        let (category, is_keyframe, is_corrupted, is_error_propagated, has_issue) =
+        let pkt_severity = session.issues_for_packet(pkt.id).map(|d| d.severity).min();
+        let (category, is_keyframe, is_corrupted, is_error_propagated, severity) =
             if let Some(frame) = linked_frame {
                 let item = &self.frame_items[frame.id.0 as usize];
                 (
@@ -423,7 +432,7 @@ impl TimelineModel {
                     item.is_keyframe,
                     item.is_corrupted,
                     item.is_error_propagated,
-                    pkt_issues || item.has_issue,
+                    pkt_severity.into_iter().chain(item.severity).min(),
                 )
             } else {
                 let cat = match pkt.inspect_target {
@@ -484,7 +493,7 @@ impl TimelineModel {
                         }
                     }
                 };
-                (cat, false, pkt_issues, false, pkt_issues)
+                (cat, false, false, false, pkt_severity)
             };
 
         self.max_packet_bytes = self.max_packet_bytes.max(byte_len);
@@ -498,7 +507,8 @@ impl TimelineModel {
             is_keyframe,
             is_corrupted,
             is_error_propagated,
-            has_issue,
+            has_issue: severity.is_some(),
+            severity,
             label: format!("PKT #{} {} ({}B)", pkt.index, pkt.protocol, byte_len),
             dts_ms: linked_frame
                 .map(|f| f.dts_ms)
@@ -513,5 +523,51 @@ impl TimelineModel {
             frame_id: pkt.frame_id,
             packet_id: Some(pkt.id),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, demo, ingest};
+
+    #[test]
+    fn timeline_distinguishes_packet_warnings_from_corruption_and_loss() {
+        let source = ByteSource::from_bytes("demo.flv", demo::build_demo_flv_bytes());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        let frame = draft
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        // A duplicate linked to a video frame, an unlinked duplicate, then a missing packet.
+        for (i, seq) in [10, 10, 10, 12].into_iter().enumerate() {
+            let pkt = &mut draft.packets[i];
+            pkt.protocol = "RTP/test".into();
+            pkt.seq = Some(seq);
+            pkt.frame_id = (i == 1).then_some(frame);
+        }
+        let session =
+            SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(source, draft);
+        let model = build_timeline_model(&session);
+        for item in [
+            &model.frame_items[frame.0 as usize],
+            &model.packet_items[1],
+            &model.packet_items[2],
+        ] {
+            assert_eq!(item.severity, Some(DiagnosticSeverity::Warning));
+            assert!(item.has_issue && !item.is_corrupted);
+        }
+        assert_eq!(
+            model.packet_items[3].severity,
+            Some(DiagnosticSeverity::Error)
+        );
+        let corrupt = model
+            .frame_items
+            .iter()
+            .find(|item| item.is_corrupted)
+            .unwrap();
+        assert_eq!(corrupt.severity, Some(DiagnosticSeverity::Error));
     }
 }

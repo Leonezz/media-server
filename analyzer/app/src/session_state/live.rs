@@ -8,6 +8,30 @@ use crate::{AppEffect, StageDataKind, project_stage_data};
 // Bound the number of records projected on the UI thread, even after a long pause.
 const MAX_INLINE_RECORDS: usize = 1024;
 
+/// A second late loss in a damaged GOP can leave the selected frame's
+/// propagated flag and immediate lists unchanged. Compare the replay inputs
+/// only when prefix stability was lost, bounding work on the UI thread.
+fn replay_damage_changed(
+    previous: &AnalysisSession,
+    current: &AnalysisSession,
+    id: analyzer_core::FrameId,
+) -> bool {
+    let Some(frame) = current.frame(id) else {
+        return false;
+    };
+    let start = match current.picture_references(id).map(|p| &p.details) {
+        Some(analyzer_core::PictureDetails::Hevc { decode_start, .. }) => *decode_start,
+        _ => current.nearest_keyframe_before(id),
+    };
+    let Some(start) = start else { return false };
+    let ids = current.track_frames(frame.track_id);
+    let range = ids.partition_point(|&f| f < start)..ids.partition_point(|&f| f < id);
+    range.len() > MAX_INLINE_RECORDS
+        || ids.range(range).any(|&f| {
+            previous.frame(f).map(|f| f.is_corrupted) != current.frame(f).map(|f| f.is_corrupted)
+        })
+}
+
 /// The last snapshot actually applied to a particular tab, plus its current predicate.
 /// Neither timeline rows nor filter results cross back to the worker.
 pub struct LiveSnapshotBase {
@@ -157,6 +181,12 @@ impl SessionState {
         let frame_changed = selection.selected_frame.is_some_and(|id| {
             previous.frame(id) != current.frame(id)
                 || previous.nearest_keyframe_before(id) != current.nearest_keyframe_before(id)
+                // Loss in the preceding GOP can turn a pinned HEVC RASL
+                // into a skipped picture even when the CRA is unchanged.
+                || (!current.extends_revision(previous.revision)
+                    && (previous.picture_references(id) != current.picture_references(id)
+                        || previous.reference_error(id) != current.reference_error(id)
+                        || replay_damage_changed(previous, current, id)))
                 || current.frame(id).is_some_and(|frame| {
                     previous.track(frame.track_id) != current.track(frame.track_id)
                 })
@@ -609,6 +639,56 @@ mod tests {
         assert!(tab.timeline_model.frame_items[0].is_corrupted);
         assert_eq!(tab.filter.append_base_revision(), None);
         assert_equivalent(&tab);
+    }
+
+    #[test]
+    fn a_second_loss_refreshes_a_pinned_frame_even_if_already_damaged() {
+        let mut live = Capture::new();
+        live.push(FrameKind::VideoKey, 0, None, 0);
+        for i in 1..=3 {
+            live.push(FrameKind::VideoDelta, i * 33, None, i * 33_000);
+        }
+        live.draft.frames[1].is_corrupted = true;
+        let mut tab = live.open();
+        tab.select_anchor(EntityAnchor::Frame(FrameId(3)), true);
+        let generation = tab.decode_gen;
+        live.draft.frames[2].is_corrupted = true;
+        live.builder.reset_diagnostics();
+        let next = live.snapshot();
+        assert_eq!(tab.session.frames[3], next.frames[3]);
+        let prepared = tab.live_snapshot_base().prepare(Arc::new(next));
+        tab.apply_live_snapshot(prepared, false, false);
+        assert_ne!(tab.decode_gen, generation);
+    }
+
+    #[test]
+    fn loss_before_a_cra_invalidates_a_pinned_leading_picture() {
+        let stream = include_bytes!("../../../decode/tests/open_gop.h265");
+        let source = ByteSource::from_bytes("live.h265", stream.as_slice().into());
+        let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
+        let mut builder =
+            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
+        let first = builder.snapshot_appended(source.clone(), &mut draft);
+        let rasl = FrameId(12);
+        assert!(!first.picture_references(rasl).unwrap().skipped_rasl());
+        let mut tab = SessionState::new(SessionId(1), "live".into(), None, true, first).0;
+        tab.set_live_follow(false);
+        tab.select_anchor(EntityAnchor::Frame(rasl), true);
+        let generation = tab.decode_gen;
+
+        draft.frames[4].is_corrupted = true;
+        builder.reset_diagnostics();
+        let next = builder.snapshot_appended(source, &mut draft);
+        assert_eq!(tab.session.frame(rasl), next.frame(rasl));
+        assert_eq!(
+            tab.session.nearest_keyframe_before(rasl),
+            next.nearest_keyframe_before(rasl)
+        );
+        assert!(next.picture_references(rasl).unwrap().skipped_rasl());
+        let replay = tab.live_snapshot_base().prepare(Arc::new(next));
+        tab.apply_live_snapshot(replay, false, false);
+        assert_eq!(tab.selection.selected_frame, Some(rasl));
+        assert_ne!(tab.decode_gen, generation);
     }
 
     #[test]

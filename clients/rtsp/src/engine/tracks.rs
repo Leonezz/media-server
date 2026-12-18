@@ -366,10 +366,13 @@ impl RtspClientEngine {
         track_index: usize,
         response: &RtspResponse,
     ) -> RtspClientResult<()> {
-        let descriptor = self
+        let presentation = self
             .presentation
             .as_ref()
-            .and_then(|p| p.tracks.get(track_index))
+            .ok_or(RtspClientError::NoSupportedMediaTracks)?;
+        let descriptor = presentation
+            .tracks
+            .get(track_index)
             .cloned()
             .ok_or_else(|| {
                 RtspClientError::Protocol(format!("missing track descriptor {track_index}"))
@@ -427,13 +430,15 @@ impl RtspClientEngine {
         let local_ssrc = self.config.base_local_ssrc.wrapping_add(track_index as u32);
         let pipeline = match self.role {
             DialogRole::Play => {
-                ClientTrackPipeline::Ingest(Box::new(RtpIngestTrackEngine::from_sdp(
+                let ingest = RtpIngestTrackEngine::from_sdp(
                     descriptor.media_type.clone(),
                     &descriptor.rtpmap,
                     descriptor.fmtp.as_ref(),
                     self.config.reorder_capacity,
                     self.config.max_gap_wait,
-                )?))
+                )?
+                .with_layer_id(presentation.video_layer_id(track_index));
+                ClientTrackPipeline::Ingest(Box::new(ingest))
             }
             DialogRole::Publish => ClientTrackPipeline::Egress(RtpEgressTrackEngine::from_sdp(
                 local_ssrc,

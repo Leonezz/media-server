@@ -7,7 +7,7 @@ use crate::{
     inspect::tree::{BitOrder, BitPos, record_escape_sorted},
 };
 
-use super::{BitCursor, RbspBitCursor, TracedBitSource};
+use super::{BitCursor, InspectBitReader, RbspBitCursor, TracedBitSource};
 
 /// Owned zero-copy streaming RBSP bit reader over [`Bytes`] or `&[u8]` tracking `0x03` escape offsets.
 #[derive(Debug, Clone)]
@@ -220,6 +220,7 @@ impl<B: AsRef<[u8]>> RbspBitCursor for OwnedRbspBitReader<B> {
 
 impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
     const BIT_ORDER: BitOrder = BitOrder::Msb0;
+    const CONSUMES_ON_EOF: bool = true;
 
     #[inline]
     fn wire_pos(&self, base_byte: u32) -> BitPos {
@@ -277,5 +278,35 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
         for idx in self.pending_escapes.drain(..) {
             record_escape_sorted(escapes, base_byte + idx);
         }
+    }
+}
+
+impl InspectBitReader<OwnedRbspBitReader<&[u8]>> {
+    /// Temporarily limit reads to the next `len` *unescaped* bytes. The
+    /// cursor is not rewound or advanced on return. If the declared length
+    /// exceeds the input, field reads report truncation at the physical EOF.
+    /// Retain the zero run across boundaries, including an escape immediately
+    /// before the first byte of the next field.
+    pub fn with_rbsp_bytes<T>(
+        &mut self,
+        len: usize,
+        read: impl FnOnce(&mut Self) -> WireCodecResult<T>,
+    ) -> WireCodecResult<T> {
+        if !self.is_byte_aligned() {
+            return Err(WireCodecError::InvalidData("unaligned RBSP byte region"));
+        }
+        let original = self.source.ebsp;
+        let mut probe = OwnedRbspBitReader::new(original);
+        probe.next_idx = self.source.next_idx;
+        probe.zeros_run = self.source.zeros_run;
+        for _ in 0..len {
+            if probe.pull_next_rbsp_byte().is_none() {
+                break;
+            }
+        }
+        self.source.ebsp = &original[..probe.next_idx];
+        let result = read(self);
+        self.source.ebsp = original;
+        result
     }
 }

@@ -35,6 +35,7 @@ pub struct DecodeKey {
 #[derive(Clone)]
 pub struct DecodedPicture {
     source: SourceId,
+    revision: u64,
     decoded_for: DecodeKey,
     pub state: Arc<DecodeState>,
     pub histogram: Option<Arc<YuvHistogram>>,
@@ -122,7 +123,9 @@ impl DecodeJob {
                     .map_err(|err| err.to_string());
                 return Some(DecodeOutput::Audio(AnalyzedAudio { key, analysis }));
             };
-            let picture = if let Some(picture) = cached {
+            let picture = if let Some(mut picture) = cached {
+                // Advance the validated prefix for the next channel change.
+                picture.revision = session.revision;
                 picture
             } else {
                 let state =
@@ -135,6 +138,7 @@ impl DecodeJob {
                 let histogram = state.frame().map(|frame| Arc::new(frame.yuv_histogram()));
                 DecodedPicture {
                     source: session.source_id,
+                    revision: session.revision,
                     decoded_for: key,
                     state: Arc::new(state),
                     histogram,
@@ -176,11 +180,13 @@ impl DecodeQueue {
         if let Some((_, flag)) = self.running.get(&key.session_id) {
             flag.store(true, Ordering::Relaxed);
         }
-        // A channel switch can reuse the planes, but never a different source,
-        // tab, seek generation or frame (including coincident frame numbers).
+        // A late loss report can invalidate a reference while keeping the
+        // source and frame IDs. Only a proven append preserves prior planes.
         let cached = cached.filter(|picture| {
             matches!(key.mode, DecodeMode::Video(_))
                 && picture.source == session.source_id
+                && (picture.revision == session.revision
+                    || session.extends_revision(picture.revision))
                 && picture.decoded_for.session_id == key.session_id
                 && picture.decoded_for.decode_gen == key.decode_gen
                 && picture.decoded_for.frame_id == key.frame_id
@@ -252,7 +258,9 @@ impl Drop for DecodeQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::FrameKind;
+    use analyzer_core::{
+        ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
+    };
     use analyzer_decode::build_decodable_demo_flv_bytes;
 
     fn fixture() -> (Arc<AnalysisSession>, DecodeKey) {
@@ -401,6 +409,51 @@ mod tests {
             assert!(job.request.cached.is_none());
             queue.finish(job.run());
         }
+    }
+
+    #[test]
+    fn cached_hevc_planes_follow_stable_appends_but_not_late_damage_replay() {
+        let stream = include_bytes!("../../decode/tests/open_gop.h265");
+        let source = ByteSource::from_bytes("live.h265", stream.as_slice().into());
+        let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
+        let mut builder =
+            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
+        let mut queue = DecodeQueue::default();
+        let mut render = |snapshot, channel, cached| {
+            let key = DecodeKey {
+                session_id: SessionId(1),
+                frame_id: FrameId(4),
+                decode_gen: DecodeGen(1),
+                mode: DecodeMode::Video(channel),
+            };
+            queue.enqueue(key, Arc::new(snapshot), cached);
+            let done = queue.next_job(key.session_id).unwrap().run();
+            finish_video(&mut queue, done)
+        };
+        let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut picture = render(snapshot, ChannelView::Rgb, None).picture;
+        assert!(matches!(&*picture.state, DecodeState::Ready(_)));
+        let original = picture.state.clone();
+        for view in [ChannelView::LumaY, ChannelView::ChromaV] {
+            // The decoder may not be polled at every publication.
+            builder.snapshot_appended(source.clone(), &mut draft);
+            let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
+            picture = render(snapshot, view, Some(picture)).picture;
+            assert!(Arc::ptr_eq(&original, &picture.state));
+        }
+
+        // A late report damages the IDR referenced by the selected delta picture.
+        draft.frames[3].is_corrupted = true;
+        builder.reset_diagnostics();
+        let repair = builder.snapshot_appended(source.clone(), &mut draft);
+        let replay = builder.snapshot_appended(source, &mut draft);
+        assert!(replay.extends_revision(repair.revision));
+        assert!(!replay.extends_revision(picture.revision));
+        let damaged = render(replay, ChannelView::Rgb, Some(picture));
+        assert!(!Arc::ptr_eq(&original, &damaged.picture.state));
+        assert!(damaged.summary().corrupted);
+        assert!(damaged.bgra.is_none());
+        assert!(damaged.picture.histogram.is_none());
     }
 
     #[test]

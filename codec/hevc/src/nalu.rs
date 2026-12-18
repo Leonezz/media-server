@@ -6,12 +6,14 @@ use std::{borrow::Cow, num::NonZeroU8};
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireSchema, ebsp::unescape_ebsp_to_rbsp, inspect_rbsp,
+    WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema, ebsp::unescape_ebsp_to_rbsp,
+    inspect_rbsp,
 };
 
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     params::{HevcPps, HevcSps, HevcVps},
+    slice::{HevcParameterSets, SlicePps, SliceSps, inspect_slice, is_base_slice},
 };
 
 /// Closed 6-bit ITU-T H.265 Table 7-1 NAL unit type (`0..=63`).
@@ -65,6 +67,16 @@ impl HevcNaluType {
             return Err(HevcCodecError::InvalidNaluType(val));
         }
         Ok(Self::from_6bits(val))
+    }
+
+    /// Extract the type even when a truncated NAL lacks its second header byte.
+    pub const fn from_header_byte(first: u8) -> Self {
+        Self::from_6bits(first >> 1)
+    }
+
+    /// Match a parameter-set prefix before a second NAL header byte is available.
+    pub const fn is_parameter_set_header(first: u8) -> bool {
+        first & 0x80 == 0 && Self::from_header_byte(first).is_parameter_set()
     }
 
     pub const fn from_6bits(val: u8) -> Self {
@@ -325,7 +337,7 @@ impl HevcNaluHeader {
         if (word & 0x8000) != 0 {
             return Err(HevcCodecError::NonZeroForbiddenBit);
         }
-        let nal_unit_type = HevcNaluType::from_6bits(((word >> 9) & 0x3F) as u8);
+        let nal_unit_type = HevcNaluType::from_header_byte(bytes[0]);
         let layer_id = HevcLayerId(((word >> 3) & 0x3F) as u8);
         let tid_plus1 = HevcTemporalIdPlus1::try_new((word & 0x07) as u8)?;
         Ok(Self {
@@ -447,6 +459,18 @@ impl WireInspect for HevcNalUnit {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(c, &HevcParameterSets::default())
+    }
+}
+
+impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        sets: &HevcParameterSets,
+    ) -> HevcCodecResult<Self> {
         let f = &Self::F;
         let header = HevcNaluHeader::decode_wire(c)?;
         let start = c.current_byte_offset();
@@ -459,11 +483,19 @@ impl WireInspect for HevcNalUnit {
                     inspect_rbsp(HevcVps::F.vps_rbsp, &payload, |b| HevcVps::decode_rbsp(b)).tree
                 }
                 HevcNaluType::SpsNut => {
-                    inspect_rbsp(HevcSps::F.sps_rbsp, &payload, |b| HevcSps::decode_rbsp(b)).tree
+                    inspect_rbsp(HevcSps::F.sps_rbsp, &payload, |b| SliceSps::decode_rbsp(b)).tree
                 }
                 HevcNaluType::PpsNut => {
-                    inspect_rbsp(HevcPps::F.pps_rbsp, &payload, |b| HevcPps::decode_rbsp(b)).tree
+                    inspect_rbsp(HevcPps::F.pps_rbsp, &payload, |b| SlicePps::decode_rbsp(b)).tree
                 }
+                HevcNaluType::PrefixSeiNut if header.layer_id == HevcLayerId::BASE => {
+                    crate::sei::inspect(&payload, sets)
+                }
+                HevcNaluType::PrefixSeiNut | HevcNaluType::SuffixSeiNut => {
+                    codec_h26x::inspect_sei(&payload)
+                }
+                HevcNaluType::AudNut => codec_h26x::inspect_aud(&payload, true),
+                _ if is_base_slice(header) => inspect_slice(&payload, header, sets),
                 _ => return Ok(Self { header, payload }),
             };
             c.mount_subtree_here(start as u32, tree);

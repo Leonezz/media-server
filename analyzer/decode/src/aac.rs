@@ -2,7 +2,10 @@
 use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame, SourceId, TrackId,
 };
-use codec_aac::adts::AdtsHeader;
+use codec_aac::{
+    adts::AdtsHeader,
+    mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType,
+};
 use symphonia_codec_aac::AacDecoder as Decoder;
 use symphonia_core::{
     codecs::audio::{AudioCodecParameters, AudioDecoder as _, well_known::CODEC_ID_AAC},
@@ -10,6 +13,7 @@ use symphonia_core::{
     units::{Duration, Timestamp},
 };
 use tokio_util::bytes::Bytes;
+use wire_codec::{BitDecode, MsbBitReader};
 
 use crate::{AudioDecoder, DecodeError, DecodeResult, DecodedAudioChunk};
 
@@ -75,24 +79,20 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Bytes> 
                     "ADTS with multiple raw data blocks".into(),
                 ));
             }
-            if header.channel_configuration == 0 {
-                return Err(DecodeError::UnsupportedTrack(
-                    "ADTS with an in-band program config element".into(),
-                ));
-            }
             if header.aac_frame_length != bytes.len()
                 || frame.payload_range.start != frame.byte_range.start + header.payload_offset()
                 || frame.payload_range.end != frame.byte_range.end
             {
                 return Err(failed("ADTS payload does not match its header"));
             }
-            // Decoder-only AudioSpecificConfig with default GA flags.
-            let object_type = header.profile + 1;
-            let rate_index = header.sampling_frequency_index;
-            Ok(Bytes::copy_from_slice(&[
-                (object_type << 3) | (rate_index >> 1),
-                (rate_index << 7) | (header.channel_configuration << 3),
-            ]))
+            header
+                .audio_specific_config()
+                .map(|asc| Bytes::copy_from_slice(&asc))
+                .ok_or_else(|| {
+                    DecodeError::UnsupportedTrack(
+                        "ADTS with an in-band program config element".into(),
+                    )
+                })
         }
         _ => Err(DecodeError::UnsupportedTrack(
             "AAC requires FLV or ADTS framing".into(),
@@ -101,7 +101,9 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Bytes> 
 }
 
 fn open_decoder(config: &[u8]) -> DecodeResult<Decoder> {
-    if config[0] >> 3 != 2 {
+    if AudioObjectType::decode_bits(&mut MsbBitReader::new(config)).ok()
+        != Some(AudioObjectType::AACLC)
+    {
         return Err(DecodeError::UnsupportedTrack(
             "Only AAC-LC is supported".into(),
         ));

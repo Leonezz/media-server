@@ -13,6 +13,64 @@ use crate::{
     source::ByteSource,
 };
 
+/// Half-open rectangle in visible luma samples, clipped to the conformance window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prediction {
+    Intra,
+    Inter,
+    Skip,
+    Direct,
+    Pcm,
+}
+
+/// Final predicted displacement in quarter-luma samples and its active list index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionVector {
+    pub dx: i16,
+    pub dy: i16,
+    pub ref_idx: u8,
+}
+
+/// One decoded probe sample shared by the decoder and headless projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockDetails {
+    Avc {
+        transform_8x8: Option<bool>,
+        cbp: Option<u8>,
+        cabac: bool,
+    },
+    Hevc {
+        tile_id: u32,
+        cell: BlockRect,
+        intra_mode: Option<u8>,
+        luma_cbf: Option<bool>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoBlock {
+    /// Raster grid (MB or CTU) and actual coding unit, clipped to the preview.
+    pub grid: BlockRect,
+    pub grid_size: u32,
+    pub address: u32,
+    pub unit: BlockRect,
+    pub unit_size: u32,
+    pub slice_index: usize,
+    pub qp_y: i8,
+    pub slice_qp_y: i8,
+    pub mode: Prediction,
+    pub motion: [Option<MotionVector>; 2],
+    pub details: BlockDetails,
+}
+
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -464,7 +522,9 @@ pub struct SessionSummary {
 pub struct AnalysisSession {
     pub source_id: SourceId,
     pub revision: u64,
-    pub(crate) append_base: Option<u64>,
+    // Only the builder can certify an append. Changing the public revision
+    // number alone must never extend the decoder's cache lifetime.
+    pub(crate) stable_revisions: Range<u64>,
     pub origin: SessionOrigin,
     pub(crate) index: SessionIndex,
     pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
@@ -488,7 +548,15 @@ impl AnalysisSession {
     /// The immediately preceding revision when previously published records,
     /// their issue links and track metadata are unchanged. Compare source IDs too.
     pub fn append_base_revision(&self) -> Option<u64> {
-        self.append_base
+        self.revision
+            .checked_sub(1)
+            .filter(|&r| self.extends_revision(r))
+    }
+
+    /// True if all snapshots since this earlier revision preserved their prefix.
+    /// The caller must also match the source ID. Replays start a new chain.
+    pub fn extends_revision(&self, revision: u64) -> bool {
+        self.revision == self.stable_revisions.end && self.stable_revisions.contains(&revision)
     }
 
     /// Open and index a media recording or capture from disk via `memmap2`.

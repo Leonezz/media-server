@@ -44,6 +44,12 @@ pub struct YuvHistogram {
 /// Decoded YUV 4:2:0 planar video frame ready for channel isolation, pixel probe, and GPU upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedVideoFrame {
+    /// Captured with the selected picture only. Coordinates match the cropped preview.
+    pub blocks: Option<std::sync::Arc<crate::VideoBlockMap>>,
+    /// A failed optional inspection does not invalidate a decoded preview.
+    pub block_error: Option<String>,
+    /// Precision before the conversion to 8-bit preview planes, including probes.
+    pub source_bit_depth: u8,
     pub width: u32,
     pub height: u32,
     pub y_plane: Vec<u8>,
@@ -54,6 +60,20 @@ pub struct DecodedVideoFrame {
 }
 
 impl DecodedVideoFrame {
+    pub fn avc_blocks(&self) -> Option<&crate::AvcBlockMap> {
+        match self.blocks.as_deref()? {
+            crate::VideoBlockMap::Avc(map) => Some(map),
+            crate::VideoBlockMap::Hevc(_) => None,
+        }
+    }
+
+    pub fn hevc_blocks(&self) -> Option<&crate::HevcBlockMap> {
+        match self.blocks.as_deref()? {
+            crate::VideoBlockMap::Hevc(map) => Some(map),
+            crate::VideoBlockMap::Avc(_) => None,
+        }
+    }
+
     pub fn probe_pixel(&self, x: u32, y: u32) -> Option<PixelSample> {
         if x >= self.width || y >= self.height || self.width == 0 || self.height == 0 {
             return None;

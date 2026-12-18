@@ -29,10 +29,14 @@ fn hover_text(item: &TimelineItem) -> String {
         format!("DTS {} · PTS {} ms", item.dts_ms, item.pts_ms)
     };
     // Packet labels already include the packet size.
-    if matches!(item.anchor, analyzer_core::EntityAnchor::Packet(_)) {
+    let text = if matches!(item.anchor, analyzer_core::EntityAnchor::Packet(_)) {
         format!("{} · {time}", item.label)
     } else {
         format!("{} · {time} · {} B", item.label, item.byte_len)
+    };
+    match item.severity {
+        Some(severity) => format!("{} · {text}", severity.label()),
+        None => text,
     }
 }
 
@@ -528,6 +532,8 @@ mod tests {
         );
         frame.pts_ms = 170;
         assert!(hover_text(&frame).contains("DTS 125 · PTS 170 ms"));
+        frame.severity = Some(analyzer_core::DiagnosticSeverity::Warning);
+        assert!(hover_text(&frame).starts_with("WARN · "));
         let packet = &tab.timeline_model.packet_items[0];
         assert_eq!(
             hover_text(packet).matches('B').count(),

@@ -92,6 +92,149 @@ mod tests {
     }
 
     #[test]
+    fn rtsp_interleaved_video_tracks_keep_their_own_parameter_sets_and_gops() {
+        use std::io::{BufRead, BufReader, Write};
+
+        use analyzer_core::FrameKind;
+        use wire_codec::SyntaxValue;
+
+        // The audio m-line shifts both video SETUP indices. Each H.264 track
+        // uses SPS/PPS 0, PT 96 and the same RTP timestamps and sequence numbers,
+        // but frame_num widths are 4/8 bits and initial QPs are 26/29.
+        const PPS_1: &[u8] = &[0x68, 0x53, 0x8f, 0x20];
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=tracks\r\nt=0 0\r\na=control:*\r\n\
+                   m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:audio\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+                   a=fmtp:96 profile-level-id=42001e;packetization-mode=1;sprop-parameter-sets=Z0IAHtoFB+Q=,aM48gA==\r\na=control:a\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+                   a=fmtp:96 profile-level-id=42001e;sprop-parameter-sets=Z0IAHpWgUH5A,aM4NyA==\r\na=control:b\r\n";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rtsp://{}/tracks", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_nodelay(true).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut rtsp = BufReader::new(socket);
+            for seq in 1..=6 {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(rtsp.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let socket = rtsp.get_mut();
+                write!(socket, "RTSP/1.0 200 OK\r\nCSeq: {seq}\r\n").unwrap();
+                match seq {
+                    1 => write!(socket, "\r\n"),
+                    2 => write!(
+                        socket,
+                        "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+                        sdp.len()
+                    ),
+                    3..=5 => {
+                        let ch = (seq - 3) * 2;
+                        write!(
+                            socket,
+                            "Session: live\r\nTransport: RTP/AVP/TCP;unicast;interleaved={ch}-{}\r\n\r\n",
+                            ch + 1
+                        )
+                    }
+                    _ => write!(socket, "Session: live\r\n\r\n"),
+                }
+                .unwrap();
+            }
+            // B arrives first. A starts another GOP while B sends a P slice.
+            // A later timestamp lets the depacketizer release the last slices.
+            let a: &[u8] = &[0x65, 0xb8, 0x4a, 0x80];
+            let b: &[u8] = &[0x65, 0xb8, 0x04, 0xa8];
+            let p: &[u8] = &[0x41, 0xe0, 0x22, 0xa0];
+            // A's second IDR still selects PPS 0 from the SDP. Its STAP-A
+            // announces PPS 1, so the RTP adapter emits an avcC with only PPS 1.
+            let refresh = [&[0x78, 0, 4][..], PPS_1, &[0, 4], a].concat();
+            for (seq, pair) in [[b, a], [p, &refresh], [b, a], [p, a]]
+                .into_iter()
+                .enumerate()
+            {
+                for (track, nal) in [2u8, 1].into_iter().zip(pair) {
+                    let socket = rtsp.get_mut();
+                    let size = (12 + nal.len()) as u8;
+                    socket
+                        .write_all(&[b'$', track * 2, 0, size, 0x80, 0xe0, 0, seq as u8 + 1])
+                        .unwrap();
+                    socket
+                        .write_all(&(90_000 + seq as u32 * 3_000).to_be_bytes())
+                        .unwrap();
+                    socket.write_all(&[0, 0, 0, track]).unwrap();
+                    socket.write_all(nal).unwrap();
+                }
+            }
+        });
+        let handle = LiveCaptureHandle::start(url).unwrap();
+        wait_for_eof(&handle);
+        server.join().unwrap();
+        let session = handle.snapshot();
+        assert_eq!(session.tracks.len(), 2, "{:?}", handle.status());
+        let mut gops = Vec::new();
+        let mut updated = None;
+        for frame in &session.frames {
+            let track = session.track(frame.track_id).unwrap();
+            if frame.kind == FrameKind::Config {
+                let raw = session
+                    .source
+                    .slice_bytes(frame.byte_range.clone())
+                    .unwrap();
+                if session.track_configs(track.id).last() == Some(&frame.id) {
+                    assert_eq!(track.decoder_config.as_ref(), Some(&raw));
+                }
+                if raw.ends_with(PPS_1) {
+                    assert_eq!(frame.gop_index, 1);
+                    updated = Some(track.id);
+                } else {
+                    assert_eq!(frame.gop_index, 0);
+                }
+                continue;
+            }
+            let packets = session.packets_of(frame.id);
+            assert_eq!(packets.len(), 1);
+            let (width, qp) = match packets[0].protocol.as_str() {
+                "RTP(00000001)" => (4, 26),
+                "RTP(00000002)" => (8, 29),
+                other => panic!("unexpected packet {other}"),
+            };
+            assert!(
+                session.picture_references(frame.id).is_some(),
+                "{:?}",
+                session.reference_error(frame.id)
+            );
+            let sets = session.avc_decoder_parameters(frame.id).unwrap();
+            assert!(sets.decoder_ebsp(0).is_some());
+            assert_eq!(
+                sets.decoder_ebsp(1).is_some(),
+                updated == Some(frame.track_id)
+            );
+            // The depacketizer can prepend the active SPS/PPS to an IDR.
+            let slice = *frame.sub_units.last().unwrap();
+            let stack = session.resolve_lineage(EntityAnchor::SubUnit(slice));
+            let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            assert!(view.error_message.is_none(), "{:?}", view.error_message);
+            let field = |name| view.tree.find_by_path(name).unwrap();
+            assert_eq!(field("frame_num").span.effective_bits, width);
+            assert_eq!(field("slice_qp_y").value, SyntaxValue::Int(qp));
+            gops.push((frame.track_id, frame.gop_index));
+        }
+        let (b, a) = (session.tracks[0].id, session.tracks[1].id);
+        assert_eq!(updated, Some(a));
+        assert!(
+            gops.starts_with(&[(b, 1), (a, 1), (b, 1), (a, 2), (b, 2), (a, 3)]),
+            "{gops:?}"
+        );
+    }
+
+    #[test]
     fn live_httpflv_keeps_headers_and_body_separate_from_reports_and_export() {
         let bytes = sample_flv();
         let handle = LiveCaptureHandle::start(serve_flv(bytes.clone())).unwrap();
@@ -902,6 +1045,25 @@ mod tests {
                     frame: Bytes::from_static(&[1, 2, 3]),
                 },
             },
+        }
+    }
+
+    #[test]
+    fn only_multivideo_rtsp_layers_split_the_live_video_track() {
+        for (format, layers) in [
+            (InputFormat::Rtsp, [None, None]),
+            (InputFormat::Unknown, [Some("low"), Some("high")]),
+        ] {
+            let mut acc = accumulator::LiveSessionAccumulator::new("live", format);
+            for (seq, layer) in layers.into_iter().enumerate() {
+                let mut item = media(seq as u64);
+                item.frame = item.frame.with_video_layer(layer.map(str::to_owned));
+                acc.push_media_frame(item);
+            }
+            let session = acc.snapshot();
+            assert_eq!(session.tracks.len(), 1);
+            assert_eq!(session.frames[0].gop_index, 1);
+            assert_eq!(session.frames[1].gop_index, 2);
         }
     }
 

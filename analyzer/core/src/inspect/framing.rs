@@ -1,27 +1,23 @@
 //! Inspect the container in packet coordinates, then offset the codec trace once.
+use crate::{
+    AnalysisSession, CodecKind, InspectTarget,
+    ingest::ivf::{IvfFrame, IvfHeader},
+};
 use codec_av1::obu::Av1ObuStream;
+use codec_h26x::annexb::AnnexB;
 use codec_h264::nalu::NalUnit;
 use codec_hevc::nalu::HevcNalUnit;
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::superframe::Vp9Superframe;
 use tokio_util::bytes::Bytes;
-use wire_codec::{
-    ByteCursor, StructSchema, SyntaxTree, WireCodecError, WireCodecResult, WireInspect, WireSchema,
-};
-
-use crate::{
-    AnalysisSession, CodecKind, InspectTarget,
-    ingest::{
-        annexb::start_code_len,
-        ivf::{IvfFrame, IvfHeader},
-    },
-};
+use wire_codec::{SyntaxTree, WireInspect, WireInspectWith};
 
 pub(super) fn inspect(
     session: &AnalysisSession,
     target: InspectTarget,
     slice: &Bytes,
     frame: Option<crate::FrameId>,
+    parameters: &super::VideoParameters,
 ) -> (Bytes, SyntaxTree, Option<String>) {
     let (raw, mut tree, error) = match target {
         InspectTarget::IvfHeader => {
@@ -30,7 +26,10 @@ pub(super) fn inspect(
         InspectTarget::IvfFrame => {
             super::from_report(slice, IvfFrame::inspect_bytes(slice.clone()))
         }
-        InspectTarget::AnnexB => super::from_report(slice, AnnexB::inspect_bytes(slice.clone())),
+        InspectTarget::AnnexB => super::from_report(
+            slice,
+            AnnexB::inspect_bytes_with(slice.clone(), AnnexB::payload_range(slice)),
+        ),
         _ => unreachable!("framing target"),
     };
     // Even a truncated payload has a span covering precisely the received bytes.
@@ -53,8 +52,10 @@ pub(super) fn inspect(
         },
     };
     let (subtree, codec_error) = match codec {
-        Some(CodecKind::H264) => super::trace(NalUnit::inspect_bytes(body)),
-        Some(CodecKind::Hevc) => super::trace(HevcNalUnit::inspect_bytes(body)),
+        Some(CodecKind::H264) => super::trace(NalUnit::inspect_bytes_with(body, parameters.avc())),
+        Some(CodecKind::Hevc) => {
+            super::trace(HevcNalUnit::inspect_bytes_with(body, parameters.hevc()))
+        }
         Some(CodecKind::Vp8) => super::trace(Vp8Frame::inspect_bytes(body)),
         Some(CodecKind::Vp9) => super::trace(Vp9Superframe::inspect_sample(body)),
         Some(CodecKind::Av1) => super::trace(Av1ObuStream::inspect_bytes(body)),
@@ -62,29 +63,6 @@ pub(super) fn inspect(
     };
     tree.mount_subtree(payload.id, offset, subtree);
     (raw, tree, error.or(codec_error))
-}
-
-#[derive(WireSchema)]
-#[wire(name = "annex_b")]
-#[wire_transient(start_code, hex)]
-#[wire_transient(payload)]
-struct AnnexB;
-
-impl WireInspect for AnnexB {
-    type Error = WireCodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> WireCodecResult<Self> {
-        let mut prefix = [0; 4];
-        let n = c.peek_up_to(&mut prefix);
-        let len = start_code_len(&prefix[..n]);
-        // The ingester also accepts a single bare NAL with a file extension hint.
-        if len != 0 {
-            c.bytes(Self::F.start_code, len)?;
-        }
-        c.bytes(Self::F.payload, c.remaining().max(1))?;
-        Ok(Self)
-    }
 }
 
 #[cfg(test)]
@@ -162,6 +140,52 @@ mod tests {
         assert!(dangling.error_message.is_some());
         assert_eq!(span(&dangling, "start_code"), 0..3);
         assert!(session.packets[2].frame_id.is_none());
+    }
+
+    #[test]
+    fn annex_b_hevc_sei_timing_uses_only_preceding_sps() {
+        // libx265 64x64 at 25 fps, GOP 12, 200k bitrate, 400k VBV, hrd=1.
+        // Repeat the same picture timing before the SPS to check random access.
+        let timing = [0x4e, 1, 1, 2, 1, 0x0a, 0x80];
+        let sps = [
+            0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0xa0, 0x20, 0x81, 5,
+            0x96, 0x56, 0x69, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0x0c,
+            0xb0, 0x0e, 0x67, 0x2f, 0, 0x18, 0x6a, 0, 0x30, 0xd6, 0x40,
+        ];
+        let buffering = [0x4e, 1, 0, 7, 0x80, 4, 0x1e, 0xb0, 0x15, 0xf9, 0x10, 0x80];
+        let mut bytes = BytesMut::new();
+        let suffix = [0x50, 1, 144, 4, 0x03, 0xe8, 1, 0x90, 0x80];
+        for nal in [timing.as_slice(), &sps, &buffering, &timing, &suffix] {
+            bytes.extend_from_slice(&[0, 0, 1]);
+            bytes.extend_from_slice(nal);
+        }
+        let session = AnalysisSession::from_source(
+            ByteSource::from_bytes("timing.hevc", bytes.freeze()),
+            InputFormat::AnnexBHevc,
+        )
+        .unwrap();
+        // FFmpeg trace_headers positions are relative to the NAL header.
+        for (i, name, bit, width, value) in [
+            (3, "au_cpb_removal_delay_minus1", 32, 8, 1),
+            (3, "pic_dpb_output_delay", 40, 6, 2),
+            (2, "nal_initial_cpb_removal_delay", 43, 20, 135_000),
+            (2, "nal_initial_cpb_removal_offset", 63, 20, 45_000),
+        ] {
+            let p = packet(&session, i);
+            let field = p.tree.find_by_path(name).unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(value));
+            assert_eq!(field.span.effective_bits, width);
+            let pos = BitPos::from_total_bits(3, bit);
+            assert_eq!(field.span.start, pos);
+            assert_eq!(p.tree.node_at_bit(pos), BitHit::Node(field.id));
+        }
+        assert!(session.sub_units[3].label.contains("Prefix SEI"));
+        assert!(session.sub_units[4].label.contains("Suffix SEI"));
+        let metadata = packet(&session, 4);
+        assert_eq!(span(&metadata, "max_content_light_level"), 7..9);
+        let early = packet(&session, 0);
+        assert!(early.tree.find_by_path("pic_dpb_output_delay").is_none());
+        assert_eq!(span(&early, "payload_bytes"), 7..9);
     }
 
     #[test]

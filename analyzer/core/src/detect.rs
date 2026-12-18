@@ -1,6 +1,11 @@
 use std::path::Path;
 
+use codec_aac::adts::AdtsHeader;
+use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
+use codec_h26x::annexb::start_code_len;
+use codec_hevc::nalu::HevcNaluType;
 use serde::{Deserialize, Serialize};
+use wire_codec::{ByteReader, WireDecode};
 
 /// Detected container, elementary-bitstream, capture, or text-signaling input format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19,6 +24,10 @@ pub enum InputFormat {
 }
 
 impl InputFormat {
+    pub const fn is_annex_b(self) -> bool {
+        matches!(self, Self::AnnexBH264 | Self::AnnexBHevc)
+    }
+
     #[inline]
     pub const fn short_label(self) -> &'static str {
         match self {
@@ -89,27 +98,32 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
         }
     }
 
-    // Check Annex-B start codes (3-byte `00 00 01` or 4-byte `00 00 00 01`)
-    if let Some(sc_end) = find_first_start_code_end(bytes)
-        && sc_end < bytes.len()
+    let prefix = start_code_len(bytes);
+    if prefix != 0
+        && let Some(&first) = bytes.get(prefix)
     {
-        return sniff_annexb_codec(bytes[sc_end]);
+        return if HevcNaluType::is_parameter_set_header(first) {
+            InputFormat::AnnexBHevc
+        } else {
+            InputFormat::AnnexBH264
+        };
     }
 
-    // ADTS syncword 0xFFF with layer bits == 00
-    if bytes.len() >= 7 && bytes[0] == 0xff && (bytes[1] & 0xf6) == 0xf0 {
+    if bytes.len() >= AdtsHeader::LEN && AdtsHeader::has_syncword(bytes) {
         return InputFormat::AacAdts;
     }
 
-    // AV1 low-overhead OBU heuristic (forbidden=0, has_size_field=1, common first OBU type)
-    if let Some(&b0) = bytes.first()
-        && (b0 & 0x80) == 0
-        && (b0 & 0x02) != 0
+    if let Ok(header) = Av1ObuHeader::decode(&mut ByteReader::new(bytes))
+        && header.has_size_field
+        && matches!(
+            header.obu_type,
+            Av1ObuType::SequenceHeader
+                | Av1ObuType::TemporalDelimiter
+                | Av1ObuType::FrameHeader
+                | Av1ObuType::Frame
+        )
     {
-        let obu_type = (b0 >> 3) & 0x0f;
-        if matches!(obu_type, 1 | 2 | 3 | 6) {
-            return InputFormat::Av1Obu;
-        }
+        return InputFormat::Av1Obu;
     }
 
     InputFormat::Unknown
@@ -142,26 +156,4 @@ fn looks_like_sdp(bytes: &[u8]) -> bool {
         return false;
     };
     s.starts_with("v=0\r\n") || s.starts_with("v=0\n")
-}
-
-fn find_first_start_code_end(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x00, 0x01] {
-        return Some(4);
-    }
-    if bytes.len() >= 3 && bytes[..3] == [0x00, 0x00, 0x01] {
-        return Some(3);
-    }
-    None
-}
-
-fn sniff_annexb_codec(first_header_byte: u8) -> InputFormat {
-    let hevc_type = (first_header_byte & 0x7e) >> 1;
-    let h264_type = first_header_byte & 0x1f;
-    if matches!(hevc_type, 32..=34) && (first_header_byte & 0x80) == 0 {
-        return InputFormat::AnnexBHevc;
-    }
-    if matches!(h264_type, 1..=12) && (first_header_byte & 0x80) == 0 {
-        return InputFormat::AnnexBH264;
-    }
-    InputFormat::AnnexBH264
 }

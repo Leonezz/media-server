@@ -1,0 +1,264 @@
+//! Slice context in decoding order. An in-band parameter set becomes visible
+//! at its end, including to following NALs in the same access unit. Container
+//! sequence headers replace a track's set of IDs. RTP updates only the supplied IDs.
+
+use std::sync::{Arc, LazyLock};
+
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
+    slice::AvcParameterSets,
+};
+use codec_hevc::{
+    hvcc::HevcDecoderConfigurationRecord, nalu::HevcNaluType, slice::HevcParameterSets,
+};
+use wire_codec::WireDecode;
+
+use crate::{
+    AnalysisSession, ByteSource, EntityAnchor, FrameId, InputFormat, SubUnit, SubUnitKind,
+};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum VideoParameters {
+    #[default]
+    Missing,
+    Avc(Arc<AvcParameterSets>),
+    Hevc(Arc<HevcParameterSets>),
+}
+
+impl VideoParameters {
+    pub(crate) fn avc(&self) -> &AvcParameterSets {
+        static EMPTY: LazyLock<AvcParameterSets> = LazyLock::new(AvcParameterSets::default);
+        match self {
+            Self::Avc(sets) => sets,
+            _ => &EMPTY,
+        }
+    }
+
+    pub(crate) fn hevc(&self) -> &HevcParameterSets {
+        static EMPTY: LazyLock<HevcParameterSets> = LazyLock::new(HevcParameterSets::default);
+        match self {
+            Self::Hevc(sets) => sets,
+            _ => &EMPTY,
+        }
+    }
+}
+
+pub(super) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
+    match *kind {
+        SubUnitKind::AvcDecoderConfig | SubUnitKind::HevcDecoderConfig => true,
+        SubUnitKind::H264Nalu { nal_type } => {
+            matches!(
+                NALUType::try_from(nal_type),
+                Ok(NALUType::SPS | NALUType::PPS)
+            )
+        }
+        SubUnitKind::HevcNalu { nal_type } => {
+            HevcNaluType::try_from_u8(nal_type).is_ok_and(HevcNaluType::is_parameter_set)
+        }
+        _ => false,
+    }
+}
+
+/// One entry per change, shared across snapshots and projected onto the local
+/// offsets of an HTTP chunk when its packet list becomes available.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ParameterTimeline(imbl::OrdMap<usize, VideoParameters>);
+
+impl ParameterTimeline {
+    pub(crate) fn at(&self, start: usize) -> &VideoParameters {
+        self.0
+            .get_prev(&start)
+            .map_or(&VideoParameters::Missing, |(_, params)| params)
+    }
+
+    pub(crate) fn record(&mut self, offset: usize, next: &VideoParameters) {
+        // An in-band NAL can end at the start of a configuration record.
+        // The later snapshot owns that offset. Late inserts stay in wire order.
+        let previous = self.at(offset);
+        let unchanged = match (previous, next) {
+            (VideoParameters::Missing, VideoParameters::Missing) => true,
+            (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
+            (VideoParameters::Hevc(a), VideoParameters::Hevc(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !unchanged {
+            self.0.insert(offset, next.clone());
+        }
+    }
+
+    pub(super) fn observe(&mut self, format: InputFormat, source: &ByteSource, unit: &SubUnit) {
+        let Ok(bytes) = source.slice_bytes(unit.byte_range.clone()) else {
+            return;
+        };
+        // RTSP starts with the SDP configuration. Later records are synthesized
+        // from the latest RTP parameter sets and may carry only a single PPS.
+        // Their packet links can arrive after the media frame, so use the track
+        // snapshot at the record's offset even during a full index rebuild.
+        let prior_config = || match format {
+            InputFormat::Rtsp => self.at(unit.byte_range.start),
+            _ => &VideoParameters::Missing,
+        };
+        let next = match unit.kind {
+            SubUnitKind::AvcDecoderConfig => AvcDecoderConfigurationRecord::decode_exact(bytes)
+                .map(|cfg| {
+                    let mut sets = prior_config().avc().clone();
+                    sets.update_from_avcc(&cfg);
+                    VideoParameters::Avc(Arc::new(sets))
+                })
+                .unwrap_or_default(),
+            SubUnitKind::HevcDecoderConfig => HevcDecoderConfigurationRecord::decode_exact(bytes)
+                .map(|cfg| {
+                    let mut sets = prior_config().hevc().clone();
+                    sets.update_from_hvcc(&cfg);
+                    VideoParameters::Hevc(Arc::new(sets))
+                })
+                .unwrap_or_default(),
+            SubUnitKind::H264Nalu { .. } => {
+                let mut sets = self.at(unit.byte_range.start).avc().clone();
+                if !sets.observe_bytes(bytes) {
+                    return;
+                }
+                VideoParameters::Avc(Arc::new(sets))
+            }
+            SubUnitKind::HevcNalu { .. } => {
+                let mut sets = self.at(unit.byte_range.start).hevc().clone();
+                if !sets.observe_bytes(bytes) {
+                    return;
+                }
+                VideoParameters::Hevc(Arc::new(sets))
+            }
+            _ => return,
+        };
+        // A nested PPS must see the SPS of its own avcC, including when a
+        // previous record reused the same ID.
+        // In-band parameter sets only affect subsequent NALs.
+        let offset = match unit.kind {
+            SubUnitKind::AvcDecoderConfig | SubUnitKind::HevcDecoderConfig => unit.byte_range.start,
+            _ => unit.byte_range.end,
+        };
+        self.record(offset, &next);
+    }
+}
+
+impl AnalysisSession {
+    pub(crate) fn video_parameters(
+        &self,
+        frame: Option<FrameId>,
+        start: usize,
+    ) -> &VideoParameters {
+        // Compatibility LineageLayer values only carry their original source range.
+        let frame = frame.or_else(|| match self.anchor_at_offset(start)? {
+            EntityAnchor::Frame(id) => Some(id),
+            EntityAnchor::Packet(id) => self.packet(id)?.frame_id,
+            EntityAnchor::SubUnit(id) => Some(self.sub_unit(id)?.frame_id),
+            _ => None,
+        });
+        frame
+            .and_then(|id| self.frame(id))
+            .and_then(|frame| self.index.parameters.get(&frame.track_id))
+            .map_or(&VideoParameters::Missing, |changes| changes.at(start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtsp_updates_only_announced_ids_while_flv_replaces_all_sets() {
+        use std::num::NonZeroU32;
+
+        use codec_hevc::params::{HevcPps, HevcPpsId, HevcSps};
+        use tokio_util::bytes::Bytes;
+        use wire_codec::WireEncode;
+
+        use crate::{InspectTarget, SubUnitId};
+
+        let avcc = |pps: &[u8]| {
+            // Baseline SPS 0 and one of two PPSs referencing it.
+            let header = [
+                1, 0x42, 0, 0x1e, 0xff, 0xe1, 0, 8, 0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4, 1, 0, 4,
+            ];
+            Bytes::from([&header[..], pps].concat())
+        };
+        let hvcc = |id| {
+            let dim = NonZeroU32::new(192).unwrap();
+            let sps = HevcSps::minimal_main(dim, dim, Default::default());
+            let pps = HevcPps {
+                pps_id: HevcPpsId::try_new(id).unwrap(),
+                ..Default::default()
+            };
+            HevcDecoderConfigurationRecord::from_parameter_sets(
+                vec![],
+                vec![sps.to_nalu().encode_to_bytes().unwrap()],
+                vec![pps.to_nalu().encode_to_bytes().unwrap()],
+                &sps,
+            )
+            .encode_to_bytes()
+            .unwrap()
+        };
+        let active = |params: &VideoParameters| {
+            [0, 1].map(|id| match params {
+                VideoParameters::Avc(sets) => sets.decoder_ebsp(id).is_some(),
+                VideoParameters::Hevc(sets) => sets.decoder_parameters(id).is_some(),
+                VideoParameters::Missing => false,
+            })
+        };
+        for (kind, inspect_target, records) in [
+            (
+                SubUnitKind::AvcDecoderConfig,
+                InspectTarget::H264AvccConfig,
+                [
+                    avcc(&[0x68, 0xce, 0x3c, 0x80]),
+                    avcc(&[0x68, 0x53, 0x8f, 0x20]),
+                ],
+            ),
+            (
+                SubUnitKind::HevcDecoderConfig,
+                InspectTarget::HevcHvccConfig,
+                [hvcc(0), hvcc(1)],
+            ),
+        ] {
+            let source = ByteSource::from_bytes("configs", records.concat().into());
+            let split = records[0].len();
+            for format in [InputFormat::Rtsp, InputFormat::Flv] {
+                let mut timeline = ParameterTimeline::default();
+                for (i, byte_range) in [0..split, split..source.len()].into_iter().enumerate() {
+                    let unit = SubUnit {
+                        id: SubUnitId(i as u32),
+                        frame_id: FrameId(i as u32),
+                        kind: kind.clone(),
+                        label: String::new(),
+                        byte_range,
+                        inspect_target,
+                    };
+                    timeline.observe(format, &source, &unit);
+                }
+                assert_eq!(active(timeline.at(0)), [true, false]);
+                assert_eq!(
+                    active(timeline.at(split)),
+                    [format == InputFormat::Rtsp, true]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_offset_has_one_effective_snapshot() {
+        let mut timeline = ParameterTimeline::default();
+        let initial = VideoParameters::Avc(Arc::default());
+        let update = VideoParameters::Hevc(Arc::default());
+        timeline.record(7, &initial);
+        timeline.record(11, &initial);
+        timeline.record(11, &update);
+        timeline.record(11, &initial);
+        timeline.record(11, &update);
+        assert_eq!(timeline.0.len(), 2);
+        timeline.record(8, &VideoParameters::Missing);
+        timeline.record(10, &initial);
+        assert!(matches!(timeline.at(9), VideoParameters::Missing));
+        assert!(matches!(timeline.at(6), VideoParameters::Missing));
+        assert!(matches!(timeline.at(10), VideoParameters::Avc(_)));
+        assert!(matches!(timeline.at(11), VideoParameters::Hevc(_)));
+    }
+}

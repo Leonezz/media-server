@@ -15,6 +15,8 @@ pub struct NalUnit {
 }
 
 impl NalUnit {
+    pub const HEADER_LEN: usize = 1;
+
     #[inline]
     pub const fn new(header: NaluHeader, body: Bytes) -> Self {
         Self { header, body }
@@ -23,7 +25,7 @@ impl NalUnit {
     /// Exact encoded byte length (`1 + body.len()`) in O(1).
     #[inline]
     pub fn encoded_len(&self) -> usize {
-        1 + self.body.len()
+        Self::HEADER_LEN + self.body.len()
     }
 }
 

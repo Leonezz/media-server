@@ -170,6 +170,49 @@ impl FieldRegistry {
                 },
                 BuiltinFieldEntry {
                     descriptor: FieldDescriptor {
+                        key: "frame.poc",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Int,
+                        description: "H.264 or HEVC picture order count within the coded sequence",
+                        example: "frame.poc == 2",
+                        enum_values: &[],
+                    },
+                    eval: |frame, session| {
+                        Some(FieldValue::Int(session.picture_references(frame.id)?.poc))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
+                        key: "frame.reference",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Bool,
+                        description: "Reference picture in H.264 or the current HEVC temporal sub-layer",
+                        example: "frame.reference == true",
+                        enum_values: &["true", "false"],
+                    },
+                    eval: |frame, session| {
+                        Some(FieldValue::Bool(
+                            session.picture_references(frame.id)?.is_reference,
+                        ))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
+                        key: "frame.missing_refs",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Int,
+                        description: "Unavailable active L0/L1 slots across slices, excluding skipped HEVC RASLs",
+                        example: "frame.missing_refs > 0",
+                        enum_values: &[],
+                    },
+                    eval: |frame, session| {
+                        let picture = session.picture_references(frame.id)?;
+                        (!picture.skipped_rasl())
+                            .then(|| FieldValue::Int(picture.missing_slot_count() as i64))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
                         key: "frame.keyframe",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Bool,

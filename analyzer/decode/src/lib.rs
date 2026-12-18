@@ -1,16 +1,22 @@
 mod aac;
+mod avc;
+mod blocks;
 mod context;
 pub mod demo;
 #[cfg(test)]
 mod diagnostic;
 pub mod errors;
 pub mod frame;
-pub mod openh264_backend;
+mod hevc;
 mod opus;
 mod spectrum;
 pub mod traits;
+mod video;
 
 pub use aac::AacDecoder;
+pub use analyzer_core::model::{BlockRect, MotionVector, Prediction};
+pub use avc::{AvcBlock, AvcBlockMap};
+pub use blocks::{BlockDetails, VideoBlock, VideoBlockMap};
 pub use context::{AudioContext, AudioSpan, analyze_audio_context};
 pub use demo::build_decodable_demo_flv_bytes;
 pub use errors::{DecodeError, DecodeResult};
@@ -18,10 +24,17 @@ pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,
 };
-pub use openh264_backend::HybridVideoDecoder;
+pub use hevc::{HevcBlock, HevcBlockMap};
 pub use opus::OpusDecoder;
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
+pub use video::HybridVideoDecoder;
+
+/// Compatibility path for callers that imported the original backend.
+#[doc(hidden)]
+pub mod openh264_backend {
+    pub use crate::HybridVideoDecoder;
+}
 
 /// Codec state belongs to one session. Each backend validates its own input
 /// framing and restores its prediction state after non-sequential selections.
@@ -221,6 +234,9 @@ mod tests {
                 panic!("expected picture for keyframe {}", key.id.0);
             };
             assert_eq!((frame.width, frame.height), dimensions);
+            let map = frame.blocks.expect("macroblocks for current SPS");
+            assert!(map.at(dimensions.0 - 1, dimensions.1 - 1).is_some());
+            assert!(map.at(dimensions.0, 0).is_none());
         }
     }
 
@@ -251,6 +267,26 @@ mod tests {
             .expect("has recovery IDR");
         assert_ne!(first_idr.id, recovery_idr.id);
 
+        // Verify the same bytes consumed by the decoder can be inspected as
+        // complete I/P headers, including the second configuration epoch.
+        for frame in [first_idr, first_clean_p, recovery_idr] {
+            let stack = session.resolve_lineage(analyzer_core::EntityAnchor::Frame(frame.id));
+            let tag = stack.slots[0].active_node().unwrap();
+            let view = analyzer_core::inspect_lineage_node(&session, tag).unwrap();
+            for name in ["slice_type", "frame_num", "slice_qp_delta", "slice_qp_y"] {
+                assert!(
+                    view.tree.find_by_path(name).is_some(),
+                    "Missing {name} in frame {:?}: {:?}",
+                    frame.id,
+                    view.tree.diagnostics
+                );
+            }
+            assert_eq!(
+                view.tree.find_by_path("idr_pic_id").is_some(),
+                frame.kind == FrameKind::VideoKey
+            );
+        }
+
         let mut hybrid = HybridVideoDecoder::new();
 
         let DecodeState::Ready(f0) = hybrid.decode_frame(&session, first_idr.id) else {
@@ -276,6 +312,14 @@ mod tests {
             panic!("expected Ready decode for GOP 2 recovery IDR");
         };
         assert!(f_rec.label.contains("OpenH264"));
+        for frame in [&f0, &fp, &f_rec] {
+            assert!(
+                matches!(frame.blocks.as_deref(), Some(VideoBlockMap::Avc(_))),
+                "{:?}",
+                frame.block_error
+            );
+        }
+        assert!(f_prop.blocks.is_none());
     }
 
     #[test]

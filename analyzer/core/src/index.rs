@@ -1,3 +1,6 @@
+pub(crate) mod parameters;
+pub(crate) mod references;
+
 use std::{ops::Range, sync::LazyLock};
 
 use imbl::{HashMap, OrdMap, OrdSet};
@@ -46,6 +49,8 @@ struct Region {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SessionIndex {
+    parameters: HashMap<TrackId, parameters::ParameterTimeline>,
+    pub(crate) references: references::ReferenceIndex,
     frame_issues: HashMap<FrameId, Vec<DiagnosticId>>,
     packet_issues: HashMap<PacketId, Vec<DiagnosticId>>,
     configs: HashMap<TrackId, SnapshotVec<FrameId>>,
@@ -70,27 +75,13 @@ fn fragmented(format: InputFormat, frame: &crate::MediaFrame) -> bool {
 
 impl SessionIndex {
     /// The same path builds a recording from scratch or extends a frozen live index.
-    pub(crate) fn build(
+    pub(crate) fn build_media(
         format: InputFormat,
+        source: &crate::ByteSource,
         draft: &IngestDraft,
-        issues: &SnapshotVec<DiagnosticIssue>,
         base: Option<&AnalysisSession>,
     ) -> Self {
         let mut index = base.map(|s| s.index.clone()).unwrap_or_default();
-        for d in issues.range(base.map_or(0, |s| s.diagnostics.len())..) {
-            if let Some(fid) = d.frame_id {
-                index.frame_issues.entry(fid).or_default().push(d.id);
-            }
-            if let Some(pid) = d.packet_id {
-                index.packet_issues.entry(pid).or_default().push(d.id);
-            }
-            match d.severity {
-                DiagnosticSeverity::Error => index.errors += 1,
-                DiagnosticSeverity::Warning => index.warnings += 1,
-                DiagnosticSeverity::Info => {}
-            }
-        }
-
         let mut regions = Vec::new();
         let mut add = |range: &Range<usize>, anchor| {
             if !range.is_empty() {
@@ -108,6 +99,38 @@ impl SessionIndex {
         }
 
         for frame in draft.frames.range(base.map_or(0, |s| s.frames.len())..) {
+            if matches!(frame.codec, crate::CodecKind::H264 | crate::CodecKind::Hevc) {
+                for unit in frame
+                    .sub_units
+                    .iter()
+                    .filter_map(|id| draft.sub_units.get(id.0 as usize))
+                {
+                    if parameters::is_parameter_unit(&unit.kind) {
+                        index
+                            .parameters
+                            .entry(frame.track_id)
+                            .or_default()
+                            .observe(format, source, unit);
+                        // The record already includes the SPS/PPS sub-units exposed
+                        // for navigation. Do not apply them a second time.
+                        if matches!(
+                            unit.kind,
+                            crate::SubUnitKind::AvcDecoderConfig
+                                | crate::SubUnitKind::HevcDecoderConfig
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                if !matches!(format, InputFormat::Pcap | InputFormat::PcapNg) {
+                    index.references.observe(
+                        frame,
+                        &draft.sub_units,
+                        source,
+                        index.parameters.get(&frame.track_id),
+                    );
+                }
+            }
             if !fragmented(format, frame) {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));
             }
@@ -185,6 +208,23 @@ impl SessionIndex {
         }
         index.append_regions(regions);
         index
+    }
+
+    /// Run after the doctor has evaluated the picture lists in this index.
+    pub(crate) fn append_issues<'a>(&mut self, issues: impl Iterator<Item = &'a DiagnosticIssue>) {
+        for d in issues {
+            if let Some(fid) = d.frame_id {
+                self.frame_issues.entry(fid).or_default().push(d.id);
+            }
+            if let Some(pid) = d.packet_id {
+                self.packet_issues.entry(pid).or_default().push(d.id);
+            }
+            match d.severity {
+                DiagnosticSeverity::Error => self.errors += 1,
+                DiagnosticSeverity::Warning => self.warnings += 1,
+                DiagnosticSeverity::Info => {}
+            }
+        }
     }
 
     fn append_regions(&mut self, mut batch: Vec<Region>) {
@@ -295,13 +335,21 @@ impl AnalysisSession {
     }
 
     pub fn issues_for_frame(&self, id: FrameId) -> Vec<&DiagnosticIssue> {
+        self.frame_diagnostics(id).collect()
+    }
+
+    /// The most severe reported issue. Bitstream corruption is tracked separately.
+    pub fn frame_severity(&self, id: FrameId) -> Option<DiagnosticSeverity> {
+        self.frame_diagnostics(id).map(|issue| issue.severity).min()
+    }
+
+    fn frame_diagnostics(&self, id: FrameId) -> impl Iterator<Item = &DiagnosticIssue> {
         self.index
             .frame_issues
             .get(&id)
             .into_iter()
             .flatten()
             .filter_map(|id| self.diagnostics.get(id.0 as usize))
-            .collect()
     }
 
     pub fn issues_for_packet(&self, id: PacketId) -> impl Iterator<Item = &DiagnosticIssue> {

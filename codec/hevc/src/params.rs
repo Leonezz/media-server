@@ -11,6 +11,7 @@ use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
     ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
+    slice::{SlicePps, SliceSps},
 };
 
 /// Validated 4-bit ITU-T H.265 `vps_video_parameter_set_id` (`0..=15`).
@@ -581,6 +582,14 @@ impl From<HevcVps> for HevcNalUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "hevc_sps_nalu")]
 #[wire_scope(sps_rbsp)]
+#[wire_transient(log2_max_pic_order_cnt_lsb_minus4)]
+#[wire_transient(sps_sub_layer_ordering_info_present_flag)]
+#[wire_scope(sub_layer_ordering)]
+#[wire_transient(sps_max_dec_pic_buffering_minus1)]
+#[wire_transient(sps_max_num_reorder_pics)]
+#[wire_transient(sps_max_latency_increase_plus1)]
+#[wire_transient(log2_min_luma_coding_block_size_minus3)]
+#[wire_transient(log2_diff_max_min_luma_coding_block_size)]
 #[wire_transient(conformance_window_flag)]
 #[wire_computed(
     cropped_resolution,
@@ -826,7 +835,13 @@ impl WireInspect for HevcSps {
             });
         }
         let rem = c.remaining();
-        c.rbsp_bits(Self::F.sps_rbsp, rem, Self::decode_rbsp)
+        if C::TRACING {
+            c.rbsp_bits(Self::F.sps_rbsp, rem, |b| {
+                SliceSps::decode_rbsp(b).map(|record| record.sps)
+            })
+        } else {
+            c.rbsp_bits(Self::F.sps_rbsp, rem, Self::decode_rbsp)
+        }
     }
 }
 
@@ -961,7 +976,13 @@ impl WireInspect for HevcPps {
             });
         }
         let rem = c.remaining();
-        c.rbsp_bits(Self::F.pps_rbsp, rem, Self::decode_rbsp)
+        if C::TRACING {
+            c.rbsp_bits(Self::F.pps_rbsp, rem, |b| {
+                SlicePps::decode_rbsp(b).map(|record| record.pps)
+            })
+        } else {
+            c.rbsp_bits(Self::F.pps_rbsp, rem, Self::decode_rbsp)
+        }
     }
 }
 

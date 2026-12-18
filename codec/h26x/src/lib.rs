@@ -1,0 +1,859 @@
+//! Shared AVC/HEVC NAL unit framing, supplemental enhancement information and access unit delimiters.
+
+pub mod annexb;
+mod user_data;
+
+use std::{borrow::Cow, ops::Range};
+
+use wire_codec::{
+    BitCursor, BitRead, BitSpan, ByteReader, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec,
+    InspectBitReader, InspectLabel, RbspBitCursor, SyntaxTree, SyntaxValue, WireCodecError,
+    WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
+};
+
+/// A length-prefixed NAL unit or the first framing error in an AVC/HEVC sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LengthPrefixedNalu {
+    /// Complete NAL bytes, excluding the length prefix.
+    Complete(Range<usize>),
+    /// Available NAL bytes, possibly empty if only the length was received.
+    Truncated(Range<usize>),
+    /// Remaining bytes of an incomplete length prefix.
+    TruncatedPrefix(Range<usize>),
+    /// The configured length width is outside 1..=4 bytes.
+    InvalidWidth(u8),
+}
+
+/// Walk a sample without copying. Ranges are relative to `data`. Empty NALs
+/// are skipped, and a malformed tail is reported once after all complete NALs.
+pub fn length_prefixed_nalus(data: &[u8], width: u8) -> impl Iterator<Item = LengthPrefixedNalu> {
+    let mut cursor = Some(ByteReader::from_slice(data));
+    std::iter::from_fn(move || {
+        // Resume only after a complete NAL. Every error is terminal.
+        let mut reader = cursor.take()?;
+        if !matches!(width, 1..=4) {
+            return Some(LengthPrefixedNalu::InvalidWidth(width));
+        }
+        while reader.has_remaining() {
+            let Ok(len) = reader.read_uint_be(width.into()) else {
+                return Some(LengthPrefixedNalu::TruncatedPrefix(
+                    data.len() - reader.remaining()..data.len(),
+                ));
+            };
+            if len == 0 {
+                continue;
+            }
+            let start = data.len() - reader.remaining();
+            if reader.advance(len as usize).is_err() {
+                return Some(LengthPrefixedNalu::Truncated(start..data.len()));
+            }
+            let end = data.len() - reader.remaining();
+            cursor = Some(reader);
+            return Some(LengthPrefixedNalu::Complete(start..end));
+        }
+        None
+    })
+}
+
+/// Bit reader used by codec-specific SEI syntax. During payload inspection
+/// its visible input ends at the declared payload boundary.
+pub type SeiReader<'a> = InspectBitReader<OwnedRbspBitReader<&'a [u8]>>;
+type Bits<'a> = SeiReader<'a>;
+
+#[derive(WireSchema)]
+#[wire(name = "aud_rbsp")]
+#[wire_transient(primary_pic_type)]
+#[wire_transient(pic_type)]
+struct Aud;
+
+#[derive(WireSchema)]
+#[wire(name = "sei_rbsp")]
+#[wire_scope(message)]
+#[wire_transient(payload_type)]
+#[wire_transient(payload_size, unit = "bytes")]
+#[wire_scope(payload)]
+#[wire_transient(payload_bytes)]
+#[wire_transient(payload_bits)]
+#[wire_transient(reserved_payload_extension_data)]
+#[wire_transient(payload_bit_equal_to_one)]
+#[wire_transient(payload_bit_equal_to_zero)]
+#[wire_computed(timing_context)]
+#[wire_transient(user_data_payload_byte)]
+#[wire_scope(display_primaries)]
+#[wire_transient(display_primaries_x)]
+#[wire_transient(display_primaries_y)]
+#[wire_transient(white_point_x)]
+#[wire_transient(white_point_y)]
+#[wire_transient(max_display_mastering_luminance)]
+#[wire_transient(min_display_mastering_luminance)]
+#[wire_transient(max_content_light_level)]
+#[wire_transient(max_pic_average_light_level)]
+struct Sei;
+
+#[derive(WireSchema)]
+#[wire(name = "rbsp_trailing_bits")]
+#[wire_transient(rbsp_stop_one_bit)]
+#[wire_transient(rbsp_alignment_zero_bit)]
+#[wire_transient(trailing_zero_8bits)]
+struct Trailing;
+
+struct PictureType(&'static str);
+
+impl InspectLabel for PictureType {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        Some(self.0.into())
+    }
+}
+
+/// Inspect the escaped AUD body following the one- or two-byte NAL header.
+pub fn inspect_aud(ebsp: &[u8], is_hevc: bool) -> SyntaxTree {
+    inspect_rbsp(Aud::SCHEMA.root, ebsp, |c| {
+        check_inspection_len(ebsp)?;
+        let field = if is_hevc {
+            Aud::F.pic_type
+        } else {
+            Aud::F.primary_pic_type
+        };
+        let picture = c.try_map_bits(field, 3, |value| {
+            let label = match value {
+                0 => "I",
+                1 => "I, P",
+                2 => "I, P, B",
+                _ if is_hevc => return Err(WireCodecError::InvalidData("reserved HEVC pic_type")),
+                3 => "SI",
+                4 => "SI, SP",
+                5 => "I, SI",
+                6 => "I, SI, P, SP",
+                _ => "I, SI, P, SP, B",
+            };
+            Ok(PictureType(label))
+        });
+        if matches!(picture, Err(WireCodecError::UnexpectedEof { .. })) {
+            return picture.map(|_| ());
+        }
+        let trailing = trailing_bits(c, 4);
+        picture.and(trailing)
+    })
+    .tree
+}
+
+/// Inspect all SEI messages in an escaped NAL body, without the NAL header.
+/// Keep one RBSP cursor across all messages because an escape can straddle two messages.
+pub fn inspect_sei(ebsp: &[u8]) -> SyntaxTree {
+    inspect_sei_with(ebsp, &[], |_, _| Ok(false))
+}
+
+/// Parse common SEI fields and delegate codec-specific payloads to `decode`.
+/// `extra_names` labels payload types specific to the calling codec.
+/// Return true after reading the message syntax, leaving any alignment bits
+/// to this reader. Return false for an unknown type or unavailable context:
+/// the unparsed remainder stays addressable, even after a partial-byte field.
+pub fn inspect_sei_with(
+    ebsp: &[u8],
+    extra_names: &[(u32, &'static str)],
+    mut decode: impl FnMut(&mut SeiReader<'_>, u32) -> WireCodecResult<bool>,
+) -> SyntaxTree {
+    inspect_rbsp(Sei::SCHEMA.root, ebsp, |c| {
+        check_inspection_len(ebsp)?;
+        // A byte-aligned message cannot start at the final stop bit. Find the
+        // last nonzero octet once, avoiding quadratic scans on empty messages.
+        // Validate the stop and alignment bits separately, even if malformed.
+        let last_nonzero = ebsp
+            .iter()
+            .enumerate()
+            .rposition(|(i, &b)| {
+                // A capture may have escaped the zero padding as well. Keep the
+                // original offset, but never treat its EPB as another message.
+                b != 0 && !(b == 3 && i >= 2 && ebsp[i - 2..].starts_with(&[0, 0, 3, 0]))
+            })
+            .unwrap_or(0);
+        let mut index = 0;
+        let mut invalid = None;
+        while (c.current_pos().byte as usize) < last_nonzero || (index == 0 && c.more_rbsp_data()) {
+            // Finish the current message before stopping optional inspection.
+            // The tree already reports the exhausted budget at this boundary.
+            if c.output_omitted() {
+                return invalid.map_or(Ok(()), Err);
+            }
+            if index == 4096 {
+                return Err(WireCodecError::InvalidData(
+                    "SEI message inspection limit exceeded",
+                ));
+            }
+            let mut at_boundary = false;
+            let result = c.scope_indexed(Sei::F.message, index, |c| {
+                let kind = extended_value(c, Sei::F.payload_type, extra_names)?;
+                let size = extended_value(c, Sei::F.payload_size, &[])?;
+                let start = c.logical_bits_read();
+                let result = c.with_rbsp_bytes(size as usize, |c| {
+                    c.scope(Sei::F.payload, |c| payload(c, kind, size, &mut decode))
+                });
+                at_boundary = c.is_byte_aligned() && (c.logical_bits_read() - start) / 8 == size;
+                result
+            });
+            if let Err(err) = result {
+                if !at_boundary {
+                    return Err(err);
+                }
+                invalid = Some(err);
+            }
+            index += 1;
+        }
+        trailing_bits(c, 7)?;
+        if index == 0 {
+            return Err(WireCodecError::InvalidData("missing SEI message"));
+        }
+        invalid.map_or(Ok(()), Err)
+    })
+    .tree
+}
+
+fn payload(
+    c: &mut SeiReader<'_>,
+    kind: u32,
+    size: u32,
+    decode: &mut impl FnMut(&mut SeiReader<'_>, u32) -> WireCodecResult<bool>,
+) -> WireCodecResult<()> {
+    let start = c.logical_bits_read();
+    let parsed = match kind {
+        4 => user_data::registered(c).map(|_| false),
+        5 => user_data::unregistered(c, size).map(|_| false),
+        137 | 144 => hdr(c, kind).map(|_| false),
+        _ => decode(c, kind),
+    };
+    // The streaming reader has already consumed all available bits and
+    // attached the diagnostic to the field that ran out of data. Do not
+    // synthesize an extra empty tail for the declared-but-missing bytes.
+    if let Err(err @ WireCodecError::UnexpectedEof { .. }) = parsed {
+        return Err(err);
+    }
+    let used = c.logical_bits_read() - start;
+    let remaining = size - used / 8;
+    if matches!(parsed, Ok(true)) {
+        return payload_extension(c, remaining);
+    }
+    if matches!(kind, 0 | 1) && parsed.is_ok() {
+        c.computed(Sei::F.timing_context, || {
+            (
+                SyntaxValue::Text("No unambiguous SPS timing layout".into()),
+                None,
+            )
+        });
+    }
+    // Keep even a malformed field inside this message. Do not
+    // lose later messages when their boundaries are known.
+    opaque_tail(c, remaining, kind)?;
+    parsed.map(|_| ())
+}
+
+fn check_inspection_len(ebsp: &[u8]) -> WireCodecResult<()> {
+    if ebsp.len() > DEFAULT_MAX_WIRE_FRAME_LEN {
+        return Err(WireCodecError::LengthOverflow {
+            value: ebsp.len(),
+            max: DEFAULT_MAX_WIRE_FRAME_LEN,
+        });
+    }
+    Ok(())
+}
+
+fn trailing_bits(c: &mut Bits<'_>, alignment: u32) -> WireCodecResult<()> {
+    let f = Trailing::F;
+    c.scope(Trailing::SCHEMA.root, |c| {
+        c.try_map_bit(f.rbsp_stop_one_bit, |v| {
+            v.then_some(())
+                .ok_or(WireCodecError::InvalidData("expected rbsp_stop_one_bit"))
+        })?;
+        c.try_map_bits(f.rbsp_alignment_zero_bit, alignment, |v| {
+            (v == 0)
+                .then_some(())
+                .ok_or(WireCodecError::InvalidData("nonzero RBSP alignment bits"))
+        })
+    })?;
+    // Annex-B trailing_zero_8bits are outside the RBSP stop/alignment syntax.
+    if c.has_bits(8) {
+        c.byte_field(
+            f.trailing_zero_8bits,
+            |source| {
+                while source.has_bits(8) {
+                    if source.read_bits(8)? != 0 {
+                        return Err(WireCodecError::InvalidData(
+                            "nonzero bytes after RBSP trailing bits",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+            byte_range,
+        )?;
+    }
+    Ok(())
+}
+
+// Each 0xff extends the type or size by 255. Keep one field even for very
+// long runs and never allocate a buffer proportional to a declared size.
+fn extended_value(
+    c: &mut Bits<'_>,
+    field: FieldSpec,
+    extra_names: &[(u32, &'static str)],
+) -> WireCodecResult<u32> {
+    c.byte_field(
+        field,
+        |source| {
+            let mut sum = 0u32;
+            loop {
+                let byte = source.read_u8(8)?;
+                sum = sum
+                    .checked_add(u32::from(byte))
+                    .ok_or(WireCodecError::VarIntOverflow("SEI"))?;
+                if byte != 0xff {
+                    return Ok(sum);
+                }
+            }
+        },
+        |&value, _| {
+            let label = if field == Sei::F.payload_type {
+                match value {
+                    0 => Some("buffering_period"),
+                    1 => Some("pic_timing"),
+                    4 => Some("user_data_registered_itu_t_t35"),
+                    5 => Some("user_data_unregistered"),
+                    6 => Some("recovery_point"),
+                    137 => Some("mastering_display_colour_volume"),
+                    144 => Some("content_light_level_info"),
+                    _ => extra_names
+                        .iter()
+                        .find_map(|&(id, name)| (id == value).then_some(name)),
+                }
+            } else {
+                None
+            };
+            (SyntaxValue::UInt(value.into()), label.map(Cow::Borrowed))
+        },
+    )
+}
+
+fn byte_range(_: &(), span: BitSpan) -> (SyntaxValue, Option<Cow<'static, str>>) {
+    // BytesRange always references the original escaped buffer. The logical
+    // length (excluding any internal EPBs) lives in span.effective_bits.
+    (
+        SyntaxValue::BytesRange {
+            start: span.start.byte,
+            len: span.end.byte - span.start.byte,
+        },
+        None,
+    )
+}
+
+fn skip_bytes(source: &mut impl BitRead, mut len: u32) -> WireCodecResult<()> {
+    // A hostile declared size can overflow when converted to a bit count.
+    while len > 0 {
+        let bytes = len.min(8);
+        source.read_bits(bytes * 8)?;
+        len -= bytes;
+    }
+    Ok(())
+}
+
+fn blob(c: &mut Bits<'_>, field: FieldSpec, len: u32) -> WireCodecResult<()> {
+    c.byte_field(field, |source| skip_bytes(source, len), byte_range)
+}
+
+// Includes the current partially consumed byte, if any.
+fn opaque_tail(c: &mut Bits<'_>, mut remaining: u32, kind: u32) -> WireCodecResult<()> {
+    if !c.is_byte_aligned() {
+        c.bits(Sei::F.payload_bits, 8 - u32::from(c.current_pos().bit))?;
+        remaining -= 1;
+    }
+    if remaining > 0 {
+        let field = if matches!(kind, 4 | 5) {
+            Sei::F.user_data_payload_byte
+        } else {
+            Sei::F.payload_bytes
+        };
+        blob(c, field, remaining)?;
+    }
+    Ok(())
+}
+
+// Annex D: the last one bit of a nonempty tail separates reserved
+// extension data from byte alignment. Keep large extensions as one range.
+fn payload_extension(c: &mut Bits<'_>, mut remaining: u32) -> WireCodecResult<()> {
+    if remaining == 0 {
+        return Ok(());
+    }
+    let f = Sei::F;
+    if remaining > 1 && !c.is_byte_aligned() {
+        c.bits(
+            f.reserved_payload_extension_data,
+            8 - u32::from(c.current_pos().bit),
+        )?;
+        remaining -= 1;
+    }
+    if remaining > 1 {
+        blob(c, f.reserved_payload_extension_data, remaining - 1)?;
+    }
+    // Only the final byte remains, so probing never scans a large payload.
+    while c.more_rbsp_data() {
+        c.bit(f.reserved_payload_extension_data)?;
+    }
+    let marker = c.try_map_bit(f.payload_bit_equal_to_one, |bit| {
+        bit.then_some(()).ok_or(WireCodecError::InvalidData(
+            "missing SEI payload alignment bit",
+        ))
+    });
+    // Consume the padding even if the marker was invalid, so subsequent
+    // messages still start at their declared byte boundary.
+    if !c.is_byte_aligned() {
+        c.try_map_bits(
+            f.payload_bit_equal_to_zero,
+            8 - u32::from(c.current_pos().bit),
+            |v| {
+                (v == 0).then_some(()).ok_or(WireCodecError::InvalidData(
+                    "nonzero SEI payload alignment bits",
+                ))
+            },
+        )?;
+    }
+    marker
+}
+
+fn hdr(c: &mut Bits<'_>, kind: u32) -> WireCodecResult<()> {
+    let f = Sei::F;
+    match kind {
+        137 => {
+            for i in 0..3 {
+                c.scope_indexed(f.display_primaries, i, |c| {
+                    c.u16_bits(f.display_primaries_x, 16)?;
+                    c.u16_bits(f.display_primaries_y, 16)
+                })?;
+            }
+            c.u16_bits(f.white_point_x, 16)?;
+            c.u16_bits(f.white_point_y, 16)?;
+            c.u32_bits(f.max_display_mastering_luminance, 32)?;
+            c.u32_bits(f.min_display_mastering_luminance, 32)?;
+        }
+        144 => {
+            c.u16_bits(f.max_content_light_level, 16)?;
+            c.u16_bits(f.max_pic_average_light_level, 16)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxNode, ebsp::rbsp_vec_to_ebsp_bytes};
+
+    fn node<'a>(tree: &'a SyntaxTree, path: &str) -> &'a SyntaxNode {
+        tree.find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path} in {tree}"))
+    }
+
+    #[test]
+    fn length_prefixes_skip_empty_nalus_and_preserve_relative_offsets() {
+        use LengthPrefixedNalu::Complete;
+
+        for width in 1..=4usize {
+            let mut data = vec![0; width];
+            data.extend(&2u32.to_be_bytes()[4 - width..]);
+            data.extend([0x65, 0x88]);
+            data.extend(&1u32.to_be_bytes()[4 - width..]);
+            data.push(0x41);
+            let first = 2 * width;
+            let second = first + 2 + width;
+            assert!(
+                length_prefixed_nalus(&data, width as u8)
+                    .eq([Complete(first..first + 2), Complete(second..second + 1)])
+            );
+        }
+        assert!(length_prefixed_nalus(&[], 4).next().is_none());
+        assert!(length_prefixed_nalus(&[0; 8], 4).next().is_none());
+    }
+
+    #[test]
+    fn length_prefix_errors_distinguish_missing_payload_and_partial_prefix() {
+        use LengthPrefixedNalu::{Complete, InvalidWidth, Truncated, TruncatedPrefix};
+
+        assert!(
+            length_prefixed_nalus(&[0, 1, 0x65, 0], 2).eq([Complete(2..3), TruncatedPrefix(3..4)])
+        );
+        assert!(length_prefixed_nalus(&[1, 0x65, 2], 1).eq([Complete(1..2), Truncated(3..3)]));
+        assert!(length_prefixed_nalus(&[0xff, 0xff, 0xff, 0xff, 0x41], 4).eq([Truncated(4..5)]));
+        for width in [0, 5, u8::MAX] {
+            assert!(length_prefixed_nalus(&[0, 1], width).eq([InvalidWidth(width)]));
+        }
+    }
+
+    #[test]
+    fn aud_validates_codec_specific_codes_stop_alignment_and_annex_b_padding() {
+        let avc = inspect_aud(&[0xf0, 0, 0], false);
+        assert!(avc.diagnostics.is_empty());
+        assert_eq!(node(&avc, "primary_pic_type").value, SyntaxValue::UInt(7));
+        assert_eq!(
+            node(&avc, "rbsp_stop_one_bit").span.start,
+            BitPos::new(0, 3)
+        );
+        assert_eq!(node(&avc, "rbsp_alignment_zero_bit").span.effective_bits, 4);
+        assert_eq!(node(&avc, "trailing_zero_8bits").span.byte_range(), 1..3);
+        let hevc = inspect_aud(&[0x50], true);
+        assert!(hevc.diagnostics.is_empty());
+        assert_eq!(node(&hevc, "pic_type").value, SyntaxValue::UInt(2));
+        for (bytes, name) in [
+            (&[0x70][..], "pic_type"),
+            (&[0x40][..], "rbsp_stop_one_bit"),
+            (&[0x51][..], "rbsp_alignment_zero_bit"),
+            (&[0x50, 1][..], "trailing_zero_8bits"),
+        ] {
+            let tree = inspect_aud(bytes, true);
+            assert_eq!(node(&tree, name).status, NodeStatus::Invalid);
+            assert_eq!(tree.diagnostics[0].node_id, node(&tree, name).id);
+        }
+        assert_eq!(
+            node(&inspect_aud(&[], false), "primary_pic_type").status,
+            NodeStatus::Truncated
+        );
+    }
+
+    #[test]
+    fn escaped_zero_padding_does_not_create_an_extra_sei_message() {
+        let tree = inspect_sei(&[42, 1, 7, 0x80, 0, 0, 3, 0, 0, 3, 0]);
+        assert!(tree.diagnostics.is_empty(), "{tree}");
+        assert!(tree.find_by_path("message[1]").is_none());
+        assert_eq!(
+            node(&tree, "rbsp_stop_one_bit").span.start,
+            BitPos::from_byte(3)
+        );
+        assert_eq!(node(&tree, "trailing_zero_8bits").span.byte_range(), 4..11);
+        assert_eq!(tree.ebsp_escapes, [6, 9]);
+    }
+
+    #[test]
+    fn sei_spans_exclude_leading_escapes_and_include_internal_escapes() {
+        // The next type starts after an EPB caused by the PREVIOUS message.
+        let raw = [42, 5, 0, 0, 3, 1, 0, 0, 3, 1, 1, 0x80, 0x80, 0, 0];
+        let tree = inspect_sei(&raw);
+        assert!(tree.diagnostics.is_empty(), "{tree}");
+        assert_eq!(tree.ebsp_escapes, [4, 8]);
+        let blob = node(&tree, "message[0].payload.payload_bytes");
+        assert_eq!(blob.value, SyntaxValue::BytesRange { start: 2, len: 6 });
+        assert_eq!(blob.span.effective_bits, 40);
+        assert_eq!(
+            tree.node_at_bit(BitPos::from_byte(4)),
+            BitHit::EmulationPreventionByte {
+                byte: 4,
+                enclosing_node: Some(blob.id),
+            }
+        );
+        assert_eq!(node(&tree, "message[1]").span.byte_range(), 9..12);
+        assert_eq!(
+            node(&tree, "message[1].payload_type").span.byte_range(),
+            9..10
+        );
+        assert_eq!(
+            node(&tree, "rbsp_stop_one_bit").span.start,
+            BitPos::from_byte(12)
+        );
+        assert_eq!(node(&tree, "trailing_zero_8bits").span.byte_range(), 13..15);
+    }
+
+    #[test]
+    fn sei_user_data_has_uuid_t35_extension_and_logical_boundaries() {
+        let mut rbsp = vec![5, 18];
+        rbsp.extend(0..16);
+        rbsp.extend([0xaa, 0xbb, 4, 3, 0xff, 0x45, 0xde, 0x80]);
+        let tree = inspect_sei(&rbsp);
+        assert!(tree.diagnostics.is_empty());
+        assert_eq!(
+            node(&tree, "uuid_iso_iec_11578").value,
+            SyntaxValue::Text("00010203-0405-0607-0809-0a0b0c0d0e0f".into())
+        );
+        assert_eq!(
+            node(&tree, "message[0].payload.user_data_payload_byte")
+                .span
+                .byte_range(),
+            18..20
+        );
+        assert_eq!(
+            node(&tree, "itu_t_t35_country_code_extension_byte").value,
+            SyntaxValue::UInt(0x45)
+        );
+        assert_eq!(
+            node(&tree, "message[1].payload.user_data_payload_byte")
+                .span
+                .byte_range(),
+            24..25
+        );
+    }
+
+    #[test]
+    fn sei_hdr_fields_and_extended_lengths_are_traced_without_per_byte_nodes() {
+        let mut rbsp = vec![137, 24];
+        for xy in 1u16..=8 {
+            rbsp.extend(xy.to_be_bytes());
+        }
+        rbsp.extend(10_000_000u32.to_be_bytes());
+        rbsp.extend(1u32.to_be_bytes());
+        rbsp.extend([144, 4, 3, 0xe8, 1, 0x90, 0xff, 0xff, 1, 0xff, 2]);
+        rbsp.extend([0x55; 257]);
+        rbsp.push(0x80);
+        let tree = inspect_sei(&rbsp_vec_to_ebsp_bytes(rbsp));
+        assert!(tree.diagnostics.is_empty());
+        assert_eq!(
+            node(&tree, "display_primaries[2].display_primaries_y").value,
+            SyntaxValue::UInt(6)
+        );
+        assert_eq!(
+            node(&tree, "min_display_mastering_luminance").value,
+            SyntaxValue::UInt(1)
+        );
+        assert_eq!(
+            node(&tree, "max_content_light_level").value,
+            SyntaxValue::UInt(1000)
+        );
+        assert_eq!(
+            node(&tree, "max_pic_average_light_level").value,
+            SyntaxValue::UInt(400)
+        );
+        assert_eq!(
+            node(&tree, "message[2].payload_type").value,
+            SyntaxValue::UInt(511)
+        );
+        assert_eq!(
+            node(&tree, "message[2].payload_size").value,
+            SyntaxValue::UInt(257)
+        );
+        assert_eq!(node(&tree, "payload_bytes").span.effective_bits, 257 * 8);
+        assert!(tree.nodes.len() < 50);
+    }
+
+    #[test]
+    fn bounded_payload_stops_at_logical_end_and_resumes_after_an_escape() {
+        let raw = [6, 3, 0, 0, 3, 0, 1, 2, 0x12, 0x34, 0x80];
+        let tree = inspect_sei_with(&raw, &[], |b, kind| {
+            if kind == 6 {
+                assert!(b.has_bits(24));
+                assert!(!b.has_bits(25));
+                assert!(!b.more_rbsp_data());
+                b.ue(Sei::F.payload_bits)?;
+            }
+            Ok(false)
+        });
+        let first = node(&tree, "message[0]");
+        assert_eq!(first.status, NodeStatus::Truncated);
+        assert_eq!(first.span.byte_range(), 0..6);
+        assert_eq!(first.span.effective_bits, 40);
+        assert_eq!(
+            node(&tree, "message[0].payload.payload_bits")
+                .span
+                .byte_range(),
+            2..6
+        );
+        assert_eq!(tree.ebsp_escapes, [4]);
+        assert_eq!(
+            node(&tree, "message[1].payload.payload_bytes")
+                .span
+                .byte_range(),
+            8..10
+        );
+        assert_eq!(node(&tree, "message[1]").status, NodeStatus::Ok);
+    }
+
+    #[test]
+    fn extensions_invalid_alignment_and_partial_context_preserve_later_messages() {
+        let raw = [
+            6, 3, 0xf5, 0x11, 0x20, 6, 1, 0x80, 0, 2, 0xda, 0xff, 42, 1, 0x55, 0x80,
+        ];
+        let tree = inspect_sei_with(&raw, &[], |b, kind| {
+            if kind == 6 || kind == 0 {
+                b.bit(Sei::F.reserved_payload_extension_data)?;
+            }
+            Ok(kind == 6)
+        });
+        let marker = node(&tree, "message[0].payload.payload_bit_equal_to_one");
+        assert_eq!(marker.span.start, BitPos::new(4, 2));
+        assert_eq!(node(&tree, "message[1]").status, NodeStatus::Invalid);
+        assert_eq!(node(&tree, "message[1]").span.byte_range(), 5..8);
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(
+            node(&tree, "message[2].payload.payload_bits")
+                .span
+                .effective_bits,
+            7
+        );
+        assert_eq!(
+            node(&tree, "message[2].payload.payload_bytes")
+                .span
+                .byte_range(),
+            11..12
+        );
+        assert!(
+            tree.find_by_path("message[2].payload.timing_context")
+                .is_some()
+        );
+        assert_eq!(node(&tree, "message[3]").span.byte_range(), 12..15);
+        assert_eq!(
+            node(&tree, "rbsp_stop_one_bit").span.start,
+            BitPos::from_byte(15)
+        );
+    }
+
+    #[test]
+    fn registered_captions_are_identified_and_bound_to_their_own_message() {
+        let mut rbsp = vec![];
+        for (provider, count) in [(0x31, 1), (0x31, 2), (0x3c, 1)] {
+            rbsp.extend([4, 14, 0xb5, 0, provider]);
+            rbsp.extend(b"GA94");
+            rbsp.extend([3, 0xc0 | count, 0xff, 0xfc, 0x94, 0x2c, 0xff]);
+        }
+        rbsp.push(0x80);
+        let tree = inspect_sei(&rbsp);
+        assert_eq!(node(&tree, "cc_count").value, SyntaxValue::UInt(1));
+        assert_eq!(
+            node(&tree, "cc_construct[0].cc_valid").value,
+            SyntaxValue::Bool(true)
+        );
+        assert_eq!(
+            node(&tree, "cc_construct[0].cc_data_1").span.byte_range(),
+            13..14
+        );
+        assert_eq!(
+            node(&tree, "cc_construct[0].cc_data_2").value,
+            SyntaxValue::UInt(0x2c)
+        );
+        assert_eq!(node(&tree, "message[1]").status, NodeStatus::Truncated);
+        assert_eq!(node(&tree, "message[1]").span.byte_range(), 16..32);
+        assert_eq!(node(&tree, "message[2]").status, NodeStatus::Ok);
+        assert!(
+            tree.find_by_path("message[2].payload.user_identifier")
+                .is_none()
+        );
+        assert_eq!(
+            node(&tree, "message[2].payload.user_data_payload_byte")
+                .span
+                .byte_range(),
+            37..48
+        );
+    }
+
+    #[test]
+    fn repeated_caption_lists_stop_at_a_message_boundary() {
+        let mut message = vec![4, 104, 0xb5, 0, 0x31];
+        message.extend(b"GA94");
+        message.extend([3, 0xdf, 0xff]);
+        for _ in 0..31 {
+            message.extend([0xfc, 1, 2]);
+        }
+        message.push(0xff);
+        let mut rbsp = message.repeat(400);
+        rbsp.push(0x80);
+        let tree = inspect_sei(&rbsp);
+        let root = tree.root().unwrap();
+        let end = root.span.end.byte as usize;
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert!(tree.diagnostics[0].message.contains("budget"));
+        assert_eq!(tree.diagnostics[0].node_id, root.id);
+        assert_eq!(tree.diagnostics[0].span.start, root.span.end);
+        assert_eq!(root.status, NodeStatus::Ok);
+        assert!((message.len()..rbsp.len() - 1).contains(&end));
+        assert_eq!(end % message.len(), 0);
+        assert_eq!(root.span.end, BitPos::from_byte(end));
+    }
+
+    #[test]
+    fn small_sei_messages_still_obey_the_count_limit() {
+        let mut rbsp = [42, 1, 0x55].repeat(4097);
+        rbsp.push(0x80);
+        let tree = inspect_sei(&rbsp);
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert!(tree.diagnostics[0].message.contains("inspection limit"));
+        assert_eq!(tree.root().unwrap().span.end, BitPos::from_byte(4096 * 3));
+    }
+
+    #[test]
+    fn encoder_uuid_controls_text_preview_without_replacing_raw_bytes() {
+        let mut rbsp = Vec::new();
+        for (id, name) in [
+            (0xdc45e9bd_e6d9_48b7_962c_d820d923eeefu128, "x264"),
+            (0x2ca2de09_b517_47db_bb55_a4fe7fc2fc4eu128, "x265"),
+            (1, "x265"),
+        ] {
+            rbsp.extend([5, 21]);
+            rbsp.extend(id.to_be_bytes());
+            rbsp.extend(name.as_bytes());
+            rbsp.push(0);
+        }
+        rbsp.push(0x80);
+        let tree = inspect_sei(&rbsp_vec_to_ebsp_bytes(rbsp));
+        assert!(tree.diagnostics.is_empty(), "{tree}");
+        for (i, name) in ["x264", "x265"].iter().enumerate() {
+            let field = node(&tree, &format!("message[{i}].payload.encoder_info"));
+            assert_eq!(field.meaning.as_deref(), Some(*name));
+            assert_eq!(field.span.effective_bits, 40);
+            assert!(matches!(
+                field.value,
+                SyntaxValue::BytesRange { len: 5, .. }
+            ));
+        }
+        assert!(
+            tree.find_by_path("message[2].payload.encoder_info")
+                .is_none()
+        );
+        assert_eq!(
+            node(&tree, "message[2].payload.user_data_payload_byte")
+                .span
+                .effective_bits,
+            40
+        );
+    }
+
+    #[test]
+    fn short_declared_payload_does_not_read_the_next_message() {
+        let tree = inspect_sei(&[5, 2, 1, 2, 4, 1, 0xff, 144, 4, 0x03, 0xe8, 1, 0x90, 0x80]);
+        assert_eq!(tree.diagnostics.len(), 2);
+        assert_eq!(node(&tree, "message[0]").span.byte_range(), 0..4);
+        assert_eq!(node(&tree, "message[1]").span.byte_range(), 4..7);
+        assert_eq!(node(&tree, "message[2]").status, NodeStatus::Ok);
+        assert_eq!(
+            node(&tree, "max_content_light_level").value,
+            SyntaxValue::UInt(1000)
+        );
+        assert_eq!(
+            node(&tree, "rbsp_stop_one_bit").span.start,
+            BitPos::from_byte(13)
+        );
+    }
+
+    #[test]
+    fn truncated_or_hostile_sei_preserves_available_wire_spans_and_diagnostics() {
+        let mut ebsp = vec![42];
+        ebsp.extend([0xff; 4096]);
+        ebsp.extend([0, 0, 0, 3, 1]);
+        let tree = inspect_sei(&ebsp);
+        let payload = node(&tree, "payload_bytes");
+        assert_eq!(payload.status, NodeStatus::Truncated);
+        assert_eq!(payload.span.byte_range(), 4098..4102);
+        assert_eq!(payload.span.effective_bits, 24);
+        assert_eq!(tree.ebsp_escapes, [4100]);
+        assert!(tree.nodes.len() < 10);
+        assert_eq!(tree.diagnostics[0].span, payload.span);
+        for (bytes, field) in [
+            (&[0xff, 0xff][..], "payload_type"),
+            (&[42, 0xff][..], "payload_size"),
+            (&[5, 16, 1, 2][..], "uuid_iso_iec_11578"),
+            (&[42, 1, 0x80][..], "rbsp_stop_one_bit"),
+        ] {
+            let truncated = inspect_sei(bytes);
+            assert_eq!(node(&truncated, field).status, NodeStatus::Truncated);
+            assert_eq!(truncated.diagnostics.len(), 1, "{truncated}");
+            assert_eq!(truncated.diagnostics[0].node_id, node(&truncated, field).id);
+        }
+        assert_eq!(
+            node(&inspect_sei(&[42, 1, 1, 0x81]), "rbsp_alignment_zero_bit").status,
+            NodeStatus::Invalid
+        );
+        assert!(!inspect_sei(&[]).diagnostics.is_empty());
+        assert!(!inspect_sei(&[0x80]).diagnostics.is_empty());
+    }
+}
