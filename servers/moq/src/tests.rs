@@ -191,6 +191,21 @@ async fn preparation_owns_the_actual_port_and_releases_it_on_drop_or_cancellatio
     let address = (config.address, prepared.bound_port());
     assert_ne!(address.1, 0);
     assert!(tokio::net::UdpSocket::bind(address).await.is_err());
+    let occupied = MoqServer::new(
+        MoqServerConfig {
+            port: address.1,
+            ..config.clone()
+        },
+        center.handle(),
+        server_utils::auth::AdmissionService::local_development(),
+    )
+    .prepare(&stop)
+    .await
+    .err()
+    .unwrap();
+    let report = yams_diagnostics::DiagnosticReport::capture(&occupied);
+    assert_eq!(report.code(), "io.address_in_use");
+    assert!(report.to_string().contains(&format!("port={}", address.1)));
     drop(prepared);
     let missing = MoqServerConfig {
         port: address.1,

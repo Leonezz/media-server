@@ -13,12 +13,13 @@ use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time};
 use tokio_util::{bytes::BytesMut, sync::CancellationToken};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
 use crate::{
     cert::{DynamicMoqCertResolver, MoqCertHashesHandle, Rotation, build_quic_server_config},
     config::MoqServerConfig,
     engine::moqt_engine::MoqtEngineConfig,
-    errors::{MoqServerError, MoqServerResult},
+    errors::{DatagramError, MoqServerError, MoqServerResult},
     session::{EndpointFeedback, MoqSessionTask, SessionInput},
 };
 
@@ -29,7 +30,7 @@ struct SessionRoute {
     task: tokio::task::AbortHandle,
     datagrams: mpsc::Sender<SessionInput>,
     control: mpsc::Sender<quinn_proto::ConnectionEvent>,
-    dropped: u64,
+    dropped: FailureCount,
 }
 
 impl SessionRoute {
@@ -37,9 +38,13 @@ impl SessionRoute {
         match self.datagrams.try_send(input) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.dropped = self.dropped.saturating_add(1);
-                if self.dropped.is_power_of_two() {
-                    tracing::warn!(dropped = self.dropped, "MoQ session datagram queue full");
+                if let Some(dropped) = self.dropped.record() {
+                    tracing::warn!(
+                        operation = "moq.route",
+                        code = "moq.datagram_queue_full",
+                        dropped,
+                        "MoQ session datagram queue full"
+                    );
                 }
             }
             // The task's join owns teardown, even when its receiver has closed.
@@ -73,7 +78,8 @@ fn reap_session(
     }
 }
 
-struct BoundMoqSockets {
+#[derive(Clone)]
+pub(crate) struct BoundMoqSockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
     port: u16,
@@ -121,7 +127,17 @@ impl MoqServer {
         Instant::now()
             .checked_add(self.config.setup_timeout)
             .ok_or_else(|| MoqServerError::QuicConfig("setup timeout overflow".into()))?;
-        let sockets = bind_dual_stack_udp(self.config.address, self.config.port)?;
+        let sockets = bind_dual_stack_udp(self.config.address, self.config.port).ctx(
+            MoqServerError::Bind,
+            |error| {
+                frame!(
+                    "moq.udp.bind",
+                    ipv6 = self.config.address.is_ipv6(),
+                    port = self.config.port
+                )
+                .with_reason(error.diagnostic())
+            },
+        )?;
         if startup.is_cancelled() {
             return Err(MoqServerError::Cancelled);
         }
@@ -171,66 +187,68 @@ impl PreparedMoqServer {
             Vec::new()
         };
         let mut resp_buf = Vec::with_capacity(4096);
+        let mut failures = EndpointFailures::default();
+        let mut recv4 = ReceiveFailures::default();
+        let mut recv6 = ReceiveFailures::default();
 
         let mut rotation = Rotation::default();
         let mut maintain_at = time::Instant::now()
             + rotation.maintain(&self.cert_resolver, std::time::SystemTime::now())?;
-        let mut shutdown_result = Ok(());
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                Some(result) = tasks.join_next_with_id() => reap_session(&mut endpoint,&mut sessions,result),
-                res4 = recv_udp_opt(sockets.v4.as_deref(), &mut recv_buf_v4) => {
-                    if let Ok((n, src_addr)) = res4 {
-                        self.handle_incoming_datagram(
-                            &mut endpoint,
-                            &mut sessions,
-                            &mut tasks,
-                            &ep_tx,
-                            src_addr,
-                            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                            &recv_buf_v4[..n],
-                            &mut resp_buf,
-                        ).await;
-                    }
+        let shutdown_result = loop {
+            let result = tokio::select! {
+                _ = shutdown.cancelled() => break Ok(()),
+                Some(result) = tasks.join_next_with_id() => {
+                    reap_session(&mut endpoint, &mut sessions, result);
+                    continue;
                 }
-                res6 = recv_udp_opt(sockets.v6.as_deref(), &mut recv_buf_v6) => {
-                    if let Ok((n, src_addr)) = res6 {
-                        self.handle_incoming_datagram(
-                            &mut endpoint,
-                            &mut sessions,
-                            &mut tasks,
-                            &ep_tx,
-                            src_addr,
-                            Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-                            &recv_buf_v6[..n],
-                            &mut resp_buf,
-                        ).await;
-                    }
+                result = recv4.recv(sockets.v4.as_deref(), &mut recv_buf_v4, false) => {
+                    result.map(|(n, peer)| (peer, IpAddr::V4(Ipv4Addr::UNSPECIFIED), &recv_buf_v4[..n]))
+                }
+                result = recv6.recv(sockets.v6.as_deref(), &mut recv_buf_v6, true) => {
+                    result.map(|(n, peer)| (peer, IpAddr::V6(Ipv6Addr::UNSPECIFIED), &recv_buf_v6[..n]))
                 }
                 Some(fb) = ep_rx.recv() => {
-                    let Some(route) = sessions.get(&fb.handle).filter(|r|r.task.id()==fb.generation) else {
+                    let Some(route) = sessions.get(&fb.handle).filter(|r| r.task.id() == fb.generation) else {
                         continue;
                     };
                     let drained = fb.event.is_drained();
                     if let Some(event) = endpoint.handle_event(fb.handle, fb.event)
-                        && route.control.try_send(event).is_err()
+                        && let Err(mpsc::error::TrySendError::Full(_)) = route.control.try_send(event)
                     {
-                        tracing::warn!("terminating congested MoQ control path");
+                        tracing::warn!(operation = "moq.route", code = "moq.control_queue_full",
+                            task_id = %fb.generation, "Terminating congested MoQ control path");
                         route.task.abort();
                     }
                     if drained {
                         sessions.remove(&fb.handle);
                     }
+                    continue;
                 }
                 _ = time::sleep_until(maintain_at) => {
-                    match rotation.maintain(&self.cert_resolver,std::time::SystemTime::now()) {
-                        Ok(delay) => maintain_at = time::Instant::now()+delay,
-                        Err(error) => {shutdown_result=Err(error);break;}
+                    match rotation.maintain(&self.cert_resolver, std::time::SystemTime::now()) {
+                        Ok(delay) => maintain_at = time::Instant::now() + delay,
+                        Err(error) => break Err(error),
                     }
+                    continue;
                 }
-            }
-        }
+            };
+            let (peer, local_ip, packet) = match result {
+                Ok(packet) => packet,
+                Err(error) => break Err(error),
+            };
+            self.handle_incoming_datagram(
+                &mut endpoint,
+                &mut sessions,
+                &mut tasks,
+                &ep_tx,
+                peer,
+                Some(local_ip),
+                packet,
+                &mut resp_buf,
+                &mut failures,
+            )
+            .await;
+        };
         // Closing each session input lets its own task release stream subscriptions.
         drop(sessions);
         drop(ep_rx);
@@ -253,6 +271,7 @@ impl PreparedMoqServer {
         local_ip: Option<IpAddr>,
         packet: &[u8],
         resp_buf: &mut Vec<u8>,
+        failures: &mut EndpointFailures,
     ) {
         let sockets = &self.sockets;
         let now = Instant::now();
@@ -265,7 +284,7 @@ impl PreparedMoqServer {
 
         match event {
             DatagramEvent::Response(transmit) => {
-                send_raw_transmit(sockets, &transmit, resp_buf).await;
+                sockets.send(&transmit, resp_buf, &mut failures.sends).await;
             }
             DatagramEvent::ConnectionEvent(ch, conn_ev) => {
                 if let Some(route) = sessions.get_mut(&ch) {
@@ -275,8 +294,17 @@ impl PreparedMoqServer {
             DatagramEvent::NewConnection(incoming) => {
                 if tasks.len() >= self.server.config.max_concurrent_sessions.get() {
                     resp_buf.clear();
+                    if let Some(count) = failures.refused.record() {
+                        tracing::warn!(
+                            operation = "moq.accept",
+                            code = "moq.session_limit",
+                            count,
+                            limit = self.server.config.max_concurrent_sessions.get(),
+                            "MoQ connection refused"
+                        );
+                    }
                     let transmit = endpoint.refuse(incoming, resp_buf);
-                    send_raw_transmit(sockets, &transmit, resp_buf).await;
+                    sockets.send(&transmit, resp_buf, &mut failures.sends).await;
                     return;
                 }
 
@@ -300,8 +328,7 @@ impl PreparedMoqServer {
                             conn,
                             self.server.config.webtransport_path.clone(),
                             moqt_cfg,
-                            sockets.v4.clone(),
-                            sockets.v6.clone(),
+                            sockets.clone(),
                             rx,
                             control_rx,
                             ep_tx.clone(),
@@ -316,13 +343,23 @@ impl PreparedMoqServer {
                                 task,
                                 datagrams: tx,
                                 control,
-                                dropped: 0,
+                                dropped: FailureCount::default(),
                             },
                         );
                     }
                     Err(err) => {
+                        if let Some(count) = failures.accept.record() {
+                            log_failure!(
+                                DEBUG,
+                                "moq.accept",
+                                &err.cause,
+                                reason!("moq.quic_accept"),
+                                "QUIC connection not accepted",
+                                count = count
+                            );
+                        }
                         if let Some(transmit) = err.response {
-                            send_raw_transmit(sockets, &transmit, resp_buf).await;
+                            sockets.send(&transmit, resp_buf, &mut failures.sends).await;
                         }
                     }
                 }
@@ -331,36 +368,140 @@ impl PreparedMoqServer {
     }
 }
 
-async fn send_raw_transmit(
-    sockets: &BoundMoqSockets,
-    transmit: &quinn_proto::Transmit,
-    buf: &[u8],
-) {
-    let payload = &buf[..transmit.size];
-    match transmit.destination.ip() {
-        IpAddr::V4(_) => {
-            if let Some(s) = &sockets.v4 {
-                let _ = s.send_to(payload, transmit.destination).await;
-            }
+impl BoundMoqSockets {
+    // Quinn retries lost data. A failed datagram must not take down unrelated
+    // connections or be mistaken for a successful socket write.
+    pub(crate) async fn send(
+        &self,
+        transmit: &quinn_proto::Transmit,
+        buf: &[u8],
+        failures: &mut FailureCount,
+    ) {
+        if let Err(error) = self.send_one(transmit, buf).await
+            && let Some(count) = failures.record()
+        {
+            log_failure!(
+                WARN,
+                "moq.udp.send",
+                &error,
+                error.reason(),
+                "MoQ datagram was not sent",
+                ipv6 = transmit.destination.is_ipv6(),
+                bytes = transmit.size,
+                count = count
+            );
         }
-        IpAddr::V6(_) => {
-            if let Some(s) = &sockets.v6 {
-                let _ = s.send_to(payload, transmit.destination).await;
-            } else if let Some(s) = &sockets.v4 {
-                let _ = s.send_to(payload, transmit.destination).await;
+    }
+
+    async fn send_one(
+        &self,
+        transmit: &quinn_proto::Transmit,
+        buf: &[u8],
+    ) -> Result<(), DatagramError> {
+        let socket = if transmit.destination.is_ipv6() {
+            &self.v6
+        } else {
+            &self.v4
+        };
+        let socket = socket.as_ref().ok_or(DatagramError::MissingSocket)?;
+        let payload = buf
+            .get(..transmit.size)
+            .ok_or(DatagramError::InvalidBuffer)?;
+        let sent = socket.send_to(payload, transmit.destination).await?;
+        DatagramError::check_size(sent, transmit.size)
+    }
+}
+
+#[derive(Default)]
+struct EndpointFailures {
+    sends: FailureCount,
+    refused: FailureCount,
+    accept: FailureCount,
+}
+
+#[derive(Default)]
+struct ReceiveFailures {
+    errors: FailureCount,
+    retry_at: Option<time::Instant>,
+}
+
+impl ReceiveFailures {
+    fn handle(&mut self, error: io::Error, ipv6: bool) -> MoqServerResult<()> {
+        use io::ErrorKind::*;
+        if !matches!(
+            error.kind(),
+            WouldBlock
+                | Interrupted
+                | TimedOut
+                | ConnectionRefused
+                | ConnectionReset
+                | ConnectionAborted
+                | NetworkUnreachable
+                | HostUnreachable
+                | NetworkDown
+        ) {
+            return Err(error).ctx(MoqServerError::Receive, |e| {
+                frame!("moq.udp.receive", ipv6).with_reason(e.diagnostic())
+            });
+        }
+        if let Some(count) = self.errors.record() {
+            log_failure!(
+                WARN,
+                "moq.udp.receive",
+                &error,
+                error.diagnostic_or("moq.receive"),
+                "Transient MoQ socket failure",
+                ipv6 = ipv6,
+                count = count
+            );
+        }
+        // Keep the retry deadline outside the select future so another ready
+        // socket cannot restart the delay or induce a hot error loop.
+        self.retry_at = Some(time::Instant::now() + std::time::Duration::from_millis(10));
+        Ok(())
+    }
+
+    async fn recv(
+        &mut self,
+        socket: Option<&UdpSocket>,
+        buf: &mut [u8],
+        ipv6: bool,
+    ) -> MoqServerResult<(usize, SocketAddr)> {
+        let Some(socket) = socket else {
+            return std::future::pending().await;
+        };
+        loop {
+            if let Some(deadline) = self.retry_at {
+                time::sleep_until(deadline).await;
+                self.retry_at = None;
+            }
+            match socket.recv_from(buf).await {
+                Ok(packet) => return Ok(packet),
+                Err(error) => self.handle(error, ipv6)?,
             }
         }
     }
 }
 
-async fn recv_udp_opt(sock: Option<&UdpSocket>, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    match sock {
-        Some(s) => s.recv_from(buf).await,
-        None => std::future::pending().await,
+fn optional_socket(addr: SocketAddr) -> Option<Arc<UdpSocket>> {
+    match bind_single_udp(addr) {
+        Ok(socket) => Some(Arc::new(socket)),
+        Err(error) => {
+            log_failure!(
+                WARN,
+                "moq.udp.optional_bind",
+                &error,
+                error.diagnostic_or("moq.bind"),
+                "MoQ listener is serving only the primary address family",
+                ipv6 = addr.is_ipv6(),
+                port = addr.port()
+            );
+            None
+        }
     }
 }
 
-fn bind_single_udp(addr: SocketAddr, v6_only: bool) -> io::Result<UdpSocket> {
+fn bind_single_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -368,70 +509,154 @@ fn bind_single_udp(addr: SocketAddr, v6_only: bool) -> io::Result<UdpSocket> {
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
-        let _ = sock.set_only_v6(v6_only);
+        sock.set_only_v6(true)?;
     }
-    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUF_SIZE);
-    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUF_SIZE);
+    for (receive, result) in [
+        (true, sock.set_recv_buffer_size(UDP_SOCKET_BUF_SIZE)),
+        (false, sock.set_send_buffer_size(UDP_SOCKET_BUF_SIZE)),
+    ] {
+        if let Err(error) = result {
+            log_failure!(
+                WARN,
+                "moq.udp.buffer",
+                &error,
+                error.diagnostic_or("moq.socket_buffer"),
+                "Using the OS socket buffer size",
+                ipv6 = addr.is_ipv6(),
+                receive = receive,
+                requested = UDP_SOCKET_BUF_SIZE
+            );
+        }
+    }
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     UdpSocket::from_std(sock.into())
 }
 
 fn bind_dual_stack_udp(address: IpAddr, port: u16) -> io::Result<BoundMoqSockets> {
-    match address {
-        IpAddr::V4(v4) if v4.is_unspecified() => {
-            let s4 = bind_single_udp(
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
-                false,
-            )?;
-            let actual_port = s4.local_addr()?.port();
-            let s6 = bind_single_udp(
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), actual_port),
+    let primary = Arc::new(bind_single_udp(SocketAddr::new(address, port))?);
+    let port = primary.local_addr()?.port();
+    let secondary = if address.is_unspecified() {
+        let other = if address.is_ipv4() {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        optional_socket(SocketAddr::new(other, port))
+    } else {
+        None
+    };
+    let (v4, v6) = if address.is_ipv4() {
+        (Some(primary), secondary)
+    } else {
+        (secondary, Some(primary))
+    };
+    Ok(BoundMoqSockets { v4, v6, port })
+}
+
+#[cfg(test)]
+mod datagram_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unavailable_secondary_keeps_the_primary_socket_usable() {
+        let Ok(occupied) = bind_single_udp((Ipv6Addr::UNSPECIFIED, 0).into()) else {
+            return;
+        };
+        let port = occupied.local_addr().unwrap().port();
+        let sockets = bind_dual_stack_udp(Ipv4Addr::UNSPECIFIED.into(), port).unwrap();
+        assert!(sockets.v6.is_none());
+        assert_eq!(
+            sockets.v4.as_ref().unwrap().local_addr().unwrap().port(),
+            port
+        );
+        drop((sockets, occupied));
+        let sockets = bind_dual_stack_udp(Ipv6Addr::UNSPECIFIED.into(), port).unwrap();
+        assert!(sockets.v6.is_some() && sockets.v4.is_some());
+    }
+
+    #[tokio::test]
+    async fn transmit_validates_family_buffer_and_actual_length() {
+        let sockets = bind_dual_stack_udp(Ipv4Addr::LOCALHOST.into(), 0).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut tx = quinn_proto::Transmit {
+            destination: peer.local_addr().unwrap(),
+            ecn: None,
+            size: 3,
+            segment_size: None,
+            src_ip: None,
+        };
+        assert!(matches!(
+            sockets.send_one(&tx, b"x").await,
+            Err(DatagramError::InvalidBuffer)
+        ));
+        assert!(matches!(
+            DatagramError::check_size(2, 3),
+            Err(DatagramError::ShortWrite(2))
+        ));
+        sockets.send_one(&tx, b"abc-not-sent").await.unwrap();
+        let mut buf = [0; 16];
+        let (n, _) = time::timeout(std::time::Duration::from_secs(1), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"abc");
+
+        tx.destination = (Ipv6Addr::LOCALHOST, tx.destination.port()).into();
+        assert!(matches!(
+            sockets.send_one(&tx, b"abc").await,
+            Err(DatagramError::MissingSocket)
+        ));
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut failures = FailureCount::default();
+        for _ in 0..7 {
+            sockets.send(&tx, b"abc", &mut failures).await;
+        }
+        assert_eq!(failures.total(), 7);
+        let output = logs.contents();
+        assert_eq!(
+            output
+                .lines()
+                .filter(|s| s.contains("moq.udp.missing_socket"))
+                .count(),
+            3,
+            "{output}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_receive_retry_survives_select_cancellation_and_fatal_errors_propagate() {
+        let mut failures = ReceiveFailures::default();
+        failures
+            .handle(io::ErrorKind::ConnectionReset.into(), false)
+            .unwrap();
+        let retry = failures.retry_at.unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut buf = [0; 8];
+        tokio::select! {
+            biased;
+            _ = failures.recv(Some(&socket), &mut buf, false) => panic!("retry ran too early"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(retry > time::Instant::now());
+        assert_eq!(failures.retry_at, Some(retry));
+        let error = failures
+            .handle(
+                io::Error::new(io::ErrorKind::PermissionDenied, "PRIVATE"),
                 true,
             )
-            .ok()
-            .map(Arc::new);
-            Ok(BoundMoqSockets {
-                v4: Some(Arc::new(s4)),
-                v6: s6,
-                port: actual_port,
-            })
-        }
-        IpAddr::V6(v6) if v6.is_unspecified() => {
-            let s6 = bind_single_udp(
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
-                true,
-            )?;
-            let actual_port = s6.local_addr()?.port();
-            let s4 = bind_single_udp(
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), actual_port),
-                false,
-            )
-            .ok()
-            .map(Arc::new);
-            Ok(BoundMoqSockets {
-                v4: s4,
-                v6: Some(Arc::new(s6)),
-                port: actual_port,
-            })
-        }
-        IpAddr::V4(v4) => {
-            let s4 = bind_single_udp(SocketAddr::new(IpAddr::V4(v4), port), false)?;
-            let actual_port = s4.local_addr()?.port();
-            Ok(BoundMoqSockets {
-                v4: Some(Arc::new(s4)),
-                v6: None,
-                port: actual_port,
-            })
-        }
-        IpAddr::V6(v6) => {
-            let s6 = bind_single_udp(SocketAddr::new(IpAddr::V6(v6), port), true)?;
-            let actual_port = s6.local_addr()?.port();
-            Ok(BoundMoqSockets {
-                v4: None,
-                v6: Some(Arc::new(s6)),
-                port: actual_port,
-            })
-        }
+            .unwrap_err();
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "io.permission_denied");
+        assert!(report.to_string().contains("ipv6=true"));
+        assert!(!format!("{error:?} {report}").contains("PRIVATE"));
+        assert!(yams_diagnostics::find_source::<io::Error>(&error).is_some());
     }
 }

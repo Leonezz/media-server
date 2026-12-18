@@ -7,24 +7,25 @@ mod ingest;
 mod tests;
 
 use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
+    net::SocketAddr,
     time::{Duration, Instant},
 };
 
 use observability::ObservabilityHub;
-use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent, Transmit};
+use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use server_utils::auth::AdmissionService;
 use stream_center::{
     control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
     stream_center::StreamCenterHandle,
 };
-use tokio::{net::UdpSocket, sync::mpsc, time};
+use tokio::{sync::mpsc, time};
+use yams_diagnostics::FailureCount;
 
 use self::{binding::SessionBindings, egress::Egress, ingest::Ingest};
 use crate::{
     engine::{connection_driver::QuicMoqConnectionDriver, moqt_engine::MoqtEngineConfig},
     obs::MoqSessionObs,
+    server::BoundMoqSockets,
 };
 
 // Bound the final QUIC acknowledgement wait even if unrelated control
@@ -43,8 +44,8 @@ pub struct EndpointFeedback {
 
 pub struct MoqSessionTask {
     handle: ConnectionHandle,
-    udp_v4: Option<Arc<UdpSocket>>,
-    udp_v6: Option<Arc<UdpSocket>>,
+    sockets: BoundMoqSockets,
+    send_failures: FailureCount,
     driver: QuicMoqConnectionDriver,
     rx: mpsc::Receiver<SessionInput>,
     control: mpsc::Receiver<ConnectionEvent>,
@@ -57,15 +58,14 @@ pub struct MoqSessionTask {
 
 impl MoqSessionTask {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         now: Instant,
         handle: ConnectionHandle,
         peer_addr: SocketAddr,
         conn: Connection,
         wt_path_prefix: String,
         moqt_cfg: MoqtEngineConfig,
-        udp_v4: Option<Arc<UdpSocket>>,
-        udp_v6: Option<Arc<UdpSocket>>,
+        sockets: BoundMoqSockets,
         rx: mpsc::Receiver<SessionInput>,
         control: mpsc::Receiver<ConnectionEvent>,
         ep_tx: mpsc::Sender<EndpointFeedback>,
@@ -75,8 +75,8 @@ impl MoqSessionTask {
     ) -> Self {
         Self {
             handle,
-            udp_v4,
-            udp_v6,
+            sockets,
+            send_failures: FailureCount::default(),
             driver: QuicMoqConnectionDriver::new(now, conn, wt_path_prefix, moqt_cfg)
                 .with_browser_origins(auth.browser_origins().clone()),
             rx,
@@ -315,27 +315,11 @@ impl MoqSessionTask {
             let Some(transmit) = self.driver.poll_transmit(now, 1, tx_buf) else {
                 return false;
             };
-            self.send_udp_transmit(&transmit, tx_buf).await;
+            self.sockets
+                .send(&transmit, tx_buf, &mut self.send_failures)
+                .await;
         }
         true
-    }
-
-    async fn send_udp_transmit(&self, transmit: &Transmit, buf: &[u8]) {
-        let payload = &buf[..transmit.size];
-        match transmit.destination.ip() {
-            IpAddr::V4(_) => {
-                if let Some(sock) = &self.udp_v4 {
-                    let _ = sock.send_to(payload, transmit.destination).await;
-                }
-            }
-            IpAddr::V6(_) => {
-                if let Some(sock) = &self.udp_v6 {
-                    let _ = sock.send_to(payload, transmit.destination).await;
-                } else if let Some(sock) = &self.udp_v4 {
-                    let _ = sock.send_to(payload, transmit.destination).await;
-                }
-            }
-        }
     }
 
     fn sample_telemetry(&mut self, now: Instant, force: bool) {
