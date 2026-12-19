@@ -44,6 +44,43 @@ fn encode_server_msg(msg: RtspMessage) -> BytesMut {
 }
 
 #[test]
+fn only_the_matching_final_keepalive_rejection_is_delivered_to_the_driver() {
+    let now = Instant::now();
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsp://127.0.0.1/live/sample?token=PRIVATE").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig::default(),
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.phase = RtspClientPhase::Playing;
+    engine.server_methods = vec![RtspMethod::Options];
+    engine.send_keepalive(now, &mut tap).unwrap();
+    drain_client_messages(&mut engine, now);
+    for reply in [
+        b"RTSP/1.0 100 Continue\r\nCSeq: 1\r\n\r\n".as_slice(),
+        b"RTSP/1.0 454 Session Not Found\r\nCSeq: 99\r\n\r\n",
+    ] {
+        engine.feed_inbound(now, reply);
+        assert!(engine.step(now, &mut tap).unwrap().is_none());
+    }
+    let rejection = b"RTSP/1.0 454 Session Not Found\r\nCSeq: 1\r\nSession: PRIVATE\r\n\r\n";
+    engine.feed_inbound(now, rejection);
+    let Some(RtspClientEvent::KeepaliveRejected(error)) = engine.step(now, &mut tap).unwrap()
+    else {
+        panic!("expected keepalive rejection");
+    };
+    assert_eq!(error.method, "OPTIONS");
+    assert_eq!(error.status, RtspStatus::SessionNotFound);
+    assert_eq!(error.cseq, 1);
+    assert!(!format!("{error} {error:?}").contains("PRIVATE"));
+    engine.feed_inbound(now, rejection);
+    assert!(engine.step(now, &mut tap).unwrap().is_none());
+    assert!(engine.is_playing());
+}
+
+#[test]
 fn pausing_input_preserves_write_stall_and_restarts_only_the_read_watchdog() {
     let now = Instant::now();
     let read = Duration::from_secs(1);

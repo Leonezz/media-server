@@ -156,6 +156,8 @@ pub enum RtspClientEvent {
         session_id: Option<String>,
         tracks_count: usize,
     },
+    /// A matched keepalive failed without ending the dialog.
+    KeepaliveRejected(crate::errors::KeepaliveRejection),
     /// Assembled inbound [`SequencedMediaFrame`] ready for the consumer [`client_utils::sink::FrameSink`].
     MediaFrame(SequencedMediaFrame),
     /// Downstream RTSP server sent an RTCP `PLI` or `FIR` requesting an immediate video keyframe.
@@ -391,11 +393,11 @@ impl RtspClientEngine {
 
     pub(crate) fn finish_play_input(&self) -> RtspClientResult<()> {
         if !self.is_playing() {
-            return Err(RtspClientError::UnexpectedEof("rtsp play negotiation"));
+            return Err(RtspClientError::UnexpectedEof("play_negotiation"));
         }
         if !self.in_buf.is_empty() {
             return Err(RtspClientError::UnexpectedEof(
-                "partial RTSP message or interleaved frame",
+                "partial_message_or_interleaved_frame",
             ));
         }
         Ok(())

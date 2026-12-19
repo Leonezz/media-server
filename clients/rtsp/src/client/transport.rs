@@ -185,7 +185,7 @@ pub(super) async fn flush_all_outbound(
     while engine.has_pending_outbound() {
         let written = transport.write(engine.out_buf()).await?;
         if written == 0 {
-            return Err(RtspClientError::UnexpectedEof("rtsp tcp write returned 0"));
+            return Err(RtspClientError::UnexpectedEof("tcp_write_zero"));
         }
         engine.on_outbound_written(Instant::now(), written);
     }
