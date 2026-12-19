@@ -9,6 +9,21 @@ pub enum ObservabilityError {
     #[context]
     #[error("prometheus recorder installation failed")]
     RecorderInstall,
+    #[context]
+    #[error("could not initialize the OTLP HTTP client")]
+    OtlpClient,
+    #[context]
+    #[error("could not initialize the OTLP exporter")]
+    OtlpExporter,
+    #[context]
+    #[error("OTLP startup worker failed")]
+    OtlpStartupWorker,
+    #[context]
+    #[error("OTLP shutdown worker failed")]
+    OtlpShutdownWorker,
+    #[context]
+    #[error("could not drain the OTLP provider")]
+    OtlpShutdown,
     #[error("CPU profiling is disabled")]
     ProfilingDisabled,
     #[error("another cpu profile capture is already in progress")]
@@ -35,6 +50,11 @@ impl Diagnostic for ObservabilityError {
         Some(match self {
             Self::RecorderNotStarted => reason!("metrics.not_started"),
             Self::RecorderInstall(source) => source.diagnostic_or("metrics.install"),
+            Self::OtlpClient(source) => source.diagnostic_or("otlp.http_client"),
+            Self::OtlpExporter(source) => source.diagnostic_or("otlp.exporter"),
+            Self::OtlpStartupWorker(source) => source.diagnostic_or("otlp.start_worker"),
+            Self::OtlpShutdownWorker(source) => source.diagnostic_or("otlp.shutdown_worker"),
+            Self::OtlpShutdown(source) => source.diagnostic_or("otlp.shutdown"),
             Self::ProfilingDisabled => reason!("profile.disabled"),
             Self::ProfilingBusy => reason!("profile.busy"),
             Self::ProfileStart(source) => source.diagnostic_or("profile.start"),

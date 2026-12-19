@@ -121,10 +121,10 @@ fn shutdown_flushes_real_spans_with_parentage_and_links_using_distinct_trace_ids
                 let _offer = tracing::info_span!(target:"yams.span","whep.offer").entered();
                 let _subscribe =
                     tracing::info_span!(target:"yams.span","stream.subscribe").entered();
-                publication.link_current();
+                publication.clone().link_current();
             }
         });
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
     });
     let spans = worker.join().unwrap();
     assert_eq!(spans.len(), 6);
@@ -185,7 +185,7 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
                 .await
                 .unwrap();
         }
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
         counts.snapshot()
     });
     assert_eq!(worker.join().unwrap().len(), 6);
@@ -218,6 +218,41 @@ fn dropping_runtime_releases_the_caller_before_collectors_finish() {
 }
 
 #[test]
+fn already_stopped_provider_preserves_the_typed_sdk_error_without_endpoint_text() {
+    runtime().block_on(async {
+        let config = OtlpConfig {
+            endpoint: crate::OtlpEndpoint::from_traces("http://127.0.0.1:1/PRIVATE?auth=PRIVATE")
+                .unwrap(),
+            ..Default::default()
+        };
+        let telemetry = OtlpRuntime::start(config).await.unwrap();
+        let provider = telemetry.0.as_ref().unwrap().0.clone();
+        tokio::task::spawn_blocking(move || provider.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        let error = telemetry.shutdown().await.unwrap_err();
+        assert!(matches!(error, ObservabilityError::OtlpShutdown(_)));
+        assert!(matches!(
+            yams_diagnostics::find_source::<OTelSdkError>(&error),
+            Some(OTelSdkError::AlreadyShutdown)
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "otlp.already_shutdown");
+        assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+
+        let disabled = OtlpRuntime::start(OtlpConfig {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(disabled.stats().is_none());
+        disabled.shutdown().await.unwrap();
+    });
+}
+
+#[test]
 fn unresponsive_collector_is_bounded_by_http_timeout() {
     let (config, worker) = collector(1, |_, stream| {
         thread::sleep(Duration::from_millis(500));
@@ -229,7 +264,7 @@ fn unresponsive_collector_is_bounded_by_http_timeout() {
             .unwrap();
         let counts = telemetry.0.as_ref().unwrap().1.clone();
         with_layer(&telemetry, emit);
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
         counts.snapshot()
     });
     assert_eq!(worker.join().unwrap().len(), 1);
@@ -276,7 +311,7 @@ fn blocked_exporter_drops_overflow_without_waiting_or_losing_the_admitted_tail()
             );
             release.send(()).unwrap();
         });
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
         counts.snapshot()
     });
     assert_eq!(worker.join().unwrap().len(), 3);

@@ -22,10 +22,16 @@ pub mod window;
 
 /// An immutable causal link to the span that registered a publication.
 /// Does not keep the request or its span alive for the duration of the stream.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default)]
 pub struct PublicationTrace {
     #[cfg(feature = "otlp")]
-    context: Option<opentelemetry::trace::SpanContext>,
+    context: Option<std::sync::Arc<opentelemetry::trace::SpanContext>>,
+}
+
+impl std::fmt::Debug for PublicationTrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicationTrace").finish_non_exhaustive()
+    }
 }
 
 impl PublicationTrace {
@@ -38,7 +44,9 @@ impl PublicationTrace {
             let span = cx.span();
             let context = span.span_context();
             Self {
-                context: context.is_valid().then(|| context.clone()),
+                context: context
+                    .is_valid()
+                    .then(|| std::sync::Arc::new(context.clone())),
             }
         }
         #[cfg(not(feature = "otlp"))]
@@ -47,7 +55,7 @@ impl PublicationTrace {
 
     pub fn link_current(&self) {
         #[cfg(feature = "otlp")]
-        if let Some(context) = &self.context {
+        if let Some(context) = self.context.as_deref() {
             use tracing_opentelemetry::OpenTelemetrySpanExt;
             tracing::Span::current().add_link(context.clone());
         }

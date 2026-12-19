@@ -23,11 +23,13 @@ pub use layer::OtlpRuntime;
 pub struct OtlpRuntime;
 #[cfg(not(feature = "otlp"))]
 impl OtlpRuntime {
-    pub async fn start(_: OtlpConfig) -> Result<Self, &'static str> {
+    pub async fn start(_: OtlpConfig) -> crate::ObservabilityResult<Self> {
         Ok(Self)
     }
     pub fn stats(&self) -> Option<TraceExportStats> {
         None
     }
-    pub async fn shutdown(self) {}
+    pub async fn shutdown(self) -> crate::ObservabilityResult<()> {
+        Ok(())
+    }
 }

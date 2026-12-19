@@ -5,6 +5,7 @@ use std::{
 
 use clap::Parser;
 use observability::ObservabilityHub;
+use yams_diagnostics::{Diagnostic, DiagnosticReport, log_failure};
 
 use crate::logger::setup_logger_with_observability;
 
@@ -39,18 +40,24 @@ async fn async_main(config: yam_server::config::AppConfig) {
     let otlp = observability::OtlpRuntime::start(config.otlp().clone())
         .await
         .unwrap_or_else(|error| {
-            eprintln!("telemetry initialization failed: {error}");
+            let report =
+                DiagnosticReport::capture(&error).with_fallback(error.diagnostic_or("otlp.start"));
+            eprintln!("telemetry initialization failed: {error} ({report})");
             process::exit(1);
         });
     if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
         eprintln!("logger initialization failed: {err}");
-        otlp.shutdown().await;
+        if let Err(error) = otlp.shutdown().await {
+            let report = DiagnosticReport::capture(&error)
+                .with_fallback(error.diagnostic_or("otlp.shutdown"));
+            eprintln!("telemetry rollback failed: {error} ({report})");
+        }
         process::exit(1);
     }
 
     let outcome = yam_server::app_run_with_observability(config, obs_hub).await;
     if let Err(error) = &outcome {
-        yams_diagnostics::log_failure!(
+        log_failure!(
             ERROR,
             "server.run",
             error,
@@ -59,7 +66,15 @@ async fn async_main(config: yam_server::config::AppConfig) {
         );
         eprintln!("media server failed: {}", error.public_message());
     }
-    otlp.shutdown().await;
+    if let Err(error) = otlp.shutdown().await {
+        log_failure!(
+            WARN,
+            "server.telemetry_shutdown",
+            &error,
+            error.diagnostic_or("otlp.shutdown"),
+            "Telemetry shutdown failed"
+        );
+    }
     if outcome.is_err() {
         process::exit(1);
     }
