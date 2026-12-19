@@ -60,6 +60,7 @@ pub(super) struct LayerProbe {
     fallback: ProbeFallback,
     demux: HttpFmp4DemuxEngine,
     access: AccessPointProbe,
+    pub(super) chunks_received: u64,
 }
 
 enum ProbeFallback {
@@ -87,11 +88,19 @@ impl LayerProbe {
         self.demux.align_timeline_with(active);
     }
 
+    pub(super) fn is_accepted(&self) -> bool {
+        self.access.is_accepted()
+    }
+
+    pub(super) fn demux(&self) -> &HttpFmp4DemuxEngine {
+        &self.demux
+    }
+
     pub(super) fn input<'a>(
         &'a mut self,
         require_complete: bool,
         sequencer: &'a mut TapSequencer,
-        chunk_counter: Option<&'a mut u64>,
+        chunked: bool,
     ) -> TrackInput<'a> {
         let track = &mut self.candidate.primary;
         TrackInput {
@@ -105,7 +114,7 @@ impl LayerProbe {
             demux: &mut self.demux,
             sequencer,
             awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
-            chunk_counter,
+            chunk_counter: chunked.then_some(&mut self.chunks_received),
         }
     }
 }
@@ -130,11 +139,9 @@ impl DashPullEngine {
         request: LayerRequest,
     ) -> DashClientResult<bool> {
         let layer = layer.filter(|s| !s.is_empty());
-        if self
-            .pending_layer
-            .as_ref()
-            .is_some_and(|pending| pending.target() == &layer)
-        {
+        if self.pending_layer.as_ref().is_some_and(|pending| {
+            !matches!(pending, PendingLayer::AfterPrimary(_)) && pending.target() == &layer
+        }) {
             return Ok(false);
         }
         // A newer command supersedes any speculative config and decoder.
@@ -158,6 +165,10 @@ impl DashPullEngine {
         match candidate {
             SwitchCandidate::SameRepresentation => {
                 // A different preference can still select the same current layer.
+                self.preferred_layer = layer;
+                return Ok(false);
+            }
+            SwitchCandidate::NoContinuation if self.can_advance(mpd.periods.len()) => {
                 self.preferred_layer = layer;
                 return Ok(false);
             }
@@ -203,6 +214,7 @@ impl DashPullEngine {
                 fallback,
                 demux: HttpFmp4DemuxEngine::new(self.demux_config.clone()),
                 access: AccessPointProbe::default(),
+                chunks_received: 0,
             })));
         } else {
             self.preferred_layer = layer;
@@ -252,6 +264,7 @@ impl DashPullEngine {
             |pending| matches!(pending, PendingLayer::Probing(probe) if probe.access.is_accepted()),
         ) {
             self.preferred_layer = probe.layer;
+            self.chunks_received = self.chunks_received.saturating_add(probe.chunks_received);
             self.primary.demux.adopt(probe.demux);
             self.commit_period(probe.candidate);
             // The first media request already ran. Preserve its paired audio
@@ -353,7 +366,9 @@ impl DashPullEngine {
         };
         match candidate {
             SwitchCandidate::NoContinuation => {
-                if mpd.mpd_type == MpdType::Dynamic {
+                if self.can_advance(mpd.periods.len()) {
+                    self.preferred_layer = layer;
+                } else if mpd.mpd_type == MpdType::Dynamic {
                     self.pending_layer = Some(PendingLayer::AwaitManifest(layer));
                 }
                 Ok(LayerUpdate::Retain(None))

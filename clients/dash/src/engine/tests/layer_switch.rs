@@ -711,3 +711,136 @@ fn live_switch_defers_empty_or_lagging_candidate_and_preserves_paired_audio_step
     take_segment(&mut av, "/v-high-2.m4s");
     take_segment(&mut av, "/a-2.m4s");
 }
+
+#[test]
+fn multi_period_transitions_keep_monotonic_presentation_clock() {
+    let url = Url::parse("https://example.org/multi.mpd").unwrap();
+    for (p0_pto, p1_pto, expected_p1_shift) in [
+        (0u64, 0u64, 2_000_000_000i128),
+        (5_000, 0, 7_000_000_000),
+        (5_000, 7_000, 0),
+    ] {
+        let mpd = format!(
+            r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT4S" minBufferTime="PT1S">
+          <Period id="p0" start="PT0S" duration="PT2S">
+            <AdaptationSet contentType="video">
+              <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+                presentationTimeOffset="{p0_pto}" initialization="p0.mp4" media="p0-$Number$.m4s"/>
+              <Representation id="low" bandwidth="100"/>
+            </AdaptationSet>
+          </Period>
+          <Period id="p1" start="PT2S" duration="PT2S">
+            <AdaptationSet contentType="video">
+              <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+                presentationTimeOffset="{p1_pto}" initialization="p1.mp4" media="p1-$Number$.m4s"/>
+              <Representation id="low" bandwidth="100"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#
+        );
+        let mut e = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        e.schedule_manifest_at(&url, &mpd, 0).unwrap();
+        let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+            panic!()
+        };
+        e.note_init_fetched(role, &init);
+        take_segment(&mut e, "/p0-1.m4s");
+        let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+            panic!()
+        };
+        assert_eq!(init.path(), "/p1.mp4");
+        e.note_init_fetched(role, &init);
+        assert_eq!(
+            e.primary.schedule.timestamp_shift_ns, expected_p1_shift,
+            "p0_pto={p0_pto}, p1_pto={p1_pto}"
+        );
+    }
+}
+
+#[test]
+fn select_layer_at_end_of_exhausted_non_final_period_carries_into_next_period() {
+    let url = Url::parse("https://example.org/multi.mpd").unwrap();
+    for kind in ["static", "dynamic"] {
+        let mpd = format!(
+            r#"<MPD type="{kind}" profiles="live" minBufferTime="PT1S">
+          <Period id="p0" start="PT0S" duration="PT1S"><AdaptationSet contentType="video">
+            <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p0-$Number$.m4s"/>
+            <Representation id="low" bandwidth="100"/>
+            <Representation id="high" bandwidth="200"/>
+          </AdaptationSet></Period>
+          <Period id="p1" start="PT1S" duration="PT1S"><AdaptationSet contentType="video">
+            <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p1-$Number$.m4s"/>
+            <Representation id="low" bandwidth="100"/>
+            <Representation id="high" bandwidth="200"/>
+          </AdaptationSet></Period>
+        </MPD>"#
+        );
+        let mut e = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        );
+        e.schedule_manifest_at(&url, &mpd, 0).unwrap();
+        take_segment(&mut e, "/low-p0-1.m4s");
+        // For dynamic MPD, mark period_complete so can_advance is true.
+        if kind == "dynamic" {
+            e.primary.schedule.period_complete = true;
+        }
+        e.set_preferred_layer(Some("high".into())).unwrap();
+        take_segment(&mut e, "/high-p1-1.m4s");
+    }
+}
+
+#[test]
+fn after_primary_retries_on_skip_period_advance_and_explicit_duplicate_command() {
+    let url = Url::parse("https://example.org/retry.mpd").unwrap();
+    let mpd = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT3S" minBufferTime="PT1S">
+      <Period id="p0" duration="PT3S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1"
+          initialization="$RepresentationID$.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    e.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.note_init_fetched(role, &init);
+    take_segment(&mut e, "/low-1.m4s");
+
+    // 1. Explicit duplicate SelectLayer("high") while AfterPrimary is pending retries immediately.
+    e.pending_layer = Some(switch::PendingLayer::AfterPrimary(Some("high".into())));
+    assert!(e.set_preferred_layer(Some("high".into())).unwrap());
+    assert_eq!(e.preferred_layer.as_deref(), Some("high"));
+
+    // 2. Missing-segment skip in live/best-effort mode retries AfterPrimary.
+    let mut e2 = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    e2.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url: init } = e2.next_action().unwrap() else {
+        panic!()
+    };
+    e2.note_init_fetched(role, &init);
+    take_segment(&mut e2, "/low-1.m4s");
+    e2.pending_layer = Some(switch::PendingLayer::AfterPrimary(Some("high".into())));
+    // First 404 schedules retry; second 404 skips segment 2 and triggers retry_layer_after_progress.
+    e2.schedule_missing_segment(DashTrackRole::Primary, 2)
+        .unwrap();
+    e2.schedule_missing_segment(DashTrackRole::Primary, 2)
+        .unwrap();
+    assert_eq!(e2.preferred_layer.as_deref(), Some("high"));
+}

@@ -254,3 +254,111 @@ fn rejected_switch_uses_the_final_manifest_to_resume_the_active_layer() {
         overlapping_switch(1000, 0, SwitchBoundary::FinalManifest, ordered);
     }
 }
+
+#[test]
+fn accepted_probe_is_included_in_reports_and_rejected_cte_chunks_stay_isolated() {
+    let url = Url::parse("https://example.org/stream.mpd").unwrap();
+    let mpd = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT2S" minBufferTime="PT1S">
+      <Period id="p0" duration="PT2S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1"
+          initialization="$RepresentationID$.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let (low_init, low_segs) = layer_fragments(0, &[0, 1000, 2000], &[]);
+    let (high_init, high_segs) = layer_fragments(0, &[0, 1000, 2000], &[]);
+    let now = Instant::now();
+    let mut tap = client_utils::tap::NoopTap;
+    let mut out = Vec::new();
+
+    // 1. Accepted CTE probe stopped mid-segment is counted in report accessors.
+    let mut e = DashPullEngine::new(
+        DashPullMode::AutoLowLatency,
+        Some("low".into()),
+        Default::default(),
+    );
+    e.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, false)
+        .push(&low_init, now, &mut tap, &mut out)
+        .unwrap();
+    e.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, number, .. } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, false)
+        .push(&low_segs[0], now, &mut tap, &mut out)
+        .unwrap();
+    e.note_segment_fetched(role, number).unwrap();
+
+    let boxes_before = e.boxes_received();
+    let frames_before = e.frames_emitted();
+    let bytes_before = e.bytes_received();
+    assert!(e.set_preferred_layer(Some("high".into())).unwrap());
+    let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, true)
+        .push(&high_init, now, &mut tap, &mut out)
+        .unwrap();
+    e.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, .. } = e.next_action().unwrap() else {
+        panic!()
+    };
+    {
+        let mut input = e.track_input(role, true);
+        if let Some(c) = input.chunk_counter.as_deref_mut() {
+            *c = c.saturating_add(1);
+        }
+        input.push(&high_segs[1], now, &mut tap, &mut out).unwrap();
+    }
+    // Stopped mid-segment before note_segment_fetched: accepted probe stats MUST appear in report!
+    assert_eq!(e.chunks_received(), 1);
+    assert!(e.boxes_received() > boxes_before);
+    assert!(e.frames_emitted() > frames_before);
+    assert!(e.bytes_received() > bytes_before);
+    assert!(e.file_info().is_some());
+
+    // 2. Rejected CTE probe does NOT leak chunk counts into engine.chunks_received().
+    let mut e2 = DashPullEngine::new(
+        DashPullMode::AutoLowLatency,
+        Some("low".into()),
+        Default::default(),
+    );
+    e2.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url: init } = e2.next_action().unwrap() else {
+        panic!()
+    };
+    e2.track_input(role, false)
+        .push(&low_init, now, &mut tap, &mut out)
+        .unwrap();
+    e2.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, number, .. } = e2.next_action().unwrap() else {
+        panic!()
+    };
+    e2.track_input(role, false)
+        .push(&low_segs[0], now, &mut tap, &mut out)
+        .unwrap();
+    e2.note_segment_fetched(role, number).unwrap();
+
+    assert!(e2.set_preferred_layer(Some("high".into())).unwrap());
+    let DashAction::FetchInit { role, url: init } = e2.next_action().unwrap() else {
+        panic!()
+    };
+    e2.track_input(role, true)
+        .push(&high_init, now, &mut tap, &mut out)
+        .unwrap();
+    e2.note_init_fetched(role, &init);
+    {
+        let mut input = e2.track_input(DashTrackRole::Primary, true);
+        if let Some(c) = input.chunk_counter.as_deref_mut() {
+            *c = c.saturating_add(3);
+        }
+    }
+    e2.reject_probe_response(httpfmp4_client::segmented::SegmentKind::Media, None)
+        .unwrap();
+    assert_eq!(e2.chunks_received(), 0);
+}

@@ -26,6 +26,7 @@ enum Transition {
     Resume,
     Replace {
         active_duration: Option<f64>,
+        period_delta_secs: Option<f64>,
         skipped_segments: u64,
         first_missing_number: Option<u64>,
         has_gap: bool,
@@ -46,6 +47,7 @@ impl PeriodRefresh {
             if matches!(self.transition, Transition::Resume) {
                 self.transition = Transition::Replace {
                     active_duration: None,
+                    period_delta_secs: None,
                     skipped_segments: 0,
                     first_missing_number: None,
                     has_gap: false,
@@ -286,11 +288,18 @@ impl DashPullEngine {
             })
             .or_else(|| evicted_end_in_old_clock.map(|end| (end - shift).max(0.0)));
 
+        let period_delta_secs = old_start
+            .zip(mpd.periods.first().and_then(|p| p.start))
+            .map(|(old_s, new_s)| new_s.as_secs_f64() + shift - old_s)
+            .filter(|&d| d > 0.0)
+            .or(active_duration);
+
         PeriodRefresh {
             index: 0,
             offset_secs: new_offset_secs,
             transition: Transition::Replace {
                 active_duration,
+                period_delta_secs,
                 skipped_segments,
                 first_missing_number,
                 has_gap,
@@ -339,6 +348,7 @@ impl DashPullEngine {
             }
             Transition::Replace {
                 active_duration,
+                period_delta_secs,
                 skipped_segments,
                 first_missing_number,
                 has_gap,
@@ -346,6 +356,7 @@ impl DashPullEngine {
                 mpd,
                 refresh.index,
                 active_duration,
+                period_delta_secs,
                 skipped_segments,
                 first_missing_number,
                 has_gap,
@@ -361,14 +372,41 @@ impl DashPullEngine {
         next_idx: usize,
         evicted_duration: Option<f64>,
     ) -> DashClientResult<()> {
-        self.settle_and_advance_period(mpd, next_idx, evicted_duration, 0, None, false)
+        let period_delta_secs =
+            timeline::try_abs_period_start_secs(mpd, next_idx, self.evicted_period_offset_secs)
+                .zip(timeline::try_abs_period_start_secs(
+                    mpd,
+                    self.active_period_idx,
+                    self.evicted_period_offset_secs,
+                ))
+                .map(|(next_s, cur_s)| next_s - cur_s)
+                .filter(|&d| d > 0.0)
+                .or(evicted_duration)
+                .or_else(|| {
+                    timeline::period_bound_duration_secs(
+                        mpd,
+                        self.active_period_idx,
+                        self.evicted_period_offset_secs,
+                    )
+                });
+        self.settle_and_advance_period(
+            mpd,
+            next_idx,
+            evicted_duration,
+            period_delta_secs,
+            0,
+            None,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn settle_and_advance_period(
         &mut self,
         mpd: &Mpd,
         next_idx: usize,
         evicted_duration: Option<f64>,
+        period_delta_secs: Option<f64>,
         extra_skipped: u64,
         extra_missing_number: Option<u64>,
         extra_gap: bool,
@@ -396,6 +434,47 @@ impl DashPullEngine {
         });
         if had_media && extra_skipped > 0 {
             self.segments_skipped = self.segments_skipped.saturating_add(extra_skipped);
+        }
+        let period_had_media = self.period_presentation_anchor_ns.is_some()
+            || self.primary.schedule.consumed_media_end.is_some()
+            || self
+                .audio
+                .as_ref()
+                .is_some_and(|a| a.schedule.consumed_media_end.is_some());
+        if period_had_media {
+            let current_origin_ns = self.period_presentation_anchor_ns.unwrap_or_else(|| {
+                self.primary
+                    .schedule
+                    .extent
+                    .map_or(0, |e| e.self_origin().as_ns())
+                    + self.primary.schedule.timestamp_shift_ns
+            });
+            let consumed_ns = self
+                .primary
+                .schedule
+                .consumed_media_end
+                .map_or(0, |t| t.as_ns())
+                .max(
+                    self.audio
+                        .as_ref()
+                        .and_then(|a| a.schedule.consumed_media_end)
+                        .map_or(0, |t| t.as_ns()),
+                );
+            let mpd_delta_ns = period_delta_secs
+                .filter(|d| *d > 0.0)
+                .map(timeline::period_boundary_ns)
+                .unwrap_or(0);
+            let mut next_anchor_ns =
+                current_origin_ns.saturating_add(mpd_delta_ns.max(consumed_ns));
+            let max_delivered = self.primary.schedule.progress.max_timestamp().max(
+                self.audio
+                    .as_ref()
+                    .and_then(|a| a.schedule.progress.max_timestamp()),
+            );
+            if let Some(ts) = max_delivered {
+                next_anchor_ns = next_anchor_ns.max(i128::from(ts).saturating_add(1));
+            }
+            self.period_presentation_anchor_ns = Some(next_anchor_ns);
         }
         self.active_period_idx = next_idx;
         self.active_period_id = mpd.periods[next_idx].id.clone();

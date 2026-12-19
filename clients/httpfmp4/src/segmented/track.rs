@@ -37,6 +37,10 @@ impl MediaProgress {
         self.audio = self.audio.max(other.audio);
     }
 
+    pub fn max_timestamp(&self) -> Option<u64> {
+        self.video.max(self.audio)
+    }
+
     fn position(&mut self, frame: &MediaFrame) -> Option<&mut Option<u64>> {
         match frame {
             MediaFrame::Audio { .. } => Some(&mut self.audio),
