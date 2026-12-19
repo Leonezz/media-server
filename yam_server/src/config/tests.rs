@@ -59,7 +59,7 @@ fn load(args: &[&str], env: &[(&str, &str)]) -> AppResult<AppConfig> {
     AppConfig::load_with_env(cli, |name| {
         env.iter()
             .find(|(key, _)| name == *key)
-            .map(|(_, v)| (*v).to_owned())
+            .map(|(_, v)| (*v).into())
     })
 }
 
@@ -332,6 +332,42 @@ fn invalid_scalars_retain_the_winning_origin_source_and_field_call_site() {
     assert!(load(&["--http-port", "0"], &[("YAM_HTTP_PORT", "PRIVATE")]).is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn non_unicode_variables_fail_only_when_selected() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let invalid = || OsString::from_vec(b"PRIVATE\xff".to_vec());
+    let error = rejected(AppConfig::load_with_env(Default::default(), |name| {
+        (name == "YAM_HTTP_PORT").then(invalid)
+    }));
+    assert!(matches!(
+        yams_diagnostics::find_source::<std::env::VarError>(&error),
+        Some(std::env::VarError::NotUnicode(_))
+    ));
+    assert_eq!(error.reason().code(), "config.environment_encoding");
+    assert!(!format!("{error:?} {}", error.public_message()).contains("PRIVATE"));
+    let cli = AppCli {
+        moq_key_path: Some(invalid().into()),
+        ..Default::default()
+    };
+    let path = rejected(AppConfig::load_with_env(cli, |_| None));
+    assert!(yams_diagnostics::find_source::<std::str::Utf8Error>(&path).is_some());
+    let message = path.public_message();
+    assert!(message.contains("moq_server.key_path") && message.contains("config.path_encoding"));
+    assert!(!format!("{path:?} {message}").contains("PRIVATE"));
+    let cli = AppCli::try_parse_from(["yam_server", "--http-port", "0"]).unwrap();
+    let cfg = AppConfig::load_with_env(cli, |key| match key {
+        "YAM_HTTP_PORT" | "OTEL_EXPORTER_OTLP_ENDPOINT" | "OTEL_SDK_DISABLED" => Some(invalid()),
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => Some("http://host/custom".into()),
+        "YAM_OTLP_ENABLE" => Some("true".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.http_server.config.port(), 0);
+    assert_eq!(cfg.otlp().endpoint.public_url(), "http://host/custom");
+    assert!(cfg.otlp().enabled);
+}
+
 #[test]
 fn toml_syntax_unknown_fields_and_overridden_values() {
     let path = std::env::temp_dir().join(format!("yam-config-{}.toml", std::process::id()));
@@ -348,12 +384,27 @@ fn toml_syntax_unknown_fields_and_overridden_values() {
     };
     let unknown = rejected(read("[http_server]\nworkers=4"));
     let syntax = rejected(read("[webrtc_server]\nice_servers=\"turn:secret"));
+    let section = rejected(read("http_server=\"secret\""));
+    let list = rejected(read("[webrtc_server]\nice_servers=[\"turn:secret\"]"));
     let bad_port = read("[http_server]\nport=\"ignored\"\n[rtsp_server]\nport=0");
     let bad_limit = read("[moq_server]\nmax_pending_video_groups=0");
     let empty_section = read("[typo]");
     std::fs::remove_file(&path).unwrap();
     assert!(unknown.to_string().contains("http_server.workers"));
-    assert!(!format!("{syntax} {syntax:?}").contains("secret"));
+    for (error, code) in [
+        (syntax, "config.syntax"),
+        (section, "config.section"),
+        (list, "config.scalar"),
+    ] {
+        assert!(yams_diagnostics::find_source::<config::ConfigError>(&error).is_some());
+        assert_eq!(error.reason().code(), code);
+        let message = error.public_message();
+        assert!(
+            message.contains("origin=file") && message.contains("config/input.rs:"),
+            "{message}"
+        );
+        assert!(!format!("{error} {error:?} {message}").contains("secret"));
+    }
     assert_eq!(bad_port.unwrap().rtsp_server.config.port(), 0);
     assert!(bad_limit.is_err());
     assert!(empty_section.is_err());

@@ -521,10 +521,10 @@ mod tests {
     fn local_config() -> AppConfig {
         AppConfig::load_with_env(Default::default(), |key| match key {
             "YAM_ACCESS_MODE" => Some("local-development".into()),
-            "YAM_MOQ_ENABLE" | "YAM_WEBRTC_ENABLE" => Some("true".to_owned()),
-            "YAM_WEBRTC_CANDIDATE_IPS" => Some(LOCAL.to_owned()),
-            _ if key.ends_with("_ADDRESS") => Some(LOCAL.to_owned()),
-            _ if key.ends_with("_PORT") => Some("0".to_owned()),
+            "YAM_MOQ_ENABLE" | "YAM_WEBRTC_ENABLE" => Some("true".into()),
+            "YAM_WEBRTC_CANDIDATE_IPS" => Some(LOCAL.into()),
+            _ if key.ends_with("_ADDRESS") => Some(LOCAL.into()),
+            _ if key.ends_with("_PORT") => Some("0".into()),
             _ => None,
         })
         .unwrap()

@@ -169,12 +169,12 @@ impl AppConfig {
     }
 
     pub fn load(cli: AppCli) -> AppResult<Self> {
-        Self::load_with_env(cli, |key| std::env::var(key).ok())
+        Self::load_with_env(cli, |key| std::env::var_os(key))
     }
 
     pub(crate) fn load_with_env(
         cli: AppCli,
-        env: impl Fn(&str) -> Option<String>,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> AppResult<Self> {
         RawAppConfig::load(cli, env)?.try_into()
     }
