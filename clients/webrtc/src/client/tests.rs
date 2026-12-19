@@ -463,6 +463,32 @@ async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_c
     }
 }
 
+#[tokio::test]
+async fn conflicting_payloads_preserve_the_cause_and_release_the_created_resource() {
+    let sdp = format!("{VIDEO_SDP}a=fmtp:96 x={PRIVATE_SDP_MARKER}\r\na=fmtp:96 x=other\r\n");
+    let reply = signaling_response("201 Created\r\nLocation: ./session/1", sdp.as_bytes());
+    for (publish, mode) in DESCRIPTION_MODES {
+        let error = rejected_description(publish, mode, &reply).await;
+        assert!(matches!(
+            yams_diagnostics::find_source::<sdp_formats::errors::SDPError>(&error),
+            Some(sdp_formats::errors::SDPError::ConflictingPayload {
+                attribute: "fmtp",
+                payload_type: 96,
+            })
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "sdp.payload_conflict");
+        let (operation, file) = match mode {
+            WhepSignalingMode::ClientOffer => ("webrtc.answer", "answer.rs"),
+            WhepSignalingMode::ServerOffer => ("webrtc.server_offer", "respond.rs"),
+        };
+        assert_eq!(report.frames()[0].operation(), operation);
+        assert_eq!(report.frames()[1].operation(), "webrtc.rtp_payloads");
+        assert!(report.frames()[1].location().file().ends_with(file));
+        assert!(!format!("{error:?} {error} {report}").contains(PRIVATE_SDP_MARKER));
+    }
+}
+
 fn assert_invalid_utf8(error: &WebRtcClientError, kind: &str, offset: usize) {
     let cause = yams_diagnostics::find_source::<std::str::Utf8Error>(error).unwrap();
     assert_eq!(cause.valid_up_to(), offset);

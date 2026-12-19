@@ -5,7 +5,7 @@ use rand::Rng;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
 use sdp_formats::{
     attributes::{extension::SdpAttributeExtension, media_direction::MediaDirection},
-    session::{SDPMediaDescription, SDPMediaType, Sdp},
+    session::{RtpPayload, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use webrtc_formats::sdp_extension::{
     rfc8830::{Msid, MsidSemantic},
@@ -15,7 +15,9 @@ use webrtc_formats::sdp_extension::{
 use super::{
     ClientNegotiatedSession, NegotiateParams, NegotiatedExtMap, NegotiatedRtx, NegotiatedSession,
     NegotiatedTrack, SessionRole, WhepClientAnswerParams, WhepMsidConfig, build_local_candidates,
-    codec::{match_first_video_in_media, match_opus, match_rtx_for_pt, match_video_codec},
+    codec::{
+        match_first_video_in_media, match_opus, match_rtx_for_pt, match_video_codec, rtp_payloads,
+    },
     media::{LocalDescription, build_rejected_media, is_inactive},
     remote::{RemoteKind, RemoteTransport},
     tracks::{
@@ -69,17 +71,18 @@ impl Answerer<'_> {
     fn video(
         &self,
         media: &SDPMediaDescription,
+        payloads: &[RtpPayload<'_>],
         mid: &str,
         cname: &str,
     ) -> Option<NegotiatedTrack<RtpVideoCodec>> {
         let (pt, codec, fmtp) = match self {
-            Self::WhipServer => match_video_codec(media, None),
-            Self::WhepServer(config) => match_video_codec(media, config.preferred_video_codec),
-            Self::WhepClient => match_first_video_in_media(media),
+            Self::WhipServer => match_video_codec(payloads, None),
+            Self::WhepServer(config) => match_video_codec(payloads, config.preferred_video_codec),
+            Self::WhepClient => match_first_video_in_media(payloads),
         }?;
         let ssrc: u32 = rand::rng().random_range(100_000..u32::MAX - 2);
         let (remote_ssrc, remote_rtx_ssrc) = extract_media_ssrcs(media);
-        let rtx = match_rtx_for_pt(media, pt, u64::from(codec.clock_rate())).map(
+        let rtx = match_rtx_for_pt(payloads, pt, u64::from(codec.clock_rate())).map(
             |(payload_type, rtx_time_ms)| NegotiatedRtx {
                 payload_type,
                 ssrc: ssrc.wrapping_add(1),
@@ -111,10 +114,11 @@ impl Answerer<'_> {
     fn audio(
         &self,
         media: &SDPMediaDescription,
+        payloads: &[RtpPayload<'_>],
         mid: &str,
         cname: &str,
     ) -> Option<NegotiatedTrack<RtpAudioCodec>> {
-        let (pt, fmtp) = match_opus(media)?;
+        let (pt, fmtp) = match_opus(payloads)?;
         let (remote_ssrc, _) = extract_media_ssrcs(media);
         Some(NegotiatedTrack {
             mid: mid.to_owned(),
@@ -163,16 +167,20 @@ impl Answerer<'_> {
                     || media.attributes.iter().any(|a| a.name() == "bundle-only"));
             let matched = match media.media_line.media_type {
                 SDPMediaType::Video if active && has_video && video.is_none() => {
-                    self.video(media, &mid, &local.cname).map(|track| {
-                        video = Some(track.clone());
-                        track.map_codec(RtpCodec::Video)
-                    })
+                    let payloads = rtp_payloads(media, idx)?;
+                    self.video(media, &payloads, &mid, &local.cname)
+                        .map(|track| {
+                            video = Some(track.clone());
+                            track.map_codec(RtpCodec::Video)
+                        })
                 }
                 SDPMediaType::Audio if active && has_audio && audio.is_none() => {
-                    self.audio(media, &mid, &local.cname).map(|track| {
-                        audio = Some(track.clone());
-                        track.map_codec(RtpCodec::Audio)
-                    })
+                    let payloads = rtp_payloads(media, idx)?;
+                    self.audio(media, &payloads, &mid, &local.cname)
+                        .map(|track| {
+                            audio = Some(track.clone());
+                            track.map_codec(RtpCodec::Audio)
+                        })
                 }
                 _ => None,
             };

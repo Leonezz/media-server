@@ -3,13 +3,13 @@
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use sdp_formats::{
     attributes::extension::SdpAttributeExtension,
-    session::{SDPMediaDescription, SDPMediaType, Sdp},
+    session::{RtpPayload, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use webrtc_formats::sdp_extension::rfc8843::Mid;
 
 use super::{
     ClientNegotiatedSession, NegotiatedExtMap, NegotiatedSession, NegotiatedTrack, SessionRole,
-    codec::{match_first_video_in_media, match_opus, match_rtx_for_pt},
+    codec::{match_first_video_in_media, match_opus, match_rtx_for_pt, rtp_payloads},
     media::is_inactive,
     remote::{RemoteKind, RemoteTransport},
     tracks::{
@@ -26,21 +26,42 @@ struct Answer {
     audio: Option<NegotiatedTrack<RtpAudioCodec>>,
 }
 
-fn accepted_media<'a>(
+struct AcceptedMedia<'a, C> {
+    offered: &'a NegotiatedTrack<C>,
+    media: &'a SDPMediaDescription,
+    payloads: Vec<RtpPayload<'a>>,
+}
+
+fn accepted_media<'a, C>(
     answer: &'a Sdp,
     kind: SDPMediaType,
-    mid: &str,
-) -> Option<&'a SDPMediaDescription> {
-    answer.media_description.iter().find(|media| {
-        media.media_line.media_type == kind
-            && media.media_line.port.port != 0
-            && !is_inactive(answer, media)
-            && media
-                .attributes
-                .iter()
-                .find_map(|a| Mid::try_from_attr(a).ok())
-                .is_none_or(|answer_mid| answer_mid.0 == mid)
-    })
+    offered: Option<&'a NegotiatedTrack<C>>,
+) -> WebRtcProtoResult<Option<AcceptedMedia<'a, C>>> {
+    let Some(offered) = offered else {
+        return Ok(None);
+    };
+    let Some((index, media)) = answer
+        .media_description
+        .iter()
+        .enumerate()
+        .find(|(_, media)| {
+            media.media_line.media_type == kind
+                && media.media_line.port.port != 0
+                && !is_inactive(answer, media)
+                && media
+                    .attributes
+                    .iter()
+                    .find_map(|a| Mid::try_from_attr(a).ok())
+                    .is_none_or(|answer_mid| answer_mid.0 == offered.mid)
+        })
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AcceptedMedia {
+        offered,
+        media,
+        payloads: rtp_payloads(media, index)?,
+    }))
 }
 
 impl Answer {
@@ -53,9 +74,13 @@ impl Answer {
     ) -> WebRtcProtoResult<Self> {
         let remote = RemoteTransport::read(sdp, peer)?;
         let mut extensions = NegotiatedExtMap::default();
-        let video = offered_video.and_then(|offered| {
-            let media = accepted_media(sdp, SDPMediaType::Video, &offered.mid)?;
-            let (pt, codec, fmtp) = match_first_video_in_media(media)?;
+        let video = accepted_media(sdp, SDPMediaType::Video, offered_video)?.and_then(|accepted| {
+            let AcceptedMedia {
+                offered,
+                media,
+                payloads,
+            } = accepted;
+            let (pt, codec, fmtp) = match_first_video_in_media(&payloads)?;
             // Only a WHEP client offers a list of codecs. Senders already have
             // a packetizer configured for the exact codec and payload they offered.
             if !receiving && (pt != offered.payload_type || codec != offered.codec) {
@@ -72,7 +97,7 @@ impl Answer {
             track.clock_rate = codec.clock_rate();
             track.fmtp = fmtp;
             track.rtx = offered.rtx.and_then(|mut rtx| {
-                let (rtx_pt, time_ms) = match_rtx_for_pt(media, pt, track.clock_rate.into())?;
+                let (rtx_pt, time_ms) = match_rtx_for_pt(&payloads, pt, track.clock_rate.into())?;
                 rtx.payload_type = rtx_pt;
                 rtx.remote_ssrc = rtx_ssrc;
                 rtx.rtx_time_ms = time_ms;
@@ -81,9 +106,13 @@ impl Answer {
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
             Some(track)
         });
-        let audio = offered_audio.and_then(|offered| {
-            let media = accepted_media(sdp, SDPMediaType::Audio, &offered.mid)?;
-            let (pt, fmtp) = match_opus(media)?;
+        let audio = accepted_media(sdp, SDPMediaType::Audio, offered_audio)?.and_then(|accepted| {
+            let AcceptedMedia {
+                offered,
+                media,
+                payloads,
+            } = accepted;
+            let (pt, fmtp) = match_opus(&payloads)?;
             if offered.codec != RtpAudioCodec::Opus || offered.payload_type != pt {
                 return None;
             }

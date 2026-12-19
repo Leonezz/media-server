@@ -500,6 +500,80 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
 }
 
 #[tokio::test]
+async fn conflicting_payloads_reject_whep_post_and_leave_patch_retryable() {
+    fn assert_conflict(error: &WebRtcSignalingError, operation: &str) {
+        use sdp_formats::errors::SDPError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        assert!(matches!(error, WebRtcSignalingError::InvalidDescription(_)));
+        assert!(matches!(
+            find_source::<SDPError>(error),
+            Some(SDPError::ConflictingPayload {
+                attribute: "rtpmap",
+                payload_type: 111,
+            })
+        ));
+        let report = DiagnosticReport::capture(error);
+        assert_eq!(report.code(), "sdp.payload_conflict");
+        assert_eq!(report.frames()[0].operation(), operation);
+        assert_eq!(report.frames()[1].operation(), "webrtc.rtp_payloads");
+        let text = format!("{report} {error} {error:?}");
+        assert!(!text.contains("PRIVATE"));
+        assert!(!text.contains("Password"));
+    }
+
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let _publisher = publish_declared(
+            &tx,
+            Some(VideoCodecCommon::VP8),
+            Some(AudioCodecCommon::OPUS),
+            true,
+        )
+        .await;
+        let (bus, _server) = start_server(tx.clone()).await;
+        // The final section is audio. Video alone would otherwise be usable.
+        let conflict = "a=rtpmap:111 PRIVATE/48000/2\r\n";
+        let offer = client_offer(true, true) + conflict;
+        let Err(error) = open_play(&bus, request(Some(offer))).await else {
+            panic!("conflicting offer accepted");
+        };
+        assert_conflict(&error, "webrtc.negotiate");
+        assert!(
+            tx.describe(&stream_id())
+                .await
+                .unwrap()
+                .subscribers
+                .is_empty()
+        );
+
+        let offer = open_play(&bus, request(None)).await.unwrap();
+        let before = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(before.len(), 1);
+        let mut bad = answer_request(&offer, true);
+        let WebRtcPatchPayload::AnswerSdp(answer) = &mut bad.payload else {
+            unreachable!()
+        };
+        answer.push_str(conflict);
+        let Err(error) = bus.patch(bad).await else {
+            panic!("conflicting answer accepted");
+        };
+        assert_conflict(&error, "whep.answer");
+        assert!(matches!(
+            bus.patch(answer_request(&offer, true)).await,
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+        let after = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(after.len(), 1);
+        assert_eq!(before.keys().next(), after.keys().next());
+        assert!(bus.delete(delete(&offer.session_id)).await.unwrap().deleted);
+        wait_for_subscribers(&tx, 0).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn whep_answer_validates_only_accepted_tracks_before_committing_remote_state() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();

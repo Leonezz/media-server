@@ -803,6 +803,97 @@ fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
 }
 
 #[test]
+fn conflicting_payloads_do_not_silently_drop_a_track_or_commit_an_answer() {
+    use crate::errors::WebRtcProtoError;
+    use sdp_formats::errors::SDPError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let (mut client, mut server) = pending_offers();
+    let good = recvonly_answer(9, 9, "");
+    for (answer, field, pt, index) in [
+        (
+            recvonly_answer(9, 9, "a=rtpmap:96 VP8/90000\r\n"),
+            "rtpmap",
+            96,
+            1,
+        ),
+        (
+            recvonly_answer(9, 9, "a=fmtp:96 x=PRIVATE_A\r\na=fmtp:96 x=PRIVATE_B\r\n"),
+            "fmtp",
+            96,
+            1,
+        ),
+        (
+            good.replace("a=rtpmap:111", "a=rtpmap:111 opus/8000/2\r\na=rtpmap:111"),
+            "rtpmap",
+            111,
+            0,
+        ),
+    ] {
+        for error in [
+            apply_client_offer_answer(&mut client, &answer).unwrap_err(),
+            apply_whep_answer(&mut server, &answer).unwrap_err(),
+        ] {
+            assert!(matches!(error, WebRtcProtoError::Payloads(_)));
+            assert!(matches!(
+                find_source::<SDPError>(&error),
+                Some(SDPError::ConflictingPayload { attribute, payload_type })
+                    if *attribute == field && *payload_type == pt
+            ));
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "sdp.payload_conflict");
+            assert_eq!(report.frames()[0].operation(), "webrtc.rtp_payloads");
+            assert!(report.frames()[0].location().file().ends_with("answer.rs"));
+            let text = report.to_string();
+            assert!(text.contains(&format!("media_index={index}")));
+            assert!(text.contains(&format!("payload_type={pt}")));
+            assert!(text.contains(&format!("attribute={field}")));
+            assert!(!format!("{error:?} {error} {text}").contains("PRIVATE_"));
+        }
+        assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        assert!(client.video.is_some() && server.video.is_some());
+        assert!(client.audio.is_some() && server.audio.is_some());
+    }
+    apply_client_offer_answer(&mut client, &good).unwrap();
+    apply_whep_answer(&mut server, &good).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert_eq!(server.remote_ufrag, "answerU");
+}
+
+#[test]
+fn optional_payloads_do_not_block_a_supported_offer_alternative() {
+    // PT 95 has no mapping. PT 96 is unknown. PT 102 repeats the same
+    // mapping, its optional RTX has an unusable apt, and 104 is unadvertised.
+    let offer = SAMPLE_OFFER
+        .replace("SAVPF 96 102", "SAVPF 95 96 102")
+        .replace("VP8/90000", "UNKNOWN/90000")
+        .replace(
+            "a=rtpmap:102 H264/90000",
+            concat!(
+                "a=rtpmap:102 h264/90000\r\na=rtpmap:102 H264/90000\r\n",
+                "a=rtpmap:104 VP8/90000\r\na=rtpmap:104 VP9/90000",
+            ),
+        )
+        .replace("apt=102;rtx-time=3000", "apt=invalid");
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+        server_offer_sdp: &offer,
+        local_ufrag: "playerU",
+        local_pwd: "playerPassword1234567890123",
+        cert_fingerprint: fp,
+        local_candidates: &[],
+        want_video: true,
+        want_audio: true,
+    })
+    .unwrap();
+    let video = answer.video.unwrap();
+    assert_eq!(video.payload_type, 102);
+    assert_eq!(video.codec, RtpVideoCodec::H264);
+    assert!(video.rtx.is_none());
+    assert!(answer.audio.is_some());
+}
+
+#[test]
 fn answer_twcc_requires_feedback_on_the_accepted_payload() {
     for (feedback, expected) in [
         ("", false),
@@ -826,7 +917,11 @@ fn answer_twcc_requires_feedback_on_the_accepted_payload() {
 #[test]
 fn rejected_media_cannot_contribute_extensions_to_the_answer() {
     let (mut client, mut server) = pending_offers();
-    let answer = recvonly_answer(9, 0, "a=rtcp-fb:96 transport-cc\r\n");
+    let answer = recvonly_answer(
+        9,
+        0,
+        "a=rtcp-fb:96 transport-cc\r\na=rtpmap:96 VP8/90000\r\n",
+    );
     apply_client_offer_answer(&mut client, &answer).unwrap();
     apply_whep_answer(&mut server, &answer).unwrap();
     assert!(client.video.is_none() && server.video.is_none());

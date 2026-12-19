@@ -12,6 +12,10 @@ pub enum WebRtcProtoError {
     #[error("sdp error: {0}")]
     Sdp(#[from] sdp_formats::errors::SDPError),
 
+    #[context]
+    #[error("conflicting SDP payload declarations")]
+    Payloads,
+
     #[error("stun error: {0}")]
     Stun(#[from] stun_formats::errors::StunMessageError),
 
@@ -48,6 +52,7 @@ impl Diagnostic for WebRtcProtoError {
             Self::Io(error) => error.diagnostic_or("webrtc.io"),
             Self::Stun(error) => error.diagnostic_or("webrtc.stun"),
             Self::Sdp(error) => error.diagnostic_or("webrtc.sdp"),
+            Self::Payloads(error) => error.diagnostic_or("webrtc.payloads"),
             Self::RtpFormat(error) => error.diagnostic_or("webrtc.rtp_format"),
             Self::Cert(_) => reason!("webrtc.certificate"),
             Self::Dtls(_) => reason!("webrtc.dtls"),
