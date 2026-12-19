@@ -793,3 +793,197 @@ fn untyped_adaptation_set_accepts_audio_only_fallback_probe() {
         .collect();
     assert_eq!(audio_ts, vec![200, 250, 300, 350]);
 }
+
+#[test]
+fn layer_probe_aligns_to_committed_companion_audio_when_initial_video_segment_skipped() {
+    use client_utils::tap::NoopTap;
+    use mp4_adapter::live::FragmentMode;
+
+    let (low_init, _) = layer_fragments(0, &[0, 200, 400], &[]);
+    let (high_init, high_segs) = bframe_layer_fragments(&[0, 200, 400], &[]);
+
+    let mut amux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: false,
+        expect_audio: true,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        max_fragment_duration_ns: 20_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let opus_cfg = AudioConfig::Opus(OpusConfig::default());
+    amux.push_frame_traced(&MediaFrame::AudioConfig {
+        timestamp_nano: 0,
+        audio_format: opus_cfg.audio_format().unwrap(),
+        config: Box::new(opus_cfg),
+    })
+    .unwrap();
+    let mut a_init = None;
+    let mut a_frags = Vec::new();
+    for t in [0u64, 50, 100, 150, 200, 250, 300, 350] {
+        for ch in amux
+            .push_frame_traced(&MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    t * 1_000_000,
+                ),
+                payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+            })
+            .unwrap()
+            .into_chunks()
+        {
+            if ch.is_init {
+                a_init = Some(ch.bytes);
+            } else {
+                a_frags.push(ch.bytes);
+            }
+        }
+    }
+    for ch in amux.flush_traced().unwrap() {
+        if ch.is_init {
+            a_init = Some(ch.bytes);
+        } else {
+            a_frags.push(ch.bytes);
+        }
+    }
+    let a_init = a_init.unwrap();
+    let a_seg1 = Bytes::from(a_frags[0..4].concat());
+    let a_seg2 = Bytes::from(a_frags[4..8].concat());
+
+    let url = Url::parse("https://example.org/av.mpd").unwrap();
+    let mpd_one = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S" availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0">
+        <AdaptationSet contentType="video">
+          <Representation id="low" bandwidth="500">
+            <SegmentTemplate timescale="1000" startNumber="1" initialization="low-init.mp4" media="low-$Number$.m4s">
+              <SegmentTimeline><S t="0" d="200"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+          <Representation id="high" bandwidth="1500">
+            <SegmentTemplate timescale="1000" startNumber="1" initialization="high-init.mp4" media="high-$Number$.m4s">
+              <SegmentTimeline><S t="0" d="200"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio">
+          <Representation id="aud" bandwidth="128">
+            <SegmentTemplate timescale="1000" startNumber="1" initialization="aud-init.mp4" media="aud-$Number$.m4s">
+              <SegmentTimeline><S t="0" d="200"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mpd_two = mpd_one
+        .replace(
+            r#"type="dynamic" profiles="live""#,
+            r#"type="static" profiles="vod" mediaPresentationDuration="PT0.4S""#,
+        )
+        .replace(
+            r#"<Period id="p0">"#,
+            r#"<Period id="p0" duration="PT0.4S">"#,
+        )
+        .replace(r#"<S t="0" d="200"/>"#, r#"<S t="0" d="200"/><S d="200"/>"#);
+
+    // Case A: `aud-1` commits `audio.demux` to `0ms` shift while `primary.demux` is still
+    // uncommitted (`low-1` skipped); `LayerProbe` aligns `high` (`100ms` preroll) to `audio`'s `0ms`!
+    // Case B: `high-2` commits `100ms` shift BEFORE `aud-1` decodes; `commit_accepted_probe`
+    // pairs uncommitted `audio.demux` to `high`'s `100ms` shift before `aud-1` runs!
+    for audio_commits_first in [true, false] {
+        let mut e = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(false);
+        let first_mpd = if audio_commits_first {
+            mpd_one
+        } else {
+            &mpd_two
+        };
+        e.schedule_manifest_at(&url, first_mpd, 1_000).unwrap();
+        let mut tap = NoopTap;
+        let mut delivered = Vec::new();
+        let mut fetch_init_or_seg = |e: &mut DashPullEngine, path: &str, bytes: &[u8]| {
+            let action = e.next_action().unwrap();
+            let (role, u, number) = match action {
+                DashAction::FetchInit { role, url } => (role, url, None),
+                DashAction::FetchSegment {
+                    role, url, number, ..
+                } => (role, url, Some(number)),
+                other => panic!("expected {path}, got {other:?}"),
+            };
+            assert_eq!(u.path(), path);
+            let mut input = e.track_input(role, false);
+            input
+                .push(bytes, Instant::now(), &mut tap, &mut delivered)
+                .unwrap();
+            if let Some(n) = number {
+                e.note_segment_fetched(role, n).unwrap();
+            } else {
+                e.note_init_fetched(role, &u);
+            }
+        };
+
+        fetch_init_or_seg(&mut e, "/low-init.mp4", &low_init);
+        fetch_init_or_seg(&mut e, "/aud-init.mp4", &a_init);
+
+        for _ in 0..2 {
+            let DashAction::FetchSegment { role, number, .. } = e.next_action().unwrap() else {
+                panic!()
+            };
+            assert_eq!((role, number), (DashTrackRole::Primary, 1));
+            e.schedule_missing_segment(role, number).unwrap();
+            if matches!(e.queue.front(), Some(DashAction::WaitThenReload { .. })) {
+                let _ = e.next_action().unwrap();
+                e.schedule_manifest_at(&url, first_mpd, 1_000).unwrap();
+            }
+        }
+
+        if audio_commits_first {
+            e.schedule_manifest_at(&url, first_mpd, 1_000).unwrap();
+            fetch_init_or_seg(&mut e, "/aud-1.m4s", &a_seg1);
+            let _ = e.next_action().unwrap(); // WaitThenReload
+            e.schedule_manifest_at(&url, &mpd_two, 1_000).unwrap();
+            assert!(e.set_preferred_layer(Some("high".into())).unwrap());
+            fetch_init_or_seg(&mut e, "/high-init.mp4", &high_init);
+            fetch_init_or_seg(&mut e, "/high-2.m4s", &high_segs[1]);
+            fetch_init_or_seg(&mut e, "/aud-2.m4s", &a_seg2);
+        } else {
+            assert!(e.set_preferred_layer(Some("high".into())).unwrap());
+            fetch_init_or_seg(&mut e, "/high-init.mp4", &high_init);
+            fetch_init_or_seg(&mut e, "/high-2.m4s", &high_segs[1]);
+            fetch_init_or_seg(&mut e, "/aud-1.m4s", &a_seg1);
+            fetch_init_or_seg(&mut e, "/aud-2.m4s", &a_seg2);
+        }
+        assert_eq!(e.next_action().unwrap(), DashAction::Finished);
+
+        let shift_ms = if audio_commits_first { 0 } else { 100 };
+        let video_pts_ms: Vec<u64> = delivered
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+            .map(|f| f.frame.get_presentation_timestamp_ns() / 1_000_000)
+            .collect();
+        let audio_pts_ms: Vec<u64> = delivered
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Audio { .. }))
+            .map(|f| f.frame.get_presentation_timestamp_ns() / 1_000_000)
+            .collect();
+        assert_eq!(
+            video_pts_ms,
+            vec![
+                200 + shift_ms,
+                250 + shift_ms,
+                300 + shift_ms,
+                350 + shift_ms
+            ]
+        );
+        assert_eq!(
+            audio_pts_ms,
+            (0..8).map(|i| i * 50 + shift_ms).collect::<Vec<_>>()
+        );
+    }
+}

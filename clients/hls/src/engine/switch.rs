@@ -413,15 +413,15 @@ impl HlsPullEngine {
 impl HlsTrackState {
     fn merge_audio_progress(&mut self, old: &Self) {
         let Some(audio) = old.progress else { return };
-        if self.next_expected_msn.is_some_and(|next| audio.msn < next) {
-            return;
-        }
-        if let Some(progress) = &mut self.progress
-            && progress.discontinuity == audio.discontinuity
+        if let Some(progress) = &mut self.progress {
+            if progress.discontinuity == audio.discontinuity {
+                progress.msn = progress.msn.max(audio.msn);
+                progress.samples.include_audio(audio.samples);
+            }
+        } else if self
+            .active_discontinuity_sequence
+            .is_none_or(|disc| disc == audio.discontinuity)
         {
-            progress.msn = progress.msn.max(audio.msn);
-            progress.samples.include_audio(audio.samples);
-        } else {
             self.progress = Some(SampleProgress {
                 samples: audio.samples.audio_only(),
                 ..audio

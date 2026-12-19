@@ -363,6 +363,7 @@ impl HlsTrackState {
             .active_discontinuity_sequence
             .is_some_and(|prev| prev != disc_seq)
         {
+            self.demux.reset_timeline();
             self.require_random_access();
         }
         self.active_discontinuity_sequence = Some(disc_seq);

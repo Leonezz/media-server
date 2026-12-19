@@ -78,6 +78,19 @@ impl Fmp4StreamDemuxEngine {
             .map_or(&self.tracks, |pending| &pending.tracks)
     }
 
+    #[inline]
+    pub fn has_committed_timeline(&self) -> bool {
+        self.active_tracks().timeline_committed()
+    }
+
+    /// Reset the committed presentation timeline across an explicit Period or
+    /// discontinuity boundary before initializing the new epoch's `moov`.
+    pub fn reset_timeline(&mut self) {
+        if self.pending_moof.is_none() {
+            self.tracks.reset_timeline();
+        }
+    }
+
     /// Pair two initialized renditions on one presentation clock. Before either
     /// demuxer starts a media fragment, recompute the maximum declared preroll;
     /// once either has started media, inherit the committed clock.
@@ -330,6 +343,9 @@ impl Fmp4StreamDemuxEngine {
             let moov = MovieBox::decode_exact(payload.clone())?;
             let (mut tracks, file_info, startup_frames) =
                 DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
+            if self.tracks.timeline_committed() {
+                tracks.align_timeline_with(&self.tracks);
+            }
             if let Some(sources) = sources {
                 tracks.bind_records(&moov, &payload, payload_start - box_start);
                 sources.extend(tracks.startup_sources());

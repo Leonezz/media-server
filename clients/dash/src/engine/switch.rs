@@ -82,9 +82,19 @@ impl LayerProbe {
             .clone()
     }
 
-    pub(super) fn note_init_fetched(&mut self, url: &Url, active: &HttpFmp4DemuxEngine) {
+    pub(super) fn note_init_fetched(
+        &mut self,
+        url: &Url,
+        active_primary: &HttpFmp4DemuxEngine,
+        active_audio: Option<&HttpFmp4DemuxEngine>,
+    ) {
         self.candidate.primary.committed_init_url = Some(url.clone());
-        self.demux.align_timeline_with(active);
+        if let Some(audio) = active_audio
+            && audio.has_committed_timeline()
+        {
+            self.demux.align_timeline_with(audio);
+        }
+        self.demux.align_timeline_with(active_primary);
     }
 
     pub(super) fn input<'a>(
@@ -254,6 +264,12 @@ impl DashPullEngine {
             self.preferred_layer = probe.layer;
             self.primary.demux.adopt(probe.demux);
             self.commit_period(probe.candidate);
+            if let Some(audio) = &mut self.audio
+                && self.primary.schedule.committed_init_url.is_some()
+                && audio.schedule.committed_init_url.is_some()
+            {
+                self.primary.demux.pair_timelines(&mut audio.demux);
+            }
             // The first media request already ran. Preserve its paired audio
             // and the relative order of all remaining operations.
             self.queue.retain(|action| !matches!(action,

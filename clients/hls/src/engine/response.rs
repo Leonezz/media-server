@@ -16,6 +16,7 @@ impl HlsPullEngine {
                 .as_ref()
                 .is_some_and(|prev| prev.discontinuity_sequence != init.discontinuity_sequence)
             {
+                track.demux.reset_timeline();
                 track.require_random_access();
             }
             track.note_discontinuity_sequence(init.discontinuity_sequence);
@@ -196,7 +197,11 @@ impl HlsPullEngine {
                 let progress = track.response_progress.insert(
                     track
                         .progress
-                        .filter(|p| p.msn >= msn && p.discontinuity == disc_seq)
+                        .filter(|p| p.discontinuity == disc_seq)
+                        .map(|p| SampleProgress {
+                            msn: p.msn.max(msn),
+                            ..p
+                        })
                         .unwrap_or(SampleProgress {
                             msn,
                             discontinuity: disc_seq,

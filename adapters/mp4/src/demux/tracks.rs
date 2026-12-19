@@ -285,6 +285,11 @@ impl DemuxTracks {
         self.timeline_committed
     }
 
+    pub(crate) fn reset_timeline(&mut self) {
+        self.timeline_shift_ns = None;
+        self.timeline_committed = false;
+    }
+
     pub(crate) fn pair_uncommitted(&mut self, peer: &mut Self) {
         debug_assert!(!self.timeline_committed && !peer.timeline_committed);
         let shift = self.preroll_ns(&[]).max(peer.preroll_ns(&[]));

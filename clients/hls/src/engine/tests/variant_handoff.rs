@@ -760,3 +760,278 @@ fn rejected_probe_preserves_blocking_ll_hls_query_and_queued_primary_parts_do_no
         HlsAction::WaitThenReload { role: Audio, .. }
     ));
 }
+
+#[test]
+fn hls_variant_switches_preserve_committed_preroll_and_progress_across_segment_boundaries() {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
+            SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_h264::{
+        avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode};
+    use tokio_util::bytes::Bytes;
+    use wire_codec::WireDecode;
+
+    const SPS: &[u8] = &[
+        0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+    ];
+    const PPS: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
+    const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+    const PFRAME: &[u8] = &[0x41, 0x9A, 0x24, 0x6C];
+
+    let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+    ))
+    .unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(PFRAME)).unwrap();
+
+    use mp4_formats::{
+        boxes::{EditBox, EditListBox, EditListEntry, MovieBox},
+        fourcc::FourCC,
+        header::{BoxHeader, FullBoxHeader, encode_box},
+    };
+    use wire_codec::ByteReader;
+
+    let rewrite_moov_elst = |init: &[u8], media_time: i64| -> Bytes {
+        let mut reader = ByteReader::from_slice(init);
+        let mut out = Vec::new();
+        while reader.has_remaining() {
+            let start = init.len() - reader.remaining();
+            let hdr = BoxHeader::decode(&mut reader).unwrap();
+            let body_len = hdr.payload_size.unwrap() as usize;
+            let body = reader.read_bytes(body_len).unwrap();
+            if hdr.box_type == FourCC::MOOV {
+                let mut movie = MovieBox::decode_exact(body).unwrap();
+                movie.tracks[0].edts = Some(EditBox {
+                    elst: EditListBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        entries: vec![EditListEntry {
+                            segment_duration: 0,
+                            media_time,
+                            media_rate_integer: 1,
+                            media_rate_fraction: 0,
+                        }],
+                    },
+                });
+                out.extend_from_slice(&encode_box(FourCC::MOOV, &movie).unwrap());
+            } else {
+                let end = init.len() - reader.remaining();
+                out.extend_from_slice(&init[start..end]);
+            }
+        }
+        Bytes::from(out)
+    };
+
+    let build_variant = |video_preroll_ms: u64| -> (Bytes, Vec<Bytes>) {
+        let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: true,
+            expect_audio: true,
+            fragment_mode: FragmentMode::EveryKeyframe,
+            max_fragment_duration_ns: 20_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        mux.push_frame_traced(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(avcc.clone())),
+            layer_id: None,
+        })
+        .unwrap();
+        let opus_cfg = AudioConfig::Opus(OpusConfig::default());
+        mux.push_frame_traced(&MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: opus_cfg.audio_format().unwrap(),
+            config: Box::new(opus_cfg),
+        })
+        .unwrap();
+
+        let mut init = None;
+        let mut frags = Vec::new();
+        for step in 0..12u64 {
+            let t_ms = step * 50;
+            let key = step % 4 == 0;
+            for ch in mux
+                .push_frame_traced(&MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        t_ms * 1_000_000,
+                    ),
+                    payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+                })
+                .unwrap()
+                .into_chunks()
+            {
+                if ch.is_init {
+                    init = Some(ch.bytes);
+                } else {
+                    frags.push(ch.bytes);
+                }
+            }
+            for ch in mux
+                .push_frame_traced(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        if key {
+                            FrameType::KeyFrame
+                        } else {
+                            FrameType::CodedFrames
+                        },
+                        MediaFrameTimestamp::new(
+                            (t_ms + video_preroll_ms) * 1_000_000,
+                            t_ms * 1_000_000,
+                        ),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![if key { idr.clone() } else { pframe.clone() }],
+                    },
+                })
+                .unwrap()
+                .into_chunks()
+            {
+                if ch.is_init {
+                    init = Some(ch.bytes);
+                } else {
+                    frags.push(ch.bytes);
+                }
+            }
+        }
+        for ch in mux.flush_traced().unwrap() {
+            if ch.is_init {
+                init = Some(ch.bytes);
+            } else {
+                frags.push(ch.bytes);
+            }
+        }
+        assert_eq!(frags.len(), 12);
+        let init = if video_preroll_ms > 0 {
+            rewrite_moov_elst(&init.unwrap(), (video_preroll_ms * 90) as i64)
+        } else {
+            init.unwrap()
+        };
+        let segs = [0..4, 4..8, 8..12]
+            .into_iter()
+            .map(|r| Bytes::from(frags[r].concat()))
+            .collect();
+        (init, segs)
+    };
+
+    let (low_init, low_segs) = build_variant(0);
+    let (high_init, high_segs) = build_variant(100);
+
+    // `Ordered` HLS playback: MSN 10 on `muxed` (0ms preroll) -> switch at MSN 11 to `high`
+    // (100ms B-frame preroll) -> switch at MSN 12 back to `muxed` (0ms preroll, in-place `MOOV` re-init!).
+    // Also exercise the reverse (`high` 100ms -> `muxed` 0ms -> `high` 100ms) where MSN 10 commits
+    // `timeline_shift_ns > 0` and in-place `MOOV` re-init at MSN 11 MUST preserve that committed shift!
+    for start_high in [false, true] {
+        let initial_layer = if start_high { "high" } else { "muxed" };
+        let mid_layer = if start_high { "muxed" } else { "high" };
+        let mut engine = HlsPullEngine::new(
+            HlsPullMode::StandardSegments,
+            Some(initial_layer.into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        let master = Url::parse("https://example.org/master.m3u8").unwrap();
+        engine
+            .schedule_playlist_for(Primary, &master, MASTER)
+            .unwrap();
+        let HlsAction::FetchPlaylist { role, url } = engine.next_action() else {
+            panic!()
+        };
+        engine
+            .schedule_playlist_for(role, &url, &playlist(VOD))
+            .unwrap();
+
+        let mut out = Vec::new();
+        let now = Instant::now();
+        let mut step_media = |engine: &mut HlsPullEngine| {
+            loop {
+                match engine.next_action() {
+                    HlsAction::FetchPlaylist { role, url } => {
+                        engine
+                            .schedule_playlist_for(role, &url, &playlist(VOD))
+                            .unwrap();
+                    }
+                    HlsAction::FetchInit { role, init } => {
+                        let bytes = if init.url.path().contains("/high/") {
+                            &high_init
+                        } else {
+                            &low_init
+                        };
+                        engine
+                            .track_input(role, MediaRequest::Init)
+                            .push(bytes, now, &mut NoopTap, &mut out)
+                            .unwrap();
+                        engine.note_init_fetched(role, init);
+                    }
+                    HlsAction::FetchSegment { role, url, msn, .. } => {
+                        let idx = (msn - 10) as usize;
+                        let bytes = if url.path().contains("/high/") {
+                            &high_segs[idx]
+                        } else {
+                            &low_segs[idx]
+                        };
+                        engine
+                            .track_input(role, MediaRequest::Media(msn))
+                            .push(bytes, now, &mut NoopTap, &mut out)
+                            .unwrap();
+                        engine.note_segment_fetched(role, msn);
+                        return msn;
+                    }
+                    other => panic!("unexpected action: {other:?}"),
+                }
+            }
+        };
+
+        assert_eq!(step_media(&mut engine), 10);
+        assert!(engine.set_preferred_layer(Some(mid_layer.into())));
+        assert_eq!(step_media(&mut engine), 11);
+        assert!(engine.set_preferred_layer(Some(initial_layer.into())));
+        assert_eq!(step_media(&mut engine), 12);
+        assert_eq!(engine.next_action(), HlsAction::Finished);
+        engine.finish_eof().unwrap();
+
+        let video_times: Vec<(u64, u64)> = out
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+            .map(|f| {
+                (
+                    f.frame.get_decode_timestamp_ns(),
+                    f.frame.get_presentation_timestamp_ns(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            video_times.len(),
+            12,
+            "all 12 frames across MSN 10..=12 must be delivered without dropping leading IDRs (start_high={start_high})"
+        );
+        for pair in video_times.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "DTS must stay strictly monotonic across HLS segment-boundary switches (start_high={start_high}): {video_times:?}"
+            );
+        }
+        for &(dts, pts) in &video_times {
+            assert!(dts <= pts, "DTS ({dts}) exceeded PTS ({pts})");
+        }
+    }
+}

@@ -73,6 +73,16 @@ impl HttpFmp4DemuxEngine {
         &self.raw_in_mdat
     }
 
+    #[inline]
+    pub fn has_committed_timeline(&self) -> bool {
+        self.demux.has_committed_timeline()
+    }
+
+    /// Reset the presentation clock across an explicit Period or discontinuity boundary.
+    pub fn reset_timeline(&mut self) {
+        self.demux.reset_timeline();
+    }
+
     /// Both initialization segments belong to one presentation. Before either
     /// demuxer starts a media fragment, recompute the maximum declared preroll.
     pub fn pair_timelines(&mut self, audio: &mut Self) {
@@ -159,12 +169,12 @@ impl HttpFmp4DemuxEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
+        self.raw_frames.clear();
+        self.raw_in_mdat.clear();
         if chunk.is_empty() {
             return Ok(());
         }
         self.bytes_received += chunk.len() as u64;
-        self.raw_frames.clear();
-        self.raw_in_mdat.clear();
 
         let boxes_received = &mut self.boxes_received;
         let init_boxes_received = &mut self.init_boxes_received;
