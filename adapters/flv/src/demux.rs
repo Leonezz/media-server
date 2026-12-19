@@ -14,7 +14,7 @@ use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecodeWith;
-use yams_diagnostics::{Diagnostic, ResultExt, find_source, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     errors::{FlvAdapterError, FlvAdapterResult},
@@ -106,9 +106,7 @@ impl FlvDemuxState {
                     timestamp_ms = timestamp,
                     payload_bytes = tag_header.data_size
                 )
-                .with_reason(
-                    find_source::<wire_codec::WireCodecError>(err).and_then(Diagnostic::diagnostic),
-                )
+                .with_reason(err.diagnostic())
             },
         )?;
         flv_tag_to_media_frames(

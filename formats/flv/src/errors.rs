@@ -2,6 +2,7 @@ use std::io;
 
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum FLVError {
@@ -49,6 +50,39 @@ pub enum FLVError {
     UnknownVideoPacketType(u8),
     #[error("invalid onMetaData: {0}")]
     InvalidOnMetaData(String),
+}
+
+impl Diagnostic for FLVError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Io(ref error) => return error.diagnostic(),
+            Self::Wire(ref error) => return error.diagnostic(),
+            Self::AMFError(ref error) => return error.diagnostic(),
+            Self::UnknownSignature(_) => reason!("flv.signature"),
+            Self::InconsistentHeader(_) => reason!("flv.inconsistent_header"),
+            Self::UnexpectedValue(_) => reason!("flv.unexpected_value"),
+            Self::UnknownFourCC(_) => reason!("flv.unknown_fourcc"),
+            Self::InvalidOnMetaData(_) => reason!("flv.invalid_metadata"),
+            Self::UnknownFLVTagType(tag_type) => reason!("flv.tag_type", tag_type),
+            Self::UnknownAudioSoundFormat(format) => reason!("flv.sound_format", format),
+            Self::UnknownAudioSoundRate(rate) => reason!("flv.sound_rate", rate),
+            Self::UnknownVideoFrameType(frame_type) => reason!("flv.frame_type", frame_type),
+            Self::UnknownCodecID(codec_id) => reason!("flv.codec_id", codec_id),
+            Self::UnknownAVCPacketType(packet_type) => reason!("flv.avc_packet_type", packet_type),
+            Self::UnknownAudioPacketType(packet_type) => {
+                reason!("flv.audio_packet_type", packet_type)
+            }
+            Self::UnknownMultiTrackType(value) => reason!("flv.multitrack_type", value),
+            Self::UnknownChannelOrder(value) => reason!("flv.channel_order", value),
+            Self::UnknownAudioChannel(channel) => reason!("flv.audio_channel", channel),
+            Self::UnknownAudioPacketModExType(value) => reason!("flv.audio_modex_type", value),
+            Self::UnknownVideoPacketModExType(value) => reason!("flv.video_modex_type", value),
+            Self::UnknownVideoCommandType(value) => reason!("flv.video_command", value),
+            Self::UnknownVideoPacketType(packet_type) => {
+                reason!("flv.video_packet_type", packet_type)
+            }
+        })
+    }
 }
 
 pub type FLVResult<T> = Result<T, FLVError>;
