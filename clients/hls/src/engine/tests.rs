@@ -111,8 +111,15 @@ seg_11.m4s\n";
         }
     );
     engine.note_init_fetched(HlsTrackRole::Primary, init_at(&expected_init, 0));
+    let segment = engine.next_action();
+    let debug = format!("{first:?} {first:#?} {segment:?} {segment:#?}");
+    assert!(
+        !debug.contains("sec123") && !debug.contains("/hls/"),
+        "{debug}"
+    );
+    assert!(debug.contains("msn: 11"));
     assert_eq!(
-        engine.next_action(),
+        segment,
         HlsAction::FetchSegment {
             role: HlsTrackRole::Primary,
             url: Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/seg_11.m4s?token=sec123")

@@ -38,6 +38,12 @@ fn dash_engine_dynamic_number_template_advances_across_wall_clock() {
     engine.note_init_fetched(DashTrackRole::Primary, &init_url);
 
     let s2 = engine.next_action().unwrap();
+    let debug = format!("{a0:?} {a0:#?} {s2:?} {s2:#?}");
+    assert!(
+        !debug.contains("token=t1") && !debug.contains("/live/"),
+        "{debug}"
+    );
+    assert!(debug.contains("number: 2"));
     assert_eq!(
         s2,
         DashAction::FetchSegment {
