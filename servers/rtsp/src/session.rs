@@ -107,16 +107,19 @@ where
         auth: AdmissionService,
     ) -> Self {
         let (reader, writer) = tokio::io::split(io);
+        let obs = RtspSessionObs::noop();
+        let mut engine = RtspServerEngine::new(ClockAnchor::now());
+        engine.obs_session_id = Some(obs.session_id().to_owned());
         Self {
             center,
             reader,
             writer,
             peer_addr,
-            engine: RtspServerEngine::new(ClockAnchor::now()),
+            engine,
             role: ActiveRtspRole::Idle,
             release: RoleRelease::default(),
             udp_tracks: UdpTracks::default(),
-            obs: RtspSessionObs::noop(),
+            obs,
             auth,
             expires_at: None,
             control_failures: Default::default(),
@@ -125,6 +128,7 @@ where
     }
 
     pub fn with_observability(mut self, obs: RtspSessionObs) -> Self {
+        self.engine.obs_session_id = Some(obs.session_id().to_owned());
         self.engine.response_observer = obs.response_observer();
         self.obs = obs;
         self

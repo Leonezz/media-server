@@ -63,9 +63,30 @@ impl RtspTrackTransportSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspUdpDropReason {
+    QueueExpired,
+    SendTimeout,
+    Short,
+    Failed,
+}
+
+impl RtspUdpDropReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueExpired => "queue_expired",
+            Self::SendTimeout => "send_timeout",
+            Self::Short => "short",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RtspUdpDropSample {
-    pub reason: String,
+    pub reason: RtspUdpDropReason,
+    pub track_index: usize,
     pub is_rtcp: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssrc: Option<u32>,
@@ -75,6 +96,7 @@ pub struct RtspUdpDropSample {
     pub rtp_timestamp: Option<u32>,
     pub queue_age_ms: u64,
     pub queue_depth: usize,
+    pub enqueued_depth: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +116,8 @@ pub enum RtspTrackDirectionSnapshot {
         #[serde(skip_serializing_if = "Option::is_none")]
         rtp: Option<RtpInboundTrackSnapshot>,
         inband_config_updates: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_drops: Option<RtspUdpDropStats>,
     },
     Play {
         #[serde(skip_serializing_if = "Option::is_none")]

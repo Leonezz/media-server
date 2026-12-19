@@ -1,7 +1,32 @@
-import type { NodeReport, RtspSessionSnapshot } from '@/types/observability';
+import type { NodeReport, RtspSessionSnapshot, RtspUdpDropStats } from '@/types/observability';
 import { cn } from '@/lib/utils';
 import { LatencyCard, StallBar } from '@/components/shared/TelemetryWidgets';
 import { RtpInboundTrackPanel, RtpOutboundTrackPanel } from '@/components/shared/RtpTrackPanel';
+
+function RtspUdpDropPanel({ drops }: { drops: RtspUdpDropStats }) {
+  const last = drops.last_drop;
+  return (
+    <div className="p-2.5 rounded bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-200 space-y-1 mono-num">
+      <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+        <span className="font-semibold text-amber-300">UDP 发送丢弃</span>
+        <span>队列过期:{drops.queue_expired}</span>
+        <span>发送超时:{drops.send_timeout}</span>
+        <span>短写:{drops.short}</span>
+        <span>I/O失败:{drops.failed}</span>
+      </div>
+      {last && (
+        <div className="text-amber-300/80 flex flex-wrap gap-x-3 gap-y-0.5">
+          <span>最近: {last.reason} ({last.is_rtcp ? 'RTCP' : 'RTP'})</span>
+          {last.sequence_number !== undefined && <span>seq={last.sequence_number}</span>}
+          {last.ssrc !== undefined && <span>ssrc=0x{last.ssrc.toString(16)}</span>}
+          {last.rtp_timestamp !== undefined && <span>ts={last.rtp_timestamp}</span>}
+          <span>age={last.queue_age_ms}ms</span>
+          <span>depth={last.queue_depth} (入队:{last.enqueued_depth})</span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function RtspSessionInspector({ report }: { report: NodeReport<RtspSessionSnapshot> }) {
   const s = report.snapshot;
@@ -67,6 +92,8 @@ export function RtspSessionInspector({ report }: { report: NodeReport<RtspSessio
                   : `UDP 客户端 ${tr.transport.client_rtp_port ?? '-'}/${tr.transport.client_rtcp_port ?? '-'} ↔ 服务端 ${tr.transport.server_rtp_port ?? '-'}`}
               </span>
             </div>
+
+            {tr.media.udp_drops && <RtspUdpDropPanel drops={tr.media.udp_drops} />}
 
             {tr.media.direction === 'record' ? (
               <>

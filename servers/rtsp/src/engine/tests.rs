@@ -610,9 +610,10 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
     let output = logs.contents();
     assert_eq!(output.matches("rtsp.udp_send").count(), 2, "{output}");
     assert!(output.contains("rtsp.udp_short"), "{output}");
+    assert!(output.contains("media_type=\"video\""), "{output}");
     assert!(output.contains("written=1"), "{output}");
     assert!(output.contains("rtcp=true"), "{output}");
-    assert_eq!(engine.udp_drops.total(), 2);
+    assert_eq!(engine.tracks[0].udp_drop_samplers.total(), 2);
     assert_eq!(
         engine.tracks[0]
             .rtp_engine
@@ -624,11 +625,22 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
 
 #[test]
 fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_delivery() {
-    use crate::obs::RtspTrackDirectionSnapshot;
+    use crate::obs::{RtspTrackDirectionSnapshot, RtspUdpDropReason};
 
     let t0 = Instant::now();
+    let obs_hub = observability::ObservabilityHub::with_defaults();
+    let session_obs = crate::obs::RtspSessionObs::register_with_id(
+        &obs_hub,
+        "obs-sess-153".into(),
+        "127.0.0.1:50000".parse().unwrap(),
+    );
     let mut engine = udp_player(t0);
-    engine.session_id = Some("sess-153".into());
+    engine.obs_session_id = Some(session_obs.session_id().to_owned());
+    engine.session_id = Some("rtsp-hdr-153".into());
+    session_obs.attach_track(
+        std::sync::Arc::clone(engine.tracks[0].observer()),
+        &rtsp_formats::header::transport::TransportHeader::default(),
+    );
     let kf = MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
             VideoCodecCommon::VP8,
@@ -680,23 +692,37 @@ fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_deli
     assert_eq!(stats.short, 0);
     assert_eq!(stats.failed, 0);
     let last = stats.last_drop.expect("last_drop populated");
-    assert_eq!(last.reason, "queue_expired");
+    assert_eq!(last.reason, RtspUdpDropReason::QueueExpired);
+    assert_eq!(last.track_index, 0);
     assert!(!last.is_rtcp);
     assert_eq!(last.ssrc, Some(expected_ssrc));
     assert_eq!(last.sequence_number, Some(expected_seq));
     assert_eq!(last.rtp_timestamp, Some(expected_ts));
     assert_eq!(last.queue_age_ms, 260);
     assert_eq!(last.queue_depth, 1);
+    assert_eq!(last.enqueued_depth, 1);
 
     let text = logs.contents();
-    assert!(text.contains("sess-153"), "{text}");
+    assert!(text.contains("session_id=\"obs-sess-153\""), "{text}");
+    assert!(text.contains("rtsp_session_id=\"rtsp-hdr-153\""), "{text}");
+    assert!(text.contains("media_type=\"video\""), "{text}");
     assert!(text.contains("rtsp.udp_queue_expired"), "{text}");
     assert!(text.contains(&format!("seq={expected_seq}")), "{text}");
     assert!(text.contains(&format!("ssrc={expected_ssrc}")), "{text}");
     assert!(text.contains("queue_age_ms=260"), "{text}");
 
-    // Subsequent RTP delivery, SendTimedOut accounting, and RTSP control continue cleanly.
-    let next_time = t0 + Duration::from_millis(300);
+    // A second QueueExpired drop brings QueueExpired count to 2; the third drop overall
+    // is the FIRST SendTimedOut and must still be sampled (not suppressed by QueueExpired).
+    let second_time = t0 + Duration::from_millis(280);
+    engine.push_egress_frame(second_time, kf.clone()).unwrap();
+    let dropped_2 = engine.pop_outbound_udp().unwrap();
+    engine.finish_udp(
+        second_time + Duration::from_millis(255),
+        dropped_2,
+        crate::engine::RtspUdpSendOutcome::QueueExpired,
+    );
+
+    let next_time = t0 + Duration::from_millis(600);
     engine.push_egress_frame(next_time, kf.clone()).unwrap();
     let timed_out_dgram = engine.pop_outbound_udp().unwrap();
     engine.finish_udp(
@@ -712,9 +738,85 @@ fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_deli
         unreachable!();
     };
     let stats = udp_drops.unwrap();
-    assert_eq!(stats.queue_expired, 1);
+    assert_eq!(stats.queue_expired, 2);
     assert_eq!(stats.send_timeout, 1);
-    assert_eq!(stats.last_drop.unwrap().reason, "send_timeout");
+    assert_eq!(
+        stats.last_drop.unwrap().reason,
+        RtspUdpDropReason::SendTimeout
+    );
+    assert!(
+        logs.contents().contains("rtsp.udp_send_timeout"),
+        "first SendTimedOut must not be suppressed by prior QueueExpired drops: {}",
+        logs.contents()
+    );
+
+    // Multi-packet batch burst reports remaining queue depth at pop time on the head packet,
+    // and RTCP push_front records enqueued_depth=1 with null (not 0) RTP header fields in events.
+    let mut big_vp8 = vec![0u8; 4096];
+    big_vp8[..10].copy_from_slice(&[0x10, 0, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xf0, 0]);
+    let big_kf = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(80),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from(big_vp8),
+        },
+    };
+    let burst_t = t0 + Duration::from_millis(900);
+    engine.push_egress_frame(burst_t, big_kf).unwrap();
+    let expected_burst_len = engine.udp_out.len();
+    assert!(expected_burst_len >= 3);
+    engine
+        .handle_timeout(burst_t + Duration::from_millis(2500), 1.0)
+        .unwrap();
+    let rtcp_head = engine.pop_outbound_udp().unwrap();
+    assert!(rtcp_head.is_rtcp);
+    engine.finish_udp(
+        burst_t + Duration::from_millis(2760),
+        rtcp_head,
+        crate::engine::RtspUdpSendOutcome::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "icmp",
+        )),
+    );
+    let head_rtp = engine.pop_outbound_udp().unwrap();
+    engine.finish_udp(
+        burst_t + Duration::from_millis(2760),
+        head_rtp,
+        crate::engine::RtspUdpSendOutcome::QueueExpired,
+    );
+    let RtspTrackDirectionSnapshot::Play { udp_drops, .. } = engine.tracks[0]
+        .track_obs
+        .inspect(burst_t + Duration::from_millis(2760))
+        .media
+    else {
+        unreachable!();
+    };
+    let head_drop = udp_drops.unwrap().last_drop.unwrap();
+    assert_eq!(head_drop.queue_depth, expected_burst_len);
+    assert_eq!(head_drop.enqueued_depth, 1);
+    while let Some(rem) = engine.pop_outbound_udp() {
+        let len = rem.payload.len();
+        engine.finish_udp(burst_t, rem, crate::engine::RtspUdpSendOutcome::Sent(len));
+    }
+
+    let events = obs_hub
+        .read_events(&observability::EventQuery {
+            domain: Some("rtsp".to_owned()),
+            ..Default::default()
+        })
+        .events;
+    let rtcp_ev = events
+        .iter()
+        .find(|ev| ev.kind == "rtsp.udp_dropped" && ev.fields["is_rtcp"] == true)
+        .expect("RTCP drop event emitted");
+    assert_eq!(rtcp_ev.fields["media_type"], "video");
+    assert_eq!(rtcp_ev.fields["enqueued_depth"], 1);
+    assert!(rtcp_ev.fields["seq"].is_null(), "{rtcp_ev:?}");
+    assert!(rtcp_ev.fields["ssrc"].is_null(), "{rtcp_ev:?}");
+    assert!(rtcp_ev.fields["rtp_ts"].is_null(), "{rtcp_ev:?}");
 
     engine.push_egress_frame(next_time, kf).unwrap();
     let ok_dgram = engine.pop_outbound_udp().unwrap();
@@ -724,15 +826,15 @@ fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_deli
         ok_dgram,
         crate::engine::RtspUdpSendOutcome::Sent(ok_len),
     );
-    assert_eq!(
+    assert!(
         engine.tracks[0]
             .rtp_engine
             .inspect_outbound(next_time)
-            .packets_tx,
-        1
+            .packets_tx
+            >= 1
     );
     engine.feed_inbound(
-        b"GET_PARAMETER rtsp://127.0.0.1/live/test RTSP/1.0\r\nCSeq: 2\r\nSession: sess-153\r\n\r\n",
+        b"GET_PARAMETER rtsp://127.0.0.1/live/test RTSP/1.0\r\nCSeq: 2\r\nSession: rtsp-hdr-153\r\n\r\n",
     );
     assert!(engine.step(next_time).unwrap().is_none());
     let resp = std::str::from_utf8(engine.out_buf()).unwrap();

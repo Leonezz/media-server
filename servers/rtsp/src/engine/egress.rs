@@ -2,11 +2,12 @@
 use super::{RtspServerEngine, RtspUdpDatagram, RtspUdpSendOutcome};
 use crate::{
     errors::{RtspServerError, RtspServerResult},
-    obs::RtspUdpDropSample,
+    obs::{RtspUdpDropReason, RtspUdpDropSample},
 };
 use rtp_formats::{packet::RtpTrivialPacket, rtcp::RtcpPacket};
 use rtp_session::rtcp_context::PreparedReport;
 use rtsp_formats::{RtspMessage, interleaved::RtspInterleavedPacket};
+use sdp_formats::session::SDPMediaType;
 use std::{
     sync::{
         Arc,
@@ -102,6 +103,7 @@ impl RtspServerEngine {
                 .push_back((end, track_index, completion));
         } else {
             self.udp_bytes += payload.len();
+            let enqueued_depth = if is_rtcp { 1 } else { self.udp_out.len() + 1 };
             let packet = RtspUdpDatagram {
                 generation: self.generation,
                 track_index,
@@ -110,7 +112,7 @@ impl RtspServerEngine {
                 completion,
                 deadline: now + Duration::from_millis(250),
                 enqueued_at: now,
-                queued_depth: self.udp_out.len() + 1,
+                enqueued_depth,
             };
             if is_rtcp {
                 self.udp_out.push_front(packet)
@@ -156,21 +158,21 @@ impl RtspServerEngine {
         let sent = matches!(outcome, RtspUdpSendOutcome::Sent(n) if n == packet.payload.len());
         if !sent {
             let reason = match &outcome {
-                RtspUdpSendOutcome::Sent(_) => "short",
-                RtspUdpSendOutcome::QueueExpired => "queue_expired",
-                RtspUdpSendOutcome::SendTimedOut => "send_timeout",
-                RtspUdpSendOutcome::Io(_) => "failed",
+                RtspUdpSendOutcome::Sent(_) => RtspUdpDropReason::Short,
+                RtspUdpSendOutcome::QueueExpired => RtspUdpDropReason::QueueExpired,
+                RtspUdpSendOutcome::SendTimedOut => RtspUdpDropReason::SendTimeout,
+                RtspUdpSendOutcome::Io(_) => RtspUdpDropReason::Failed,
             };
-            let media_type = self.tracks[packet.track_index].track_obs.media_type.clone();
-            let media_label = match media_type.as_str() {
-                "video" => "video",
-                "audio" => "audio",
+            let reason_label = reason.as_str();
+            let media_label = match self.tracks[packet.track_index].media_type {
+                SDPMediaType::Video => "video",
+                SDPMediaType::Audio => "audio",
                 _ => "other",
             };
             let kind_label = if packet.is_rtcp { "rtcp" } else { "rtp" };
             observability::counter!(
                 "yams_rtsp_udp_dropped_total",
-                "reason" => reason,
+                "reason" => reason_label,
                 "media" => media_label,
                 "kind" => kind_label
             )
@@ -186,28 +188,40 @@ impl RtspServerEngine {
             let queue_age_ms = now
                 .saturating_duration_since(packet.enqueued_at)
                 .as_millis() as u64;
+            let queue_depth = self.udp_out.len() + 1;
+            let enqueued_depth = packet.enqueued_depth;
             let sample = RtspUdpDropSample {
-                reason: reason.to_owned(),
+                reason,
+                track_index: packet.track_index,
                 is_rtcp: packet.is_rtcp,
                 ssrc,
                 sequence_number,
                 rtp_timestamp,
                 queue_age_ms,
-                queue_depth: packet.queued_depth,
+                queue_depth,
+                enqueued_depth,
             };
-            let sampled = self.udp_drops.record();
+            let effective_session_id = self
+                .obs_session_id
+                .as_deref()
+                .or(self.session_id.as_deref());
+            let rtsp_session_id = self.session_id.as_deref();
+            let sampled = self.tracks[packet.track_index]
+                .udp_drop_samplers
+                .record(packet.is_rtcp, reason);
             self.tracks[packet.track_index].track_obs.on_udp_drop(
-                self.session_id.as_deref(),
-                reason,
+                effective_session_id,
+                rtsp_session_id,
+                media_label,
                 sample,
                 sampled.is_some(),
             );
             if let Some(count) = sampled {
-                let session_id = self.session_id.as_deref().unwrap_or("-");
+                let session_id = effective_session_id.unwrap_or("-");
+                let rtsp_session_id = rtsp_session_id.unwrap_or("-");
                 let track_index = packet.track_index;
                 let bytes = packet.payload.len();
                 let rtcp = packet.is_rtcp;
-                let queue_depth = packet.queued_depth;
                 match outcome {
                     RtspUdpSendOutcome::Io(error) => log_failure!(
                         WARN,
@@ -216,15 +230,17 @@ impl RtspServerEngine {
                         error.diagnostic_or("rtsp.udp_io"),
                         "RTSP UDP packet dropped",
                         session_id = session_id,
+                        rtsp_session_id = rtsp_session_id,
                         track_index = track_index,
                         media_type = media_label,
                         rtcp = rtcp,
-                        reason = reason,
+                        reason = reason_label,
                         ssrc = ssrc,
                         seq = sequence_number,
                         rtp_ts = rtp_timestamp,
                         queue_age_ms = queue_age_ms,
                         queue_depth = queue_depth,
+                        enqueued_depth = enqueued_depth,
                         bytes = bytes,
                         count = count
                     ),
@@ -232,15 +248,17 @@ impl RtspServerEngine {
                         operation = "rtsp.udp_send",
                         code = "rtsp.udp_short",
                         session_id,
+                        rtsp_session_id,
                         track_index,
                         media_type = media_label,
                         rtcp,
-                        reason,
+                        reason = reason_label,
                         ssrc,
                         seq = sequence_number,
                         rtp_ts = rtp_timestamp,
                         queue_age_ms,
                         queue_depth,
+                        enqueued_depth,
                         bytes,
                         written,
                         count,
@@ -256,15 +274,17 @@ impl RtspServerEngine {
                             operation = "rtsp.udp_send",
                             code,
                             session_id,
+                            rtsp_session_id,
                             track_index,
                             media_type = media_label,
                             rtcp,
-                            reason,
+                            reason = reason_label,
                             ssrc,
                             seq = sequence_number,
                             rtp_ts = rtp_timestamp,
                             queue_age_ms,
                             queue_depth,
+                            enqueued_depth,
                             bytes,
                             count,
                             "RTSP UDP packet expired"

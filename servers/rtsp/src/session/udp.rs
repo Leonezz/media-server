@@ -93,15 +93,7 @@ impl UdpTracks {
         } else {
             &pair.rtp_sock
         };
-        let deadline = tokio::time::Instant::from_std(packet.deadline);
-        if deadline <= tokio::time::Instant::now() {
-            return RtspUdpSendOutcome::QueueExpired;
-        }
-        match tokio::time::timeout_at(deadline, socket.send(&packet.payload)).await {
-            Ok(Ok(n)) => RtspUdpSendOutcome::Sent(n),
-            Ok(Err(err)) => RtspUdpSendOutcome::Io(err),
-            Err(_) => RtspUdpSendOutcome::SendTimedOut,
-        }
+        send_with_deadline(packet.deadline, socket.send(&packet.payload)).await
     }
 
     pub(super) fn try_send(&self, packet: &RtspUdpDatagram) -> Option<RtspUdpSendOutcome> {
@@ -148,6 +140,21 @@ impl UdpTracks {
             Poll::Pending
         })
         .await
+    }
+}
+
+async fn send_with_deadline<F>(deadline: std::time::Instant, send: F) -> RtspUdpSendOutcome
+where
+    F: std::future::Future<Output = io::Result<usize>>,
+{
+    let deadline = tokio::time::Instant::from_std(deadline);
+    if deadline <= tokio::time::Instant::now() {
+        return RtspUdpSendOutcome::QueueExpired;
+    }
+    match tokio::time::timeout_at(deadline, send).await {
+        Ok(Ok(n)) => RtspUdpSendOutcome::Sent(n),
+        Ok(Err(err)) => RtspUdpSendOutcome::Io(err),
+        Err(_) => RtspUdpSendOutcome::SendTimedOut,
     }
 }
 
@@ -199,5 +206,52 @@ mod tests {
         assert_eq!(&buf[..len_a], b"pkt-a");
         let (len_b, _) = peer_rtp.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..len_b], b"pkt-b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_with_deadline_distinguishes_queue_expiry_send_timeout_sent_and_io_error() {
+        let t0 = tokio::time::Instant::now().into_std();
+
+        // Pre-expired datagram returns QueueExpired without polling the socket send future.
+        let mut polled = false;
+        let outcome = send_with_deadline(
+            t0,
+            std::future::poll_fn(|_| {
+                polled = true;
+                Poll::Ready(Ok(1))
+            }),
+        )
+        .await;
+        assert!(matches!(outcome, RtspUdpSendOutcome::QueueExpired));
+        assert!(!polled, "pre-expired datagram must not poll socket send");
+
+        // Blocked socket that becomes writable just before deadline (249ms < 250ms) succeeds.
+        let deadline = t0 + Duration::from_millis(250);
+        let outcome = send_with_deadline(deadline, async {
+            tokio::time::sleep(Duration::from_millis(249)).await;
+            Ok(120)
+        })
+        .await;
+        assert!(matches!(outcome, RtspUdpSendOutcome::Sent(120)));
+
+        // Blocked socket that stays Pending past deadline returns SendTimedOut.
+        let now = tokio::time::Instant::now().into_std();
+        let outcome = send_with_deadline(
+            now + Duration::from_millis(250),
+            std::future::pending::<io::Result<usize>>(),
+        )
+        .await;
+        assert!(matches!(outcome, RtspUdpSendOutcome::SendTimedOut));
+
+        // Immediate or delayed I/O error preserves the underlying ErrorKind.
+        let now = tokio::time::Instant::now().into_std();
+        let outcome = send_with_deadline(now + Duration::from_millis(250), async {
+            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "icmp"))
+        })
+        .await;
+        assert!(matches!(
+            outcome,
+            RtspUdpSendOutcome::Io(err) if err.kind() == io::ErrorKind::ConnectionRefused
+        ));
     }
 }

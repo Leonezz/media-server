@@ -85,8 +85,8 @@ pub enum RtspUdpSendOutcome {
 #[must_use = "confirm UDP delivery through finish_udp"]
 pub struct RtspUdpDatagram {
     pub deadline: Instant,
-    pub enqueued_at: Instant,
-    pub queued_depth: usize,
+    enqueued_at: Instant,
+    enqueued_depth: usize,
     generation: u64,
     completion: egress::Completion,
     pub track_index: usize,
@@ -105,7 +105,7 @@ impl RtspUdpDatagram {
         Self {
             deadline,
             enqueued_at: deadline,
-            queued_depth: 1,
+            enqueued_depth: 1,
             generation: 0,
             completion: egress::Completion::Retransmit(rtp_formats::packet::RtpTrivialPacket::new(
                 rtp_formats::header::RtpHeaderBuilder::new(96u8.try_into().unwrap()).build(),
@@ -131,6 +131,7 @@ pub enum RtspEngineEvent {
 
 pub struct RtspServerEngine {
     pub(crate) response_observer: Option<crate::obs::RtspResponseObserver>,
+    pub(crate) obs_session_id: Option<String>,
     anchor: ClockAnchor,
     codec: RtspMessageFramed,
     in_buf: BytesMut,
@@ -140,7 +141,6 @@ pub struct RtspServerEngine {
     out_buf: BytesMut,
     udp_out: VecDeque<RtspUdpDatagram>,
     udp_bytes: usize,
-    udp_drops: yams_diagnostics::FailureCount,
     generation: u64,
     tcp_accepted: u64,
     tcp_completions: VecDeque<(u64, usize, egress::Completion)>,
@@ -172,6 +172,7 @@ impl RtspServerEngine {
     pub fn new(anchor: ClockAnchor) -> Self {
         Self {
             response_observer: None,
+            obs_session_id: None,
             anchor,
             codec: RtspMessageFramed::default(),
             in_buf: BytesMut::with_capacity(16 * 1024),
@@ -181,7 +182,6 @@ impl RtspServerEngine {
             out_buf: BytesMut::with_capacity(32 * 1024),
             udp_out: VecDeque::new(),
             udp_bytes: 0,
-            udp_drops: Default::default(),
             generation: 0,
             tcp_accepted: 0,
             tcp_completions: VecDeque::new(),
