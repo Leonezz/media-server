@@ -130,7 +130,7 @@ pub(super) fn render_audio(
                         .text_color(colors::warning())
                         .child("无法生成时频上下文"),
                 )
-                .child(reason.clone())
+                .child(reason.to_string())
                 .child(
                     context_button(services, "retry-audio-window", |state, cx| {
                         state.refresh(cx)
