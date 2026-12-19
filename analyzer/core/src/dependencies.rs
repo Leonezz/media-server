@@ -2,6 +2,7 @@
 //! coded grid of the selected component. Geometry is always in luma samples.
 
 use serde::Serialize;
+use yams_diagnostics::{ResultExt, frame};
 
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, CodecKind, FrameId, SourceId, SubUnitId,
@@ -581,9 +582,12 @@ impl DependencyGraph {
     }
 
     pub fn json(&self) -> AnalyzerResult<Vec<u8>> {
-        let bytes = serde_json::to_vec(self).map_err(|e| AnalyzerError::ParseFailed {
-            context: "dependency graph".into(),
-            detail: e.to_string(),
+        let bytes = serde_json::to_vec(self).ctx(AnalyzerError::DependencyJson, |_| {
+            frame!(
+                "analyzer.dependency_json",
+                roots = self.roots.len(),
+                nodes = self.nodes.len()
+            )
         })?;
         if bytes.len() > self.limits.bytes {
             return Err(AnalyzerError::InvalidRange(

@@ -4,9 +4,10 @@ use wire_codec::{
     ByteCursor, ByteReader, StructSchema, SyntaxValue, WireCodecError, WireCodecResult,
     WireInspect, WireSchema,
 };
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
-    errors::{AnalyzerError, AnalyzerResult},
+    errors::AnalyzerResult,
     ingest::{IngestDraft, av1::Av1Index},
     model::{
         CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
@@ -16,6 +17,31 @@ use crate::{
 };
 
 const IVF_HEADER_LEN: usize = 32;
+
+#[derive(Debug, thiserror::Error)]
+pub enum IvfHeaderError {
+    #[error("missing DKIF signature")]
+    Signature,
+    #[error("header_size {declared} is below the {IVF_HEADER_LEN}-byte minimum")]
+    HeaderSize { declared: u16 },
+    #[error("could not read IVF header fields")]
+    Wire(#[from] WireCodecError),
+}
+
+impl Diagnostic for IvfHeaderError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Signature => reason!("ivf.signature", byte_offset = 0usize),
+            Self::HeaderSize { declared } => reason!(
+                "ivf.header_size",
+                byte_offset = 6usize,
+                declared = *declared,
+                minimum = IVF_HEADER_LEN
+            ),
+            Self::Wire(error) => return error.diagnostic(),
+        })
+    }
+}
 
 #[derive(WireSchema)]
 #[wire(name = "ivf_header")]
@@ -34,22 +60,27 @@ pub(crate) struct IvfHeader {
 }
 
 impl WireInspect for IvfHeader {
-    type Error = WireCodecError;
+    type Error = IvfHeaderError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> WireCodecResult<Self> {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = Self::F;
-        if c.array::<4>(f.signature)? != *b"DKIF" {
-            return Err(WireCodecError::InvalidData("missing DKIF signature"));
-        }
+        c.try_map_array(f.signature, |signature| {
+            if signature == *b"DKIF" {
+                Ok(signature)
+            } else {
+                Err(IvfHeaderError::Signature)
+            }
+        })?;
         c.annotate_field(f.signature, || (SyntaxValue::Text("DKIF".into()), None));
         c.u16_le(f.version)?;
-        let header_size = usize::from(c.u16_le(f.header_size)?);
-        if header_size < IVF_HEADER_LEN {
-            return Err(WireCodecError::InvalidData(
-                "IVF header_size is smaller than 32 bytes",
-            ));
-        }
+        let header_size = usize::from(c.try_map_u16_le(f.header_size, |declared| {
+            if usize::from(declared) < IVF_HEADER_LEN {
+                Err(IvfHeaderError::HeaderSize { declared })
+            } else {
+                Ok(declared)
+            }
+        })?);
         let fourcc = c.array::<4>(f.fourcc)?;
         if let Ok(name) = std::str::from_utf8(&fourcc) {
             c.annotate_field(f.fourcc, || {
@@ -117,18 +148,15 @@ pub(super) fn ingest_ivf_observed(
     let bytes = source.as_slice();
     let header = match IvfHeader::decode_wire(&mut ByteReader::from_slice(bytes)) {
         Ok(header) => header,
-        Err(WireCodecError::UnexpectedEof { .. }) if bytes.starts_with(b"DKIF") => {
+        Err(IvfHeaderError::Wire(WireCodecError::UnexpectedEof { .. }))
+            if bytes.starts_with(b"DKIF") =>
+        {
             return Ok(IngestDraft {
                 container_header_range: Some(0..bytes.len()),
                 ..Default::default()
             });
         }
-        Err(err) => {
-            return Err(AnalyzerError::ParseFailed {
-                context: "IVF header".to_owned(),
-                detail: err.to_string(),
-            });
-        }
+        Err(err) => return Err(err.into()),
     };
     let codec = match &header.fourcc {
         b"AV01" => CodecKind::Av1,

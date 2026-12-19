@@ -29,8 +29,41 @@ pub enum AnalyzerError {
     #[error("unsupported or unrecognized input format: {0}")]
     UnsupportedFormat(String),
 
-    #[error("failed to parse {context}: {detail}")]
-    ParseFailed { context: String, detail: String },
+    #[context]
+    #[error("invalid FLV header")]
+    FlvHeader,
+    #[context]
+    #[error("invalid FLV tag")]
+    FlvTag,
+    #[context]
+    #[error("invalid AAC ADTS header")]
+    AdtsHeader,
+    #[error("invalid IVF header: {0}")]
+    IvfHeader(#[from] crate::ingest::ivf::IvfHeaderError),
+    #[context]
+    #[error("invalid SDP text encoding")]
+    SdpEncoding,
+    #[context]
+    #[error("cannot encode Stream Doctor report")]
+    DoctorJson,
+    #[context]
+    #[error("cannot encode dependency graph")]
+    DependencyJson,
+
+    #[error("empty {0} input")]
+    EmptyInput(&'static str),
+    #[error("truncated {format} header (need {needed} bytes, got {available})")]
+    ShortHeader {
+        format: &'static str,
+        needed: usize,
+        available: usize,
+    },
+    #[error("invalid {0} magic")]
+    InvalidMagic(&'static str),
+    #[error("invalid FLV DataOffset {offset} for {bytes} bytes")]
+    FlvDataOffset { offset: usize, bytes: usize },
+    #[error("no NAL units found in {bytes} bytes of Annex-B input")]
+    MissingNalUnits { bytes: usize },
 
     #[error("invalid byte or frame range: {0}")]
     InvalidRange(String),
@@ -57,7 +90,53 @@ impl Diagnostic for AnalyzerError {
                 .cloned()
                 .unwrap_or_else(|| reason!("analyzer.recording")),
             Self::UnsupportedFormat(_) => reason!("analyzer.unsupported_format"),
-            Self::ParseFailed { .. } => reason!("analyzer.parse"),
+            Self::FlvHeader(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("flv.header")),
+            Self::FlvTag(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("flv.tag")),
+            Self::AdtsHeader(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("aac.header")),
+            Self::IvfHeader(error) => return error.diagnostic(),
+            Self::SdpEncoding(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("sdp.invalid_utf8")),
+            Self::DoctorJson(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("analyzer.doctor_json")),
+            Self::DependencyJson(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("analyzer.dependency_json")),
+            Self::EmptyInput(format) => reason!("analyzer.empty", format = *format),
+            Self::ShortHeader {
+                format,
+                needed,
+                available,
+            } => reason!(
+                "analyzer.short_header",
+                format = *format,
+                needed = *needed,
+                available = *available
+            ),
+            Self::InvalidMagic(format) => reason!("analyzer.invalid_magic", format = *format),
+            Self::FlvDataOffset { offset, bytes } => {
+                reason!("flv.header_offset", offset = *offset, bytes = *bytes)
+            }
+            Self::MissingNalUnits { bytes } => reason!("annexb.missing_units", bytes = *bytes),
             Self::InvalidRange(_) => reason!("analyzer.invalid_range"),
             Self::FilterSyntax(_) => reason!("analyzer.filter"),
             Self::InspectionUnavailable(_) => reason!("analyzer.inspection"),

@@ -152,9 +152,10 @@ pub(super) fn ingest_pcap_observed(
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.len() < 24 {
-        return Err(AnalyzerError::ParseFailed {
-            context: "PCAP global header".to_owned(),
-            detail: format!("file too small ({}B < 24B)", bytes.len()),
+        return Err(AnalyzerError::ShortHeader {
+            format: "PCAP",
+            needed: 24,
+            available: bytes.len(),
         });
     }
 
@@ -164,12 +165,7 @@ pub(super) fn ingest_pcap_observed(
         [0xa1, 0xb2, 0xc3, 0xd4] => (false, false),
         [0x4d, 0x3c, 0xb2, 0xa1] => (true, true),
         [0xa1, 0xb2, 0x3c, 0x4d] => (false, true),
-        _ => {
-            return Err(AnalyzerError::ParseFailed {
-                context: "PCAP magic".to_owned(),
-                detail: format!("unrecognized PCAP magic {:02x?}", magic),
-            });
-        }
+        _ => return Err(AnalyzerError::InvalidMagic("PCAP")),
     };
 
     let link_type = read_u32(&bytes[20..24], little_endian);
@@ -219,11 +215,15 @@ pub(super) fn ingest_pcapng_observed(
     observer: &mut dyn crate::IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
-    if bytes.len() < 12 || bytes[..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
-        return Err(AnalyzerError::ParseFailed {
-            context: "PCAPNG".to_owned(),
-            detail: "missing Section Header Block magic".to_owned(),
+    if bytes.len() < 12 {
+        return Err(AnalyzerError::ShortHeader {
+            format: "PCAPNG",
+            needed: 12,
+            available: bytes.len(),
         });
+    }
+    if bytes[..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
+        return Err(AnalyzerError::InvalidMagic("PCAPNG"));
     }
 
     let mut little_endian = true;

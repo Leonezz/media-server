@@ -1,6 +1,7 @@
 use rtsp_formats::RtspMessage;
 use sdp_formats::session::Sdp;
 use wire_codec::{ByteReader, WireDecode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -16,9 +17,11 @@ use crate::{
 /// Ingest a standalone SDP session description for TextInspect syntax inspection.
 pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
-    let text = std::str::from_utf8(bytes).map_err(|e| AnalyzerError::ParseFailed {
-        context: "SDP".to_owned(),
-        detail: e.to_string(),
+    let text = std::str::from_utf8(bytes).ctx(AnalyzerError::SdpEncoding, |error| {
+        frame!("analyzer.sdp", bytes = bytes.len()).with_reason(reason!(
+            "sdp.invalid_utf8",
+            byte_offset = error.valid_up_to()
+        ))
     })?;
 
     let (summary, corrupted) = match Sdp::parse(text) {
@@ -30,7 +33,10 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             ),
             false,
         ),
-        Err(err) => (format!("Invalid SDP: {err}"), true),
+        Err(err) => (
+            format!("Invalid SDP ({})", err.diagnostic_or("sdp.invalid").code()),
+            true,
+        ),
     };
 
     let track_id = TrackId(0);
@@ -110,10 +116,7 @@ pub(super) fn ingest_rtsp_observed(
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.is_empty() {
-        return Err(AnalyzerError::ParseFailed {
-            context: "RTSP".to_owned(),
-            detail: "input is empty".to_owned(),
-        });
+        return Err(AnalyzerError::EmptyInput("RTSP"));
     }
 
     let track_id = TrackId(0);
@@ -151,7 +154,10 @@ pub(super) fn ingest_rtsp_observed(
                 let frame_id = FrameId(draft.frames.len() as u32);
                 let sig_id = SignalingId(draft.signaling.len() as u32);
                 let range = start..bytes.len();
-                let summary = format!("RTSP parse error: {err}");
+                let summary = format!(
+                    "RTSP parse error at byte {start} ({})",
+                    err.diagnostic_or("rtsp.invalid").code()
+                );
                 draft.signaling.push(SignalingEvent {
                     id: sig_id,
                     index: draft.signaling.len(),

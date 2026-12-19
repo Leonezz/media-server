@@ -29,10 +29,7 @@ pub(super) fn ingest_av1_obu_observed(
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.is_empty() {
-        return Err(AnalyzerError::ParseFailed {
-            context: "AV1 OBU stream".to_owned(),
-            detail: "input is empty".to_owned(),
-        });
+        return Err(AnalyzerError::EmptyInput("AV1"));
     }
 
     let track_id = TrackId(0);

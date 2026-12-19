@@ -3,6 +3,7 @@ use codec_aac::{
     errors::AACCodecError,
 };
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -30,9 +31,9 @@ pub(super) fn ingest_aac_adts_observed(
         // even when there is not yet enough information to label the track.
         Err(AACCodecError::Wire(WireCodecError::UnexpectedEof { .. })) if bytes.len() >= 2 => None,
         Err(err) => {
-            return Err(AnalyzerError::ParseFailed {
-                context: "AAC ADTS".to_owned(),
-                detail: err.to_string(),
+            return Err(err).ctx(AnalyzerError::AdtsHeader, |error| {
+                frame!("analyzer.adts_header", offset = 0usize, bytes = bytes.len())
+                    .with_reason(error.diagnostic())
             });
         }
     };
@@ -116,7 +117,11 @@ pub(super) fn ingest_aac_adts_observed(
         let dts_ms = pts_us / 1000;
         let summary = match &parsed {
             Ok(_) => format!("AAC ADTS #{} ({len}B)", draft.frames.len()),
-            Err(err) => format!("AAC ADTS #{} · {err}", draft.frames.len()),
+            Err(err) => format!(
+                "AAC ADTS #{} · {} at byte {offset}",
+                draft.frames.len(),
+                err.diagnostic_or("aac.frame").code()
+            ),
         };
 
         draft.sub_units.push(SubUnit {

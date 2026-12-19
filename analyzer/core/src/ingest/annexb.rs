@@ -22,18 +22,12 @@ pub(super) fn ingest_annexb_observed(
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.is_empty() {
-        return Err(AnalyzerError::ParseFailed {
-            context: "Annex-B stream".to_owned(),
-            detail: "input is empty".to_owned(),
-        });
+        return Err(AnalyzerError::EmptyInput("Annex-B"));
     }
 
     let nalu_ranges = find_annexb_nalu_ranges(bytes);
     if nalu_ranges.is_empty() {
-        return Err(AnalyzerError::ParseFailed {
-            context: "Annex-B stream".to_owned(),
-            detail: "no NAL units found".to_owned(),
-        });
+        return Err(AnalyzerError::MissingNalUnits { bytes: bytes.len() });
     }
 
     let codec = if is_hevc {

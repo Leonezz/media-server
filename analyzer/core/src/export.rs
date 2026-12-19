@@ -7,6 +7,7 @@ use std::{fmt::Write, io::Write as _};
 
 use serde::Serialize;
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{ResultExt, frame};
 
 use crate::{
     SessionOrigin,
@@ -158,9 +159,12 @@ pub fn export_doctor_json(session: &AnalysisSession) -> AnalyzerResult<String> {
         tracks: &session.tracks,
         diagnostics: &session.diagnostics,
     };
-    serde_json::to_string_pretty(&report).map_err(|e| AnalyzerError::ParseFailed {
-        context: "JSON report serialization".to_owned(),
-        detail: e.to_string(),
+    serde_json::to_string_pretty(&report).ctx(AnalyzerError::DoctorJson, |_| {
+        frame!(
+            "analyzer.doctor_json",
+            tracks = session.tracks.len(),
+            issues = session.diagnostics.len()
+        )
     })
 }
 
