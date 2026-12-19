@@ -211,6 +211,32 @@ for (const [tracks, codec, code] of [
   });
 }
 
+for (const codec of ['mp3', 'mp4a.6B', 'ac-3', 'AC3']) {
+  test(`MoQ rejects selected ${codec} from the catalog before configuring a decoder`, async t => {
+    const { calls, profile, catalog } = fixture(t);
+    const configure = t.mock.method(globalThis.AudioDecoder.prototype, 'configure');
+    const player = await startMoqPlay({ ...profile, tracks: 'auto' });
+    t.after(player.stop);
+    catalog(['video', { role: 'audio', codec }]);
+    await setImmediate();
+    assert.equal(configure.mock.callCount(), 0);
+    assert.equal(calls.errors.length, 1);
+    assert.match(MediaFailure.text(calls.errors[0]), /MoQ.*(MP3|AC-3)/);
+    assert.equal(calls.closes, 1);
+    assert.equal(calls.audioCloses, 1);
+  });
+}
+
+test('video-only MoQ does not reject an unselected AC-3 track', async t => {
+  const { calls, profile, catalog, videoReady } = fixture(t);
+  const player = await startMoqPlay(profile);
+  t.after(player.stop);
+  catalog(['video', { role: 'audio', codec: 'ac-3' }]);
+  await videoReady.promise;
+  assert.deepEqual(calls.errors, []);
+  assert.equal(calls.closes, 0);
+});
+
 test('invalid Base64 on optional audio leaves video active and cancellation silent', async t => {
   const { calls, profile, catalog, videoReady } = fixture(t);
   const decoded = [];

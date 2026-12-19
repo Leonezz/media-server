@@ -56,7 +56,7 @@ export function CmafPublishTab({ target, enabled, onOpenStream }: {
     <div className="p-4 space-y-4">
       <div className="space-y-2">
         <h3 className="font-medium text-zinc-100">上传分片 MP4</h3>
-        <p className="text-zinc-400 leading-relaxed">文件需包含初始化段和媒体分片。按网络速度发送，关闭面板会取消上传。普通 MP4 可用命令行转封装后推流。</p>
+        <p className="text-zinc-400 leading-relaxed">文件需包含初始化段和媒体分片。CMAF 可接收 AC-3，MP3 需先转为 AAC 等受支持编码。按网络速度发送，关闭面板会取消上传。</p>
         <div className="flex gap-2 items-center">
           <select aria-label="CMAF 上传方式" value={method} disabled={sending}
             onChange={(e) => { setMethod(e.target.value as 'POST' | 'PUT'); setMessage(''); }}
