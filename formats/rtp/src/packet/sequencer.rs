@@ -235,7 +235,7 @@ mod media {
         let header = crate::header::RtpHeaderBuilder::new(Default::default())
             .timestamp(u32::MAX - 1)
             .build();
-        let frame = RtpH264BufferItem::new(Vec::new(), header, None, Some(3), None, None);
+        let frame = RtpH264BufferItem::new(Vec::new(), header, None, Some(3));
         let item = RtpBufferItem::Video(RtpBufferVideoItem::H264(frame));
         assert_eq!(item.rtp_timestamp(), 1);
     }

@@ -114,18 +114,25 @@ fn parameter_sets<'a, C: TextCursor<'a>>(
             })?;
             match nalu.header.nal_unit_type {
                 NALUType::SPS => {
-                    sets.sps = Some(Sps::try_from(&nalu).ctx(H264SDPError::DecodeSps, |e| {
-                        frame!("h264.decode_sps", index)
-                            .with_reason(e.diagnostic_or("h264.invalid_sps"))
-                    })?);
+                    sets.sps
+                        .push(Sps::try_from(&nalu).ctx(H264SDPError::DecodeSps, |e| {
+                            frame!("h264.decode_sps", index)
+                                .with_reason(e.diagnostic_or("h264.invalid_sps"))
+                        })?);
                 }
                 NALUType::PPS => {
+                    let id = codec_h264::slice::pps_sps_id(&nalu.body)
+                        .ctx(H264SDPError::DecodePps, |e| {
+                            frame!("h264.decode_pps", index).with_reason(e.diagnostic())
+                        })?;
                     let chroma = sets
                         .sps
-                        .as_ref()
+                        .iter()
+                        .rev()
+                        .find(|s| s.seq_parameter_set_id == id)
                         .and_then(Sps::get_chroma_format_idc)
                         .unwrap_or(ChromaFormatIdc::Chroma420);
-                    sets.pps = Some(Pps::try_from((chroma, &nalu)).ctx(
+                    sets.pps.push(Pps::try_from((chroma, &nalu)).ctx(
                         H264SDPError::DecodePps,
                         |e| {
                             frame!("h264.decode_pps", index)
