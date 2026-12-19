@@ -72,6 +72,21 @@ impl Fmp4StreamDemuxEngine {
         self.file_info.as_ref()
     }
 
+    #[inline]
+    pub fn declared_preroll_ns(&self) -> i128 {
+        self.tracks.declared_preroll_ns()
+    }
+
+    #[inline]
+    pub fn timeline_shift_ns(&self) -> Option<i128> {
+        self.tracks.timeline_shift_ns()
+    }
+
+    /// Clear the committed timeline shift before recomputing preroll pairing.
+    pub fn reset_timeline(&mut self) {
+        self.tracks.reset_timeline();
+    }
+
     /// Bind a newly initialized rendition to a companion or previous decoder
     /// on the same timeline. Never change a clock after media has started.
     pub fn align_timeline_with(&mut self, peer: &Self) {

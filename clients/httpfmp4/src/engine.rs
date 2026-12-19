@@ -40,6 +40,7 @@ pub struct HttpFmp4DemuxEngine {
     frames_emitted: u64,
     bytes_received: u64,
     raw_frames: Vec<MediaFrame>,
+    raw_in_mdat: Vec<bool>,
 }
 
 impl HttpFmp4DemuxEngine {
@@ -58,6 +59,7 @@ impl HttpFmp4DemuxEngine {
             frames_emitted: 0,
             bytes_received: 0,
             raw_frames: Vec::with_capacity(16),
+            raw_in_mdat: Vec::with_capacity(16),
         }
     }
 
@@ -66,8 +68,28 @@ impl HttpFmp4DemuxEngine {
         self.demux.file_info()
     }
 
-    /// Both initialization segments belong to one presentation.
+    #[inline]
+    pub fn declared_preroll_ns(&self) -> i128 {
+        self.demux.declared_preroll_ns()
+    }
+
+    #[inline]
+    pub fn timeline_shift_ns(&self) -> Option<i128> {
+        self.demux.timeline_shift_ns()
+    }
+
+    #[inline]
+    pub(crate) fn last_batch_in_mdat(&self) -> &[bool] {
+        &self.raw_in_mdat
+    }
+
+    /// Both initialization segments belong to one presentation. Before either
+    /// demuxer has decoded media, recompute the maximum declared preroll.
     pub fn pair_timelines(&mut self, audio: &mut Self) {
+        if self.media_samples_received == 0 && audio.media_samples_received == 0 {
+            self.demux.reset_timeline();
+            audio.demux.reset_timeline();
+        }
         self.align_timeline_with(audio);
         audio.align_timeline_with(self);
     }
@@ -157,6 +179,7 @@ impl HttpFmp4DemuxEngine {
         }
         self.bytes_received += chunk.len() as u64;
         self.raw_frames.clear();
+        self.raw_in_mdat.clear();
 
         let boxes_received = &mut self.boxes_received;
         let init_boxes_received = &mut self.init_boxes_received;
@@ -164,6 +187,7 @@ impl HttpFmp4DemuxEngine {
         let saw_pending_moof = &mut self.saw_pending_moof;
         let pending_moof_unit = &mut self.pending_moof_unit;
         let init_unit = &mut self.init_unit;
+        let raw_in_mdat = &mut self.raw_in_mdat;
         let mut frame_batches: SmallVec<[FrameBatch; 8]> = SmallVec::new();
         self.sources.clear();
         let demux_res = self.demux.push_bytes_with_sources(
@@ -172,6 +196,10 @@ impl HttpFmp4DemuxEngine {
             T::ENABLED.then_some(&mut self.sources),
             |fourcc, raw_box, box_frames| {
                 *boxes_received += 1;
+                if !box_frames.is_empty() {
+                    raw_in_mdat
+                        .resize(raw_in_mdat.len() + box_frames.len(), fourcc == FourCC::MDAT);
+                }
                 if fourcc == FourCC::MOOV {
                     *init_boxes_received += 1;
                     *saw_pending_moof = false;

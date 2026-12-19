@@ -491,6 +491,9 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
                 ))
                 .into(),
             ),
+            SegmentKind::Media if !input.continuation.active() => {
+                Ok(SegmentStreamOutcome::ProbeRejected(None))
+            }
             SegmentKind::Media
                 if input.demux.fragments_received() <= fragments_before
                     || input.demux.media_samples_received() <= samples_before =>
