@@ -191,7 +191,7 @@ pub(crate) async fn process_stun_packet(
     let (msg, cred) =
         match StunServerEngine::decode_request_credential(raw, engine.require_fingerprint) {
             Ok(pair) => pair,
-            Err(reason) => return StunDatagramAction::Discard(reason),
+            Err(error) => return StunDatagramAction::Discard(error.discard_reason()),
         };
 
     let req_username = cred.username.clone();
@@ -293,6 +293,64 @@ mod tests {
         header::TransactionId,
         methods::StunMethod,
     };
+
+    #[derive(Debug)]
+    struct UnexpectedLookup;
+
+    impl StunCredentialProvider for UnexpectedLookup {
+        fn lookup<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+            panic!("invalid STUN credential reached the provider");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_credentials_are_silent_and_never_anonymous() {
+        use crate::errors::StunRequestError;
+        use stun_formats::errors::StunMessageError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let auth: SharedStunProvider = Arc::new(UnexpectedLookup);
+        let peer = "127.0.0.1:50000".parse().unwrap();
+        let engine = StunServerEngine::default();
+        let marker = "PRIVATE_CREDENTIAL";
+        let request = || Message::request(StunMethod::BINDING, TransactionId::new_random());
+        for (field, attribute) in [
+            ("username", request().attr(&Username(marker.into()))),
+            ("realm", request().attr(&Realm(marker.into()))),
+            ("nonce", request().attr(&Nonce(marker.into()))),
+        ] {
+            let mut raw = attribute
+                .unwrap()
+                .finish(Signing::default())
+                .unwrap()
+                .encode()
+                .unwrap();
+            let start = raw
+                .windows(marker.len())
+                .position(|w| w == marker.as_bytes())
+                .unwrap();
+            raw[start + marker.len() - 1] = 0xff;
+            let Err(error) = StunServerEngine::decode_request_credential(&raw, false) else {
+                panic!("invalid {field} was accepted");
+            };
+            assert!(matches!(error, StunRequestError::Credential(_)));
+            assert!(matches!(
+                find_source::<StunMessageError>(&error),
+                Some(StunMessageError::InvalidUtf8(source))
+                    if source.utf8_error().valid_up_to() == marker.len() - 1
+            ));
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "stun.invalid_utf8");
+            let text = format!("{error} {error:#?} {report}");
+            assert!(text.contains(&format!("field={field}")));
+            assert!(!text.contains("PRIVATE_"));
+            assert!(!text.contains("80, 82, 73, 86"));
+            assert!(matches!(
+                process_stun_packet(&raw, peer, &engine, &auth).await,
+                StunDatagramAction::Discard(StunDiscardReason::Malformed)
+            ));
+        }
+    }
 
     #[derive(Debug)]
     struct SlowLookup(tokio::sync::Notify);

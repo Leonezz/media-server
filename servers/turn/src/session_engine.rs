@@ -197,20 +197,17 @@ impl TurnServerSessionEngine {
             .finish(signing)?)
     }
 
-    /// Extract an [`StunAuthRequest`] and candidate `USERNAME` from an incoming STUN/TURN request.
+    /// Only an absent credential attribute may be represented by `None`.
     pub fn build_auth_request(
         &self,
         message: &StunMessage,
         action: StunAction,
-    ) -> (StunAuthRequest, Option<String>) {
-        let cred = StunServerEngine::extract_stun_credential(message);
-        let req_username = cred.username.clone();
-        let auth_req = StunAuthRequest {
+    ) -> Result<StunAuthRequest, stun_server::errors::StunRequestError> {
+        Ok(StunAuthRequest {
             meta: RequestMeta::new(AuthProtocol::Turn, Some(self.fivetuple.remote_addr()), None),
             action,
-            credential: cred,
-        };
-        (auth_req, req_username)
+            credential: StunServerEngine::extract_stun_credential(message)?,
+        })
     }
 
     /// Validate STUN message integrity, unknown comprehension-required attributes, and RFC 8656 §6.2
@@ -570,7 +567,11 @@ mod tests {
             .unwrap()
             .finish(Signing::default())
             .unwrap();
-        let (_, req_user) = engine.build_auth_request(&unauth_alloc, StunAction::Allocate);
+        let req_user = engine
+            .build_auth_request(&unauth_alloc, StunAction::Allocate)
+            .unwrap()
+            .credential
+            .username;
         let verdict = engine
             .verify_authenticated_request(
                 &unauth_alloc,
@@ -604,7 +605,11 @@ mod tests {
             ))
             .unwrap();
 
-        let (_, req_user) = engine.build_auth_request(&alloc_req, StunAction::Allocate);
+        let req_user = engine
+            .build_auth_request(&alloc_req, StunAction::Allocate)
+            .unwrap()
+            .credential
+            .username;
         let TurnAuthVerdict::Authorized {
             signing_key,
             username,
@@ -674,7 +679,11 @@ mod tests {
                 "bobsecret",
             ))
             .unwrap();
-        let (_, bob_user) = engine.build_auth_request(&bob_refresh, StunAction::Manage);
+        let bob_user = engine
+            .build_auth_request(&bob_refresh, StunAction::Manage)
+            .unwrap()
+            .credential
+            .username;
         match engine
             .verify_authenticated_request(
                 &bob_refresh,

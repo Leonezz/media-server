@@ -256,7 +256,10 @@ impl Session {
         message: &StunMessage,
         action: StunAction,
     ) -> TurnSessionResult<TurnAuthVerdict> {
-        let (auth_req, req_username) = self.engine.build_auth_request(message, action);
+        let Ok(auth_req) = self.engine.build_auth_request(message, action) else {
+            observability::counter!("yams_turn_invalid_credentials_total").increment(1);
+            return Ok(TurnAuthVerdict::SilentDrop);
+        };
         let auth_res = match tokio::time::timeout(
             std::time::Duration::from_secs(3),
             self.auth.lookup(&auth_req),
@@ -271,7 +274,7 @@ impl Session {
             Err(_) => Err(server_utils::auth::StunAuthError::Unavailable),
         };
         self.engine
-            .verify_authenticated_request(message, req_username, auth_res)
+            .verify_authenticated_request(message, auth_req.credential.username, auth_res)
     }
 
     fn process_send(&mut self, message: &StunMessage) -> TurnSessionResult<()> {

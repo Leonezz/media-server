@@ -387,6 +387,30 @@ async fn authenticated_retransmit_reuses_one_signed_reply_and_one_reservation() 
 }
 
 #[tokio::test]
+async fn malformed_turn_credentials_are_silent_before_allocation_or_management() {
+    use stun_formats::attributes::rfc8489::Username;
+
+    let mut s = session(9999, &Reservations::default());
+    for request in [
+        allocate(),
+        StunMessage::request(methods::REFRESH, TransactionId::new_random()),
+    ] {
+        let mut raw = request
+            .attr(&Username("PRIVATE_USER".into()))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap()
+            .encode()
+            .unwrap();
+        let at = raw.windows(12).position(|w| w == b"PRIVATE_USER").unwrap();
+        raw[at] = 0xff;
+        let malformed = StunMessage::decode(&raw).unwrap();
+        assert!(s.process_message(&malformed).await.unwrap().is_none());
+        assert_installed(&s, &[]);
+    }
+}
+
+#[tokio::test]
 async fn invalid_classes_are_silent_and_authenticated_errors_are_signed() {
     let mut s = session(9999, &Reservations::default());
     let id = TransactionId::new_random();

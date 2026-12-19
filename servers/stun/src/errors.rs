@@ -25,3 +25,41 @@ impl Diagnostic for STUNSessionError {
 }
 
 pub type STUNSessionResult<T> = Result<T, STUNSessionError>;
+
+/// A packet rejected before any credential provider is consulted.
+#[with_context]
+#[derive(Debug, Error)]
+pub enum StunRequestError {
+    #[context]
+    #[error("malformed STUN request")]
+    Decode,
+    #[context]
+    #[error("malformed STUN credential attribute")]
+    Credential,
+    #[error("invalid STUN fingerprint")]
+    BadFingerprint,
+    #[error("expected a STUN request")]
+    NonRequest,
+}
+
+impl StunRequestError {
+    pub fn discard_reason(&self) -> stun_proto::validation::StunDiscardReason {
+        use stun_proto::validation::StunDiscardReason;
+        match self {
+            Self::Decode(_) | Self::Credential(_) => StunDiscardReason::Malformed,
+            Self::BadFingerprint => StunDiscardReason::BadFingerprint,
+            Self::NonRequest => StunDiscardReason::NonRequest,
+        }
+    }
+}
+
+impl Diagnostic for StunRequestError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Decode(e) => e.diagnostic_or("stun.malformed"),
+            Self::Credential(e) => e.diagnostic_or("stun.credential"),
+            Self::BadFingerprint => reason!("stun.bad_fingerprint"),
+            Self::NonRequest => reason!("stun.non_request"),
+        })
+    }
+}
