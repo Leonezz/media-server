@@ -10,6 +10,26 @@ use yams_diagnostics::{
 };
 
 #[test]
+fn standard_io_failures_are_classified_without_exposing_custom_messages() {
+    use std::io::ErrorKind;
+
+    for (kind, code) in [
+        (ErrorKind::NotADirectory, "io.not_a_directory"),
+        (ErrorKind::IsADirectory, "io.is_a_directory"),
+        (ErrorKind::ReadOnlyFilesystem, "io.read_only_filesystem"),
+        (ErrorKind::QuotaExceeded, "io.quota_exceeded"),
+        (ErrorKind::HostUnreachable, "io.host_unreachable"),
+        (ErrorKind::WouldBlock, "io.would_block"),
+        (ErrorKind::Unsupported, "io.unsupported"),
+        (ErrorKind::Other, "io.failure"),
+    ] {
+        let error = io::Error::new(kind, "PRIVATE_PATH");
+        let report = DiagnosticReport::capture(&error).with_fallback(error.diagnostic().unwrap());
+        assert_eq!(report.to_string(), code);
+    }
+}
+
+#[test]
 fn standard_wrappers_preserve_each_context_once() {
     fn inner() -> ContextError {
         ContextError::with_frame(
