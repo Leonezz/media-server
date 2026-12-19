@@ -11,6 +11,7 @@ use futures::{SinkExt, StreamExt};
 use iana_formats::protocol_numbers::ProtocolNumberStatic;
 use observability::ObservabilityHub;
 use server_utils::auth::SharedStunProvider;
+use stun_server::auth::StunAuthenticator;
 use tokio::task::{Id, JoinSet};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
@@ -31,7 +32,7 @@ use crate::{
 pub struct TurnServer {
     relays: RelayAddresses,
     reservations: Reservations,
-    auth: SharedStunProvider,
+    auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
 }
 
@@ -40,7 +41,7 @@ impl TurnServer {
         Self {
             relays: RelayAddresses { ipv4, ipv6 },
             reservations: Reservations::default(),
-            auth,
+            auth: Arc::new(StunAuthenticator::new(auth)),
             obs_hub: ObservabilityHub::noop(),
         }
     }
@@ -292,7 +293,7 @@ async fn handle_tcp_session(
     tuple: FiveTuple,
     addresses: RelayAddresses,
     reservations: Reservations,
-    auth: SharedStunProvider,
+    auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
 ) -> TurnSessionResult<()> {
     let (in_tx, in_rx) = mpsc::channel(32);

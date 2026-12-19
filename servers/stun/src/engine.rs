@@ -7,17 +7,35 @@ use std::net::SocketAddr;
 
 use server_utils::auth::{StunAuthError, StunCredential, StunSecret};
 use stun_formats::{
-    attributes::rfc8489::{Fingerprint, Nonce, Realm, Username},
+    attributes::{
+        StunAttributeExt,
+        rfc8489::{Fingerprint, Nonce, Realm, Username},
+    },
     error_codes::{ERROR_CODE_FORBIDDEN, ERROR_CODE_UNAUTHENTICATED},
-    errors::StunMessageResult,
     header::MessageClass,
     message::Message,
 };
 pub use stun_proto::validation::{
     BASE_KNOWN_REQUIRED_ATTRS, StunDatagramAction, StunDiscardReason, StunErrorKind,
-    StunIntegrityParams, StunValidationError, ValidatedStunRequest, handle_stun_binding_datagram,
-    validate_stun_request,
+    StunIntegrityParams, StunRejectionError, StunValidationError, ValidatedStunRequest,
+    handle_stun_binding_datagram, validate_stun_request,
 };
+
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
+
+use crate::errors::{StunAuthFailure, StunRequestError};
+
+#[track_caller]
+fn credential_field<A: StunAttributeExt>(
+    msg: &Message,
+    field: &'static str,
+) -> Result<Option<A>, StunRequestError> {
+    msg.get_attr::<A>()
+        .transpose()
+        .ctx(StunRequestError::Credential, |e| {
+            frame!("stun.credential", field, attribute = A::ATTR_TYPE).with_reason(e.diagnostic())
+        })
+}
 
 /// Build wire-level integrity verification parameters from an [`StunCredentialProvider`] [`StunSecret`].
 pub fn integrity_from_secret(
@@ -65,30 +83,12 @@ impl StunServerEngine {
     }
 
     /// Extract [`StunCredential`] (`USERNAME`, `REALM`, `NONCE`) from a decoded STUN [`Message`].
-    pub fn extract_stun_credential(msg: &Message) -> StunCredential {
-        let username = msg
-            .get_attr::<Username>()
-            .transpose()
-            .ok()
-            .flatten()
-            .map(|u| u.0);
-        let realm = msg
-            .get_attr::<Realm>()
-            .transpose()
-            .ok()
-            .flatten()
-            .map(|r| r.0);
-        let nonce = msg
-            .get_attr::<Nonce>()
-            .transpose()
-            .ok()
-            .flatten()
-            .map(|n| n.0);
-        StunCredential {
-            username,
-            realm,
-            nonce,
-        }
+    pub fn extract_stun_credential(msg: &Message) -> Result<StunCredential, StunRequestError> {
+        Ok(StunCredential {
+            username: credential_field::<Username>(msg, "username")?.map(|u| u.0),
+            realm: credential_field::<Realm>(msg, "realm")?.map(|r| r.0),
+            nonce: credential_field::<Nonce>(msg, "nonce")?.map(|n| n.0),
+        })
     }
 
     /// Pre-check a raw STUN packet (`decode`, `FINGERPRINT`, `MessageClass::Request`) and extract
@@ -96,16 +96,18 @@ impl StunServerEngine {
     pub fn decode_request_credential(
         raw: &[u8],
         require_fingerprint: bool,
-    ) -> Result<(Message, StunCredential), StunDiscardReason> {
-        let msg = Message::decode(raw).map_err(|_| StunDiscardReason::Malformed)?;
+    ) -> Result<(Message, StunCredential), StunRequestError> {
+        let msg = Message::decode(raw).ctx(StunRequestError::Decode, |e| {
+            frame!("stun.decode_request", bytes = raw.len()).with_reason(e.diagnostic())
+        })?;
         let has_fp = msg.has_attr::<Fingerprint>();
         if (has_fp || require_fingerprint) && !Message::verify_fingerprint(raw) {
-            return Err(StunDiscardReason::BadFingerprint);
+            return Err(StunRequestError::BadFingerprint);
         }
         if msg.message_class() != MessageClass::Request {
-            return Err(StunDiscardReason::NonRequest);
+            return Err(StunRequestError::NonRequest);
         }
-        let cred = Self::extract_stun_credential(&msg);
+        let cred = Self::extract_stun_credential(&msg)?;
         Ok((msg, cred))
     }
 
@@ -113,21 +115,24 @@ impl StunServerEngine {
     /// STUN Error Response (`401` with optional `REALM`/`NONCE` challenge, or `403 Forbidden`).
     pub fn build_auth_rejection(
         request: &Message,
-        decision: &StunAuthError,
-    ) -> StunMessageResult<(StunErrorKind, Vec<u8>)> {
-        let (code, kind, realm_nonce) = match decision {
-            StunAuthError::Unavailable | StunAuthError::Forbidden => {
-                (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None)
+        decision: StunAuthError,
+    ) -> Result<(StunErrorKind, Vec<u8>), StunAuthFailure> {
+        let (code, kind, realm_nonce) = match &decision {
+            StunAuthError::Unavailable => {
+                return Err(decision).ctx(StunAuthFailure::Unavailable, |_| {
+                    frame!("stun.lookup").with_reason(reason!("stun.provider_unavailable"))
+                });
             }
-            StunAuthError::Unauthorized | StunAuthError::Challenge { .. } => (
+            StunAuthError::Forbidden => (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None),
+            StunAuthError::Unauthorized => (
                 ERROR_CODE_UNAUTHENTICATED,
                 StunErrorKind::Unauthenticated401,
-                match decision {
-                    StunAuthError::Challenge { realm, nonce } => {
-                        Some((realm.as_str(), nonce.as_str()))
-                    }
-                    _ => None,
-                },
+                None,
+            ),
+            StunAuthError::Challenge { realm, nonce } => (
+                ERROR_CODE_UNAUTHENTICATED,
+                StunErrorKind::Unauthenticated401,
+                Some((realm.as_str(), nonce.as_str())),
             ),
         };
         let bytes =
@@ -144,7 +149,11 @@ impl StunServerEngine {
         validate_stun_request(raw, integrity, require_fingerprint, extra_known_attrs)
     }
 
-    pub fn handle_binding_datagram(&self, raw: &[u8], src_addr: SocketAddr) -> StunDatagramAction {
+    pub fn handle_binding_datagram(
+        &self,
+        raw: &[u8],
+        src_addr: SocketAddr,
+    ) -> Result<StunDatagramAction, StunRejectionError> {
         handle_stun_binding_datagram(raw, src_addr, &self.integrity, self.require_fingerprint)
     }
 
@@ -153,7 +162,7 @@ impl StunServerEngine {
         raw: &[u8],
         src_addr: SocketAddr,
         integrity: &StunIntegrityParams,
-    ) -> StunDatagramAction {
+    ) -> Result<StunDatagramAction, StunRejectionError> {
         handle_stun_binding_datagram(raw, src_addr, integrity, self.require_fingerprint)
     }
 }
@@ -162,10 +171,7 @@ impl StunServerEngine {
 mod tests {
     use super::*;
     use stun_formats::{
-        attributes::{
-            StunAttributeExt,
-            rfc8489::{UnknownAttributes, XorMappedAddress},
-        },
+        attributes::rfc8489::{UnknownAttributes, XorMappedAddress},
         builder::Signing,
         header::TransactionId,
         methods::StunMethod,
@@ -201,7 +207,7 @@ mod tests {
                 .unwrap();
 
             let StunDatagramAction::Reply { bytes, error } =
-                engine.handle_binding_datagram(&req, src)
+                engine.handle_binding_datagram(&req, src).unwrap()
             else {
                 panic!("expected reply");
             };

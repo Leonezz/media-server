@@ -3,7 +3,7 @@
 //! Shared across `stun-server`, `turn-server`, and `webrtc-proto` (`IceAgent`) without
 //! coupling Layer 2 protocol engines to `server-utils`.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use stun_formats::{
     attributes::{
@@ -23,6 +23,7 @@ use stun_formats::{
     message::Message,
     methods::StunMethod,
 };
+use yams_diagnostics::{ContextError, Diagnostic, Reason, frame};
 
 /// Standard RFC 8489 comprehension-required attributes always understood by the base validator.
 pub const BASE_KNOWN_REQUIRED_ATTRS: &[u16] = &[
@@ -77,10 +78,28 @@ pub enum StunErrorKind {
     StaleNonce438,
 }
 
+/// A local failure to construct an error response. No response bytes exist,
+/// and the triggering request must not be counted as malformed.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("could not encode STUN rejection {status}")]
+pub struct StunRejectionError {
+    pub status: u16,
+    #[source]
+    source: Arc<ContextError>,
+}
+
+impl Diagnostic for StunRejectionError {
+    fn diagnostic(&self) -> Option<Reason> {
+        self.source.diagnostic()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum StunValidationError {
     /// Packet must be silently dropped without sending a STUN response.
     SilentDiscard(StunDiscardReason),
+    /// The intended response could not be encoded locally.
+    RejectionFailed(StunRejectionError),
     /// Packet failed validation and requires sending `response_bytes` back to the sender.
     ErrorResponse {
         kind: StunErrorKind,
@@ -312,56 +331,53 @@ pub fn validate_stun_request(
     })
 }
 
+impl StunValidationError {
+    fn into_datagram(self) -> Result<StunDatagramAction, StunRejectionError> {
+        match self {
+            Self::SilentDiscard(reason) => Ok(StunDatagramAction::Discard(reason)),
+            Self::ErrorResponse {
+                kind,
+                response_bytes,
+            } => Ok(StunDatagramAction::Reply {
+                bytes: response_bytes,
+                error: Some(kind),
+            }),
+            Self::RejectionFailed(error) => Err(error),
+        }
+    }
+}
+
 /// Handle a standalone RFC 8489 STUN Binding datagram using `integrity`.
 pub fn handle_stun_binding_datagram(
     raw: &[u8],
     src_addr: SocketAddr,
     integrity: &StunIntegrityParams,
     require_fingerprint: bool,
-) -> StunDatagramAction {
+) -> Result<StunDatagramAction, StunRejectionError> {
     let validated = match validate_stun_request(raw, integrity, require_fingerprint, &[]) {
         Ok(v) => v,
-        Err(StunValidationError::SilentDiscard(reason)) => {
-            return StunDatagramAction::Discard(reason);
-        }
-        Err(StunValidationError::ErrorResponse {
-            kind,
-            response_bytes,
-        }) => {
-            return StunDatagramAction::Reply {
-                bytes: response_bytes,
-                error: Some(kind),
-            };
-        }
+        Err(error) => return error.into_datagram(),
     };
 
     let msg = &validated.message;
     if msg.message_method() != StunMethod::BINDING {
-        let err = build_stun_error_rejection(
+        return build_stun_error_rejection(
             msg,
             ERROR_CODE_BAD_REQUEST,
             StunErrorKind::BadRequest400,
             validated.signing_key.as_deref(),
             None,
             None,
-        );
-        if let StunValidationError::ErrorResponse {
-            kind,
-            response_bytes,
-        } = err
-        {
-            return StunDatagramAction::Reply {
-                bytes: response_bytes,
-                error: Some(kind),
-            };
-        }
-        return StunDatagramAction::Discard(StunDiscardReason::Malformed);
+        )
+        .into_datagram();
     }
 
-    match encode_binding_success(msg, src_addr, validated.signing_key.as_deref()) {
-        Ok(bytes) => StunDatagramAction::Reply { bytes, error: None },
-        Err(_) => StunDatagramAction::Discard(StunDiscardReason::Malformed),
-    }
+    Ok(
+        match encode_binding_success(msg, src_addr, validated.signing_key.as_deref()) {
+            Ok(bytes) => StunDatagramAction::Reply { bytes, error: None },
+            Err(_) => StunDatagramAction::Discard(StunDiscardReason::Malformed),
+        },
+    )
 }
 
 /// Encode a Binding response to an authenticated or public Binding request.
@@ -376,6 +392,7 @@ pub fn encode_binding_success(
         .encode()
 }
 
+#[track_caller]
 fn build_stun_error_rejection(
     request: &Message,
     code: u16,
@@ -389,12 +406,31 @@ fn build_stun_error_rejection(
             kind,
             response_bytes,
         },
-        Err(_) => StunValidationError::SilentDiscard(StunDiscardReason::Malformed),
+        Err(error) => StunValidationError::RejectionFailed(error),
     }
 }
 
 /// Encode a challenge or protocol error with the request's method and transaction ID.
+#[track_caller]
 pub fn encode_stun_error(
+    request: &Message,
+    code: u16,
+    signing_key: Option<&[u8]>,
+    realm_nonce: Option<(&str, &str)>,
+    unknown_attrs: Option<Vec<u16>>,
+) -> Result<Vec<u8>, StunRejectionError> {
+    let source = match encode_error_bytes(request, code, signing_key, realm_nonce, unknown_attrs) {
+        Ok(bytes) => return Ok(bytes),
+        Err(error) => error,
+    };
+    let context = frame!("stun.encode_rejection", status = code).with_reason(source.diagnostic());
+    Err(StunRejectionError {
+        status: code,
+        source: Arc::new(ContextError::with_frame(source, context)),
+    })
+}
+
+fn encode_error_bytes(
     request: &Message,
     code: u16,
     signing_key: Option<&[u8]>,

@@ -3,7 +3,10 @@ use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use observability::{NodeGuard, ObservabilityHub};
 use uuid::Uuid;
 
-use crate::engine::{StunDiscardReason, StunErrorKind};
+use crate::{
+    engine::{StunDiscardReason, StunErrorKind},
+    errors::StunAuthFailure,
+};
 
 use super::node::StunServerNode;
 
@@ -103,6 +106,30 @@ impl StunServerObs {
             Some(StunErrorKind::UnknownAttribute420) => "420",
             Some(StunErrorKind::StaleNonce438) => "438",
         };
+        observability::counter!(
+            "yams.stun.requests_total",
+            "transport" => self.transport_label,
+            "outcome" => outcome
+        )
+        .increment(1);
+    }
+
+    pub(crate) fn on_auth_failure(&self, error: &StunAuthFailure) {
+        let outcome = match error {
+            StunAuthFailure::LookupTimeout(_) => "lookup_timeout",
+            StunAuthFailure::Unavailable(_) => "lookup_unavailable",
+            StunAuthFailure::Rejection(_) => "rejection_failed",
+        };
+        if let Some(n) = &self.node {
+            match error {
+                StunAuthFailure::LookupTimeout(_) => n.lookup_timeout.inc(),
+                StunAuthFailure::Unavailable(_) => n.lookup_unavailable.inc(),
+                StunAuthFailure::Rejection(_) => n.rejection_failed.inc(),
+            }
+        }
+        if !matches!(error, StunAuthFailure::Rejection(_)) {
+            observability::counter!("yams_stun_lookup_failed_total").increment(1);
+        }
         observability::counter!(
             "yams.stun.requests_total",
             "transport" => self.transport_label,

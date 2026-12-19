@@ -204,6 +204,7 @@ type Route = (TransportId, SocketAddr);
 // retain at most one pending example per phase, independently of packet rate.
 #[derive(Default)]
 struct IceFailures {
+    stun_rejection: FailureSample,
     gather: FailureSample,
     transaction: FailureSample,
     relay: FailureSample,
@@ -218,6 +219,7 @@ struct FailureSample {
 impl IceFailures {
     fn record(&mut self, error: IceFailure) {
         let slot = match error {
+            IceFailure::StunRejection(_) => &mut self.stun_rejection,
             IceFailure::Gather(_) => &mut self.gather,
             IceFailure::Transaction(_) => &mut self.transaction,
             IceFailure::Relay(_) => &mut self.relay,
@@ -299,6 +301,7 @@ impl TransportEngine {
             .take()
             .or_else(|| self.failures.transaction.pending.take())
             .or_else(|| self.failures.relay.pending.take())
+            .or_else(|| self.failures.stun_rejection.pending.take())
     }
 
     pub fn pop_transmit(&mut self) -> Option<Transmit> {
