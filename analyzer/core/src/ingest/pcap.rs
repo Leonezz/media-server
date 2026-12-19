@@ -7,7 +7,10 @@ use wire_codec::WireDecode;
 use crate::{
     AnalysisSession, ByteBacking, InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
-    ingest::{IngestDraft, signaling::find_body_start_in_slice},
+    ingest::{
+        IngestDraft,
+        signaling::{find_body_start_in_slice, redacted_rtsp_message},
+    },
     model::{
         CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
         PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
@@ -152,9 +155,10 @@ pub(super) fn ingest_pcap_observed(
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.len() < 24 {
-        return Err(AnalyzerError::ParseFailed {
-            context: "PCAP global header".to_owned(),
-            detail: format!("file too small ({}B < 24B)", bytes.len()),
+        return Err(AnalyzerError::ShortHeader {
+            format: "PCAP",
+            needed: 24,
+            available: bytes.len(),
         });
     }
 
@@ -164,12 +168,7 @@ pub(super) fn ingest_pcap_observed(
         [0xa1, 0xb2, 0xc3, 0xd4] => (false, false),
         [0x4d, 0x3c, 0xb2, 0xa1] => (true, true),
         [0xa1, 0xb2, 0x3c, 0x4d] => (false, true),
-        _ => {
-            return Err(AnalyzerError::ParseFailed {
-                context: "PCAP magic".to_owned(),
-                detail: format!("unrecognized PCAP magic {:02x?}", magic),
-            });
-        }
+        _ => return Err(AnalyzerError::InvalidMagic("PCAP")),
     };
 
     let link_type = read_u32(&bytes[20..24], little_endian);
@@ -219,11 +218,15 @@ pub(super) fn ingest_pcapng_observed(
     observer: &mut dyn crate::IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
-    if bytes.len() < 12 || bytes[..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
-        return Err(AnalyzerError::ParseFailed {
-            context: "PCAPNG".to_owned(),
-            detail: "missing Section Header Block magic".to_owned(),
+    if bytes.len() < 12 {
+        return Err(AnalyzerError::ShortHeader {
+            format: "PCAPNG",
+            needed: 12,
+            available: bytes.len(),
         });
+    }
+    if bytes[..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
+        return Err(AnalyzerError::InvalidMagic("PCAPNG"));
     }
 
     let mut little_endian = true;
@@ -397,7 +400,7 @@ fn process_captured_packets(
                 byte_range: l7_range.clone(),
                 frame_id: Some(frame_id),
                 inspect_target: InspectTarget::StunMessage,
-                raw_text: None,
+                transcript: None,
             });
             draft.frames.push(MediaFrame {
                 id: frame_id,
@@ -526,7 +529,7 @@ fn classify_media_or_rtsp_payload(
             byte_range: l7_range.clone(),
             frame_id: Some(frame_id),
             inspect_target: InspectTarget::RtcpCompound,
-            raw_text: None,
+            transcript: None,
         });
         draft.frames.push(MediaFrame {
             id: frame_id,
@@ -747,14 +750,16 @@ fn classify_media_or_rtsp_payload(
         let frame_id = FrameId(draft.frames.len() as u32);
         let pkt_id = PacketId(draft.packets.len() as u32);
         let sig_id = SignalingId(draft.signaling.len() as u32);
-        let first_line = text.lines().next().unwrap_or("RTSP").trim().to_owned();
+        let summary = redacted_rtsp_message(payload)
+            .map(|(summary, _)| summary)
+            .unwrap_or_else(|| "RTSP control".into());
         let mut sub_units = Vec::new();
         let sub_id = SubUnitId(draft.sub_units.len() as u32);
         draft.sub_units.push(SubUnit {
             id: sub_id,
             frame_id,
             kind: SubUnitKind::RtspMessage,
-            label: first_line.clone(),
+            label: summary.clone(),
             byte_range: l7_range.clone(),
             inspect_target: target,
         });
@@ -785,7 +790,7 @@ fn classify_media_or_rtsp_payload(
             frame_id: Some(frame_id),
             extra_frame_ids: Vec::new(),
             inspect_target: target,
-            summary: first_line.clone(),
+            summary: summary.clone(),
         });
         draft.signaling.push(SignalingEvent {
             id: sig_id,
@@ -793,11 +798,11 @@ fn classify_media_or_rtsp_payload(
             timestamp_us: rel_us,
             direction: "TCP".to_owned(),
             protocol: "RTSP".to_owned(),
-            summary: first_line.clone(),
+            summary: summary.clone(),
             byte_range: l7_range.clone(),
             frame_id: Some(frame_id),
             inspect_target: target,
-            raw_text: Some(text.to_owned()),
+            transcript: None,
         });
         draft.frames.push(MediaFrame {
             id: frame_id,
@@ -816,7 +821,7 @@ fn classify_media_or_rtsp_payload(
             packet_ids: vec![pkt_id],
             is_corrupted: false,
             is_error_propagated: false,
-            summary: first_line,
+            summary,
         });
         return;
     }
@@ -1064,6 +1069,43 @@ mod tests {
         raw.extend_from_slice(data);
         raw.extend_from_slice(&[0, 2]);
         raw.into()
+    }
+
+    #[test]
+    fn captured_rtsp_does_not_duplicate_the_request_target_or_reason_phrase() {
+        for (raw, expected) in [
+            (
+                "PLAY rtsp://host/PRIVATE RTSP/1.0\r\nCSeq: 2\r\n\r\n",
+                "PLAY (CSeq=2)",
+            ),
+            (
+                "RTSP/1.0 401 PRIVATE\r\nCSeq: 2\r\n\r\n",
+                "RTSP 401 (CSeq=2)",
+            ),
+            ("OPTIONS PRIVATE", "RTSP control"),
+        ] {
+            let source = ByteSource::from_bytes("capture", Bytes::from_static(raw.as_bytes()));
+            let mut draft = IngestDraft::default();
+            classify_media_or_rtsp_payload(
+                &source,
+                source.as_slice(),
+                0..source.len(),
+                0,
+                0,
+                &mut draft,
+                &mut None,
+                &mut HashMap::new(),
+            );
+            assert_eq!(draft.signaling[0].summary, expected);
+            assert_eq!(draft.frames[0].summary, expected);
+            assert_eq!(draft.packets[0].summary, expected);
+            assert_eq!(draft.sub_units[0].label, expected);
+            assert_eq!(
+                source.slice(draft.signaling[0].byte_range.clone()).unwrap(),
+                raw.as_bytes()
+            );
+            assert!(!format!("{draft:?}").contains("PRIVATE"));
+        }
     }
 
     #[test]

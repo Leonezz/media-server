@@ -62,10 +62,11 @@ impl FlvDemuxState {
                         dts_ms,
                         codec = info.codec_id.get_codec_name()
                     )
-                    .with_reason(
-                        find_source::<wire_codec::WireCodecError>(err)
+                    .with_reason(match err {
+                        FlvAdapterError::AacCodec(error) => error.diagnostic(),
+                        _ => find_source::<wire_codec::WireCodecError>(err)
                             .and_then(Diagnostic::diagnostic),
-                    )
+                    })
                 },
             )?;
             self.audio_format = Some((info.codec_id, audio_format));

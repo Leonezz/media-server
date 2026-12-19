@@ -23,6 +23,7 @@ use flv_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -111,11 +112,9 @@ impl FlvTagIndexer {
         bytes: &Bytes,
         offset: usize,
     ) -> AnalyzerResult<()> {
-        let tag =
-            FLVTag::decode_exact(bytes.clone()).map_err(|err| AnalyzerError::ParseFailed {
-                context: "FLV tag".to_owned(),
-                detail: err.to_string(),
-            })?;
+        let tag = FLVTag::decode_exact(bytes.clone()).ctx(AnalyzerError::FlvTag, |err| {
+            frame!("analyzer.flv_tag", offset, bytes = bytes.len()).with_reason(err.diagnostic())
+        })?;
         if bytes.len() != FLVTagHeader::LEN + tag.tag_header.data_size as usize {
             return Err(AnalyzerError::InvalidRange(
                 "FLV tag size mismatch".to_owned(),
@@ -139,25 +138,23 @@ pub(crate) fn read_tags(
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.len() < 13 {
-        return Err(AnalyzerError::ParseFailed {
-            context: "FLV header".to_owned(),
-            detail: format!("file too small ({} bytes < 13)", bytes.len()),
+        return Err(AnalyzerError::ShortHeader {
+            format: "FLV",
+            needed: 13,
+            available: bytes.len(),
         });
     }
 
-    let header =
-        FLVHeader::decode_exact(source.slice_bytes(0..FLVHeader::LEN)?).map_err(|err| {
-            AnalyzerError::ParseFailed {
-                context: "FLV header".to_owned(),
-                detail: err.to_string(),
-            }
+    let header = FLVHeader::decode_exact(source.slice_bytes(0..FLVHeader::LEN)?)
+        .ctx(AnalyzerError::FlvHeader, |error| {
+            frame!("analyzer.flv_header", bytes = bytes.len()).with_reason(error.diagnostic())
         })?;
 
     let header_len = header.data_offset() as usize;
     if header_len < FLVHeader::LEN || header_len > bytes.len() - 4 {
-        return Err(AnalyzerError::ParseFailed {
-            context: "FLV header".to_owned(),
-            detail: format!("invalid DataOffset {header_len} for {} bytes", bytes.len()),
+        return Err(AnalyzerError::FlvDataOffset {
+            offset: header_len,
+            bytes: bytes.len(),
         });
     }
     let mut draft = IngestDraft {
@@ -203,7 +200,10 @@ pub(crate) fn read_tags(
                     packet_ids: Vec::new(),
                     is_corrupted: true,
                     is_error_propagated: false,
-                    summary: format!("Corrupted FLV tag header: {err}"),
+                    summary: format!(
+                        "Corrupted FLV tag header at byte {tag_start} ({})",
+                        err.diagnostic_or("flv.header").code()
+                    ),
                 });
                 break;
             }
@@ -291,6 +291,7 @@ pub(crate) fn read_tags(
 
         let tag_bytes = source.slice_bytes(tag_range.clone())?;
         if let Err(err) = indexer.push_tag(&mut draft, &tag_bytes, tag_start) {
+            let code = err.diagnostic_or("flv.tag").code();
             let (track_id, kind) = match tag_hdr.tag_type {
                 FLVTagType::Video => (
                     ensure_track(
@@ -333,7 +334,10 @@ pub(crate) fn read_tags(
                 frame_id: Some(frame_id),
                 extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::FlvTag,
-                summary: format!("Corrupted {:?} tag: {err}", tag_hdr.tag_type),
+                summary: format!(
+                    "Corrupted {:?} tag at byte {tag_start} ({code})",
+                    tag_hdr.tag_type
+                ),
             });
             draft.frames.push(MediaFrame {
                 id: frame_id,
@@ -352,7 +356,7 @@ pub(crate) fn read_tags(
                 packet_ids: vec![packet_id],
                 is_corrupted: true,
                 is_error_propagated: false,
-                summary: format!("Tag decode error: {err}"),
+                summary: format!("Tag decode error at byte {tag_start} ({code})"),
             });
         }
 

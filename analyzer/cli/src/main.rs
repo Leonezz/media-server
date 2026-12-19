@@ -1,14 +1,20 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
     FrameId, PacketId, SignalingId, demo, export_doctor_json, export_doctor_markdown,
     format_syntax_tree_text, inspect_lineage_node,
 };
-use analyzer_live::{CaptureOptions, LiveCaptureHandle};
+use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use thiserror::Error;
+use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source, reason, with_context};
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "yams-probe",
     version,
@@ -19,7 +25,7 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum Command {
     /// Run Stream Doctor anomaly diagnosis on a capture file or built-in demo stream.
     Doctor {
@@ -76,7 +82,7 @@ enum Command {
     },
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 struct InputArgs {
     /// Path to a recording or bitstream (MP4, fMP4, CMAF, local VOD .m3u8/.mpd, FLV, .h264, .h265).
     #[arg(value_name = "FILE", required_unless_present = "demo")]
@@ -96,14 +102,45 @@ enum ReportFormat {
     Markdown,
 }
 
+#[with_context]
+#[derive(Debug, Error)]
+enum ProbeError {
+    #[error("{0}")]
+    Analyze(#[from] AnalyzerError),
+    #[error("{}", .0.public_message())]
+    Capture(#[from] LiveCaptureError),
+    #[error("capture duration exceeds the clock range")]
+    DurationOverflow,
+    #[context(from = io::Error)]
+    #[error("could not write the report")]
+    Output,
+}
+
+impl ProbeError {
+    fn public_message(&self) -> String {
+        match self {
+            Self::Analyze(error) => error.public_message(),
+            Self::Output(_) => {
+                let reason = find_source::<io::Error>(self)
+                    .and_then(Diagnostic::diagnostic)
+                    .unwrap_or_else(|| reason!("probe.output"));
+                let report = DiagnosticReport::capture(self).with_fallback(reason);
+                format!("{self} ({report})")
+            }
+            _ => self.to_string(),
+        }
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(io::stderr)
         .init();
 
     let cli = Cli::parse();
-    if let Err(err) = run(cli) {
-        eprintln!("error: {err}");
+    if let Err(err) = run(cli, io::stdout()) {
+        eprintln!("error: {}", err.public_message());
         std::process::exit(1);
     }
 }
@@ -130,12 +167,12 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
     analyzer_live::open_recording(path)
 }
 
-fn run(cli: Cli) -> AnalyzerResult<()> {
+fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     match cli.command {
         Command::Doctor { input, format } => {
             let session = load_session(&input)?;
             let output = render_doctor_report(&session, format)?;
-            println!("{output}");
+            writeln!(writer, "{output}")?;
         }
         Command::Inspect {
             input,
@@ -154,7 +191,7 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
                 EntityAnchor::Frame(FrameId(frame.unwrap_or(0)))
             };
             let out = render_inspect_report(&session, anchor, sub_unit, layer)?;
-            print!("{out}");
+            write!(writer, "{out}")?;
         }
         Command::Extract {
             input,
@@ -171,12 +208,13 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
             };
             let inputs: Vec<_> = input.file.into_iter().chain(input.init).collect();
             let length = analyzer_core::export::write_sample(&session, range, &output, &inputs)?;
-            println!(
+            writeln!(
+                writer,
                 "Extracted {} bytes to {} (snap_to_gop_idr={})",
                 length,
                 output.display(),
                 !no_snap_idr
-            );
+            )?;
         }
         Command::Capture {
             url,
@@ -184,35 +222,29 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
             duration,
             format,
         } => {
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(duration.max(1)))
+                .ok_or(ProbeError::DurationOverflow)?;
             let handle = LiveCaptureHandle::start_with_options(
-                &url,
+                url,
                 CaptureOptions {
                     strip_transport,
                     ..CaptureOptions::default()
                 },
-            )
-            .map_err(|e| AnalyzerError::ParseFailed {
-                context: "live capture".to_owned(),
-                detail: e.to_string(),
-            })?;
-            let deadline = std::time::Instant::now() + Duration::from_secs(duration.max(1));
-            while std::time::Instant::now() < deadline {
-                if handle.status().is_terminal() {
+            )?;
+            while !handle.status().is_terminal() {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
+                };
+                std::thread::sleep(remaining.min(Duration::from_millis(100)));
             }
-            handle
-                .stop_and_wait(Duration::from_secs(3))
-                .map_err(|err| AnalyzerError::ParseFailed {
-                    context: "live capture".to_owned(),
-                    detail: err.to_string(),
-                })?;
+            handle.stop_and_wait(Duration::from_secs(3))?;
             let session = handle.snapshot();
             let output = render_doctor_report(&session, format)?;
-            println!("{output}");
+            writeln!(writer, "{output}")?;
         }
     }
+    writer.flush()?;
     Ok(())
 }
 
@@ -407,6 +439,51 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_rejects_clock_overflow_before_parsing_the_url() {
+        let cli = Cli::try_parse_from([
+            "yams-probe",
+            "capture",
+            "PRIVATE_URL",
+            "--duration",
+            &u64::MAX.to_string(),
+        ])
+        .unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            run(cli, &mut output),
+            Err(ProbeError::DurationOverflow)
+        ));
+        assert!(output.is_empty());
+        let cli = Cli::try_parse_from(["yams-probe", "capture", "PRIVATE_URL"]).unwrap();
+        let error = run(cli, &mut output).unwrap_err();
+        let message = error.public_message();
+        assert!(matches!(
+            error,
+            ProbeError::Capture(LiveCaptureError::InvalidUrl(_))
+        ));
+        assert!(message.contains("capture.invalid_url") && !message.contains("PRIVATE_"));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn a_failed_report_write_returns_its_io_source() {
+        struct Broken;
+        impl io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "PRIVATE_PIPE"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cli = Cli::try_parse_from(["yams-probe", "doctor", "--demo"]).unwrap();
+        let error = run(cli, Broken).unwrap_err();
+        assert!(matches!(error, ProbeError::Output(_)));
+        let message = error.public_message();
+        assert!(message.contains("io.broken_pipe") && !message.contains("PRIVATE_PIPE"));
+    }
 
     #[test]
     fn capture_transport_is_opt_out() {

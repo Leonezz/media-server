@@ -59,11 +59,7 @@ impl Diagnostic for MoqProtoError {
             Self::QuicConfig(_) => reason!("moq.quic_config"),
             Self::Connect(_) => reason!("moq.connect"),
             Self::Protocol(_) => reason!("moq.protocol"),
-            Self::Decode(cause) => cause
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("moq.decode")),
+            Self::Decode(cause) => cause.diagnostic_or("moq.decode"),
             Self::ConnectRejected(status) => reason!("moq.connect_rejected", status = *status),
         })
     }

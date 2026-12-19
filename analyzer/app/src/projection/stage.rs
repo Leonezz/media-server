@@ -259,10 +259,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                     Some(("脱敏文本 · 仅有局部偏移", text.to_owned())),
                 )
             } else if sig.byte_range.is_empty() {
-                (
-                    "仅元数据".to_owned(),
-                    sig.raw_text.clone().map(|t| ("事件摘要", t)),
-                )
+                ("仅元数据".to_owned(), None)
             } else {
                 let label = match dir {
                     SignalingDirection::LocalMeta => "已解析的元数据",

@@ -148,13 +148,48 @@ impl EngineStore {
                                 .write(&request.session, &path, &open_recordings)
                             {
                                 Ok(()) => (format!("已保存至 {}", path.display()), None),
-                                Err(err) => (format!("导出失败 · {err}"), Some(request)),
+                                Err(err) => {
+                                    log_failure!(
+                                        WARN,
+                                        "analyzer.export",
+                                        &err,
+                                        err.diagnostic_or("export.failed"),
+                                        "Export failed",
+                                        task_id = task_id.0,
+                                        session_id = sid.0
+                                    );
+                                    (
+                                        format!("导出失败 · {}", err.public_message()),
+                                        Some(request),
+                                    )
+                                }
                             }
                         })
                         .await
                 }
-                Ok(Ok(None)) | Err(_) => ("已取消导出".to_owned(), None),
-                Ok(Err(err)) => (format!("无法打开保存对话框 · {err}"), Some(request)),
+                Ok(Ok(None)) => ("已取消导出".to_owned(), None),
+                Ok(Err(error)) => {
+                    log_failure!(
+                        WARN,
+                        "analyzer.save_dialog",
+                        error.as_ref(),
+                        reason!("dialog.save"),
+                        "Could not show the save dialog",
+                        task_id = task_id.0,
+                        session_id = sid.0
+                    );
+                    ("无法打开保存对话框".into(), Some(request))
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        operation = "analyzer.save_dialog",
+                        code = "dialog.closed",
+                        task_id = task_id.0,
+                        session_id = sid.0,
+                        "Save dialog closed without a result"
+                    );
+                    ("保存对话框未返回结果".into(), Some(request))
+                }
             };
             let _ = this.update(cx, |store, cx| {
                 store.active_exports -= 1;

@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, panic::Location};
 
-use crate::{ContextFrame, Field, Reason, fields::is_label};
+use crate::{ContextFrame, Diagnostic, Field, Reason, fields::is_label};
 
 /// Additional same-type propagation sites retained on a single conversion.
 pub const MAX_PROPAGATION_SITES: usize = 8;
@@ -153,6 +153,14 @@ impl ContextError {
             }
         }
         error
+    }
+}
+
+/// This frame's reviewed projection only. Use [`crate::DiagnosticReport`]
+/// to select the deepest reason from the full source chain.
+impl Diagnostic for ContextError {
+    fn diagnostic(&self) -> Option<Reason> {
+        self.context().reason().cloned()
     }
 }
 

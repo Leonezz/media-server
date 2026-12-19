@@ -83,11 +83,9 @@ impl StreamCenterError {
             Self::Busy => reason!("stream.busy"),
             Self::Closed => reason!("stream.closed"),
             Self::SourceFailed => reason!("stream.source_failed"),
-            Self::Source(c) | Self::SourceTask(c) | Self::DrainTimeout(c) => c
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("stream.source_failed")),
+            Self::Source(c) | Self::SourceTask(c) | Self::DrainTimeout(c) => {
+                c.diagnostic_or("stream.source_failed")
+            }
             Self::PublicationChanged => reason!("stream.publication_changed"),
             Self::NegotiationStale => reason!("stream.negotiation_stale"),
             Self::TrackUnavailable => reason!("stream.track_unavailable"),

@@ -56,6 +56,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ingest_errors_keep_parser_sources_and_safe_offsets() {
+        use codec_aac::errors::AACCodecError;
+        use flv_formats::errors::FLVError;
+        use tokio_util::bytes::Bytes;
+        use yams_diagnostics::find_source;
+
+        let failed = |format, bytes: &'static [u8]| {
+            let input = ByteSource::from_bytes("PRIVATE", Bytes::from_static(bytes));
+            let error = ingest::ingest_source(&input, format).unwrap_err();
+            assert!(!error.public_message().contains("PRIVATE"));
+            error
+        };
+        let sdp = failed(InputFormat::Sdp, b"v=0\r\ns=PRIVATE\xff");
+        assert_eq!(
+            find_source::<std::str::Utf8Error>(&sdp)
+                .unwrap()
+                .valid_up_to(),
+            14
+        );
+        assert!(
+            sdp.public_message()
+                .contains("sdp.invalid_utf8 byte_offset=14")
+        );
+        let aac = failed(InputFormat::AacAdts, b"\xff\xf1\x3c\x80\x00\xff\xfc");
+        assert!(matches!(
+            find_source::<AACCodecError>(&aac),
+            Some(AACCodecError::UnknownAACSamplingFrequencyIndex(15))
+        ));
+        assert!(
+            aac.public_message()
+                .contains("aac.frequency_index index=15")
+        );
+        let flv = failed(InputFormat::Flv, b"BADPRIVATE123");
+        assert!(
+            matches!(find_source::<FLVError>(&flv), Some(FLVError::UnknownSignature(b)) if b == b"BAD")
+        );
+        assert!(flv.public_message().contains("flv.signature"));
+        assert!(matches!(
+            failed(InputFormat::Flv, b"FLV"),
+            AnalyzerError::ShortHeader {
+                format: "FLV",
+                needed: 13,
+                available: 3
+            }
+        ));
+        assert!(matches!(
+            failed(InputFormat::PcapNg, b"PRIVATE12345"),
+            AnalyzerError::InvalidMagic("PCAPNG")
+        ));
+        assert!(matches!(
+            failed(InputFormat::PcapNg, b"PRIVATE"),
+            AnalyzerError::ShortHeader {
+                format: "PCAPNG",
+                needed: 12,
+                available: 7
+            }
+        ));
+    }
+
+    #[test]
     fn raw_http_is_local_to_the_capture_and_skipped_by_serialization() {
         let event = TransportEvent {
             id: TransportId(0),
@@ -1139,6 +1199,28 @@ mod tests {
         )
         .unwrap();
         assert!(vp8_view.error_message.is_none());
+    }
+
+    #[test]
+    fn control_text_is_inspectable_without_copying_secrets_into_event_metadata() {
+        use tokio_util::bytes::Bytes;
+
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=PRIVATE\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n";
+        let rtsp = "DESCRIBE rtsp://example.org/live?token=PRIVATE RTSP/1.0\r\nCSeq: 5\r\nAuthorization: Basic PRIVATE\r\n\r\n";
+        for (format, text) in [(InputFormat::Sdp, sdp), (InputFormat::Rtsp, rtsp)] {
+            let source = ByteSource::from_bytes("recording", Bytes::from_static(text.as_bytes()));
+            let session = AnalysisSession::from_source(source, format).unwrap();
+            assert_eq!(session.signaling.len(), 1);
+            let event = &session.signaling[0];
+            assert!(event.transcript.is_none());
+            assert_eq!(session.signaling_text(event.id), Some(text));
+            assert!(!session.frames[0].is_corrupted);
+            let json = serde_json::to_string(event).unwrap();
+            assert!(!json.contains("PRIVATE") && !json.contains("transcript"));
+            assert!(!format!("{session:?}").contains("PRIVATE"));
+            assert!(!export_doctor_json(&session).unwrap().contains("PRIVATE"));
+            assert!(!export_doctor_markdown(&session).contains("PRIVATE"));
+        }
     }
 
     #[test]

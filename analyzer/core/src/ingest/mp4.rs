@@ -372,7 +372,12 @@ struct Track {
 }
 
 fn span_in(packet: &PacketRecord, span: SourceSpan) -> AnalyzerResult<Range<usize>> {
-    let error = || AnalyzerError::InvalidRange("sample outside its ISO BMFF box".into());
+    let error = || AnalyzerError::SampleRange {
+        packet: packet.id.0,
+        offset: span.offset,
+        size: span.size,
+        available: packet.byte_range.len(),
+    };
     let start = usize::try_from(span.offset)
         .ok()
         .and_then(|n| packet.byte_range.start.checked_add(n))
@@ -441,7 +446,10 @@ impl Mp4Indexer {
             mut packets,
             frame,
         } = located;
-        let missing = || AnalyzerError::InvalidRange("missing MP4 source box".into());
+        let missing = || AnalyzerError::InvalidSampleSource {
+            track_id: source.track_id,
+            init: init.0,
+        };
         let range = match source.payload {
             SamplePayload::Description(span) => {
                 packets = vec![init];
@@ -513,9 +521,10 @@ impl Mp4Indexer {
             });
         let track = &mut draft.tracks[state.id.0 as usize];
         if track.codec != codec || track.kind != kind {
-            return Err(AnalyzerError::InvalidRange(
-                "sample codec differs from its MP4 track".into(),
-            ));
+            return Err(AnalyzerError::SampleCodecMismatch {
+                track_id: source.track_id,
+                init: init.0,
+            });
         }
         if frame_kind == FrameKind::Config {
             state.config = Some((source.generation, id));

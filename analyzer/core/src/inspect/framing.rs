@@ -154,7 +154,7 @@ mod tests {
     use super::*;
     use crate::{
         ByteSource, EntityAnchor, ExportRange, FrameId, InputFormat, InspectView, PacketId,
-        export_sample_bytes, inspect_lineage_node,
+        export_sample_bytes, ingest::ivf::IvfHeaderError, inspect_lineage_node,
     };
 
     fn view(session: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
@@ -354,9 +354,60 @@ mod tests {
         for size in [0u16, 16, 31] {
             let mut raw = ivf(b"VP90", &[0x88]).to_vec();
             raw[6..8].copy_from_slice(&size.to_le_bytes());
-            let error = AnalysisSession::from_bytes("bad.ivf", raw.into(), None).unwrap_err();
+            let raw = Bytes::from(raw);
+            let (report, rest) = IvfHeader::inspect_prefix(raw.clone());
+            assert!(
+                matches!(report.parsed, Err(IvfHeaderError::HeaderSize { declared }) if declared == size)
+            );
+            assert_eq!(rest, raw.slice(8..));
+            let field = report.tree.find_by_path("header_size").unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid);
+            assert_eq!(field.value, SyntaxValue::UInt(u64::from(size)));
+            assert_eq!(field.span.byte_range(), 6..8);
+            let error = AnalysisSession::from_bytes("bad.ivf", raw, None).unwrap_err();
+            assert!(error.public_message().contains(&format!(
+                "ivf.header_size byte_offset=6 declared={size} minimum=32"
+            )));
             assert!(error.to_string().contains("header_size"));
         }
+    }
+
+    #[test]
+    fn ivf_header_validation_preserves_unsigned_sizes_and_prefix_progress() {
+        for (bytes, field, status, consumed) in [
+            (
+                b"FAKEprivate".as_slice(),
+                "signature",
+                NodeStatus::Invalid,
+                4,
+            ),
+            (b"DKIF\0\0\x20", "header_size", NodeStatus::Truncated, 6),
+        ] {
+            let mut cursor = wire_codec::ByteReader::from_slice(bytes);
+            let plain = IvfHeader::decode_wire(&mut cursor).err().unwrap();
+            let (report, rest) = IvfHeader::inspect_prefix(Bytes::from_static(bytes));
+            assert_eq!(report.parsed.err().unwrap().to_string(), plain.to_string());
+            assert_eq!(cursor.remaining(), rest.len());
+            assert_eq!(rest, &bytes[consumed..]);
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.status, status);
+            assert_eq!(
+                node.span.byte_range(),
+                if consumed == 4 { 0..4 } else { 6..7 }
+            );
+        }
+        let mut raw = ivf(b"VP90", &[0x88]).to_vec();
+        raw[6..8].copy_from_slice(&0x8000u16.to_le_bytes());
+        let report = IvfHeader::inspect_bytes(raw.into());
+        assert!(matches!(report.parsed, Err(IvfHeaderError::Wire(_))));
+        assert_eq!(
+            report.tree.find_by_path("header_size").unwrap().value,
+            SyntaxValue::UInt(0x8000)
+        );
+        assert_eq!(
+            report.tree.find_by_path("extension").unwrap().status,
+            NodeStatus::Truncated
+        );
     }
 
     #[test]

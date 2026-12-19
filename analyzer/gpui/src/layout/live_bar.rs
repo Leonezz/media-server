@@ -1,5 +1,5 @@
 use analyzer_app::{AppCommand, LiveState, SessionId, TransportView};
-use analyzer_live::{CaptureUsage, LiveProtocol, LiveStatus, redact_url};
+use analyzer_live::{CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, redact_url};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement, ParentElement,
     Render, StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div,
@@ -28,18 +28,6 @@ fn stream_protocol(raw: &str) -> Option<LiveProtocol> {
     }
     let (protocol, _) = LiveProtocol::from_url(trimmed).ok()?;
     Some(protocol)
-}
-
-fn protocol_label(protocol: LiveProtocol) -> &'static str {
-    match protocol {
-        LiveProtocol::HttpFlv => "HTTP-FLV",
-        LiveProtocol::HttpFmp4 => "HTTP-fMP4",
-        LiveProtocol::Hls => "HLS",
-        LiveProtocol::Dash => "DASH",
-        LiveProtocol::Rtmp => "RTMP",
-        LiveProtocol::Rtsp => "RTSP",
-        LiveProtocol::Moq => "MoQ",
-    }
 }
 
 fn connect_command(raw: &str, strip_transport: bool) -> Option<AppCommand> {
@@ -101,44 +89,20 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
 
 // Never put free-form protocol errors (which may quote a signed URL or server
 // response) in a label or tooltip.
-fn failure_reason(error: &str) -> String {
+fn failure_reason(error: &CaptureIssue) -> String {
     match error {
-        analyzer_live::errors::MISSING_INIT => {
-            return "缺少 moov，请打开 HLS/DASH 清单或同时选择本地初始化段与媒体分片".into();
+        CaptureIssue::MissingInit => {
+            "缺少 moov，请打开 HLS/DASH 清单或同时选择本地初始化段与媒体分片"
         }
-        analyzer_live::errors::MISSING_FRAGMENT => {
-            return "缺少 moof，请在本地打开普通 MP4 或使用 fMP4 流".into();
-        }
-        _ => {}
-    }
-    for prefix in [
-        "HTTP-FLV request returned HTTP ",
-        "HTTP-fMP4 request returned HTTP ",
-        "HLS request returned HTTP ",
-        "DASH request returned HTTP ",
-        "CMAF request returned HTTP ",
-    ] {
-        if let Some(code) = error
-            .strip_prefix(prefix)
-            .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
-            .filter(|code| (100..600).contains(code))
-        {
-            return format!("服务器返回 HTTP {code}");
-        }
-    }
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
-        "接收超时"
-    } else if lower.contains("refused") {
-        "服务器拒绝连接"
-    } else if lower.contains("unauthorized") || lower.contains("authentication") {
-        "身份验证失败"
-    } else if lower.contains("certificate") {
-        "证书验证失败"
-    } else if lower.contains("dns") || lower.contains("lookup") {
-        "无法解析主机名"
-    } else {
-        "接收失败，请检查直播地址和服务器状态"
+        CaptureIssue::MissingFragment => "缺少 moof，请在本地打开普通 MP4 或使用 fMP4 流",
+        CaptureIssue::HttpStatus(code) => return format!("服务器返回 HTTP {code}"),
+        CaptureIssue::Timeout => "接收超时",
+        CaptureIssue::Refused => "服务器拒绝连接",
+        CaptureIssue::Authentication => "身份验证失败",
+        CaptureIssue::Tls => "TLS 连接失败",
+        CaptureIssue::Resolve => "无法解析主机名",
+        CaptureIssue::Limit { .. } => "已达采集上限",
+        CaptureIssue::Other => "接收失败，请检查直播地址和服务器状态",
     }
     .to_owned()
 }
@@ -202,7 +166,7 @@ fn capture_feedback(
             colors::text_secondary(),
             format!("保留 {}", retained()),
         ),
-        LiveStatus::Failed(error) if error.starts_with("Capture limit reached") => (
+        LiveStatus::Failed(CaptureIssue::Limit { .. }) => (
             "已达上限",
             colors::warning(),
             format!("已停止采集 · 保留 {}", retained()),
@@ -410,7 +374,7 @@ impl LiveBar {
                 ),
             )
             .when_some(protocol, |el, p| {
-                el.child(StatusBadge::new(protocol_label(p)).config())
+                el.child(StatusBadge::new(p.label()).config())
             })
             .child(
                 primary("live-connect-btn")
@@ -748,26 +712,15 @@ mod tests {
         for invalid in ["", "not a URL", "ftp://example.org/private", "rtsp:///path"] {
             assert!(stream_protocol(invalid).is_none());
         }
-        assert!(failure_reason(analyzer_live::errors::MISSING_INIT).contains("moov"));
-        assert!(failure_reason(analyzer_live::errors::MISSING_FRAGMENT).contains("moof"));
-        let error = failure_reason(&format!("Connection refused for {url}"));
-        assert_eq!(error, "服务器拒绝连接");
-        assert_eq!(
-            failure_reason("HTTP-FLV request returned HTTP 403 Forbidden"),
-            "服务器返回 HTTP 403"
-        );
-        assert_eq!(
-            failure_reason("HTTP-fMP4 request returned HTTP 404 Not Found"),
-            "服务器返回 HTTP 404"
-        );
-        assert_eq!(
-            failure_reason("HLS request returned HTTP 401 Unauthorized"),
-            "服务器返回 HTTP 401"
-        );
-        assert_eq!(
-            failure_reason("DASH request returned HTTP 503 Service Unavailable"),
-            "服务器返回 HTTP 503"
-        );
+        assert!(failure_reason(&CaptureIssue::MissingInit).contains("moov"));
+        assert!(failure_reason(&CaptureIssue::MissingFragment).contains("moof"));
+        assert_eq!(failure_reason(&CaptureIssue::Refused), "服务器拒绝连接");
+        for status in [401, 403, 404, 503] {
+            assert_eq!(
+                failure_reason(&CaptureIssue::HttpStatus(status)),
+                format!("服务器返回 HTTP {status}")
+            );
+        }
     }
 
     #[test]
@@ -888,7 +841,10 @@ mod tests {
         let (badge, _, detail) = capture_feedback(&stopped, &live, false, snapshot);
         assert_eq!(badge, "已停止");
         assert_eq!(detail, "保留 7 条记录 · 16 个包 · 已索引 1.0 KiB");
-        let limit = LiveStatus::Failed("Capture limit reached (123 bytes)".to_owned());
+        let limit = LiveStatus::Failed(CaptureIssue::Limit {
+            max_bytes: 123,
+            max_records: 20,
+        });
         assert_eq!(
             capture_feedback(&limit, &live, false, snapshot).0,
             "已达上限"

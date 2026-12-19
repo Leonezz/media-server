@@ -8,6 +8,7 @@ use std::{
 
 use memmap2::MmapOptions;
 use tokio_util::bytes::{Bytes, BytesMut};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     SnapshotVec,
@@ -197,8 +198,15 @@ impl ByteSource {
     /// Open a file using memory mapping (`mmap`), falling back to an empty owned buffer if 0 bytes.
     pub fn from_file(path: impl AsRef<Path>) -> AnalyzerResult<Self> {
         let path = path.as_ref();
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let file = File::open(path).ctx(AnalyzerError::RecordingIo, |error| {
+            frame!("recording.open").with_reason(error.diagnostic())
+        })?;
+        let len = file
+            .metadata()
+            .ctx(AnalyzerError::RecordingIo, |error| {
+                frame!("recording.metadata").with_reason(error.diagnostic())
+            })?
+            .len();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -214,7 +222,10 @@ impl ByteSource {
 
         // SAFETY: The file handle stays open while `MmapOptions::map` creates the read-only mapping.
         // Callers are expected not to truncate analyzed capture files underneath a live session.
-        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .ctx(AnalyzerError::RecordingIo, |error| {
+                frame!("recording.map", bytes = len).with_reason(error.diagnostic())
+            })?;
         Ok(Self {
             name,
             files: Arc::default(),

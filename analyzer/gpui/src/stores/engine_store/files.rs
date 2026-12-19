@@ -1,7 +1,33 @@
 //! The window and subsequent file opens share this lifetime. The worker
 //! publishes at most one pending prefix. Cancellation retires its task ID.
 use super::*;
-use analyzer_runtime::files::{FileProgress, FileRequest};
+use analyzer_runtime::{
+    OpenTarget,
+    files::{FileProgress, FileRequest},
+};
+
+fn open_failure(
+    task_id: TaskId,
+    target: OpenTarget,
+    error: analyzer_core::AnalyzerError,
+) -> String {
+    let (kind, file, subject) = match target {
+        OpenTarget::File(index) => ("file", Some(index + 1), format!("第 {} 个文件", index + 1)),
+        OpenTarget::Mp4Pair => ("mp4_pair", None, "MP4 配对失败，已分别打开".to_owned()),
+        OpenTarget::Example => ("example", None, "示例文件".to_owned()),
+    };
+    log_failure!(
+        WARN,
+        "analyzer.open",
+        &error,
+        error.diagnostic_or("analyzer.open"),
+        "Could not open recording",
+        task_id = task_id.0,
+        input = kind,
+        file = file
+    );
+    format!("{subject} · {}", error.public_message())
+}
 
 pub(crate) struct Opening {
     pub(crate) request: Arc<FileRequest>,
@@ -40,7 +66,11 @@ impl EngineStore {
                 let effects = store.engine.apply_event(AppEvent::FilesOpened {
                     task_id,
                     sessions: batch.sessions,
-                    errors: batch.errors,
+                    errors: batch
+                        .errors
+                        .into_iter()
+                        .map(|(target, error)| open_failure(task_id, target, error))
+                        .collect(),
                 });
                 store.run_effects(effects, None, cx);
                 cx.notify();
@@ -85,4 +115,33 @@ impl EngineStore {
         })
         .detach();
     }
+}
+
+#[test]
+fn failed_file_opens_report_the_selection_once_without_paths() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let dir = tempfile::tempdir().unwrap();
+    let batch = FileRequest::default().run(vec![dir.path().join("PRIVATE.flv")]);
+    let (target, error) = batch.errors.into_iter().next().unwrap();
+    let message = open_failure(TaskId(23), target, error);
+    assert!(message.contains("第 1 个文件") && message.contains("io.not_found"));
+    let observed = logs.contents();
+    assert_eq!(observed.lines().count(), 1);
+    for field in [
+        "analyzer.open",
+        "recording.open",
+        "io.not_found",
+        "task_id=23",
+        "file=1",
+    ] {
+        assert!(observed.contains(field), "{observed}");
+    }
+    assert!(!message.contains("PRIVATE") && !observed.contains("PRIVATE"));
 }

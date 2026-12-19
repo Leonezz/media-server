@@ -24,7 +24,7 @@ use flv_formats::{
 use smallvec::smallvec;
 use tokio_util::bytes::BytesMut;
 use wire_codec::{WireDecode, WireFrame};
-use yams_diagnostics::{ResultExt, frame, reason};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::errors::{HttpFlvClientError, HttpFlvClientResult};
 
@@ -141,7 +141,10 @@ impl FlvStreamDemuxEngine {
             if self.buf.len() < FLVHeader::LEN {
                 return Ok(());
             }
-            let header = FLVHeader::decode_exact(&self.buf[..FLVHeader::LEN])?;
+            let header = FLVHeader::decode_exact(&self.buf[..FLVHeader::LEN])
+                .ctx(HttpFlvClientError::FlvFormat, |e| {
+                    frame!("httpflv.decode_header", offset = 0u64).with_reason(e.diagnostic())
+                })?;
             let data_offset = header.data_offset();
             if data_offset < FLVHeader::LEN as u32
                 || data_offset > self.config.max_header_data_offset
@@ -177,7 +180,17 @@ impl FlvStreamDemuxEngine {
         }
 
         while self.buf.len() >= FLVTagHeader::LEN {
-            let Some(tag_len) = FLVTag::peek_frame_len(&self.buf)? else {
+            let offset = self.bytes_received - self.buf.len() as u64;
+            let Some(tag_len) =
+                FLVTag::peek_frame_len(&self.buf).ctx(HttpFlvClientError::FlvFormat, |e| {
+                    frame!(
+                        "httpflv.tag_header",
+                        tag_number = self.tags_received + 1,
+                        offset,
+                    )
+                    .with_reason(e.diagnostic())
+                })?
+            else {
                 break;
             };
             let data_size = (tag_len - FLVTagHeader::LEN) as u32;
@@ -212,15 +225,16 @@ impl FlvStreamDemuxEngine {
                 None
             };
 
-            let tag = FLVTag::decode_exact(raw_tag).ctx(HttpFlvClientError::FlvFormat, |_| {
+            let tag = FLVTag::decode_exact(raw_tag).ctx(HttpFlvClientError::FlvFormat, |e| {
                 frame!(
                     "httpflv.decode_tag",
+                    offset,
                     tag_number = self.tags_received + 1,
                     data_size,
                     tag_type = raw_tag_type,
                     stream_id = raw_stream_id
                 )
-                .with_reason(reason!("flv.invalid_tag"))
+                .with_reason(e.diagnostic())
             })?;
             let timestamp_ms = tag.tag_header.timestamp;
             let unit_id = self.sequencer.next_unit_id();
@@ -249,6 +263,7 @@ impl FlvStreamDemuxEngine {
                 |_| {
                     frame!(
                         "httpflv.demux_tag",
+                        offset,
                         tag_number = self.tags_received,
                         data_size,
                         tag_type = raw_tag_type,
@@ -365,6 +380,31 @@ mod tests {
     }
 
     #[test]
+    fn malformed_flv_reports_header_or_tag_offset_without_the_raw_signature() {
+        use flv_formats::errors::FLVError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let mut bytes = encode_flv_stream(false, true, &[]).to_vec();
+        bytes.extend([0x1f; FLVTagHeader::LEN]);
+        for (wire, code, offset) in [
+            (b"BADheader".as_slice(), "flv.signature", 0),
+            (&bytes[..], "flv.tag_type", 13),
+        ] {
+            let mut engine = FlvStreamDemuxEngine::default();
+            let mut out = Vec::new();
+            let error = engine
+                .push_bytes(wire, Instant::now(), &mut NoopTap, &mut out)
+                .unwrap_err();
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), code);
+            assert!(report.to_string().contains(&format!("offset={offset}")));
+            assert!(!report.to_string().contains("BAD"));
+            assert!(find_source::<FLVError>(&error).is_some());
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
     fn truncated_avc_reports_tag_track_byte_offset_and_concrete_cause() {
         use wire_codec::WireCodecError;
         use yams_diagnostics::{DiagnosticReport, Value, find_source};
@@ -423,6 +463,7 @@ mod tests {
             assert_eq!(split.operation(), "codec.split_nalus");
             for (frame, key, expected) in [
                 (tag, "tag_number", 2),
+                (tag, "offset", 13 + 11 + config.len() as u64 + 4),
                 (video, "track_id", u64::from(track_id)),
                 (video, "dts_ms", u64::from(dts_ms)),
                 (split, "len_bytes", width),

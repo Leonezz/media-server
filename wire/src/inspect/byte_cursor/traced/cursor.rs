@@ -377,6 +377,18 @@ impl ByteCursor for InspectByteReader {
         })
     }
 
+    fn try_map_u16_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u16) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::BytesLe(2), |bytes, _| {
+            let raw = u16::from_le_bytes(bytes);
+            (SyntaxValue::UInt(u64::from(raw)), f(raw))
+        })
+    }
+
     fn try_map_i16_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,

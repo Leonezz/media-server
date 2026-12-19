@@ -17,7 +17,9 @@ use analyzer_app::{
 };
 use analyzer_core::{FrameId, SourceId};
 use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, HybridVideoDecoder, YuvHistogram};
-use analyzer_live::{LiveCaptureHandle, LiveProtocol, LiveStatus};
+use analyzer_live::{
+    CaptureFailure, LiveCaptureError, LiveCaptureHandle, LiveProtocol, LiveStatus,
+};
 use analyzer_runtime::{
     Export, OpenedSession,
     decode::{
@@ -29,6 +31,7 @@ use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use gpui_kit::component::WindowExt as _;
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
+use yams_diagnostics::{Diagnostic, log_failure, reason};
 
 use super::viewport::BlockOverlay;
 
@@ -357,8 +360,16 @@ impl EngineStore {
 
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
-            handle.request_keyframe();
-            self.engine.set_status("已请求关键帧", false);
+            match handle.request_keyframe() {
+                Ok(()) => self.engine.set_status("关键帧请求已入队", false),
+                Err(error) => {
+                    let message = match error {
+                        LiveCaptureError::ControlFull(_) => "控制队列已满，关键帧请求未发送",
+                        _ => "采集已结束，关键帧请求未发送",
+                    };
+                    self.engine.set_status(message, true);
+                }
+            }
             cx.notify();
         }
     }
@@ -422,11 +433,34 @@ impl EngineStore {
                         prompt: Some("Open Media Stream or Capture".into()),
                     });
                     cx.spawn(async move |this, cx| {
-                        if let Ok(Ok(Some(paths))) = rx.await {
-                            let _ = this.update(cx, |store, cx| {
-                                store.dispatch(AppCommand::OpenPaths(paths), None, cx);
-                            });
-                        }
+                        let result = rx.await;
+                        let _ = this.update(cx, |store, cx| {
+                            match result {
+                                Ok(Ok(Some(paths))) => {
+                                    return store.dispatch(AppCommand::OpenPaths(paths), None, cx);
+                                }
+                                Ok(Ok(None)) => return,
+                                Ok(Err(error)) => {
+                                    log_failure!(
+                                        WARN,
+                                        "analyzer.open_dialog",
+                                        error.as_ref(),
+                                        reason!("dialog.open"),
+                                        "Could not show the file chooser"
+                                    );
+                                    store.engine.set_status("无法打开文件选择对话框", true);
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        operation = "analyzer.open_dialog",
+                                        code = "dialog.closed",
+                                        "File chooser closed without a result"
+                                    );
+                                    store.engine.set_status("文件选择对话框未返回结果", true);
+                                }
+                            }
+                            cx.notify();
+                        });
                     })
                     .detach();
                 }
@@ -585,10 +619,22 @@ impl EngineStore {
                         store.run_effects(effects, None, cx);
                         store.poll_capture(sid, handle, cx);
                     }
-                    Err(message) => {
-                        store
-                            .engine
-                            .apply_event(AppEvent::LiveCaptureError { task_id, message });
+                    Err(error) => {
+                        if store.engine.pending_live_session(task_id).is_none() {
+                            return;
+                        }
+                        log_failure!(
+                            WARN,
+                            "analyzer.start_capture",
+                            &error,
+                            error.diagnostic_or("capture.start"),
+                            "Could not start capture",
+                            task_id = task_id.0
+                        );
+                        store.engine.apply_event(AppEvent::LiveCaptureError {
+                            task_id,
+                            message: error.to_string(),
+                        });
                     }
                 }
                 cx.notify();
@@ -646,6 +692,26 @@ impl EngineStore {
                             let event = if status.is_terminal() {
                                 // Keep only the status for the toolbar. The collector and its
                                 // mutable buffers may be released after this last update.
+                                if let Some(error) = handle.failure() {
+                                    match &*error {
+                                        CaptureFailure::Limit { .. } => log_failure!(
+                                            WARN,
+                                            "analyzer.capture",
+                                            error.as_ref(),
+                                            error.diagnostic_or("capture.limit"),
+                                            "Capture reached its retention limit",
+                                            session_id = sid.0
+                                        ),
+                                        _ => log_failure!(
+                                            ERROR,
+                                            "analyzer.capture",
+                                            error.as_ref(),
+                                            error.diagnostic_or("capture.failed"),
+                                            "Stream capture failed",
+                                            session_id = sid.0
+                                        ),
+                                    }
+                                }
                                 store.live_handles.remove(&sid);
                                 store.caches.entry(sid).or_default().terminal_status =
                                     Some(status.clone());

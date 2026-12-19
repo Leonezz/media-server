@@ -14,24 +14,18 @@ use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase, InputFormat,
 };
 use client_utils::{
-    errors::{ClientUtilsError, ClientUtilsResult},
-    http::native::NativeHttp1Backend,
-    sink::SessionOptions,
-    tap::WireTap,
+    errors::ClientUtilsResult, http::native::NativeHttp1Backend, sink::SessionOptions, tap::WireTap,
 };
-use dash_client::{
-    client::{DashClient, DashClientConfig},
-    errors::DashClientError,
-};
-use hls_client::{
-    client::{HlsClient, HlsClientConfig},
-    errors::HlsClientError,
-};
+use dash_client::client::{DashClient, DashClientConfig};
+use hls_client::client::{HlsClient, HlsClientConfig};
 use httpfmp4_client::segmented::{
     ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentSource,
 };
 use tokio_util::bytes::Bytes;
 use url::Url;
+use yams_diagnostics::{
+    ContextFrame, Diagnostic, Reason, ResultExt, SourceLocation, find_source, frame, reason,
+};
 
 use super::{CaptureLimits, CaptureWriter, Feed, IsobmffHttpTap, LiveSessionAccumulator, runtime};
 
@@ -44,6 +38,8 @@ struct RecordingFiles {
     root: PathBuf,
     manifests: HashSet<PathBuf>,
     ranges: Vec<(PathBuf, Range<u64>)>,
+    current: Option<ResourceKind>,
+    requests: usize,
     remaining: usize,
 }
 
@@ -70,34 +66,64 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// SegmentSource reports I/O failures. Carry a typed payload for local policy
+// rejections instead of formatting a path or a signed manifest URI.
+#[derive(Debug, thiserror::Error)]
+#[error("local recording resource rejected")]
+struct ResourceRejection(Reason);
+
+#[track_caller]
+fn reject(reason: Reason) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        ResourceRejection(reason.with_origin(SourceLocation::caller())),
+    )
+}
+
 impl RecordingFiles {
+    fn failure(&self, error: &(impl Diagnostic + std::error::Error + 'static)) -> ContextFrame {
+        let cause = match find_source::<ResourceRejection>(error) {
+            Some(rejection) => Some(rejection.0.clone()),
+            None => error.diagnostic(),
+        };
+        let context = frame!(
+            "recording.read",
+            request = self.requests,
+            opened = self.ranges.len()
+        )
+        .with_reason(cause);
+        match self.current {
+            Some(ResourceKind::Manifest) => context.field("kind", "manifest"),
+            Some(ResourceKind::Segment { range }) => {
+                let context = context.field("kind", "segment");
+                match range {
+                    Some(slice) => context
+                        .field("offset", slice.offset)
+                        .field("length", slice.length),
+                    None => context,
+                }
+            }
+            None => context,
+        }
+    }
+
     fn resolve(&self, url: &Url) -> io::Result<PathBuf> {
         if url.scheme() != "file" || url.has_host() {
-            return Err(invalid(
-                "local manifests require local files. Use a live URL for network resources",
-            ));
+            return Err(reject(reason!("recording.external")));
         }
         let child = url
             .to_file_path()
-            .map_err(|_| invalid("invalid file URI"))?;
-        let outside = || invalid("resource is outside the selected manifest directory");
+            .map_err(|_| reject(reason!("recording.invalid_uri")))?;
+        let outside = || reject(reason!("recording.outside_root"));
         if !child.starts_with(&self.root) || child.components().any(|c| c == Component::ParentDir) {
             return Err(outside());
         }
-        let path = fs::canonicalize(&child).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot open {} ({e})",
-                    child.strip_prefix(&self.root).unwrap().display()
-                ),
-            )
-        })?;
+        let path = fs::canonicalize(&child)?;
         if !path.starts_with(&self.root) {
             return Err(outside());
         }
-        if !path.is_file() {
-            return Err(invalid("a manifest resource must be a regular file"));
+        if !path.metadata()?.is_file() {
+            return Err(reject(reason!("recording.not_file")));
         }
         Ok(path)
     }
@@ -115,11 +141,13 @@ impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
         request: ResourceRequest<'_>,
         _tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<ResourceResponse<FileBody>> {
+        self.current = Some(request.kind);
+        self.requests += 1;
         let path = self.resolve(request.url)?;
         let slice = match request.kind {
             ResourceKind::Manifest => {
                 if !self.manifests.insert(path.clone()) {
-                    return Err(invalid("cyclic or repeated local playlist").into());
+                    return Err(reject(reason!("recording.cycle")).into());
                 }
                 None
             }
@@ -132,21 +160,24 @@ impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
                 .offset
                 .checked_add(slice.length)
                 .filter(|&end| end <= len && slice.length != 0)
-                .ok_or_else(|| invalid("byte range exceeds the local resource"))?;
+                .ok_or_else(|| reject(reason!("recording.range", file_bytes = len)))?;
             file.seek(SeekFrom::Start(slice.offset))?;
             slice.offset..end
         } else {
             0..len
         };
         let count = usize::try_from(range.end - range.start)
-            .map_err(|_| invalid("local resource is too large"))?;
+            .map_err(|_| reject(reason!("recording.byte_limit", file_bytes = len)))?;
         if count == 0 {
-            return Err(invalid("empty local resource").into());
+            return Err(reject(reason!("recording.empty")).into());
         }
-        self.remaining = self
-            .remaining
-            .checked_sub(count)
-            .ok_or_else(|| invalid("recording exceeds the 512 MiB local playlist limit"))?;
+        self.remaining = self.remaining.checked_sub(count).ok_or_else(|| {
+            reject(reason!(
+                "recording.byte_limit",
+                remaining = self.remaining,
+                requested = count
+            ))
+        })?;
         self.ranges.push((path, range));
         let body = FileBody {
             file,
@@ -160,13 +191,6 @@ impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
                 body,
             }
         })
-    }
-}
-
-fn parse_error(context: &str, error: impl std::fmt::Display) -> AnalyzerError {
-    AnalyzerError::ParseFailed {
-        context: context.into(),
-        detail: error.to_string(),
     }
 }
 
@@ -186,7 +210,9 @@ pub fn open_recording_observed(
         _ => return AnalysisSession::open_observed(path, observer),
     };
     observer.checkpoint(IndexPhase::Opening)?;
-    let selected = fs::canonicalize(path)?;
+    let selected = fs::canonicalize(path).ctx(AnalyzerError::RecordingIo, |error| {
+        frame!("recording.locate_manifest").with_reason(error.diagnostic())
+    })?;
     let root = selected
         .parent()
         .ok_or_else(|| invalid("expected a manifest file"))?
@@ -196,18 +222,23 @@ pub fn open_recording_observed(
         root,
         manifests: HashSet::new(),
         ranges: Vec::new(),
+        current: None,
+        requests: 0,
         remaining: LIMITS.max_bytes,
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let at = Instant::now();
-    let mut recording = LiveSessionAccumulator::new(name, InputFormat::Mp4);
+    let mut recording = LiveSessionAccumulator::recording(name);
     let feed = Arc::new(Feed::new(InputFormat::Mp4, LIMITS, 0));
     let mut sink = CaptureWriter(feed.clone());
     let tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), true);
     {
         // The segmented driver uses Tokio deadlines. Poll on this worker
         // so cancellation drops the entire pull and every open file here.
-        let _entered = runtime().enter();
+        let rt = runtime().ctx(AnalyzerError::RecordingRuntime, |error| {
+            frame!("recording.runtime").with_reason(error.diagnostic())
+        })?;
+        let _entered = rt.enter();
         let mut pull = std::pin::pin!(async {
             if hls {
                 HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
@@ -218,11 +249,7 @@ pub fn open_recording_observed(
                 .with_tap(tap)
                 .pull_with_source(&url, &mut files, &mut sink, None)
                 .await
-                .map_err(|e| match e {
-                    HlsClientError::ClientUtils(ClientUtilsError::Io(e)) => e.into(),
-                    HlsClientError::Mp4Adapter(e) => e.into(),
-                    e => parse_error("local HLS", e),
-                })?;
+                .ctx(AnalyzerError::LocalHls, |e| files.failure(e))?;
             } else {
                 DashClient::<NativeHttp1Backend>::new(DashClientConfig {
                     session: SessionOptions::ordered(),
@@ -232,11 +259,7 @@ pub fn open_recording_observed(
                 .with_tap(tap)
                 .pull_with_source(&url, &mut files, &mut sink, None)
                 .await
-                .map_err(|e| match e {
-                    DashClientError::ClientUtils(ClientUtilsError::Io(e)) => e.into(),
-                    DashClientError::Mp4Adapter(e) => e.into(),
-                    e => parse_error("local DASH", e),
-                })?;
+                .ctx(AnalyzerError::LocalDash, |e| files.failure(e))?;
             }
             AnalyzerResult::Ok(())
         });
@@ -261,6 +284,7 @@ pub fn open_recording_observed(
             observer.checkpoint(phase)?;
             for input in pending {
                 input.apply(&mut recording, Some(at));
+                recording.check_recording()?;
             }
             result
         }))?;

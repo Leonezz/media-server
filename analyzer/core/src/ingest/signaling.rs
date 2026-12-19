@@ -1,6 +1,7 @@
-use rtsp_formats::RtspMessage;
+use rtsp_formats::{RtspMessage, consts::methods::RtspMethod};
 use sdp_formats::session::Sdp;
 use wire_codec::{ByteReader, WireDecode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -13,24 +14,66 @@ use crate::{
     source::ByteSource,
 };
 
+/// RTSP transcripts omit the stream URL and credentials, retaining only the
+/// request method or response status, protocol version and transaction number.
+pub fn redacted_rtsp_message(raw: &[u8]) -> Option<(String, String)> {
+    let mut lines = raw.split(|&b| b == b'\n');
+    let mut parts = std::str::from_utf8(lines.next()?)
+        .ok()?
+        .split_ascii_whitespace();
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let is_version = |version: &str| matches!(version, "RTSP/1.0" | "RTSP/2.0");
+    let (mut summary, mut transcript) = if is_version(first) {
+        if second.len() != 3 || !second.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (format!("RTSP {second}"), format!("{first} {second}"))
+    } else {
+        let version = parts.next()?;
+        if !is_version(version) || parts.next().is_some() || first.parse::<RtspMethod>().is_err() {
+            return None;
+        }
+        (first.to_owned(), format!("{first} [redacted] {version}"))
+    };
+    for raw_line in lines {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if raw_line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = std::str::from_utf8(raw_line)
+            .ok()
+            .and_then(|line| line.split_once(':'))
+            && name.eq_ignore_ascii_case("CSeq")
+            && let Ok(cseq) = value.trim().parse::<u32>()
+        {
+            summary.push_str(&format!(" (CSeq={cseq})"));
+            transcript.push_str(&format!("\nCSeq: {cseq}"));
+            break;
+        }
+    }
+    Some((summary, transcript))
+}
+
 /// Ingest a standalone SDP session description for TextInspect syntax inspection.
 pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
-    let text = std::str::from_utf8(bytes).map_err(|e| AnalyzerError::ParseFailed {
-        context: "SDP".to_owned(),
-        detail: e.to_string(),
+    let text = std::str::from_utf8(bytes).ctx(AnalyzerError::SdpEncoding, |error| {
+        frame!("analyzer.sdp", bytes = bytes.len()).with_reason(reason!(
+            "sdp.invalid_utf8",
+            byte_offset = error.valid_up_to()
+        ))
     })?;
 
     let (summary, corrupted) = match Sdp::parse(text) {
         Ok(sdp) => (
-            format!(
-                "SDP `{}` ({} media)",
-                sdp.session_name,
-                sdp.media_description.len()
-            ),
+            format!("SDP ({} media)", sdp.media_description.len()),
             false,
         ),
-        Err(err) => (format!("Invalid SDP: {err}"), true),
+        Err(err) => (
+            format!("Invalid SDP ({})", err.diagnostic_or("sdp.invalid").code()),
+            true,
+        ),
     };
 
     let track_id = TrackId(0);
@@ -92,7 +135,7 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             byte_range: range,
             frame_id: Some(frame_id),
             inspect_target: InspectTarget::SdpSession,
-            raw_text: Some(text.to_owned()),
+            transcript: None,
         }]
         .into(),
         ..Default::default()
@@ -110,10 +153,7 @@ pub(super) fn ingest_rtsp_observed(
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.is_empty() {
-        return Err(AnalyzerError::ParseFailed {
-            context: "RTSP".to_owned(),
-            detail: "input is empty".to_owned(),
-        });
+        return Err(AnalyzerError::EmptyInput("RTSP"));
     }
 
     let track_id = TrackId(0);
@@ -151,7 +191,10 @@ pub(super) fn ingest_rtsp_observed(
                 let frame_id = FrameId(draft.frames.len() as u32);
                 let sig_id = SignalingId(draft.signaling.len() as u32);
                 let range = start..bytes.len();
-                let summary = format!("RTSP parse error: {err}");
+                let summary = format!(
+                    "RTSP parse error at byte {start} ({})",
+                    err.diagnostic_or("rtsp.invalid").code()
+                );
                 draft.signaling.push(SignalingEvent {
                     id: sig_id,
                     index: draft.signaling.len(),
@@ -162,7 +205,7 @@ pub(super) fn ingest_rtsp_observed(
                     byte_range: range.clone(),
                     frame_id: Some(frame_id),
                     inspect_target: InspectTarget::RawBytes,
-                    raw_text: None,
+                    transcript: None,
                 });
                 draft.frames.push(MediaFrame {
                     id: frame_id,
@@ -197,7 +240,7 @@ pub(super) fn ingest_rtsp_observed(
 
         match msg {
             RtspMessage::Request(req) => {
-                let summary = format!("RTSP {} {}", req.method(), req.target());
+                let summary = format!("RTSP {}", req.method());
                 let body_opt = req.body_text().ok().flatten();
                 push_rtsp_text_event(
                     &mut draft,
@@ -338,9 +381,7 @@ fn push_rtsp_text_event(
         byte_range: range.clone(),
         frame_id: Some(frame_id),
         inspect_target: target,
-        raw_text: std::str::from_utf8(&all_bytes[range.clone()])
-            .ok()
-            .map(ToOwned::to_owned),
+        transcript: None,
     });
     draft.packets.push(PacketRecord {
         id: pkt_id,

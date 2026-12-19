@@ -486,7 +486,13 @@ mod tests {
             let original = &raw[s.frames[start].byte_range.start..s.frames[end].byte_range.end];
             assert_eq!(plan.total_bytes, original.len());
             assert_eq!(export_sample_bytes(&s, range).unwrap(), original);
-            assert!(write_sample(&s, range, &path, std::slice::from_ref(&path)).is_err());
+            let error = write_sample(&s, range, &path, std::slice::from_ref(&path)).unwrap_err();
+            assert!(matches!(error, crate::AnalyzerError::ProtectedRecording));
+            assert!(
+                error
+                    .public_message()
+                    .contains("export.protected_recording")
+            );
             assert_eq!(std::fs::read(&path).unwrap(), raw);
         }
     }

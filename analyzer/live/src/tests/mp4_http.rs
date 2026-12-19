@@ -89,7 +89,15 @@ fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
             .replace("/secret-stream.flv?", "/hls/live/segment.m4s?");
         let handle = LiveCaptureHandle::start(url).unwrap();
         wait_for_eof(&handle);
-        assert_eq!(handle.status(), LiveStatus::Failed(hint.to_owned()));
+        let LiveStatus::Failed(issue) = handle.status() else {
+            panic!("expected a fragment error")
+        };
+        assert_eq!(issue.to_string(), hint);
+        let error = handle.stop_and_wait(Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.to_string(), hint);
+        assert!(
+            yams_diagnostics::find_source::<mp4_adapter::errors::Mp4AdapterError>(&error).is_some()
+        );
         assert!(handle.snapshot().frames.is_empty());
     }
 }
@@ -480,7 +488,7 @@ fn signed_manifest_is_available_locally_without_copying_it_into_reports_or_logs(
     );
     let session = acc.snapshot();
     let event = &session.signaling[0];
-    assert!(event.raw_text.is_none());
+    assert!(event.transcript.is_none());
     assert_eq!(
         session.signaling_text(event.id).unwrap().as_bytes(),
         raw.as_ref()
@@ -730,15 +738,45 @@ fn local_manifests_reject_external_resources_missing_files_and_live_or_cyclic_pl
     fs::write(root.join("short"), &bytes[..4]).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("../object", root.join("link")).unwrap();
+    let missing = root.join("missing.m3u8");
+    fs::write(
+        &missing,
+        hls.replace("object", "PRIVATE_FILENAME?token=private-token"),
+    )
+    .unwrap();
+    let error = open_recording(&missing).unwrap_err();
+    assert!(matches!(error, analyzer_core::AnalyzerError::LocalHls(_)));
+    assert!(yams_diagnostics::find_source::<hls_client::errors::HlsClientError>(&error).is_some());
+    let io = yams_diagnostics::find_source::<std::io::Error>(&error).unwrap();
+    assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+    assert!(io.raw_os_error().is_some());
+    let message = format!("{error:?} {}", error.public_message());
+    for field in [
+        "io.not_found",
+        "recording.read",
+        "kind=segment",
+        "request=2",
+        "opened=1",
+    ] {
+        assert!(message.contains(field), "{message}");
+    }
+    for secret in ["PRIVATE_FILENAME", "private-token"] {
+        assert!(!message.contains(secret), "{message}");
+    }
     let rejected = |name: &str, text: &str, expected: &str| {
         let manifest = root.join(name);
         fs::write(&manifest, text).unwrap();
-        let err = open_recording(&manifest).unwrap_err().to_string();
+        let err = open_recording(&manifest).unwrap_err().public_message();
         assert!(err.contains(expected), "{name}: {err}");
         assert!(!err.contains("private-token"));
+        if expected == "byte range" {
+            for field in ["recording.range", "offset=0", "file_bytes=4", "length="] {
+                assert!(err.contains(field), "{err}");
+            }
+        }
     };
     for (url, reason) in [
-        ("object", "cannot open object"),
+        ("object", "cannot open a referenced resource"),
         ("short", "byte range"),
         ("../object", "outside"),
         ("%2e%2e/object", "outside"),

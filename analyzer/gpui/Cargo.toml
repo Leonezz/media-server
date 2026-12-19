@@ -21,6 +21,7 @@ diagnostics = [
 ]
 
 [dependencies]
+yams-diagnostics = { workspace = true }
 gpui-kit.workspace = true
 arc-swap = { workspace = true, optional = true }
 fxprof-processed-profile = { workspace = true, optional = true }
@@ -46,6 +47,9 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-metal.workspace = true
