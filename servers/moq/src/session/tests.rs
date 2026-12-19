@@ -945,3 +945,142 @@ async fn ingest_rejects_excess_published_tracks() {
 
 mod admission;
 mod drain;
+
+#[tokio::test]
+async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_attributed() {
+    use std::time::Duration;
+
+    use moq_adapter::ingest::DEFAULT_PENDING_TRACK_EXPIRY;
+    use moq_formats::{
+        loc::LocProperty,
+        msf::{MsfCatalog, MsfCatalogDocument},
+    };
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut session = Session::new().await;
+    let t0 = Instant::now();
+    let opus = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+    assert!(matches!(
+        session
+            .request_at(t0, publish_named(0, "cycle", "catalog", 1))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+
+    // More undeclared PUBLISH/cancel cycles than the published-track cap.
+    for i in 0..40u64 {
+        let request_id = 2 + i * 2;
+        let alias = 2 + i;
+        let name = format!("tmp_{i}");
+        assert!(matches!(
+            session
+                .request_at(t0, publish_named(request_id, "cycle", &name, alias))
+                .await
+                .0,
+            Message::PublishOk(_)
+        ));
+        push_inbound_object(
+            &mut session,
+            t0,
+            RequestId(request_id),
+            "cycle",
+            &name,
+            TrackAlias(alias),
+            0,
+            0,
+            vec![LocProperty::Timestamp(0)],
+            opus.clone(),
+        )
+        .await;
+        session
+            .bindings
+            .handle_event(
+                &mut session.engine,
+                t0,
+                MoqtSessionEvent::RequestCancelled {
+                    request_id: RequestId(request_id),
+                },
+            )
+            .await;
+    }
+    let ingest = session.bindings.ingest().unwrap();
+    assert_eq!(ingest.pending_objects(), 0);
+    assert!(
+        ingest.snapshots().all(|s| s.objects_total == 0),
+        "cancelled undeclared tracks must not keep statistics"
+    );
+    assert_eq!(ingest.snapshots().count(), 0);
+
+    // An undeclared track that is overdue when a catalog arrives is reported as
+    // an expiry by the session owner, not as an unknown track from replay.
+    let aux_request = 2 + 40 * 2;
+    assert!(matches!(
+        session
+            .request_at(t0, publish_named(aux_request, "cycle", "aux", 100))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(aux_request),
+        "cycle",
+        "aux",
+        TrackAlias(100),
+        0,
+        0,
+        vec![LocProperty::Timestamp(0)],
+        opus,
+    )
+    .await;
+    let (video, _) = moq_adapter::codec_bridge::build_video_msf_track(
+        &codec_common::video::VideoConfig::Vp8(Default::default()),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let catalog = MsfCatalogDocument::Snapshot(MsfCatalog {
+        tracks: vec![video],
+        ..Default::default()
+    })
+    .to_json_vec()
+    .unwrap();
+    push_inbound_object(
+        &mut session,
+        t0 + DEFAULT_PENDING_TRACK_EXPIRY + Duration::from_millis(1),
+        RequestId(0),
+        "cycle",
+        "catalog",
+        TrackAlias(1),
+        0,
+        0,
+        vec![],
+        Bytes::from(catalog),
+    )
+    .await;
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 0);
+    session.bindings.close().await;
+
+    let output = logs.contents();
+    assert!(
+        output.contains("moq.pending_track_expired") && output.contains("publication_id="),
+        "{output}"
+    );
+    assert!(!output.contains("moq.replay_early_object"), "{output}");
+    assert!(
+        !output.contains("tmp_") && !output.contains("aux"),
+        "{output}"
+    );
+}

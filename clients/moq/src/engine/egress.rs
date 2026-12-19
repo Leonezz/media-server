@@ -176,20 +176,32 @@ impl Publisher {
         }
     }
 
-    fn coalesce_queued_catalog(&mut self, ev: MoqEgressEvent) {
-        self.queued.retain(|queued| {
-            let is_catalog_obj = matches!(
-                queued,
+    /// Keep at most one queued catalog snapshot. A newer snapshot takes the
+    /// position of the one it supersedes, or goes behind already-queued media,
+    /// so a configuration change never overtakes frames produced before it.
+    /// `front` is only for a catalog whose acceptance unblocks deferred media.
+    fn coalesce_queued_catalog(&mut self, ev: MoqEgressEvent, front: bool) {
+        let mut superseded_at = None;
+        let mut index = 0;
+        while index < self.queued.len() {
+            if matches!(
+                &self.queued[index],
                 MoqEgressEvent::Object(obj) if obj.track == MoqStandardTrackKind::Catalog
-            );
-            if is_catalog_obj {
-                self.queued_bytes = self.queued_bytes.saturating_sub(egress_event_bytes(queued));
+            ) {
+                let old = self.queued.remove(index).expect("index within queue");
+                self.queued_bytes = self.queued_bytes.saturating_sub(egress_event_bytes(&old));
+                superseded_at.get_or_insert(index);
+            } else {
+                index += 1;
             }
-            !is_catalog_obj
-        });
+        }
         let ev_bytes = egress_event_bytes(&ev);
         self.queued_bytes = self.queued_bytes.saturating_add(ev_bytes);
-        self.queued.push_front(ev);
+        match (front, superseded_at) {
+            (true, _) => self.queued.push_front(ev),
+            (false, Some(position)) => self.queued.insert(position, ev),
+            (false, None) => self.queued.push_back(ev),
+        }
     }
 
     fn queued_counts(&self) -> (usize, usize) {
@@ -285,8 +297,9 @@ impl<T: WireTap> MoqClientEngine<T> {
                 && forward
             {
                 if kind == MoqStandardTrackKind::Catalog {
+                    // Media accepted earlier was deferred behind this catalog.
                     for ev in queue {
-                        self.publisher.coalesce_queued_catalog(ev);
+                        self.publisher.coalesce_queued_catalog(ev, true);
                     }
                 } else {
                     self.publisher.queued_bytes += queued_bytes;
@@ -424,7 +437,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     &ev,
                     MoqEgressEvent::Object(obj) if obj.track == MoqStandardTrackKind::Catalog
                 ) {
-                    self.publisher.coalesce_queued_catalog(ev);
+                    self.publisher.coalesce_queued_catalog(ev, false);
                 } else {
                     self.publisher.queued_bytes = self
                         .publisher
@@ -444,7 +457,9 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
         );
         let has_shared_queue = !self.publisher.queued.is_empty();
-        let defer_media = publish_tracks && self.publisher.catalog_pending_accept();
+        // Mirrors the dispatch loop: a catalog that is about to send its first
+        // PUBLISH also defers accepted media that follows it in this batch.
+        let mut catalog_pending = publish_tracks && self.publisher.catalog_pending_accept();
         let mut add_events = 0usize;
         let mut add_bytes = 0usize;
         let mut replaced_events = 0usize;
@@ -460,13 +475,16 @@ impl<T: WireTap> MoqClientEngine<T> {
             let will_queue = if publish_tracks {
                 match self.publisher.tracks.get(&tk) {
                     Some(PublishTrackState::Accepted { .. }) => {
-                        has_shared_queue || (!is_catalog && defer_media)
+                        has_shared_queue || (!is_catalog && catalog_pending)
                     }
                     Some(PublishTrackState::PendingAccept { .. }) | None => true,
                 }
             } else {
                 has_shared_queue
             };
+            if publish_tracks && is_catalog && !self.publisher.tracks.contains_key(&tk) {
+                catalog_pending = true;
+            }
             if will_queue {
                 if is_catalog {
                     if publish_tracks {
@@ -538,7 +556,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             };
             if queue_to_shared {
                 if is_catalog {
-                    self.publisher.coalesce_queued_catalog(ev);
+                    self.publisher.coalesce_queued_catalog(ev, false);
                 } else {
                     let ev_bytes = egress_event_bytes(&ev);
                     self.publisher.queued_bytes =
@@ -797,5 +815,74 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use moq_formats::primitives::{GroupId, ObjectId};
+    use tokio_util::bytes::Bytes;
+
+    use super::*;
+
+    fn object(track: MoqStandardTrackKind, group: u64, size: usize) -> MoqEgressEvent {
+        MoqEgressEvent::Object(PackagedMoqObject {
+            track,
+            group_id: GroupId(group),
+            object_id: ObjectId(0),
+            publisher_priority: track.default_publisher_priority(),
+            properties: Vec::new(),
+            payload: Bytes::from(vec![0; size]),
+            is_keyframe: true,
+        })
+    }
+
+    fn layout(publisher: &Publisher) -> Vec<(MoqStandardTrackKind, u64)> {
+        publisher
+            .queued
+            .iter()
+            .map(|ev| match ev {
+                MoqEgressEvent::Object(obj) => (obj.track, obj.group_id.0),
+                MoqEgressEvent::GroupEnded { track, group_id } => (*track, group_id.0),
+            })
+            .collect()
+    }
+
+    fn exact_bytes(publisher: &Publisher) -> usize {
+        publisher.queued.iter().map(egress_event_bytes).sum()
+    }
+
+    #[test]
+    fn catalog_update_never_overtakes_media_queued_before_it() {
+        use MoqStandardTrackKind::{Catalog, Video};
+
+        let mut publisher = Publisher::new();
+        for (group, size) in [(0, 100), (1, 200)] {
+            let ev = object(Video, group, size);
+            publisher.queued_bytes += egress_event_bytes(&ev);
+            publisher.queued.push_back(ev);
+        }
+        // No catalog queued: a new snapshot goes behind the older media.
+        publisher.coalesce_queued_catalog(object(Catalog, 1, 10), false);
+        assert_eq!(layout(&publisher), [(Video, 0), (Video, 1), (Catalog, 1)]);
+
+        let later = object(Video, 2, 300);
+        publisher.queued_bytes += egress_event_bytes(&later);
+        publisher.queued.push_back(later);
+        // A newer snapshot replaces the superseded one in place.
+        publisher.coalesce_queued_catalog(object(Catalog, 2, 20), false);
+        assert_eq!(
+            layout(&publisher),
+            [(Video, 0), (Video, 1), (Catalog, 2), (Video, 2)]
+        );
+        assert_eq!(publisher.queued_bytes, exact_bytes(&publisher));
+
+        // Accepting the catalog track releases media that waited behind it.
+        publisher.coalesce_queued_catalog(object(Catalog, 3, 30), true);
+        assert_eq!(
+            layout(&publisher),
+            [(Catalog, 3), (Video, 0), (Video, 1), (Video, 2)]
+        );
+        assert_eq!(publisher.queued_bytes, exact_bytes(&publisher));
     }
 }

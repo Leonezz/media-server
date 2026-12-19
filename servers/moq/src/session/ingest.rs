@@ -111,14 +111,15 @@ impl Ingest {
         now: Instant,
         request: PublishRequest,
     ) -> bool {
-        if self.published_tracks.len() >= MAX_PUBLISHED_TRACKS {
+        if self.published_tracks.len() >= MAX_PUBLISHED_TRACKS
+            || !self.depackager.expect_track_at(&request.track.name, now)
+        {
             return false;
         }
         self.published_tracks
             .insert(request.request_id, request.track.name.clone());
         self.subscribed_track_names
             .insert(request.track.name.clone());
-        self.depackager.expect_track_at(&request.track.name, now);
         moqt.accept_publish(request.request_id, request.track, request.track_alias);
         true
     }
@@ -134,8 +135,14 @@ impl Ingest {
         {
             return;
         }
-        self.subscribed_track_names.remove(&track_name);
         let dropped = self.depackager.discard_pending_track(&track_name);
+        // A declared track keeps its statistics and blocks a redundant server
+        // SUBSCRIBE. An undeclared one leaves no per-name state behind, so
+        // repeated PUBLISH/cancel cycles cannot grow these tables.
+        if !self.depackager.is_declared(&track_name) {
+            self.subscribed_track_names.remove(&track_name);
+            self.track_stats.remove(&track_name);
+        }
         if dropped > 0
             && let Some(count) = self.discarded_tracks.record()
         {

@@ -863,8 +863,8 @@ mod tests {
         ));
 
         // Explicit discard_pending_track and finish clean up buffered expected tracks.
-        ingest.expect_track_at("aux_a", start + Duration::from_secs(4));
-        ingest.expect_track_at("aux_b", start + Duration::from_secs(4));
+        assert!(ingest.expect_track_at("aux_a", start + Duration::from_secs(4)));
+        assert!(ingest.expect_track_at("aux_b", start + Duration::from_secs(4)));
         ingest
             .on_media_object_at(
                 start + Duration::from_secs(4),
@@ -1103,7 +1103,7 @@ mod tests {
         idr_payload.extend_from_slice(TEST_IDR_NALU);
         let idr_bytes = Bytes::from(idr_payload);
 
-        ingest.expect_track_at("video", t0);
+        assert!(ingest.expect_track_at("video", t0));
         // Earlier object without inline codec/config enters pre_catalog_queue.
         assert!(
             ingest
@@ -1170,7 +1170,7 @@ mod tests {
             .with_max_expected_tracks(2);
         let pkt = Bytes::from_static(&[0x84, 0xff, 0xfe]);
 
-        ingest.expect_track_at("audio", t0);
+        assert!(ingest.expect_track_at("audio", t0));
         assert!(
             ingest
                 .on_media_object_at(
@@ -1203,7 +1203,7 @@ mod tests {
         ));
 
         // Explicitly expecting the track again re-enables buffering.
-        ingest.expect_track_at("audio", t0 + Duration::from_millis(20));
+        assert!(ingest.expect_track_at("audio", t0 + Duration::from_millis(20)));
         assert!(
             ingest
                 .on_media_object_at(
@@ -1219,8 +1219,8 @@ mod tests {
         );
 
         // Expected track table is capped at max_expected_tracks = 2.
-        ingest.expect_track_at("aux_1", t0 + Duration::from_millis(20));
-        ingest.expect_track_at("aux_2", t0 + Duration::from_millis(20));
+        assert!(ingest.expect_track_at("aux_1", t0 + Duration::from_millis(20)));
+        assert!(!ingest.expect_track_at("aux_2", t0 + Duration::from_millis(20)));
         let limit_err = ingest
             .on_media_object_at(
                 t0 + Duration::from_millis(20),
@@ -1254,9 +1254,9 @@ mod tests {
         ingest
             .on_catalog_object_at(t0 + Duration::from_millis(30), &cat)
             .unwrap();
-        ingest.expect_track_at("aux_a", t0 + Duration::from_millis(30));
-        ingest.expect_track_at("aux_b", t0 + Duration::from_millis(30));
-        ingest.expect_track_at("aux_c", t0 + Duration::from_millis(30));
+        assert!(!ingest.expect_track_at("aux_a", t0 + Duration::from_millis(30)));
+        assert!(!ingest.expect_track_at("aux_b", t0 + Duration::from_millis(30)));
+        assert!(!ingest.expect_track_at("aux_c", t0 + Duration::from_millis(30)));
         let unknown = ingest
             .on_media_object_at(
                 t0 + Duration::from_millis(30),
@@ -1274,6 +1274,156 @@ mod tests {
 
         assert_eq!(ingest.finish(), 1);
         assert_eq!(ingest.next_expiry_deadline(), None);
+    }
+
+    #[test]
+    fn catalog_time_expiry_is_reported_by_expire_pending_and_declared_non_media_is_settled() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let expiry = Duration::from_secs(2);
+        let mut ingest = MoqIngestEngine::with_pending_limits(8, 4096, expiry);
+        let (video, _) = crate::codec_bridge::build_video_msf_track(
+            &make_test_video_config(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let meta = MsfTrack {
+            name: "meta".to_owned(),
+            role: Some(MsfTrackRole::Metadata),
+            ..video.clone()
+        };
+        let pkt = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+        for name in ["aux", "meta"] {
+            ingest
+                .on_media_object_at(
+                    t0,
+                    name,
+                    GroupId(0),
+                    ObjectId(0),
+                    &[LocProperty::Timestamp(0)],
+                    pkt.clone(),
+                )
+                .unwrap();
+        }
+        // Both deadlines are due when the catalog arrives, but the catalog settles
+        // "meta" first: only the undeclared "aux" counts as an expiry.
+        let catalog = MsfCatalogDocument::Snapshot(MsfCatalog {
+            tracks: vec![video, meta],
+            ..Default::default()
+        })
+        .to_json_vec()
+        .unwrap();
+        ingest
+            .on_media_object_at(
+                t0 + expiry,
+                "catalog",
+                GroupId(0),
+                ObjectId(0),
+                &[],
+                Bytes::from(catalog),
+            )
+            .unwrap();
+        // The overdue "aux" object is handed to the owner as an expiry, and the
+        // declared non-media "meta" track no longer holds an expiry window.
+        assert_eq!(ingest.pending_objects(), 0);
+        assert_eq!(ingest.pending_bytes(), 0);
+        assert_eq!(ingest.next_expiry_deadline(), None);
+        assert_eq!(ingest.expire_pending(t0 + expiry), 1);
+        assert_eq!(ingest.expire_pending(t0 + expiry), 0);
+    }
+
+    #[test]
+    fn re_expecting_an_overdue_track_expires_old_objects_before_a_new_window() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let expiry = Duration::from_secs(2);
+        let mut ingest = MoqIngestEngine::with_pending_limits(8, 4096, expiry);
+        assert!(ingest.expect_track_at("audio", t0));
+        ingest
+            .on_media_object_at(
+                t0,
+                "audio",
+                GroupId(0),
+                ObjectId(0),
+                &[LocProperty::Timestamp(0)],
+                Bytes::from_static(&[0x84, 0xff, 0xfe]),
+            )
+            .unwrap();
+        assert!(ingest.expect_track_at("audio", t0 + expiry));
+        assert_eq!(ingest.pending_objects(), 0);
+        assert_eq!(ingest.next_expiry_deadline(), Some(t0 + expiry * 2));
+        assert_eq!(ingest.expire_pending(t0 + expiry), 1);
+    }
+
+    #[test]
+    fn inline_video_cannot_bypass_an_authoritative_catalog_and_deadline_overflow_is_rejected() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut ingest = MoqIngestEngine::new();
+        let (video, _) = crate::codec_bridge::build_video_msf_track(
+            &make_test_video_config(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        ingest
+            .on_catalog_object_at(
+                t0,
+                &MsfCatalogDocument::Snapshot(MsfCatalog {
+                    tracks: vec![video],
+                    ..Default::default()
+                })
+                .to_json_vec()
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(ingest.expect_track_at("rogue_video", t0));
+        let vp8_kf = Bytes::from_static(&[
+            0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x00, 0x05, 0xD0, 0x02, 0x11, 0x22,
+        ]);
+        let out = ingest
+            .on_media_object_at(
+                t0,
+                "rogue_video",
+                GroupId(0),
+                ObjectId(0),
+                &[
+                    LocProperty::Timestamp(0),
+                    LocProperty::CodecString(WebCodecsCodec::Vp8),
+                ],
+                vp8_kf,
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(!ingest.is_declared("rogue_video"));
+        assert_eq!(ingest.pending_objects(), 1);
+
+        // A retention window that cannot be represented never admits an object.
+        let mut unbounded = MoqIngestEngine::with_pending_limits(8, 4096, Duration::MAX);
+        assert!(!unbounded.expect_track_at("audio", t0));
+        let err = unbounded
+            .on_media_object_at(
+                t0,
+                "audio",
+                GroupId(0),
+                ObjectId(0),
+                &[LocProperty::Timestamp(0)],
+                Bytes::from_static(&[0x84, 0xff, 0xfe]),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::errors::MoqAdapterError::PreCatalogLimit
+        ));
+        assert_eq!(unbounded.pending_objects(), 0);
     }
 
     #[test]

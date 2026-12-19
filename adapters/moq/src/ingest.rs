@@ -117,6 +117,9 @@ pub struct MoqIngestEngine {
     max_expected_tracks: usize,
     expected_tracks: HashMap<String, Instant>,
     retired_tracks: VecDeque<String>,
+    /// Objects expired on paths that cannot report to the owner directly
+    /// (catalog application, per-object housekeeping). Drained by `expire_pending`.
+    unreported_expired: usize,
 }
 
 impl Default for MoqIngestEngine {
@@ -151,6 +154,7 @@ impl MoqIngestEngine {
             max_expected_tracks: DEFAULT_MAX_EXPECTED_TRACKS,
             expected_tracks: HashMap::new(),
             retired_tracks: VecDeque::new(),
+            unreported_expired: 0,
         }
     }
 
@@ -195,30 +199,49 @@ impl MoqIngestEngine {
         self.expected_tracks.values().copied().min()
     }
 
+    /// Whether the current catalog (or an inline-configured video track) declares `name`.
+    pub fn is_declared(&self, name: &str) -> bool {
+        self.tracks.contains_key(name)
+    }
+
+    fn note_expired(&mut self, now: Instant) {
+        let expired = self.expire_overdue(now);
+        self.unreported_expired = self.unreported_expired.saturating_add(expired);
+    }
+
     /// Register a track that the peer has announced/published before the catalog
     /// revision declaring it arrives, so early objects stay buffered until expiry.
-    pub fn expect_track_at(&mut self, track_name: &str, now: Instant) {
+    /// Returns `false` when the track cannot be tracked (table full or deadline overflow).
+    #[must_use]
+    pub fn expect_track_at(&mut self, track_name: &str, now: Instant) -> bool {
         if track_name == FullTrackName::CATALOG_TRACK_NAME || self.tracks.contains_key(track_name) {
-            return;
+            return true;
         }
-        if !self.expected_tracks.contains_key(track_name) {
-            if self.expected_tracks.len() >= self.max_expected_tracks {
-                let _ = self.expire_pending(now);
-            }
-            if self.expected_tracks.len() >= self.max_expected_tracks {
-                return;
-            }
+        // An overdue entry for the same name is expired before a fresh window starts.
+        self.note_expired(now);
+        if !self.expected_tracks.contains_key(track_name)
+            && self.expected_tracks.len() >= self.max_expected_tracks
+        {
+            return false;
         }
+        let Some(deadline) = now.checked_add(self.pending_track_expiry) else {
+            return false;
+        };
         self.remove_retired_track(track_name);
-        if let Some(deadline) = now.checked_add(self.pending_track_expiry) {
-            self.expected_tracks
-                .entry(track_name.to_owned())
-                .or_insert(deadline);
-        }
+        self.expected_tracks
+            .entry(track_name.to_owned())
+            .or_insert(deadline);
+        true
     }
 
     /// Drop buffered objects belonging to expected tracks whose retention window expired.
+    /// Also returns objects expired earlier on paths without an owner to report to.
     pub fn expire_pending(&mut self, now: Instant) -> usize {
+        let expired = self.expire_overdue(now);
+        expired.saturating_add(std::mem::take(&mut self.unreported_expired))
+    }
+
+    fn expire_overdue(&mut self, now: Instant) -> usize {
         let expired: Vec<String> = self
             .expected_tracks
             .iter()
@@ -264,6 +287,7 @@ impl MoqIngestEngine {
         self.pending_bytes = 0;
         self.expected_tracks.clear();
         self.retired_tracks.clear();
+        self.unreported_expired = 0;
         dropped
     }
 
@@ -331,6 +355,8 @@ impl MoqIngestEngine {
         candidate.max_expected_tracks = self.max_expected_tracks;
         candidate.last_catalog_location = self.last_catalog_location;
         candidate.expected_tracks = self.expected_tracks.clone();
+        candidate.unreported_expired = self.unreported_expired;
+        let declared: HashSet<String> = snap.tracks.iter().map(|t| t.name.clone()).collect();
         let mut out = Vec::new();
         let mut meta = StreamMetadata::default();
         for (index, track) in snap.tracks.iter().enumerate() {
@@ -489,22 +515,31 @@ impl MoqIngestEngine {
         for name in &removed {
             candidate.expected_tracks.remove(name);
         }
-        for active_name in candidate.tracks.keys() {
-            candidate.expected_tracks.remove(active_name);
+        // Every declared name (including non-media roles) is settled by this catalog.
+        for declared_name in &declared {
+            candidate.expected_tracks.remove(declared_name);
         }
-        let expired: Vec<String> = candidate
+        let overdue: HashSet<String> = candidate
             .expected_tracks
             .iter()
             .filter(|(_, deadline)| **deadline <= now)
             .map(|(name, _)| name.clone())
             .collect();
-        for name in expired {
-            candidate.expected_tracks.remove(&name);
+        for name in &overdue {
+            candidate.expected_tracks.remove(name);
         }
         candidate.catalog = Some(snap);
         let mut dropped = FailureCount::default();
+        let mut non_media = 0usize;
         for item in self.pre_catalog_queue.drain(..) {
-            if candidate.tracks.contains_key(&item.track_name) {
+            if overdue.contains(&item.track_name) {
+                // Reported by the owner through `expire_pending`, not as an unknown track.
+                candidate.unreported_expired = candidate.unreported_expired.saturating_add(1);
+            } else if declared.contains(&item.track_name)
+                && !candidate.tracks.contains_key(&item.track_name)
+            {
+                non_media += 1;
+            } else if candidate.tracks.contains_key(&item.track_name) {
                 match candidate.on_media_object_at(
                     now,
                     &item.track_name,
@@ -548,6 +583,13 @@ impl MoqIngestEngine {
                     dropped = count
                 );
             }
+        }
+        if non_media > 0 {
+            tracing::debug!(
+                operation = "moq.replay_early_object",
+                dropped = non_media,
+                "early objects for declared non-media tracks discarded"
+            );
         }
         *self = candidate;
         Ok(out)
@@ -597,7 +639,7 @@ impl MoqIngestEngine {
             self.last_catalog_location = Some(location);
             return Ok(items);
         }
-        let _ = self.expire_pending(now);
+        self.note_expired(now);
         if payload.is_empty() {
             return Ok(Vec::new());
         }
@@ -609,7 +651,10 @@ impl MoqIngestEngine {
         let can_buffer = (self.catalog.is_none() && !self.is_retired_track(track_name))
             || self.expected_tracks.contains_key(track_name);
         if !self.tracks.contains_key(track_name) && can_buffer {
-            if let Some(codec) = &loc_view.codec_string
+            // Inline-configured video may stand in for a catalog only until the
+            // first authoritative catalog arrives.
+            if self.catalog.is_none()
+                && let Some(codec) = &loc_view.codec_string
                 && codec.is_video()
                 && (loc_view.video_config.is_some()
                     || !matches!(codec, WebCodecsCodec::Avc1 { .. } | WebCodecsCodec::Hvc1(_)))
@@ -637,17 +682,15 @@ impl MoqIngestEngine {
                 {
                     return Err(MoqAdapterError::PreCatalogLimit);
                 }
-                if self.catalog.is_none() {
-                    if !self.expected_tracks.contains_key(track_name)
-                        && self.expected_tracks.len() >= self.max_expected_tracks
-                    {
+                if self.catalog.is_none() && !self.expected_tracks.contains_key(track_name) {
+                    if self.expected_tracks.len() >= self.max_expected_tracks {
                         return Err(MoqAdapterError::PreCatalogLimit);
                     }
-                    if let Some(deadline) = now.checked_add(self.pending_track_expiry) {
-                        self.expected_tracks
-                            .entry(track_name.to_owned())
-                            .or_insert(deadline);
-                    }
+                    // Never buffer an object without a deadline that bounds its lifetime.
+                    let deadline = now
+                        .checked_add(self.pending_track_expiry)
+                        .ok_or(MoqAdapterError::PreCatalogLimit)?;
+                    self.expected_tracks.insert(track_name.to_owned(), deadline);
                 }
                 self.pending_bytes += size;
                 self.pre_catalog_queue.push_back(PendingPreCatalogObject {
@@ -942,7 +985,15 @@ impl MoqIngestEngine {
             self.tracks.insert(track_name.to_owned(), new);
             self.expected_tracks.remove(track_name);
             self.remove_retired_track(track_name);
-            let _ = self.drop_pending_objects_for_track(track_name);
+            // Earlier objects lacked a decoder configuration and cannot precede it.
+            let dropped = self.drop_pending_objects_for_track(track_name);
+            if dropped > 0 {
+                tracing::debug!(
+                    operation = "moq.ingest.promote_track",
+                    dropped,
+                    "undecodable early objects discarded before inline video configuration"
+                );
+            }
         }
         Ok(frames)
     }
