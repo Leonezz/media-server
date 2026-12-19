@@ -117,8 +117,18 @@ fn start_failure(error: &LiveCaptureError) -> Notice {
         LiveCaptureError::StopTimeout => {
             Notice::new(|locale| t!("capture_stop_timeout", locale = locale))
         }
-        LiveCaptureError::UnsupportedWebRtc => {
-            Notice::new(|locale| t!("capture_webrtc", locale = locale))
+        LiveCaptureError::ProtocolRequired => {
+            Notice::new(|locale| t!("capture_protocol_required", locale = locale))
+        }
+        LiveCaptureError::ProtocolSchemeMismatch { protocol } => {
+            let label = protocol.label();
+            Notice::new(move |locale| {
+                t!(
+                    "capture_protocol_mismatch",
+                    locale = locale,
+                    protocol = label
+                )
+            })
         }
     }
 }
@@ -547,8 +557,9 @@ impl EngineStore {
                 AppEffect::StartLiveCapture {
                     task_id,
                     url,
+                    protocol,
                     strip_transport,
-                } => self.start_live_capture(task_id, url, strip_transport, cx),
+                } => self.start_live_capture(task_id, url, protocol, strip_transport, cx),
                 AppEffect::StopLiveCapture { session_id } => {
                     if let Some(handle) = self.live_handles.get(&session_id) {
                         handle.stop();
@@ -662,16 +673,17 @@ impl EngineStore {
         &mut self,
         task_id: TaskId,
         url: String,
+        protocol: Option<LiveProtocol>,
         strip_transport: bool,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        analyzer_runtime::start_capture_with_options(url, strip_transport)
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    analyzer_runtime::start_capture_with_options(url, protocol, strip_transport)
+                })
+                .await;
             let _ = this.update(cx, |store, cx| {
                 match result {
                     Ok((handle, session)) => {

@@ -341,6 +341,7 @@ impl WorkspaceEngine {
             }
             AppCommand::StartLiveCapture {
                 url,
+                protocol,
                 strip_transport,
             } => {
                 let trimmed = url.trim().to_owned();
@@ -360,6 +361,7 @@ impl WorkspaceEngine {
                     effects.push(AppEffect::StartLiveCapture {
                         task_id,
                         url: trimmed,
+                        protocol,
                         strip_transport,
                     });
                 }

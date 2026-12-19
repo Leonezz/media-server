@@ -8,10 +8,11 @@ mod recording;
 pub use client_utils::http::redact_url;
 pub use recording::{open_recording, open_recording_observed};
 
+pub use analyzer_core::LiveProtocol;
 use analyzer_core::{AnalysisSession, InputFormat};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
-    http::{HttpMediaRoute, native::NativeHttp1Backend},
+    http::native::NativeHttp1Backend,
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
         HttpBodyKind, ManifestKind, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
@@ -40,60 +41,87 @@ use crate::{
     errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResult},
 };
 
+/// Result of inspecting a raw URL string for interactive capture forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LiveProtocol {
-    HttpFlv,
-    HttpFmp4,
-    Hls,
-    Dash,
-    Rtmp,
-    Rtsp,
-    Moq,
+pub enum LiveUrlResolution {
+    Ready {
+        protocol: LiveProtocol,
+        http_choices: &'static [LiveProtocol],
+    },
+    NeedsHttpProtocol {
+        choices: &'static [LiveProtocol],
+    },
+    Invalid,
 }
 
-impl LiveProtocol {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::HttpFlv => "HTTP-FLV",
-            Self::HttpFmp4 => "HTTP-fMP4",
-            Self::Hls => "HLS",
-            Self::Dash => "DASH",
-            Self::Rtmp => "RTMP",
-            Self::Rtsp => "RTSP",
-            Self::Moq => "MoQ",
+/// Resolve a live capture protocol strictly from an explicit selection or a
+/// unique non-HTTP URL scheme. Never inspects HTTP paths or extensions.
+pub fn resolve_protocol(
+    raw: &str,
+    explicit: Option<LiveProtocol>,
+) -> LiveCaptureResult<(LiveProtocol, InputFormat)> {
+    resolve_parsed(&Url::parse(raw)?, explicit)
+}
+
+fn resolve_parsed(
+    parsed: &Url,
+    explicit: Option<LiveProtocol>,
+) -> LiveCaptureResult<(LiveProtocol, InputFormat)> {
+    if let Some(protocol) = explicit {
+        if !protocol.accepts_scheme(parsed.scheme()) {
+            return Err(LiveCaptureError::ProtocolSchemeMismatch { protocol });
         }
+        return Ok((protocol, protocol.input_format()));
     }
+    let protocol = match parsed.scheme() {
+        "http" | "https" => return Err(LiveCaptureError::ProtocolRequired),
+        "rtmp" | "rtmps" => LiveProtocol::Rtmp,
+        "rtsp" | "rtsps" => LiveProtocol::Rtsp,
+        "moq" | "moqt" | "quic" | "wt" => LiveProtocol::Moq,
+        _ => return Err(LiveCaptureError::UnsupportedScheme),
+    };
+    Ok((protocol, protocol.input_format()))
+}
 
-    pub const fn supports_strip(self) -> bool {
-        matches!(
-            self,
-            Self::HttpFlv | Self::HttpFmp4 | Self::Hls | Self::Dash
-        )
+/// Classify a user-entered URL for the GUI live bar without adding `url` to
+/// `analyzer-gpui`.
+pub fn resolve_url_for_ui(raw: &str, selected_http: Option<LiveProtocol>) -> LiveUrlResolution {
+    let trimmed = raw.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return LiveUrlResolution::Invalid;
+    };
+    if !parsed.has_host() {
+        return LiveUrlResolution::Invalid;
     }
-
-    pub fn from_url(raw: &str) -> LiveCaptureResult<(Self, InputFormat)> {
-        Self::from_parsed(&Url::parse(raw)?)
-    }
-
-    fn from_parsed(parsed: &Url) -> LiveCaptureResult<(Self, InputFormat)> {
-        match parsed.scheme() {
-            "http" | "https" => match HttpMediaRoute::from_url(parsed) {
-                Some(HttpMediaRoute::MoqWebTransport) => Ok((Self::Moq, InputFormat::Unknown)),
-                Some(HttpMediaRoute::Hls) => Ok((Self::Hls, InputFormat::Mp4)),
-                Some(HttpMediaRoute::Dash) => Ok((Self::Dash, InputFormat::Mp4)),
-                Some(HttpMediaRoute::Cmaf | HttpMediaRoute::Fmp4) => {
-                    Ok((Self::HttpFmp4, InputFormat::Mp4))
-                }
-                Some(HttpMediaRoute::Whip | HttpMediaRoute::Whep) => {
-                    Err(LiveCaptureError::UnsupportedWebRtc)
-                }
-                Some(HttpMediaRoute::Flv) | None => Ok((Self::HttpFlv, InputFormat::Flv)),
-            },
-            "rtmp" | "rtmps" => Ok((Self::Rtmp, InputFormat::Unknown)),
-            "rtsp" | "rtsps" => Ok((Self::Rtsp, InputFormat::Rtsp)),
-            "moq" | "moqt" | "quic" | "wt" => Ok((Self::Moq, InputFormat::Unknown)),
-            _ => Err(LiveCaptureError::UnsupportedScheme),
+    let choices = match parsed.scheme() {
+        "http" => LiveProtocol::HTTP_PROTOCOLS,
+        "https" => LiveProtocol::HTTPS_PROTOCOLS,
+        "rtmp" | "rtmps" => {
+            return LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Rtmp,
+                http_choices: &[],
+            };
         }
+        "rtsp" | "rtsps" => {
+            return LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Rtsp,
+                http_choices: &[],
+            };
+        }
+        "moq" | "moqt" | "quic" | "wt" => {
+            return LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Moq,
+                http_choices: &[],
+            };
+        }
+        _ => return LiveUrlResolution::Invalid,
+    };
+    match selected_http.filter(|p| choices.contains(p)) {
+        Some(protocol) => LiveUrlResolution::Ready {
+            protocol,
+            http_choices: choices,
+        },
+        None => LiveUrlResolution::NeedsHttpProtocol { choices },
     }
 }
 
@@ -154,6 +182,7 @@ pub struct CaptureUsage {
 /// HTTP messages halfway through a chunk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CaptureOptions {
+    pub protocol: Option<LiveProtocol>,
     pub limits: CaptureLimits,
     pub strip_transport: bool,
 }
@@ -597,7 +626,7 @@ impl LiveCaptureHandle {
     ) -> LiveCaptureResult<Arc<Self>> {
         let url = url.into();
         let parsed_url = Url::parse(&url)?;
-        let (protocol, format) = LiveProtocol::from_parsed(&parsed_url)?;
+        let (protocol, format) = resolve_parsed(&parsed_url, options.protocol)?;
         if options.strip_transport && !protocol.supports_strip() {
             return Err(LiveCaptureError::StripTransportUnsupported);
         }
@@ -1197,41 +1226,159 @@ mod tests {
     }
 
     #[test]
-    fn from_url_detects_http_fmp4_hls_dash_and_httpflv() {
-        assert_eq!(
-            LiveProtocol::from_url("http://127.0.0.1:8000/fmp4/v1/live/demo").unwrap(),
-            (LiveProtocol::HttpFmp4, InputFormat::Mp4)
-        );
-        assert_eq!(
-            LiveProtocol::from_url("http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8").unwrap(),
-            (LiveProtocol::Hls, InputFormat::Mp4)
-        );
-        assert_eq!(
-            LiveProtocol::from_url("http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd").unwrap(),
-            (LiveProtocol::Dash, InputFormat::Mp4)
-        );
-        assert_eq!(
-            LiveProtocol::from_url("http://127.0.0.1:8000/live_stream/v1/live/demo.flv").unwrap(),
-            (LiveProtocol::HttpFlv, InputFormat::Flv)
-        );
-        assert_eq!(
-            LiveProtocol::from_url("https://host/live_stream/v1/hls/main.flv").unwrap(),
-            (LiveProtocol::HttpFlv, InputFormat::Flv)
-        );
-        assert_eq!(
-            LiveProtocol::from_url("https://host/dash/init.mp4?token=a.mpd").unwrap(),
-            (LiveProtocol::HttpFmp4, InputFormat::Mp4)
-        );
-        assert!(LiveProtocol::from_url("https://host/webrtc/v1/whep/live/s").is_err());
-        for ext in [".fmp4", ".cmfv", ".cmfa", ".cmf", ".cmfs"] {
+    fn resolve_protocol_requires_explicit_choice_for_http_and_https() {
+        for url in [
+            "http://127.0.0.1:8000/fmp4/v1/live/demo",
+            "http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8",
+            "http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd",
+            "http://127.0.0.1:8000/live_stream/v1/live/demo.flv",
+            "https://host/dash/init.mp4?token=a.mpd",
+            "https://host/webrtc/v1/whep/live/s",
+            "https://127.0.0.1:4443/moq/live/demo",
+        ] {
+            assert!(matches!(
+                resolve_protocol(url, None),
+                Err(LiveCaptureError::ProtocolRequired)
+            ));
+        }
+
+        for (url, expected, format) in [
+            (
+                "rtmp://127.0.0.1:1935/live/demo",
+                LiveProtocol::Rtmp,
+                InputFormat::Unknown,
+            ),
+            (
+                "rtmps://127.0.0.1:1936/live/demo",
+                LiveProtocol::Rtmp,
+                InputFormat::Unknown,
+            ),
+            (
+                "rtsp://127.0.0.1:8554/live/demo",
+                LiveProtocol::Rtsp,
+                InputFormat::Rtsp,
+            ),
+            (
+                "rtsps://127.0.0.1:8555/live/demo",
+                LiveProtocol::Rtsp,
+                InputFormat::Rtsp,
+            ),
+            (
+                "moq://127.0.0.1:4443/live/demo",
+                LiveProtocol::Moq,
+                InputFormat::Unknown,
+            ),
+            (
+                "moqt://127.0.0.1:4443/live/demo",
+                LiveProtocol::Moq,
+                InputFormat::Unknown,
+            ),
+            (
+                "quic://127.0.0.1:4443/live/demo",
+                LiveProtocol::Moq,
+                InputFormat::Unknown,
+            ),
+            (
+                "wt://127.0.0.1:4443/live/demo",
+                LiveProtocol::Moq,
+                InputFormat::Unknown,
+            ),
+        ] {
+            assert_eq!(resolve_protocol(url, None).unwrap(), (expected, format));
+        }
+
+        for (url, explicit, format) in [
+            (
+                "http://127.0.0.1:8000/opaque/path",
+                LiveProtocol::HttpFlv,
+                InputFormat::Flv,
+            ),
+            (
+                "http://127.0.0.1:8000/live/demo.flv",
+                LiveProtocol::HttpFmp4,
+                InputFormat::Mp4,
+            ),
+            (
+                "https://127.0.0.1:8443/cmaf/live/index.mpd",
+                LiveProtocol::Hls,
+                InputFormat::Mp4,
+            ),
+            (
+                "https://127.0.0.1:8443/hls/live/index.m3u8",
+                LiveProtocol::Dash,
+                InputFormat::Mp4,
+            ),
+            (
+                "https://127.0.0.1:4443/custom",
+                LiveProtocol::Moq,
+                InputFormat::Unknown,
+            ),
+        ] {
             assert_eq!(
-                LiveProtocol::from_url(&format!("http://127.0.0.1:8000/live/demo{ext}")).unwrap(),
-                (LiveProtocol::HttpFmp4, InputFormat::Mp4)
+                resolve_protocol(url, Some(explicit)).unwrap(),
+                (explicit, format)
             );
         }
+
+        for (url, explicit) in [
+            ("http://127.0.0.1:4443/moq/live/demo", LiveProtocol::Moq),
+            ("http://127.0.0.1:1935/live/demo", LiveProtocol::Rtmp),
+            ("rtmp://127.0.0.1:1935/live/demo", LiveProtocol::HttpFlv),
+            ("rtsp://127.0.0.1:8554/live/demo", LiveProtocol::Hls),
+            ("moqt://127.0.0.1:4443/live/demo", LiveProtocol::Dash),
+        ] {
+            assert!(matches!(
+                resolve_protocol(url, Some(explicit)),
+                Err(LiveCaptureError::ProtocolSchemeMismatch { protocol }) if protocol == explicit
+            ));
+        }
+
         assert_eq!(
-            LiveProtocol::from_url("https://127.0.0.1:4443/moq/live/demo").unwrap(),
-            (LiveProtocol::Moq, InputFormat::Unknown)
+            resolve_url_for_ui("http://example.org/live.flv", None),
+            LiveUrlResolution::NeedsHttpProtocol {
+                choices: LiveProtocol::HTTP_PROTOCOLS
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("http://example.org/live.flv", Some(LiveProtocol::Moq)),
+            LiveUrlResolution::NeedsHttpProtocol {
+                choices: LiveProtocol::HTTP_PROTOCOLS
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("http://example.org/live.flv", Some(LiveProtocol::HttpFlv)),
+            LiveUrlResolution::Ready {
+                protocol: LiveProtocol::HttpFlv,
+                http_choices: LiveProtocol::HTTP_PROTOCOLS
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("https://example.org/moq/live/cam", None),
+            LiveUrlResolution::NeedsHttpProtocol {
+                choices: LiveProtocol::HTTPS_PROTOCOLS
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("https://example.org/moq/live/cam", Some(LiveProtocol::Moq)),
+            LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Moq,
+                http_choices: LiveProtocol::HTTPS_PROTOCOLS
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("rtsp://viewer:secret@[::1]:8554/live", None),
+            LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Rtsp,
+                http_choices: &[]
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("rtsp:///no-host", None),
+            LiveUrlResolution::Invalid
+        );
+        assert_eq!(
+            resolve_url_for_ui("ftp://example.org/live", None),
+            LiveUrlResolution::Invalid
         );
     }
 

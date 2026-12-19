@@ -1,17 +1,20 @@
 use std::borrow::Cow;
 
 use analyzer_app::{AppCommand, LiveState, SessionId, TransportView};
-use analyzer_live::{CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, redact_url};
+use analyzer_live::{
+    CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, LiveUrlResolution, resolve_url_for_ui,
+};
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div,
-    prelude::FluentBuilder, px,
+    Anchor, App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, Window,
+    assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::ButtonVariants as _,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
 };
 use rust_i18n::t;
@@ -22,21 +25,19 @@ use crate::{
     stores::AppServices,
 };
 
-// As the user types, a partial username can parse as the hostname until the
-// "@" arrives. Only show the protocol while editing, even for a valid URL.
-fn stream_protocol(raw: &str) -> Option<LiveProtocol> {
+fn connect_command(
+    raw: &str,
+    selected_http: Option<LiveProtocol>,
+    strip_transport: bool,
+) -> Option<AppCommand> {
     let trimmed = raw.trim();
-    if redact_url(trimmed) == "[invalid stream URL]" {
+    let LiveUrlResolution::Ready { protocol, .. } = resolve_url_for_ui(trimmed, selected_http)
+    else {
         return None;
-    }
-    let (protocol, _) = LiveProtocol::from_url(trimmed).ok()?;
-    Some(protocol)
-}
-
-fn connect_command(raw: &str, strip_transport: bool) -> Option<AppCommand> {
-    let protocol = stream_protocol(raw)?;
+    };
     Some(AppCommand::StartLiveCapture {
-        url: raw.trim().to_owned(),
+        url: trimmed.to_owned(),
+        protocol: Some(protocol),
         strip_transport: strip_transport && protocol.supports_strip(),
     })
 }
@@ -213,6 +214,7 @@ enum Control {
 pub struct LiveBar {
     services: AppServices,
     url_input: Entity<InputState>,
+    http_protocol: Option<LiveProtocol>,
     strip_transport: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -232,6 +234,7 @@ impl LiveBar {
             let pending = engine.live_start_pending();
             let open = engine.live_bar_open;
             if (was_open && !open) || (was_pending && !pending) {
+                this.http_protocol = None;
                 this.strip_transport = false;
                 this.url_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
@@ -255,6 +258,7 @@ impl LiveBar {
         Self {
             services,
             url_input,
+            http_protocol: None,
             strip_transport: false,
             _subscriptions: vec![sub_store, sub_input, language],
         }
@@ -274,8 +278,11 @@ impl LiveBar {
         if self.services.engine.read(cx).engine.live_start_pending() {
             return;
         }
-        let Some(command) = connect_command(&self.url_input.read(cx).value(), self.strip_transport)
-        else {
+        let Some(command) = connect_command(
+            &self.url_input.read(cx).value(),
+            self.http_protocol,
+            self.strip_transport,
+        ) else {
             return;
         };
         self.url_input
@@ -306,8 +313,10 @@ impl LiveBar {
             }
             InputEvent::Change => {
                 if self.strip_transport
-                    && !stream_protocol(&self.url_input.read(cx).value())
-                        .is_some_and(LiveProtocol::supports_strip)
+                    && !matches!(
+                        resolve_url_for_ui(&self.url_input.read(cx).value(), self.http_protocol),
+                        LiveUrlResolution::Ready { protocol, .. } if protocol.supports_strip()
+                    )
                 {
                     self.strip_transport = false;
                 }
@@ -348,14 +357,34 @@ impl LiveBar {
 
     fn editor(&self, pending: bool, cx: &Context<Self>) -> impl IntoElement {
         let url = self.url_input.read(cx).value();
-        let protocol = stream_protocol(&url);
-        let enabled = protocol.is_some() && !pending;
-        let invalid = !url.trim().is_empty() && protocol.is_none();
-        let http = protocol.is_some_and(LiveProtocol::supports_strip);
-        let warning = if self.strip_transport && http {
+        let trimmed = url.trim();
+        let resolution =
+            (!trimmed.is_empty()).then(|| resolve_url_for_ui(trimmed, self.http_protocol));
+        let resolved_protocol = match resolution {
+            Some(LiveUrlResolution::Ready { protocol, .. }) => Some(protocol),
+            _ => None,
+        };
+        let needs_protocol = matches!(
+            resolution,
+            Some(LiveUrlResolution::NeedsHttpProtocol { .. })
+        );
+        let invalid = matches!(resolution, Some(LiveUrlResolution::Invalid));
+        let strip_supported = resolved_protocol.is_some_and(LiveProtocol::supports_strip);
+        let http_choices = match resolution {
+            Some(LiveUrlResolution::NeedsHttpProtocol { choices }) => Some(choices),
+            Some(LiveUrlResolution::Ready { http_choices, .. }) if !http_choices.is_empty() => {
+                Some(http_choices)
+            }
+            None => Some(LiveProtocol::HTTPS_PROTOCOLS),
+            _ => None,
+        };
+        let enabled = resolved_protocol.is_some() && !pending;
+        let warning = if self.strip_transport && strip_supported {
             t!("live_strip_help")
-        } else if http {
+        } else if strip_supported {
             t!("live_keep_help")
+        } else if needs_protocol {
+            t!("live_protocol_required")
         } else if invalid {
             t!("live_invalid")
         } else {
@@ -372,6 +401,48 @@ impl LiveBar {
                 this.strip_transport = *checked;
                 cx.notify();
             }));
+        let protocol_control = if let Some(choices) = http_choices {
+            let selected = self.http_protocol.filter(|p| choices.contains(p));
+            let label = selected
+                .map(LiveProtocol::label)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| t!("live_protocol_select"));
+            let btn = action("live-protocol-btn")
+                .outline()
+                .dropdown_caret(true)
+                .label(label)
+                .tooltip(t!("live_protocol_hint"))
+                .disabled(pending);
+            if pending {
+                Some(btn.into_any_element())
+            } else {
+                let owner = cx.weak_entity();
+                Some(
+                    btn.dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                        for &choice in choices {
+                            let owner = owner.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(choice.label())
+                                    .checked(selected == Some(choice))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.http_protocol = Some(choice);
+                                            if !choice.supports_strip() {
+                                                this.strip_transport = false;
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element(),
+                )
+            }
+        } else {
+            resolved_protocol.map(|p| StatusBadge::new(p.label()).config().into_any_element())
+        };
         let header = Self::row()
             .child(
                 div()
@@ -388,9 +459,7 @@ impl LiveBar {
                         .readonly(pending),
                 ),
             )
-            .when_some(protocol, |el, p| {
-                el.child(StatusBadge::new(p.label()).config())
-            })
+            .when_some(protocol_control, |el, control| el.child(control))
             .child(
                 primary("live-connect-btn")
                     .label(if pending {
@@ -426,17 +495,24 @@ impl LiveBar {
             .flex_col()
             .child(header)
             .child(
-                Self::row().when(http, |el| el.child(strip)).child(
-                    readout("capture-retention", warning.clone())
-                        .flex_1()
-                        .min_w(px(122.))
-                        .text_color(if invalid || self.strip_transport {
-                            colors::warning()
-                        } else {
-                            colors::text_secondary()
-                        })
-                        .child(warning),
-                ),
+                Self::row()
+                    .when(strip_supported, |el| el.child(strip))
+                    .child(
+                        readout("capture-retention", warning.clone())
+                            .flex_1()
+                            .min_w(px(122.))
+                            .text_color(
+                                if invalid
+                                    || needs_protocol
+                                    || (self.strip_transport && strip_supported)
+                                {
+                                    colors::warning()
+                                } else {
+                                    colors::text_secondary()
+                                },
+                            )
+                            .child(warning),
+                    ),
             )
     }
 
@@ -662,30 +738,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_capture_is_opt_in_for_http_media_protocols() {
-        for scheme in [
-            "http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "moq", "moqt",
+    fn strip_capture_requires_explicit_http_protocol_selection() {
+        for (scheme, expected) in [
+            ("rtmp", LiveProtocol::Rtmp),
+            ("rtmps", LiveProtocol::Rtmp),
+            ("rtsp", LiveProtocol::Rtsp),
+            ("rtsps", LiveProtocol::Rtsp),
+            ("moq", LiveProtocol::Moq),
+            ("moqt", LiveProtocol::Moq),
         ] {
             let url = format!("{scheme}://example.org/live?name=test");
             for checked in [false, true] {
                 assert_eq!(
-                    connect_command(&format!("  {url}  "), checked),
+                    connect_command(&format!("  {url}  "), None, checked),
                     Some(AppCommand::StartLiveCapture {
                         url: url.clone(),
-                        strip_transport: checked && matches!(scheme, "http" | "https"),
+                        protocol: Some(expected),
+                        strip_transport: false,
                     })
                 );
             }
         }
-        assert_eq!(connect_command("invalid", true), None);
+        assert_eq!(
+            connect_command("invalid", Some(LiveProtocol::HttpFlv), true),
+            None
+        );
 
-        for (url, expected) in [
+        for url in [
+            "http://example.org/fmp4/v1/live/cam.mp4",
+            "https://example.org/live/cam.fmp4?token=secret",
+            "http://example.org/hls/v1/live/cam/master.m3u8?token=secret",
+            "http://example.org/dash/v1/live/cam/manifest.mpd?token=secret",
+            "https://example.org:4443/moq/live/cam",
+        ] {
+            assert_eq!(connect_command(url, None, true), None, "{url}");
+        }
+
+        // Plain http:// rejects MoQ; https:// accepts MoQ with strip_transport disabled.
+        assert_eq!(
+            connect_command(
+                "http://example.org:4443/moq/live/cam",
+                Some(LiveProtocol::Moq),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            connect_command(
+                "https://example.org:4443/moq/live/cam",
+                Some(LiveProtocol::Moq),
+                true
+            ),
+            Some(AppCommand::StartLiveCapture {
+                url: "https://example.org:4443/moq/live/cam".to_owned(),
+                protocol: Some(LiveProtocol::Moq),
+                strip_transport: false,
+            })
+        );
+
+        for (url, chosen) in [
             (
                 "http://example.org/fmp4/v1/live/cam.mp4",
-                LiveProtocol::HttpFmp4,
+                LiveProtocol::HttpFlv,
             ),
             (
-                "https://example.org/live/cam.fmp4?token=secret",
+                "https://example.org/live/cam.flv?token=secret",
                 LiveProtocol::HttpFmp4,
             ),
             (
@@ -696,14 +813,13 @@ mod tests {
                 "http://example.org/dash/v1/live/cam/manifest.mpd?token=secret",
                 LiveProtocol::Dash,
             ),
-            ("https://example.org:4443/moq/live/cam", LiveProtocol::Moq),
         ] {
-            assert_eq!(stream_protocol(url), Some(expected));
             assert_eq!(
-                connect_command(url, true),
+                connect_command(url, Some(chosen), true),
                 Some(AppCommand::StartLiveCapture {
                     url: url.to_owned(),
-                    strip_transport: expected != LiveProtocol::Moq,
+                    protocol: Some(chosen),
+                    strip_transport: true,
                 })
             );
         }
@@ -727,10 +843,25 @@ mod tests {
     #[test]
     fn preview_and_failure_feedback_do_not_echo_stream_secrets() {
         let url = "rtsp://viewer:password@[::1]:8554/camera/private?token=secret#key";
-        assert_eq!(stream_protocol(url), Some(LiveProtocol::Rtsp));
-        assert_eq!(stream_protocol("rtsp://viewer"), Some(LiveProtocol::Rtsp));
+        assert_eq!(
+            resolve_url_for_ui(url, None),
+            LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Rtsp,
+                http_choices: &[]
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("rtsp://viewer", None),
+            LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Rtsp,
+                http_choices: &[]
+            }
+        );
         for invalid in ["", "not a URL", "ftp://example.org/private", "rtsp:///path"] {
-            assert!(stream_protocol(invalid).is_none());
+            assert_eq!(
+                resolve_url_for_ui(invalid, None),
+                LiveUrlResolution::Invalid
+            );
         }
         assert!(failure_reason(&CaptureIssue::MissingInit).contains("moov"));
         assert!(failure_reason(&CaptureIssue::MissingFragment).contains("moof"));

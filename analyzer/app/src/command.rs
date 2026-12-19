@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::{AnalysisView, TimelineItemCategory, ViewTarget};
 use analyzer_core::{
-    EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId, TrackId, TransportId,
+    EntityAnchor, FrameId, InspectTarget, LiveProtocol, PacketId, SignalingId, TrackId, TransportId,
 };
 use wire_codec::{BitPos, NodeId};
 
@@ -29,6 +29,7 @@ pub enum AppCommand {
     ToggleLiveBar,
     StartLiveCapture {
         url: String,
+        protocol: Option<LiveProtocol>,
         strip_transport: bool,
     },
     SetStripTransport(bool),
@@ -189,6 +190,7 @@ pub enum AppEffect {
     StartLiveCapture {
         task_id: TaskId,
         url: String,
+        protocol: Option<LiveProtocol>,
         strip_transport: bool,
     },
     StopLiveCapture {
