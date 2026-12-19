@@ -210,7 +210,9 @@ pub fn open_recording_observed(
         _ => return AnalysisSession::open_observed(path, observer),
     };
     observer.checkpoint(IndexPhase::Opening)?;
-    let selected = fs::canonicalize(path)?;
+    let selected = fs::canonicalize(path).ctx(AnalyzerError::RecordingIo, |error| {
+        frame!("recording.locate_manifest").with_reason(error.diagnostic())
+    })?;
     let root = selected
         .parent()
         .ok_or_else(|| invalid("expected a manifest file"))?

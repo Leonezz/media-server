@@ -7,7 +7,7 @@ use std::{fmt::Write, io::Write as _};
 
 use serde::Serialize;
 use tokio_util::bytes::Bytes;
-use yams_diagnostics::{ResultExt, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     SessionOrigin,
@@ -68,7 +68,9 @@ pub fn write_sample(
         |output| {
             let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
             written = emit(session, &plan, &mut buffered)?;
-            buffered.flush()?;
+            buffered.flush().ctx(AnalyzerError::ExportIo, |error| {
+                frame!("export.flush", bytes = written).with_reason(error.diagnostic())
+            })?;
             Ok(())
         },
     )?;
@@ -225,7 +227,13 @@ pub fn write_export(
     data: &[u8],
     inputs: &[std::path::PathBuf],
 ) -> AnalyzerResult<()> {
-    write_atomic(path, inputs, |output| Ok(output.write_all(data)?))
+    write_atomic(path, inputs, |output| {
+        output
+            .write_all(data)
+            .ctx(AnalyzerError::ExportIo, |error| {
+                frame!("export.write", bytes = data.len()).with_reason(error.diagnostic())
+            })
+    })
 }
 
 fn write_atomic<'a>(
@@ -233,16 +241,14 @@ fn write_atomic<'a>(
     inputs: impl IntoIterator<Item = &'a std::path::PathBuf>,
     write: impl FnOnce(&mut std::fs::File) -> AnalyzerResult<()>,
 ) -> AnalyzerResult<()> {
-    use std::io;
-
-    if path.try_exists()? {
+    let check =
+        |error: &std::io::Error| frame!("export.check_destination").with_reason(error.diagnostic());
+    if path.try_exists().ctx(AnalyzerError::ExportIo, check)? {
         for input in inputs {
-            if input.try_exists()? && same_file::is_same_file(path, input)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Choose a destination other than an open recording",
-                )
-                .into());
+            if input.try_exists().ctx(AnalyzerError::ExportIo, check)?
+                && same_file::is_same_file(path, input).ctx(AnalyzerError::ExportIo, check)?
+            {
+                return Err(AnalyzerError::ProtectedRecording);
             }
         }
     }
@@ -250,8 +256,16 @@ fn write_atomic<'a>(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let mut output = tempfile::NamedTempFile::new_in(dir)?;
+    let mut output = tempfile::NamedTempFile::new_in(dir)
+        .ctx(AnalyzerError::ExportIo, |error| {
+            frame!("export.create").with_reason(error.diagnostic())
+        })?;
     write(output.as_file_mut())?;
-    output.persist(path).map_err(|err| err.error)?;
+    output
+        .persist(path)
+        .map_err(|err| err.error)
+        .ctx(AnalyzerError::ExportIo, |error| {
+            frame!("export.persist").with_reason(error.diagnostic())
+        })?;
     Ok(())
 }

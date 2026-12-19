@@ -31,7 +31,7 @@ use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use gpui_kit::component::WindowExt as _;
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
-use yams_diagnostics::{Diagnostic, log_failure};
+use yams_diagnostics::{Diagnostic, log_failure, reason};
 
 use super::viewport::BlockOverlay;
 
@@ -433,11 +433,34 @@ impl EngineStore {
                         prompt: Some("Open Media Stream or Capture".into()),
                     });
                     cx.spawn(async move |this, cx| {
-                        if let Ok(Ok(Some(paths))) = rx.await {
-                            let _ = this.update(cx, |store, cx| {
-                                store.dispatch(AppCommand::OpenPaths(paths), None, cx);
-                            });
-                        }
+                        let result = rx.await;
+                        let _ = this.update(cx, |store, cx| {
+                            match result {
+                                Ok(Ok(Some(paths))) => {
+                                    return store.dispatch(AppCommand::OpenPaths(paths), None, cx);
+                                }
+                                Ok(Ok(None)) => return,
+                                Ok(Err(error)) => {
+                                    log_failure!(
+                                        WARN,
+                                        "analyzer.open_dialog",
+                                        error.as_ref(),
+                                        reason!("dialog.open"),
+                                        "Could not show the file chooser"
+                                    );
+                                    store.engine.set_status("无法打开文件选择对话框", true);
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        operation = "analyzer.open_dialog",
+                                        code = "dialog.closed",
+                                        "File chooser closed without a result"
+                                    );
+                                    store.engine.set_status("文件选择对话框未返回结果", true);
+                                }
+                            }
+                            cx.notify();
+                        });
                     })
                     .detach();
                 }

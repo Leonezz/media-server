@@ -15,17 +15,27 @@ use std::{
 
 use analyzer_app::{LiveSnapshotBase, PreparedSession};
 use analyzer_core::{
-    AnalysisSession, AnalyzerResult, ExportRange, export_doctor_json, export_doctor_markdown,
+    AnalysisSession, AnalyzerError, AnalyzerResult, ExportRange, export_doctor_json,
+    export_doctor_markdown,
 };
 use analyzer_decode::{AudioContext, DecodedAudioChunk, build_decodable_demo_flv_bytes};
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveCaptureResult};
 
 pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
 
+/// Identifies the selection without sending paths into diagnostic output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTarget {
+    /// Zero-based index into the original selection, as in FileProgress.
+    File(usize),
+    Mp4Pair,
+    Example,
+}
+
 #[derive(Default)]
 pub struct FileBatch {
     pub sessions: Vec<OpenedSession>,
-    pub errors: Vec<String>,
+    pub errors: Vec<(OpenTarget, AnalyzerError)>,
 }
 
 /// Only the explicit example action constructs synthetic transport and media.
@@ -37,7 +47,7 @@ pub fn open_example() -> FileBatch {
             None,
             PreparedSession::new(demo),
         )),
-        Err(error) => batch.errors.push(error.to_string()),
+        Err(error) => batch.errors.push((OpenTarget::Example, error)),
     }
     batch
 }
@@ -239,9 +249,24 @@ mod tests {
         let protected = engine.protected_recordings();
         assert_eq!(protected, std::slice::from_ref(&input));
         for dest in [&input, &alias] {
-            assert!(Export::Report.write(&session, dest, &protected).is_err());
+            assert!(matches!(
+                Export::Report.write(&session, dest, &protected),
+                Err(AnalyzerError::ProtectedRecording)
+            ));
             assert_eq!(std::fs::read(dest).unwrap(), bytes);
         }
+        let private = dir.path().join("PRIVATE").join("doctor.json");
+        let error = Export::Report
+            .write(&session, &private, &protected)
+            .unwrap_err();
+        assert!(matches!(error, AnalyzerError::ExportIo(_)));
+        let report = error.public_message();
+        assert!(
+            report.contains("export.create") && report.contains("io.not_found"),
+            "{report}"
+        );
+        assert!(!report.contains("PRIVATE"));
+        assert!(!private.exists());
         let output = dir.path().join("doctor.json");
         Export::Report.write(&session, &output, &[input]).unwrap();
         assert_eq!(
@@ -260,10 +285,26 @@ mod tests {
         let failed = open(vec![dir.path().join("missing.flv")]);
         assert!(failed.sessions.is_empty());
         assert_eq!(failed.errors.len(), 1);
+        assert_eq!(failed.errors[0].0, OpenTarget::File(0));
+        let error = &failed.errors[0].1;
+        assert!(matches!(error, AnalyzerError::RecordingIo(_)));
+        assert_eq!(
+            yams_diagnostics::find_source::<std::io::Error>(error)
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(error.public_message().contains("recording.open"));
+        assert!(!error.public_message().contains("missing.flv"));
         let batch = open(vec![dir.path().join("missing.flv"), path.clone()]);
         assert_eq!(batch.sessions.len(), 1);
         assert_eq!(batch.sessions[0].1.as_ref(), Some(&path));
         assert_eq!(batch.errors.len(), 1);
+        assert_eq!(batch.errors[0].0, OpenTarget::File(0));
+        let other = open(vec![path, dir.path().join("missing.flv")]);
+        assert_eq!(other.sessions.len(), 1);
+        assert_eq!(other.errors.len(), 1);
+        assert_eq!(other.errors[0].0, OpenTarget::File(1));
         let example = open_example();
         assert_eq!(example.sessions.len(), 1);
         assert!(example.errors.is_empty());

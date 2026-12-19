@@ -13,6 +13,15 @@ pub enum AnalyzerError {
     Io(#[from] io::Error),
 
     #[context]
+    #[error("failed to read recording")]
+    RecordingIo,
+    #[context]
+    #[error("failed to save export")]
+    ExportIo,
+    #[error("Choose a destination other than an open recording")]
+    ProtectedRecording,
+
+    #[context]
     #[error("could not start the recording reader")]
     RecordingRuntime,
 
@@ -119,6 +128,9 @@ impl Diagnostic for AnalyzerError {
             Self::SampleCodecMismatch { track_id, init } => {
                 reason!("mp4.sample_codec", track_id = *track_id, init = *init)
             }
+            Self::RecordingIo(source) => source.diagnostic_or("recording.io"),
+            Self::ExportIo(source) => source.diagnostic_or("export.io"),
+            Self::ProtectedRecording => reason!("export.protected_recording"),
             Self::RecordingRuntime(_) => reason!("analyzer.runtime"),
             Self::LocalHls(source) | Self::LocalDash(source) => {
                 source.diagnostic_or("analyzer.recording")

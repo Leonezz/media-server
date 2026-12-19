@@ -18,4 +18,5 @@ image.workspace = true
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+yams-diagnostics.workspace = true
 tempfile.workspace = true

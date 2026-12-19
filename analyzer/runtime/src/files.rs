@@ -11,7 +11,7 @@ use std::{
 use analyzer_app::{PreparedSession, TimeTarget};
 use analyzer_core::{AnalysisSession, AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase};
 
-use crate::{FileBatch, OpenedSession};
+use crate::{FileBatch, OpenTarget, OpenedSession};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileProgress {
@@ -70,6 +70,7 @@ impl FileRequest {
 
     pub fn run(&self, paths: Vec<PathBuf>) -> FileBatch {
         let mut result = FileBatch::default();
+        let mut pair_error = None;
         if let [first, second] = paths.as_slice() {
             let mut observer = Reader {
                 job: self,
@@ -81,17 +82,20 @@ impl FileRequest {
             };
             // Non-pairs and individually damaged files go through ordinary
             // opening so a failure never hides a healthy second selection.
-            if let Ok(Some((path, session))) =
-                AnalysisSession::try_open_mp4_pair(first, second, &mut observer)
-            {
-                if !self.cancelled() {
-                    result.sessions.push((
-                        session.name.clone(),
-                        Some(path.to_owned()),
-                        PreparedSession::new(session),
-                    ));
+            match AnalysisSession::try_open_mp4_pair(first, second, &mut observer) {
+                Ok(Some((path, session))) => {
+                    if !self.cancelled() {
+                        result.sessions.push((
+                            session.name.clone(),
+                            Some(path.to_owned()),
+                            PreparedSession::new(session),
+                        ));
+                    }
+                    return result;
                 }
-                return result;
+                Ok(None) => {}
+                Err(AnalyzerError::Cancelled) => return result,
+                Err(error) => pair_error = Some(error),
             }
         }
         let single = paths.len() == 1;
@@ -120,8 +124,15 @@ impl FileRequest {
                     result.sessions.push((name, Some(path), prepared));
                 }
                 Err(AnalyzerError::Cancelled) => break,
-                Err(error) => result.errors.push(format!("{} · {error}", path.display())),
+                Err(error) => result.errors.push((OpenTarget::File(file), error)),
             }
+        }
+        // An individually unreadable file already explains the failed probe.
+        // Keep a real pairing failure when the files both opened separately.
+        if result.sessions.len() == 2
+            && let Some(error) = pair_error
+        {
+            result.errors.push((OpenTarget::Mp4Pair, error));
         }
         result
     }
