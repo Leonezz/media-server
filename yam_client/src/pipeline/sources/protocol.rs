@@ -376,8 +376,7 @@ pub fn spawn_protocol_pull_source(
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
                 let discovered = tokio::select! {
                     _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
-                    result = tokio::time::timeout(cfg.global.connect_timeout, discover_moq_hashes(&cfg.global)) =>
-                        result.map_err(|_| ClientError::Timeout("discovering MoQ certificate"))??,
+                    result = discover_moq_hashes(&cfg.global) => result?,
                 };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
                 let subscription_filter = match cfg.moq_fetch {

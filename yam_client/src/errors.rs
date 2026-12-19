@@ -130,6 +130,18 @@ pub enum ClientError {
     #[context]
     #[error("invalid --ca-cert")]
     Certificate,
+    #[context]
+    #[error("invalid discovery URL")]
+    DiscoveryUrl,
+    #[context]
+    #[error("server discovery request failed")]
+    DiscoveryRequest,
+    #[context]
+    #[error("could not read server discovery body")]
+    DiscoveryBody,
+    #[context]
+    #[error("server discovery deadline exceeded")]
+    DiscoveryTimeout,
     #[error("server discovery returned HTTP {status}")]
     DiscoveryStatus { status: u16 },
     #[context]
@@ -270,6 +282,8 @@ impl ClientError {
             Self::Mp4Input(_) => reason!("mp4.input"),
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
+            Self::DiscoveryUrl(_) => reason!("client.invalid_url"),
+            Self::DiscoveryTimeout(_) => reason!("client.timeout"),
             Self::DiscoveryJson(_) => reason!("client.invalid_json"),
             Self::ReportJson(_) => reason!("client.report_json"),
             Self::SinkClosed => reason!("client.sink_closed"),

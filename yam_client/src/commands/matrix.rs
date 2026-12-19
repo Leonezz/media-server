@@ -1034,7 +1034,9 @@ impl StreamCheck {
                 let request = http_get_json(url.as_str(), &cfg);
                 let response = tokio::time::timeout_at(deadline, request)
                     .await
-                    .map_err(|_| ClientError::Timeout("checking stream state"))?;
+                    .ctx(ClientError::DiscoveryTimeout, |_| {
+                        frame!("matrix.request_timeout")
+                    })?;
                 // A valid pending snapshot supersedes a transient request error.
                 failure = match self.satisfied(response) {
                     Ok(true) => return Ok(()),
