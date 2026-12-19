@@ -242,7 +242,7 @@ mod tests {
         let make = || {
             observe_response(
                 Response::new(Body::from("hello")),
-                PendingRequest::new(Protocol::Hls, Some(stats.clone())),
+                PendingRequest::new(Protocol::Hls, Some(stats.clone()), None),
                 Instant::now(),
                 None,
             )
@@ -291,7 +291,7 @@ mod tests {
                 Err(io::Error::from(kind)),
             ]);
             let response = Response::new(Body::from_stream(frames));
-            let pending = PendingRequest::new(Protocol::Dash, Some(stats.clone()));
+            let pending = PendingRequest::new(Protocol::Dash, Some(stats.clone()), Some("segment"));
             pending.window().unwrap().bind(&window, Arc::default());
             let response = observe_response(response, pending, Instant::now(), None);
             assert!(to_bytes(response.into_body(), 1024).await.is_err());

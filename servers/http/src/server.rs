@@ -543,10 +543,12 @@ async fn media_response(
         "http.route" = %route,
         "http.status_code" = tracing::field::Empty,
     );
+    let dash_asset = (protocol == Some(Protocol::Dash))
+        .then(|| Protocol::dash_asset_from_route(req.uri().path()));
     let pending = protocol
         .filter(|_| !preflight && ctx.observability.is_active())
         .map(|p| {
-            let request = PendingRequest::new(p, delivery.for_protocol(p));
+            let request = PendingRequest::new(p, delivery.for_protocol(p), dash_asset);
             if let Some(window) = request.window() {
                 req.extensions_mut().insert(window);
             }

@@ -47,6 +47,7 @@ const errors = [];
 const servedInstances = new Set();
 // Frequent MPD refreshes must not evict the last actual segment transfers.
 const transfers = { manifests: [], media: [] };
+const dashStatuses = [];
 function observeMedia(page, base) {
   const pending = new WeakMap();
   page.on('request', request => {
@@ -69,6 +70,9 @@ function observeMedia(page, base) {
     if (!sample) return;
     sample.status = response.status();
     sample.state = 'headers';
+    if (sample.protocol === 'dash') {
+      dashStatuses.push({ asset: sample.asset, status: sample.status });
+    }
     // Keep the instance for the ownership assertion only, never in the report.
     const instance = /\/instances\/([^/]+)\//.exec(new URL(response.url()).pathname)?.[1];
     if (instance && sample.status === 200) servedInstances.add(`${sample.protocol}/${instance}`);
@@ -189,6 +193,15 @@ try {
     assert.ok(window.delivery[key].body_bytes > 0);
     assert.ok(servedInstances.has(`${key}/${window.instance_id}`), `${key} served the active window`);
   }
+  for (const asset of ['manifest', 'init', 'segment']) {
+    assert.ok(dashStatuses.some(s => s.asset === asset && s.status === 200), `expected DASH 200 for ${asset}`);
+  }
+  assert.deepEqual(dashStatuses.filter(s => s.status === 404), [], 'steady live playback must not emit DASH 404s');
+  const staleId = 'stale_instance_0';
+  assert.notEqual(staleId, window.instance_id);
+  const staleRes = await fetch(`${base}/dash/v1/live/browser/instances/${staleId}/seg_0.m4s`);
+  assert.equal(staleRes.status, 404, 'stale DASH instance_id segment must return HTTP 404');
+  await staleRes.body?.cancel();
   const assets = await page.evaluate(() => window.mediaRequests);
   for (const key of ['hls', 'dash']) {
     const children = assets.filter(r => r.path.startsWith(`/${key}/`));
@@ -209,6 +222,7 @@ try {
   assert.equal(await slotA.inputValue(), 'httpfmp4');
   await slotB.selectOption('dash');
   transfers.manifests.length = transfers.media.length = 0;
+  dashStatuses.length = 0;
   await page.getByRole('button', { name: '同步重连' }).click();
   await sleepUntil(async () => {
     const values = await playback();
@@ -223,6 +237,10 @@ try {
     return views.length === 1 && views[0].time > second.time && views[0].frames > second.frames &&
       !(await api('sessions')).some(n => n.meta.kind === 'httpfmp4_session');
   }, 'other slot keeps decoding after releasing the replaced player');
+  for (const asset of ['manifest', 'segment']) {
+    assert.ok(dashStatuses.some(s => s.asset === asset && s.status === 200), `expected comparison DASH 200 for ${asset}`);
+  }
+  assert.deepEqual(dashStatuses.filter(s => s.status === 404), [], 'comparison DASH playback must not emit 404s');
   await page.getByRole('button', { name: '停止', exact: true }).click();
   await sleepUntil(async () => !(await playback()).length, 'all slots stopped');
   console.log('Independent comparison slots and cleanup passed');
@@ -291,7 +309,12 @@ try {
       }));
     }).catch(() => 'Video state unavailable');
     // Node's default object formatting collapses nested time ranges to [Array].
-    console.error('Playback failure', JSON.stringify({ pageErrors: errors.length, transfers, videos }));
+    console.error('Playback failure', JSON.stringify({
+      pageErrors: errors.length,
+      dash404s: dashStatuses.filter(s => s.status === 404),
+      transfers,
+      videos,
+    }));
     if (process.env.STUDIO_SCREENSHOT) {
       await page.screenshot({ path: process.env.STUDIO_SCREENSHOT }).catch(() => {});
     }

@@ -38,6 +38,16 @@ impl Protocol {
         }
     }
 
+    pub(super) fn dash_asset_from_route(route: &str) -> &'static str {
+        let path = route.split('?').next().unwrap_or(route);
+        match path.rsplit('/').next().unwrap_or("") {
+            "manifest.mpd" => "manifest",
+            "init.mp4" => "init",
+            file if file.starts_with("seg_") => "segment",
+            _ => "other",
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Flv => "httpflv",
@@ -221,12 +231,17 @@ impl WindowRequest {
             });
         }
     }
+
+    pub(crate) fn is_bound(&self) -> bool {
+        self.binding.get().is_some()
+    }
 }
 
 pub(super) struct RequestScopes {
     pub(super) protocol: Protocol,
     listener: Option<Arc<DeliveryStats>>,
     window: Option<WindowRequest>,
+    dash_asset: Option<&'static str>,
 }
 
 impl RequestScopes {
@@ -245,7 +260,11 @@ impl RequestScopes {
 pub(super) struct PendingRequest(Option<RequestScopes>);
 
 impl PendingRequest {
-    pub(super) fn new(protocol: Protocol, listener: Option<Arc<DeliveryStats>>) -> Self {
+    pub(super) fn new(
+        protocol: Protocol,
+        listener: Option<Arc<DeliveryStats>>,
+        dash_asset: Option<&'static str>,
+    ) -> Self {
         if let Some(stats) = &listener {
             stats.requests.add(1);
         }
@@ -257,6 +276,7 @@ impl PendingRequest {
             protocol,
             listener,
             window,
+            dash_asset,
         }))
     }
 
@@ -266,7 +286,40 @@ impl PendingRequest {
 
     pub(super) fn on_status(mut self, status: StatusCode) -> Option<RequestScopes> {
         let scopes = self.0.take()?;
-        scopes.protocol.on_status(status);
+        if scopes.protocol == Protocol::Dash {
+            let asset = scopes.dash_asset.unwrap_or("other");
+            let stage = if scopes.window.as_ref().is_some_and(WindowRequest::is_bound) {
+                "bound"
+            } else {
+                "pre_bind"
+            };
+            observability::counter!(
+                "yams.dash.requests_total",
+                "asset" => asset,
+                "stage" => stage,
+                "status" => status.as_str().to_owned(),
+            )
+            .increment(1);
+            if status.is_server_error() {
+                tracing::warn!(
+                    operation = "dash.request",
+                    asset,
+                    stage,
+                    status = status.as_u16(),
+                    "DASH request failed"
+                );
+            } else {
+                tracing::debug!(
+                    operation = "dash.request",
+                    asset,
+                    stage,
+                    status = status.as_u16(),
+                    "DASH request completed"
+                );
+            }
+        } else {
+            scopes.protocol.on_status(status);
+        }
         if !status.is_success() {
             for stats in scopes.iter() {
                 stats.request_errors.inc();
