@@ -19,6 +19,7 @@ fn chunked(bytes: &Bytes, split: Option<usize>, strip_transport: bool) -> Analys
     let capture = LiveCaptureHandle::start_with_options(
         url,
         CaptureOptions {
+            protocol: Some(LiveProtocol::HttpFmp4),
             strip_transport,
             ..Default::default()
         },
@@ -87,7 +88,14 @@ fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
         );
         let url = serve_http([header.as_bytes(), body].concat().into())
             .replace("/secret-stream.flv?", "/hls/live/segment.m4s?");
-        let handle = LiveCaptureHandle::start(url).unwrap();
+        let handle = LiveCaptureHandle::start_with_options(
+            url,
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFmp4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         wait_for_eof(&handle);
         let LiveStatus::Failed(issue) = handle.status() else {
             panic!("expected a fragment error")
@@ -366,9 +374,15 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
         for strip_transport in [false, true] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let protocol = match target {
+                InspectTarget::HlsPlaylist => LiveProtocol::Hls,
+                InspectTarget::DashMpd => LiveProtocol::Dash,
+                _ => unreachable!(),
+            };
             let capture = LiveCaptureHandle::start_with_options(
                 url,
                 CaptureOptions {
+                    protocol: Some(protocol),
                     strip_transport,
                     ..Default::default()
                 },
@@ -577,6 +591,11 @@ fn hls_discontinuities_count_each_presentation_once_without_rewriting_clocks() {
     }
     assert_eq!(single.mp4_presentation_count(), 1);
     assert_eq!(replay.mp4_presentation_count(), 2);
+    assert!(
+        replay.diagnostics.is_empty(),
+        "unexpected diagnostics across HLS discontinuity: {:?}",
+        replay.diagnostics
+    );
     let twice = 2 * single.summary.duration_ms;
     assert!(
         (twice..=twice + 1).contains(&replay.summary.duration_ms),

@@ -26,7 +26,7 @@ mod snapshot;
 pub mod source;
 pub use snapshot::SnapshotVec;
 
-pub use detect::{InputFormat, detect_format};
+pub use detect::{InputFormat, LiveProtocol, detect_format};
 pub use doctor::{DiagnosticIssue, DiagnosticSeverity, DoctorConfig, StreamDoctor};
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{

@@ -73,11 +73,14 @@ pub(super) async fn run_packager_loop(
             guard.exit = PackagerExit::Closed("shutdown");
             return;
         }
-        res = center.subscribe(request) => res,
+        res = tokio::time::timeout(
+            crate::sessions::STREAM_CENTER_CONTROL_TIMEOUT,
+            center.subscribe(request),
+        ) => res,
     };
     let mut subscription = match subscribe_res {
-        Ok(sub) => sub,
-        Err(err) => {
+        Ok(Ok(sub)) => sub,
+        Ok(Err(err)) => {
             let close_reason = match &err {
                 StreamCenterError::StreamNotFound(_) | StreamCenterError::PublicationChanged => {
                     "stream_not_found"
@@ -88,6 +91,11 @@ pub(super) async fn run_packager_loop(
             };
             handle.set_failed(TerminalReason::from_stream_center(err, "subscribe"));
             guard.exit = PackagerExit::Failed(close_reason);
+            return;
+        }
+        Err(elapsed) => {
+            handle.set_failed(TerminalReason::from_subscribe_timeout(elapsed));
+            guard.exit = PackagerExit::Failed("subscribe_timeout");
             return;
         }
     };

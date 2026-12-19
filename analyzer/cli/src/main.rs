@@ -10,7 +10,7 @@ use analyzer_core::{
     FrameId, PacketId, SignalingId, TrackId, demo, export_doctor_json, export_doctor_markdown,
     format_syntax_tree_text, inspect_lineage_node,
 };
-use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
+use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing_subscriber::{
@@ -78,6 +78,9 @@ enum Command {
     Capture {
         #[arg(value_name = "URL")]
         url: String,
+        /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme).
+        #[arg(long, value_enum)]
+        protocol: Option<CaptureProtocol>,
         /// Omit HTTP and connection records. Keep FLV tags or MP4 boxes and HLS/DASH manifests.
         #[arg(long)]
         strip_transport: bool,
@@ -87,6 +90,31 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CaptureProtocol {
+    Httpflv,
+    Httpfmp4,
+    Hls,
+    Dash,
+    Rtmp,
+    Rtsp,
+    Moq,
+}
+
+impl From<CaptureProtocol> for LiveProtocol {
+    fn from(value: CaptureProtocol) -> Self {
+        match value {
+            CaptureProtocol::Httpflv => Self::HttpFlv,
+            CaptureProtocol::Httpfmp4 => Self::HttpFmp4,
+            CaptureProtocol::Hls => Self::Hls,
+            CaptureProtocol::Dash => Self::Dash,
+            CaptureProtocol::Rtmp => Self::Rtmp,
+            CaptureProtocol::Rtsp => Self::Rtsp,
+            CaptureProtocol::Moq => Self::Moq,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -240,6 +268,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         }
         Command::Capture {
             url,
+            protocol,
             strip_transport,
             duration,
             format,
@@ -250,6 +279,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             let handle = LiveCaptureHandle::start_with_options(
                 url,
                 CaptureOptions {
+                    protocol: protocol.map(Into::into),
                     strip_transport,
                     ..CaptureOptions::default()
                 },
@@ -535,15 +565,66 @@ mod tests {
     #[test]
     fn capture_transport_is_opt_out() {
         for strip in [false, true] {
-            let mut args = vec!["yams-probe", "capture", "https://example.test/live.flv"];
+            let mut args = vec![
+                "yams-probe",
+                "capture",
+                "https://example.test/live.flv",
+                "--protocol",
+                "httpflv",
+            ];
             if strip {
                 args.push("--strip-transport");
             }
             let cli = Cli::try_parse_from(args).unwrap();
-            assert!(
-                matches!(cli.command, Command::Capture { strip_transport, .. } if strip_transport == strip)
-            );
+            assert!(matches!(
+                cli.command,
+                Command::Capture {
+                    protocol: Some(CaptureProtocol::Httpflv),
+                    strip_transport,
+                    ..
+                } if strip_transport == strip
+            ));
         }
+
+        let cli = Cli::try_parse_from([
+            "yams-probe",
+            "capture",
+            "https://user:secret@example.test/PRIVATE/live.flv",
+        ])
+        .unwrap();
+        let error = run(cli, Vec::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            ProbeError::Capture(LiveCaptureError::ProtocolRequired)
+        ));
+        let message = error.public_message();
+        assert!(
+            message.contains("capture.protocol_required")
+                && !message.contains("secret")
+                && !message.contains("PRIVATE"),
+            "{message}"
+        );
+
+        let cli = Cli::try_parse_from([
+            "yams-probe",
+            "capture",
+            "http://example.test/PRIVATE/live",
+            "--protocol",
+            "moq",
+        ])
+        .unwrap();
+        let error = run(cli, Vec::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            ProbeError::Capture(LiveCaptureError::ProtocolSchemeMismatch {
+                protocol: LiveProtocol::Moq
+            })
+        ));
+        let message = error.public_message();
+        assert!(
+            message.contains("capture.protocol_mismatch") && !message.contains("PRIVATE"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -781,5 +862,78 @@ mod tests {
             render_inspect_report(&session, EntityAnchor::TrackConfig(TrackId(0)), None, None)
                 .unwrap();
         assert!(inspected.contains("ac-3"), "{inspected}");
+    }
+
+    #[test]
+    fn doctor_json_accepts_reordered_video_and_reports_genuine_pts_gap() {
+        use analyzer_core::{
+            ByteSource, CodecKind, FrameKind, InputFormat, MediaFrame, MediaTrack, SessionBuilder,
+            SessionOrigin, TrackId, TrackKind, ingest::IngestDraft,
+        };
+
+        let make_session = |gap_ms: i64| {
+            let mut draft = IngestDraft {
+                tracks: vec![MediaTrack {
+                    id: TrackId(0),
+                    kind: TrackKind::Video,
+                    codec: CodecKind::H264,
+                    label: "Video".to_owned(),
+                    timescale: 1000,
+                    decoder_config: None,
+                    width: Some(1280),
+                    height: Some(720),
+                    sample_rate: None,
+                    channels: None,
+                    source_track_id: None,
+                    init_packet: None,
+                    container_info: None,
+                }],
+                ..Default::default()
+            };
+            // Decode order jumps forward to frame at PTS 600ms before delivering 33..566ms.
+            let pts_order: Vec<i64> = [
+                0, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+            ]
+            .into_iter()
+            .map(|idx| idx * 33 + if idx >= 10 { gap_ms } else { 0 })
+            .collect();
+            for (i, pts_ms) in pts_order.into_iter().enumerate() {
+                let dts_ms = i as i64 * 33;
+                draft.frames.push(MediaFrame {
+                    id: FrameId(i as u32),
+                    track_id: TrackId(0),
+                    index: i,
+                    kind: if i == 0 {
+                        FrameKind::VideoKey
+                    } else {
+                        FrameKind::VideoDelta
+                    },
+                    codec: CodecKind::H264,
+                    dts_ms,
+                    pts_ms,
+                    cts_ms: pts_ms - dts_ms,
+                    duration_ms: Some(33),
+                    byte_range: 0..0,
+                    payload_range: 0..0,
+                    gop_index: 1,
+                    sub_units: Vec::new(),
+                    packet_ids: Vec::new(),
+                    is_corrupted: false,
+                    is_error_propagated: false,
+                    summary: format!("frame {i}"),
+                });
+            }
+            SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording).finish(
+                ByteSource::from_bytes("reordered.mp4", vec![].into()),
+                draft,
+            )
+        };
+
+        let clean_json = render_doctor_report(&make_session(0), ReportFormat::Json).unwrap();
+        assert!(!clean_json.contains("PTS_DISCONTINUITY"), "{clean_json}");
+
+        let gapped_json = render_doctor_report(&make_session(400), ReportFormat::Json).unwrap();
+        assert!(gapped_json.contains("PTS_DISCONTINUITY"), "{gapped_json}");
+        assert!(gapped_json.contains("330ms to 730ms"), "{gapped_json}");
     }
 }

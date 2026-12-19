@@ -37,6 +37,7 @@ fn capture_filters_logs_and_strings_without_suppressing_its_own_trace_spans() {
         let _command = command(
             &AppCommand::StartLiveCapture {
                 url: "https://secret.example/token".into(),
+                protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
                 strip_transport: true,
             },
             SessionId(4),

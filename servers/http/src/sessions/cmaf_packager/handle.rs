@@ -46,10 +46,23 @@ pub(super) enum TerminalReason {
     Closed,
     LookaheadOverflow(Arc<ContextError>),
     UnsupportedCodec(String),
+    SubscribeTimeout(Arc<ContextError>),
     Worker(Arc<ContextError>),
 }
 
 impl TerminalReason {
+    #[track_caller]
+    pub(super) fn from_subscribe_timeout(elapsed: tokio::time::error::Elapsed) -> Self {
+        Self::SubscribeTimeout(Arc::new(ContextError::with_frame(
+            elapsed,
+            frame!(
+                "cmaf.subscribe",
+                timeout_s = crate::sessions::STREAM_CENTER_CONTROL_TIMEOUT.as_secs()
+            )
+            .with_reason(reason!("cmaf.subscribe_timeout")),
+        )))
+    }
+
     #[track_caller]
     pub(super) fn from_lookahead(limit: LookaheadLimit) -> Self {
         let cause = limit.diagnostic();
@@ -117,6 +130,9 @@ impl TerminalReason {
             }
             Self::UnsupportedCodec(msg) => {
                 CmafPackagerError::Mp4AdapterError(Mp4AdapterError::UnsupportedCodec(msg.clone()))
+            }
+            Self::SubscribeTimeout(source) => {
+                CmafPackagerError::SubscribeTimeout(Arc::clone(source))
             }
             Self::Worker(source) => CmafPackagerError::Worker(Arc::clone(source)),
         }
@@ -251,6 +267,14 @@ impl CmafPackagerHandle {
                 source.as_ref(),
                 reason!("cmaf.worker"),
                 "CMAF packaging stopped unexpectedly",
+                instance_id = self.instance_id()
+            ),
+            TerminalReason::SubscribeTimeout(source) => log_failure!(
+                WARN,
+                "cmaf.worker",
+                source.as_ref(),
+                source.diagnostic_or("cmaf.subscribe_timeout"),
+                "CMAF worker timed out subscribing to stream center",
                 instance_id = self.instance_id()
             ),
             TerminalReason::LookaheadOverflow(source) => log_failure!(

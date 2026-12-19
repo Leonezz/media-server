@@ -40,6 +40,22 @@ fn object_failure(
     .with_reason(reason)
 }
 
+pub(super) fn alias_can_wait(
+    role: crate::underlay_engine::MoqEndpointRole,
+    inbound_alias_to_track: &std::collections::HashMap<TrackAlias, InboundTrack>,
+    local: &super::local_requests::LocalRequests,
+    alias: TrackAlias,
+    local_request_end: moq_formats::primitives::RequestId,
+) -> bool {
+    if let Some(binding) = inbound_alias_to_track.get(&alias) {
+        binding.active().is_none()
+            && local.has_pending_subscribe_for_track_before(&binding.track, local_request_end)
+    } else {
+        role != crate::underlay_engine::MoqEndpointRole::Client
+            || local.has_pending_subscribe_before(local_request_end)
+    }
+}
+
 impl MoqtSessionEngine {
     pub(crate) fn pending_subgroup_bytes(&self) -> impl Iterator<Item = usize> + '_ {
         self.outbound_subgroups
@@ -61,22 +77,58 @@ impl MoqtSessionEngine {
             if self.ignored_inbound_uni.remove(&id) {
                 return;
             }
-            let header = self.inbound_uni.remove(&id).and_then(|state| state.header);
+            let removed = self.inbound_uni.remove(&id);
+            let header = removed.as_ref().and_then(|state| state.header);
             if let Some(UniStreamHeader::Fetch(header)) = header {
                 if self.inbound_fetches.contains_key(&header.request_id) {
                     self.reject_reset_request(header.request_id);
                 }
                 return;
             }
-            let subgroup = match header {
-                Some(UniStreamHeader::Subgroup(header)) => self
-                    .inbound_alias_to_track
-                    .get(&header.track_alias)
-                    .and_then(InboundTrack::active)
-                    .map(|(id, track)| (track.clone(), header.track_alias, header.group_id, id)),
-                _ => None,
+            let local_request_end = removed.map(|st| st.local_request_end);
+            let (emit, subgroup) = match header {
+                Some(UniStreamHeader::Subgroup(header)) => {
+                    let end = local_request_end.unwrap_or(self.local.next);
+                    match self.inbound_alias_to_track.get(&header.track_alias) {
+                        Some(binding) => match binding.active() {
+                            Some((req_id, track)) => {
+                                if req_id.is_client_initiated() == end.is_client_initiated()
+                                    && req_id >= end
+                                {
+                                    (false, None)
+                                } else {
+                                    (
+                                        true,
+                                        Some((
+                                            track.clone(),
+                                            header.track_alias,
+                                            header.group_id,
+                                            req_id,
+                                        )),
+                                    )
+                                }
+                            }
+                            None => {
+                                let waiting = self.role
+                                    == crate::underlay_engine::MoqEndpointRole::Client
+                                    && self.alias_can_wait(header.track_alias, end);
+                                (waiting, None)
+                            }
+                        },
+                        None => {
+                            let waiting = self.role
+                                == crate::underlay_engine::MoqEndpointRole::Client
+                                && self.has_pending_subscribe_before(end);
+                            (waiting, None)
+                        }
+                    }
+                }
+                _ => (
+                    self.role == crate::underlay_engine::MoqEndpointRole::Client,
+                    None,
+                ),
             };
-            if subgroup.is_some() || self.role == crate::underlay_engine::MoqEndpointRole::Client {
+            if emit {
                 self.pending_events
                     .push(MoqtSessionEvent::InboundDataReset { subgroup, code });
             }
@@ -181,8 +233,6 @@ impl MoqtSessionEngine {
             .inbound_uni
             .get(&stream_id)
             .map_or(self.local.next, |stream| stream.local_request_end);
-        let can_wait_for_alias = self.role != crate::underlay_engine::MoqEndpointRole::Client
-            || self.has_pending_subscribe_before(local_request_end);
         let mut protocol_err = None;
         let mut emitted = Vec::new();
         let mut waiting_for_alias = false;
@@ -268,7 +318,16 @@ impl MoqtSessionEngine {
                                     }
                                 }
                             },
-                            None if !can_wait_for_alias => discard_stream = true,
+                            None if !alias_can_wait(
+                                self.role,
+                                &self.inbound_alias_to_track,
+                                &self.local,
+                                sub_hdr.track_alias,
+                                local_request_end,
+                            ) =>
+                            {
+                                discard_stream = true
+                            }
                             None if state.buf.len() <= super::MAX_UNRESOLVED_ALIAS_STREAM_BYTES => {
                                 // Hold out-of-order subgroup data until SUBSCRIBE_OK / PUBLISH registers `track_alias`.
                                 waiting_for_alias = true;
@@ -672,13 +731,12 @@ impl MoqtSessionEngine {
                 let Some(UniStreamHeader::Subgroup(sh)) = st.header else {
                     return None;
                 };
-                let orphaned = self.role == crate::underlay_engine::MoqEndpointRole::Client
-                    && self
-                        .inbound_alias_to_track
-                        .get(&sh.track_alias)
-                        .and_then(InboundTrack::active)
-                        .is_none()
-                    && !self.has_pending_subscribe_before(st.local_request_end);
+                let orphaned = self
+                    .inbound_alias_to_track
+                    .get(&sh.track_alias)
+                    .and_then(InboundTrack::active)
+                    .is_none()
+                    && !self.alias_can_wait(sh.track_alias, st.local_request_end);
                 (revoked == Some(sh.track_alias) || orphaned).then_some((sid, st.fin_seen))
             })
             .collect();

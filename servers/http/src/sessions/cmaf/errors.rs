@@ -18,6 +18,9 @@ pub enum CmafIngestSessionError {
     #[error("CMAF ingest read idle timeout")]
     ReadIdleTimeout,
     #[context]
+    #[error("timed out waiting for stream center response")]
+    ControlTimeout,
+    #[context]
     #[error("CMAF ingest request body read failed")]
     BodyRead,
     #[error("CMAF media frame ({0} bytes) exceeds publication budget")]

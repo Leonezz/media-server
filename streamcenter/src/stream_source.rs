@@ -4,13 +4,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use tokio::sync::{Semaphore, mpsc};
-
+use media_core::delivery::DeliveryError;
 use stream_types::StreamIdentifier;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     control::StreamControl,
-    delivery::{Account, MediaBudget},
+    delivery::{Account, MediaBudget, SubscriberRetention},
     errors::{StreamCenterError, StreamCenterResult},
     events::{
         IngressFrame, LayerSelectionResult, PublicationKey, PublishRequest, SubscriptionId,
@@ -194,7 +194,10 @@ impl StreamSource {
                         }
                     }
                     Some(SourceCommand::Unsubscribe{id,_ticket})=>{
-                        if self.subscribers.remove(&id).is_some(){self.obs.on_subscriber_left(id,&self.subscribers);}
+                        if let Some(handler) = self.subscribers.remove(&id) {
+                            self.obs.on_subscriber_left(id, &self.subscribers);
+                            drop(handler);
+                        }
                     }
                     Some(SourceCommand::Subscribe{pending,_permit})=>{
                         if pending.responder.is_closed(){continue}
@@ -267,12 +270,50 @@ impl StreamSource {
         self.on_media_frame(frame)
     }
 
+    fn remove_subscribers(
+        &mut self,
+        removed: Vec<(SubscriptionId, Option<DeliveryError>)>,
+    ) -> Vec<(SubscribeHandler, Option<DeliveryError>)> {
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        let mut handlers = Vec::with_capacity(removed.len());
+        for (id, eviction) in removed {
+            if let Some(handler) = self.subscribers.remove(&id) {
+                handlers.push((handler, eviction));
+            }
+        }
+        handlers
+    }
+
+    fn emit_removed_subscribers(&self, removed: &[(SubscribeHandler, Option<DeliveryError>)]) {
+        for (handler, eviction) in removed {
+            match eviction {
+                Some(reason) => self.obs.on_subscriber_kicked(
+                    handler.id,
+                    &handler.play_protocol,
+                    handler.endpoint.session_id.as_deref(),
+                    *reason,
+                ),
+                None => self.obs.emit_subscriber_left(handler.id),
+            }
+        }
+    }
+
     fn on_timer(&mut self, now: Instant) {
-        let prior = self.subscribers.len();
-        self.subscribers
-            .retain(|_, handler| handler.data_sender.expire(now));
-        if self.subscribers.len() != prior {
+        let mut removed_ids = Vec::new();
+        for (&id, handler) in &mut self.subscribers {
+            match handler.data_sender.expire(now) {
+                SubscriberRetention::Keep => {}
+                SubscriberRetention::Disconnected => removed_ids.push((id, None)),
+                SubscriberRetention::Evicted(reason) => removed_ids.push((id, Some(reason))),
+            }
+        }
+        if !removed_ids.is_empty() {
+            let removed_handlers = self.remove_subscribers(removed_ids);
             self.obs.refresh_topology(&self.subscribers);
+            self.emit_removed_subscribers(&removed_handlers);
+            drop(removed_handlers);
         }
         self.request_recovery();
         self.retry_feedback(now);
@@ -325,27 +366,34 @@ impl StreamSource {
             return Ok(());
         }
         let mut pending_pli_layers = Vec::new();
-        let prior = self.subscribers.len();
-        self.subscribers.retain(|_, handler| {
+        let mut removed_ids = Vec::new();
+        for (&id, handler) in &mut self.subscribers {
             handler.sequence = self.sequence;
-            handler.forward(
+            match handler.forward(
                 &self.identifier,
                 &frame,
                 &self.timeline,
                 &update,
                 now,
                 &mut pending_pli_layers,
-            )
-        });
+            ) {
+                SubscriberRetention::Keep => {}
+                SubscriberRetention::Disconnected => removed_ids.push((id, None)),
+                SubscriberRetention::Evicted(reason) => removed_ids.push((id, Some(reason))),
+            }
+        }
+        let removed_handlers = self.remove_subscribers(removed_ids);
         for rid in pending_pli_layers {
             self.request_keyframe(Some(rid));
         }
         if self
             .obs
-            .should_refresh_topology(now, self.subscribers.len() != prior)
+            .should_refresh_topology(now, !removed_handlers.is_empty())
         {
             self.obs.refresh_topology(&self.subscribers);
         }
+        self.emit_removed_subscribers(&removed_handlers);
+        drop(removed_handlers);
         self.request_recovery();
         Ok(())
     }

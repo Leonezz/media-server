@@ -1631,6 +1631,21 @@ impl LiveSessionAccumulator {
         self.published_packets = self.draft.packets.len();
         self.builder.snapshot_appended(source, &mut self.draft)
     }
+
+    pub fn snapshot_final(&mut self) -> AnalysisSession {
+        let source = self.wire_buf.snapshot(&self.name);
+        self.published_frames = self.draft.frames.len();
+        self.published_packets = self.draft.packets.len();
+        self.builder.snapshot_final(source, &mut self.draft)
+    }
+
+    pub fn finish_if_changed(&mut self) -> Option<AnalysisSession> {
+        let source = self.wire_buf.snapshot(&self.name);
+        self.published_frames = self.draft.frames.len();
+        self.published_packets = self.draft.packets.len();
+        self.builder
+            .finish_diagnostics_if_changed(source, &mut self.draft)
+    }
 }
 
 fn map_audio_codec(c: AudioCodecCommon, multistream: bool) -> CodecKind {

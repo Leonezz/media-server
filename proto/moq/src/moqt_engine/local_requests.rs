@@ -64,6 +64,10 @@ enum RequestState {
         track: FullTrackName,
         accepted: bool,
     },
+    /// Retained until peer FIN/RESET so a racing `SUBSCRIBE_OK` can retire its `TrackAlias`.
+    CancelledSubscribe {
+        track: FullTrackName,
+    },
     Publishing(FullTrackName, TrackAlias),
     Announcing(TrackNamespace),
     Fetching,
@@ -129,7 +133,11 @@ impl LocalRequests {
     }
 
     fn stream(&self, id: RequestId) -> Option<StreamId> {
-        self.by_id.get(&id)?.stream_id
+        let req = self.by_id.get(&id)?;
+        if matches!(req.state, RequestState::CancelledSubscribe { .. }) {
+            return None;
+        }
+        req.stream_id
     }
 
     fn remove(&mut self, id: RequestId) -> Option<LocalRequest> {
@@ -138,6 +146,36 @@ impl LocalRequests {
             self.by_stream.remove(&sid);
         }
         Some(request)
+    }
+
+    pub(super) fn has_pending_subscribe_before(&self, end: RequestId) -> bool {
+        self.by_id.iter().any(|(&id, req)| {
+            id < end
+                && matches!(
+                    req.state,
+                    RequestState::Subscribe {
+                        accepted: false,
+                        ..
+                    }
+                )
+        })
+    }
+
+    pub(super) fn has_pending_subscribe_for_track_before(
+        &self,
+        track: &FullTrackName,
+        end: RequestId,
+    ) -> bool {
+        self.by_id.iter().any(|(&id, req)| {
+            id < end
+                && matches!(
+                    &req.state,
+                    RequestState::Subscribe {
+                        track: pending,
+                        accepted: false,
+                    } if pending == track
+                )
+        })
     }
 
     pub(super) fn clear(&mut self) {
@@ -215,16 +253,17 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn has_pending_subscribe_before(&self, end: RequestId) -> bool {
-        self.local.by_id.iter().any(|(&id, req)| {
-            id < end
-                && matches!(
-                    req.state,
-                    RequestState::Subscribe {
-                        accepted: false,
-                        ..
-                    }
-                )
-        })
+        self.local.has_pending_subscribe_before(end)
+    }
+
+    pub(super) fn alias_can_wait(&self, alias: TrackAlias, local_request_end: RequestId) -> bool {
+        super::data_streams::alias_can_wait(
+            self.role,
+            &self.inbound_alias_to_track,
+            &self.local,
+            alias,
+            local_request_end,
+        )
     }
 
     /// Returns `true` while any locally initiated `SUBSCRIBE` or `FETCH` is still awaiting
@@ -384,13 +423,14 @@ impl MoqtSessionEngine {
             binding.request_id = None;
             self.evict_subgroups(Some(alias));
         }
-        self.finish_local_request(request_id);
+        self.finish_local_request(request_id, true);
     }
 
-    fn finish_local_request(&mut self, id: RequestId) {
+    fn finish_local_request(&mut self, id: RequestId, keep_tombstone: bool) {
         let Some(req) = self.local.remove(id) else {
             return;
         };
+        let already_cancelled = matches!(req.state, RequestState::CancelledSubscribe { .. });
         let was_pending_subscribe = matches!(
             req.state,
             RequestState::Subscribe {
@@ -404,37 +444,78 @@ impl MoqtSessionEngine {
             self.inbound_fetches.remove(&id);
         }
         if let Some(stream_id) = req.stream_id {
-            self.pending_actions.retain(|a| {
-                !matches!(a, MoqtTransportAction::WriteStream { stream_id: sid, .. } if *sid == stream_id)
-            });
-            self.pending_actions.push(MoqtTransportAction::WriteStream {
-                stream_id,
-                bytes: Bytes::new(),
-                fin: true,
-            });
+            if !already_cancelled {
+                self.pending_actions.retain(|a| {
+                    !matches!(a, MoqtTransportAction::WriteStream { stream_id: sid, .. } if *sid == stream_id)
+                });
+                self.pending_actions.push(MoqtTransportAction::WriteStream {
+                    stream_id,
+                    bytes: Bytes::new(),
+                    fin: true,
+                });
+            }
+            if keep_tombstone
+                && let RequestState::Subscribe {
+                    track,
+                    accepted: false,
+                } = req.state
+            {
+                self.local.by_stream.insert(stream_id, id);
+                self.local.by_id.insert(
+                    id,
+                    LocalRequest {
+                        stream_id: Some(stream_id),
+                        buf: req.buf,
+                        trace: None,
+                        state: RequestState::CancelledSubscribe { track },
+                    },
+                );
+            }
         } else {
             self.pending_actions.retain(|a| {
                 !matches!(a, MoqtTransportAction::OpenBiRequestStream { request_id, .. } if *request_id == id)
             });
         }
-        if was_pending_subscribe && self.role == MoqEndpointRole::Client {
+        if was_pending_subscribe {
             self.evict_subgroups(None);
         }
     }
 
     pub(super) fn reset_local_stream(&mut self, stream_id: StreamId) {
         if let Some(&id) = self.local.by_stream.get(&stream_id) {
-            self.reject_reset_request(id);
+            if matches!(
+                self.local.by_id.get(&id).map(|req| &req.state),
+                Some(RequestState::CancelledSubscribe { .. })
+            ) {
+                self.local.remove(id);
+            } else {
+                self.reject_reset_request(id);
+            }
         }
     }
 
     pub(super) fn reject_reset_request(&mut self, id: RequestId) {
-        self.cancel_request(id);
+        self.retire_request_binding(id);
+        self.finish_local_request(id, false);
         self.pending_events.push(MoqtSessionEvent::RequestRejected {
             request_id: id,
             error_code: moq_formats::transport::error_codes::RequestErrorCode::InternalError,
             reason_bytes: 0,
         });
+    }
+
+    fn retire_request_binding(&mut self, request_id: RequestId) {
+        if self.inbound_fetches.remove(&request_id).is_some() {
+            self.evict_inbound_fetch_streams(request_id);
+        }
+        if let Some((&alias, binding)) = self
+            .inbound_alias_to_track
+            .iter_mut()
+            .find(|(_, binding)| binding.request_id == Some(request_id))
+        {
+            binding.request_id = None;
+            self.evict_subgroups(Some(alias));
+        }
     }
 
     pub(super) fn process_local_initiated_req_stream(
@@ -470,8 +551,43 @@ impl MoqtSessionEngine {
                 return;
             };
             match (msg, &mut req.state) {
+                (
+                    RequestStreamMessage::RequestError(_),
+                    RequestState::CancelledSubscribe { .. },
+                ) => {
+                    self.local.remove(id);
+                    return;
+                }
+                (
+                    RequestStreamMessage::SubscribeOk(ok),
+                    RequestState::CancelledSubscribe { track },
+                ) => {
+                    if let Some(prev) = self.inbound_alias_to_track.get(&ok.track_alias)
+                        && prev.track != *track
+                    {
+                        return self.fail_session(
+                            SessionErrorCode::DuplicateTrackAlias,
+                            format!("duplicate track_alias {} from peer", ok.track_alias.0),
+                        );
+                    }
+                    let should_retire = self
+                        .inbound_alias_to_track
+                        .get(&ok.track_alias)
+                        .is_none_or(|prev| prev.active().is_none());
+                    if should_retire {
+                        self.inbound_alias_to_track.insert(
+                            ok.track_alias,
+                            super::InboundTrack {
+                                track: track.clone(),
+                                request_id: None,
+                            },
+                        );
+                        self.evict_subgroups(Some(ok.track_alias));
+                    }
+                }
                 (RequestStreamMessage::RequestError(err), _) => {
-                    self.cancel_request(id);
+                    self.retire_request_binding(id);
+                    self.finish_local_request(id, false);
                     self.pending_events.push(MoqtSessionEvent::RequestRejected {
                         request_id: id,
                         error_code: err.error_code,
@@ -506,9 +622,7 @@ impl MoqtSessionEngine {
                             track_alias: ok.track_alias,
                         });
                     self.replay_pending_uni_streams_for_alias(ok.track_alias);
-                    if self.role == MoqEndpointRole::Client {
-                        self.evict_subgroups(None);
-                    }
+                    self.evict_subgroups(None);
                 }
                 (RequestStreamMessage::FetchOk(ok), state @ RequestState::Fetching) => {
                     *state = RequestState::FetchAccepted;
@@ -558,7 +672,7 @@ impl MoqtSessionEngine {
                     "request stream ended before its response",
                 );
             }
-            self.finish_local_request(id);
+            self.finish_local_request(id, false);
         }
     }
 }
