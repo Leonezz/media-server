@@ -1309,6 +1309,270 @@ async fn dash_segment_waits_across_next_msn_rollover_and_rejects_invalid_or_stal
 }
 
 #[tokio::test]
+async fn dash_segment_wait_handles_eos_timeout_and_refreshes_deadline_on_rollover() {
+    // 1. EOS while waiting for `current_msn + 1` must return 404 (never 200 + broken CTE body).
+    {
+        let (handle, center_task) = spawn_center();
+        let packager = CmafPackagerManager::new(
+            CmafPackagerConfig::builder()
+                .eos_grace(Duration::from_millis(500))
+                .block_timeout(Duration::from_secs(3))
+                .segmenter(CmafSegmenterConfig {
+                    min_segment_duration_ns: 300_000_000,
+                    target_segment_duration_ns: 1_000_000_000,
+                    part_target_duration_ns: 150_000_000,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap(),
+        );
+        let app = cmaf_router(
+            &handle,
+            packager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+        );
+        let sid = StreamIdentifier::new("live".into(), "dash_eos_wait".into()).unwrap();
+        let mut pub_handle = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+            .await
+            .unwrap();
+        pub_handle.ignore_control();
+        publish_vp8_aac_configs(&mut pub_handle).await;
+        push_vp8_aac_pair(&mut pub_handle, 0, true).await;
+        push_vp8_aac_pair(&mut pub_handle, 200_000_000, false).await;
+
+        let mpd_resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/dash_eos_wait/manifest.mpd",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(mpd_resp.status(), StatusCode::OK);
+        let mpd_xml = String::from_utf8(
+            to_bytes(mpd_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
+        let base_url = mpd.periods[0].adaptation_sets[0].representations[0]
+            .base_url
+            .clone()
+            .expect("expected instance BaseURL");
+        let seg1_path = format!("/dash/v1/live/dash_eos_wait/{base_url}seg_1.m4s");
+
+        let seg1_wait = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.oneshot(request(Method::GET, &seg1_path, Body::empty()))
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !seg1_wait.is_finished(),
+            "seg_1.m4s must wait while seg_0 is active"
+        );
+
+        pub_handle.close().await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(2), seg1_wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "EOS while waiting for current_msn + 1 must return 404, not 200"
+        );
+
+        packager.shutdown_and_wait().await;
+        center_task.abort();
+    }
+
+    // 2. BlockTimeout while waiting for `current_msn + 1` returns 503.
+    {
+        let (handle, center_task) = spawn_center();
+        let packager = CmafPackagerManager::new(
+            CmafPackagerConfig::builder()
+                .block_timeout(Duration::from_millis(120))
+                .segmenter(CmafSegmenterConfig {
+                    min_segment_duration_ns: 300_000_000,
+                    target_segment_duration_ns: 1_000_000_000,
+                    part_target_duration_ns: 150_000_000,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap(),
+        );
+        let app = cmaf_router(
+            &handle,
+            packager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+        );
+        let sid = StreamIdentifier::new("live".into(), "dash_timeout".into()).unwrap();
+        let mut pub_handle = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+            .await
+            .unwrap();
+        pub_handle.ignore_control();
+        publish_vp8_aac_configs(&mut pub_handle).await;
+        push_vp8_aac_pair(&mut pub_handle, 0, true).await;
+        push_vp8_aac_pair(&mut pub_handle, 200_000_000, false).await;
+
+        let mpd_resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/dash_timeout/manifest.mpd",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        let mpd_xml = String::from_utf8(
+            to_bytes(mpd_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
+        let base_url = mpd.periods[0].adaptation_sets[0].representations[0]
+            .base_url
+            .clone()
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/dash/v1/live/dash_timeout/{base_url}seg_1.m4s"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        pub_handle.close().await.unwrap();
+        packager.shutdown_and_wait().await;
+        center_task.abort();
+    }
+
+    // 3. Sealing `seg_0` refreshes the CTE chunk deadline for `seg_1`.
+    {
+        let (handle, center_task) = spawn_center();
+        let packager = CmafPackagerManager::new(
+            CmafPackagerConfig::builder()
+                .block_timeout(Duration::from_millis(350))
+                .segmenter(CmafSegmenterConfig {
+                    min_segment_duration_ns: 300_000_000,
+                    target_segment_duration_ns: 1_000_000_000,
+                    part_target_duration_ns: 150_000_000,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap(),
+        );
+        let app = cmaf_router(
+            &handle,
+            packager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+        );
+        let sid = StreamIdentifier::new("live".into(), "dash_refresh".into()).unwrap();
+        let mut pub_handle = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+            .await
+            .unwrap();
+        pub_handle.ignore_control();
+        publish_vp8_aac_configs(&mut pub_handle).await;
+        push_vp8_aac_pair(&mut pub_handle, 0, true).await;
+        push_vp8_aac_pair(&mut pub_handle, 200_000_000, false).await;
+
+        let mpd_resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/dash_refresh/manifest.mpd",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        let mpd_xml = String::from_utf8(
+            to_bytes(mpd_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
+        let base_url = mpd.periods[0].adaptation_sets[0].representations[0]
+            .base_url
+            .clone()
+            .unwrap();
+        let seg1_path = format!("/dash/v1/live/dash_refresh/{base_url}seg_1.m4s");
+        let init_bytes = to_bytes(
+            app.clone()
+                .oneshot(request(
+                    Method::GET,
+                    &format!("/dash/v1/live/dash_refresh/{base_url}init.mp4"),
+                    Body::empty(),
+                ))
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+
+        let seg1_wait = tokio::spawn({
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(request(Method::GET, &seg1_path, Body::empty()))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!seg1_wait.is_finished());
+
+        // Seal seg_0 (`current_msn` -> 1) without emitting seg_1 part 0 yet.
+        push_vp8_aac_pair(&mut pub_handle, 500_000_000, true).await;
+        // Total elapsed (400ms) now exceeds block_timeout (350ms), but time since rollover is ~200ms.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        push_vp8_aac_pair(&mut pub_handle, 700_000_000, false).await;
+        push_vp8_aac_pair(&mut pub_handle, 1_100_000_000, true).await;
+        push_vp8_aac_pair(&mut pub_handle, 1_300_000_000, false).await;
+
+        let seg1_bytes = tokio::time::timeout(Duration::from_secs(2), seg1_wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut frames = Vec::new();
+        demux.push_bytes(&init_bytes, &mut frames).unwrap();
+        demux.push_bytes(&seg1_bytes, &mut frames).unwrap();
+        demux.finish_eof().unwrap();
+        assert!(frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
+
+        pub_handle.close().await.unwrap();
+        packager.shutdown_and_wait().await;
+        center_task.abort();
+    }
+}
+
+#[tokio::test]
 async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _metrics_guard = metrics::set_default_local_recorder(&recorder);
@@ -1324,6 +1588,7 @@ async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets(
     let (handle, center_task) = spawn_center();
     let packager = CmafPackagerManager::new(
         CmafPackagerConfig::builder()
+            .block_timeout(Duration::from_millis(120))
             .segmenter(CmafSegmenterConfig {
                 min_segment_duration_ns: 300_000_000,
                 target_segment_duration_ns: 1_000_000_000,
@@ -1390,12 +1655,13 @@ async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets(
     // Seal seg_0 after manifest.mpd starts the packager so seg_0.m4s returns Complete(bytes).
     push_vp8_aac_pair(&mut pub_handle, 500_000_000, true).await;
     push_vp8_aac_pair(&mut pub_handle, 700_000_000, false).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let next_rollover_msn = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Some(node) = hub.get_node(Some(PACKAGER_KIND), id, false)
                 && node.snapshot["latest_msn"] == 0
+                && let Some(current_msn) = node.snapshot["current_msn"].as_u64()
             {
-                break;
+                break current_msn + 1;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1408,13 +1674,24 @@ async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets(
         (format!("{base_url}seg_0.m4s"), StatusCode::OK),
         (format!("{base_url}seg_999.m4s"), StatusCode::NOT_FOUND),
         (
+            format!("{base_url}seg_{next_rollover_msn}.m4s"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
             "instances/stale_id/seg_0.m4s".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "instances/PRIVATE_STALE_ID/seg_0.m4s".to_owned(),
             StatusCode::NOT_FOUND,
         ),
         (
             "instances/stale_id/init.mp4".to_owned(),
             StatusCode::NOT_FOUND,
         ),
+        ("manifest%2Empd".to_owned(), StatusCode::OK),
+        ("seg_bad".to_owned(), StatusCode::BAD_REQUEST),
+        (format!("{base_url}manifest.mpd"), StatusCode::BAD_REQUEST),
         (
             "unknown.bin?token=PRIVATE_SECRET".to_owned(),
             StatusCode::BAD_REQUEST,
@@ -1440,24 +1717,25 @@ async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets(
         .filter(|line| line.starts_with("yams_dash_requests_total{"))
         .collect();
     let expected = [
-        ("manifest", "pre_bind", "404"),
-        ("manifest", "pre_bind", "200"),
-        ("init", "bound", "200"),
-        ("segment", "bound", "200"),
-        ("segment", "bound", "404"),
-        ("segment", "pre_bind", "404"),
-        ("init", "pre_bind", "404"),
-        ("other", "pre_bind", "400"),
+        ("manifest", "pre_bind", "404", 1),
+        ("manifest", "pre_bind", "200", 2),
+        ("init", "bound", "200", 1),
+        ("segment", "bound", "200", 1),
+        ("segment", "bound", "404", 1),
+        ("segment", "bound", "503", 1),
+        ("segment", "pre_bind", "404", 2),
+        ("init", "pre_bind", "404", 1),
+        ("other", "pre_bind", "400", 3),
     ];
-    for (asset, stage, status) in expected {
+    for (asset, stage, status, count) in expected {
         assert!(
             records.iter().any(|line| {
                 line.contains(&format!("asset=\"{asset}\""))
                     && line.contains(&format!("stage=\"{stage}\""))
                     && line.contains(&format!("status=\"{status}\""))
-                    && line.ends_with(" 1")
+                    && line.ends_with(&format!(" {count}"))
             }),
-            "missing metric ({asset}, {stage}, {status}) in {records:?}"
+            "missing metric ({asset}, {stage}, {status}, {count}) in {records:?}"
         );
     }
     assert_eq!(records.len(), expected.len(), "{rendered}");
@@ -1468,16 +1746,42 @@ async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets(
         .lines()
         .filter(|line| line.contains("operation=\"dash.request\""))
         .collect();
-    assert_eq!(dash_logs.len(), expected.len(), "{log_text}");
-    for (asset, stage, status) in expected {
-        assert!(
-            dash_logs.iter().any(|line| {
+    let expected_total: usize = expected.iter().map(|(_, _, _, c)| *c).sum();
+    assert_eq!(dash_logs.len(), expected_total, "{log_text}");
+    for (asset, stage, status, count) in expected {
+        let matched = dash_logs
+            .iter()
+            .filter(|line| {
                 line.contains(&format!("asset=\"{asset}\""))
                     && line.contains(&format!("stage=\"{stage}\""))
                     && line.contains(&format!("status={status}"))
-            }),
-            "missing log ({asset}, {stage}, {status}) in {log_text}"
+            })
+            .count();
+        assert_eq!(
+            matched, count,
+            "missing log ({asset}, {stage}, {status}, {count}) in {log_text}"
         );
+    }
+    for line in &dash_logs {
+        assert!(
+            line.contains("DEBUG") && !line.contains("WARN"),
+            "dash.request must log once at DEBUG without duplicate 5xx WARN: {line}"
+        );
+        assert!(
+            line.contains("http.route="),
+            "dash.request must run inside the http.request span: {line}"
+        );
+        if line.contains("stage=\"bound\"") {
+            assert!(
+                line.contains(&format!("instance_id=\"{id}\"")),
+                "bound dash.request must carry server-minted instance_id: {line}"
+            );
+        } else {
+            assert!(
+                !line.contains("instance_id="),
+                "pre_bind dash.request must not log instance_id: {line}"
+            );
+        }
     }
     assert!(!log_text.contains("PRIVATE"), "{log_text}");
 

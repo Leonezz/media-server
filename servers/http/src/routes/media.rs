@@ -365,6 +365,30 @@ fn parse_dash_asset(
     }
 }
 
+pub(crate) fn classify_dash_asset(path: &str) -> &'static str {
+    let path = path.split('?').next().unwrap_or(path);
+    let Some(tail) = path.strip_prefix("/dash/v1/") else {
+        return "other";
+    };
+    let segs: Vec<&str> = tail.split('/').collect();
+    let (has_layer, has_instance, raw_file) = match segs.as_slice() {
+        [_, _, file] => (false, false, *file),
+        [_, _, "layers", _, file] => (true, false, *file),
+        [_, _, "instances", _, file] => (false, true, *file),
+        [_, _, "layers", _, "instances", _, file] => (true, true, *file),
+        _ => return "other",
+    };
+    let Ok(file) = decode_segment(raw_file) else {
+        return "other";
+    };
+    match parse_dash_asset(&file, has_layer, has_instance) {
+        Ok(DashAsset::Manifest) => "manifest",
+        Ok(DashAsset::InitSegment) => "init",
+        Ok(DashAsset::MediaSegment(_)) => "segment",
+        Err(_) => "other",
+    }
+}
+
 impl FromRequestParts<HttpServerContext> for Hls {
     type Rejection = HttpServerError;
     async fn from_request_parts(

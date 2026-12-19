@@ -59,10 +59,12 @@ export function dashStartupRecovery(video: HTMLVideoElement, signal: AbortSignal
   return recover;
 }
 
+const DASH_ABORTED_CODES = new Set([1]);
 const DASH_MANIFEST_DOWNLOAD_CODES = new Set([11, 25]);
-const DASH_MANIFEST_PARSE_CODES = new Set([10, 31, 32, 34]);
-const DASH_TRANSPORT_DOWNLOAD_CODES = new Set([12, 15, 16, 17, 18, 19, 26, 27, 28, 29]);
-const DASH_DECODE_CODES = new Set([20, 21, 22, 24, 35]);
+const DASH_MANIFEST_PARSE_CODES = new Set([10, 22, 31, 32, 34]);
+const DASH_TRANSPORT_DOWNLOAD_CODES = new Set([2, 12, 15, 16, 17, 18, 19, 26, 27, 28, 29]);
+const DASH_UNSUPPORTED_CODES = new Set([4, 5, 23, 24, 36]);
+const DASH_DECODE_CODES = new Set([3, 20, 21, 35]);
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined;
@@ -79,6 +81,7 @@ export function classifyDashError(event: unknown, aborted: boolean): MediaFailur
   const errObj = asRecord(ev?.error);
   const errorKind = typeof ev?.error === 'string' ? ev.error : undefined;
   const code = typeof errObj?.code === 'number' && Number.isFinite(errObj.code) ? errObj.code : undefined;
+  if (code !== undefined && DASH_ABORTED_CODES.has(code)) return null;
   const status = validHttpStatus(asRecord(asRecord(errObj?.data)?.response)?.status)
     ?? validHttpStatus(asRecord(ev?.request)?.status);
   const options: ErrorOptions = { cause: event };
@@ -92,7 +95,7 @@ export function classifyDashError(event: unknown, aborted: boolean): MediaFailur
   if ((code !== undefined && DASH_TRANSPORT_DOWNLOAD_CODES.has(code)) || errorKind === 'download') {
     return status !== undefined ? MediaFailure.http('dashTransport', status, options) : new MediaFailure('dashTransport', options);
   }
-  if (code === 23 || errorKind === 'capability') {
+  if ((code !== undefined && DASH_UNSUPPORTED_CODES.has(code)) || errorKind === 'capability') {
     return new MediaFailure('dashUnsupported', options);
   }
   if ((code !== undefined && DASH_DECODE_CODES.has(code)) || errorKind === 'mediasource') {
