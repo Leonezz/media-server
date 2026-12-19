@@ -153,7 +153,7 @@ fn shutdown_flushes_real_spans_with_parentage_and_links_using_distinct_trace_ids
 
 #[test]
 fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subsequent_batches() {
-    let (config, worker) = collector(3, |i, stream| match i {
+    let (config, worker) = collector(5, |i, stream| match i {
         0 => reply(stream, "403 Forbidden", b"denied"),
         1 => reply(
             stream,
@@ -166,6 +166,18 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
             }
             .encode_to_vec(),
         ),
+        2 => reply(stream, "200 OK", b"\xffPRIVATE"),
+        3 => reply(
+            stream,
+            "200 OK",
+            &ExportTraceServiceResponse {
+                partial_success: Some(ExportTracePartialSuccess {
+                    rejected_spans: -1,
+                    error_message: "PRIVATE".into(),
+                }),
+            }
+            .encode_to_vec(),
+        ),
         _ => reply(stream, "200 OK", &[]),
     });
     let stats = runtime().block_on(async {
@@ -173,9 +185,9 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
             .await
             .unwrap();
         let counts = telemetry.0.as_ref().unwrap().1.clone();
-        // Avoid assuming that six concurrent submissions form three batches.
+        // Flush between attempts so each reply applies to exactly two spans.
         // The SDK snapshots each drain target before taking the next two.
-        for _ in 0..3 {
+        for _ in 0..5 {
             with_layer(&telemetry, || {
                 emit();
                 emit();
@@ -188,15 +200,85 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
         telemetry.shutdown().await.unwrap();
         counts.snapshot()
     });
-    assert_eq!(worker.join().unwrap().len(), 6);
+    assert_eq!(worker.join().unwrap().len(), 10);
     assert_eq!(
         stats,
         TraceExportStats {
             accepted: 3,
-            failed: 3,
+            failed: 7,
             rejected_requests: 1,
             ..Default::default()
         }
+    );
+}
+
+#[test]
+fn export_failure_logs_are_owned_by_the_batch_sampled_and_redacted() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let counts = Counts::default();
+    let sdk_error = Err(OTelSdkError::InternalFailure("PRIVATE".into()));
+    counts.observe_failure(CollectorFailure::Rejected(403));
+    counts.finish_export(3, &sdk_error);
+    counts.observe_failure(CollectorFailure::Partial(1));
+    counts.finish_export(3, &Ok(()));
+    for _ in 0..5 {
+        let error = CollectorFailure::Transport(std::io::Error::other("PRIVATE").into());
+        assert!(yams_diagnostics::find_source::<std::io::Error>(&error).is_some());
+        counts.observe_failure(error);
+        counts.finish_export(3, &sdk_error);
+    }
+    counts.finish_export(3, &sdk_error);
+    counts.finish_export(3, &Ok(()));
+
+    assert_eq!(counts.snapshot().accepted, 5);
+    assert_eq!(counts.snapshot().failed, 22);
+    let lines = logs.contents();
+    assert_eq!(
+        lines.matches("Trace batch export lost spans").count(),
+        4,
+        "{lines}"
+    );
+    for field in [
+        "otlp.rejected",
+        "status=403",
+        "otlp.partial",
+        "failed=1",
+        "otlp.transport",
+        "otlp.sdk",
+        "count=8",
+    ] {
+        assert!(lines.contains(field), "{lines}");
+    }
+    assert!(!lines.contains("PRIVATE"));
+}
+
+#[test]
+fn impossible_rejected_count_cannot_be_reported_as_a_valid_partial_success() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let counts = Counts::default();
+    counts.observe_failure(CollectorFailure::Partial(9));
+    counts.finish_export(2, &Ok(()));
+    counts.finish_export(1, &Ok(()));
+    assert_eq!(counts.snapshot().failed, 2);
+    assert_eq!(counts.snapshot().accepted, 1);
+    let lines = logs.contents();
+    assert!(
+        lines.contains("otlp.invalid_count") && lines.contains("rejected=9"),
+        "{lines}"
     );
 }
 
