@@ -34,8 +34,11 @@ enum ClientError {
     #[context(from = AdapterError)]
     #[error("adapter failed")]
     Adapter,
+    #[context(from = io::Error, diagnostic,)]
+    #[error("transport failed")]
+    Transport,
     #[cfg(any())]
-    #[context(from = MissingType)]
+    #[context(from = MissingType, diagnostic)]
     #[error("optional backend")]
     Disabled,
     #[cfg_attr(all(), cfg(any()))]
@@ -164,6 +167,57 @@ fn await_question_mark_records_the_async_call_site() {
 }
 
 #[test]
+fn projected_conversions_keep_the_await_site_and_the_downcastable_cause() {
+    async fn request(line: &mut u32) -> Result<(), ClientError> {
+        let write =
+            async { Err::<(), _>(io::Error::new(io::ErrorKind::BrokenPipe, "PRIVATE_MESSAGE")) };
+        *line = line!() + 1;
+        write.await?;
+        Ok(())
+    }
+
+    let mut line = 0;
+    let error = {
+        let mut task = pin!(request(&mut line));
+        let Poll::Ready(Err(error)) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("the request should immediately fail");
+        };
+        error
+    };
+    assert!(matches!(error, ClientError::Transport(_)));
+    let report = DiagnosticReport::capture(&error);
+    let [frame] = report.frames() else {
+        panic!("unexpected report {report}")
+    };
+    check_site(frame.location(), line);
+    assert_eq!(frame.operation(), "ClientError::Transport");
+    assert_eq!(frame.variant(), Some(frame.operation()));
+    assert_eq!(report.code(), "io.broken_pipe");
+    assert_eq!(
+        report.to_string().matches("ClientError::Transport").count(),
+        1
+    );
+    assert!(!format!("{error:?} {error} {report}").contains("PRIVATE_MESSAGE"));
+    let cause = yams_diagnostics::find_source::<io::Error>(&error).unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn explicit_projection_selects_a_variant_without_changing_location_only_calls() {
+    let line = line!() + 1;
+    let error = failure().diagnose(AdapterError::Audio).unwrap_err();
+    let report = DiagnosticReport::capture(&error);
+    check_site(report.frames()[0].location(), line);
+    assert_eq!(report.code(), "io.unexpected_eof");
+    assert_eq!(report.frames()[0].operation(), "AdapterError::Audio");
+    let plain = failure().at(AdapterError::Video).unwrap_err();
+    assert!(DiagnosticReport::capture(&plain).reason().is_none());
+    let result: Result<u8, io::Error> = Ok(7);
+    assert_eq!(result.diagnose::<AdapterError>(|_| panic!()).unwrap(), 7);
+}
+
+#[test]
 fn generic_enums_keep_bounds_and_unmarked_fields() {
     #[with_context]
     #[derive(Debug, Error)]
@@ -179,6 +233,7 @@ fn generic_enums_keep_bounds_and_unmarked_fields() {
     }
     let err: Generic<u8> = io::Error::from(io::ErrorKind::TimedOut).into();
     assert!(matches!(err, Generic::Io(_)));
+    assert!(DiagnosticReport::capture(&err).reason().is_none());
     let mut other = Generic::Other { detail: 5 };
     assert!(yams_diagnostics::HasContext::context_mut(&mut other).is_none());
     assert!(matches!(other, Generic::Other { detail: 5 }));
