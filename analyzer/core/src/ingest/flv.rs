@@ -631,7 +631,9 @@ fn process_decoded_flv_tag(
                 if track.sample_rate.is_none() {
                     track.sample_rate = sample_rate;
                 }
-                if track.channels.is_none() {
+                // Legacy FLV AAC flags are placeholders, including on the
+                // raw packets following an ASC with an unknown layout.
+                if track.channels.is_none() && codec != CodecKind::Aac {
                     track.channels = channels;
                 }
             }
@@ -655,7 +657,7 @@ fn process_decoded_flv_tag(
                     track.sample_rate = asc
                         .sampling_frequency
                         .or_else(|| asc.sampling_frequency_index.get_sampling_frequency());
-                    track.channels = Some(asc.channel_configuration as u16);
+                    track.channels = asc.core_channels().map(u16::from);
                     track.decoder_config = Some(body.clone());
                 } else {
                     frame_corrupted = true;
@@ -1055,6 +1057,30 @@ mod tests {
         ];
         tag.extend_from_slice(body);
         tag.into()
+    }
+
+    #[test]
+    fn aac_uses_the_asc_without_inventing_a_layout_for_raw_tags() {
+        for (asc, expected) in [
+            (&[0x11, 0x80, 4, 0xc4, 0, 0, 0, 0][..], Some(1)),
+            (&[0x11, 0xb8], Some(8)),
+            (&[0x11, 0x80, 4, 0xc0, 0, 0, 0, 0], None),
+        ] {
+            let header = audio_tag(&[b"\xaf\x00".as_slice(), asc].concat());
+            let data = audio_tag(b"\xaf\x01\x42");
+            let mut file = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
+            for tag in [header, data] {
+                file.extend_from_slice(&tag);
+                file.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+            }
+            let session = crate::AnalysisSession::from_bytes("aac.flv", file.into(), None).unwrap();
+            let track = &session.tracks[0];
+            assert_eq!(track.channels, expected);
+            assert_eq!(track.sample_rate, Some(48_000));
+            assert_eq!(track.decoder_config.as_deref(), Some(asc));
+            assert_eq!(session.frames[0].kind, FrameKind::Config);
+            assert_eq!(session.frames[1].kind, FrameKind::Audio);
+        }
     }
 
     #[test]
