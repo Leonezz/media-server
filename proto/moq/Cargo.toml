@@ -13,6 +13,7 @@ crate-type = ["lib"]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 quinn-proto = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }

@@ -110,7 +110,7 @@ impl Default for MoqClientConfig {
         Self {
             session: Default::default(),
             underlay: MoqUnderlayPreference::AutoUrl,
-            cert_verification: MoqCertVerification::SkipVerification,
+            cert_verification: MoqCertVerification::SystemRoots,
             sni_server_name_override: None,
             bind_address: None,
             auth: None,
@@ -138,6 +138,12 @@ impl MoqClientConfig {
     /// Configure standard X.509 CA chain verification against `roots`.
     pub fn with_root_store(mut self, roots: Arc<rustls::RootCertStore>) -> Self {
         self.cert_verification = MoqCertVerification::RootStore(roots);
+        self
+    }
+
+    /// Explicitly disable server certificate verification (local testing / diagnostics only).
+    pub fn insecure(mut self) -> Self {
+        self.cert_verification = MoqCertVerification::SkipVerification;
         self
     }
 }

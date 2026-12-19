@@ -51,6 +51,9 @@ async fn run_tls_backend_suite<B: HttpClientBackend>() {
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec()));
 
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+    let tls_cfg = crate::tls::ClientTlsConfig::with_roots(Arc::new(roots));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_cfg = Arc::new(
         ServerConfig::builder_with_provider(provider)
@@ -112,7 +115,14 @@ async fn run_tls_backend_suite<B: HttpClientBackend>() {
 
     let tap = Arc::new(Mutex::new(MemoryTap::new()));
     let url = Url::parse(&format!("https://localhost:{port}/webrtc/v1/whip")).unwrap();
-    let client = HttpClient::<B>::new(HttpClientConfig::default(), &url).unwrap();
+    let client = HttpClient::<B>::new(
+        HttpClientConfig {
+            tls: tls_cfg,
+            ..HttpClientConfig::default()
+        },
+        &url,
+    )
+    .unwrap();
     let (_u, head, mut conn) = client
         .execute_with_tap(
             &url,
