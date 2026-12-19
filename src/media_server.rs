@@ -42,8 +42,6 @@ fn main() {
 }
 
 async fn async_main(config: yam_server::config::AppConfig) {
-    let obs_hub = ObservabilityHub::with_defaults();
-
     let otlp = observability::OtlpRuntime::start(config.otlp().clone())
         .await
         .unwrap_or_else(|error| {
@@ -62,6 +60,7 @@ async fn async_main(config: yam_server::config::AppConfig) {
         process::exit(1);
     }
 
+    let obs_hub = ObservabilityHub::with_defaults();
     let outcome = yam_server::app_run_with_observability(config, obs_hub).await;
     if let Err(error) = &outcome {
         log_failure!(

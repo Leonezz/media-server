@@ -24,6 +24,11 @@ pub enum ObservabilityError {
     #[context]
     #[error("could not drain the OTLP provider")]
     OtlpShutdown,
+    #[context]
+    #[error("could not read process CPU usage")]
+    CpuUsage,
+    #[error("CPU sampler lock poisoned")]
+    CpuSamplerPoisoned,
     #[error("CPU profiling is disabled")]
     ProfilingDisabled,
     #[error("another cpu profile capture is already in progress")]
@@ -55,6 +60,8 @@ impl Diagnostic for ObservabilityError {
             Self::OtlpStartupWorker(source) => source.diagnostic_or("otlp.start_worker"),
             Self::OtlpShutdownWorker(source) => source.diagnostic_or("otlp.shutdown_worker"),
             Self::OtlpShutdown(source) => source.diagnostic_or("otlp.shutdown"),
+            Self::CpuUsage(source) => source.diagnostic_or("cpu.read"),
+            Self::CpuSamplerPoisoned => reason!("cpu.poisoned"),
             Self::ProfilingDisabled => reason!("profile.disabled"),
             Self::ProfilingBusy => reason!("profile.busy"),
             Self::ProfileStart(source) => source.diagnostic_or("profile.start"),

@@ -2,7 +2,15 @@ use super::models::CpuOverheadSnapshot;
 
 #[cfg(feature = "cpu-stats")]
 mod imp {
-    use std::{sync::Mutex, time::Instant};
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
+
+    use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
+
+    use crate::ObservabilityError;
 
     use super::CpuOverheadSnapshot;
 
@@ -18,11 +26,11 @@ mod imp {
     }
 
     #[cfg(unix)]
-    fn read_raw_usage() -> RawProcessUsage {
+    fn read_raw_usage() -> io::Result<RawProcessUsage> {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
         if rc != 0 {
-            return RawProcessUsage::default();
+            return Err(io::Error::last_os_error());
         }
 
         let user_usec = (usage.ru_utime.tv_sec.max(0) as u64)
@@ -39,7 +47,7 @@ mod imp {
 
         let (rss_bytes, thread_count) = read_live_rss_and_threads(peak_rss_bytes);
 
-        RawProcessUsage {
+        Ok(RawProcessUsage {
             user_usec,
             sys_usec,
             rss_bytes,
@@ -47,12 +55,12 @@ mod imp {
             thread_count,
             voluntary_csw: usage.ru_nvcsw.max(0) as u64,
             involuntary_csw: usage.ru_nivcsw.max(0) as u64,
-        }
+        })
     }
 
     #[cfg(not(unix))]
-    fn read_raw_usage() -> RawProcessUsage {
-        RawProcessUsage::default()
+    fn read_raw_usage() -> io::Result<RawProcessUsage> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     #[cfg(target_os = "macos")]
@@ -104,16 +112,20 @@ mod imp {
         (fallback_rss, 0)
     }
 
-    #[derive(Debug)]
+    type Reading = Result<CpuOverheadSnapshot, Arc<ObservabilityError>>;
+
+    #[derive(Debug, Default)]
     struct SamplerInner {
-        last_at: Instant,
-        last_raw: RawProcessUsage,
-        logical_cores: usize,
-        cached: CpuOverheadSnapshot,
+        // Throttle failed reads as well. Only successful samples establish
+        // the baseline for the next delta.
+        attempted: Option<(Instant, Reading)>,
+        baseline: Option<(Instant, RawProcessUsage)>,
+        failures: FailureCount,
     }
 
     #[derive(Debug)]
     pub struct CpuSampler {
+        logical_cores: usize,
         inner: Mutex<SamplerInner>,
     }
 
@@ -125,61 +137,93 @@ mod imp {
 
     impl CpuSampler {
         pub fn new() -> Self {
-            let logical_cores = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .max(1);
-            let raw = read_raw_usage();
-            let initial = CpuOverheadSnapshot {
-                total_cpu_pct: 0.0,
-                normalized_cpu_pct: 0.0,
-                user_cpu_pct: 0.0,
-                system_cpu_pct: 0.0,
-                user_time_ms: raw.user_usec / 1000,
-                system_time_ms: raw.sys_usec / 1000,
-                rss_bytes: raw.rss_bytes,
-                peak_rss_bytes: raw.peak_rss_bytes,
-                thread_count: raw.thread_count,
-                voluntary_csw_per_sec: 0.0,
-                involuntary_csw_per_sec: 0.0,
-                logical_cores,
+            let sampler = Self {
+                logical_cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
+                inner: Mutex::default(),
             };
-            Self {
-                inner: Mutex::new(SamplerInner {
-                    last_at: Instant::now(),
-                    last_raw: raw,
-                    logical_cores,
-                    cached: initial,
-                }),
-            }
+            // Start the first measurement interval now, including when used by a profile.
+            sampler.sample();
+            sampler
         }
 
+        /// Optional enrichment for overviews and profiles. The sampler owns
+        /// failure reporting so polling consumers do not each log it again.
         pub fn sample(&self) -> Option<CpuOverheadSnapshot> {
-            let mut guard = self.inner.lock().ok()?;
-            let now = Instant::now();
-            let elapsed = now.duration_since(guard.last_at);
-            if elapsed.as_millis() < 250 {
-                return Some(guard.cached.clone());
+            self.try_sample().unwrap_or_default()
+        }
+
+        pub fn try_sample(&self) -> Result<Option<CpuOverheadSnapshot>, Arc<ObservabilityError>> {
+            self.sample_with(Instant::now(), read_raw_usage).map(Some)
+        }
+
+        fn sample_with(
+            &self,
+            now: Instant,
+            read: impl FnOnce() -> io::Result<RawProcessUsage>,
+        ) -> Reading {
+            let mut guard = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    *guard = SamplerInner::default();
+                    self.inner.clear_poison();
+                    drop(guard);
+                    let error = ObservabilityError::CpuSamplerPoisoned;
+                    log_failure!(
+                        WARN,
+                        "cpu.sample",
+                        &error,
+                        error.diagnostic_or("cpu.sampler"),
+                        "Reset interrupted CPU sample"
+                    );
+                    return Err(Arc::new(error));
+                }
+            };
+            if let Some((attempt, reading)) = &guard.attempted
+                && now.duration_since(*attempt).as_millis() < 250
+            {
+                return reading.clone();
             }
 
-            let cur = read_raw_usage();
+            let cur = match read().ctx(ObservabilityError::CpuUsage, |error| {
+                frame!("cpu.read_usage").with_reason(error.diagnostic())
+            }) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    let error = Arc::new(error);
+                    guard.attempted = Some((now, Err(error.clone())));
+                    let sample = guard.failures.record();
+                    drop(guard);
+                    crate::counter!("yams_process_cpu_read_failures_total").increment(1);
+                    if let Some(count) = sample {
+                        log_failure!(
+                            WARN,
+                            "cpu.sample",
+                            error.as_ref(),
+                            error.diagnostic_or("cpu.read"),
+                            "Process CPU sample unavailable",
+                            count = count
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            let previous = guard.baseline;
+            let (last_at, last_raw) = previous.unwrap_or((now, cur));
+            let elapsed = now.duration_since(last_at);
             let dt_sec = elapsed.as_secs_f64().max(1e-3);
             let dt_usec = (dt_sec * 1_000_000.0).max(1.0);
 
-            let du = cur.user_usec.saturating_sub(guard.last_raw.user_usec) as f64;
-            let ds = cur.sys_usec.saturating_sub(guard.last_raw.sys_usec) as f64;
-            let d_vcsw = cur
-                .voluntary_csw
-                .saturating_sub(guard.last_raw.voluntary_csw) as f64;
-            let d_icsw = cur
-                .involuntary_csw
-                .saturating_sub(guard.last_raw.involuntary_csw) as f64;
+            let du = cur.user_usec.saturating_sub(last_raw.user_usec) as f64;
+            let ds = cur.sys_usec.saturating_sub(last_raw.sys_usec) as f64;
+            let d_vcsw = cur.voluntary_csw.saturating_sub(last_raw.voluntary_csw) as f64;
+            let d_icsw = cur.involuntary_csw.saturating_sub(last_raw.involuntary_csw) as f64;
 
             let user_cpu_pct = ((du / dt_usec) * 100.0 * 100.0).round() / 100.0;
             let system_cpu_pct = ((ds / dt_usec) * 100.0 * 100.0).round() / 100.0;
             let total_cpu_pct = ((user_cpu_pct + system_cpu_pct) * 100.0).round() / 100.0;
             let normalized_cpu_pct =
-                (((total_cpu_pct / guard.logical_cores as f64) * 100.0).round() / 100.0).min(100.0);
+                (((total_cpu_pct / self.logical_cores as f64) * 100.0).round() / 100.0).min(100.0);
 
             let snap = CpuOverheadSnapshot {
                 total_cpu_pct,
@@ -193,9 +237,15 @@ mod imp {
                 thread_count: cur.thread_count,
                 voluntary_csw_per_sec: ((d_vcsw / dt_sec) * 10.0).round() / 10.0,
                 involuntary_csw_per_sec: ((d_icsw / dt_sec) * 10.0).round() / 10.0,
-                logical_cores: guard.logical_cores,
+                logical_cores: self.logical_cores,
             };
 
+            guard.baseline = Some((now, cur));
+            guard.attempted = Some((now, Ok(snap.clone())));
+            drop(guard);
+            if previous.is_none() {
+                return Ok(snap);
+            }
             crate::gauge!("yams_process_cpu_usage_percent").set(snap.total_cpu_pct);
             crate::gauge!("yams_process_cpu_user_percent").set(snap.user_cpu_pct);
             crate::gauge!("yams_process_cpu_system_percent").set(snap.system_cpu_pct);
@@ -204,10 +254,104 @@ mod imp {
                 crate::gauge!("yams_process_threads").set(snap.thread_count as f64);
             }
 
-            guard.last_at = now;
-            guard.last_raw = cur;
-            guard.cached = snap.clone();
-            Some(snap)
+            Ok(snap)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use std::time::Duration;
+
+        use super::*;
+
+        #[test]
+        fn failed_samples_are_cached_but_never_replace_the_last_counter_baseline() {
+            let logs = yams_diagnostics::testing::LogBuffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(logs.writer())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let sampler = CpuSampler {
+                logical_cores: 2,
+                inner: Mutex::default(),
+            };
+            let start = Instant::now();
+            let read = |user_usec| {
+                Ok(RawProcessUsage {
+                    user_usec,
+                    rss_bytes: 123,
+                    ..Default::default()
+                })
+            };
+            let failed = || Err(io::Error::new(io::ErrorKind::PermissionDenied, "PRIVATE"));
+            let first = sampler.sample_with(start, failed).unwrap_err();
+            assert!(matches!(first.as_ref(), ObservabilityError::CpuUsage(_)));
+            let source = yams_diagnostics::find_source::<io::Error>(first.as_ref()).unwrap();
+            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+            let report = yams_diagnostics::DiagnosticReport::capture(first.as_ref());
+            assert_eq!(report.code(), "io.permission_denied");
+            assert!(report.to_string().contains("cpu.read_usage"));
+            let cached = sampler
+                .sample_with(start + Duration::from_millis(249), || panic!("early retry"))
+                .unwrap_err();
+            assert!(Arc::ptr_eq(&first, &cached));
+
+            let initial = sampler
+                .sample_with(start + Duration::from_secs(1), || read(900_000_000))
+                .unwrap();
+            assert_eq!(initial.total_cpu_pct, 0.0);
+            assert_eq!(initial.rss_bytes, 123);
+            for sec in 2..=4 {
+                sampler
+                    .sample_with(start + Duration::from_secs(sec), failed)
+                    .unwrap_err();
+            }
+            let recovered = sampler
+                .sample_with(start + Duration::from_secs(5), || read(901_000_000))
+                .unwrap();
+            assert_eq!(recovered.total_cpu_pct, 25.0);
+            assert_eq!(recovered.normalized_cpu_pct, 12.5);
+
+            let output = logs.contents();
+            assert_eq!(
+                output.matches("Process CPU sample unavailable").count(),
+                3,
+                "{output}"
+            );
+            assert!(output.contains("count=4") && output.contains("io.permission_denied"));
+            assert!(!output.contains("PRIVATE"));
+        }
+
+        #[test]
+        fn poisoned_sampler_invalidates_the_baseline_and_recovers() {
+            let sampler = CpuSampler {
+                logical_cores: 1,
+                inner: Mutex::default(),
+            };
+            assert!(
+                std::panic::catch_unwind(|| {
+                    sampler
+                        .sample_with(Instant::now(), || panic!("interrupted read"))
+                        .unwrap();
+                })
+                .is_err()
+            );
+            let error = sampler.try_sample().unwrap_err();
+            assert!(matches!(
+                error.as_ref(),
+                ObservabilityError::CpuSamplerPoisoned
+            ));
+            let recovered = sampler
+                .sample_with(Instant::now(), || {
+                    Ok(RawProcessUsage {
+                        user_usec: 90_000_000,
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            assert_eq!(recovered.total_cpu_pct, 0.0);
         }
     }
 }
@@ -222,6 +366,13 @@ mod imp {
     impl CpuSampler {
         pub const fn new() -> Self {
             Self
+        }
+
+        pub const fn try_sample(
+            &self,
+        ) -> Result<Option<CpuOverheadSnapshot>, std::sync::Arc<crate::ObservabilityError>>
+        {
+            Ok(None)
         }
 
         pub const fn sample(&self) -> Option<CpuOverheadSnapshot> {

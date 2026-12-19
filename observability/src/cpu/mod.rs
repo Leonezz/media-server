@@ -40,7 +40,24 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "cpu-stats")]
+    #[test]
+    fn inactive_sampling_is_absent() {
+        assert!(
+            crate::ObservabilityHub::noop()
+                .sample_cpu()
+                .unwrap()
+                .is_none()
+        );
+        #[cfg(not(feature = "cpu-stats"))]
+        assert!(
+            crate::ObservabilityHub::with_defaults()
+                .sample_cpu()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(all(feature = "cpu-stats", unix))]
     #[test]
     fn cpu_sampler_returns_valid_snapshot() {
         let sampler = CpuSampler::new();

@@ -95,9 +95,25 @@ pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> R
 
 /// `GET /rest/v1/system/cpu`
 pub(crate) async fn serve_system_cpu(State(ctx): State<HttpServerContext>) -> Response {
-    match ctx.observability.sample_cpu() {
-        Some(snap) => json_response(StatusCode::OK, snap),
-        None => json_response(
+    if !ctx.observability.is_active() {
+        return json_response(
+            StatusCode::NOT_IMPLEMENTED,
+            serde_json::json!({ "enabled": false, "error": "CPU sampling is disabled for this instance" }),
+        );
+    }
+    cpu_response(ctx.observability.sample_cpu())
+}
+
+fn cpu_response(
+    sample: Result<Option<observability::CpuOverheadSnapshot>, std::sync::Arc<ObservabilityError>>,
+) -> Response {
+    match sample {
+        Ok(Some(snap)) => json_response(StatusCode::OK, snap),
+        Err(_) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "enabled": true, "error": "CPU sample unavailable" }),
+        ),
+        Ok(None) => json_response(
             StatusCode::NOT_IMPLEMENTED,
             serde_json::json!({
                 "enabled": false,
@@ -218,4 +234,30 @@ pub(crate) async fn serve_overview(
             http_delivery: delivery.snapshot(),
         },
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cpu_read_failure_is_distinct_from_disabled_and_keeps_details_private() {
+        assert_eq!(cpu_response(Ok(None)).status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            cpu_response(Ok(Some(Default::default()))).status(),
+            StatusCode::OK
+        );
+        let error = std::io::Error::other("PRIVATE");
+        let response = cpu_response(Err(std::sync::Arc::new(ObservabilityError::CpuUsage(
+            yams_diagnostics::ContextError::new(error),
+        ))));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"enabled": true, "error": "CPU sample unavailable"})
+        );
+    }
 }

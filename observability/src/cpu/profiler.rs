@@ -107,7 +107,6 @@ mod imp {
         let cpu_before: Option<CpuOverheadSnapshot> = sampler
             .and_then(|s| s.sample())
             .or_else(|| local_sampler.sample());
-        let _ = local_sampler.sample();
 
         let started = Instant::now();
         let guard = pprof::ProfilerGuardBuilder::default()

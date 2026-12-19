@@ -203,10 +203,12 @@ mod imp {
             ObservabilityCapabilities::current()
         }
 
-        pub fn sample_cpu(&self) -> Option<CpuOverheadSnapshot> {
+        /// Disabled samplers return no data. A failed reading remains
+        /// distinguishable until the sampler's next refresh.
+        pub fn sample_cpu(&self) -> Result<Option<CpuOverheadSnapshot>, Arc<ObservabilityError>> {
             self.inner
                 .as_ref()
-                .and_then(|inner| inner.cpu_sampler.sample())
+                .map_or(Ok(None), |inner| inner.cpu_sampler.try_sample())
         }
 
         pub async fn capture_cpu_profile(
@@ -376,8 +378,10 @@ mod imp {
             ObservabilityCapabilities::current()
         }
 
-        pub const fn sample_cpu(&self) -> Option<CpuOverheadSnapshot> {
-            None
+        pub const fn sample_cpu(
+            &self,
+        ) -> Result<Option<CpuOverheadSnapshot>, std::sync::Arc<ObservabilityError>> {
+            Ok(None)
         }
 
         pub async fn capture_cpu_profile(
