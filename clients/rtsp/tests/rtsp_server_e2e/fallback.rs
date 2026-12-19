@@ -146,7 +146,7 @@ async fn send_media(
     let mut opus_rtp = vec![
         0x80, 0xEF, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x55, 0x66, 0x77, 0x88,
     ];
-    opus_rtp.extend_from_slice(b"opus-tcp");
+    opus_rtp.extend_from_slice(b"\xfcopus-tcp"); // One 20 ms stereo Opus packet.
     dialog
         .send(RtspMessage::Interleaved(
             RtspInterleavedPacket::try_new(audio_channel, opus_rtp.into()).unwrap(),

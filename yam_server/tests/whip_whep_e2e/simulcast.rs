@@ -197,7 +197,7 @@ pub(super) async fn switch_layers() {
                 .unwrap(),
             );
             let mut raw = hdr.encode_to_vec().unwrap();
-            raw.extend_from_slice(b"SIM_OPUS");
+            raw.extend_from_slice(b"\xfcSIM_OPUS"); // One 20 ms stereo Opus packet.
             let protected = srtp.outbound.protect_rtp(&raw).unwrap();
             whip_sock.send(&protected).await.unwrap();
         };
