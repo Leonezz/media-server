@@ -57,8 +57,8 @@ impl HevcDecoder {
         let picture = session.picture_references(target.id).ok_or_else(|| {
             session
                 .reference_error(target.id)
-                .unwrap_or("Missing HEVC slice or parameter sets")
-                .to_owned()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "Missing HEVC slice or parameter sets".to_owned())
         })?;
         let start = decode_start(picture)
             .ok_or("HEVC RASL skipped at random access: preceding GOP unavailable")?;

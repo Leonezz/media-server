@@ -18,7 +18,7 @@ use h264r_decoder::{
     slice::{SliceHeader, SliceType},
 };
 
-use analyzer_core::{AnalyzerError, FrameId, model::BlockRect};
+use analyzer_core::{AnalyzerError, FrameId, ReferenceError, model::BlockRect};
 use codec_h264::{
     errors::H264CodecError, slice::AvcParameterSets, sps::chroma_format_idc::ChromaFormatIdc,
 };
@@ -37,6 +37,8 @@ pub(super) enum ReconstructionError {
     Backend,
     #[context(from = AnalyzerError, diagnostic)]
     Source,
+    #[context(from = ReferenceError, diagnostic)]
+    Index,
     SliceCount(usize),
     Invalid(&'static str),
 }
@@ -47,6 +49,7 @@ impl ReconstructionError {
             Self::Header(_) => "Invalid AVC slice header",
             Self::Backend(_) => "AVC macroblock decoding failed",
             Self::Source(_) => "AVC slice data unavailable",
+            Self::Index(_) => "AVC reference index unavailable",
             Self::SliceCount(_) => "AVC block inspection requires one slice per picture",
             Self::Invalid(message) => message,
         }
@@ -64,6 +67,7 @@ impl Diagnostic for ReconstructionError {
             Self::Header(error) => error.diagnostic_or("avc.block_header"),
             Self::Backend(_) => reason!("avc.block_backend"),
             Self::Source(error) => error.diagnostic_or("avc.block_source"),
+            Self::Index(error) => error.diagnostic_or("avc.block_index"),
             Self::SliceCount(count) => reason!("avc.block_slice_count", count = *count),
             Self::Invalid(_) => reason!("avc.block_invalid"),
         })

@@ -400,9 +400,12 @@ fn inspect_picture(
 ) -> Result<Option<AvcBlockMap>, ReconstructionError> {
     use ReconstructionError::Invalid;
 
-    let picture = session
-        .picture_references(id)
-        .ok_or(Invalid("Missing AVC picture index"))?;
+    let Some(picture) = session.picture_references(id) else {
+        if let Some(error) = session.reference_error(id) {
+            return Err(error.clone().into());
+        }
+        return Err(Invalid("Missing AVC picture index"));
+    };
     if !selected && !picture.is_reference {
         return Ok(None);
     }
