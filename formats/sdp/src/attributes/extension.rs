@@ -27,13 +27,16 @@ pub trait SdpExtensionInspector {
     ) {
     }
 
+    /// Return true when the inspector owns the parameter span, including on
+    /// a diagnosed failure. Otherwise the parent records one opaque field.
     fn inspect_fmtp_params<'a>(
         &self,
         _fmt: u8,
         _encoding_name: Option<&str>,
         _params: &'a str,
         _c: &mut InspectTextReader<'a>,
-    ) {
+    ) -> bool {
+        false
     }
 }
 

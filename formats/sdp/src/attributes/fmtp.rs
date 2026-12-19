@@ -4,11 +4,45 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::SDPError;
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Clone, WireSchema)]
 #[wire(name = "fmtp")]
+#[wire_transient(space)]
 pub struct FormatParameters {
     pub fmt: u8,
     pub params: String,
+}
+
+impl fmt::Debug for FormatParameters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FormatParameters")
+            .field("fmt", &self.fmt)
+            .field("params_bytes", &self.params.len())
+            .finish()
+    }
+}
+
+impl FormatParameters {
+    pub(super) fn decode_with<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        inspect: impl FnOnce(u8, &'a str, &mut wire_codec::InspectTextReader<'a>) -> bool,
+    ) -> Result<Self, SDPError> {
+        let f = &Self::F;
+        let s = c.remaining_str();
+        let (first, second) = s
+            .split_once(' ')
+            .ok_or(SDPError::InvalidAttributeLine("fmtp"))?;
+        let fmt = super::number(c, f.fmt, first, "fmtp_fmt")?;
+        c.record_str(f.space, &s[first.len()..first.len() + 1]);
+        let mut expanded = false;
+        c.inspect_with_tracer(|tc| expanded = inspect(fmt, second, tc));
+        if !expanded {
+            c.record_str(f.params, second);
+        }
+        Ok(Self {
+            fmt,
+            params: second.to_owned(),
+        })
+    }
 }
 
 impl TextInspect for FormatParameters {
@@ -16,15 +50,7 @@ impl TextInspect for FormatParameters {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
-        let f = &Self::F;
-        let s = c.remaining_str();
-        let (first, second) = s
-            .split_once(' ')
-            .ok_or(SDPError::InvalidAttributeLine("fmtp"))?;
-        let fmt =
-            c.parse_uint_str::<u8, _, _>(f.fmt, first, |err| SDPError::integer("fmtp_fmt", err))?;
-        let params = c.record_str(f.params, second).to_owned();
-        Ok(Self { fmt, params })
+        Self::decode_with(c, |_, _, _| false)
     }
 }
 

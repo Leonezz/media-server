@@ -258,12 +258,15 @@ impl SdpExtensionInspector for HevcFmtpSdpInspector {
         encoding_name: Option<&str>,
         params: &'a str,
         c: &mut InspectTextReader<'a>,
-    ) {
+    ) -> bool {
         if encoding_name
             .is_some_and(|enc| enc.eq_ignore_ascii_case("H265") || enc.eq_ignore_ascii_case("HEVC"))
         {
+            // The cursor keeps the failed field and its diagnostic on error.
             let _ = c.scope_str(RtpHevcFmtp::SCHEMA.root, params, RtpHevcFmtp::decode_text);
+            return true;
         }
+        false
     }
 }
 

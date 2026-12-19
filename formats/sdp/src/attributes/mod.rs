@@ -16,6 +16,21 @@ use wire_codec::{TextCursor, TextInspect, WireSchema};
 
 use crate::{CRLF, errors::SDPError};
 
+fn number<'a, N>(
+    c: &mut impl TextCursor<'a>,
+    field: wire_codec::FieldSpec,
+    token: &'a str,
+    name: &'static str,
+) -> Result<N, SDPError>
+where
+    N: FromStr<Err = std::num::ParseIntError> + Copy + Into<u64> + wire_codec::InspectLabel,
+{
+    let root = c.root_str();
+    c.parse_uint_str(field, token, |source| {
+        SDPError::integer_at(name, root, token, source)
+    })
+}
+
 /// 5.13. Attributes ("a=")
 /// a=<attribute-name>
 /// a=<attribute-name>:<attribute-value>
@@ -24,6 +39,7 @@ use crate::{CRLF, errors::SDPError};
 #[wire_scope(rtpmap)]
 #[wire_scope(fmtp)]
 #[wire_transient(attr_value)]
+#[wire_transient(colon)]
 pub struct SDPTrivialAttribute {
     pub name: String,
     pub value: Option<String>,
@@ -100,7 +116,10 @@ impl SDPAttribute {
             Some((k, v)) => (k, true, v),
             None => (s, false, ""),
         };
-        let _ = c.record_str(f.name, k);
+        c.record_str(f.name, k);
+        if has_colon {
+            c.record_str(f.colon, &s[k.len()..k.len() + 1]);
+        }
         match k {
             #[allow(deprecated)]
             "cat" => Ok(Self::Cat(c.record_str(f.attr_value, v).to_owned())),
@@ -142,20 +161,10 @@ impl SDPAttribute {
             )?)),
             "fmtp" => {
                 let fp = c.scope_str(f.fmtp, v, |fc| {
-                    let fp_f = &FormatParameters::F;
-                    let (first, second) = fc
-                        .remaining_str()
-                        .split_once(' ')
-                        .ok_or(SDPError::InvalidAttributeLine("fmtp"))?;
-                    let fmt = fc.parse_uint_str::<u8, _, _>(fp_f.fmt, first, |err| {
-                        SDPError::integer("fmtp_fmt", err)
-                    })?;
-                    let params = fc.record_str(fp_f.params, second).to_owned();
-                    fc.inspect_with_tracer(|tc| {
+                    FormatParameters::decode_with(fc, |fmt, params, tc| {
                         let codec_name = lookup_codec(fmt);
-                        ext.inspect_fmtp_params(fmt, codec_name.as_deref(), second, tc);
-                    });
-                    Ok::<_, SDPError>(FormatParameters { fmt, params })
+                        ext.inspect_fmtp_params(fmt, codec_name.as_deref(), params, tc)
+                    })
                 })?;
                 Ok(Self::Fmtp(fp))
             }

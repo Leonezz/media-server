@@ -24,6 +24,7 @@ pub enum SDPError {
     InvalidInteger {
         field: &'static str,
         origin: SourceLocation,
+        range: Option<std::ops::Range<usize>>,
         #[source]
         source: ParseIntError,
     },
@@ -64,7 +65,18 @@ impl SDPError {
     pub fn integer(field: &'static str, source: ParseIntError) -> Self {
         Self::InvalidInteger {
             field,
+            range: None,
             source,
+            origin: SourceLocation::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub fn integer_at(field: &'static str, root: &str, token: &str, source: ParseIntError) -> Self {
+        Self::InvalidInteger {
+            field,
+            source,
+            range: wire_codec::subslice_byte_range(root.as_bytes(), token.as_bytes()),
             origin: SourceLocation::caller(),
         }
     }
@@ -99,8 +111,19 @@ impl Diagnostic for SDPError {
             Self::Io(_) => reason!("sdp.io"),
             Self::FMTError(_) => reason!("sdp.format"),
             Self::InvalidPayload(_) => reason!("sdp.invalid_payload"),
-            Self::InvalidInteger { field, origin, .. } => {
-                reason!("sdp.invalid_integer", field).with_origin(origin)
+            Self::InvalidInteger {
+                field,
+                origin,
+                ref range,
+                ..
+            } => {
+                let mut reason = reason!("sdp.invalid_integer", field).with_origin(origin);
+                if let Some(span) = range {
+                    reason = reason
+                        .field("byte_offset", span.start)
+                        .field("bytes", span.len());
+                }
+                reason
             }
             Self::InvalidDecimal { field, origin, .. } => {
                 reason!("sdp.invalid_decimal", field).with_origin(origin)
