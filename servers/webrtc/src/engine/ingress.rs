@@ -487,7 +487,12 @@ impl WebRtcPeerEngine {
                 (drain.ready, started)
             };
             for item in items {
-                let config = match rtp_adapter::extract_inband_video_config(&item) {
+                let config = match rtp_adapter::extract_inband_video_config(
+                    &item,
+                    self.ingress.video_layers[layer_idx]
+                        .last_config_sig
+                        .as_deref(),
+                ) {
                     Ok(config) => config,
                     Err(error) => {
                         if let Some(count) =
@@ -514,17 +519,11 @@ impl WebRtcPeerEngine {
                         self.ingress.video_layers[layer_idx].width = Some(w);
                         self.ingress.video_layers[layer_idx].height = Some(h);
                     }
-                    let changed = self.ingress.video_layers[layer_idx]
-                        .last_config_sig
-                        .as_ref()
-                        .is_none_or(|prev| prev.as_slice() != sig.as_slice());
-                    if changed {
-                        self.ingress.video_layers[layer_idx].last_config_sig = Some(sig);
-                        self.obs.on_sps_pps_updated();
-                        self.events.push_back(WebRtcPeerEvent::IngressMediaFrame(
-                            config_frame.with_video_layer(layer_tag.clone()),
-                        ));
-                    }
+                    self.ingress.video_layers[layer_idx].last_config_sig = Some(sig);
+                    self.obs.on_sps_pps_updated();
+                    self.events.push_back(WebRtcPeerEvent::IngressMediaFrame(
+                        config_frame.with_video_layer(layer_tag.clone()),
+                    ));
                 }
                 let layer = &mut self.ingress.video_layers[layer_idx];
                 let clock = layer.ts_anchor.get_or_insert_with(|| {

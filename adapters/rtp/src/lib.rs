@@ -281,19 +281,7 @@ fn frame_from_rtp(
             }
             RtpBufferVideoItem::Hevc(hevc) => {
                 let is_irap = hevc.is_irap;
-                let mut nal_units = Vec::with_capacity(hevc.nal_units.len() + 3);
-                if is_irap {
-                    if let Some(vps) = hevc.vps {
-                        nal_units.push(vps);
-                    }
-                    if let Some(sps) = hevc.sps {
-                        nal_units.push(sps);
-                    }
-                    if let Some(pps) = hevc.pps {
-                        nal_units.push(pps);
-                    }
-                }
-                nal_units.extend(hevc.nal_units);
+                let nal_units = hevc.nal_units;
                 MediaFrame::Video {
                     frame_info: VideoFrameInfo::new(
                         VideoCodecCommon::HEVC,
@@ -347,11 +335,12 @@ fn frame_from_rtp(
     }
 }
 
-/// Return the signature and decoder config when the access unit carries one.
+/// Return a changed signature and decoder config, leaving the commit to the caller.
 /// Missing configuration is expected. A malformed set rejects this access unit,
 /// so the driver can continue with other completed units in the same batch.
 pub fn extract_inband_video_config(
     item: &RtpBufferItem,
+    previous: Option<&[u8]>,
 ) -> CodecCommonResult<Option<(Vec<u8>, MediaFrame)>> {
     let (sig, config) = match item {
         RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) => {
@@ -373,32 +362,15 @@ pub fn extract_inband_video_config(
             (sig, VideoConfig::from(record))
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Hevc(hevc)) => {
-            let (Some(sps_nalu), Some(pps_nalu)) = (&hevc.sps, &hevc.pps) else {
+            let Some(config) = hevc.inband_config() else {
                 return Ok(None);
             };
-            let sps = codec_hevc::params::HevcSps::try_from(sps_nalu)?;
-            let sps_bytes = sps_nalu.encode_to_bytes()?;
-            let pps_bytes = pps_nalu.encode_to_bytes()?;
-            let vps_bytes = hevc
-                .vps
-                .as_ref()
-                .map(WireEncode::encode_to_bytes)
-                .transpose()?;
-            let mut sig = Vec::with_capacity(12 + sps_bytes.len() + pps_bytes.len());
-            if let Some(ref vb) = vps_bytes {
-                sig.extend_from_slice(&(vb.len() as u32).to_be_bytes());
-                sig.extend_from_slice(vb);
+            // Reassembled frames share one snapshot. Avoid cloning a potentially
+            // large decoder record for every unchanged frame.
+            if previous == Some(config.0.as_slice()) {
+                return Ok(None);
             }
-            sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
-            sig.extend_from_slice(&sps_bytes);
-            sig.extend_from_slice(&pps_bytes);
-            let hvcc = codec_hevc::hvcc::HevcDecoderConfigurationRecord::try_from_parameter_sets(
-                vps_bytes.into_iter().collect(),
-                vec![sps_bytes],
-                vec![pps_bytes],
-                &sps,
-            )?;
-            (sig, VideoConfig::try_from(hvcc)?)
+            config.clone()
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Av1(av1)) => {
             let Some(seq) = av1.sequence_header.as_ref() else {
@@ -431,6 +403,9 @@ pub fn extract_inband_video_config(
     };
     if let VideoConfig::H264(avc) = &config {
         avc.validate_parameter_sets()?;
+    }
+    if previous == Some(sig.as_slice()) {
+        return Ok(None);
     }
     Ok(Some((
         sig,
