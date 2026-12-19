@@ -78,7 +78,7 @@ mod tests {
         use wire_codec::{BitHit, BitPos, NodeStatus, TextInspect};
         use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
 
-        let head = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=汉字 PRIVATE_BAD\r\nt=0 0\r\nm=video 5000 RTP/AVP 97\r\na=fmtp:97 PRIVATE_BAD\r\nm=audio 5002 RTP/AVP 97\r\n";
+        let head = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=\u{2603}\u{2606} PRIVATE_BAD\r\nt=0 0\r\nm=video 5000 RTP/AVP 97\r\na=fmtp:97 PRIVATE_BAD\r\nm=audio 5002 RTP/AVP 97\r\n";
         for (line, path) in [
             ("a=rtpmap:97 opus/PRIVATE_BAD/2", "rtpmap.clock_rate"),
             ("a=fmtp:PRIVATE_BAD stereo=1", "fmtp.fmt"),
