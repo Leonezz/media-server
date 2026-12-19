@@ -8,7 +8,9 @@ use mp4_formats::{
 use wire_codec::WireDecode;
 
 use crate::{
-    demux::{DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace},
+    demux::{
+        DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace, validate_cmaf_audio,
+    },
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::decode_moof,
 };
@@ -44,6 +46,7 @@ impl Default for Fmp4StreamDemuxConfig {
 /// Pure Sans-I/O incremental fMP4 / CMAF stream demuxer suitable for async chunked HTTP streams.
 pub struct Fmp4StreamDemuxEngine {
     config: Fmp4StreamDemuxConfig,
+    cmaf: bool,
     buf: BytesMut,
     bytes_consumed: u64,
     ftyp_brand: Option<String>,
@@ -57,6 +60,7 @@ impl Fmp4StreamDemuxEngine {
     pub fn new(config: Fmp4StreamDemuxConfig) -> Self {
         Self {
             config,
+            cmaf: false,
             buf: BytesMut::new(),
             bytes_consumed: 0,
             ftyp_brand: None,
@@ -64,6 +68,15 @@ impl Fmp4StreamDemuxEngine {
             tracks: DemuxTracks::default(),
             pending_moof: None,
             allow_optional_empty_mdat: false,
+        }
+    }
+
+    /// Require every audio description in each initialization to match a
+    /// supported CMAF profile, including unselected audio tracks.
+    pub fn new_cmaf(config: Fmp4StreamDemuxConfig) -> Self {
+        Self {
+            cmaf: true,
+            ..Self::new(config)
         }
     }
 
@@ -341,6 +354,9 @@ impl Fmp4StreamDemuxEngine {
                 ));
             }
             let moov = MovieBox::decode_exact(payload.clone())?;
+            if self.cmaf {
+                validate_cmaf_audio(&moov)?;
+            }
             let (mut tracks, file_info, startup_frames) =
                 DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
             if self.tracks.timeline_committed() {

@@ -28,7 +28,7 @@ impl RtmpClientEngine {
         now: Instant,
         frame: &MediaFrame,
         tap: &mut T,
-    ) -> RtmpClientResult<u64> {
+    ) -> RtmpClientResult<Option<u64>> {
         let RtmpClientPhase::Publishing { stream_id } = self.phase else {
             return Err(RtmpClientError::Protocol(format!(
                 "cannot publish media frame in phase {:?}",
@@ -36,18 +36,23 @@ impl RtmpClientEngine {
             )));
         };
 
-        let emit_mod_ex = self.config.enable_enhanced_rtmp && self.config.emit_mod_ex;
-        let tag =
-            self.flv_mux
-                .mux(frame, emit_mod_ex)
-                .ctx(RtmpClientError::FlvAdapter, |error| {
-                    frame!(
-                        "rtmp.mux",
-                        dts_ns = frame.get_decode_timestamp_ns(),
-                        payload_bytes = frame.payload_bytes_len()
-                    )
-                    .with_reason(error.diagnostic())
-                })?;
+        let options = if self.config.enable_enhanced_rtmp {
+            flv_adapter::FlvMuxOptions::enhanced(self.config.emit_mod_ex)
+        } else {
+            flv_adapter::FlvMuxOptions::STANDARD
+        };
+        let tag = self
+            .flv_mux
+            .mux(frame, options)
+            .ctx(RtmpClientError::FlvAdapter, |error| {
+                frame!(
+                    "rtmp.mux",
+                    dts_ns = frame.get_decode_timestamp_ns(),
+                    payload_bytes = frame.payload_bytes_len()
+                )
+                .with_reason(error.diagnostic())
+            })?;
+        let Some(tag) = tag else { return Ok(None) };
         let payload =
             tag.body_with_filter
                 .encode_to_bytes()
@@ -110,7 +115,7 @@ impl RtmpClientEngine {
         }
         self.frames_published += 1;
         self.flush_writer_to_out_buf(now);
-        Ok(frame_seq)
+        Ok(Some(frame_seq))
     }
 
     pub(super) fn handle_inbound_media<T: WireTap>(

@@ -9,13 +9,24 @@ use crate::{
 };
 
 use super::ex_audio_body::{
-    AudioChannel, AudioChannelOrder, AudioMultichannelConfig, make_channel_masks,
+    AUDIO_CHANNEL_INDEXES, AudioChannel, AudioChannelOrder, AudioMultichannelConfig,
+    make_channel_masks,
 };
 
 impl WireEncode for ExAudioTagHeader {
     type Error = FLVError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.transaction(|writer| self.write_header(writer))
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len().unwrap_or(5)
+    }
+}
+
+impl ExAudioTagHeader {
+    fn write_header(&self, writer: &mut ByteWriter<'_>) -> Result<(), FLVError> {
         let base_packet_type = if self.track_type.is_some() {
             AudioPacketType::MultiTrack
         } else {
@@ -38,26 +49,15 @@ impl WireEncode for ExAudioTagHeader {
         }
 
         match self.track_type {
-            None => {
-                let track = self.tracks.get(&0).ok_or_else(|| {
-                    FLVError::InconsistentHeader(
-                        "ExAudioTagHeader single-track mode requires track_id 0".to_owned(),
-                    )
-                })?;
-                writer.write_u32_be(u32::from(track.codec));
-            }
-            Some(AvMultiTrackType::OneTrack) => {
-                if self.tracks.len() != 1 {
-                    return Err(FLVError::InconsistentHeader(
-                        "ExAudioTagHeader OneTrack mode requires exactly 1 track".to_owned(),
-                    ));
+            None | Some(AvMultiTrackType::OneTrack) => {
+                let (id, codec) = self.checked_single_track()?;
+                if let Some(kind) = self.track_type {
+                    writer.write_u8((u8::from(kind) << 4) | u8::from(self.packet_type));
                 }
-                let (&track_id, track) = self.tracks.iter().next().unwrap();
-                let mt_byte = (u8::from(AvMultiTrackType::OneTrack) << 4)
-                    | (u8::from(self.packet_type) & 0x0F);
-                writer.write_u8(mt_byte);
-                writer.write_u32_be(u32::from(track.codec));
-                writer.write_u8(track_id);
+                writer.write_u32_be(u32::from(codec));
+                if self.track_type.is_some() {
+                    writer.write_u8(id);
+                }
             }
             Some(AvMultiTrackType::ManyTracks) => {
                 if self.tracks.is_empty() {
@@ -119,30 +119,45 @@ impl WireEncode for ExAudioTagHeader {
         }
         Ok(())
     }
-
-    fn encoded_size_hint(&self) -> usize {
-        self.encoded_len().unwrap_or(5)
-    }
 }
 
 impl WireEncode for AudioMultichannelConfig {
     type Error = FLVError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u8(self.channel_order.into());
-        writer.write_u8(self.channel_mapping.len() as u8);
-        match self.channel_order {
-            AudioChannelOrder::Unspecified => {}
-            AudioChannelOrder::Custom => {
-                for v in &self.channel_mapping {
-                    writer.write_u8(<AudioChannel as Into<u8>>::into(*v));
+        let count = self
+            .channel_order
+            .checked_count(self.channel_mapping.len())?;
+        let order = self.channel_order.into();
+        writer.transaction(|w| {
+            w.write_u8(order);
+            w.write_u8(count);
+            for (index, &speaker) in self.channel_mapping.iter().enumerate() {
+                let channel = u8::from(speaker);
+                let invalid = || FLVError::InvalidChannelMapping {
+                    order,
+                    index,
+                    channel,
+                };
+                match self.channel_order {
+                    AudioChannelOrder::Unspecified if speaker != AudioChannel::Unknown => {
+                        return Err(invalid());
+                    }
+                    AudioChannelOrder::Unspecified => {}
+                    AudioChannelOrder::Custom => w.write_u8(channel),
+                    AudioChannelOrder::Native => {
+                        if channel as usize >= AUDIO_CHANNEL_INDEXES.len()
+                            || (index > 0 && u8::from(self.channel_mapping[index - 1]) >= channel)
+                        {
+                            return Err(invalid());
+                        }
+                    }
                 }
             }
-            AudioChannelOrder::Native => {
-                let mask = make_channel_masks(&self.channel_mapping);
-                writer.write_u32_be(mask);
+            if self.channel_order == AudioChannelOrder::Native {
+                w.write_u32_be(make_channel_masks(&self.channel_mapping));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

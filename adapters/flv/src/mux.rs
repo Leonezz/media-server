@@ -1,18 +1,19 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    audio::{AudioConfig, AudioFrameInfo},
+    audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
     errors::CodecCommonError,
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use flv_formats::tag::{
     FLVTag,
-    audio_tag_header::{AudioTagHeader, LegacyAudioTagHeader},
+    audio_tag_header::{AudioTagHeader, LegacyAudioTagHeader, SoundFormat},
     enhanced::{
         ex_audio::ex_audio_header::ExAudioTagHeader,
         ex_video::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoPacketType},
     },
     flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
     flv_tag_header::{FLVTagHeader, FLVTagType},
+    on_meta_data::AudioCodecId,
     video_tag_header::{
         AVCPacketType, CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader,
     },
@@ -27,6 +28,60 @@ use crate::{
     metadata,
 };
 
+/// Output choices made once per delivery. A legacy MP3 viewer can coexist
+/// with a FourCC viewer on the same publication.
+#[derive(Clone, Copy, Debug)]
+pub struct FlvMuxOptions {
+    emit_mod_ex: bool,
+    enhanced: bool,
+    mp3_fourcc: bool,
+    ac3: bool,
+}
+
+impl FlvMuxOptions {
+    pub const STANDARD: Self = Self {
+        emit_mod_ex: false,
+        enhanced: false,
+        mp3_fourcc: false,
+        ac3: false,
+    };
+
+    pub const fn enhanced(emit_mod_ex: bool) -> Self {
+        Self::negotiated(emit_mod_ex, true, true)
+    }
+
+    pub const fn negotiated(emit_mod_ex: bool, mp3_fourcc: bool, ac3: bool) -> Self {
+        Self {
+            emit_mod_ex,
+            enhanced: true,
+            mp3_fourcc,
+            ac3,
+        }
+    }
+
+    pub fn mp3_fourcc(self) -> bool {
+        self.mp3_fourcc
+    }
+
+    pub fn supports_audio(self, codec: AudioCodecCommon) -> bool {
+        match codec {
+            AudioCodecCommon::OPUS => self.enhanced,
+            AudioCodecCommon::AC3 => self.ac3,
+            // SoundFormat 14 is selected from a validated MP3 frame at 8 kHz.
+            AudioCodecCommon::MP38KHZ => false,
+            _ => TryInto::<SoundFormat>::try_into(codec).is_ok(),
+        }
+    }
+
+    pub(super) fn check_audio(self, codec: AudioCodecCommon) -> FlvAdapterResult<()> {
+        if self.supports_audio(codec) {
+            Ok(())
+        } else {
+            Err(FlvAdapterError::UnsupportedAudioCodec(codec))
+        }
+    }
+}
+
 /// One output stream has a single active video sequence header. A failed
 /// reconfiguration preserves the last committed plan but fences subsequent
 /// samples until the publisher identifies their configuration again.
@@ -34,17 +89,54 @@ use crate::{
 pub struct FlvMuxState {
     video: Option<(VideoCodecCommon, Option<u8>)>,
     awaiting_config: bool,
+    inband_audio: Option<AudioConfig>,
 }
 
 impl FlvMuxState {
-    pub fn mux(&mut self, frame: &MediaFrame, emit_mod_ex: bool) -> FlvAdapterResult<FLVTag> {
+    /// A valid configuration for a self-describing codec updates the track
+    /// without creating a tag, a timestamp or a delivery receipt.
+    pub fn mux(
+        &mut self,
+        frame: &MediaFrame,
+        options: FlvMuxOptions,
+    ) -> FlvAdapterResult<Option<FLVTag>> {
         let width = match frame {
+            MediaFrame::AudioConfig {
+                config,
+                audio_format,
+                ..
+            } => {
+                let codec = AudioCodecCommon::from(config.as_ref());
+                options.check_audio(codec)?;
+                if config.audio_format()? != *audio_format {
+                    return Err(FlvAdapterError::AudioConfigMismatch(codec));
+                }
+                if matches!(config.as_ref(), AudioConfig::Mp3(_) | AudioConfig::Ac3(_)) {
+                    self.inband_audio = Some(config.as_ref().clone());
+                    return Ok(None);
+                }
+                let (tag, _) = encode_frame(frame, 4, options, None)?;
+                self.inband_audio = None;
+                return Ok(Some(tag));
+            }
+            MediaFrame::Audio { frame_info, .. }
+                if matches!(
+                    frame_info.codec_id,
+                    AudioCodecCommon::MP3 | AudioCodecCommon::AC3
+                ) =>
+            {
+                options.check_audio(frame_info.codec_id)?;
+                let Some(config) = &self.inband_audio else {
+                    return Err(FlvAdapterError::AudioConfigMismatch(frame_info.codec_id));
+                };
+                return encode_frame(frame, 4, options, Some(config)).map(|(tag, _)| Some(tag));
+            }
             MediaFrame::VideoConfig { config, .. } => {
                 self.awaiting_config = true;
-                let (tag, width) = encode_frame(frame, 4, emit_mod_ex)?;
+                let (tag, width) = encode_frame(frame, 4, options, None)?;
                 self.video = Some((config.as_ref().into(), width));
                 self.awaiting_config = false;
-                return Ok(tag);
+                return Ok(Some(tag));
             }
             MediaFrame::Video { frame_info, .. } => {
                 let codec = frame_info.codec_id;
@@ -65,7 +157,7 @@ impl FlvMuxState {
             }
             _ => 4,
         };
-        media_frame_to_flv_tag_with_options(frame, width, emit_mod_ex)
+        media_frame_to_flv_tag_with_options(frame, width, options).map(Some)
     }
 }
 
@@ -73,22 +165,23 @@ pub fn media_frame_to_flv_tag(
     frame: &MediaFrame,
     nalu_size_length: u8,
 ) -> FlvAdapterResult<FLVTag> {
-    media_frame_to_flv_tag_with_options(frame, nalu_size_length, true)
+    media_frame_to_flv_tag_with_options(frame, nalu_size_length, FlvMuxOptions::enhanced(true))
 }
 
 pub fn media_frame_to_flv_tag_with_options(
     frame: &MediaFrame,
     nalu_size_length: u8,
-    emit_mod_ex: bool,
+    options: FlvMuxOptions,
 ) -> FlvAdapterResult<FLVTag> {
-    encode_frame(frame, nalu_size_length, emit_mod_ex).map(|(tag, _)| tag)
+    encode_frame(frame, nalu_size_length, options, None).map(|(tag, _)| tag)
 }
 
 // The new width is returned by the exact record serialized into the tag.
 fn encode_frame(
     frame: &MediaFrame,
     nalu_size_length: u8,
-    emit_mod_ex: bool,
+    options: FlvMuxOptions,
+    active_audio: Option<&AudioConfig>,
 ) -> FlvAdapterResult<(FLVTag, Option<u8>)> {
     if !matches!(nalu_size_length, 1 | 2 | 4) {
         return Err(FlvAdapterError::InvalidNaluWidth(nalu_size_length));
@@ -97,17 +190,41 @@ fn encode_frame(
     let timestamp = u32::try_from(dts_ns / 1_000_000)
         .map_err(|source| FlvAdapterError::TimestampOutOfRange { dts_ns, source })?;
     let fraction = (dts_ns % 1_000_000) as u32;
-    let mod_ex = (emit_mod_ex && fraction > 0).then_some(fraction);
+    let mod_ex = (options.emit_mod_ex && fraction > 0).then_some(fraction);
 
     let mut declared_width = None;
     let body = match frame {
         MediaFrame::Audio {
             frame_info,
             payload,
-        } => FLVTagBody::Audio {
-            header: audio_header(frame_info, mod_ex)?,
-            body: payload.clone(),
-        },
+        } => {
+            let codec = frame_info.codec_id;
+            let header = audio_header(frame_info, mod_ex, options)?;
+            if matches!(codec, AudioCodecCommon::MP3 | AudioCodecCommon::AC3) {
+                let actual = AudioConfig::from_inband_frame(codec, payload.clone()).ctx(
+                    FlvAdapterError::DecodeAudioConfig,
+                    |err| {
+                        frame!(
+                            "flv.validate_audio_sample",
+                            dts_ns,
+                            codec = codec.get_codec_name(),
+                            bytes = payload.len()
+                        )
+                        .with_reason(err.diagnostic())
+                    },
+                )?;
+                if frame_info.frame_type != FrameType::CodedFrames
+                    || actual.audio_format()? != frame_info.format
+                    || active_audio.is_some_and(|active| !active.same_stream_config(&actual))
+                {
+                    return Err(FlvAdapterError::AudioConfigMismatch(codec));
+                }
+            }
+            FLVTagBody::Audio {
+                header,
+                body: payload.clone(),
+            }
+        }
         MediaFrame::AudioConfig {
             audio_format,
             config,
@@ -122,9 +239,14 @@ fn encode_frame(
                 dts_ns,
             );
             FLVTagBody::Audio {
-                header: audio_header(&frame_info, mod_ex)?,
+                header: audio_header(&frame_info, mod_ex, options)?,
                 body: match config.as_ref() {
-                    AudioConfig::AAC(asc) => asc.to_bytes()?,
+                    AudioConfig::AAC(asc) if asc.audio_object_type.is_aac_core() => {
+                        asc.to_bytes()?
+                    }
+                    AudioConfig::AAC(_) | AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => {
+                        return Err(FlvAdapterError::UnsupportedAudioConfig(frame_info.codec_id));
+                    }
                     AudioConfig::Opus(opus) => opus.to_opus_head()?.encode_to_bytes()?,
                 },
             }
@@ -185,21 +307,32 @@ fn encode_frame(
             body
         }
         MediaFrame::Metadata { metadata, .. } => FLVTagBody::Script {
-            value: metadata::encode_script(metadata),
+            value: metadata::encode_script(metadata, options)?,
         },
     };
     Ok((build_tag(timestamp, body)?, declared_width))
 }
 
-fn audio_header(info: &AudioFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<AudioTagHeader> {
-    if let Ok(header) = LegacyAudioTagHeader::try_from(info) {
-        return Ok(AudioTagHeader::Legacy(header));
+fn audio_header(
+    info: &AudioFrameInfo,
+    mod_ex: Option<u32>,
+    options: FlvMuxOptions,
+) -> FlvAdapterResult<AudioTagHeader> {
+    options.check_audio(info.codec_id)?;
+    match metadata::audio_id(
+        info.codec_id,
+        Some(info.format.sample_rate.as_hz()),
+        options.mp3_fourcc,
+    )? {
+        AudioCodecId::Legacy(sound_format) => {
+            let mut header = LegacyAudioTagHeader::try_from(info)?;
+            header.sound_format = sound_format;
+            Ok(AudioTagHeader::Legacy(header))
+        }
+        AudioCodecId::FourCC(codec) => Ok(AudioTagHeader::Enhanced(
+            ExAudioTagHeader::single_track(info.frame_type.try_into()?, codec, mod_ex),
+        )),
     }
-    Ok(AudioTagHeader::Enhanced(ExAudioTagHeader::single_track(
-        info.frame_type.try_into()?,
-        info.codec_id.try_into()?,
-        mod_ex,
-    )))
 }
 
 fn video_header(info: &VideoFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<VideoTagHeader> {

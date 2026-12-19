@@ -312,8 +312,7 @@ impl StagedSetup<'_> {
     }
 }
 
-/// Pure function building an RFC 8866 / RFC 2326 `DESCRIBE` SDP across all 7 supported codecs
-/// (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`, `AAC`, `Opus`).
+/// Build the RFC 8866 / RFC 2326 `DESCRIBE` SDP from effective track configurations.
 pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerResult<Sdp> {
     let mut sdp_builder = presentation_sdp(media_description.stream_id.to_string());
 

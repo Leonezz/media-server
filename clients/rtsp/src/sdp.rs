@@ -1,5 +1,5 @@
 //! Client-side RFC 8866 / RFC 2326 SDP presentation parsing (`DESCRIBE`) and generation (`ANNOUNCE`)
-//! across all 7 workspace codecs (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`, `AAC`, `Opus`).
+//! using the same RTP mappings as the server.
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use rtp_adapter::{
@@ -373,6 +373,84 @@ mod tests {
             DiagnosticReport::capture(&error).code(),
             "sdp.payload_conflict"
         );
+    }
+
+    #[test]
+    fn describe_preserves_static_mpa_and_dynamic_audio_preferences() {
+        let base = Url::parse("rtsp://host/live/audio").unwrap();
+        let parse = |pt: &str, mappings: &str| {
+            let sdp = format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=audio\r\nt=0 0\r\n\
+                 m=audio 0 RTP/AVP {pt}\r\n{mappings}a=control:track1\r\n"
+            );
+            parse_describe_presentation(&sdp, &base)
+        };
+        let explicit = "a=rtpmap:105 AC3/44100/6\r\n";
+        for (pts, attrs, expected) in [
+            ("14", "", "14 MPA/90000"),
+            ("14 105", explicit, "14 MPA/90000"),
+            ("105 14", explicit, "105 AC3/44100/6"),
+            ("105 14", "a=rtpmap:105 ac3/90000/2\r\n", "14 MPA/90000"),
+            ("108", "a=rtpmap:108 mpa/90000\r\n", "108 mpa/90000"),
+            ("109", "a=rtpmap:109 ac3/32000\r\n", "109 ac3/32000"),
+        ] {
+            let plan = parse(pts, attrs).unwrap();
+            assert_eq!(plan.tracks[0].rtpmap.to_string(), expected);
+            assert!(plan.tracks[0].fmtp.is_none());
+        }
+        let a = parse("14", "a=fmtp:14 layer=3;samplerate=44100\r\n").unwrap();
+        assert_eq!(a.tracks[0].fmtp.as_ref().unwrap().fmt, 14);
+        for (pt, attrs) in [
+            ("14", "a=rtpmap:14 MPA/44100\r\n"),
+            ("14", "a=rtpmap:14 MPA/90000/2\r\n"),
+            ("14", "a=rtpmap:14 ac3/48000/6\r\n"),
+            ("14", "a=fmtp:14 layer=2\r\n"),
+            ("105", "a=rtpmap:105 ac3/90000\r\n"),
+            ("105", "a=rtpmap:105 ac3/48000/7\r\n"),
+            (
+                "105",
+                "a=rtpmap:105 ac3/48000/2\r\na=fmtp:105 config=0000\r\n",
+            ),
+            ("8", "a=rtpmap:8 MPA/90000\r\n"),
+        ] {
+            assert!(
+                matches!(parse(pt, attrs), Err(RtspClientError::SelectTrack(_))),
+                "{attrs}"
+            );
+        }
+        for codec in ["MP3", "MPA-ROBUST", "EAC3"] {
+            let attrs = format!("a=rtpmap:120 {codec}/90000\r\n");
+            assert!(matches!(
+                parse("120", &attrs),
+                Err(RtspClientError::NoSupportedMediaTracks)
+            ));
+        }
+    }
+
+    #[test]
+    fn announce_and_describe_publish_identical_inband_audio_mappings() {
+        use codec_common::audio::{Ac3Config, Mp3Config, MpegVersion};
+        let base = Url::parse("rtsp://host/live/audio").unwrap();
+        for (config, expected) in [
+            (
+                AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg2, 22_050, 1).unwrap()),
+                "14 MPA/90000",
+            ),
+            (
+                AudioConfig::Ac3(Ac3Config::try_new(1, 8, 0, 7, true, 6).unwrap()),
+                "112 ac3/44100/6",
+            ),
+        ] {
+            let tracks = RtspPublishTracks::new(None, Some(config.clone()));
+            let announced = build_announce_presentation(&base, &tracks).unwrap();
+            let described = build_describe_sdp(&audio_source(config)).unwrap();
+            let selected = RtpTrackSpec::select(&described.media_description[0])
+                .unwrap()
+                .unwrap();
+            assert_eq!(announced.tracks[0].rtpmap.to_string(), expected);
+            assert_eq!(selected.map.to_string(), expected);
+            assert!(announced.tracks[0].fmtp.is_none() && selected.fmtp.is_none());
+        }
     }
 
     #[test]

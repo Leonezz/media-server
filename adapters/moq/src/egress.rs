@@ -2,7 +2,7 @@ use std::{collections::VecDeque, num::NonZeroU64};
 
 use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
 use codec_common::{
-    audio::AudioConfig,
+    audio::{AudioCodecCommon, AudioConfig},
     video::{Av1VideoConfig, VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_vp8::frame::Vp8Frame;
@@ -18,8 +18,8 @@ use tokio_util::bytes::Bytes;
 use wire_codec::{NaluPackaging, WireDecode, WireEncodeWith};
 
 use crate::{
-    codec_bridge::{build_audio_msf_track, build_video_msf_track},
-    errors::MoqAdapterResult,
+    codec_bridge::{build_audio_msf_track, build_video_msf_track, supports_audio_codec},
+    errors::{MoqAdapterError, MoqAdapterResult},
 };
 
 /// Resolve relative boundaries once, at subscription time. The same window
@@ -300,6 +300,29 @@ impl MoqEgressEngine {
         }
     }
 
+    /// Stop advertising a retired audio configuration. Existing video locations
+    /// stay intact and a future audio track starts in a fresh group.
+    pub fn withdraw_audio(&mut self) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
+        let mut events = self.update_catalog(|c| c.audio_config = None)?;
+        self.audio_cache.clear();
+        self.finish_audio_group(&mut events);
+        Ok(events)
+    }
+
+    fn finish_audio_group(&mut self, out: &mut Vec<MoqEgressEvent>) {
+        if let Some(group_id) = self.audio_group
+            && self.audio_frames_in_group > 0
+        {
+            out.push(MoqEgressEvent::GroupEnded {
+                track: MoqStandardTrackKind::Audio,
+                group_id,
+            });
+            self.audio_group = Some(group_id.next());
+            self.audio_next_obj = ObjectId(0);
+            self.audio_frames_in_group = 0;
+        }
+    }
+
     /// Convert an incoming [`MediaFrame`] from `StreamCenter` into zero or more [`MoqEgressEvent`]s.
     pub fn push_frame(&mut self, frame: &MediaFrame) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
         let mut out = Vec::new();
@@ -375,18 +398,8 @@ impl MoqEgressEngine {
                 })?;
                 let is_key = frame.is_video_key_frame();
                 // Align audio group boundary with new video GOP
-                if is_key
-                    && let Some(prev_a) = self.audio_group
-                    && self.audio_frames_in_group > 0
-                {
-                    out.push(MoqEgressEvent::GroupEnded {
-                        track: MoqStandardTrackKind::Audio,
-                        group_id: prev_a,
-                    });
-                    let next_a = prev_a.next();
-                    self.audio_group = Some(next_a);
-                    self.audio_next_obj = ObjectId(0);
-                    self.audio_frames_in_group = 0;
+                if is_key {
+                    self.finish_audio_group(&mut out);
                 }
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
@@ -451,17 +464,27 @@ impl MoqEgressEngine {
                 frame_info,
                 payload,
             } => {
-                // Synthesize default Opus catalog automatically if publisher sent raw Opus without AudioConfig
-                if self.config.audio_config.is_none()
-                    && frame_info.codec_id == codec_common::audio::AudioCodecCommon::OPUS
-                {
-                    out.extend(self.update_catalog(|c| {
-                        c.audio_config = Some(AudioConfig::Opus(codec_common::audio::OpusConfig {
-                            sample_rate: frame_info.format.sample_rate,
-                            channels: frame_info.format.channels,
-                            ..Default::default()
-                        }))
-                    })?);
+                if !supports_audio_codec(frame_info.codec_id) {
+                    return Err(MoqAdapterError::UnsupportedAudioCodec);
+                }
+                // Only Opus can bootstrap a catalog from a raw sample. AAC must
+                // wait for a fresh ASC after withdrawal, before allocating an object.
+                match &self.config.audio_config {
+                    Some(cfg) if AudioCodecCommon::from(cfg) != frame_info.codec_id => {
+                        return Err(MoqAdapterError::UnsupportedCodec("audio_codec"));
+                    }
+                    Some(_) => {}
+                    None if frame_info.codec_id == AudioCodecCommon::OPUS => {
+                        out.extend(self.update_catalog(|c| {
+                            c.audio_config =
+                                Some(AudioConfig::Opus(codec_common::audio::OpusConfig {
+                                    sample_rate: frame_info.format.sample_rate,
+                                    channels: frame_info.format.channels,
+                                    ..Default::default()
+                                }))
+                        })?);
+                    }
+                    None => return Err(MoqAdapterError::UnsupportedCodec("missing_audio_config")),
                 }
 
                 let group_id = match self.audio_group {
@@ -549,7 +572,7 @@ impl MoqEgressEngine {
             tracks.push(atrack);
         }
 
-        if tracks.is_empty() {
+        if tracks.is_empty() && self.latest_catalog_object.is_none() {
             self.config = staged;
             return Ok(Vec::new());
         }

@@ -36,6 +36,15 @@ pub enum Mp4AdapterError {
     #[error("opus codec error: {0}")]
     Opus(#[from] codec_opus::errors::OpusCodecError),
 
+    #[error("invalid AC-3 configuration: {0}")]
+    Ac3(#[from] codec_ac3::Ac3Error),
+
+    #[error("audio sample rate mismatch: declared {declared} Hz, got {actual} Hz")]
+    AudioRateMismatch { declared: u32, actual: u32 },
+
+    #[error("audio sample contradicts its {codec} description")]
+    AudioConfigMismatch { codec: &'static str },
+
     #[error("codec common error: {0}")]
     CodecCommon(#[from] codec_common::errors::CodecCommonError),
 
@@ -65,6 +74,10 @@ pub enum Mp4AdapterError {
     #[error("could not decode MP4 video sample")]
     DecodeVideoSample,
 
+    #[context]
+    #[error("could not decode MP4 audio sample")]
+    DecodeAudioSample,
+
     #[error("track {track_id} is not a {expected} track")]
     TrackHandlerMismatch {
         track_id: u32,
@@ -79,6 +92,12 @@ pub enum Mp4AdapterError {
 
     #[error("unsupported MP4 codec or track configuration: {0}")]
     UnsupportedCodec(String),
+
+    #[error("unsupported mp4a objectTypeIndication {oti:#04x}")]
+    UnsupportedEsdsObjectType { oti: u8 },
+
+    #[error("unsupported MPEG-4 audio object type {aot}")]
+    UnsupportedAudioObjectType { aot: u8 },
 
     #[error("track {track_id} data reference {index} does not identify local media")]
     NonLocalData { track_id: u32, index: u16 },
@@ -114,6 +133,13 @@ impl Diagnostic for Mp4AdapterError {
             Self::InvisibleVp8Sample => reason!("mp4.invisible_vp8_sample"),
             Self::Aac(ref error) => return error.diagnostic(),
             Self::Opus(ref error) => return error.diagnostic(),
+            Self::Ac3(ref error) => return error.diagnostic(),
+            Self::AudioRateMismatch { declared, actual } => reason!(
+                "mp4.audio_rate_mismatch",
+                declared_hz = declared,
+                actual_hz = actual
+            ),
+            Self::AudioConfigMismatch { codec } => reason!("mp4.audio_config_mismatch", codec),
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
@@ -124,7 +150,9 @@ impl Diagnostic for Mp4AdapterError {
                 run = issue.run,
                 sample = issue.sample
             ),
-            Self::DecodeVideoSample(ref e) => return e.diagnostic(),
+            Self::DecodeVideoSample(ref e) | Self::DecodeAudioSample(ref e) => {
+                return e.diagnostic();
+            }
             Self::DecodeTrack(_) => reason!("mp4.decode_track"),
             Self::DecodeDescription(_) => reason!("mp4.decode_description"),
             Self::TrackHandlerMismatch { track_id, expected } => {
@@ -132,6 +160,12 @@ impl Diagnostic for Mp4AdapterError {
             }
             Self::NoSupportedTracks => reason!("mp4.no_supported_tracks"),
             Self::TrackNotFound(track_id) => reason!("mp4.track_not_found", track_id),
+            Self::UnsupportedEsdsObjectType { oti } => {
+                reason!("mp4.unsupported_esds_object_type", oti)
+            }
+            Self::UnsupportedAudioObjectType { aot } => {
+                reason!("mp4.unsupported_audio_object_type", aot)
+            }
             Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
             Self::NonLocalData { track_id, index } => {
                 reason!("mp4.non_local_data", track_id, index)

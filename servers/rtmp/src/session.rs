@@ -258,13 +258,21 @@ impl RtmpSession {
                 LoopAction::PlayFramesReceived(_count) => {
                     let now = Instant::now();
                     for frame in egress_batch.drain(..) {
-                        if self.engine.push_egress_frame(now, &frame)? {
+                        let queued = match self.engine.push_egress_frame(now, &frame) {
+                            Err(error @ RtmpServerError::UnsupportedPlaybackAudio(_)) => {
+                                self.reject_playback_audio(now).await;
+                                return Err(error);
+                            }
+                            result => result?,
+                        };
+                        if queued {
                             let end = self
                                 .engine
                                 .stats()
                                 .total_tx_bytes
                                 .saturating_add(self.engine.pending_outbound_len() as u64);
-                            self.obs.queue_egress(&frame, end);
+                            self.obs
+                                .queue_egress(&frame, end, self.engine.sends_mp3_fourcc());
                         }
                     }
                     self.obs.sync_engine(&self.engine.stats());
@@ -393,6 +401,22 @@ impl RtmpSession {
                 );
             }
             ActiveStreamRole::Idle => {}
+        }
+    }
+
+    // Codec discovery can follow Play.Start, including after a track change.
+    // Send Play.Failed before closing so a viewer cannot mistake EOF for success.
+    async fn reject_playback_audio(&mut self, now: Instant) {
+        match self.engine.reject_play(now, "audio codec not negotiated") {
+            Ok(()) => self.flush_after_exit().await,
+            Err(error) => log_failure!(
+                WARN,
+                "rtmp.reject_play",
+                &error,
+                error.reason(),
+                "Failed to encode RTMP playback rejection",
+                session_id = self.session_id()
+            ),
         }
     }
 

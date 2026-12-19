@@ -150,6 +150,15 @@ pub struct Fmp4StreamMuxEngine {
 
 impl Fmp4StreamMuxEngine {
     pub fn new(config: Fmp4StreamMuxConfig) -> Mp4AdapterResult<Self> {
+        Self::with_kind(config, InitKind::Fmp4)
+    }
+
+    /// Apply CMAF profile checks before a track or sample enters the muxer.
+    pub fn new_cmaf(config: Fmp4StreamMuxConfig) -> Mp4AdapterResult<Self> {
+        Self::with_kind(config, InitKind::Cmaf)
+    }
+
+    fn with_kind(config: Fmp4StreamMuxConfig, kind: InitKind) -> Mp4AdapterResult<Self> {
         if !config.expect_video && !config.expect_audio {
             return Err(Mp4AdapterError::NoSupportedTracks);
         }
@@ -163,6 +172,7 @@ impl Fmp4StreamMuxEngine {
                     max_bytes: config.max_pending_bytes,
                 },
                 config.max_fragment_bytes,
+                kind,
             ),
         })
     }
@@ -188,7 +198,7 @@ impl Fmp4StreamMuxEngine {
             return Ok(());
         }
         let prepared_init = (!self.init_emitted())
-            .then(|| self.mux.prepare_init(InitKind::Fmp4))
+            .then(|| self.mux.prepare_init())
             .transpose()?;
         let fragments = self.mux.flush_with_init(prepared_init.as_ref(), boundary)?;
         if let Some(init) = prepared_init {

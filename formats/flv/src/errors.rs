@@ -36,12 +36,30 @@ pub enum FLVError {
     UnknownAudioPacketType(u8),
     #[error("unknown multi track type: {0}")]
     UnknownMultiTrackType(u8),
+    #[error("duplicate audio track id: {0}")]
+    DuplicateAudioTrackId(u8),
     #[error("unknown audio channel order: {0}")]
     UnknownChannelOrder(u8),
     #[error("unknown audio channel: {0}")]
     UnknownAudioChannel(u8),
+    #[error("invalid channel count {count} for audio channel order {order}, expected 1..={max}")]
+    InvalidChannelCount { order: u8, count: usize, max: usize },
+    #[error(
+        "channel {channel} at index {index} cannot be represented in audio channel order {order}"
+    )]
+    InvalidChannelMapping {
+        order: u8,
+        index: usize,
+        channel: u8,
+    },
+    #[error("unsupported reserved bits in native audio channel mask: {0:#04x}")]
+    ReservedChannelFlags(u8),
+    #[error("native audio channel mask has {actual} speakers, declared {declared}")]
+    ChannelCountMismatch { declared: u8, actual: u8 },
     #[error("unknown audio packet mod ex type: {0}")]
     UnknownAudioPacketModExType(u8),
+    #[error("invalid audio timestamp offset size: {0} bytes, expected 3")]
+    InvalidAudioTimestampOffsetSize(usize),
     #[error("unknown video packet mod ex type: {0}")]
     UnknownVideoPacketModExType(u8),
     #[error("unknown video command type: {0}")]
@@ -73,9 +91,29 @@ impl Diagnostic for FLVError {
                 reason!("flv.audio_packet_type", packet_type)
             }
             Self::UnknownMultiTrackType(value) => reason!("flv.multitrack_type", value),
+            Self::DuplicateAudioTrackId(track_id) => {
+                reason!("flv.duplicate_audio_track_id", track_id)
+            }
             Self::UnknownChannelOrder(value) => reason!("flv.channel_order", value),
             Self::UnknownAudioChannel(channel) => reason!("flv.audio_channel", channel),
+            Self::InvalidChannelCount { order, count, max } => {
+                reason!("flv.channel_count", order, count, max)
+            }
+            Self::InvalidChannelMapping {
+                order,
+                index,
+                channel,
+            } => {
+                reason!("flv.channel_mapping", order, index, channel)
+            }
+            Self::ReservedChannelFlags(flags) => reason!("flv.reserved_channel_flags", flags),
+            Self::ChannelCountMismatch { declared, actual } => {
+                reason!("flv.native_channel_count", declared, actual)
+            }
             Self::UnknownAudioPacketModExType(value) => reason!("flv.audio_modex_type", value),
+            Self::InvalidAudioTimestampOffsetSize(size) => {
+                reason!("flv.audio_timestamp_offset_size", size)
+            }
             Self::UnknownVideoPacketModExType(value) => reason!("flv.video_modex_type", value),
             Self::UnknownVideoCommandType(value) => reason!("flv.video_command", value),
             Self::UnknownVideoPacketType(packet_type) => {

@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod errors;
+mod framed_audio;
 pub mod sdp;
 
 pub use engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
@@ -73,6 +74,16 @@ pub fn media_frame_to_rtp_packetizer_item(
                     frames: vec![payload],
                 },
             ))),
+            AudioCodecCommon::MP3 => {
+                Some(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Mpa(vec![
+                    payload,
+                ])))
+            }
+            AudioCodecCommon::AC3 => {
+                Some(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Ac3(vec![
+                    payload,
+                ])))
+            }
             _ => None,
         },
         MediaFrame::VideoConfig {
@@ -230,6 +241,22 @@ fn frame_from_rtp(
 ) -> MediaFrame {
     match value {
         RtpBufferItem::Audio(audio) => match audio {
+            RtpBufferAudioItem::Inband {
+                config,
+                format,
+                payload,
+                ..
+            } => MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::from(&config),
+                    FrameType::CodedFrames,
+                    format.sample_rate,
+                    format.sample_format,
+                    format.channels,
+                    pts_nano,
+                ),
+                payload,
+            },
             RtpBufferAudioItem::AAC(aac) => MediaFrame::Audio {
                 frame_info: AudioFrameInfo::new(
                     AudioCodecCommon::AAC,

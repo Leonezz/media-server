@@ -32,7 +32,7 @@ pub struct CmafIngestMuxEngine {
 impl CmafIngestMuxEngine {
     pub fn new(config: Fmp4StreamMuxConfig) -> CmafClientResult<Self> {
         Ok(Self {
-            mux: Fmp4StreamMuxEngine::new(config)?,
+            mux: Fmp4StreamMuxEngine::new_cmaf(config)?,
             sequencer: TapSequencer::new(),
             frames_published: 0,
             first_buffered_at: None,
@@ -313,6 +313,34 @@ mod tests {
             })
             .collect();
         assert_eq!(seqs, vec![4096, 4097]);
+    }
+
+    #[test]
+    fn mp3_is_rejected_before_cmaf_upload_or_tap_output() {
+        use codec_common::audio::{AudioConfig, Mp3Config, MpegVersion};
+        use mp4_adapter::errors::Mp4AdapterError;
+
+        let config = AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg1, 48000, 2).unwrap());
+        let mut mux = CmafIngestMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_audio: true,
+            expect_video: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tap = CollectTap::default();
+        let result = mux.push_frame(
+            &MediaFrame::audio_config(0, config).unwrap(),
+            Instant::now(),
+            &mut tap,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::errors::CmafClientError::Mp4Adapter(
+                Mp4AdapterError::UnsupportedCodec(_)
+            ))
+        ));
+        assert!(tap.0.is_empty());
+        assert_eq!(mux.frames_published(), 0);
     }
 
     #[test]

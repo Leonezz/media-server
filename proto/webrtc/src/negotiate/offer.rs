@@ -15,7 +15,7 @@ use super::{
     ClientNegotiatedSession, NegotiatedExtMap, NegotiatedRtx, NegotiatedSession,
     NegotiatedSimulcastLayer, NegotiatedTrack, SessionRole, WhepClientOfferParams, WhepOfferParams,
     WhipClientOfferParams, build_local_candidates,
-    codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
+    codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp, whip_audio_codec},
     media::LocalDescription,
     tracks::{collect_tracks_msid_semantic, resolve_outbound_msids},
 };
@@ -244,12 +244,16 @@ pub fn build_whip_client_offer(
             "WHIP client offer requires at least one video or audio track".into(),
         ));
     }
+    let audio_codec = params
+        .audio_codec
+        .map(|codec| whip_audio_codec(codec.into()))
+        .transpose()?;
 
     let stream_id = sanitize_msid_token(params.stream_id, "yams-whip");
     let video = params
         .video_codec
         .map(|codec| whip_video_track(&params, codec, &stream_id));
-    let audio = params.audio_codec.map(|codec| {
+    let audio = audio_codec.map(|codec| {
         audio_track(
             video.is_some(),
             codec,

@@ -24,6 +24,7 @@ impl TextInspect for MediaRendition {
         let mut language = None;
         let mut default = false;
         let mut autoselect = false;
+        let mut channels = None;
         let mut uri = None;
         let mut attrs = Attributes::new(raw, f.unknown_attribute);
 
@@ -40,6 +41,7 @@ impl TextInspect for MediaRendition {
                 "LANGUAGE" => language = Some(attr.quoted(c, f.language)?),
                 "DEFAULT" => default = attr.yes_no(c, f.default)?,
                 "AUTOSELECT" => autoselect = attr.yes_no(c, f.autoselect)?,
+                "CHANNELS" => channels = Some(attr.channels(c, f.channels)?),
                 "URI" => uri = Some(attr.nonempty(c, f.uri)?),
                 _ => {
                     attrs.unknown(c, attr);
@@ -63,6 +65,7 @@ impl TextInspect for MediaRendition {
             language,
             default,
             autoselect,
+            channels,
             uri,
         })
     }

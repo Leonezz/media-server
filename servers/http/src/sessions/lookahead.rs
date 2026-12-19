@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use yams_diagnostics::{Diagnostic, Reason, SourceLocation, log_failure, reason};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use mp4_adapter::track::{supports_audio_codec, supports_video_codec};
+use mp4_adapter::track::{supports_audio_codec, supports_cmaf_audio_codec, supports_video_codec};
 use stream_center::{
     errors::StreamCenterError,
     events::{Subscription, TryRecvError},
@@ -156,11 +156,41 @@ pub(super) struct InitialTracks {
     pub pending: VecDeque<MediaFrame>,
 }
 
-/// CMAF and continuous fMP4 select the same tracks for the same publication.
+pub(super) enum Fmp4Profile {
+    Continuous,
+    Cmaf,
+}
+
+impl Fmp4Profile {
+    // A requested, valid fMP4 track excluded by the selected profile must not
+    // silently turn a mixed presentation into video-only playback.
+    fn rejects_audio(&self, codec: AudioCodecCommon) -> bool {
+        matches!(self, Self::Cmaf)
+            && supports_audio_codec(codec)
+            && !supports_cmaf_audio_codec(codec)
+    }
+
+    fn check_audio(&self, probe: &CodecLookahead) -> Result<(), InitialCodecError> {
+        if probe.want_audio && probe.audio.is_some_and(|codec| self.rejects_audio(codec)) {
+            return Err(InitialCodecError::NoCompatibleTracks);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rejects_audio_frame(&self, frame: &MediaFrame) -> bool {
+        match frame {
+            MediaFrame::AudioConfig { config, .. } => self.rejects_audio(config.as_ref().into()),
+            MediaFrame::Audio { frame_info, .. } => self.rejects_audio(frame_info.codec_id),
+            _ => false,
+        }
+    }
+}
+
 /// Only the requested primary track can spend the entire initialization budget.
 pub(super) async fn resolve_fmp4_tracks(
     subscription: &mut Subscription,
     options: &PlaybackOptions,
+    profile: Fmp4Profile,
     deadline: Instant,
     interrupted: impl Future<Output = ()>,
 ) -> Result<InitialTracks, InitialCodecError> {
@@ -186,7 +216,11 @@ pub(super) async fn resolve_fmp4_tracks(
     }
 
     tokio::pin!(interrupted);
-    while !probe.primary_known(require_video) {
+    loop {
+        profile.check_audio(&probe)?;
+        if probe.primary_known(require_video) {
+            break;
+        }
         if probe.pending.len() == MAX_FRAMES {
             return Err(Probe(LookaheadError::Overflow(LookaheadLimit::Frames {
                 frames: probe.pending.len(),
@@ -214,6 +248,7 @@ pub(super) async fn resolve_fmp4_tracks(
         )
         .await
         .map_err(Probe)?;
+    profile.check_audio(&probe)?;
     let has_audio = probe.want_audio && probe.audio.is_some_and(supports_audio_codec);
     let has_video = probe.want_video && probe.video.is_some_and(supports_video_codec);
     options
@@ -520,6 +555,7 @@ mod tests {
         let tracks = resolve_fmp4_tracks(
             &mut subscription,
             &options,
+            Fmp4Profile::Continuous,
             Instant::now() + Duration::from_secs(2),
             std::future::pending(),
         )

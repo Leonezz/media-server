@@ -1,11 +1,11 @@
 //! Integration tests verifying Analyzer lists and inspects every MP4 track (issue #158).
 
-use analyzer_inputs::Movie;
 use std::num::NonZeroU32;
 
 use analyzer_inputs::{
-    CodecKind, EntityAnchor, FrameKind, TrackCapabilityReason, TrackId, TrackKind,
-    export_doctor_json, export_doctor_markdown, inspect_lineage_node,
+    CodecKind, EntityAnchor, FrameKind, Movie, MovieInventory, TrackCapabilityReason, TrackId,
+    TrackKind, export_doctor_json, export_doctor_markdown, ingest::mp4::Mp4DescriptionStatus,
+    inspect_lineage_node,
 };
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
@@ -75,7 +75,7 @@ fn aac_entry(channels: u16, asc: &'static [u8]) -> SampleEntry {
     }
 }
 
-fn mp3_entry() -> SampleEntry {
+fn private_audio_entry() -> SampleEntry {
     SampleEntry::Mp4a {
         // v0 placeholder channel_count=2 must never be reported as a trustworthy channel layout.
         audio: AudioSampleEntryHeader::new(2, 48_000),
@@ -91,7 +91,7 @@ fn mp3_entry() -> SampleEntry {
                 url: None,
                 ocr_es_id: None,
                 decoder_config: Some(DecoderConfigDescriptor {
-                    object_type_indication: ObjectTypeIndication::Mp3Mpeg1,
+                    object_type_indication: ObjectTypeIndication::Other(0xC0),
                     stream_type: StreamType::AudioStream,
                     up_stream: false,
                     buffer_size_db: 0,
@@ -107,7 +107,7 @@ fn mp3_entry() -> SampleEntry {
     }
 }
 
-fn ac3_entry() -> SampleEntry {
+fn eac3_entry() -> SampleEntry {
     let mut payload = vec![0u8; 6];
     payload.extend_from_slice(&1u16.to_be_bytes());
     payload.extend_from_slice(&[0u8; 8]);
@@ -115,9 +115,11 @@ fn ac3_entry() -> SampleEntry {
     payload.extend_from_slice(&16u16.to_be_bytes());
     payload.extend_from_slice(&[0u8; 4]);
     payload.extend_from_slice(&(48_000u32 << 16).to_be_bytes());
-    payload.extend_from_slice(&encode_raw_box(FourCC::new(*b"dac3"), &[0x08, 0x38, 0x00]).unwrap());
+    payload.extend_from_slice(
+        &encode_raw_box(FourCC::new(*b"dec3"), &[0x0c, 0x00, 0x20, 0x0f, 0x00]).unwrap(),
+    );
     SampleEntry::Unknown {
-        format: FourCC::new(*b"ac-3"),
+        format: FourCC::new(*b"ec-3"),
         data_reference_index: 1,
         payload: Bytes::from(payload),
     }
@@ -251,9 +253,9 @@ fn build_mp4(moov: &MovieBox, mdat_payload: &[u8]) -> Bytes {
 #[test]
 fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     let v0 = len_prefixed_idr();
-    let mp3 = [0xFFu8, 0xFB, 0x90, 0x64];
-    let ac3 = [0x0Bu8, 0x77, 0x00, 0x00];
-    let payload = [v0.as_slice(), &mp3, &ac3].concat();
+    let private_audio = [0x12u8, 0x34, 0x56, 0x78];
+    let eac3 = [0x0Bu8, 0x77, 0x00, 0x00];
+    let payload = [v0.as_slice(), &private_audio, &eac3].concat();
 
     let moov_at = |v_off: u64, m_off: u64, a_off: u64| MovieBox {
         mvhd: MovieHeaderBox {
@@ -275,20 +277,25 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
             make_track(
                 TrackHeaderBox::default_audio(2, 1000),
                 HandlerType::Audio,
-                "MP3",
+                "Private audio",
                 *b"und",
                 48_000,
                 1152,
-                single_stbl(mp3_entry(), vec![mp3.len() as u32], 1152, m_off),
+                single_stbl(
+                    private_audio_entry(),
+                    vec![private_audio.len() as u32],
+                    1152,
+                    m_off,
+                ),
             ),
             make_track(
                 TrackHeaderBox::default_audio(3, 1000),
                 HandlerType::Audio,
-                "AC-3",
+                "E-AC-3",
                 *b"fra",
                 48_000,
                 1536,
-                single_stbl(ac3_entry(), vec![ac3.len() as u32], 1536, a_off),
+                single_stbl(eac3_entry(), vec![eac3.len() as u32], 1536, a_off),
             ),
         ],
         mvex: None,
@@ -302,7 +309,7 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
         &moov_at(
             mdat_base,
             mdat_base + v0.len() as u64,
-            mdat_base + (v0.len() + mp3.len()) as u64,
+            mdat_base + (v0.len() + private_audio.len()) as u64,
         ),
         &payload,
     );
@@ -324,16 +331,16 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert!(i0.capabilities.syntax_inspectable);
     assert_eq!(i0.capabilities.reason, None);
 
-    // The description signals MPEG-1 Audio. Its OTI does not establish the layer.
+    // A private OTI cannot establish the codec or the channel layout.
     let t1 = &session.tracks[1];
     assert_eq!(t1.source_track_id, Some(2));
     assert_eq!(t1.kind, TrackKind::Audio);
-    assert_eq!(t1.codec, CodecKind::Unknown("MPEG Audio".to_owned()));
+    assert_eq!(t1.codec, CodecKind::Unknown("mp4a (OTI 0xC0)".to_owned()));
     assert_eq!(t1.channels, None);
     let i1 = t1.container_info.as_ref().unwrap();
     assert_eq!(i1.handler_fourcc, "soun");
     assert_eq!(i1.sample_entry_fourcc.as_deref(), Some("mp4a"));
-    assert_eq!(i1.esds_object_type_indication, Some(0x6B));
+    assert_eq!(i1.esds_object_type_indication, Some(0xC0));
     assert_eq!(i1.declared_sample_count, Some(1));
     assert!(!i1.capabilities.indexed);
     assert!(!i1.capabilities.playback_supported);
@@ -341,19 +348,19 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(
         i1.capabilities.reason,
         Some(TrackCapabilityReason::UnsupportedEsdsObjectType {
-            object_type_indication: 0x6B
+            object_type_indication: 0xC0
         })
     );
 
-    // Track 3: AC-3 unknown sample entry
+    // Track 3: E-AC-3 unknown sample entry
     let t2 = &session.tracks[2];
     assert_eq!(t2.source_track_id, Some(3));
     assert_eq!(t2.kind, TrackKind::Audio);
-    assert_eq!(t2.codec, CodecKind::Unknown("AC-3".to_owned()));
+    assert_eq!(t2.codec, CodecKind::Unknown("E-AC-3".to_owned()));
     assert_eq!(t2.channels, None);
     let i2 = t2.container_info.as_ref().unwrap();
     assert_eq!(i2.handler_fourcc, "soun");
-    assert_eq!(i2.sample_entry_fourcc.as_deref(), Some("ac-3"));
+    assert_eq!(i2.sample_entry_fourcc.as_deref(), Some("ec-3"));
     assert_eq!(i2.esds_object_type_indication, None);
     assert_eq!(i2.language.as_deref(), Some("fra"));
     assert_eq!(i2.declared_sample_count, Some(1));
@@ -363,34 +370,37 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(
         i2.capabilities.reason,
         Some(TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: "ac-3".to_owned()
+            fourcc: "ec-3".to_owned()
         })
     );
 
     // TrackConfig lineage for unindexed tracks must NOT follow moov.frame_id into Track 1's video config.
-    let stack_mp3 = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(1)));
-    let node_mp3 = stack_mp3.active_node().unwrap();
-    assert_eq!(node_mp3.frame_id, None);
-    assert_eq!(node_mp3.badge, "STSD");
-    assert_eq!(node_mp3.target, analyzer_inputs::targets::ISOBMFF_BOX);
-    let view_mp3 = inspect_lineage_node(&session, node_mp3).unwrap();
-    assert_eq!(view_mp3.error_message, None);
-    let oti_node = view_mp3
+    let stack_private_audio = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(1)));
+    let node_private_audio = stack_private_audio.active_node().unwrap();
+    assert_eq!(node_private_audio.frame_id, None);
+    assert_eq!(node_private_audio.badge, "STSD");
+    assert_eq!(
+        node_private_audio.target,
+        analyzer_inputs::targets::ISOBMFF_BOX
+    );
+    let view_private_audio = inspect_lineage_node(&session, node_private_audio).unwrap();
+    assert_eq!(view_private_audio.error_message, None);
+    let oti_node = view_private_audio
         .tree
         .nodes
         .iter()
         .find(|n| n.name() == "object_type_indication")
         .expect("object_type_indication in stsd syntax tree");
-    assert_eq!(oti_node.value, SyntaxValue::UInt(0x6B));
+    assert_eq!(oti_node.value, SyntaxValue::UInt(0xC0));
 
-    let stack_ac3 = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(2)));
-    let node_ac3 = stack_ac3.active_node().unwrap();
-    assert_eq!(node_ac3.frame_id, None);
-    assert_eq!(node_ac3.badge, "STSD");
-    let view_ac3 = inspect_lineage_node(&session, node_ac3).unwrap();
-    assert_eq!(view_ac3.error_message, None);
-    assert!(view_ac3.tree.nodes.iter().any(|n| n.name() == "box_type"
-        && n.value == SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"ac-3")))));
+    let stack_eac3 = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(2)));
+    let node_eac3 = stack_eac3.active_node().unwrap();
+    assert_eq!(node_eac3.frame_id, None);
+    assert_eq!(node_eac3.badge, "STSD");
+    let view_eac3 = inspect_lineage_node(&session, node_eac3).unwrap();
+    assert_eq!(view_eac3.error_message, None);
+    assert!(view_eac3.tree.nodes.iter().any(|n| n.name() == "box_type"
+        && n.value == SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"ec-3")))));
 
     // JSON & Markdown exports keep the complete track inventory.
     let json = export_doctor_json(&session).unwrap();
@@ -401,17 +411,176 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(jtracks[1]["source_track_id"], 2);
     assert_eq!(
         jtracks[1]["container_info"]["esds_object_type_indication"],
-        0x6B
+        0xC0
     );
     assert_eq!(jtracks[2]["source_track_id"], 3);
-    assert_eq!(jtracks[2]["container_info"]["sample_entry_fourcc"], "ac-3");
+    assert_eq!(jtracks[2]["container_info"]["sample_entry_fourcc"], "ec-3");
     let md = export_doctor_markdown(&session);
     assert!(
-        md.contains("`--track 1` MPEG Audio · Track 2 · moov #1"),
+        md.contains("`--track 1` mp4a (OTI 0xC0) · Track 2 · moov #1"),
         "{md}"
     );
-    assert!(md.contains("oti=0x6B"), "{md}");
-    assert!(md.contains("entry=ac-3"), "{md}");
+    assert!(md.contains("oti=0xC0"), "{md}");
+    assert!(md.contains("entry=ec-3"), "{md}");
+}
+
+#[test]
+fn self_describing_audio_tracks_require_a_valid_sample_before_indexing() {
+    use media_core::sample::SamplePayload;
+
+    let mpeg_audio = |oti, rate| SampleEntry::Mp4a {
+        audio: AudioSampleEntryHeader::new(2, rate),
+        esds: EsdsBox::from_mpeg_audio(oti, 0).unwrap(),
+        btrt: None,
+        chnl: None,
+    };
+    let mpeg1 = mpeg_audio(ObjectTypeIndication::Mpeg1Audio, 48_000);
+    let mpeg2 = mpeg_audio(ObjectTypeIndication::Mpeg2Audio, 24_000);
+    let dac3 = Bytes::from_static(&[0x10, 0x3c, 0xc0]);
+    let ac3 = SampleEntry::Ac3 {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        dac3: dac3.clone(),
+        btrt: None,
+        chnl: None,
+    };
+    // Silent Layer III frames, MPEG-1 stereo (160 kb/s) and MPEG-2 mono (64 kb/s).
+    let mut stereo = [0u8; 480];
+    stereo[..4].copy_from_slice(&[0xff, 0xfb, 0xa4, 0x44]);
+    let mut mono = [0u8; 192];
+    mono[..4].copy_from_slice(&[0xff, 0xf3, 0x84, 0xc0]);
+    let surround = include_bytes!("../../../codec/ac3/tests/surround.ac3");
+    // Layer II has a different bitrate index for the same 480-byte frame.
+    let mut layer_ii = stereo;
+    layer_ii[..4].copy_from_slice(&[0xff, 0xfd, 0x94, 0x44]);
+    let tracks = [
+        (mpeg1.clone(), 48_000, 1152, stereo.as_slice()),
+        (mpeg2.clone(), 24_000, 576, mono.as_slice()),
+        (ac3.clone(), 48_000, 1536, surround.as_slice()),
+        (mpeg1, 48_000, 1152, layer_ii.as_slice()),
+        (mpeg2, 24_000, 576, &mono[..4]),
+        (ac3, 48_000, 1536, &surround[..4]),
+    ];
+    let mut payload = Vec::new();
+    let mut movie = MovieBox {
+        mvhd: MovieHeaderBox {
+            next_track_id: tracks.len() as u32 + 1,
+            ..Default::default()
+        },
+        tracks: Vec::new(),
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    for (i, (entry, rate, ticks, bytes)) in tracks.iter().enumerate() {
+        movie.tracks.push(make_track(
+            TrackHeaderBox::default_audio(i as u32 + 1, 0),
+            HandlerType::Audio,
+            "Sound",
+            *b"und",
+            *rate,
+            u64::from(*ticks),
+            single_stbl(
+                entry.clone(),
+                vec![bytes.len() as u32],
+                *ticks,
+                payload.len() as u64,
+            ),
+        ));
+        payload.extend_from_slice(bytes);
+    }
+    let base = (build_mp4(&movie, &payload).len() - payload.len()) as u64;
+    for track in &mut movie.tracks {
+        track.mdia.minf.stbl.stco.offsets[0] += base;
+    }
+    let session =
+        analyzer_inputs::Inputs::from_bytes("audio.mp4", build_mp4(&movie, &payload), None)
+            .unwrap();
+    assert_eq!(session.tracks.len(), tracks.len());
+    for (i, (_, rate, ticks, bytes)) in tracks.iter().enumerate() {
+        let track = &session.tracks[i];
+        let info = track.container_info.as_ref().unwrap();
+        let frames = session.track_frames(track.id);
+        let sample = session.frame(*frames.last().unwrap()).unwrap();
+        let record = session.mp4_record(sample.id).unwrap();
+        let description = session.mp4_description(sample.id).unwrap();
+        let (declared_codec, oti) = match i % 3 {
+            0 => ("MPEG Audio", Some(0x6b)),
+            1 => ("MPEG Audio", Some(0x69)),
+            _ => ("AC-3", None),
+        };
+        assert_eq!(info.esds_object_type_indication, oti);
+        assert_eq!(description.status, Mp4DescriptionStatus::Supported);
+        assert_eq!(description.codec.short_name(), declared_codec);
+        assert!(info.capabilities.syntax_inspectable);
+        assert!(!info.capabilities.playback_supported);
+        assert_eq!(
+            &session.source.as_slice()[sample.payload_range.clone()],
+            *bytes
+        );
+        assert_eq!(record.clock().unwrap().duration, *ticks);
+        if i >= 3 {
+            assert_eq!(track.codec.short_name(), declared_codec);
+            assert_eq!(track.channels, oti.is_none().then_some(6));
+            assert_eq!(frames.len(), 1);
+            assert!(session.track_configs(track.id).is_empty());
+            assert_eq!(session.indexed_samples(track.id), 0);
+            assert!(!info.capabilities.indexed);
+            assert_eq!(sample.kind, FrameKind::Unit);
+            assert!(sample.is_corrupted);
+            assert_eq!(sample.codec, description.codec);
+            let stack = session.resolve_lineage(EntityAnchor::TrackConfig(track.id));
+            let node = stack.active_node().unwrap();
+            assert_eq!(node.badge, "STSD");
+            assert_eq!(Some(&node.byte_range), info.stsd_byte_range.as_ref());
+            let view = inspect_lineage_node(&session, node).unwrap();
+            assert_eq!(view.error_message, None);
+            assert_eq!(
+                &view.raw_bytes[..],
+                &session.source.as_slice()[node.byte_range.clone()]
+            );
+            assert!(
+                session
+                    .frame_diagnostics(sample.id)
+                    .any(|d| d.code == "MP4_INVALID_SAMPLE")
+            );
+            continue;
+        }
+        let codec = if i == 2 { "AC-3" } else { "MP3" };
+        assert_eq!(track.codec.short_name(), codec);
+        assert!(track.label.starts_with(codec));
+        assert_eq!(track.channels, Some([2, 1, 6][i]));
+        assert_eq!(track.sample_rate, Some(*rate));
+        assert!(info.capabilities.demux_supported);
+        assert!(info.capabilities.indexed);
+        assert_eq!(
+            info.capabilities.reason,
+            Some(TrackCapabilityReason::NoPreviewDecoder {
+                codec: track.codec.clone(),
+            })
+        );
+        assert_eq!(session.indexed_samples(track.id), 1);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(sample.kind, FrameKind::Audio);
+        assert_eq!(sample.codec, track.codec);
+        assert!(!sample.is_corrupted);
+        assert_eq!(record.config, Some(frames[0]));
+        let config = session.frame(frames[0]).unwrap();
+        assert_eq!(config.kind, FrameKind::Config);
+        let source = session.mp4_record(config.id).unwrap().source;
+        if i == 2 {
+            assert!(matches!(source.payload, SamplePayload::Description(_)));
+            assert_eq!(description.record.as_ref(), Some(&config.payload_range));
+            assert_eq!(
+                &session.source.as_slice()[config.payload_range.clone()],
+                &dac3[..]
+            );
+        } else {
+            assert_eq!(source.payload, SamplePayload::InBand);
+            assert!(config.payload_range.is_empty());
+            assert!(description.record.is_none());
+        }
+    }
 }
 
 #[test]
@@ -603,7 +772,7 @@ fn orphan_moof_does_not_borrow_a_later_initialization() {
     use mp4_formats::header::parse_child_boxes;
 
     let mut bytes = Vec::new();
-    for child in parse_child_boxes(audio_fragment(ac3_entry()).into()).unwrap() {
+    for child in parse_child_boxes(audio_fragment(eac3_entry()).into()).unwrap() {
         if matches!(child.header.box_type, FourCC::MOOF | FourCC::MDAT) {
             bytes.extend_from_slice(&child.encode_to_bytes().unwrap());
         }
@@ -634,7 +803,7 @@ fn orphan_moof_does_not_borrow_a_later_initialization() {
 #[test]
 fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
     let aac = audio_fragment(aac_entry(2, &[0x11, 0x90]));
-    let ac3 = audio_fragment(ac3_entry());
+    let eac3 = audio_fragment(eac3_entry());
     for order in [
         &[true, false][..],
         &[false, true],
@@ -643,7 +812,7 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
     ] {
         let bytes = order
             .iter()
-            .flat_map(|&supported| if supported { &aac } else { &ac3 })
+            .flat_map(|&supported| if supported { &aac } else { &eac3 })
             .copied()
             .collect::<Vec<_>>();
         let session =
@@ -788,13 +957,18 @@ fn non_aac_audio_specific_config_is_never_indexed_as_aac() {
     assert!(matches!(session.tracks[0].codec, CodecKind::Unknown(_)));
     assert_eq!(session.frames.len(), 1);
     assert_eq!(session.frames[0].kind, FrameKind::Unit);
+    assert_eq!(
+        session.mp4_descriptions(TrackId(0))[0].status,
+        Mp4DescriptionStatus::Unsupported
+    );
+    assert!(!session.frames[0].is_corrupted);
     assert_eq!(session.indexed_samples(TrackId(0)), 0);
     assert!(session.track_configs(TrackId(0)).is_empty());
 }
 
 #[test]
 fn malformed_media_in_a_supported_period_still_fails() {
-    let mut bytes = audio_fragment(ac3_entry());
+    let mut bytes = audio_fragment(eac3_entry());
     bytes.extend(audio_fragment(aac_entry(2, &[0x11, 0x90])));
     bytes.extend(encode_raw_box(FourCC::MOOF, &[]).unwrap());
     let err = analyzer_inputs::Inputs::from_bytes("broken.mp4", bytes.into(), None).unwrap_err();
@@ -873,7 +1047,7 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     }
 
     // 2. Audio-only unsupported movie
-    let mp3 = [0xFFu8, 0xFB, 0x90, 0x64];
+    let private_audio = [0x12u8, 0x34, 0x56, 0x78];
     let moov_audio_only = |off: u64| MovieBox {
         mvhd: MovieHeaderBox {
             timescale: NonZeroU32::new(48_000).unwrap(),
@@ -884,22 +1058,27 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
         tracks: vec![make_track(
             TrackHeaderBox::default_audio(1, 1152),
             HandlerType::Audio,
-            "MP3 Only",
+            "Private audio only",
             *b"und",
             48_000,
             1152,
-            single_stbl(mp3_entry(), vec![mp3.len() as u32], 1152, off),
+            single_stbl(
+                private_audio_entry(),
+                vec![private_audio.len() as u32],
+                1152,
+                off,
+            ),
         )],
         mvex: None,
         udta: None,
         meta: None,
         pssh: Vec::new(),
     };
-    let dummy = build_mp4(&moov_audio_only(0), &mp3);
-    let mdat_base = (dummy.len() - mp3.len()) as u64;
+    let dummy = build_mp4(&moov_audio_only(0), &private_audio);
+    let mdat_base = (dummy.len() - private_audio.len()) as u64;
     let audio_session = analyzer_inputs::Inputs::from_bytes(
-        "mp3-only.mp4",
-        build_mp4(&moov_audio_only(mdat_base), &mp3),
+        "private_audio-only.mp4",
+        build_mp4(&moov_audio_only(mdat_base), &private_audio),
         None,
     )
     .unwrap();
@@ -909,7 +1088,7 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     assert_eq!(raw.kind, FrameKind::Unit);
     assert_eq!(
         &audio_session.source.as_slice()[raw.payload_range.clone()],
-        mp3.as_slice()
+        private_audio.as_slice()
     );
     assert_eq!(audio_session.indexed_samples(TrackId(0)), 0);
     assert!(
@@ -943,11 +1122,11 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
             make_track(
                 TrackHeaderBox::default_audio(2, 0),
                 HandlerType::Audio,
-                "AC-3",
+                "E-AC-3",
                 *b"und",
                 48_000,
                 0,
-                single_stbl(ac3_entry(), Vec::new(), 0, 0),
+                single_stbl(eac3_entry(), Vec::new(), 0, 0),
             ),
         ],
         mvex: Some(MovieExtendsBox {
@@ -993,7 +1172,7 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     assert_eq!(
         init_a.capabilities.reason,
         Some(TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: "ac-3".to_owned()
+            fourcc: "ec-3".to_owned()
         })
     );
 }
@@ -1003,7 +1182,7 @@ fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
     let big_stbl = SampleTableBox {
         stsd: SampleDescriptionBox {
             full_header: FullBoxHeader::new(0, 0),
-            entries: vec![mp3_entry()],
+            entries: vec![private_audio_entry()],
         },
         stts: TimeToSampleBox {
             full_header: FullBoxHeader::new(0, 0),
@@ -1041,7 +1220,7 @@ fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
             make_track(
                 TrackHeaderBox::default_audio(1, 35_000 * 1152),
                 HandlerType::Audio,
-                "Big MP3",
+                "Private audio",
                 *b"und",
                 48_000,
                 35_000 * 1152,
@@ -1066,7 +1245,7 @@ fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
 
 #[test]
 fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspection() {
-    let moov = movie_with_large_first_track(single_stbl(ac3_entry(), Vec::new(), 0, 0));
+    let moov = movie_with_large_first_track(single_stbl(eac3_entry(), Vec::new(), 0, 0));
     let session =
         analyzer_inputs::Inputs::from_bytes("big.mp4", build_mp4(&moov, &[]), None).unwrap();
     assert_eq!(session.tracks.len(), 2);
@@ -1085,13 +1264,13 @@ fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspect
             .unwrap()
             .sample_entry_fourcc
             .as_deref(),
-        Some("ac-3")
+        Some("ec-3")
     );
 
     let moov_pkt = session.tracks[0].init_packet.unwrap();
     let moov_stack = session.resolve_lineage(EntityAnchor::Packet(moov_pkt));
     let moov_view = inspect_lineage_node(&session, moov_stack.active_node().unwrap()).unwrap();
-    let ac3_fourcc = SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"ac-3")));
+    let eac3_fourcc = SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"ec-3")));
     assert!(moov_view.tree.nodes.len() < 32 * 1024);
     assert!(!moov_view.tree.output_budget_exhausted);
     assert!(moov_view.tree.has_omitted_ranges());
@@ -1100,21 +1279,21 @@ fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspect
             .tree
             .nodes
             .iter()
-            .any(|n| n.name() == "box_type" && n.value == ac3_fourcc),
+            .any(|n| n.name() == "box_type" && n.value == eac3_fourcc),
         "bounded stsz should keep Track 2 inspectable inside moov"
     );
 
     // Inspecting Track 2's stsd directly bypasses Track 1's giant stsz.
-    let ac3_stack = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(1)));
-    let ac3_view = inspect_lineage_node(&session, ac3_stack.active_node().unwrap()).unwrap();
-    assert!(ac3_view.tree.nodes.len() < 32 * 1024);
-    assert_eq!(ac3_view.error_message, None);
+    let eac3_stack = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(1)));
+    let eac3_view = inspect_lineage_node(&session, eac3_stack.active_node().unwrap()).unwrap();
+    assert!(eac3_view.tree.nodes.len() < 32 * 1024);
+    assert_eq!(eac3_view.error_message, None);
     assert!(
-        ac3_view
+        eac3_view
             .tree
             .nodes
             .iter()
-            .any(|n| n.name() == "box_type" && n.value == ac3_fourcc)
+            .any(|n| n.name() == "box_type" && n.value == eac3_fourcc)
     );
 }
 
@@ -1168,11 +1347,11 @@ fn many_free_boxes_before_a_track_preserve_its_inspectable_byte_ranges() {
     let trak = make_track(
         TrackHeaderBox::default_audio(1, 0),
         HandlerType::Audio,
-        "AC-3",
+        "E-AC-3",
         *b"eng",
         48_000,
         0,
-        single_stbl(ac3_entry(), Vec::new(), 0, 0),
+        single_stbl(eac3_entry(), Vec::new(), 0, 0),
     );
     let mut payload = encode_box(FourCC::MVHD, &MovieHeaderBox::default())
         .unwrap()

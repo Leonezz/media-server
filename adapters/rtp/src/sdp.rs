@@ -2,13 +2,15 @@
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
-    audio::{AudioConfig, AudioFormat, OpusConfig},
+    audio::{AudioConfig, AudioFormat, MpegVersion, OpusConfig},
     video::{VideoCodecCommon, VideoConfig},
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
+use iana_formats::rtp_parameters::{from_static_payload_type, is_dynamic_payload_type};
 use rtp_formats::{
     codec::{
         av1::RtpAv1Fmtp,
+        framed_audio::{FramedAudio, MpaFmtp},
         h264::paramters::{
             builder::RtpH264FmtpBuilder, packetization_mode::PacketizationMode,
             rfc6184::RtpH264Fmtp,
@@ -20,17 +22,19 @@ use rtp_formats::{
         vp9::RtpVp9Fmtp,
     },
     errors::RtpError,
-    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec},
+    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec, rtp_payload_type::MPA_AUDIO},
 };
 use sdp_formats::{
-    attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
+    attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
     builder::SdpMediaBuilder,
     session::{SDPMediaDescription, SDPMediaProtocol, SDPMediaType},
 };
 
+use wire_codec::TextInspect;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{RtpAdapterError, RtpAdapterResult};
+use crate::framed_audio::AudioSpec;
 
 #[derive(Debug, Clone)]
 pub struct RtpMediaParameters {
@@ -52,7 +56,7 @@ impl RtpMediaParameters {
                     RtpAudioCodec::Mpeg4Generic,
                     hz,
                     Some(format.channels.count()),
-                    RtpMpeg4Fmtp::try_from(asc.as_ref())?.to_string(),
+                    Some(RtpMpeg4Fmtp::try_from(asc.as_ref())?.to_string()),
                 )
             }
             AudioConfig::Opus(opus) => {
@@ -62,9 +66,27 @@ impl RtpMediaParameters {
                     codec,
                     codec.default_clock_rate(),
                     codec.rtp_channels(),
-                    RtpOpusFmtp::from(opus).to_string(),
+                    Some(RtpOpusFmtp::from(opus).to_string()),
                 )
             }
+            AudioConfig::Mp3(mp3) => {
+                if mp3.version() == MpegVersion::Mpeg25 {
+                    return Err(RtpError::UnsupportedMpaVersion.into());
+                }
+                // RFC 3555 §4.1.17: MPA has no rtpmap channel parameter.
+                (
+                    RtpAudioCodec::Mpa,
+                    RtpAudioCodec::Mpa.default_clock_rate(),
+                    None,
+                    None,
+                )
+            }
+            AudioConfig::Ac3(ac3) => (
+                RtpAudioCodec::Ac3,
+                ac3.sample_rate(),
+                Some(ac3.channels()),
+                None,
+            ),
         };
         let payload_type = codec.default_payload_type();
         Ok(Self {
@@ -75,7 +97,7 @@ impl RtpMediaParameters {
                 clock_rate: clock_rate.into(),
                 encoding_params: channels.map(u64::from),
             },
-            fmtp: Some(FormatParameters {
+            fmtp: params.map(|params| FormatParameters {
                 fmt: payload_type,
                 params,
             }),
@@ -138,6 +160,31 @@ impl RtpTrackSpec {
     /// Skip unknown encodings and prefer the first usable offer. When all
     /// recognized offers fail, keep the first failure in m= preference order.
     pub fn select(media: &SDPMediaDescription) -> RtpAdapterResult<Option<Self>> {
+        // Insert the implicit AVP mapping before the common PT join so m=
+        // preference, duplicate checks and any fmtp:14 remain media-local.
+        let mut with_static;
+        let media = if media.media_line.media_type == SDPMediaType::Audio
+            && matches!(media.media_line.protocol, SDPMediaProtocol::RtpAvp)
+            && media
+                .media_line
+                .format
+                .iter()
+                .any(|pt| pt.parse() == Ok(MPA_AUDIO))
+            && !media.attributes.iter().any(
+                |attr| matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == MPA_AUDIO),
+            ) {
+            let mpa = from_static_payload_type(MPA_AUDIO).expect("RFC 3551 PT 14");
+            with_static = media.clone();
+            with_static.attributes.push(SDPAttribute::RtpMap(RtpMap {
+                payload_type: mpa.pt,
+                encoding_name: mpa.encoding_name.to_owned(),
+                clock_rate: u64::from(mpa.clock_rate),
+                encoding_params: None,
+            }));
+            &with_static
+        } else {
+            media
+        };
         let mut first_error = None;
         for candidate in media.rtp_payloads()? {
             let map = candidate.map;
@@ -224,6 +271,7 @@ pub(crate) enum PreparedPayload {
         format: AudioFormat,
     },
     Opus(OpusConfig),
+    FramedAudio(AudioSpec),
 }
 
 impl PreparedPayload {
@@ -238,7 +286,10 @@ impl PreparedPayload {
             payload_type: map.payload_type,
             clock_rate: map.clock_rate,
         };
-        if map.payload_type > 127 || fmtp.is_some_and(|f| f.fmt != map.payload_type) {
+        if map.payload_type > 127
+            || fmtp.is_some_and(|f| f.fmt != map.payload_type)
+            || (map.payload_type == MPA_AUDIO && codec != RtpCodec::Audio(RtpAudioCodec::Mpa))
+        {
             return Err(invalid("payload_type"));
         }
         if map.clock_rate == 0 || map.clock_rate > u64::from(u32::MAX) {
@@ -265,6 +316,40 @@ impl PreparedPayload {
                     return Err(invalid("channels"));
                 }
                 match audio {
+                    RtpAudioCodec::Mpa | RtpAudioCodec::Ac3 => {
+                        let format = if audio == RtpAudioCodec::Mpa {
+                            FramedAudio::Mpa
+                        } else {
+                            FramedAudio::Ac3
+                        };
+                        if map.payload_type != MPA_AUDIO
+                            && !is_dynamic_payload_type(map.payload_type)
+                        {
+                            return Err(invalid("payload_type"));
+                        }
+                        if !format.accepts_clock_rate(map.clock_rate) {
+                            return Err(invalid("clock_rate"));
+                        }
+                        if map
+                            .encoding_params
+                            .is_some_and(|n| format == FramedAudio::Mpa || n > 6)
+                        {
+                            return Err(invalid("channels"));
+                        }
+                        let sample_rate = match (format, fmtp) {
+                            (FramedAudio::Mpa, Some(f)) => {
+                                MpaFmtp::parse_text(&f.params)?.sample_rate
+                            }
+                            (FramedAudio::Ac3, Some(_)) => return Err(invalid("fmtp")),
+                            _ => None,
+                        };
+                        Ok(Self::FramedAudio(AudioSpec {
+                            format,
+                            clock_rate: map.clock_rate,
+                            max_channels: map.encoding_params.map(|n| n as u8),
+                            sample_rate,
+                        }))
+                    }
                     RtpAudioCodec::Opus => {
                         if map.clock_rate != 48_000 {
                             return Err(invalid("clock_rate"));

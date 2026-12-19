@@ -150,6 +150,17 @@ mod media {
     pub enum RtpBufferAudioItem {
         AAC(RtpMpeg4GenericBufferItem),
         Opus(RtpOpusBufferItem),
+        /// A complete access unit whose configuration is carried by the frame itself.
+        Inband {
+            /// Access-unit position, including the offset within an aggregate.
+            timestamp: u32,
+            /// Original RTP header timestamp shared by every unit in the packet.
+            packet_timestamp: u32,
+            sequence_number: u16,
+            config: codec_common::audio::AudioConfig,
+            format: codec_common::audio::AudioFormat,
+            payload: tokio_util::bytes::Bytes,
+        },
     }
 
     #[derive(Debug)]
@@ -159,17 +170,31 @@ mod media {
     }
 
     impl RtpBufferItem {
+        /// Presentation position in RTP clock ticks.
         pub fn rtp_timestamp(&self) -> u32 {
             match self {
+                Self::Audio(RtpBufferAudioItem::AAC(aac)) => aac.access_unit.rtp_timestamp,
+                Self::Audio(RtpBufferAudioItem::Inband { timestamp, .. }) => *timestamp,
+                Self::Video(RtpBufferVideoItem::H264(h264)) => h264
+                    .rtp_header
+                    .timestamp
+                    .wrapping_add(h264.timestamp_offset.unwrap_or(0)),
+                _ => self.packet_timestamp(),
+            }
+        }
+
+        /// Header timestamp for correlating the unit with its source packets.
+        pub fn packet_timestamp(&self) -> u32 {
+            match self {
                 Self::Audio(audio) => match audio {
-                    RtpBufferAudioItem::AAC(aac) => aac.access_unit.rtp_timestamp,
+                    RtpBufferAudioItem::AAC(aac) => aac.rtp_header.timestamp,
                     RtpBufferAudioItem::Opus(opus) => opus.rtp_header.timestamp,
+                    RtpBufferAudioItem::Inband {
+                        packet_timestamp, ..
+                    } => *packet_timestamp,
                 },
                 Self::Video(video) => match video {
-                    RtpBufferVideoItem::H264(h264) => h264
-                        .rtp_header
-                        .timestamp
-                        .wrapping_add(h264.timestamp_offset.unwrap_or(0)),
+                    RtpBufferVideoItem::H264(h264) => h264.rtp_header.timestamp,
                     RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.timestamp,
                     RtpBufferVideoItem::Av1(av1) => av1.rtp_header.timestamp,
                     RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.timestamp,
@@ -182,6 +207,9 @@ mod media {
                 Self::Audio(audio) => match audio {
                     RtpBufferAudioItem::AAC(aac) => aac.rtp_header.sequence_number,
                     RtpBufferAudioItem::Opus(opus) => opus.rtp_header.sequence_number,
+                    RtpBufferAudioItem::Inband {
+                        sequence_number, ..
+                    } => *sequence_number,
                 },
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,

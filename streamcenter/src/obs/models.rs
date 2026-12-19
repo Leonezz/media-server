@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use codec_common::{audio::AudioConfig, video::VideoConfig};
+use codec_common::{
+    audio::{AudioCodecCommon, AudioConfig, ChannelLayout, MpegVersion},
+    video::VideoConfig,
+};
 use observability::StallStats;
 use stream_types::EndpointInfo;
 
@@ -376,6 +379,10 @@ pub struct AudioConfigSnapshot {
     pub channels: u8,
     pub bit_depth: u8,
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples_per_frame: Option<u32>,
     pub update_count: u64,
 }
 
@@ -391,28 +398,64 @@ impl AudioConfigSnapshot {
                 )
             })
             .unwrap_or((0, 0, 16));
-        match cfg {
-            AudioConfig::AAC(asc) => Self {
-                codec: "AAC".to_owned(),
-                sample_rate,
-                channels,
-                bit_depth,
-                profile: format!("{:?}", asc.audio_object_type),
-                update_count,
-            },
-            AudioConfig::Opus(opus) => Self {
-                codec: "OPUS".to_owned(),
-                sample_rate,
-                channels,
-                bit_depth,
-                profile: format!(
+        let (profile, channel_layout) = match cfg {
+            AudioConfig::AAC(asc) => (format!("{:?}", asc.audio_object_type), None),
+            AudioConfig::Opus(opus) => (
+                format!(
                     "Opus(pre_skip={},fec={},dtx={})",
                     opus.pre_skip, opus.inband_fec, opus.dtx
                 ),
-                update_count,
-            },
+                None,
+            ),
+            AudioConfig::Mp3(mp3) => {
+                let version = match mp3.version() {
+                    MpegVersion::Mpeg1 => "1",
+                    MpegVersion::Mpeg2 => "2",
+                    MpegVersion::Mpeg25 => "2.5",
+                };
+                (format!("MPEG-{version} Layer III"), None)
+            }
+            AudioConfig::Ac3(ac3) => {
+                let lfe = u8::from(ac3.lfeon());
+                let layout = ChannelLayout::from(ac3).to_string();
+                (
+                    format!(
+                        "AC-3 (acmod={}, lfeon={lfe}, bsid={}, bsmod={}, {} kb/s)",
+                        ac3.acmod(),
+                        ac3.bsid(),
+                        ac3.bsmod(),
+                        ac3.bit_rate() / 1000
+                    ),
+                    Some(layout),
+                )
+            }
+        };
+        Self {
+            codec: AudioCodecCommon::from(cfg).get_codec_name().to_owned(),
+            sample_rate,
+            channels,
+            bit_depth,
+            profile,
+            channel_layout,
+            samples_per_frame: cfg.fixed_frame_samples(),
+            update_count,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn audio_snapshot_distinguishes_layout_and_frame_size() {
+    use codec_common::audio::{Ac3Config, Mp3Config};
+    let mp3 = AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg2, 24000, 2).unwrap());
+    let snapshot = AudioConfigSnapshot::from_audio_config(&mp3, 1);
+    assert_eq!(snapshot.samples_per_frame, Some(576));
+    assert_eq!(snapshot.profile, "MPEG-2 Layer III");
+    let ac3 = AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, 7, true, 10).unwrap());
+    let snapshot = AudioConfigSnapshot::from_audio_config(&ac3, 2);
+    assert_eq!(snapshot.samples_per_frame, Some(1536));
+    assert_eq!(snapshot.channel_layout.as_deref(), Some("5.1 (side)"));
+    assert_eq!((snapshot.sample_rate, snapshot.channels), (48000, 6));
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

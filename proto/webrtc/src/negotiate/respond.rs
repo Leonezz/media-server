@@ -17,6 +17,7 @@ use super::{
     NegotiatedTrack, SessionRole, WhepClientAnswerParams, WhepMsidConfig, build_local_candidates,
     codec::{
         match_first_video_in_media, match_opus, match_rtx_for_pt, match_video_codec, rtp_payloads,
+        unsupported_whip_audio,
     },
     media::{LocalDescription, build_rejected_media, has_rtcp_rsize, is_inactive},
     remote::{RemoteKind, RemoteTransport},
@@ -189,11 +190,19 @@ impl Answerer<'_> {
                 }
                 SDPMediaType::Audio if active && has_audio && audio.is_none() => {
                     let payloads = rtp_payloads(media, idx)?;
-                    self.audio(media, &payloads, &mid, &local.cname)
-                        .map(|track| {
-                            audio = Some(track.clone());
-                            track.map_codec(RtpCodec::Audio)
-                        })
+                    let selected = self.audio(media, &payloads, &mid, &local.cname);
+                    // RFC 9725 §4.4.3. Do not create a video-only WHIP
+                    // publication when the requested audio is unsupported.
+                    if selected.is_none()
+                        && matches!(self, Self::WhipServer)
+                        && let Some(codec) = unsupported_whip_audio(media, &payloads)
+                    {
+                        return Err(WebRtcProtoError::UnsupportedWhipAudio(codec));
+                    }
+                    selected.map(|track| {
+                        audio = Some(track.clone());
+                        track.map_codec(RtpCodec::Audio)
+                    })
                 }
                 _ => None,
             };

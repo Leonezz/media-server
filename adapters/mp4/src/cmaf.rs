@@ -7,7 +7,10 @@
 
 mod planner;
 
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
+use codec_common::audio::AudioConfig;
 use media_core::MediaFrame;
 
 use crate::{
@@ -63,6 +66,8 @@ pub struct CmafInitSegment {
     pub bytes: Bytes,
     pub video_codec_rfc6381: Option<String>,
     pub audio_codec_rfc6381: Option<String>,
+    /// The exact effective configuration used to construct the audio sample entry.
+    pub audio_config: Option<Arc<AudioConfig>>,
     pub video_dimensions: Option<(u32, u32)>,
     pub has_video: bool,
     pub has_audio: bool,
@@ -165,6 +170,7 @@ impl CmafSegmenter {
                     max_bytes: config.max_pending_bytes,
                 },
                 config.max_segment_bytes,
+                InitKind::Cmaf,
             ),
             msn: 0,
             segment: OpenSegment::default(),
@@ -188,7 +194,7 @@ impl CmafSegmenter {
         if self.mux.initialized() || pending_init.is_some() || self.mux.pending_samples() == 0 {
             return Ok(());
         }
-        let prepared = self.mux.prepare_init(InitKind::Cmaf)?;
+        let prepared = self.mux.prepare_init()?;
         let bytes = prepared.bytes.clone();
         let video = self.mux.video_cfg.as_ref();
         let audio = self.mux.audio_cfg.as_ref();
@@ -196,6 +202,7 @@ impl CmafSegmenter {
             bytes,
             video_codec_rfc6381: video.and_then(|cfg| rfc6381_codec_string(&cfg.entry)),
             audio_codec_rfc6381: audio.and_then(|cfg| rfc6381_codec_string(&cfg.entry)),
+            audio_config: audio.map(|cfg| Arc::clone(&cfg.config)),
             video_dimensions: video.map(|cfg| (cfg.width, cfg.height)),
             has_video: video.is_some(),
             has_audio: audio.is_some(),

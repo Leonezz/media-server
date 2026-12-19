@@ -7,9 +7,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use codec_common::audio::AudioConfig;
 use hls_formats::{
     playlist::MasterPlaylist,
-    types::{Resolution, VariantStream},
+    types::{MediaRendition, MediaType, Resolution, VariantStream},
 };
 
 use crate::{
@@ -52,15 +53,43 @@ pub(crate) async fn serve(
                     audio: None,
                     uri: format!("{base}index.m3u8{query_suffix}"),
                 };
-                Ok((variant, handle.master_guarantees_independent_segments()))
+                let channels = match init.audio_config.as_deref() {
+                    Some(AudioConfig::Ac3(cfg)) => Some(cfg.channels()),
+                    _ => None,
+                };
+                Ok((
+                    variant,
+                    channels,
+                    handle.master_guarantees_independent_segments(),
+                ))
             })
             .await?;
-            let master = MasterPlaylist {
+            let mut master = MasterPlaylist {
                 version: Some(7),
-                independent_segments: layers.iter().all(|(_, independent)| *independent),
+                independent_segments: layers.iter().all(|(_, _, independent)| *independent),
                 media: Vec::new(),
-                variants: layers.into_iter().map(|(variant, _)| variant).collect(),
+                variants: Vec::with_capacity(layers.len()),
             };
+            for (mut variant, channels, _) in layers {
+                if let Some(count) = channels {
+                    let group_id = format!("ac3-{count}");
+                    if !master.media.iter().any(|r| r.group_id == group_id) {
+                        master.media.push(MediaRendition {
+                            media_type: MediaType::Audio,
+                            group_id: group_id.clone(),
+                            name: "Main".to_owned(),
+                            language: None,
+                            default: true,
+                            autoselect: true,
+                            channels: Some(count.to_string()),
+                            // RFC 8216 §4.3.4.2.1: audio is in the variant itself.
+                            uri: None,
+                        });
+                    }
+                    variant.audio = Some(group_id);
+                }
+                master.variants.push(variant);
+            }
             let body = master.to_m3u8();
             Ok((PLAYLIST_HEADERS, body).into_response())
         }

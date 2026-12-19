@@ -169,6 +169,24 @@ seg_11.m4s\n";
 }
 
 #[test]
+fn ac3_rendition_without_uri_uses_the_variant_demux_only() {
+    let mut engine = HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default());
+    let url = Url::parse("https://example.org/live/master.m3u8").unwrap();
+    let master = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="ac3-6",NAME="Main",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="6"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS="avc1.42c01e,ac-3",AUDIO="ac3-6"
+index.m3u8
+"#;
+    engine
+        .schedule_playlist_for(HlsTrackRole::Primary, &url, master)
+        .unwrap();
+    assert!(engine.audio.is_none());
+    assert!(matches!(engine.next_action(), HlsAction::FetchPlaylist {
+        role: HlsTrackRole::Primary, url
+    } if url.path() == "/live/index.m3u8"));
+}
+
+#[test]
 fn ll_hls_schedules_older_full_segments_before_tail_parts_and_handles_byterange_map_and_audio() {
     let mut engine = HlsPullEngine::new(
         HlsPullMode::AutoLowLatency,

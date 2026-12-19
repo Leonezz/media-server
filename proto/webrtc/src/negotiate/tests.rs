@@ -45,6 +45,77 @@ a=rtpmap:111 opus/48000/2\r\n\
 a=fmtp:111 minptime=10;useinbandfec=1\r\n";
 
 #[test]
+fn whip_rejects_unsupported_audio_with_video_and_accepts_an_opus_alternative() {
+    use crate::errors::WebRtcProtoError;
+    use codec_common::audio::AudioCodecCommon;
+    use yams_diagnostics::Diagnostic;
+
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let negotiate = |offer_sdp: &str| {
+        negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp,
+            local_ufrag: "srvUfrag",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+    };
+    for (codec, map) in [
+        (RtpAudioCodec::Mpa, "MPA/90000"),
+        (RtpAudioCodec::Ac3, "ac3/48000/6"),
+        (RtpAudioCodec::Mpeg4Generic, "mpeg4-generic/48000/2"),
+    ] {
+        let offer = build_whip_client_offer(WhipClientOfferParams {
+            local_ufrag: "cliUfrag",
+            local_pwd: "cliPassword1234567890123",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            stream_id: "camera",
+            video_codec: Some(RtpVideoCodec::Vp8),
+            video_fmtp: None,
+            enable_video_rtx: false,
+            simulcast_layers: &[],
+            audio_codec: Some(codec),
+            enable_trickle: false,
+        });
+        let unsupported = SAMPLE_OFFER.replace("opus/48000/2", map);
+        for err in [offer.unwrap_err(), negotiate(&unsupported).unwrap_err()] {
+            assert!(matches!(
+                err,
+                WebRtcProtoError::UnsupportedWhipAudio(c) if c == AudioCodecCommon::from(codec)
+            ));
+            assert_eq!(
+                err.diagnostic().unwrap().code(),
+                "webrtc.unsupported_whip_audio"
+            );
+        }
+        let alternatives = SAMPLE_OFFER.replace("SAVPF 111", "SAVPF 119 111").replace(
+            "a=rtpmap:111",
+            &format!("a=rtpmap:119 {map}\r\na=rtpmap:111"),
+        );
+        let answer = negotiate(&alternatives).unwrap();
+        assert!(answer.video.is_some());
+        assert_eq!(answer.audio.unwrap().codec, RtpAudioCodec::Opus);
+    }
+    let static_mpa = SAMPLE_OFFER
+        .replace("SAVPF 111", "SAVPF 14")
+        .replace("a=rtpmap:111 opus/48000/2\r\n", "");
+    assert!(matches!(
+        negotiate(&static_mpa),
+        Err(WebRtcProtoError::UnsupportedWhipAudio(
+            AudioCodecCommon::MP3
+        ))
+    ));
+}
+
+#[test]
 fn test_negotiate_whip_and_whep_answer_bundle_and_tcp_candidates() {
     let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
     let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";

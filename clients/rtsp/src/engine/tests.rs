@@ -219,6 +219,80 @@ fn only_matching_final_responses_advance_the_dialog() {
 }
 
 #[test]
+fn aggregated_audio_config_and_samples_share_the_source_packet() {
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    let now = Instant::now();
+    let mut mp3 = [0u8; 417];
+    mp3[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+    let ac3 = include_bytes!("../../../../codec/ac3/tests/surround.ac3");
+    for (pt, encoding, mut payload, sample) in [
+        (14u8, "MPA/90000", vec![0; 4], mp3.as_slice()),
+        (105, "AC3/48000/6", vec![0, 2], ac3.as_slice()),
+    ] {
+        let target = RtspTargetUrl::parse("rtsp://127.0.0.1/live/audio").unwrap();
+        let sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=audio\r\nt=0 0\r\n\
+             m=audio 0 RTP/AVP {pt}\r\na=rtpmap:{pt} {encoding}\r\na=control:track1\r\n"
+        );
+        let plan = crate::sdp::parse_describe_presentation(&sdp, &target.request_uri).unwrap();
+        let mut engine = RtspClientEngine::new_play(
+            target,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            RtspClientEngineConfig::default(),
+            ClockAnchor::new(now, UNIX_EPOCH),
+            now,
+        );
+        engine.presentation = Some(plan);
+        let setup = RtspResponse::builder(RtspStatus::OK)
+            .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=0-1")
+            .unwrap()
+            .build()
+            .unwrap();
+        engine.commit_track_setup(now, 0, &setup).unwrap();
+        engine.phase = RtspClientPhase::Playing;
+
+        payload.extend_from_slice(sample);
+        payload.extend_from_slice(sample);
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(123)
+            .sequence_number(42)
+            .timestamp(u32::MAX - 500)
+            .marker(true)
+            .build();
+        let packet = RtpTrivialPacket::new(header, payload.into());
+        let mut tap = MemoryTap::new();
+        engine
+            .process_inbound_track_packet(
+                now,
+                0,
+                false,
+                packet.encode_to_bytes().unwrap(),
+                &mut tap,
+            )
+            .unwrap();
+
+        let events = tap.snapshot();
+        let [(_, TapEvent::TransportUnit { id, .. }), lineage @ ..] = events.as_slice() else {
+            panic!("expected the source RTP packet");
+        };
+        assert_eq!(lineage.len(), 3, "{encoding}");
+        for (_, event) in lineage {
+            let TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                missing_fragments,
+                ..
+            }) = event
+            else {
+                panic!("expected frame lineage");
+            };
+            assert_eq!(units.as_slice(), &[*id], "{encoding}");
+            assert_eq!(*missing_fragments, 0);
+        }
+    }
+}
+
+#[test]
 fn sans_io_tcp_play_digest_auth_multifragment_frame_lineage_and_keepalive() {
     let t0 = Instant::now();
     let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));

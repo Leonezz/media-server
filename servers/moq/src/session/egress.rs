@@ -2,12 +2,17 @@
 
 use std::time::Instant;
 
-use moq_adapter::egress::{
-    MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
+use moq_adapter::{
+    codec_bridge::supports_audio_codec,
+    egress::{
+        MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
+    },
+    errors::MoqAdapterError,
 };
 use moq_formats::{
     primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
     transport::{
+        error_codes::RequestErrorCode,
         messages::{FetchMode, FetchRequest, SubscribeRequest},
         params::{GroupOrder, SubscriptionFilter},
     },
@@ -23,7 +28,17 @@ use stream_center::{
 
 use yams_diagnostics::{FailureCount, log_failure, reason};
 
+use super::UNSUPPORTED_AUDIO;
 use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
+
+// Catalog subscribers can still discover and select a playable video track.
+fn needs_audio(kind: MoqStandardTrackKind, has_video: bool) -> bool {
+    match kind {
+        MoqStandardTrackKind::Audio => true,
+        MoqStandardTrackKind::Catalog => !has_video,
+        MoqStandardTrackKind::Video => false,
+    }
+}
 
 struct SubscriberTrack {
     request_id: RequestId,
@@ -72,6 +87,8 @@ pub(super) struct Egress {
     pub(super) subscription: Subscription,
     packager: MoqEgressEngine,
     video_progress: VideoProgress,
+    unsupported_audio: bool,
+    has_video: bool,
     tracks: Vec<SubscriberTrack>,
     ended: bool,
     packaging_failures: FailureCount,
@@ -86,6 +103,12 @@ impl Egress {
     ) -> StreamCenterResult<Self> {
         let mut out = Self {
             grant,
+            unsupported_audio: subscription
+                .snapshot()
+                .audio
+                .codec()
+                .is_some_and(|codec| !supports_audio_codec(codec)),
+            has_video: subscription.snapshot().video.codec().is_some(),
             subscription,
             packager: MoqEgressEngine::default(),
             video_progress: VideoProgress::default(),
@@ -98,6 +121,10 @@ impl Egress {
         // An empty snapshot is valid. The session loop will receive the first
         // frame without delaying QUIC timers or unrelated request streams.
         Ok(out)
+    }
+
+    pub(super) fn supports(&self, kind: MoqStandardTrackKind) -> bool {
+        !self.unsupported_audio || !needs_audio(kind, self.has_video)
     }
 
     pub(super) const fn is_ended(&self) -> bool {
@@ -272,6 +299,53 @@ impl Egress {
         Ok(())
     }
 
+    // A single center subscription backs all aliases. Only retire the affected
+    // requests and never serve their old audio via FETCH.
+    fn retire_audio(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        error: &MoqAdapterError,
+    ) -> Vec<MoqEgressEvent> {
+        if self.unsupported_audio {
+            return Vec::new();
+        }
+        self.unsupported_audio = true;
+        self.tracks.retain(|track| {
+            if !needs_audio(track.kind, self.has_video) {
+                return true;
+            }
+            log_failure!(
+                DEBUG,
+                "moq.reject_track",
+                error,
+                error.reason(),
+                "MoQ track is no longer supported",
+                request_id = track.request_id.0
+            );
+            moqt.reject_request(
+                track.request_id,
+                RequestErrorCode::NotSupported,
+                UNSUPPORTED_AUDIO,
+            );
+            false
+        });
+        match self.packager.withdraw_audio() {
+            Ok(events) => events,
+            Err(error) => {
+                log_failure!(
+                    WARN,
+                    "moq.withdraw_audio",
+                    &error,
+                    error.reason(),
+                    "MoQ catalog update failed after retiring audio",
+                    subscription_id = tracing::field::display(self.subscription.id())
+                );
+                moqt.close_session("catalog update failed");
+                Vec::new()
+            }
+        }
+    }
+
     fn dispatch_frame(
         &mut self,
         moqt: &mut MoqtSessionEngine,
@@ -279,7 +353,14 @@ impl Egress {
         frame: MediaFrame,
     ) {
         let events = match self.packager.push_frame(&frame) {
-            Ok(events) => events,
+            Ok(events) => {
+                self.has_video |= frame.is_video();
+                if frame.is_audio() {
+                    self.unsupported_audio = false;
+                }
+                events
+            }
+            Err(error @ MoqAdapterError::UnsupportedAudioCodec) => self.retire_audio(moqt, &error),
             Err(error) => {
                 if let Some(count) = self.packaging_failures.record() {
                     log_failure!(

@@ -1,13 +1,52 @@
 use std::collections::HashMap;
 
 use amf_formats::amf0;
-use flv_formats::tag::on_meta_data::OnMetaData;
-use media_core::StreamMetadata;
 use num::ToPrimitive;
 
+use codec_common::audio::AudioCodecCommon;
+use flv_formats::{
+    errors::FLVError,
+    tag::{
+        audio_tag_header::SoundFormat,
+        enhanced::ex_audio::ex_audio_header::AudioFourCC,
+        on_meta_data::{AudioCodecId, OnMetaData},
+    },
+};
+use media_core::StreamMetadata;
+
+use crate::{FlvMuxOptions, errors::FlvAdapterResult};
+
+/// Keep the AMF declaration and the actual audio tag on the same signaling path.
+pub(super) fn audio_id(
+    codec: AudioCodecCommon,
+    sample_rate: Option<u32>,
+    mp3_fourcc: bool,
+) -> Result<AudioCodecId, FLVError> {
+    match codec {
+        AudioCodecCommon::MP3 if mp3_fourcc => Ok(AudioCodecId::FourCC(AudioFourCC::MP3)),
+        AudioCodecCommon::MP3 if sample_rate == Some(8_000) => {
+            Ok(AudioCodecId::Legacy(SoundFormat::MP38KHZ))
+        }
+        _ => codec
+            .try_into()
+            .map(AudioCodecId::Legacy)
+            .or_else(|_| codec.try_into().map(AudioCodecId::FourCC)),
+    }
+}
+
+/// Project optional metadata without a delivery context, using the default
+/// enhanced mux mode. Delivery performs its own capability check in encode_script.
 pub fn stream_metadata_to_on_meta_data(meta: &StreamMetadata) -> OnMetaData {
+    let id = meta.audio_codec.and_then(|codec| {
+        // A codec with no FLV identifier has no corresponding metadata field.
+        audio_id(codec, meta.audio_sample_rate, true).ok()
+    });
+    metadata_fields(meta, id)
+}
+
+fn metadata_fields(meta: &StreamMetadata, audio_codec_id: Option<AudioCodecId>) -> OnMetaData {
     OnMetaData {
-        audio_codec_id: meta.audio_codec,
+        audio_codec_id,
         audio_data_rate: meta.audio_data_rate,
         audio_delay: None,
         audio_sample_rate: meta.audio_sample_rate.map(f64::from),
@@ -29,27 +68,53 @@ pub fn stream_metadata_to_on_meta_data(meta: &StreamMetadata) -> OnMetaData {
 }
 
 pub fn on_meta_data_to_stream_metadata(meta: &OnMetaData) -> StreamMetadata {
+    let (audio_codec, audio_sample_rate) = match meta.audio_codec_id {
+        // SoundFormat 14 is the legacy signal for an 8 kHz MP3 stream.
+        Some(AudioCodecId::Legacy(SoundFormat::MP38KHZ)) => {
+            (Some(AudioCodecCommon::MP3), Some(8_000))
+        }
+        id => (
+            id.map(|id| match id {
+                AudioCodecId::Legacy(format) => format.into(),
+                AudioCodecId::FourCC(fourcc) => fourcc.into(),
+            }),
+            meta.audio_sample_rate.and_then(|v| v.to_u32()),
+        ),
+    };
     StreamMetadata {
         video_codec: meta.video_codec_id,
-        audio_codec: meta.audio_codec_id,
+        audio_codec,
         width: meta.width.and_then(|v| v.to_u32()),
         height: meta.height.and_then(|v| v.to_u32()),
         frame_rate: meta.frame_rate,
         video_data_rate: meta.video_data_rate,
         audio_data_rate: meta.audio_data_rate,
-        audio_sample_rate: meta.audio_sample_rate.and_then(|v| v.to_u32()),
+        audio_sample_rate,
         audio_sample_size: meta.audio_sample_size.and_then(|v| v.to_u8()),
         audio_channels: meta.stereo.map(|s| if s { 2 } else { 1 }),
         duration: meta.duration,
     }
 }
 
-pub(super) fn encode_script(metadata: &StreamMetadata) -> Vec<amf0::Value> {
-    let meta = stream_metadata_to_on_meta_data(metadata);
-    vec![
+pub(super) fn encode_script(
+    metadata: &StreamMetadata,
+    options: FlvMuxOptions,
+) -> FlvAdapterResult<Vec<amf0::Value>> {
+    let id = if let Some(codec) = metadata.audio_codec {
+        options.check_audio(codec)?;
+        Some(audio_id(
+            codec,
+            metadata.audio_sample_rate,
+            options.mp3_fourcc(),
+        )?)
+    } else {
+        None
+    };
+    let meta = metadata_fields(metadata, id);
+    Ok(vec![
         amf0::string("onMetaData"),
         amf0::Value::ECMAArray((&meta).into()),
-    ]
+    ])
 }
 
 pub(super) fn decode_script(values: Vec<amf0::Value>) -> StreamMetadata {
@@ -60,4 +125,75 @@ pub(super) fn decode_script(values: Vec<amf0::Value>) -> StreamMetadata {
         }
     }
     on_meta_data_to_stream_metadata(&OnMetaData::from(map))
+}
+
+#[cfg(test)]
+mod tests {
+    use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
+    use media_core::MediaFrame;
+    use wire_codec::{WireDecode, WireEncode};
+
+    use super::*;
+    use crate::{errors::FlvAdapterError, media_frame_to_flv_tag_with_options};
+
+    #[test]
+    fn script_tags_follow_the_negotiated_audio_header_format() {
+        use AudioCodecCommon::{AAC, AC3, MP3, OPUS};
+        let standard = FlvMuxOptions::STANDARD;
+        let enhanced = FlvMuxOptions::enhanced(false);
+        let ac3_only = FlvMuxOptions::negotiated(false, false, true);
+        for (options, codec, rate, number) in [
+            (standard, MP3, 44_100, 2),
+            (standard, MP3, 8_000, 14),
+            (ac3_only, MP3, 48_000, 2),
+            (enhanced, MP3, 8_000, u32::from_be_bytes(*b".mp3")),
+            (enhanced, MP3, 44_100, u32::from_be_bytes(*b".mp3")),
+            (ac3_only, AC3, 48_000, u32::from_be_bytes(*b"ac-3")),
+            (enhanced, OPUS, 48_000, u32::from_be_bytes(*b"Opus")),
+            (standard, AAC, 44_100, 10),
+            (standard, AudioCodecCommon::G711ALawLogarithmicPCM, 8_000, 7),
+            (enhanced, AudioCodecCommon::Speex, 16_000, 11),
+            (enhanced, AAC, 44_100, 10),
+        ] {
+            let metadata = StreamMetadata {
+                audio_codec: Some(codec),
+                audio_sample_rate: Some(rate),
+                ..Default::default()
+            };
+            let frame = MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(metadata.clone()),
+            };
+            let tag = media_frame_to_flv_tag_with_options(&frame, 4, options).unwrap();
+            let decoded = FLVTag::decode_exact(tag.encode_to_bytes().unwrap()).unwrap();
+            let FLVTagBody::Script { value } = decoded.body_with_filter.body else {
+                panic!("expected script tag")
+            };
+            let [_, amf0::Value::ECMAArray(fields)] = value.as_slice() else {
+                panic!("expected onMetaData array")
+            };
+            assert_eq!(fields[0], ("audiocodecid".to_owned(), amf0::number(number)));
+            assert_eq!(decode_script(value), metadata);
+        }
+    }
+
+    #[test]
+    fn metadata_cannot_advertise_an_unsupported_audio_codec() {
+        use AudioCodecCommon::{AC3, EAC3, OPUS};
+        for (options, codec) in [
+            (FlvMuxOptions::STANDARD, AC3),
+            (FlvMuxOptions::STANDARD, OPUS),
+            (FlvMuxOptions::negotiated(false, true, false), AC3),
+            (FlvMuxOptions::enhanced(false), EAC3),
+        ] {
+            let meta = StreamMetadata {
+                audio_codec: Some(codec),
+                ..Default::default()
+            };
+            assert!(matches!(
+                encode_script(&meta, options),
+                Err(FlvAdapterError::UnsupportedAudioCodec(actual)) if actual == codec
+            ));
+        }
+    }
 }

@@ -47,7 +47,7 @@ impl SampleInterpreter {
         let initial = frag.description_slot(index).ok();
         let mut state =
             SelectedTrack::from_entries(movie, track, frag, initial.unwrap_or_default(), entries);
-        state.needs_configuration = initial.is_none();
+        state.needs_configuration |= initial.is_none();
         state.records = record_spans(track, payload, header_size);
         (Self { track: state }, errors)
     }

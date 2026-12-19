@@ -8,7 +8,7 @@ use std::{
 use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    audio::{AudioCodecCommon, AudioFormat, AudioFrameInfo},
+    audio::{AudioCodecCommon, AudioFrameInfo},
     video::{
         Av1VideoConfig, InbandAvcParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo,
         VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig,
@@ -76,7 +76,6 @@ struct IngestTrackBinding {
     role: MsfTrackRole,
     codec: WebCodecsCodec,
     timescale: Option<NonZeroU64>,
-    audio_format: Option<AudioFormat>,
     name: Arc<str>,
     config: Option<Arc<MediaFrame>>,
     progress: TrackProgress,
@@ -414,7 +413,6 @@ impl MoqIngestEngine {
                 name: Arc::from(name.as_str()),
                 timescale,
                 config: None,
-                audio_format: None,
                 progress: TrackProgress::default(),
             };
             let config = match role {
@@ -437,7 +435,6 @@ impl MoqIngestEngine {
                     let (afmt, acfg) = decode_audio_config_from_track(track)
                         .ctx(MoqAdapterError::ConfigureTrack, context("audio"))?
                         .ok_or_else(|| invalid("missing_audio_config"))?;
-                    binding.audio_format = Some(afmt);
                     Some(MediaFrame::AudioConfig {
                         timestamp_nano: 0,
                         audio_format: afmt,
@@ -664,7 +661,6 @@ impl MoqIngestEngine {
                     codec: codec.clone(),
                     name: Arc::from(track_name),
                     timescale: None,
-                    audio_format: None,
                     config: None,
                     progress: TrackProgress::default(),
                 });
@@ -918,14 +914,15 @@ impl MoqIngestEngine {
                 }
             }
             MsfTrackRole::Audio => {
-                let codec_id = match binding.codec {
-                    WebCodecsCodec::Opus => AudioCodecCommon::OPUS,
-                    WebCodecsCodec::Mp4a { .. } => AudioCodecCommon::AAC,
-                    _ => return Err(MoqAdapterError::UnsupportedCodec("audio_codec")),
+                let Some(MediaFrame::AudioConfig {
+                    config,
+                    audio_format: format,
+                    ..
+                }) = binding.config.as_deref()
+                else {
+                    return Err(MoqAdapterError::UnsupportedCodec("missing_audio_config"));
                 };
-                let format = binding
-                    .audio_format
-                    .ok_or(MoqAdapterError::UnsupportedCodec("missing_audio_config"))?;
+                let codec_id = AudioCodecCommon::from(config.as_ref());
                 if codec_id == AudioCodecCommon::OPUS {
                     let summary = codec_opus::packet::OpusPacketSummary::inspect(&payload).ctx(
                         MoqAdapterError::DecodeAudioObject,
@@ -1015,13 +1012,15 @@ fn infer_track_role(track: &MsfTrack) -> MsfTrackRole {
         {
             return MsfTrackRole::Video;
         }
-        if matches!(
-            codec,
-            WebCodecsCodec::Opus
-                | WebCodecsCodec::Mp4a { .. }
-                | WebCodecsCodec::Flac
-                | WebCodecsCodec::Pcm
-        ) {
+        if matches!(codec, WebCodecsCodec::Custom(id) if ["mp3", ".mp3", "ac-3", "ec-3"].iter().any(|name| id.eq_ignore_ascii_case(name)))
+            || matches!(
+                codec,
+                WebCodecsCodec::Opus
+                    | WebCodecsCodec::Mp4a { .. }
+                    | WebCodecsCodec::Flac
+                    | WebCodecsCodec::Pcm
+            )
+        {
             return MsfTrackRole::Audio;
         }
     }

@@ -3,8 +3,6 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use codec_aac::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
-use codec_common::audio::AudioConfig;
 use mp4_formats::{
     boxes::{
         HandlerType, MovieBox, SampleEntry, TrackBox, TrackHeaderFlags, VisualSampleEntryHeader,
@@ -482,31 +480,6 @@ fn extract_esds_oti(entry: &SampleEntry) -> Option<u8> {
     }
 }
 
-/// The playback adapter wraps every parsed MPEG-4 ASC in AudioConfig::AAC. Check the
-/// actual core object type, including the one signaled inside explicit SBR or PS.
-pub(crate) fn unsupported_audio_object_type(decoded: &DecodedTrackConfig) -> Option<u8> {
-    let DecodedTrackConfig::Audio {
-        config: AudioConfig::AAC(asc),
-        ..
-    } = decoded
-    else {
-        return None;
-    };
-    match asc.audio_object_type {
-        AudioObjectType::AACMain
-        | AudioObjectType::AACLC
-        | AudioObjectType::AACSSR
-        | AudioObjectType::AACLTP
-        | AudioObjectType::AACScalable
-        | AudioObjectType::ERAACLC
-        | AudioObjectType::ERAACLTP
-        | AudioObjectType::ERAACScalable
-        | AudioObjectType::ERAACLD
-        | AudioObjectType::ERAACELD => None,
-        other => Some(other.into()),
-    }
-}
-
 fn classify_sample_entry_codec(
     entry: &SampleEntry,
     decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
@@ -518,20 +491,21 @@ fn classify_sample_entry_codec(
         SampleEntry::Vp8 { .. } => Mp4TrackCodec::Vp8,
         SampleEntry::Vp9 { .. } => Mp4TrackCodec::Vp9,
         SampleEntry::Opus { .. } => Mp4TrackCodec::Opus,
+        SampleEntry::Ac3 { .. } => Mp4TrackCodec::Ac3,
         SampleEntry::Mp4a { esds, .. } => match esds
             .es_descriptor
             .decoder_config
             .as_ref()
             .map(|dc| dc.object_type_indication)
         {
-            Some(ObjectTypeIndication::Mp3 | ObjectTypeIndication::Mp3Mpeg1) => {
+            Some(ObjectTypeIndication::Mpeg2Audio | ObjectTypeIndication::Mpeg1Audio) => {
                 Mp4TrackCodec::MpegAudio
             }
-            Some(oti) if oti.is_aac() => match decoded {
-                Some(Ok(config)) => match unsupported_audio_object_type(config) {
-                    Some(aot) => Mp4TrackCodec::Unknown(format!("MPEG-4 Audio (AOT {aot})")),
-                    None => Mp4TrackCodec::Aac,
-                },
+            Some(oti) if oti.may_contain_aac() => match decoded {
+                Some(Ok(_)) => Mp4TrackCodec::Aac,
+                Some(Err(Mp4AdapterError::UnsupportedAudioObjectType { aot })) => {
+                    Mp4TrackCodec::Unknown(format!("MPEG-4 Audio (AOT {aot})"))
+                }
                 _ if oti == ObjectTypeIndication::Mpeg4Audio => {
                     Mp4TrackCodec::Unknown("MPEG-4 Audio".to_owned())
                 }
@@ -638,9 +612,7 @@ fn extract_audio_properties(
     primary: Option<&SampleEntry>,
     primary_decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
 ) -> (Option<u32>, Option<u16>) {
-    if let Some(Ok(decoded @ DecodedTrackConfig::Audio { format, .. })) = primary_decoded
-        && unsupported_audio_object_type(decoded).is_none()
-    {
+    if let Some(Ok(DecodedTrackConfig::Audio { format, .. })) = primary_decoded {
         return (
             Some(format.sample_rate.as_hz()),
             Some(u16::from(format.channels.count())),
@@ -654,7 +626,7 @@ fn extract_audio_properties(
             .es_descriptor
             .decoder_config
             .as_ref()
-            .is_some_and(|dc| dc.object_type_indication.is_aac());
+            .is_some_and(|dc| dc.object_type_indication.may_contain_aac());
         // Never use AudioSampleEntry rate as a fallback for undecoded AAC, and never treat
         // ISO 14496-14 v0/v1 AudioSampleEntry.channel_count (often placeholder 2) as trustworthy.
         let sample_rate = (!is_aac_oti && audio.sample_rate_hz > 0).then_some(audio.sample_rate_hz);
@@ -681,26 +653,21 @@ fn reason_for_entry_error(
     entry: &SampleEntry,
     err: &crate::errors::Mp4AdapterError,
 ) -> Mp4TrackCapabilityReason {
+    if let Mp4AdapterError::UnsupportedEsdsObjectType { oti } = err {
+        return Mp4TrackCapabilityReason::UnsupportedEsdsObjectType {
+            object_type_indication: *oti,
+        };
+    }
     match entry {
         SampleEntry::Encrypted { sinf, .. } => Mp4TrackCapabilityReason::Encrypted {
             sample_entry: entry.format(),
             original_format: Some(sinf.frma.data_format),
         },
-        SampleEntry::Mp4a { esds, .. }
-            if esds
-                .es_descriptor
-                .decoder_config
-                .as_ref()
-                .is_some_and(|dc| !dc.object_type_indication.is_aac()) =>
+        SampleEntry::Mp4a { .. }
+            if matches!(err, Mp4AdapterError::UnsupportedAudioObjectType { .. }) =>
         {
-            let oti = esds
-                .es_descriptor
-                .decoder_config
-                .as_ref()
-                .expect("checked above")
-                .object_type_indication;
-            Mp4TrackCapabilityReason::UnsupportedEsdsObjectType {
-                object_type_indication: u8::from(oti),
+            Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+                fourcc: entry.format(),
             }
         }
         SampleEntry::Unknown { format, .. } => {
@@ -755,16 +722,6 @@ fn classify_capability(
             Some(Mp4TrackCapabilityReason::EmptySampleDescription),
         );
     };
-    if let Some(oti) = extract_esds_oti(primary_entry)
-        && !ObjectTypeIndication::from(oti).is_aac()
-    {
-        return (
-            false,
-            Some(Mp4TrackCapabilityReason::UnsupportedEsdsObjectType {
-                object_type_indication: oti,
-            }),
-        );
-    }
     if let SampleEntry::Unknown { format, .. } = primary_entry {
         return (
             false,
@@ -788,20 +745,7 @@ fn classify_capability(
         };
         match result {
             Ok(decoded) => {
-                if unsupported_audio_object_type(decoded).is_some() {
-                    return (
-                        false,
-                        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
-                            fourcc: entry.format(),
-                        }),
-                    );
-                }
-                let matches_handler = matches!(
-                    (handler, decoded),
-                    (HandlerType::Video, DecodedTrackConfig::Video { .. })
-                        | (HandlerType::Audio, DecodedTrackConfig::Audio { .. })
-                );
-                if !matches_handler {
+                if !decoded.matches_handler(handler) {
                     return (
                         false,
                         Some(Mp4TrackCapabilityReason::HandlerSampleEntryMismatch {

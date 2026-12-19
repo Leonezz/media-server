@@ -66,7 +66,7 @@ impl HttpFlvSessionObs {
     }
 
     #[inline]
-    pub fn on_tag_written(&mut self, frame: &MediaFrame, now: Instant) {
+    pub fn on_tag_written(&mut self, frame: &MediaFrame, now: Instant, enhanced: bool) {
         let Some(obs) = &self.guard.node else { return };
         match frame {
             MediaFrame::VideoConfig { config, .. } => {
@@ -101,17 +101,25 @@ impl HttpFlvSessionObs {
                 obs.audio_tags.inc();
                 obs.audio_sh_sent.store(true, Ordering::Relaxed);
                 obs.audio_codec.set(codec.get_codec_name().to_owned());
-                if codec == AudioCodecCommon::OPUS {
+                if matches!(codec, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
+                    || (enhanced && codec == AudioCodecCommon::MP3)
+                {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }
             }
             MediaFrame::Audio { frame_info, .. } => {
                 let codec = frame_info.codec_id;
                 obs.audio_tags.inc();
-                if obs.audio_codec.load_arc().is_none() {
+                if obs.audio_codec.load_arc().as_deref().map(String::as_str)
+                    != Some(codec.get_codec_name())
+                {
+                    // A sequence header belongs to the codec that produced it.
+                    obs.audio_sh_sent.store(false, Ordering::Relaxed);
                     obs.audio_codec.set(codec.get_codec_name().to_owned());
                 }
-                if codec == AudioCodecCommon::OPUS {
+                if matches!(codec, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
+                    || (enhanced && codec == AudioCodecCommon::MP3)
+                {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }
             }

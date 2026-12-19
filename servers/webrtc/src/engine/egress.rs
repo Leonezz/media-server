@@ -12,7 +12,7 @@ use stream_center::{
 
 use super::WebRtcPeerEngine;
 use crate::{
-    errors::WebRtcServerResult,
+    errors::{WebRtcServerResult, check_whep_audio},
     negotiate::{NegotiatedSession, SessionRole},
     obs::WebRtcSessionObs,
 };
@@ -198,10 +198,21 @@ impl WebRtcPeerEngine {
             {
                 self.egress.activate(rid, &self.obs);
             }
-        } else if self.negotiated.audio.is_none()
-            || frame.audio_codec_id() != Some(codec_common::audio::AudioCodecCommon::OPUS)
-        {
+        } else if self.negotiated.audio.is_none() {
             return Ok(());
+        } else {
+            match &frame {
+                MediaFrame::AudioConfig { config, .. } => {
+                    return check_whep_audio(config.as_ref().into());
+                }
+                MediaFrame::Audio { frame_info, .. } => {
+                    check_whep_audio(frame_info.codec_id)?;
+                    if frame_info.codec_id != codec_common::audio::AudioCodecCommon::OPUS {
+                        return Ok(());
+                    }
+                }
+                _ => return Ok(()),
+            }
         }
         if !self.transport.can_send_media() {
             return Ok(());

@@ -1,3 +1,4 @@
+use codec_common::audio::AudioCodecCommon;
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 use webrtc_proto::errors::WebRtcProtoError;
@@ -30,6 +31,8 @@ pub enum WebRtcServerError {
     MediaParameters,
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
+    #[error("WHEP cannot deliver the requested {0:?} audio track")]
+    UnsupportedWhepAudio(AudioCodecCommon),
     #[error("ice error: {0}")]
     Ice(String),
     #[error("session not found: {0}")]
@@ -50,6 +53,10 @@ impl Diagnostic for WebRtcServerError {
             Self::RtpSession(error) => error.diagnostic_or("webrtc.rtp_session"),
             Self::MediaParameters(_) => reason!("webrtc.rtp_parameters"),
             Self::Negotiation(_) => reason!("webrtc.negotiation"),
+            Self::UnsupportedWhepAudio(codec) => reason!(
+                "webrtc.unsupported_whep_audio",
+                codec = codec.get_codec_name()
+            ),
             Self::Ice(_) => reason!("webrtc.ice"),
             Self::SessionNotFound(_) => reason!("webrtc.session_not_found"),
         })
@@ -57,6 +64,17 @@ impl Diagnostic for WebRtcServerError {
 }
 
 pub type WebRtcServerResult<T> = Result<T, WebRtcServerError>;
+
+/// MPA and AC-3 can use RTSP's RTP transport, but are not negotiated by WHEP.
+pub(crate) fn check_whep_audio(codec: AudioCodecCommon) -> WebRtcServerResult<()> {
+    match codec {
+        AudioCodecCommon::MP3
+        | AudioCodecCommon::MP38KHZ
+        | AudioCodecCommon::AC3
+        | AudioCodecCommon::EAC3 => Err(WebRtcServerError::UnsupportedWhepAudio(codec)),
+        _ => Ok(()),
+    }
+}
 
 pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
     match err {

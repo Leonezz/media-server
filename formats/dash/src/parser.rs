@@ -9,8 +9,9 @@ use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::Mpd,
     types::{
-        AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
-        SegmentTemplate, SegmentTimelineEntry, ServiceDescription, UtcTiming,
+        AdaptationSet, AudioChannelConfiguration, ContentType, IsoDuration, Latency, MpdType,
+        Period, Representation, SegmentTemplate, SegmentTimelineEntry, ServiceDescription,
+        UtcTiming,
     },
 };
 
@@ -383,6 +384,52 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
     })
 }
 
+fn decode_audio_channel_configuration<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<AudioChannelConfiguration> {
+    let f = &AudioChannelConfiguration::F;
+    let mut scheme_id_uri = None;
+    let mut value = None;
+    let mut id = None;
+    let mut unknown = 0;
+    for attr in &tag.attrs {
+        match attr.name {
+            "schemeIdUri" => {
+                scheme_id_uri = Some(record_non_empty_attribute(
+                    c,
+                    f.scheme_id_uri,
+                    attr,
+                    "AudioChannelConfiguration@schemeIdUri",
+                )?);
+            }
+            "value" => value = Some(record_attribute(c, f.value, attr)?),
+            "id" => id = Some(record_attribute(c, f.id, attr)?),
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown, attr.raw);
+                unknown += 1;
+            }
+        }
+    }
+    if !tag.self_closing {
+        let mut index = 0;
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            let span = xml.skip(c, &child, f.unknown_element)?;
+            c.record_str_indexed(f.unknown_element, index, span);
+            index += 1;
+        }
+    }
+    Ok(AudioChannelConfiguration {
+        scheme_id_uri: scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
+            element: "AudioChannelConfiguration",
+            name: "schemeIdUri",
+        })?,
+        value,
+        id,
+    })
+}
+
 fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
@@ -395,6 +442,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
     let mut codecs = None;
     let mut frame_rate = None;
     let mut audio_sampling_rate = None;
+    let mut audio_channel_configurations = Vec::new();
     let mut segment_alignment = None;
     let mut start_with_sap = None;
     let mut lang = None;
@@ -462,6 +510,15 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                         decode_segment_template_cursor,
                     )?);
                 }
+                "AudioChannelConfiguration" => {
+                    audio_channel_configurations.push(xml.element(
+                        c,
+                        f.audio_channel_configurations,
+                        Some(audio_channel_configurations.len() as u32),
+                        child,
+                        decode_audio_channel_configuration,
+                    )?);
+                }
                 "Representation" => {
                     let rep = xml.element(
                         c,
@@ -489,6 +546,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
         codecs,
         frame_rate,
         audio_sampling_rate,
+        audio_channel_configurations,
         segment_alignment,
         start_with_sap,
         lang,
@@ -512,6 +570,7 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
     let mut height = None;
     let mut frame_rate = None;
     let mut audio_sampling_rate = None;
+    let mut audio_channel_configurations = Vec::new();
     let mut base_url = None;
     let mut segment_template = None;
     let mut unknown_attr_idx = 0u32;
@@ -552,6 +611,15 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
     if !tag.self_closing {
         while let Some(child) = xml.next_child(c, f.unknown_element)? {
             match child.local_name() {
+                "AudioChannelConfiguration" => {
+                    audio_channel_configurations.push(xml.element(
+                        c,
+                        f.audio_channel_configurations,
+                        Some(audio_channel_configurations.len() as u32),
+                        child,
+                        decode_audio_channel_configuration,
+                    )?);
+                }
                 "BaseURL" => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
@@ -588,6 +656,7 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
         height,
         frame_rate,
         audio_sampling_rate,
+        audio_channel_configurations,
         base_url,
         segment_template,
     })

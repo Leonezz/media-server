@@ -100,7 +100,7 @@ struct DashTrackState {
 impl DashTrackState {
     fn new(demux_config: Fmp4StreamDemuxConfig) -> Self {
         Self {
-            demux: HttpFmp4DemuxEngine::new(demux_config),
+            demux: HttpFmp4DemuxEngine::new_cmaf(demux_config),
             schedule: TrackSchedule::default(),
             response_progress: None,
         }

@@ -12,8 +12,9 @@ use yams_diagnostics::ResultExt;
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
+    errors::Mp4AdapterError,
     fragment::{TrackFragmentDefaults, TrackSample, index_fragment},
-    inventory::{Mp4TrackInventory, inventory_moov_tracks},
+    inventory::{Mp4TrackCodec, Mp4TrackInventory, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
     track::DecodedTrackConfig,
 };
@@ -146,8 +147,7 @@ fn format_fourcc(bytes: [u8; 4]) -> String {
     mp4_formats::fourcc::FourCC::new(bytes).to_string()
 }
 
-fn map_inventory_codec(codec: &mp4_adapter::inventory::Mp4TrackCodec) -> CodecKind {
-    use mp4_adapter::inventory::Mp4TrackCodec;
+fn map_inventory_codec(codec: &Mp4TrackCodec) -> CodecKind {
     match codec {
         Mp4TrackCodec::H264 => crate::codecs::AVC,
         Mp4TrackCodec::Hevc => crate::codecs::HEVC,
@@ -157,7 +157,7 @@ fn map_inventory_codec(codec: &mp4_adapter::inventory::Mp4TrackCodec) -> CodecKi
         Mp4TrackCodec::Aac => crate::codecs::AAC,
         Mp4TrackCodec::Opus => crate::codecs::OPUS,
         Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
-        Mp4TrackCodec::Ac3 => CodecKind::Unknown("AC-3".to_owned()),
+        Mp4TrackCodec::Ac3 => super::audio_codec(codec_common::audio::AudioCodecCommon::AC3),
         Mp4TrackCodec::Eac3 => CodecKind::Unknown("E-AC-3".to_owned()),
         Mp4TrackCodec::Encrypted { original_format } => {
             CodecKind::Unknown(format!("Encrypted ({original_format})"))
@@ -206,6 +206,10 @@ fn map_inventory_reason(
     }
 }
 
+pub(super) fn track_label(name: &str, track_id: impl std::fmt::Display, init: PacketId) -> String {
+    format!("{name} · Track {track_id} · moov #{}", init.0)
+}
+
 fn media_track(
     id: TrackId,
     init_packet: PacketId,
@@ -219,19 +223,12 @@ fn media_track(
         mp4_adapter::inventory::Mp4TrackKind::Unknown => TrackKind::Unknown,
     };
     let codec = map_inventory_codec(&inv.codec);
-    let label = if kind == TrackKind::Unknown {
-        format!(
-            "Unknown track · Track {} · moov #{}",
-            inv.track_id, init_packet.0
-        )
+    let name = if kind == TrackKind::Unknown {
+        "Unknown track"
     } else {
-        format!(
-            "{} · Track {} · moov #{}",
-            codec.short_name(),
-            inv.track_id,
-            init_packet.0
-        )
+        codec.short_name()
     };
+    let label = track_label(name, inv.track_id, init_packet);
     MediaTrack {
         id,
         kind,
@@ -280,6 +277,9 @@ fn codec_of(desc: Option<&DecodedTrackConfig>, format: FourCC) -> CodecKind {
     match desc {
         Some(DecodedTrackConfig::Video { codec, .. }) => super::video_codec(*codec),
         Some(DecodedTrackConfig::Audio { codec, .. }) => super::audio_codec(*codec),
+        Some(DecodedTrackConfig::MpegAudio { .. }) => {
+            map_inventory_codec(&Mp4TrackCodec::MpegAudio)
+        }
         None => CodecKind::Unknown(format.to_string()),
     }
 }
@@ -360,9 +360,7 @@ impl Mp4Stream {
                 let status = match entry {
                     _ if matches!(
                         failures.get(slot),
-                        Some(Some(
-                            mp4_adapter::errors::Mp4AdapterError::NonLocalData { .. }
-                        ))
+                        Some(Some(Mp4AdapterError::NonLocalData { .. }))
                     ) =>
                     {
                         if let Some(id) = track_id {
@@ -373,20 +371,13 @@ impl Mp4Stream {
                     _ if extent.error.is_some() => Mp4DescriptionStatus::Invalid,
                     Some(SampleEntry::Encrypted { .. }) => Mp4DescriptionStatus::Encrypted,
                     Some(SampleEntry::Unknown { .. }) => Mp4DescriptionStatus::Unsupported,
-                    Some(SampleEntry::Mp4a { esds, .. })
-                        if esds
-                            .es_descriptor
-                            .decoder_config
-                            .as_ref()
-                            .is_some_and(|dc| !dc.object_type_indication.is_aac()) =>
-                    {
-                        Mp4DescriptionStatus::Unsupported
-                    }
                     _ if decoded.is_some() => Mp4DescriptionStatus::Supported,
                     _ if matches!(
                         failures.get(slot),
                         Some(Some(
-                            mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(_)
+                            Mp4AdapterError::UnsupportedCodec(_)
+                                | Mp4AdapterError::UnsupportedAudioObjectType { .. }
+                                | Mp4AdapterError::UnsupportedEsdsObjectType { .. }
                         ))
                     ) =>
                     {
@@ -460,7 +451,7 @@ impl Mp4Stream {
                 MediaTrack {
                     id,
                     kind,
-                    label: format!("{} · Track {number} · moov #{}", codec.short_name(), init.0),
+                    label: track_label(codec.short_name(), &number, init),
                     codec,
                     timescale: item.media_header.as_ref().map_or(0, |m| m.timescale.get()),
                     width: header.map(|h| u32::from(h.width_px())).filter(|&n| n > 0),
@@ -819,7 +810,7 @@ impl Mp4Stream {
                         self.trailing_gaps = index.trailing_gaps;
                         self.plan(index.samples);
                     }
-                    Err(e @ mp4_adapter::errors::Mp4AdapterError::Format(_)) if file_box => {
+                    Err(e @ Mp4AdapterError::Format(_)) if file_box => {
                         return Err(e).diagnose(crate::AnalyzerError::Container);
                     }
                     Err(e) => {

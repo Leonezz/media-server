@@ -27,7 +27,14 @@ fn avc_entry() -> SampleEntry {
 fn mpeg_audio_entry(oti: ObjectTypeIndication) -> SampleEntry {
     SampleEntry::Mp4a {
         // v0 AudioSampleEntry carries a channel_count=2 placeholder per ISO 14496-14.
-        audio: AudioSampleEntryHeader::new(2, 48_000),
+        audio: AudioSampleEntryHeader::new(
+            2,
+            if oti == ObjectTypeIndication::Mpeg2Audio {
+                24_000
+            } else {
+                48_000
+            },
+        ),
         esds: EsdsBox {
             full_header: FullBoxHeader::new(0, 0),
             es_descriptor: EsDescriptor {
@@ -66,19 +73,14 @@ fn aac_entry(channels: u16, asc: &'static [u8]) -> SampleEntry {
 }
 
 fn ac3_entry() -> SampleEntry {
-    let mut payload = vec![0u8; 6];
-    payload.extend_from_slice(&1u16.to_be_bytes());
-    payload.extend_from_slice(&[0u8; 8]);
-    payload.extend_from_slice(&6u16.to_be_bytes());
-    payload.extend_from_slice(&16u16.to_be_bytes());
-    payload.extend_from_slice(&[0u8; 4]);
-    payload.extend_from_slice(&(48_000u32 << 16).to_be_bytes());
-    payload.extend_from_slice(&encode_raw_box(FourCC::new(*b"dac3"), &[0x08, 0x38, 0x00]).unwrap());
-    SampleEntry::Unknown {
-        format: FourCC::new(*b"ac-3"),
-        data_reference_index: 1,
-        payload: Bytes::from(payload),
-    }
+    let config = AudioConfig::from_inband_frame(
+        AudioCodecCommon::AC3,
+        Bytes::from_static(super::audio::AC3),
+    )
+    .unwrap();
+    mp4_adapter::track::encode_audio_sample_entry(3, &config)
+        .unwrap()
+        .0
 }
 
 fn make_track(
@@ -183,9 +185,9 @@ fn wrap_mp4(moov: &MovieBox, mdat_payload: &[u8]) -> Vec<u8> {
 #[test]
 fn mixed_track_inventory_lists_all_tracks_without_false_aac_or_placeholder_channels() {
     let v0 = len_prefixed_sample(TEST_IDR_NALU);
-    let mp3 = [0xFFu8, 0xFB, 0x90, 0x64];
-    let ac3 = [0x0Bu8, 0x77, 0x00, 0x00];
-    let mdat_payload = [v0.as_slice(), &mp3, &ac3].concat();
+    let mp3 = super::audio::mp3(true);
+    let ac3 = super::audio::AC3;
+    let mdat_payload = [v0.as_slice(), &mp3, ac3].concat();
 
     let build_moov = |v_off: u64, m_off: u64, a_off: u64| MovieBox {
         mvhd: MovieHeaderBox {
@@ -212,7 +214,7 @@ fn mixed_track_inventory_lists_all_tracks_without_false_aac_or_placeholder_chann
                 48_000,
                 1152,
                 single_chunk_stbl(
-                    mpeg_audio_entry(ObjectTypeIndication::Mp3Mpeg1),
+                    mpeg_audio_entry(ObjectTypeIndication::Mpeg1Audio),
                     vec![mp3.len() as u32],
                     1152,
                     m_off,
@@ -249,9 +251,9 @@ fn mixed_track_inventory_lists_all_tracks_without_false_aac_or_placeholder_chann
     let inventories = file.inventory_tracks().unwrap();
     assert_eq!(inventories.len(), 1);
     let config = inventories[0].demux_config();
-    assert!(config.include_video && !config.include_audio);
+    assert!(config.include_video && config.include_audio);
     assert_eq!(config.video_track_id, Some(1));
-    assert_eq!(config.audio_track_id, None);
+    assert_eq!(config.audio_track_id, Some(2));
     let tracks = &inventories[0].tracks;
     assert_eq!(tracks.len(), 3);
 
@@ -277,15 +279,10 @@ fn mixed_track_inventory_lists_all_tracks_without_false_aac_or_placeholder_chann
     assert_eq!(tracks[1].sample_rate, Some(48_000));
     assert_eq!(tracks[1].channels, None);
     assert_eq!(tracks[1].sample_count, 1);
-    assert!(!tracks[1].capabilities.demux_supported);
-    assert_eq!(
-        tracks[1].capabilities.reason,
-        Some(Mp4TrackCapabilityReason::UnsupportedEsdsObjectType {
-            object_type_indication: 0x6B
-        })
-    );
+    assert!(tracks[1].capabilities.demux_supported);
+    assert_eq!(tracks[1].capabilities.reason, None);
 
-    // Track 3: ac-3 unknown sample entry, raw 0x0000 language omitted, no placeholder channels
+    // Track 3: dac3 defines the actual channel layout, raw 0x0000 language omitted.
     assert_eq!(tracks[2].track_id, 3);
     assert_eq!(tracks[2].kind, Mp4TrackKind::Audio);
     assert_eq!(tracks[2].handler_fourcc, *b"soun");
@@ -293,16 +290,11 @@ fn mixed_track_inventory_lists_all_tracks_without_false_aac_or_placeholder_chann
     assert_eq!(tracks[2].esds_object_type_indication, None);
     assert_eq!(tracks[2].codec, Mp4TrackCodec::Ac3);
     assert_eq!(tracks[2].language, None);
-    assert_eq!(tracks[2].sample_rate, None);
-    assert_eq!(tracks[2].channels, None);
+    assert_eq!(tracks[2].sample_rate, Some(48_000));
+    assert_eq!(tracks[2].channels, Some(6));
     assert_eq!(tracks[2].sample_count, 1);
-    assert!(!tracks[2].capabilities.demux_supported);
-    assert_eq!(
-        tracks[2].capabilities.reason,
-        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: FourCC::new(*b"ac-3")
-        })
-    );
+    assert!(tracks[2].capabilities.demux_supported);
+    assert_eq!(tracks[2].capabilities.reason, None);
 
     // Verify exact scanned trak and stsd box ranges.
     for (idx, track) in tracks.iter().enumerate() {
@@ -321,10 +313,10 @@ fn mixed_track_inventory_lists_all_tracks_without_false_aac_or_placeholder_chann
         assert!(trak.start < stsd.start && stsd.end <= trak.end);
     }
 
-    // Playback selection continues to pick video track 1 and ignore unsupported audio.
+    // Playback confirms Layer III from the first sample in track 2.
     let demux = file.demux(Mp4DemuxConfig::default()).unwrap();
     assert_eq!(demux.file_info().video_track_id, Some(1));
-    assert_eq!(demux.file_info().audio_track_id, None);
+    assert_eq!(demux.file_info().audio_track_id, Some(2));
 }
 
 #[test]
@@ -349,7 +341,7 @@ fn inventory_uses_audio_object_evidence_and_demuxes_only_supported_descriptions(
     let moov = MovieBox {
         mvhd: MovieHeaderBox::default(),
         tracks: vec![
-            audio(1, mpeg_audio_entry(ObjectTypeIndication::Mp3)),
+            audio(1, mpeg_audio_entry(ObjectTypeIndication::Mpeg2Audio)),
             audio(2, aac_entry(2, &[])),
             audio(3, twin_vq()),
             audio(4, aac_entry(2, &[0xf8, 0x26, 0x40])), // escaped AOT 33 (Layer II)
@@ -396,19 +388,25 @@ fn inventory_uses_audio_object_evidence_and_demuxes_only_supported_descriptions(
             })
         );
     }
-    assert!(tracks[..5].iter().all(|t| !t.capabilities.demux_supported));
+    assert!(tracks[0].capabilities.demux_supported);
+    assert_eq!(
+        tracks[0].capabilities.reason,
+        Some(Mp4TrackCapabilityReason::EmptyTrack)
+    );
+    assert!(tracks[1..5].iter().all(|t| !t.capabilities.demux_supported));
     assert!(
         tracks[5..]
             .iter()
             .all(|t| t.codec == Mp4TrackCodec::Aac && t.capabilities.demux_supported)
     );
+    inventory.tracks.remove(0);
     let config = inventory.demux_config();
     assert_eq!(config.audio_track_id, Some(7));
     assert!(config.include_audio && !config.include_video);
     assert_eq!(config.video_track_id, None);
-    inventory.tracks.truncate(6);
-    assert_eq!(inventory.demux_config().audio_track_id, Some(6));
     inventory.tracks.truncate(5);
+    assert_eq!(inventory.demux_config().audio_track_id, Some(6));
+    inventory.tracks.truncate(4);
     let config = inventory.demux_config();
     assert!(!config.include_audio && !config.include_video);
     assert_eq!(config.audio_track_id, None);
@@ -588,7 +586,7 @@ fn inventory_counts_fragments_for_each_track_and_initialization_including_unsele
     assert_eq!(inventory.len(), 2);
     for (period, counts) in inventory.iter().zip([[2, 3], [1, 2]]) {
         assert!(period.is_fragmented);
-        assert!(!period.demux_config().include_audio);
+        assert!(period.demux_config().include_audio);
         assert_eq!(period.tracks[0].sample_count, counts[0]);
         assert_eq!(period.tracks[1].sample_count, counts[1]);
     }

@@ -184,6 +184,10 @@ impl HttpFlvSession {
             && probe
                 .video
                 .map_or(allow_unknown, |codec| supports_video(mode, codec));
+        if probe.want_audio && probe.audio.is_some() && !has_audio {
+            self.obs.close("unsupported_audio_codec");
+            return Err(HttpFlvSessionError::NoCompatibleTracks);
+        }
         let pending = probe.pending;
         if options.negotiate(has_audio, has_video).is_err() {
             self.obs.close("no_compatible_tracks");
