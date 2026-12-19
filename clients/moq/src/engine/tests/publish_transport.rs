@@ -777,3 +777,153 @@ async fn publish_tracks_waits_for_catalog_accept_and_sends_catalog_before_media(
         .expect("missing audio subgroup stream");
     assert_eq!(audio_stream.2, vec![1, 2]);
 }
+
+#[tokio::test]
+async fn frames_published_counts_only_submitted_media_objects() {
+    use media_core::StreamMetadata;
+
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
+    link.complete_setup(RequestId(256));
+    link.client
+        .push_frame(
+            link.now,
+            &MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(StreamMetadata::default()),
+            },
+        )
+        .unwrap();
+    link.push_config();
+    link.client
+        .push_frame(
+            link.now,
+            &MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz48000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Stereo,
+                },
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            },
+        )
+        .unwrap();
+    // Accept "catalog": catalog transmission must not count as media frames_published.
+    link.accept_publish();
+    assert_eq!(link.client.frames_published(), 0);
+
+    // Queue 2 video frames and 1 audio frame before PUBLISH_OK arrives.
+    link.client.push_frame(link.now, &keyframe(0, 512)).unwrap();
+    link.client
+        .push_frame(link.now, &keyframe(33, 512))
+        .unwrap();
+    link.client
+        .push_frame(
+            link.now,
+            &MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    20_000_000,
+                ),
+                payload: Bytes::from_static(&[0x84, 0x01]),
+            },
+        )
+        .unwrap();
+    link.exchange();
+    // Neither track has received PUBLISH_OK yet -> zero frames published.
+    assert_eq!(link.client.frames_published(), 0);
+
+    let video_bi = link.peer.streams().accept(Dir::Bi).unwrap();
+    let RequestStreamMessage::Publish(video_req) =
+        RequestStreamMessage::decode_exact(link.received(video_bi)).unwrap()
+    else {
+        panic!("expected video PUBLISH");
+    };
+    let audio_bi = link.peer.streams().accept(Dir::Bi).unwrap();
+    let RequestStreamMessage::Publish(audio_req) =
+        RequestStreamMessage::decode_exact(link.received(audio_bi)).unwrap()
+    else {
+        panic!("expected audio PUBLISH");
+    };
+
+    // Accept audio with forward = false: dropped queue must not count as published.
+    link.write(
+        audio_bi,
+        RequestStreamMessage::PublishOk(PublishOkMessage {
+            request_id: audio_req.request_id,
+            forward: false,
+            subscriber_priority: SubscriberPriority(16),
+            group_order: GroupOrder::Ascending,
+            filter: SubscriptionFilter::LatestObject,
+            parameters: Vec::new(),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    link.exchange();
+    assert_eq!(link.client.frames_published(), 0);
+
+    // Accept video with forward = true: both queued GOP keyframes are replayed and counted.
+    link.write(
+        video_bi,
+        RequestStreamMessage::PublishOk(PublishOkMessage {
+            request_id: video_req.request_id,
+            forward: true,
+            subscriber_priority: SubscriberPriority(32),
+            group_order: GroupOrder::Ascending,
+            filter: SubscriptionFilter::LatestObject,
+            parameters: Vec::new(),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    link.exchange();
+    assert_eq!(link.client.frames_published(), 2);
+
+    // PublishNamespace: unsubscribed frames stay at 0; overlapping SUBSCRIBE bootstrap does not double-count.
+    let mut announce = QuicLink::before_setup(MoqPublishMode::PublishNamespace).await;
+    announce.complete_setup(RequestId(256));
+    let ns_bi = announce.peer.streams().accept(Dir::Bi).unwrap();
+    let RequestStreamMessage::PublishNamespace(ns_req) =
+        RequestStreamMessage::decode_exact(announce.received(ns_bi)).unwrap()
+    else {
+        panic!("expected PUBLISH_NAMESPACE");
+    };
+    announce.write(
+        ns_bi,
+        RequestStreamMessage::RequestOk(moq_formats::transport::messages::RequestOkMessage {
+            request_id: ns_req.request_id,
+            parameters: Vec::new(),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    announce.exchange();
+    announce.push_config();
+    announce
+        .client
+        .push_frame(announce.now, &keyframe(0, 512))
+        .unwrap();
+    announce.exchange();
+    assert_eq!(announce.client.frames_published(), 0);
+
+    for req_id in [RequestId::SERVER_INITIAL, RequestId(3)] {
+        let sub_bi = announce.peer.streams().open(Dir::Bi).unwrap();
+        announce.write(
+            sub_bi,
+            RequestStreamMessage::Subscribe(SubscribeRequest {
+                request_id: req_id,
+                track: FullTrackName::new(announce.client.namespace.clone(), "video"),
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        announce.exchange();
+        assert_eq!(announce.client.frames_published(), 1);
+    }
+}

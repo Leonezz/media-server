@@ -1,11 +1,14 @@
 //! Active ICE-TCP dialing, RFC 4571 framing and connection ownership.
 use std::{
     collections::{HashMap, HashSet},
+    io,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -282,6 +285,38 @@ async fn join_worker(
     })?
 }
 
+struct CountedRead<R> {
+    inner: R,
+    bytes_received: Arc<AtomicU64>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountedRead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
+        let read = buf.filled().len() - before;
+        if read > 0 {
+            self.bytes_received
+                .fetch_add(read as u64, Ordering::Relaxed);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl CountedRead<tokio::net::tcp::OwnedReadHalf> {
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.try_read(buf)?;
+        if n > 0 {
+            self.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
+
 async fn forward(
     stream: TcpStream,
     id: u64,
@@ -292,8 +327,15 @@ async fn forward(
     bytes_sent: Arc<AtomicU64>,
 ) -> Result<(), WriteError> {
     use tokio::io::AsyncWriteExt;
+    let (rx_half, mut tx_half) = stream.into_split();
     let mut codec = Rfc4571Framed::default();
-    let mut framed = FramedRead::new(stream, codec);
+    let mut framed = FramedRead::new(
+        CountedRead {
+            inner: rx_half,
+            bytes_received,
+        },
+        codec,
+    );
     let mut buffer = BytesMut::new();
     let mut error = WriteError::Closed;
     let mut read_eof = false;
@@ -306,7 +348,6 @@ async fn forward(
                             tokio::task::yield_now().await;
                             continue;
                         }
-                        bytes_received.fetch_add((frame.len() + 2) as u64, Ordering::Relaxed);
                         // The owner closes the receive half before draining writes.
                         if !tx.is_closed() && tx.send(Incoming::Frame(id, frame.freeze())).await.is_err() {
                             read_eof = true;
@@ -323,7 +364,7 @@ async fn forward(
             }
             outgoing = outbound.recv() => {
                 let Some(bytes) = outgoing else {
-                    time::timeout(write_timeout, framed.get_mut().shutdown()).await
+                    time::timeout(write_timeout, tx_half.shutdown()).await
                         .ctx(WriteError::Timeout, |_| frame!("webrtc.tcp.shutdown", connection_id = id))?
                         .ctx(WriteError::Tcp, |e| frame!("webrtc.tcp.shutdown", connection_id = id)
                             .with_reason(e.diagnostic()))?;
@@ -340,7 +381,7 @@ async fn forward(
                     error = cause;
                     break;
                 }
-                if let Err(e) = write_packet(framed.get_mut(), &mut buffer, write_timeout, &bytes_sent).await {
+                if let Err(e) = write_packet(&mut tx_half, &mut buffer, write_timeout, &bytes_sent).await {
                     error = e;
                     break;
                 }
@@ -475,8 +516,47 @@ mod tests {
             tcp.finish(Some(TransportId::Tcp(1))).await.unwrap();
             assert_eq!(framed.next().await.unwrap().unwrap(), tail);
             assert!(framed.next().await.is_none());
+            assert_eq!(
+                tcp.bytes_received(),
+                (2 + b"rtcp-rr-during-drain".len()) as u64
+            );
+            assert_eq!(tcp.bytes_sent(), (2 + tail.len()) as u64);
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_bytes_received_counts_empty_frames_and_partial_trailing_eof() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let (client, (mut server, _)) =
+            tokio::try_join!(TcpStream::connect(peer), listener.accept()).unwrap();
+        let mut tcp = Tcp::new(Duration::from_secs(5));
+        tcp.attach(1, peer, client);
+
+        // 2-byte empty RFC 4571 frame + 7-byte valid frame + 3-byte truncated frame before EOF.
+        let wire = b"\x00\x00\x00\x05hello\x00\x10X";
+        server.write_all(wire).await.unwrap();
+        server.shutdown().await.unwrap();
+        drop(server);
+
+        let Incoming::Frame(1, payload) = time::timeout(Duration::from_secs(2), tcp.rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected decoded non-empty RFC 4571 frame");
+        };
+        assert_eq!(&payload[..], b"hello");
+        let Incoming::Closed(1) = time::timeout(Duration::from_secs(2), tcp.rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected connection close event");
+        };
+        assert_eq!(tcp.bytes_received(), wire.len() as u64);
     }
 }

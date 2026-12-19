@@ -69,13 +69,10 @@ pub(super) trait Media: Send {
     fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         std::future::ready(Ok(()))
     }
+    fn settle_delivery(&mut self) {}
     fn frames_delivered(&self) -> u64 {
         0
     }
-    fn frames_published(&self) -> u64 {
-        0
-    }
-    fn record_published(&mut self) {}
 }
 
 enum DriveEnd {
@@ -296,9 +293,10 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         let input = self.drive_transport(client, resource).await;
         self.finish(client, input).await?;
+        self.media.settle_delivery();
         Ok(WebRtcSessionReport {
             frames_delivered: self.media.frames_delivered(),
-            frames_published: self.media.frames_published(),
+            frames_published: self.engine.frames_published(),
             bytes_received: self.transport.bytes_received(),
             bytes_sent: self.transport.bytes_sent(),
         })
@@ -476,7 +474,6 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         MediaAction::RequestKeyFrame => self.engine.request_keyframe(time::Instant::now().into_std())?,
                         MediaAction::Frame(frame) => {
                             self.engine.push_media_frame(time::Instant::now().into_std(), *frame)?;
-                            self.media.record_published();
                         }
                         MediaAction::End if playback => return Ok(DriveEnd::Complete),
                         MediaAction::End => {

@@ -21,6 +21,16 @@ use sinks::{
     stats::StatsSnapshot,
 };
 
+/// Measured summary emitted by the input source driver.
+///
+/// Completion boundaries belong to the owning source driver rather than pipeline fan-out totals:
+/// - `frames_emitted`: frames produced by the source driver (protocol pull drivers such as WHEP
+///   and MoQ count frames flushed to the source `FrameSink`, including synthesized
+///   `VideoConfig` / `AudioConfig` / `Metadata`; demux/file sources count emitted frames).
+/// - `bytes_received`: measured wire/file input bytes (`Some(n)`), or `None` (JSON `null` / text
+///   `n/a`) when no byte stream exists (e.g. `synthetic`, or a source stopped before setup
+///   measurement). For WHEP this measures UDP and RFC 4571 ICE-TCP socket bytes (excluding HTTP
+///   signaling); for MoQ this measures QUIC/UDP wire datagrams across Raw QUIC and WebTransport.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SourceReport {
     pub kind: String,
@@ -33,6 +43,15 @@ pub struct SourceReport {
     pub detail: Option<serde_json::Value>,
 }
 
+/// Measured summary emitted by each output sink driver.
+///
+/// - `frames_consumed`: frames accepted by the sink's own completion boundary (for WHIP, CMAF,
+///   RTSP, MoQ, and `stats`/`discard`, negotiated `Video` and `Audio` frames accepted/published,
+///   excluding unsent pre-accept or rejected frames; for FLV/MP4/RTMP muxers, muxed tags/samples).
+/// - `bytes_sent`: measured outbound wire or file bytes written by the sink (for WHIP, UDP and
+///   RFC 4571 ICE-TCP socket bytes excluding HTTP signaling and dropped packets; for MoQ,
+///   QUIC/UDP wire datagram bytes including `CONNECTION_CLOSE`; for `stats`/`discard`, observed
+///   `Video`/`Audio` payload bytes).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SinkReport {
     pub kind: String,
@@ -46,6 +65,12 @@ pub struct SinkReport {
     pub detail: Option<serde_json::Value>,
 }
 
+/// End-to-end summary of a `pull`, `push`, or `pipe` pipeline execution.
+///
+/// `frames_forwarded` counts `MediaFrame::Video` and `MediaFrame::Audio` samples committed by the
+/// pipeline supervisor to all sink channels (excluding `Metadata`, `VideoConfig`, and
+/// `AudioConfig`), which can differ from source/sink driver counts when configuration frames are
+/// emitted or when cancellation/Stop interrupts buffered sink queues.
 #[derive(Debug, Clone, Serialize)]
 pub struct PipelineReport {
     pub source: SourceReport,

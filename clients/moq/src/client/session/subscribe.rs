@@ -64,25 +64,18 @@ impl<T: WireTap> Session<'_, T> {
             result,
             Ok(PullEnd::Stopped) | Err(MoqClientError::ClientUtils(ClientUtilsError::Cancelled))
         ) {
-            let bytes_received = self.bytes_received;
-            let bytes_sent = self.bytes_sent;
+            delivery.flush_ready();
             return self
-                .finish(result.map(|_| MoqSessionReport {
-                    frames_delivered: delivery.submitted(),
-                    frames_published: 0,
-                    bytes_received,
-                    bytes_sent,
-                }))
+                .finish_report(result.map(drop), delivery.delivered())
                 .await;
         }
-        let bytes_received = self.bytes_received;
-        let bytes_sent = self.bytes_sent;
-        let result = self.finish(result.map(drop)).await;
+        let (result, bytes_received, bytes_sent) = self.finish_io(result.map(drop)).await;
         let drained =
             drain_delivery_before_exit(&config.session, &mut delivery, &mut control_rx).await;
         let () = settle_delivery("moq.subscription.drain", result, drained)?;
+        delivery.flush_ready();
         Ok(MoqSessionReport {
-            frames_delivered: delivery.submitted(),
+            frames_delivered: delivery.delivered(),
             frames_published: 0,
             bytes_received,
             bytes_sent,

@@ -45,11 +45,17 @@ mod transport;
 
 /// Measured I/O summary returned when a WHIP or WHEP session completes.
 ///
-/// - `frames_delivered`: frames accepted by the playback `FrameSink` via `DeliveryDriver`.
-/// - `frames_published`: frames accepted by `WebRtcClientEngine::push_media_frame` (excludes
-///   probed-only, queued, or rejected frames).
+/// - `frames_delivered`: frames (`Video`, `Audio`, and synthesized `VideoConfig` / `AudioConfig` /
+///   `Metadata`) accepted and flushed by the playback `FrameSink` via `DeliveryDriver` (excludes
+///   live-backlog drops, un-flushed items on `Stop`, and `SinkClosed`-rejected items).
+/// - `frames_published`: negotiated `Video` and `Audio` access units completely packetized into
+///   SRTP by `WebRtcClientEngine` (excludes probed-only frames, out-of-band `VideoConfig` /
+///   `AudioConfig` / `Metadata`, unnegotiated tracks, and multi-batch frames interrupted by `Stop`
+///   or cancellation before their final RTP batch).
 /// - `bytes_received` / `bytes_sent`: actual UDP datagram and RFC 4571 framed ICE-TCP wire bytes
-///   read from or written to sockets (excluding dropped packets).
+///   read from or written to candidate and selected media sockets (includes STUN/ICE, DTLS, TURN
+///   framing, SRTP/SRTCP, and RFC 4571 2-byte length prefixes; excludes HTTP WHIP/WHEP signaling
+///   and packets dropped under backpressure before socket write).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WebRtcSessionReport {
     pub frames_delivered: u64,

@@ -21,9 +21,7 @@ impl<T: WireTap> Session<'_, T> {
 
             for ev in self.engine.poll_events() {
                 match ev {
-                    MoqClientEngineEvent::FetchCompleted(mut batch) => {
-                        batch.bytes_received = self.bytes_received;
-                        batch.bytes_sent = self.bytes_sent;
+                    MoqClientEngineEvent::FetchCompleted(batch) => {
                         return Ok(batch);
                     }
                     // A required catalog subscription failed before the batch was ready.

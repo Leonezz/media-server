@@ -1259,17 +1259,52 @@ async fn stop_interrupts_a_blocked_media_sink() {
         .unwrap()
         .unwrap();
     stop.send(ClientControl::Stop).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), player)
+    let play_report = tokio::time::timeout(Duration::from_secs(2), player)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(play_report.frames_delivered, 0);
+    assert!(play_report.bytes_received > 0 && play_report.bytes_sent > 0);
     drop(frames);
-    tokio::time::timeout(Duration::from_secs(4), publisher)
+    let pub_report = tokio::time::timeout(Duration::from_secs(4), publisher)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(pub_report.frames_published, 1);
+    assert!(pub_report.bytes_sent > 0 && pub_report.bytes_received > 0);
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_underlays() {
+    let env = TestMoqEnv::start(None).await;
+    let config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    for url in [
+        env.raw_quic_url("live", "empty_quic"),
+        env.webtransport_url("live", "empty_wt"),
+    ] {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let report = timeout(
+            Duration::from_secs(4),
+            MoqClient::new(config.clone()).push(&url, rx, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.frames_published, 0);
+        assert_eq!(report.frames_delivered, 0);
+        assert!(
+            report.bytes_sent > 0,
+            "expected QUIC handshake/close tx bytes for {url}"
+        );
+        assert!(
+            report.bytes_received > 0,
+            "expected QUIC handshake rx bytes for {url}"
+        );
+    }
     env.tasks.shutdown().await;
 }
 

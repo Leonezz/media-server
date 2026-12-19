@@ -623,3 +623,195 @@ fn client_without_rtcp_rsize_wraps_feedback_in_minimal_compound_and_drops_standa
     assert!(!cli_engine.is_closed());
     assert_eq!(cli_engine.invalid_rtcp.total(), 1);
 }
+
+#[test]
+fn whip_frames_published_excludes_config_unnegotiated_and_unfinished_batches() {
+    use codec_common::{
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+            SampleFormat, SampleRate,
+        },
+        video::{VideoConfig, Vp8VideoConfig},
+    };
+    use media_core::StreamMetadata;
+
+    let t0 = Instant::now();
+    let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
+    let cli_addr: SocketAddr = "127.0.0.1:51010".parse().unwrap();
+    let srv_addr: SocketAddr = "127.0.0.1:8090".parse().unwrap();
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+
+    let cli_cert = WebRtcCertificate::generate().unwrap();
+    let srv_cert = WebRtcCertificate::generate().unwrap();
+
+    let mut cli_ice = IceAgent::new(
+        t0,
+        IceAgentConfig {
+            mode: IceMode::Full,
+            initial_role: IceRole::Controlling,
+            ..Default::default()
+        },
+    );
+    cli_ice.add_local_host_candidates(&ips, cli_addr.port(), None);
+    let cli_cands = build_client_local_candidates(&ips, Some(cli_addr.port()), false);
+
+    let mut cli_neg = build_whip_client_offer(WhipClientOfferParams {
+        local_ufrag: cli_ice.local_ufrag(),
+        local_pwd: cli_ice.local_pwd(),
+        cert_fingerprint: &cli_cert.sha256_fingerprint,
+        local_candidates: &cli_cands,
+        stream_id: "whip-stream",
+        video_codec: Some(RtpVideoCodec::Vp8),
+        video_fmtp: None,
+        enable_video_rtx: false,
+        simulcast_layers: &[],
+        audio_codec: None,
+        enable_trickle: false,
+    })
+    .unwrap();
+
+    let mut srv_ice = IceAgent::new(t0, IceAgentConfig::default());
+    srv_ice.add_local_host_candidates(&ips, srv_addr.port(), None);
+    let srv_neg = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &cli_neg.local_sdp,
+        local_ufrag: srv_ice.local_ufrag(),
+        local_pwd: srv_ice.local_pwd(),
+        cert_fingerprint: &srv_cert.sha256_fingerprint,
+        candidate_ips: &ips,
+        udp_port: srv_addr.port(),
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    srv_ice.set_remote_credentials(srv_neg.remote_ufrag.clone(), srv_neg.remote_pwd.clone());
+    apply_client_offer_answer(&mut cli_neg, &srv_neg.answer_sdp).unwrap();
+
+    let mut cli_engine = WebRtcClientEngine::new(
+        t0,
+        anchor,
+        cli_ice,
+        cli_cert,
+        cli_neg,
+        1200,
+        client_utils::tap::NoopTap,
+    )
+    .unwrap();
+
+    // Pre-DTLS VideoConfig caching does not count as a published media frame.
+    cli_engine
+        .push_media_frame(
+            t0,
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+                layer_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(cli_engine.frames_published(), 0);
+
+    let hub = ObservabilityHub::noop();
+    let srv_obs = WebRtcSessionObs::register(
+        &hub,
+        "srv-whip".into(),
+        "live/vp8".into(),
+        IceMode::Lite,
+        IceRole::Controlled,
+        &srv_neg,
+        &ips,
+        srv_addr.port(),
+    );
+    let mut srv_engine = WebRtcPeerEngine::new(
+        "srv-whip".into(),
+        anchor,
+        srv_ice,
+        srv_cert.dtls_cert,
+        srv_neg,
+        (Vec::new(), None),
+        srv_obs,
+    )
+    .unwrap();
+    srv_engine.start(t0).unwrap();
+
+    let mut now = t0 + Duration::from_millis(1);
+    cli_engine.handle_timeout(now).unwrap();
+    for _ in 0..20 {
+        now += Duration::from_millis(2);
+        while let Some(tx) = cli_engine.pop_transmit() {
+            srv_engine
+                .handle_packet(now, TransportId::UdpV4, cli_addr, &tx.bytes)
+                .unwrap();
+        }
+        while let Some(tx) = srv_engine.pop_transmit() {
+            cli_engine
+                .handle_packet(now, TransportId::UdpV4, srv_addr, &tx.bytes)
+                .unwrap();
+        }
+        if cli_engine.is_srtp_ready() && srv_engine.is_srtp_ready() {
+            break;
+        }
+    }
+    assert!(cli_engine.can_send_media());
+
+    // Metadata, AudioConfig, VideoConfig, and unnegotiated Audio frames do not increment frames_published.
+    for ignored in [
+        MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(StreamMetadata::default()),
+        },
+        MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: AudioFormat {
+                sample_rate: SampleRate::Hz48000,
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::Stereo,
+            },
+            config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+        },
+        MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+            layer_id: None,
+        },
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                20_000_000,
+            ),
+            payload: Bytes::from_static(&[0xfc, 0xff, 0xfe]),
+        },
+    ] {
+        cli_engine.push_media_frame(now, ignored).unwrap();
+    }
+    assert_eq!(cli_engine.frames_published(), 0);
+
+    // Multi-batch keyframe (> 64 KiB) only counts once the final RTP batch completes.
+    let mut raw_vp8 = vec![0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];
+    raw_vp8.resize(100_000, 0x42);
+    let large_kf = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(33),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from(raw_vp8),
+        },
+    };
+    cli_engine.push_media_frame(now, large_kf).unwrap();
+    assert!(cli_engine.has_pending_media());
+    assert_eq!(cli_engine.frames_published(), 0);
+    while cli_engine.has_pending_media() {
+        now += Duration::from_millis(1);
+        cli_engine.advance_media(now).unwrap();
+    }
+    assert_eq!(cli_engine.frames_published(), 1);
+}

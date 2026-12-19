@@ -79,6 +79,7 @@ pub(super) struct Publisher {
     // The transport owns each stream after submission, independently of the
     // SUBSCRIBE lifetime. TrackAlias is canonical for a track in this session.
     submitted: HashMap<MoqStandardTrackKind, (TrackAlias, Location)>,
+    frames_published: u64,
     subscribers: Vec<PeerTrackSubscription>,
     drain: Option<Drain>,
     failure: Option<PublishFailure>,
@@ -95,6 +96,7 @@ impl Publisher {
             next_alias: 1,
             namespace: Namespace::Idle,
             submitted: HashMap::new(),
+            frames_published: 0,
             subscribers: Vec::new(),
             drain: None,
             failure: None,
@@ -382,6 +384,13 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     pub(crate) fn stream_progress(&self) -> StreamProgress {
         self.driver.stream_progress()
+    }
+
+    /// Unique `Video` and `Audio` media objects actually submitted to outbound MOQT streams or
+    /// datagrams (excludes `Catalog` updates and frames still buffered awaiting `PUBLISH_OK` or a
+    /// peer `SUBSCRIBE`).
+    pub fn frames_published(&self) -> u64 {
+        self.publisher.frames_published
     }
 
     /// Push a [`MediaFrame`] for outbound packaging and transmission (in `MoqSessionMode::Push`).
@@ -766,16 +775,24 @@ impl<T: WireTap> MoqClientEngine<T> {
                 return;
             }
         }
-        self.publisher.submitted.insert(
+        let location = Location {
+            group: obj.group_id,
+            object: obj.object_id,
+        };
+        let is_new_media = matches!(
             obj.track,
-            (
-                alias,
-                Location {
-                    group: obj.group_id,
-                    object: obj.object_id,
-                },
-            ),
-        );
+            MoqStandardTrackKind::Video | MoqStandardTrackKind::Audio
+        ) && self
+            .publisher
+            .submitted
+            .get(&obj.track)
+            .is_none_or(|&(_, prev)| location > prev);
+        self.publisher
+            .submitted
+            .insert(obj.track, (alias, location));
+        if is_new_media {
+            self.publisher.frames_published = self.publisher.frames_published.saturating_add(1);
+        }
         if T::ENABLED {
             if obj.track == MoqStandardTrackKind::Catalog {
                 self.tap.on_event(

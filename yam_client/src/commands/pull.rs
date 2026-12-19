@@ -118,10 +118,7 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
         assertion_failures: assertion_res.as_ref().err().map(Vec::as_slice),
     };
     let output = super::emit_report("pull", writes_to_stdout, format, &result, |out| {
-        let rx_bytes = report
-            .source
-            .bytes_received
-            .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+        let rx_bytes = super::format_optional_bytes(report.source.bytes_received);
         if let Some(s) = stats {
             writeln!(
                 out,

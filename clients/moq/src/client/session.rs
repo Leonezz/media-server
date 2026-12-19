@@ -23,7 +23,7 @@ use tokio::{
 use tokio_util::bytes::BytesMut;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
-use super::{MoqClient, MoqClientConfig};
+use super::{MoqClient, MoqClientConfig, MoqSessionReport};
 use crate::{
     engine::{MoqClientEngine, MoqClientEngineParams, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
@@ -241,10 +241,10 @@ impl<T: WireTap> Session<'_, T> {
 
     /// Media completion is decided by the protocol before this point. A
     /// best-effort CONNECTION_CLOSE must never replace that terminal result.
-    pub(in crate::client) async fn finish<R>(
+    pub(in crate::client) async fn finish_io<R>(
         mut self,
         result: MoqClientResult<R>,
-    ) -> MoqClientResult<R> {
+    ) -> (MoqClientResult<R>, u64, u64) {
         let reason = match &result {
             Ok(_) => "client complete",
             Err(MoqClientError::Timeout(_)) => "client timeout",
@@ -269,7 +269,22 @@ impl<T: WireTap> Session<'_, T> {
                 "could not flush MoQ connection close"
             );
         }
-        result
+        (result, self.bytes_received, self.bytes_sent)
+    }
+
+    pub(in crate::client) async fn finish_report(
+        self,
+        result: MoqClientResult<()>,
+        frames_delivered: u64,
+    ) -> MoqClientResult<MoqSessionReport> {
+        let frames_published = self.engine.frames_published();
+        let (result, bytes_received, bytes_sent) = self.finish_io(result).await;
+        result.map(|()| MoqSessionReport {
+            frames_delivered,
+            frames_published,
+            bytes_received,
+            bytes_sent,
+        })
     }
 }
 

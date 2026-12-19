@@ -46,11 +46,17 @@ impl MoqSessionMode {
 
 /// Measured I/O summary returned when a MoQ pull or push session completes.
 ///
-/// - `frames_delivered`: frames accepted by the playback `FrameSink` via `DeliveryDriver`.
-/// - `frames_published`: frames accepted by `MoqClientEngine::push_frame` (excludes rejected or
-///   unsent input).
+/// - `frames_delivered`: frames (`Video`, `Audio`, and MSF-catalog-derived `VideoConfig` /
+///   `AudioConfig` / `Metadata`) accepted and flushed by the playback `FrameSink` via
+///   `DeliveryDriver` (excludes live-backlog drops, un-flushed items on `Stop`, and
+///   `SinkClosed`-rejected items).
+/// - `frames_published`: unique `Video` and `Audio` media objects actually submitted to outbound
+///   MOQT streams or datagrams (excludes MSF `catalog` updates, rejected input, frames dropped
+///   under `PUBLISH_OK(forward = false)` or without an active `PublishNamespace` subscriber, and
+///   frames still queued awaiting `PUBLISH_OK` when interrupted by `Stop` or cancellation).
 /// - `bytes_received` / `bytes_sent`: actual QUIC/UDP wire datagram bytes read from or written to
-///   the session socket (covers both Raw QUIC and WebTransport).
+///   the session socket across both Raw QUIC and WebTransport/HTTP/3 (includes handshake, control
+///   and catalog streams, LOC object headers/payloads, ACKs, and terminal `CONNECTION_CLOSE`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MoqSessionReport {
     pub frames_delivered: u64,
@@ -288,7 +294,12 @@ impl<T: WireTap> MoqClient<T> {
         .await
         .map_err(|_| MoqClientError::Timeout(stage))??;
         let result = session.fetch().await;
-        session.finish(result).await
+        let (result, bytes_received, bytes_sent) = session.finish_io(result).await;
+        result.map(|mut batch| {
+            batch.bytes_received = bytes_received;
+            batch.bytes_sent = bytes_sent;
+            batch
+        })
     }
 
     /// Push live [`MediaFrame`]s (`PUBLISH` per track or `PUBLISH_NAMESPACE`) to a MoQ server.
@@ -331,6 +342,6 @@ impl<T: WireTap> MoqClient<T> {
             SetupOutcome::Stopped => return Ok(MoqSessionReport::default()),
         };
         let result = session.publish(frame_rx, control_rx, keyframe_req_tx).await;
-        session.finish(result).await
+        session.finish_report(result, 0).await
     }
 }

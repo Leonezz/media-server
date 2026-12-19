@@ -136,6 +136,7 @@ pub struct DeliveryDriver<S> {
     flush_due: Option<Instant>,
     feedback: bool,
     submitted: u64,
+    delivered: u64,
     // Never poll a failed or closed Sink again, even from an error drain.
     terminated: bool,
 }
@@ -163,6 +164,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
             flush_due: None,
             feedback: false,
             submitted: 0,
+            delivered: 0,
             terminated: false,
         })
     }
@@ -232,8 +234,30 @@ impl<S: FrameSink> DeliveryDriver<S> {
             }
         }
     }
+    /// Frames handed to [`FrameSink::start_send`], including any item still awaiting [`FrameSink::poll_flush`].
     pub fn submitted(&self) -> u64 {
         self.submitted
+    }
+    /// Frames accepted and flushed by the [`FrameSink`] (`poll_flush` returned `Ready(Ok(()))`).
+    pub fn delivered(&self) -> u64 {
+        self.delivered
+    }
+    /// Settle an already-completed in-flight flush without waiting on a blocked [`FrameSink`].
+    pub fn flush_ready(&mut self) {
+        if self.terminated || self.flush_due.is_none() {
+            return;
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match Pin::new(&mut self.sink).poll_flush(&mut cx) {
+            Poll::Ready(Ok(())) => {
+                self.flush_due = None;
+                self.delivered += 1;
+            }
+            Poll::Ready(Err(_)) => {
+                self.terminated = true;
+            }
+            Poll::Pending => {}
+        }
     }
     /// A terminal Sink no longer accepts work, even if a prefix remains queued.
     pub fn is_terminated(&self) -> bool {
@@ -280,6 +304,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
         if self.flush_due.is_some() {
             std::task::ready!(Pin::new(&mut self.sink).poll_flush(cx)).map_err(Into::into)?;
             self.flush_due = None;
+            self.delivered += 1;
             return Poll::Ready(Ok(DeliveryProgress::Advanced));
         }
         if self.empty() {
@@ -573,6 +598,7 @@ mod tests {
                 DeliveryProgress::ConsumerClosed
             );
             assert_eq!(driver.submitted(), 1);
+            assert_eq!(driver.delivered(), 0);
         }
     }
     #[tokio::test]
@@ -611,5 +637,47 @@ mod tests {
             Err(ClientUtilsError::DeliveryTimeout)
         ));
         assert_eq!(driver.submitted(), 1);
+        assert_eq!(driver.delivered(), 0);
+    }
+
+    #[tokio::test]
+    async fn delivered_excludes_unflushed_frame_until_sink_flushes_or_settles() {
+        let (finish, done) = oneshot::channel();
+        let sink = Box::pin(futures::sink::unfold(
+            Some(done),
+            |mut done, _: SequencedMediaFrame| async move {
+                done.take().unwrap().await.unwrap();
+                Ok::<_, ClientUtilsError>(done)
+            },
+        ));
+        let mut driver =
+            DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+        driver.offer(frame(1)).unwrap();
+        assert_eq!(driver.progress().await.unwrap(), DeliveryProgress::Advanced);
+        assert_eq!(driver.submitted(), 1);
+        assert_eq!(driver.delivered(), 0);
+        driver.flush_ready();
+        assert_eq!(driver.delivered(), 0);
+        finish.send(()).unwrap();
+        driver.drain(true).await.unwrap();
+        assert_eq!(driver.delivered(), 1);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut immediate = DeliveryDriver::new(
+            crate::sink::TokioMpscMediaSink::new(tx),
+            SessionOptions::ordered().delivery,
+            false,
+        )
+        .unwrap();
+        immediate.offer(frame(7)).unwrap();
+        assert_eq!(
+            immediate.progress().await.unwrap(),
+            DeliveryProgress::Advanced
+        );
+        assert_eq!(immediate.submitted(), 1);
+        assert_eq!(immediate.delivered(), 0);
+        immediate.flush_ready();
+        assert_eq!(immediate.delivered(), 1);
+        assert!(rx.recv().await.is_some());
     }
 }
