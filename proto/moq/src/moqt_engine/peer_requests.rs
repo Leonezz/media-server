@@ -385,6 +385,14 @@ impl MoqtSessionEngine {
         if let Some((Some(req_id), _)) = self.peer_req_streams.remove(&stream_id)
             && self.peer_req_id_to_stream.remove(&req_id).is_some()
         {
+            if let Some((&alias, binding)) = self
+                .inbound_alias_to_track
+                .iter_mut()
+                .find(|(_, binding)| binding.request_id == Some(req_id))
+            {
+                binding.request_id = None;
+                self.evict_subgroups(Some(alias));
+            }
             self.pending_actions.push(MoqtTransportAction::WriteStream {
                 stream_id,
                 bytes: Bytes::new(),
