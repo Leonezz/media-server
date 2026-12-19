@@ -18,7 +18,7 @@ use analyzer_core::{
     AnalysisSession, AnalyzerResult, ExportRange, export_doctor_json, export_doctor_markdown,
 };
 use analyzer_decode::{AudioContext, DecodedAudioChunk, build_decodable_demo_flv_bytes};
-use analyzer_live::{CaptureOptions, LiveCaptureHandle};
+use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveCaptureResult};
 
 pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
 
@@ -139,25 +139,24 @@ fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<
     Ok(out)
 }
 
-pub fn start_capture(url: String) -> Result<(Arc<LiveCaptureHandle>, PreparedSession), String> {
+pub fn start_capture(url: String) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, PreparedSession)> {
     start_capture_with_options(url, false)
 }
 
 pub fn start_capture_with_options(
     url: String,
     strip_transport: bool,
-) -> Result<(Arc<LiveCaptureHandle>, PreparedSession), String> {
+) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, PreparedSession)> {
     let handle = LiveCaptureHandle::start_with_options(
         url,
         CaptureOptions {
             strip_transport,
             ..Default::default()
         },
-    )
-    .map_err(|err| err.to_string())?;
+    )?;
     let (_, snapshot) = handle
         .snapshot_if_changed(0)
-        .ok_or_else(|| "Initial capture snapshot unavailable".to_owned())?;
+        .ok_or(LiveCaptureError::InitialSnapshot)?;
     Ok((handle, PreparedSession::from_arc(snapshot)))
 }
 
@@ -210,11 +209,15 @@ mod tests {
     #[test]
     fn strip_transport_rejects_non_http_schemes_before_connecting() {
         for scheme in ["rtmp", "rtmps", "rtsp", "rtsps", "moq", "moqt"] {
-            let message =
-                start_capture_with_options(format!("{scheme}://127.0.0.1:1/secret"), true)
-                    .err()
-                    .expect("non-HTTP capture must reject Strip transport");
-            assert!(message.contains("Strip transport"));
+            let error = start_capture_with_options(format!("{scheme}://127.0.0.1:1/secret"), true)
+                .err()
+                .expect("non-HTTP capture must reject Strip transport");
+            assert!(matches!(error, LiveCaptureError::StripTransportUnsupported));
+            let message = error.public_message();
+            assert!(
+                message.contains("Strip transport")
+                    && message.contains("capture.strip_unsupported")
+            );
             assert!(!message.contains("secret"));
         }
     }

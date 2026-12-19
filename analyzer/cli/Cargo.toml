@@ -11,6 +11,7 @@ name = "yams-probe"
 path = "src/main.rs"
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 clap = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tracing.workspace = true

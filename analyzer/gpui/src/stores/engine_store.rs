@@ -586,10 +586,22 @@ impl EngineStore {
                         store.run_effects(effects, None, cx);
                         store.poll_capture(sid, handle, cx);
                     }
-                    Err(message) => {
-                        store
-                            .engine
-                            .apply_event(AppEvent::LiveCaptureError { task_id, message });
+                    Err(error) => {
+                        if store.engine.pending_live_session(task_id).is_none() {
+                            return;
+                        }
+                        log_failure!(
+                            WARN,
+                            "analyzer.start_capture",
+                            &error,
+                            error.diagnostic_or("capture.start"),
+                            "Could not start capture",
+                            task_id = task_id.0
+                        );
+                        store.engine.apply_event(AppEvent::LiveCaptureError {
+                            task_id,
+                            message: error.to_string(),
+                        });
                     }
                 }
                 cx.notify();

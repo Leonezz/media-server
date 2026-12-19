@@ -52,6 +52,8 @@ pub enum LiveCaptureError {
     MissingHost,
     #[error("Strip transport requires HTTP-FLV, HTTP-fMP4, HLS or DASH")]
     StripTransportUnsupported,
+    #[error("initial capture snapshot unavailable")]
+    InitialSnapshot,
     #[error("timed out waiting for capture to stop")]
     StopTimeout,
     #[error("WHIP and WHEP capture is not supported")]
@@ -72,6 +74,7 @@ impl Diagnostic for LiveCaptureError {
             Self::InvalidUrl(_) => reason!("capture.invalid_url"),
             Self::MissingHost => reason!("capture.missing_host"),
             Self::StripTransportUnsupported => reason!("capture.strip_unsupported"),
+            Self::InitialSnapshot => reason!("capture.initial_snapshot"),
             Self::StopTimeout => reason!("capture.stop_timeout"),
             Self::UnsupportedWebRtc | Self::UnsupportedScheme => {
                 reason!("capture.unsupported_protocol")
