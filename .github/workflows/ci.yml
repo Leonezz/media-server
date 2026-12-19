@@ -70,8 +70,10 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
-          check_deps codec-mp3 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
-          cargo test --target-dir "$MIN_TARGET" -p codec-mp3 --no-default-features
+          for package in codec-mp3 codec-ac3; do
+            check_deps "$package" 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
+            cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
+          done
           check_deps webrtc-signaling 'stream-center|webrtc-server|http-server|axum|hyper'
           check_deps rtp-formats 'codec-[a-z0-9-]+|utils|sdp-formats|media-core' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p rtp-formats --no-default-features
