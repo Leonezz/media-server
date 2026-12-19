@@ -86,11 +86,13 @@ where
         .here()
 }
 
-fn parameter_sets<'a, C: TextCursor<'a>>(c: &mut C) -> Result<SpropParameterSets, H264SDPError> {
+fn parameter_sets<'a, C: TextCursor<'a>>(
+    c: &mut C,
+) -> Result<Box<SpropParameterSets>, H264SDPError> {
     let f = &RtpH264Fmtp::F;
     let root = c.root_str();
     let mut entries = DelimitedFields::new(c.remaining_str(), ',', f.set_separator);
-    let mut sets = SpropParameterSets::default();
+    let mut sets = Box::<SpropParameterSets>::default();
     while let Some(item) = entries.next(c) {
         let index = sets.raw.len();
         let decoded = c.try_map_str_indexed(f.parameter_set, index as u32, item, |item| {

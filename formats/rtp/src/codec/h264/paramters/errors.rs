@@ -81,6 +81,9 @@ pub enum H264SDPError {
     #[error("invalid level-asymmetry-allowed")]
     InvalidLevelAsymmetryAllowed,
     #[context]
+    #[error("could not encode H.264 parameter set")]
+    EncodeParameterSet,
+    #[context]
     #[error("invalid base64 in H.264 parameter set")]
     DecodeBase64,
     #[context]

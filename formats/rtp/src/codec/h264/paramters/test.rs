@@ -143,6 +143,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_parameter_set_does_not_produce_partial_sdp() {
+        use super::super::{builder::RtpH264FmtpBuilder, errors::H264SDPError};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let field: RtpH264Fmtp =
+            "sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw=="
+                .parse()
+                .unwrap();
+        let sets = field.sprop_parameter_sets.unwrap();
+        let mut pps = sets.pps.unwrap();
+        pps.weighted_bipred_idc = 4;
+        let builder = RtpH264FmtpBuilder::new().sps(sets.sps.unwrap()).unwrap();
+        let Err(error) = builder.pps(pps) else {
+            panic!("invalid PPS accepted");
+        };
+        assert!(matches!(error, H264SDPError::EncodeParameterSet(_)));
+        assert!(find_source::<codec_h264::errors::H264CodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error).to_string();
+        for part in ["h264.encode_sprop", "kind=pps", "index=1"] {
+            assert!(report.contains(part), "{report}");
+        }
+    }
+
+    #[test]
     fn high_profile_avcc_checks_the_original_sps_bit_depth() {
         use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 

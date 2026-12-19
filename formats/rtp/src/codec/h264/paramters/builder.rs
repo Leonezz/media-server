@@ -1,9 +1,11 @@
 use base64::Engine;
 use codec_common::video::H264VideoConfig;
-use codec_h264::nalu::NalUnit;
+use codec_h264::{errors::H264CodecError, nalu::NalUnit, pps::Pps, sps::Sps};
 use wire_codec::WireEncode;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::codec::h264::paramters::{
+    errors::{H264SDPError, H264SDPResult},
     packetization_mode::PacketizationMode,
     profile_level_id::RtpH264FmtpProfileLevelId,
     rfc6184::{RtpH264Fmtp, SpropParameterSets},
@@ -17,50 +19,35 @@ impl RtpH264FmtpBuilder {
         Default::default()
     }
 
-    pub fn sps(mut self, sps: codec_h264::sps::Sps) -> Self {
-        if self.0.sprop_parameter_sets.is_none() {
-            self.0.sprop_parameter_sets = Some(SpropParameterSets {
-                raw: vec![],
-                sps: None,
-                pps: None,
-            })
-        }
-
-        let nalu: NalUnit = (&sps).into();
-        let bytes = nalu.encode_to_bytes().unwrap();
-        let base64_str = base64::prelude::BASE64_STANDARD.encode(bytes);
-        self.0
-            .sprop_parameter_sets
-            .as_mut()
-            .unwrap()
-            .raw
-            .push(base64_str);
-        self.0.profile_level_id = Some(RtpH264FmtpProfileLevelId::from(&sps));
-        // TODO: sprop_level_parameter_sets ?
-        self.0.sprop_parameter_sets.as_mut().unwrap().sps = Some(sps);
-        self
+    fn add_set(
+        &mut self,
+        kind: &'static str,
+        nalu: Result<NalUnit, H264CodecError>,
+    ) -> H264SDPResult<&mut SpropParameterSets> {
+        let sets = self.0.sprop_parameter_sets.get_or_insert_default();
+        let bytes =
+            nalu.and_then(|n| n.encode_to_bytes())
+                .ctx(H264SDPError::EncodeParameterSet, |e| {
+                    frame!("h264.encode_sprop", kind, index = sets.raw.len())
+                        .with_reason(e.diagnostic())
+                })?;
+        sets.raw
+            .push(base64::prelude::BASE64_STANDARD.encode(bytes));
+        Ok(sets)
     }
 
-    pub fn pps(mut self, pps: codec_h264::pps::Pps) -> Self {
-        if self.0.sprop_parameter_sets.is_none() {
-            self.0.sprop_parameter_sets = Some(SpropParameterSets {
-                raw: vec![],
-                sps: None,
-                pps: None,
-            });
-        }
+    pub fn sps(mut self, sps: Sps) -> H264SDPResult<Self> {
+        let profile = RtpH264FmtpProfileLevelId::from(&sps);
+        let sets = self.add_set("sps", sps.try_to_nalu())?;
+        sets.sps = Some(sps);
+        self.0.profile_level_id = Some(profile);
+        Ok(self)
+    }
 
-        let nalu: NalUnit = (&pps).into();
-        let bytes = nalu.encode_to_bytes().unwrap();
-        let base64_str = base64::prelude::BASE64_STANDARD.encode(bytes);
-        self.0
-            .sprop_parameter_sets
-            .as_mut()
-            .unwrap()
-            .raw
-            .push(base64_str);
-        self.0.sprop_parameter_sets.as_mut().unwrap().pps = Some(pps);
-        self
+    pub fn pps(mut self, pps: Pps) -> H264SDPResult<Self> {
+        let sets = self.add_set("pps", pps.try_to_nalu())?;
+        sets.pps = Some(pps);
+        Ok(self)
     }
 
     pub fn max_recv_level(mut self, value: [u8; 2]) -> Self {
@@ -93,15 +80,26 @@ impl RtpH264FmtpBuilder {
     }
 }
 
-impl From<&H264VideoConfig> for RtpH264FmtpBuilder {
-    fn from(value: &H264VideoConfig) -> Self {
-        let mut builder = RtpH264FmtpBuilder::new();
-        if let Some(sps) = &value.sps {
-            builder = builder.sps(sps.clone());
+impl TryFrom<&H264VideoConfig> for RtpH264FmtpBuilder {
+    type Error = H264SDPError;
+
+    fn try_from(value: &H264VideoConfig) -> H264SDPResult<Self> {
+        let mut builder = Self::new();
+        if let Some(record) = &value.avc_decoder_configuration_record {
+            for set in &record.sequence_parameter_sets {
+                builder = builder.sps(set.parameter_set.clone())?;
+            }
+            for set in &record.picture_parameter_sets {
+                builder = builder.pps(set.parameter_set.clone())?;
+            }
+        } else {
+            if let Some(sps) = &value.sps {
+                builder = builder.sps(sps.clone())?;
+            }
+            if let Some(pps) = &value.pps {
+                builder = builder.pps(pps.clone())?;
+            }
         }
-        if let Some(pps) = &value.pps {
-            builder = builder.pps(pps.clone());
-        }
-        builder
+        Ok(builder)
     }
 }

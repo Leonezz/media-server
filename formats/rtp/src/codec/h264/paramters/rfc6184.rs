@@ -54,7 +54,7 @@ pub struct RtpH264Fmtp {
     pub in_band_parameter_sets: Option<bool>,
     pub use_level_src_parameter_sets: Option<bool>, // default to 0
     pub level_asymmetry_allowed: Option<bool>,      // default to 0
-    pub sprop_parameter_sets: Option<SpropParameterSets>,
+    pub sprop_parameter_sets: Option<Box<SpropParameterSets>>,
     pub sprop_level_parameter_sets: Vec<([u8; 3], Vec<String>)>,
     pub unknown: Vec<String>,
 }

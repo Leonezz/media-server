@@ -81,24 +81,10 @@ impl RtpMediaParameters {
         let codec = RtpVideoCodec::try_from(VideoCodecCommon::from(config))?;
         let payload_type = codec.default_payload_type();
         let params = match config {
-            VideoConfig::H264(h264) => {
-                let builder = if let Some(record) = &h264.avc_decoder_configuration_record {
-                    let mut builder = RtpH264FmtpBuilder::new();
-                    for set in &record.sequence_parameter_sets {
-                        builder = builder.sps(set.parameter_set.clone());
-                    }
-                    for set in &record.picture_parameter_sets {
-                        builder = builder.pps(set.parameter_set.clone());
-                    }
-                    builder
-                } else {
-                    RtpH264FmtpBuilder::from(h264.as_ref())
-                };
-                builder
-                    .packetization_mode(PacketizationMode::NonInterleaved)
-                    .build()
-                    .to_string()
-            }
+            VideoConfig::H264(h264) => RtpH264FmtpBuilder::try_from(h264.as_ref())?
+                .packetization_mode(PacketizationMode::NonInterleaved)
+                .build()
+                .to_string(),
             VideoConfig::Hevc(hevc) => RtpHevcFmtp::from(hevc.as_ref()).to_string(),
             VideoConfig::Av1(av1) => RtpAv1Fmtp::from(&av1.av1c).to_string(),
             VideoConfig::Vp8(_) => String::new(),
