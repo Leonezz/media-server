@@ -1,7 +1,8 @@
 // Protocol facts stay independent of React. Polling, topology and page-level
 // aggregates all consume the same classification and measured values.
+import { frameAudioCodec } from '../core/media/audio-codec.ts';
 import type {
-  CmafIngestSessionSnapshot, CmafPackagerSnapshot, DeliverySnapshot,
+  AudioConfigSnapshot, CmafIngestSessionSnapshot, CmafPackagerSnapshot, DeliverySnapshot,
   HttpFlvSessionSnapshot, HttpFmp4SessionSnapshot, LatencyStats, MoqSessionSnapshot,
   NodeReport, OverviewReport, RtmpSessionSnapshot, RtspSessionSnapshot, StallStats, StreamSnapshot,
   StunServerSnapshot, TurnAllocationSnapshot, TurnClientSnapshot, WebRtcSessionSnapshot,
@@ -69,6 +70,27 @@ function httpPull(s: HttpFlvSessionSnapshot | HttpFmp4SessionSnapshot) {
   const p = downstream(s.tx_bitrate_kbps, s.pipeline_latency, s.has_video ? s.delivery_stall : undefined);
   p.sendFailures = s.channel_closed_errors;
   return p;
+}
+
+export function audioFormat(config: AudioConfigSnapshot) {
+  const { sample_rate, channels, channel_layout, samples_per_frame } = config;
+  const parts = [`${sample_rate} Hz`, `${channels}ch`];
+  if (channel_layout) parts.push(channel_layout);
+  if (samples_per_frame && samples_per_frame > 0) {
+    const duration = sample_rate > 0 ? ` (${(1000 * samples_per_frame / sample_rate).toFixed(2)} ms)` : '';
+    parts.push(`${samples_per_frame} 采样点/帧${duration}`);
+  }
+  return parts.join(' · ');
+}
+
+export function flvAudioHeader(s: HttpFlvSessionSnapshot) {
+  if (!s.has_audio) return { ready: true, label: '无音频轨' };
+  const codec = frameAudioCodec(s.audio_codec);
+  if (s.audio_sh_sent) {
+    return { ready: true, label: '音频序列头已发' + (s.audio_codec ? ` (${codec ?? s.audio_codec})` : '') };
+  }
+  if (codec) return { ready: true, label: `${codec} 帧内配置，无需独立序列头` };
+  return { ready: false, label: '音频序列头待发' };
 }
 
 export function deliveryFailures(d: DeliverySnapshot) {

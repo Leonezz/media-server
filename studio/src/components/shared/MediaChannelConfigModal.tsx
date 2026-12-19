@@ -3,6 +3,8 @@ import { Check, Copy, Film, Radio, Volume2, X } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { formatBytes, formatDurationMs, formatTimeClock, protocolBadgeStyle, cn } from '@/lib/utils';
 import { isPackager } from '@/domains/association';
+import { audioFormat, flvAudioHeader } from '@/domains/telemetry';
+import { frameAudioCodec } from '@/core/media/audio-codec';
 import type {
   CmafIngestSessionSnapshot,
   CmafPackagerSnapshot,
@@ -158,18 +160,21 @@ export function MediaChannelConfigModal({
   // 2. Build Audio Config Items
   const audioItems: KvItem[] = [];
   if (ac) {
+    const codec = frameAudioCodec(ac.codec);
     audioItems.push(
-      { label: '音频编码标准', value: ac.codec, highlight: 'ok' },
-      { label: 'Profile / 规格明细', value: ac.profile },
-      { label: '采样率 / 声道 / 位深', value: `${ac.sample_rate} Hz · ${ac.channels} 声道 · ${ac.bit_depth}-bit`, highlight: 'accent' },
-      { label: '音频头更新次数', value: `${ac.update_count} 次` },
+      { label: '音频编码标准', value: codec ?? ac.codec, highlight: 'ok' },
+      { label: '音频配置更新次数', value: `${ac.update_count} 次` },
+      { label: 'GOP 音频帧缓存', value: `${gs?.buffered_audio_frames ?? 0} 帧` },
+      { label: 'Profile / 规格明细', value: ac.profile, fullWidth: Boolean(codec) },
       {
-        label: '流音频首帧耗时 / 实时帧率',
-        value: `${streamSnap?.first_audio_frame_ms !== undefined ? `${streamSnap.first_audio_frame_ms.toFixed(1)} ms` : '-'} · ${(streamSnap?.audio_fps ?? 0).toFixed(1)} 帧/s`,
+        label: '采样率 / 声道 / 帧规格',
+        value: audioFormat(ac) + (!codec && ac.bit_depth > 0 ? ` · ${ac.bit_depth}-bit` : ''),
+        highlight: 'accent', fullWidth: Boolean(codec),
       },
       {
-        label: 'GOP 音频帧缓存',
-        value: `${gs?.buffered_audio_frames ?? 0} 帧`,
+        label: '流音频首帧耗时 / 实时帧率',
+        fullWidth: Boolean(codec),
+        value: `${streamSnap?.first_audio_frame_ms !== undefined ? `${streamSnap.first_audio_frame_ms.toFixed(1)} ms` : '-'} · ${(streamSnap?.audio_fps ?? 0).toFixed(1)} 帧/s`,
       },
     );
   }
@@ -386,7 +391,7 @@ export function MediaChannelConfigModal({
         },
         {
           label: '轨道使能与序列头',
-          value: `hasVideo=${String(f.has_video)} (SH=${String(f.video_sh_sent)}) · hasAudio=${String(f.has_audio)} (SH=${String(f.audio_sh_sent)})`,
+          value: `hasVideo=${String(f.has_video)} (SH=${String(f.video_sh_sent)}) · ${flvAudioHeader(f).label}`,
         },
       );
       break;
@@ -517,7 +522,7 @@ export function MediaChannelConfigModal({
               <KvGrid items={audioItems} />
             ) : (
               <div className="p-3 rounded bg-zinc-950 border border-zinc-800 text-xs text-zinc-500">
-                当前节点无音频轨道或尚未收到音频配置头 (AudioSpecificConfig / OpusHead)
+                当前节点无音频轨道，或尚未从配置头或音频帧中解析出编码参数
               </div>
             )}
           </section>

@@ -1,4 +1,5 @@
 import { deliveryFailures } from '../../../domains/telemetry.ts';
+import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
 import { formatBytes, shortId } from '../../../lib/utils.ts';
 import type {
   CmafIngestSessionSnapshot, CmafPackagerSnapshot, HttpFmp4SessionSnapshot,
@@ -45,13 +46,15 @@ export function buildFragmentedMilestones(ctx: ProtocolMilestoneContext): Milest
     const s = report.snapshot as CmafIngestSessionSnapshot;
     step('publish', 'CMAF 发布', s.publication_id ? `${s.stream_id} · #${shortId(s.publication_id)}` : '尚未取得发布',
       s.publication_id ? 'done' : waiting, 'cmaf.connected');
-    step('samples', '媒体样本入站', `视频 ${s.video_frames} · 音频 ${s.audio_frames} · 接收 ${formatBytes(s.rx_bytes_total)}`,
+    const audio = frameAudioCodec(s.audio_codec) ?? s.audio_codec;
+    step('samples', '媒体样本入站', `视频 ${s.video_frames} · 音频 ${s.audio_frames}${audio ? ` (${audio})` : ''} · 接收 ${formatBytes(s.rx_bytes_total)}`,
       s.video_frames || s.audio_frames ? 'done' : waiting);
   } else {
     const s = report.snapshot as HttpFmp4SessionSnapshot;
     step('subscribe', 'HTTP-fMP4 订阅', `${s.stream_id} · #${shortId(s.subscribe_id)}`,
       s.subscribe_id ? 'done' : waiting, 'httpfmp4.connected');
-    step('init', '初始化段', s.init_sent ? '已输出' : '尚未输出', s.init_sent ? 'done' : waiting);
+    const codecs = [s.video_codec, frameAudioCodec(s.audio_codec) ?? s.audio_codec].filter(Boolean).join(' / ');
+    step('init', '初始化段', s.init_sent ? `已输出${codecs ? ' · ' + codecs : ''}` : '尚未输出', s.init_sent ? 'done' : waiting);
     step('chunks', '封装输出', `${s.chunks_sent} 块 · ${formatBytes(s.tx_bytes_total)} · 通道关闭错误 ${s.channel_closed_errors}`,
       s.channel_closed_errors ? 'error' : s.chunks_sent ? 'done' : waiting);
   }

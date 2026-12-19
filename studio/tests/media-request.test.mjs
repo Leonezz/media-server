@@ -5,6 +5,7 @@ import { isLocalServerInfo, localServerOrigin } from '../src/core/hosted.ts';
 import { PLAYBACK, availablePlayback, mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 import { MediaFailure } from '../src/core/media/media-error.ts';
+import { audioPlaybackIssue, defaultFlvMode } from '../src/core/media/audio-codec.ts';
 import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 
 const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
@@ -72,6 +73,39 @@ test('discovery controls advertised players independently from HTTP and MoQ tran
   assert.deepEqual(Object.keys(PLAYBACK).filter((k) => availablePlayback(k, info)).sort(), ['hls', 'httpfmp4']);
   assert.equal(availablePlayback('dash', null), true);
   assert.equal(availablePlayback('moq', { ...info, moq: { enabled: true } }), true);
+});
+
+test('audio eligibility separates server packaging, Studio demuxing and explicit video-only requests', () => {
+  for (const codec of ['MP3', 'AC3', 'ac-3']) {
+    for (const proto of ['whep', 'moq']) {
+      for (const tracks of ['audio', 'auto']) {
+        const issue = audioPlaybackIssue(proto, codec, { tracks });
+        assert.match(messages[issue], proto === 'moq' ? /MoQ/ : /WebRTC/);
+        assert.match(messages[issue], codec === 'MP3' ? /MP3/ : /AC-3/);
+      }
+    }
+    for (const proto of Object.keys(PLAYBACK)) {
+      assert.equal(audioPlaybackIssue(proto, codec, { tracks: 'video', flv: 'standard' }), undefined);
+      for (const allowed of [undefined, 'AAC', 'OPUS', 'PRIVATE']) {
+        assert.equal(audioPlaybackIssue(proto, allowed), undefined);
+      }
+    }
+    assert.equal(audioPlaybackIssue('httpfmp4', codec), undefined);
+  }
+  for (const proto of ['hls', 'dash']) {
+    assert.equal(audioPlaybackIssue(proto, 'MP3'), 'cmafMp3');
+    assert.equal(audioPlaybackIssue(proto, 'AC3'), undefined);
+  }
+  assert.equal(defaultFlvMode('MP3'), 'standard');
+  assert.equal(defaultFlvMode('mp3', 'audio'), 'standard');
+  assert.equal(defaultFlvMode('mp3', 'video'), 'enhanced');
+  assert.equal(defaultFlvMode('AC3'), 'enhanced');
+  assert.equal(defaultFlvMode(), 'enhanced');
+  for (const flv of ['standard', 'enhanced', 'enhanced-modex']) {
+    assert.equal(audioPlaybackIssue('httpflv', 'MP3', { flv }), flv === 'standard' ? undefined : 'flvMp3Demux');
+    assert.equal(audioPlaybackIssue('httpflv', 'AC3', { flv }), flv === 'standard' ? 'standardFlvAc3' : 'flvAc3Demux');
+    assert.equal(audioPlaybackIssue('httpflv', 'AC3', { flv }, 'ffplay'), flv === 'standard' ? 'standardFlvAc3' : undefined);
+  }
 });
 
 test('reject invalid path segments, credentials, conflicting tracks and invalid replay', () => {

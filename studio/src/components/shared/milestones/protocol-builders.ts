@@ -1,4 +1,6 @@
 import { shortId } from '../../../lib/utils.ts';
+import { audioFormat, flvAudioHeader } from '../../../domains/telemetry.ts';
+import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
 import type {
   EventRecord,
   HttpFlvSessionSnapshot,
@@ -255,6 +257,8 @@ export function buildRtmpMilestones(ctx: ProtocolMilestoneContext): MilestoneSte
 
   const fv = ctx.resolveFirstVideoMs(hasV, isPub);
   const fa = ctx.resolveFirstAudioMs(hasA, isPub);
+  const audio = streamSnap?.audio_config;
+  const audioCodec = audio?.codec ?? (s.mode.mode === 'idle' ? undefined : s.mode.audio_codec);
 
   const list: MilestoneStep[] = [
     {
@@ -316,9 +320,9 @@ export function buildRtmpMilestones(ctx: ProtocolMilestoneContext): MilestoneSte
     },
     {
       id: 'first-a',
-      title: isPub ? '音频序列头与音频首帧入站' : '音频序列头与音频首帧下发',
+      title: isPub ? '音频首帧入站' : '音频首帧下发',
       detail: fa.done
-        ? `${streamSnap?.audio_config ? `${streamSnap.audio_config.codec} ${streamSnap.audio_config.sample_rate}Hz ${streamSnap.audio_config.channels}ch` : 'FLV Audio Tag'} · 正常流转`
+        ? `${frameAudioCodec(audioCodec) ?? audioCodec ?? 'FLV Audio Tag'}${audio ? ' · ' + audioFormat(audio) : ''} · 正常流转`
         : '等待首个音频帧或单视频流',
       status: fa.done ? 'done' : 'pending',
       atUnixMs: fa.atUnixMs,
@@ -363,8 +367,7 @@ export function buildRtspMilestones(ctx: ProtocolMilestoneContext): MilestoneSte
       ['PLAY', 'RECORD'].includes(String(e.fields.method).toUpperCase()),
   );
 
-  const vTrack =
-    s.tracks.find((t) => t.media_type.toLowerCase().includes('video')) ?? s.tracks[0];
+  const vTrack = s.tracks.find((t) => t.media_type.toLowerCase().includes('video'));
   const aTrack = s.tracks.find((t) => t.media_type.toLowerCase().includes('audio'));
   const vPkts =
     vTrack?.media.direction === 'record'
@@ -441,10 +444,10 @@ export function buildRtspMilestones(ctx: ProtocolMilestoneContext): MilestoneSte
       title: isPub ? '视频首帧 RTP 入站' : '视频首帧 RTP 下发',
       detail: fv.done
         ? `${vTrack?.codec ?? 'Video'} PT=${vTrack?.payload_type ?? '-'} · 累计 ${vPkts.toLocaleString()} pkts`
-        : '等待视频首帧',
+        : vTrack ? '等待视频首帧' : '无视频轨',
       status: fv.done
         ? 'done'
-        : s.state === 'playing' || s.state === 'recording'
+        : vTrack && (s.state === 'playing' || s.state === 'recording')
           ? 'active'
           : 'pending',
       atUnixMs: fv.atUnixMs,
@@ -482,6 +485,7 @@ export function buildHttpFlvMilestones(ctx: ProtocolMilestoneContext): Milestone
   const connEv = findFirstEvent(mergedEvents, (e) => e.kind === 'httpflv.connected');
   const fv = ctx.resolveFirstVideoMs(s.video_tags > 0, false);
   const fa = ctx.resolveFirstAudioMs(s.audio_tags > 0, false);
+  const audio = flvAudioHeader(s);
 
   const list: MilestoneStep[] = [
     {
@@ -502,9 +506,9 @@ export function buildHttpFlvMilestones(ctx: ProtocolMilestoneContext): Milestone
     },
     {
       id: 'seq-hdr',
-      title: `${s.enhanced_flv ? 'Enhanced FLV (ExHeader FourCC)' : 'FLV'} 序列头注入`,
-      detail: `视频头 ${s.video_sh_sent ? `已发 ✓${s.video_codec ? ` (${s.video_codec})` : ''}` : '待发'} · 音频头 ${s.audio_sh_sent ? `已发 ✓${s.audio_codec ? ` (${s.audio_codec})` : ''}` : s.has_audio ? '待发' : '无音轨'} · ScriptTag:${s.script_tags}`,
-      status: s.video_sh_sent || s.audio_sh_sent ? 'done' : 'active',
+      title: `${s.enhanced_flv ? 'Enhanced FLV (ExHeader FourCC)' : 'FLV'} 轨道配置`,
+      detail: `${s.has_video ? s.video_sh_sent ? `视频头已发${s.video_codec ? ` (${s.video_codec})` : ''}` : '视频头待发' : '无视频轨'} · ${audio.label} · ScriptTag:${s.script_tags}`,
+      status: (s.has_audio || s.has_video) && (!s.has_video || s.video_sh_sent) && audio.ready ? 'done' : 'active',
     },
     {
       id: 'first-v',

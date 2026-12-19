@@ -1,6 +1,7 @@
 import type { HttpFlvSessionSnapshot, NodeReport } from '@/types/observability';
 import { formatBytes, formatKbps } from '@/lib/utils';
 import { LatencyCard, StallBar } from '@/components/shared/TelemetryWidgets';
+import { flvAudioHeader } from './telemetry';
 
 export function HttpFlvSessionInspector({
   report,
@@ -8,6 +9,7 @@ export function HttpFlvSessionInspector({
   report: NodeReport<HttpFlvSessionSnapshot>;
 }) {
   const s = report.snapshot;
+  const audio = flvAudioHeader(s);
   const totalTags = Math.max(1, s.video_tags + s.audio_tags + s.script_tags);
   const vPct = (s.video_tags / totalTags) * 100;
   const aPct = (s.audio_tags / totalTags) * 100;
@@ -17,7 +19,7 @@ export function HttpFlvSessionInspector({
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mono-num">
         <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-1.5">
           <div className="flex items-center justify-between gap-1.5">
-            <span className="font-sans font-semibold text-zinc-200">序列头状态</span>
+            <span className="font-sans font-semibold text-zinc-200">轨道配置状态</span>
             {s.enhanced_flv && (
               <span className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/30 text-teal-300 text-[10px]">
                 Enhanced FLV{s.mod_ex_enabled ? '+ModEx' : ''}
@@ -31,12 +33,8 @@ export function HttpFlvSessionInspector({
                 ? '等待视频序列头'
                 : '无视频轨'}
           </div>
-          <div className={s.audio_sh_sent ? 'text-emerald-400' : 'text-zinc-500'}>
-            {s.audio_sh_sent
-              ? `✓ 音频序列头已发${s.audio_codec ? ` (${s.audio_codec})` : ''}`
-              : s.has_audio
-                ? '等待音频序列头'
-                : '无音频轨'}
+          <div className={s.has_audio && audio.ready ? 'text-emerald-400' : 'text-zinc-500'}>
+            {audio.label}
           </div>
         </div>
 

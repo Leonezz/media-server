@@ -1,4 +1,6 @@
 import { HTTP_PLAYBACK, mediaUrl, playbackQuery, streamPath, type PlaybackOptions, type StreamTarget } from './media-request.ts';
+import { audioPlaybackIssue, frameAudioCodec } from './audio-codec.ts';
+import { MediaFailure, type MediaIssue } from './media-error.ts';
 
 export type CliKind =
   | 'rtmp_pub'
@@ -13,12 +15,16 @@ export type CliSourceKind = 'lavfi' | 'mp4' | 'camera';
 export type CliResolution = '1920x1080' | '1280x720' | '960x540' | '640x360';
 export type CliVideoCodec = 'h264' | 'hevc' | 'vp8' | 'vp9' | 'av1';
 export type CliProfile = 'baseline' | 'main' | 'high';
-export type CliAudioSpec =
-  | 'aac_128k'
-  | 'aac_64k_mono'
-  | 'opus_128k'
-  | 'opus_64k_mono'
-  | 'none';
+export const CLI_AUDIO = {
+  aac_128k: { label: 'AAC 48kHz 128k 立体声', flags: '-c:a aac -ar 48000 -ac 2 -b:a 128k' },
+  aac_64k_mono: { label: 'AAC 44.1kHz 64k 单声道', flags: '-c:a aac -ar 44100 -ac 1 -b:a 64k' },
+  opus_128k: { label: 'Opus 48kHz 128k 立体声', flags: '-c:a libopus -ar 48000 -ac 2 -b:a 128k -application lowdelay' },
+  opus_64k_mono: { label: 'Opus 48kHz 64k 单声道', flags: '-c:a libopus -ar 48000 -ac 1 -b:a 64k -application lowdelay' },
+  mp3_128k: { label: 'MP3 44.1kHz 128k 立体声', flags: '-c:a libmp3lame -ar 44100 -ac 2 -b:a 128k' },
+  ac3_192k: { label: 'AC-3 48kHz 192k 立体声', flags: '-c:a ac3 -ar 48000 -ac 2 -b:a 192k' },
+  none: { label: '无音频 (-an 纯视频)', flags: '-an' },
+};
+export type CliAudioSpec = keyof typeof CLI_AUDIO;
 
 export const httpPlaybackCommands = (Object.keys(HTTP_PLAYBACK) as (keyof typeof HTTP_PLAYBACK)[]).map(protocol => ({
   id: `${protocol}_play` as const, protocol, label: HTTP_PLAYBACK[protocol].label,
@@ -46,14 +52,26 @@ interface CommandOptions {
   cliProfile: CliProfile;
   cliGopSec: number;
   cliAudio: CliAudioSpec;
+  audioCodec?: string;
   cliPlayLowDelay: boolean;
   playback?: PlaybackOptions;
 }
 
+export function commandAudioIssue(
+  kind: CliKind, preset: CliAudioSpec, audioCodec?: string, playback?: PlaybackOptions,
+): MediaIssue | undefined {
+  if (kind === 'cmaf_pub' && preset === 'mp3_128k') return 'cmafMp3';
+  if ((kind === 'rtsp_tcp' || kind === 'rtsp_udp') && preset === 'ac3_192k') return 'ffmpegRtpAc3';
+  const protocol = httpPlaybackCommands.find(entry => entry.id === kind)?.protocol;
+  if (protocol) return audioPlaybackIssue(protocol, audioCodec, playback, 'ffplay');
+}
+
 export function buildMediaCommand({
   app, stream, endpoints, cliKind, cliSource, cliFilePath, cliRes, cliFps, cliKbps,
-  cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback,
+  cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback, audioCodec,
 }: CommandOptions): string {
+  const issue = commandAudioIssue(cliKind, cliAudio, audioCodec, playback);
+  if (issue) throw new MediaFailure(issue);
   if ((cliKind.startsWith('rtmp') || cliKind === 'obs') && !endpoints.rtmpPort) return 'RTMP 服务不可用';
   if (cliKind.startsWith('rtsp') && !endpoints.rtspPort) return 'RTSP 服务不可用';
   const target = { httpBaseUrl: endpoints.httpBaseUrl, app, stream };
@@ -97,16 +115,9 @@ export function buildMediaCommand({
       break;
   }
 
-  const audioEnc =
-    cliAudio === 'none'
-      ? '-an'
-      : cliAudio === 'aac_64k_mono'
-        ? '-c:a aac -ar 44100 -ac 1 -b:a 64k'
-        : cliAudio === 'opus_128k'
-          ? '-c:a libopus -ar 48000 -ac 2 -b:a 128k -application lowdelay'
-          : cliAudio === 'opus_64k_mono'
-            ? '-c:a libopus -ar 48000 -ac 1 -b:a 64k -application lowdelay'
-            : '-c:a aac -ar 48000 -ac 2 -b:a 128k';
+  const audioEnc = CLI_AUDIO[cliAudio].flags;
+  // FFmpeg derives dac3 from the first AC-3 packet and cannot write moov before it.
+  const moov = cliAudio === 'ac3_192k' ? 'delay_moov' : 'empty_moov';
 
   const playFlags = cliPlayLowDelay ? '-fflags nobuffer -flags low_delay -framedrop ' : '';
 
@@ -117,14 +128,14 @@ export function buildMediaCommand({
         `ffmpeg ${inputClause} \\`,
         `  ${videoEnc} \\`,
         `  ${audioEnc} \\`,
-        `  -movflags +empty_moov+default_base_moof+frag_keyframe -f mp4 -method POST ${shellQuote(mediaUrl('cmaf', target))}`,
+        `  -movflags +${moov}+default_base_moof+frag_keyframe -f mp4 -method POST ${shellQuote(mediaUrl('cmaf', target))}`,
       ].join('\n');
     case 'rtmp_pub':
       return [
         `ffmpeg ${inputClause} \\`,
         `  ${videoEnc} \\`,
         `  ${audioEnc} \\`,
-        `  -f flv "rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}"`,
+        `  -f flv ${cliAudio === 'ac3_192k' ? '-rtmp_enhanced_codecs ac-3 ' : ''}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}"`,
       ].join('\n');
     case 'rtsp_tcp':
       return [
@@ -157,8 +168,11 @@ export function buildMediaCommand({
       ].join('\n');
     case 'rtsp_play':
       return `ffplay -rtsp_transport tcp ${playFlags}"rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}?${playbackQuery(playback)}"`;
-    case 'rtmp_play':
-      return `ffplay ${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}?${playbackQuery(playback)}"`;
+    case 'rtmp_play': {
+      const enhanced = playback?.tracks !== 'video' && frameAudioCodec(audioCodec) === 'AC-3'
+        ? '-rtmp_enhanced_codecs ac-3 ' : '';
+      return `ffplay ${enhanced}${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}?${playbackQuery(playback)}"`;
+    }
     default: {
       const protocol = httpPlaybackCommands.find(entry => entry.id === cliKind)?.protocol;
       if (!protocol) throw new RangeError('Unknown playback command');
