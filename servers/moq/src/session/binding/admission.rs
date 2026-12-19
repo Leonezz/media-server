@@ -37,11 +37,7 @@ pub(in crate::session) struct Admission {
 impl Admission {
     async fn evaluate(&self, auth: &AdmissionService) -> RequestResult<Grant> {
         let denied = |error: AuthError| {
-            let reason = match error {
-                AuthError::Unauthorized { .. } => reason!("auth.unauthorized"),
-                AuthError::Forbidden { .. } => reason!("auth.forbidden"),
-                AuthError::Unavailable => reason!("auth.unavailable"),
-            };
+            let reason = error.reason();
             Rejection::new(RequestErrorCode::Unauthorized, "unauthorized")
                 .caused_by(error, frame!("moq.authorize").with_reason(reason))
         };

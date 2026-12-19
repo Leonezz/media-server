@@ -316,7 +316,21 @@ impl fmt::Debug for AuthError {
         fmt::Display::fmt(self, f)
     }
 }
+impl yams_diagnostics::Diagnostic for AuthError {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
+        Some(self.reason())
+    }
+}
+
 impl AuthError {
+    pub fn reason(&self) -> yams_diagnostics::Reason {
+        match self {
+            Self::Unauthorized { .. } => yams_diagnostics::reason!("auth.unauthorized"),
+            Self::Forbidden { .. } => yams_diagnostics::reason!("auth.forbidden"),
+            Self::Unavailable => yams_diagnostics::reason!("auth.unavailable"),
+        }
+    }
+
     pub fn unauthorized(reason: impl Into<String>) -> Self {
         Self::Unauthorized {
             reason: reason.into(),

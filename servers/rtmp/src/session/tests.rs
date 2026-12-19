@@ -255,6 +255,11 @@ async fn grant_expiry_and_command_deadline_are_distinct_while_waiting_on_the_cen
         error,
         RtmpServerError::AuthDenied(server_utils::auth::AuthError::Forbidden { .. })
     ));
+    assert!(matches!(
+        yams_diagnostics::find_source::<server_utils::auth::AuthError>(&error),
+        Some(server_utils::auth::AuthError::Forbidden { .. })
+    ));
+    assert_eq!(error.reason().code(), "auth.forbidden");
 }
 
 #[tokio::test]

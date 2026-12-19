@@ -44,7 +44,7 @@ pub enum RtmpServerError {
     Publish(#[from] stream_center::events::PublishError),
     #[error("invalid stream param: {0}")]
     InvalidStreamParam(#[from] server_utils::params::ParamError),
-    #[error(transparent)]
+    #[error("RTMP authorization failed")]
     AuthDenied(#[from] server_utils::auth::AuthError),
 }
 
@@ -80,8 +80,8 @@ impl RtmpServerError {
             Self::FlvAdapterError(_) => reason!("rtmp.flv_adapter"),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),
-            Self::InvalidStreamParam(_) => reason!("rtmp.invalid_parameter"),
-            Self::AuthDenied(_) => reason!("rtmp.authorization"),
+            Self::InvalidStreamParam(e) => e.diagnostic_or("rtmp.invalid_parameter"),
+            Self::AuthDenied(e) => e.reason(),
         }
     }
 }

@@ -990,6 +990,29 @@ async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
     );
 }
 
+#[test]
+fn request_rejections_preserve_the_source_and_hide_credential_data() {
+    use server_utils::{auth::AuthError, params::ParamError};
+    use yams_diagnostics::find_source;
+
+    for (error, code) in [
+        (AuthError::unauthorized("PRIVATE"), "auth.unauthorized"),
+        (AuthError::forbidden("PRIVATE"), "auth.forbidden"),
+        (AuthError::Unavailable, "auth.unavailable"),
+    ] {
+        let wrapped = RtspServerError::from(error.clone());
+        assert_eq!(find_source::<AuthError>(&wrapped), Some(&error));
+        assert_eq!(wrapped.reason().code(), code);
+        assert!(!format!("{wrapped:?} {wrapped}").contains("PRIVATE"));
+    }
+    let error = RtspServerError::from(ParamError::Duplicate("layer"));
+    assert_eq!(
+        find_source::<ParamError>(&error),
+        Some(&ParamError::Duplicate("layer"))
+    );
+    assert_eq!(error.reason().code(), "request.duplicate_parameter");
+}
+
 #[tokio::test]
 async fn expired_describe_during_play_returns_forbidden_and_releases_setup() {
     let center = spawn_stream_center();
