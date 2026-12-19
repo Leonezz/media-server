@@ -27,6 +27,7 @@ use gpui_kit::component::{
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
+use rust_i18n::t;
 use wire_codec::{FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
 
 use crate::{
@@ -227,7 +228,7 @@ impl BitstreamView {
                 .child(
                     div()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(format!("问题 · {count}")),
+                        .child(t!("bitstream_issue_count", count = count).into_owned()),
                 )
                 .when_some(tab.selection.selected_issue, |el, id| {
                     el.child(format!("{} / {count}", id.0 + 1))
@@ -236,9 +237,9 @@ impl BitstreamView {
                     el.children([false, true].map(|forward| {
                         let svc = self.services.clone();
                         let (icon, label) = if forward {
-                            (IconName::ChevronDown, "下一处问题")
+                            (IconName::ChevronDown, t!("bitstream_next_issue"))
                         } else {
-                            (IconName::ChevronUp, "上一处问题")
+                            (IconName::ChevronUp, t!("bitstream_prev_issue"))
                         };
                         icon_button(("problem-step", usize::from(forward)), icon, label).on_click(
                             move |_, w, cx| {
@@ -252,7 +253,7 @@ impl BitstreamView {
                 div()
                     .flex_none()
                     .text_color(colors::text_secondary())
-                    .child("层次"),
+                    .child(t!("bitstream_layers")),
             );
             if tab.syntax_scope.path_only {
                 let mut scope = tab.syntax_scope;
@@ -261,8 +262,8 @@ impl BitstreamView {
                 bar = bar.child(
                     tool("exit-path-view")
                         .icon(IconName::ArrowLeft)
-                        .label("返回完整树")
-                        .tooltip("恢复之前的层次筛选")
+                        .label(t!("bitstream_restore_tree"))
+                        .tooltip(t!("bitstream_restore_layers"))
                         .on_click(move |_, w, cx| {
                             back.dispatch(AppCommand::SetSyntaxScope(scope), Some(w), cx)
                         }),
@@ -286,10 +287,14 @@ impl BitstreamView {
                     analyzer_core::FrameKind::Audio => Some((
                         analyzer_app::AnalysisView::Audio,
                         IconName::AudioLines,
-                        "听音频",
+                        t!("bitstream_audio"),
                     )),
                     analyzer_core::FrameKind::VideoKey | analyzer_core::FrameKind::VideoDelta => {
-                        Some((analyzer_app::AnalysisView::Video, IconName::Film, "看画面"))
+                        Some((
+                            analyzer_app::AnalysisView::Video,
+                            IconName::Film,
+                            t!("bitstream_video"),
+                        ))
                     }
                     _ => None,
                 };
@@ -299,7 +304,7 @@ impl BitstreamView {
                         tool("inspect-media")
                             .icon(icon)
                             .label(label)
-                            .tooltip(format!("查看记录 #{} 的解码结果", frame.0))
+                            .tooltip(t!("bitstream_decode", record = frame.0).into_owned())
                             .on_click(move |_, w, cx| {
                                 jump.dispatch(
                                     AppCommand::OpenInView {
@@ -321,11 +326,14 @@ impl BitstreamView {
                         div()
                             .flex_none()
                             .text_color(colors::text_secondary())
-                            .child(format!(
-                                "记录 #{} · {} B",
-                                frame.0,
-                                tab.session.frame_byte_len(frame)
-                            )),
+                            .child(
+                                t!(
+                                    "bitstream_record",
+                                    record = frame.0,
+                                    bytes = tab.session.frame_byte_len(frame)
+                                )
+                                .into_owned(),
+                            ),
                     )
                 })
             })
@@ -338,9 +346,9 @@ impl BitstreamView {
                         IconName::CircleAlert
                     })
                     .label(if problems {
-                        "返回语法与 Hex".into()
+                        t!("bitstream_return").into()
                     } else {
-                        format!("问题 {count}")
+                        t!("bitstream_issues", count = count).into_owned()
                     })
                     .on_click(move |_, w, cx| {
                         svc.dispatch(AppCommand::SetInspectorTab(target), Some(w), cx)
@@ -418,10 +426,7 @@ impl BitstreamView {
                 .p_4()
                 .text_xs()
                 .text_color(colors::text_muted())
-                .child(
-                    inspect_error
-                        .unwrap_or_else(|| "当前选择没有可供查看的语法或字节。".to_owned()),
-                )
+                .child(inspect_error.unwrap_or_else(|| t!("bitstream_empty").into_owned()))
                 .into_any_element(),
         };
 

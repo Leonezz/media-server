@@ -1,8 +1,11 @@
 //! Per-channel time and frequency measurements for one decoded access unit.
+use std::borrow::Cow;
+
 use super::spectrum::{frequency_axis, peak_frequency, spectrum_control, spectrum_trace};
 use super::waveform::{pcm_level, waveform};
 use super::*;
 use analyzer_decode::{AudioAnalysis, ChannelAnalysis};
+use rust_i18n::t;
 pub(super) fn dbfs(value: f32) -> String {
     if !value.is_finite() || value < 0. {
         return "—".to_owned();
@@ -74,13 +77,17 @@ fn render_channels(
         None => {
             return panel
                 .child(toolbar)
-                .child("正在解码音频…")
+                .child(t!("audio_decoding"))
                 .into_any_element();
         }
         Some(Err(reason)) => {
             return panel
                 .child(toolbar)
-                .child(div().text_color(colors::warning()).child("PCM 不可用"))
+                .child(
+                    div()
+                        .text_color(colors::warning())
+                        .child(t!("audio_no_pcm")),
+                )
                 .child(reason.to_string())
                 .into_any_element();
         }
@@ -99,19 +106,14 @@ fn render_channels(
             .child(toolbar)
             .py_2()
             .text_color(colors::warning())
-            .child("PCM 不可用，解码器返回的样本为空或无效")
+            .child(t!("audio_invalid_pcm"))
             .into_any_element();
     }
 
     let duration_ms = analysis.samples_per_channel as f64 * 1000. / analysis.sample_rate as f64;
     let focus = tab.audio_focus;
     let show_spectrum = !comparing && focus.plot == AudioPlot::Spectrum;
-    let panel = panel.child(toolbar.child(format!(
-        "{} Hz · {} 声道 · 每声道 {} 样本 · {duration_ms:.2} ms",
-        analysis.sample_rate,
-        analysis.channels.len(),
-        analysis.samples_per_channel,
-    )));
+    let panel = panel.child(toolbar.child(t!("audio_details", duration = duration_ms : {:.2}, rate = analysis.sample_rate, channels = analysis.channels.len(), samples = analysis.samples_per_channel).into_owned()));
     if show_spectrum
         && analysis.channels.iter().any(|ch| {
             let spectrum = &ch.spectrum;
@@ -126,7 +128,7 @@ fn render_channels(
                     .any(|m| !m.is_finite() || *m < 0.)
         })
     {
-        return panel.child("当前帧没有有效频谱").into_any_element();
+        return panel.child(t!("audio_no_spectrum")).into_any_element();
     }
 
     let spectrum = &analysis.channels[0].spectrum;
@@ -145,12 +147,9 @@ fn render_channels(
         panel.child(spectrum_control(services, spectrum, bin, fixed.is_some()))
     } else if interactive {
         let caption = sample.map_or_else(
-            || "点击波形查看采样值".to_owned(),
+            || t!("audio_click").into_owned(),
             |i| {
-                format!(
-                    "样本 {i} · +{:.6} ms",
-                    i as f64 * 1000. / f64::from(analysis.sample_rate)
-                )
+                t!("audio_sample", sample = i, offset = i as f64 * 1000. / f64::from(analysis.sample_rate) : {:.6}).into_owned()
             },
         );
         panel.child(super::controls::probe_controls(
@@ -159,7 +158,7 @@ fn render_channels(
             sample,
             n,
             caption,
-            format!("0–{} · 有符号 PCM", n - 1),
+            t!("audio_sample_range", max_sample = n - 1).into_owned(),
         ))
     } else {
         panel
@@ -206,10 +205,10 @@ struct ChannelPlot<'a> {
 
 pub(super) fn channel_name(count: usize, i: usize) -> String {
     match (count, i) {
-        (1, _) => "单声道".to_owned(),
-        (2, 0) => "左 L".to_owned(),
-        (2, 1) => "右 R".to_owned(),
-        _ => format!("声道 {}", i + 1),
+        (1, _) => t!("audio_mono").into_owned(),
+        (2, 0) => t!("audio_left").into_owned(),
+        (2, 1) => t!("audio_right").into_owned(),
+        _ => t!("audio_channel_n", channel = i + 1).into_owned(),
     }
 }
 
@@ -223,7 +222,7 @@ impl ChannelPlot<'_> {
             FrameProbe::Frequency(_) => axis
                 .child(div().w(rems(SCALE_WIDTH)).flex_none().child("dBFS"))
                 .child(frequency_axis(self.analysis.sample_rate as f32 * 0.5))
-                .child(caption.child("Hann 窗")),
+                .child(caption.child(t!("audio_hann"))),
             FrameProbe::Time(_) => axis
                 .child(
                     div()
@@ -234,7 +233,7 @@ impl ChannelPlot<'_> {
                         .child("0 ms")
                         .child(format!("{duration_ms:.2} ms")),
                 )
-                .child(caption.child("满幅 ±1")),
+                .child(caption.child(t!("audio_scale"))),
         }
     }
 
@@ -289,10 +288,17 @@ impl ChannelPlot<'_> {
                 let reading = amplitude
                     .as_ref()
                     .zip(sample)
-                    .map(|(level, n)| format!(" · 样本 {n} · PCM {level}"))
+                    .map(|(level, n)| t!("audio_reading", sample = n, value = level).into_owned())
                     .unwrap_or_default();
-                let text = format!("{label}{reading} · 峰值 {peak} dBFS · RMS {rms} dBFS");
-                let level = |label: &'static str, db: String| {
+                let text = t!(
+                    "audio_level",
+                    channel = label,
+                    state = reading,
+                    peak = peak,
+                    rms = rms
+                )
+                .into_owned();
+                let level = |label: Cow<'static, str>, db: String| {
                     div()
                         .flex()
                         .items_center()
@@ -315,21 +321,29 @@ impl ChannelPlot<'_> {
                 .child(
                     meter(text)
                         .child(header.when_some(amplitude, |el, v| el.child(value(v))))
-                        .child(level("峰值", peak))
-                        .child(level("RMS", rms)),
+                        .child(level(t!("audio_peak"), peak))
+                        .child(level("RMS".into(), rms)),
                 )
             }
             FrameProbe::Frequency(bin) => {
                 let peak = peak_frequency(&ch.spectrum);
-                let frequency =
-                    peak.map_or_else(|| "无明显峰值".to_owned(), |hz| format!("{hz:.1} Hz"));
+                let frequency = peak.map_or_else(
+                    || t!("audio_no_peak").into_owned(),
+                    |hz| format!("{hz:.1} Hz"),
+                );
                 let amplitude = bin.map(|n| format!("{} dBFS", dbfs(ch.spectrum.magnitudes[n])));
                 let reading = amplitude
                     .as_ref()
                     .zip(bin)
-                    .map(|(level, n)| format!(" · 频点 {n} · {level}"))
+                    .map(|(level, n)| t!("audio_bin_reading", bin = n, level = level).into_owned())
                     .unwrap_or_default();
-                let text = format!("{label}{reading} · 主频估计 · {frequency}");
+                let text = t!(
+                    "audio_peak_reading",
+                    channel = label,
+                    state = reading,
+                    level = frequency
+                )
+                .into_owned();
                 row.child(
                     div()
                         .w(rems(SCALE_WIDTH))
@@ -353,7 +367,7 @@ impl ChannelPlot<'_> {
                 .child(
                     meter(text)
                         .child(header.when_some(amplitude, |el, v| el.child(value(v))))
-                        .child("主频估计")
+                        .child(t!("audio_estimated"))
                         .child(
                             div()
                                 .font_family(mono.clone())

@@ -1,4 +1,5 @@
 use super::*;
+use rust_i18n::t;
 
 impl BitstreamView {
     pub(super) fn render_problems_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -12,7 +13,7 @@ impl BitstreamView {
                 .justify_center()
                 .text_sm()
                 .text_color(colors::text_secondary())
-                .child("当前来源未发现问题")
+                .child(t!("bitstream_no_issues"))
                 .into_any_element();
         }
         let selected = tab.selection.selected_issue;
@@ -47,11 +48,14 @@ impl BitstreamView {
                         };
                         let location = match (issue.frame_id, issue.packet_id) {
                             (Some(frame), Some(packet)) => {
-                                format!("帧 #{} · 包 #{}", frame.0, packet.0)
+                                t!("bitstream_frame_packet", frame = frame.0, packet = packet.0)
+                                    .into_owned()
                             }
-                            (Some(frame), None) => format!("帧 #{}", frame.0),
-                            (None, Some(packet)) => format!("包 #{}", packet.0),
-                            (None, None) => "来源".to_owned(),
+                            (Some(frame), None) => t!("status_frame", frame = frame.0).into_owned(),
+                            (None, Some(packet)) => {
+                                t!("status_packet", packet = packet.0).into_owned()
+                            }
+                            (None, None) => t!("stage_source").into_owned(),
                         };
                         let (title, detail) = crate::widgets::evidence::describe(&session, issue);
                         let tooltip = format!("{} · {title}\n{detail}", issue.code);
@@ -110,7 +114,7 @@ impl BitstreamView {
                                                 div()
                                                     .truncate()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child(title.to_owned()),
+                                                    .child(title.into_owned()),
                                             )
                                             .child(
                                                 div()

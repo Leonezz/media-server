@@ -2,6 +2,7 @@
 //! the foreground request may publish a retry, paired with its own error.
 //! Every active job protects its inputs even before a tab exists.
 use super::*;
+use rust_i18n::t;
 
 impl WorkspaceEngine {
     pub(super) fn clear_status(&mut self) {
@@ -75,7 +76,10 @@ impl WorkspaceEngine {
         }
         if self.latest_open == Some(id) {
             self.latest_open = None;
-            self.set_status("Indexing cancelled", false);
+            self.set_status(
+                Notice::new(|locale| t!("index_cancelled", locale = locale)),
+                false,
+            );
             // A partial tab offers its own Reopen file action.
             if preview.is_none() {
                 self.retry_paths = paths;
@@ -143,7 +147,7 @@ impl WorkspaceEngine {
         &mut self,
         id: TaskId,
         sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,
-        errors: Vec<String>,
+        errors: Vec<Notice>,
         effects: &mut Vec<AppEffect>,
     ) {
         let Some((preview, mut paths)) = self.take_open(id) else {
@@ -184,7 +188,14 @@ impl WorkspaceEngine {
             if errors.is_empty() {
                 self.clear_status();
             } else {
-                self.set_status(errors.join(" | "), true);
+                let failures = Notice::new(|language| {
+                    errors
+                        .iter()
+                        .map(|error| error.text(language))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                });
+                self.set_status(failures, true);
                 self.retry_paths = paths;
             }
         }
@@ -216,7 +227,7 @@ mod tests {
         AppEvent::FilesOpened {
             task_id,
             sessions: vec![],
-            errors: vec![format!("Could not open {name}")],
+            errors: vec![Notice::new(|_| format!("Could not open {name}"))],
         }
     }
 

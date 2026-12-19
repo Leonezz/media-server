@@ -11,6 +11,7 @@ use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, Styled, div,
     prelude::FluentBuilder, px,
 };
+use rust_i18n::t;
 use wire_codec::SyntaxValue;
 
 use crate::{
@@ -103,7 +104,7 @@ pub(crate) fn render_syntax_highlights(services: &AppServices, cx: &App) -> Opti
     }
 
     let sec = SummarySection {
-        title: format!("语法字段摘要 · {}", view.label),
+        title: t!("present_summary", summary = view.label).into_owned(),
         rows,
     };
     Some(render_summary_section(&sec).into_any_element())
@@ -156,15 +157,15 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
                 let diag_id = issue.id;
                 let svc = services.clone();
                 let badge = match issue.severity {
-                    DiagnosticSeverity::Error => StatusBadge::new("错误").danger(),
-                    DiagnosticSeverity::Warning => StatusBadge::new("警告").warn(),
-                    DiagnosticSeverity::Info => StatusBadge::new("提示").config(),
+                    DiagnosticSeverity::Error => StatusBadge::new(t!("filter_bar_errors")).danger(),
+                    DiagnosticSeverity::Warning => StatusBadge::new(t!("present_warning")).warn(),
+                    DiagnosticSeverity::Info => StatusBadge::new(t!("present_info")).config(),
                 };
                 let (title, detail) = crate::widgets::evidence::describe(&tab.session, &issue);
-                let title = title.to_owned();
+                let title = title.into_owned();
                 data::action_row(
                     ("stage-diag", diag_id.0 as usize),
-                    format!("查看{title} · {detail}"),
+                    t!("present_details", name = title, details = detail).into_owned(),
                 )
                 .py(px(2.))
                 .px_0()

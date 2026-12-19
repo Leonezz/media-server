@@ -1,9 +1,12 @@
 //! Bounded read model for the source overview. Rendering a source visits its
 //! tracks and the visible issues, never all frame records or syntax trees.
+use std::borrow::Cow;
+
 use analyzer_core::{
     DiagnosticIssue, EntityAnchor, FrameId, FrameKind, HttpDirection, InputFormat, MediaTrack,
     SessionOrigin, SessionSummary, TrackKind,
 };
+use rust_i18n::t;
 
 use crate::{AnalysisView, AppCommand, ListViewTab, SessionState, TransportView};
 
@@ -254,7 +257,7 @@ impl SessionState {
     fn overview_lists(&self) -> Vec<OverviewList> {
         let session = &self.session;
         let mut rows = Vec::with_capacity(3);
-        let mut row = |list, caption, label: Option<&str>| {
+        let mut row = |list, caption, label: Option<Cow<'static, str>>| {
             rows.push(OverviewList {
                 list,
                 caption,
@@ -267,58 +270,46 @@ impl SessionState {
         if self.can_browse(ListViewTab::Packets) {
             row(
                 ListViewTab::Packets,
-                format!(
-                    "{}   ·   {} {}",
-                    session.format.short_label(),
-                    session.packets.len(),
-                    if session.packets.len() == 1 {
-                        "packet"
-                    } else {
-                        "packets"
-                    }
-                ),
-                Some("Browse packets"),
+                t!(
+                    "overview_packet_summary",
+                    format = session.format.short_label(),
+                    count = session.packets.len()
+                )
+                .into_owned(),
+                Some(t!("overview_browser_packets")),
             );
         }
         let count = session.transport.len();
         if self.transport_view == TransportView::NotCaptured {
             row(
                 ListViewTab::Transport,
-                "HTTP transport   ·   Not captured (media only)".to_owned(),
+                t!("overview_transport_absent").into(),
                 None,
             );
         } else if self.can_browse(ListViewTab::Transport) {
-            let hidden = self.transport_view == TransportView::MediaOnly;
             let title = if session.origin == SessionOrigin::ReconstructedFlv {
-                "HTTP transport"
+                t!("overview_http_transport")
             } else {
-                "Transport"
+                t!("layer_transport")
             };
-            let noun = if count == 1 { "record" } else { "records" };
-            let state = if hidden { "hidden" } else { "captured" };
-            row(
-                ListViewTab::Transport,
-                format!("{title}   ·   {count} {noun} {state}"),
-                Some(if hidden {
-                    "Restore & browse"
-                } else {
-                    "Browse transport"
-                }),
-            );
+            let (caption, action) = if self.transport_view == TransportView::MediaOnly {
+                (
+                    t!("overview_hidden", source = title, count = count).into_owned(),
+                    t!("overview_restore_browse"),
+                )
+            } else {
+                (
+                    t!("overview_captured", source = title, count = count).into_owned(),
+                    t!("overview_browse_transport"),
+                )
+            };
+            row(ListViewTab::Transport, caption, Some(action));
         }
         if self.can_browse(ListViewTab::Signaling) {
             row(
                 ListViewTab::Signaling,
-                format!(
-                    "Signaling   ·   {} control {}",
-                    session.signaling.len(),
-                    if session.signaling.len() == 1 {
-                        "message"
-                    } else {
-                        "messages"
-                    }
-                ),
-                Some("Browse signaling"),
+                t!("overview_signal_summary", count = session.signaling.len()).into_owned(),
+                Some(t!("overview_browse_signaling")),
             );
         }
         rows
@@ -360,7 +351,7 @@ impl SessionState {
             return actions;
         };
         actions.push(EvidenceAction {
-            label: "Inspect bytes".into(),
+            label: t!("evidence_fields").into(),
             command: AppCommand::TraceFrame { frame, http: false },
         });
         if self.transport_view == TransportView::Full
@@ -371,7 +362,7 @@ impl SessionState {
                 .is_empty()
         {
             actions.push(EvidenceAction {
-                label: "Trace HTTP".into(),
+                label: t!("evidence_http").into(),
                 command: AppCommand::TraceFrame { frame, http: true },
             });
         }
@@ -380,7 +371,12 @@ impl SessionState {
                 .frame_diagnostics(frame)
                 .any(|d| d.code == "DTS_ROLLBACK");
             actions.push(EvidenceAction {
-                label: if rollback { "DTS rollback" } else { "Timing" }.into(),
+                label: if rollback {
+                    t!("guide_dts_regression")
+                } else {
+                    t!("action_timing")
+                }
+                .into(),
                 command: if rollback
                     && matches!(self.session.format, InputFormat::Flv | InputFormat::Mp4)
                 {
@@ -397,7 +393,7 @@ impl SessionState {
             && let Some(key) = session.next_clean_keyframe(frame)
         {
             actions.push(EvidenceAction {
-                label: format!("Next key #{}", key.0),
+                label: t!("evidence_keyframe", frame = key.0).into_owned(),
                 command: AppCommand::OpenInView {
                     view: AnalysisView::Video,
                     anchor: EntityAnchor::Frame(key),
@@ -480,7 +476,7 @@ mod tests {
         assert_eq!(lists.len(), 2);
         assert_eq!(lists[0].list, ListViewTab::Packets);
         assert_eq!(lists[1].list, ListViewTab::Transport);
-        assert!(lists[1].caption.contains("hidden"));
+        assert!(lists[1].caption.contains("Hidden records"));
         let browse = lists[1].action.take().unwrap().command;
         engine.reduce(browse.clone());
         let tab = engine.active_tab();

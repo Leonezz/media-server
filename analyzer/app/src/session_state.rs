@@ -96,7 +96,7 @@ pub struct SessionState {
     pub filter: FilterState,
     pub live: LiveState,
     pub transport_view: TransportView,
-    pub export_status: Option<(String, bool)>,
+    pub export_status: Option<(crate::messages::Notice, bool)>,
 
     pub expanded_frame: Option<FrameId>,
     pub expanded_packet: Option<PacketId>,
@@ -255,6 +255,12 @@ impl SessionState {
         state.refresh_inspect_view();
         let effects = state.request_selected_decode();
         (state, effects)
+    }
+
+    /// Rebuild localized presentation for the existing anchor. In particular a
+    /// language change must not move the selection or invalidate pending decode.
+    pub fn refresh_stage_data(&mut self) {
+        self.stage_data = project_stage_data(&self.session, self.selection.stage_anchor());
     }
 
     /// A single generation covers the selected medium. Switching away invalidates

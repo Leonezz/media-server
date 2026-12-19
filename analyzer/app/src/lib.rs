@@ -1,3 +1,9 @@
+rust_i18n::i18n!("resources", fallback = "en");
+
+// Track changes to the files read by the procedural macro in incremental builds.
+const _: &str = include_str!("../resources/en.json");
+const _: &str = include_str!("../resources/zh-CN.json");
+
 pub mod projection;
 pub use projection::*;
 pub mod command;

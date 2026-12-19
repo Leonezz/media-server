@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::{ReferenceSlot, TimelineItemCategory};
 use analyzer_core::{
     EntityAnchor, FrameId, InspectTarget, LayerRole, PacketId, SubUnitId, TrackKind,
 };
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use wire_codec::NodeId;
 
@@ -47,13 +49,17 @@ impl AnalysisView {
         Self::Audio,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
+        self.label_in(&rust_i18n::locale())
+    }
+
+    pub fn label_in(self, language: &str) -> Cow<'static, str> {
         match self {
-            Self::Overview => "Overview",
-            Self::Timing => "Timing",
-            Self::Bitstream => "Bitstream",
-            Self::Video => "Video",
-            Self::Audio => "Audio",
+            Self::Overview => t!("action_overview", locale = language),
+            Self::Timing => t!("action_timing", locale = language),
+            Self::Bitstream => t!("workspace_bitstream", locale = language),
+            Self::Video => t!("action_video", locale = language),
+            Self::Audio => t!("action_audio", locale = language),
         }
     }
 
@@ -163,12 +169,12 @@ pub enum TimelineCurveOverlay {
 }
 
 impl TimelineCurveOverlay {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::None => "Curve: Off",
-            Self::BitrateKbps => "Curve: Bitrate",
-            Self::DeltaPtsMs => "Curve: ΔPTS",
-            Self::CtsMs => "Curve: CTS",
+            Self::None => t!("curve_off"),
+            Self::BitrateKbps => t!("curve_rate"),
+            Self::DeltaPtsMs => t!("curve_pts"),
+            Self::CtsMs => t!("curve_cts"),
         }
     }
 

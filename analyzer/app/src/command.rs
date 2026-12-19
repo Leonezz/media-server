@@ -225,7 +225,7 @@ pub enum AppEvent {
     FilesOpened {
         task_id: TaskId,
         sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,
-        errors: Vec<String>,
+        errors: Vec<crate::messages::Notice>,
     },
     LiveSessionStarted {
         task_id: TaskId,
@@ -243,11 +243,11 @@ pub enum AppEvent {
     },
     LiveCaptureError {
         task_id: TaskId,
-        message: String,
+        message: crate::messages::Notice,
     },
     ExportFinished {
         task_id: TaskId,
-        message: String,
+        message: crate::messages::Notice,
         is_error: bool,
     },
 }

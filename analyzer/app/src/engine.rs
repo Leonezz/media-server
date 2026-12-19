@@ -1,10 +1,12 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use analyzer_core::{AnalysisSession, EntityAnchor};
+use rust_i18n::t;
 
 use crate::{
     TransportView, ViewTarget,
     command::{AppCommand, AppEffect, AppEvent},
+    messages::Notice,
     session_state::{PreparedSession, SessionState},
     types::{
         FilterPreset, OverlayState, ScrollRequest, ScrollTarget, SessionId, SyncLink, SyncMode,
@@ -43,7 +45,7 @@ pub struct WorkspaceEngine {
     pub live_bar_open: bool,
     pub editing_input: bool,
     pub overlay: OverlayState,
-    pub status_message: Option<(String, bool)>,
+    pub status_message: Option<(Notice, bool)>,
     pub filter_sync_rev: u64,
     pub scroll_seq: u64,
     next_session_id: u64,
@@ -176,7 +178,7 @@ impl WorkspaceEngine {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+    pub fn set_status(&mut self, msg: impl Into<Notice>, is_error: bool) {
         self.retry_paths.clear();
         self.status_message = Some((msg.into(), is_error));
     }
@@ -343,7 +345,10 @@ impl WorkspaceEngine {
             } => {
                 let trimmed = url.trim().to_owned();
                 if trimmed.is_empty() {
-                    self.set_status("Enter a live stream URL first", true);
+                    self.set_status(
+                        Notice::new(|locale| t!("prompt_url", locale = locale)),
+                        true,
+                    );
                 } else {
                     let sid = self.alloc_session_id();
                     self.clear_status();

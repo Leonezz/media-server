@@ -14,6 +14,7 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
 };
+use rust_i18n::t;
 
 use super::{
     live_bar::LiveBar,
@@ -34,7 +35,7 @@ pub struct AnalyzerWindow {
     focus: FocusHandle,
     layout: Entity<LayoutPreferences>,
     workspace: Option<Entity<AnalyzerWorkbench>>,
-    _observe: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Focusable for AnalyzerWindow {
@@ -99,6 +100,18 @@ impl AnalyzerWindow {
             }
             cx.notify();
         });
+        let language = cx.observe_global_in::<crate::platform::language::LanguageSettings>(
+            window,
+            |this, _, cx| {
+                this.services.engine.update(cx, |store, cx| {
+                    for tab in &mut store.engine.tabs {
+                        tab.refresh_stage_data();
+                    }
+                    cx.notify();
+                });
+                cx.notify();
+            },
+        );
         engine.update(cx, |store, cx| {
             store.start_background_tasks(cx);
             if !paths.is_empty() {
@@ -112,7 +125,7 @@ impl AnalyzerWindow {
             focus: cx.focus_handle(),
             layout: cx.new(LayoutPreferences::new),
             workspace: None,
-            _observe: observe,
+            _subscriptions: [observe, language],
         }
     }
 }
@@ -121,13 +134,14 @@ fn dispatch(engine: &Entity<EngineStore>, cmd: AppCommand, window: &mut Window, 
     engine.update(cx, |store, cx| store.dispatch(cmd, Some(window), cx));
 }
 
-fn action(engine: &Entity<EngineStore>, name: &'static str, cmd: AppCommand) -> Button {
+fn action(
+    engine: &Entity<EngineStore>,
+    id: impl Into<gpui::ElementId>,
+    name: impl Into<gpui::SharedString>,
+    cmd: AppCommand,
+) -> Button {
     let store = engine.clone();
-    let index = match &cmd {
-        AppCommand::CancelOpen(task) => task.0 as usize,
-        _ => 0,
-    };
-    crate::components::action((name, index))
+    crate::components::action(id)
         .outline()
         .label(name)
         .on_click(move |_, w, cx| dispatch(&store, cmd.clone(), w, cx))
@@ -135,19 +149,21 @@ fn action(engine: &Entity<EngineStore>, name: &'static str, cmd: AppCommand) -> 
 
 fn stage(phase: IndexPhase) -> String {
     match phase {
-        IndexPhase::Opening => "正在打开来源…".to_owned(),
-        IndexPhase::Reading { offset, bytes } => format!("读取 · {} / {} B", offset, bytes),
+        IndexPhase::Opening => t!("open_progress").into_owned(),
+        IndexPhase::Reading { offset, bytes } => {
+            t!("open_reading", offset = offset, total = bytes).into_owned()
+        }
         IndexPhase::Resources { bytes, packets } => {
-            format!("读取清单与分片 · {bytes} B · {packets} 个 Box")
+            t!("open_manifest", bytes = bytes, boxes = packets).into_owned()
         }
         IndexPhase::Packets { processed, count } => {
-            format!("重组数据包 · {processed} / {count}")
+            t!("open_packets", done = processed, total = count).into_owned()
         }
         IndexPhase::Linking { processed, count } => {
-            format!("索引记录 · {processed} / {count}")
+            t!("open_indexing", done = processed, total = count).into_owned()
         }
-        IndexPhase::Diagnostics => "正在检查码流…".to_owned(),
-        IndexPhase::Preparing => "正在准备时间轴与记录…".to_owned(),
+        IndexPhase::Diagnostics => t!("open_inspecting").into_owned(),
+        IndexPhase::Preparing => t!("open_preparing").into_owned(),
     }
 }
 
@@ -173,7 +189,7 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
         .get(p.file)
         .and_then(|path| path.file_name())
         .map_or_else(
-            || "内置示例".into(),
+            || t!("open_demo").into(),
             |name| name.to_string_lossy().into_owned(),
         );
     let count = paths.len();
@@ -229,8 +245,8 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
                 let count = tab.session.frames.len();
                 let bytes = crate::components::bytes(tab.session.source.len());
                 let label = match count.checked_sub(1) {
-                    Some(last) => format!("已可查看 #0–#{last} · {bytes}"),
-                    None => format!("已读取 {bytes}，等待完整记录"),
+                    Some(last) => t!("open_ready", last = last, position = bytes).into_owned(),
+                    None => t!("open_waiting", bytes = bytes).into_owned(),
                 };
                 el.child(
                     readout(("open-coverage", task.0 as usize), label.clone())
@@ -239,7 +255,15 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
                 )
             })
             .child(div().flex_1())
-            .child(action(engine, "取消", AppCommand::CancelOpen(task)).xsmall()),
+            .child(
+                action(
+                    engine,
+                    ("cancel-open", task.0 as usize),
+                    t!("export_cancel"),
+                    AppCommand::CancelOpen(task),
+                )
+                .xsmall(),
+            ),
     )
 }
 
@@ -269,14 +293,25 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().text_color(colors::warning()).child(format!(
-                    "部分索引 · 当前可用 {} / {} B · 只能导出已索引的部分",
-                    tab.session.source.len(),
-                    info.total_bytes
-                )))
+                .child(
+                    div().text_color(colors::warning()).child(
+                        t!(
+                            "open_partial",
+                            bytes = tab.session.source.len(),
+                            total = info.total_bytes
+                        )
+                        .into_owned(),
+                    ),
+                )
                 .when_some(tab.source_path.clone(), |el, path| {
                     el.child(
-                        action(engine, "重新打开文件", AppCommand::OpenPaths(vec![path])).xsmall(),
+                        action(
+                            engine,
+                            "reopen-source",
+                            t!("open_reopen"),
+                            AppCommand::OpenPaths(vec![path]),
+                        )
+                        .xsmall(),
                     )
                 }),
         );
@@ -287,25 +322,25 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
         let time = super::locate::clock(target.pts_ms);
         let (label, ready) = match tab.resolve_time(target) {
             TimeMatch::Nearest(id) => (
-                format!(
-                    "{time} 已可定位 · 轨道 {} · 最近的记录 #{}",
-                    target.track.0, id.0
-                ),
+                t!(
+                    "open_target_ready",
+                    time = time,
+                    track = target.track.0,
+                    record = id.0
+                )
+                .into_owned(),
                 true,
             ),
             TimeMatch::Gap => (
-                format!("已索引到 {time} · 轨道 {} 此处有音频缺口", target.track.0),
+                t!("open_target_gap", time = time, track = target.track.0).into_owned(),
                 true,
             ),
             TimeMatch::Indexing => (
-                format!(
-                    "正在等待 {time} · 轨道 {} · 完成后保留当前位置",
-                    target.track.0
-                ),
+                t!("open_target_waiting", time = time, track = target.track.0).into_owned(),
                 false,
             ),
             _ => (
-                format!("{time} 不在轨道 {} 的已索引范围内", target.track.0),
+                t!("open_target_outside", time = time, track = target.track.0).into_owned(),
                 false,
             ),
         };
@@ -328,16 +363,22 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                     el.child(
                         action(
                             engine,
-                            "跳到目标时间",
+                            "jump-to-time",
+                            t!("open_jump"),
                             AppCommand::Locate(Location::Time(target)),
                         )
                         .xsmall(),
                     )
                 })
                 .child(
-                    action(engine, "清除目标", AppCommand::DismissTimeRequest)
-                        .ghost()
-                        .xsmall(),
+                    action(
+                        engine,
+                        "clear-request",
+                        t!("open_clear"),
+                        AppCommand::DismissTimeRequest,
+                    )
+                    .ghost()
+                    .xsmall(),
                 ),
         );
     }
@@ -354,19 +395,25 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                 .flex()
                 .items_center()
                 .gap_2()
-                .child("部分文件未能打开")
+                .child(t!("open_some_failed"))
                 .child(
                     action(
                         engine,
-                        "重试未打开的文件",
+                        "retry-files",
+                        t!("open_retry_files"),
                         AppCommand::OpenPaths(store.engine.retry_paths().to_vec()),
                     )
                     .xsmall(),
                 )
                 .child(
-                    action(engine, "关闭", AppCommand::ClearStatus)
-                        .ghost()
-                        .xsmall(),
+                    action(
+                        engine,
+                        "dismiss-status",
+                        t!("open_close"),
+                        AppCommand::ClearStatus,
+                    )
+                    .ghost()
+                    .xsmall(),
                 ),
         );
     }
@@ -409,7 +456,7 @@ impl AnalyzerWindow {
     fn source_actions(&self, live: bool, cx: &Context<Self>) -> gpui::Div {
         let engine = &self.services.engine;
         let paths = engine.read(cx).engine.retry_paths();
-        let hint = "拖入媒体、抓包文件或本地点播清单（.m3u8 / .mpd）。独立 fMP4 分片可与初始化文件一起打开。";
+        let hint = t!("open_drop");
         let buttons = div()
             .flex()
             .flex_wrap()
@@ -418,23 +465,29 @@ impl AnalyzerWindow {
             .when(!paths.is_empty(), |row| {
                 row.child(action(
                     engine,
-                    "重试",
+                    "retry-open",
+                    t!("open_retry"),
                     AppCommand::OpenPaths(paths.to_vec()),
                 ))
             })
             .child(
-                action(engine, "打开文件…", AppCommand::RequestOpenFileDialog)
-                    .icon(IconName::FolderOpen)
-                    .tooltip("打开一份或多份媒体、抓包文件 · ⌘O")
-                    .primary(),
+                action(
+                    engine,
+                    "open-files",
+                    t!("open_files"),
+                    AppCommand::RequestOpenFileDialog,
+                )
+                .icon(IconName::FolderOpen)
+                .tooltip(t!("open_files_hint"))
+                .primary(),
             )
             .when(!live, |row| {
                 row.child(
                     crate::components::action("start-live")
                         .outline()
                         .icon(IconName::Radio)
-                        .label("连接直播…")
-                        .tooltip("连接 HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP 或 MoQ · ⌘L")
+                        .label(t!("open_connect"))
+                        .tooltip(t!("open_connect_hint"))
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_live(w, cx))),
                 )
             });
@@ -445,7 +498,7 @@ impl AnalyzerWindow {
             .flex_col()
             .gap_3()
             .child(
-                readout("drop-source", hint)
+                readout("drop-source", hint.clone())
                     .text_sm()
                     .text_color(colors::text_secondary())
                     .child(hint),
@@ -461,13 +514,13 @@ impl AnalyzerWindow {
         let failed = message.is_some_and(|m| m.1);
         let live = store.engine.live_bar_open;
         let heading = if opening {
-            "正在打开媒体"
+            t!("open_opening")
         } else if store.engine.live_start_pending() {
-            "正在连接直播…"
+            t!("open_connecting")
         } else if failed {
-            "无法打开来源"
+            t!("open_source_failed")
         } else {
-            "选择分析来源"
+            t!("open_choose")
         };
         let start = self.services.engine.clone();
         let drop_target = self.services.engine.clone();
@@ -523,9 +576,18 @@ impl AnalyzerWindow {
                             .border_1()
                             .border_color(colors::border())
                             .bg(colors::bg_panel())
-                            .child(crate::components::brand(true))
                             .child(
-                                readout("source-heading", heading)
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(crate::components::brand(true))
+                                    .child(super::language_picker(cx)),
+                            )
+                            .child(
+                                readout("source-heading", heading.clone())
                                     .text_size(crate::design::metrics().title)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(heading),
@@ -537,6 +599,7 @@ impl AnalyzerWindow {
                                     .filter_map(|id| loading(&self.services.engine, *id, cx)),
                             )
                             .when_some(message, |el, (text, error)| {
+                                let text = text.current().to_owned();
                                 el.child(
                                     readout("source-message", text.clone())
                                         .text_sm()
@@ -545,7 +608,7 @@ impl AnalyzerWindow {
                                         } else {
                                             colors::text_secondary()
                                         })
-                                        .child(text.clone()),
+                                        .child(text),
                                 )
                             })
                             .when(live, |el| el.child(self.live_bar.clone()))
@@ -562,8 +625,8 @@ impl AnalyzerWindow {
 }
 
 fn example_row(engine: &Entity<EngineStore>) -> gpui::Div {
-    let title = "HTTP-FLV 示例";
-    let description = "从一次时间戳回退和一处 NAL 截断开始。打开书本图标，查看当前选择的解释。";
+    let title = t!("open_http_demo");
+    let description = t!("open_demo_hint");
     div()
         .mt_1()
         .pt_4()
@@ -587,7 +650,15 @@ fn example_row(engine: &Entity<EngineStore>) -> gpui::Div {
                         .child(description),
                 ),
         )
-        .child(action(engine, "打开示例", AppCommand::OpenExample).icon(IconName::BookOpen))
+        .child(
+            action(
+                engine,
+                "open-example",
+                t!("open_open_demo"),
+                AppCommand::OpenExample,
+            )
+            .icon(IconName::BookOpen),
+        )
 }
 
 #[cfg(test)]

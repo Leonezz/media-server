@@ -5,6 +5,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder,
 };
 use gpui_kit::component::theme::ActiveTheme as _;
+use rust_i18n::t;
 
 use crate::{
     components::slots::{StageShell, StageSlotContribution},
@@ -48,9 +49,9 @@ impl StagePresenter for MessageStagePresenter {
                 sections,
             } => {
                 let label = match kind {
-                    MetadataKind::Packet => "包",
-                    MetadataKind::Container => "容器元数据",
-                    MetadataKind::Codec => "编码元数据",
+                    MetadataKind::Packet => t!("present_packet"),
+                    MetadataKind::Container => t!("stage_container_metadata"),
+                    MetadataKind::Codec => t!("present_metadata"),
                 };
                 (label, protocol, headline, sections, None, None)
             }
@@ -62,7 +63,7 @@ impl StagePresenter for MessageStagePresenter {
                 sections,
                 preview,
             } => (
-                *direction,
+                direction.clone(),
                 protocol,
                 headline,
                 sections,
@@ -105,7 +106,7 @@ impl StagePresenter for MessageStagePresenter {
                     .tree
                     .nodes
                     .first()
-                    .map(|node| ("检查 HTTP 字段", node.id));
+                    .map(|node| (t!("present_http"), node.id));
             }
             if view.target != InspectTarget::FlvTag {
                 return None;
@@ -115,7 +116,7 @@ impl StagePresenter for MessageStagePresenter {
                 .iter()
                 .skip_while(|node| node.name() != "script_data")
                 .find(|node| node.name() == "marker")
-                .map(|node| ("展开 AMF0", node.id))
+                .map(|node| (t!("present_amf"), node.id))
         });
 
         let mut body = div()
@@ -138,7 +139,7 @@ impl StagePresenter for MessageStagePresenter {
             let inspect = action("inspect-message")
                 .outline()
                 .label(label)
-                .tooltip("在码流中展开字段和对应字节")
+                .tooltip(t!("present_syntax"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         AppCommand::SetAnalysisView(AnalysisView::Bitstream),
@@ -160,8 +161,8 @@ impl StagePresenter for MessageStagePresenter {
                 let svc = ctx.services.clone();
                 let expand = action("show-transport-packets")
                     .outline()
-                    .label(format!("展开关联的 {count} 个 FLV 包"))
-                    .tooltip("在码流树内展开分块数据，计数包含跨块包的片段。")
+                    .label(t!("present_linked", count = count).into_owned())
+                    .tooltip(t!("present_chunk_hint"))
                     .on_click(move |_, w, cx| {
                         svc.dispatch(
                             AppCommand::SetAnalysisView(AnalysisView::Bitstream),

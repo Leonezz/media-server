@@ -7,6 +7,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{Disableable as _, ElementExt as _, Icon, Sizable as _, button::Button};
+use rust_i18n::t;
 
 use super::{action, brand, divider, icon_button, keycap, tool};
 use crate::design::{
@@ -14,16 +15,6 @@ use crate::design::{
     layout::{Docking, Workspace},
     metrics,
 };
-
-pub fn view_name(view: AnalysisView) -> &'static str {
-    match view {
-        AnalysisView::Overview => "概览",
-        AnalysisView::Timing => "时序",
-        AnalysisView::Bitstream => "码流",
-        AnalysisView::Video => "视频",
-        AnalysisView::Audio => "音频",
-    }
-}
 
 pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) -> Button {
     let title = title.into();
@@ -35,8 +26,8 @@ pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) 
         } else {
             IconName::File
         })
-        .accessibility_label(format!("来源 · {title}"))
-        .tooltip(format!("{title} · 切换来源、打开文件或连接直播"))
+        .accessibility_label(t!("workspace_source", source = title).into_owned())
+        .tooltip(t!("workspace_switch", source = title).into_owned())
         .child(
             div()
                 .truncate()
@@ -52,7 +43,7 @@ pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) 
 }
 
 pub fn command_button(layout: Workspace) -> Button {
-    let label = "命令与定位 · ⌘K";
+    let label = t!("workspace_command_key");
     if layout.docking != Docking::Both {
         return icon_button("cmd-palette-btn", IconName::Search, label);
     }
@@ -62,7 +53,7 @@ pub fn command_button(layout: Workspace) -> Button {
         .bg(colors::bg_panel())
         .icon(IconName::Search)
         .text_color(colors::text_muted())
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .tooltip(label)
         .child(
             div()
@@ -70,7 +61,7 @@ pub fn command_button(layout: Workspace) -> Button {
                 .flex_1()
                 .ml_1()
                 .truncate()
-                .child("命令与定位"),
+                .child(t!("workspace_commands")),
         )
         .child(keycap("⌘ K"))
 }
@@ -133,17 +124,17 @@ pub fn view_tabs(
     select: impl Fn(AnalysisView, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let entries = AnalysisView::ALL.into_iter().enumerate().map(|(i, view)| {
-        let label = view_name(view);
+        let label = view.label();
         let enabled = available(view);
         let (icon, summary) = match view {
-            AnalysisView::Overview => (IconName::LayoutDashboard, "来源、轨道与问题"),
-            AnalysisView::Timing => (IconName::ChartNoAxesGantt, "比较轨道的时间戳和顺序"),
-            AnalysisView::Bitstream => (IconName::Binary, "逐层展开语法和原始字节"),
-            AnalysisView::Video => (IconName::Film, "画面、引用关系与像素"),
-            AnalysisView::Audio => (IconName::AudioLines, "采样、频谱与试听"),
+            AnalysisView::Overview => (IconName::LayoutDashboard, t!("workspace_overview")),
+            AnalysisView::Timing => (IconName::ChartNoAxesGantt, t!("workspace_timing")),
+            AnalysisView::Bitstream => (IconName::Binary, t!("workspace_syntax")),
+            AnalysisView::Video => (IconName::Film, t!("workspace_video")),
+            AnalysisView::Audio => (IconName::AudioLines, t!("workspace_audio")),
         };
         let hint = if !enabled {
-            format!("当前来源没有可分析的{label}帧")
+            t!("workspace_unavailable", view = label).into_owned()
         } else if keys {
             format!("{label} · {summary}  {}", i + 1)
         } else {
@@ -172,7 +163,7 @@ pub fn view_tabs(
                     .px(px(if layout.compact { 5. } else { 10. }))
                     .toggled(chosen)
                     .disabled(!enabled)
-                    .accessibility_label(label)
+                    .accessibility_label(label.clone())
                     .tooltip(hint)
                     .when(enabled, |b| b.text_color(color))
                     .when(layout.docking == Docking::Both, |b| {

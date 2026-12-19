@@ -1,93 +1,97 @@
-//! Display strings for the localized Analyzer UI. Errors and logs use English.
-use std::sync::LazyLock;
+//! Status messages can outlive the operation that produced them. Snapshot
+//! user-facing text for each bundled locale before dropping the source error.
+use std::borrow::Cow;
 
-use serde::Deserialize;
+mod errors;
+pub use errors::analyzer_error;
 
-pub static TEXT: LazyLock<Messages<'static>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../resources/zh-CN.json"))
-        .expect("invalid bundled Analyzer messages")
-});
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    texts: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+}
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Messages<'a> {
-    pub metadata_only: &'a str,
-    pub update_network: &'a str,
-    pub update_request: &'a str,
-    pub update_metadata: &'a str,
-    pub update_untrusted: &'a str,
-    pub update_manual: &'a str,
-    pub update_package: &'a str,
-    pub update_file: &'a str,
-    pub profile_duration_parse: &'a str,
-    pub profile_duration_range: &'a str,
-    pub profile_spawn: &'a str,
-    pub profile_panic: &'a str,
-    pub profile_directory: &'a str,
-    pub profile_create: &'a str,
-    pub profile_encode: &'a str,
-    pub profile_flush: &'a str,
-    pub profile_publish: &'a str,
-    pub profile_failed: &'a str,
-    pub preview_empty: &'a str,
-    pub preview_missing: &'a str,
-    pub preview_invalid: &'a str,
-    pub preview_range: &'a str,
-    pub preview_reversed: &'a str,
-    pub first_record: &'a str,
-    pub last_record: &'a str,
-    pub capture_init: &'a str,
-    pub capture_fragment: &'a str,
-    pub capture_status: &'a str,
-    pub capture_timeout: &'a str,
-    pub capture_refused: &'a str,
-    pub capture_auth: &'a str,
-    pub capture_tls: &'a str,
-    pub capture_host: &'a str,
-    pub capture_limit: &'a str,
-    pub capture_failed: &'a str,
-    pub keyframe_queued: &'a str,
-    pub keyframe_full: &'a str,
-    pub keyframe_stopped: &'a str,
-    pub open_failed: &'a str,
-    pub open_closed: &'a str,
-    pub export_failed: &'a str,
-    pub export_cancelled: &'a str,
-    pub save_failed: &'a str,
-    pub save_closed: &'a str,
-    pub file_number: &'a str,
-    pub mp4_pair_failed: &'a str,
-    pub example_file: &'a str,
-    pub stopping: &'a str,
-    pub replaying: &'a str,
-    pub no_input: &'a str,
-    pub audio_range: &'a str,
-    pub audio_pcm: &'a str,
-    pub audio_spawn: &'a str,
-    pub audio_closed: &'a str,
-    pub audio_open: &'a str,
-    pub audio_output: &'a str,
-    pub audio_fallback: &'a str,
+impl Notice {
+    pub fn new<S: Into<Cow<'static, str>>>(render: impl Fn(&str) -> S) -> Self {
+        let texts = rust_i18n::available_locales!()
+            .into_iter()
+            .map(|locale| {
+                let text = render(&locale).into();
+                (locale, text)
+            })
+            .collect();
+        Self { texts }
+    }
+
+    pub fn text(&self, language: &str) -> &str {
+        let (_, text) = self
+            .texts
+            .iter()
+            .find(|(locale, _)| locale == language)
+            .unwrap_or_else(|| {
+                self.texts
+                    .iter()
+                    .find(|(locale, _)| locale == "en")
+                    .expect("bundled English messages")
+            });
+        text
+    }
+
+    pub fn current(&self) -> &str {
+        self.text(&rust_i18n::locale())
+    }
+}
+
+impl From<&'static str> for Notice {
+    fn from(value: &'static str) -> Self {
+        Self::new(|_| value)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TEXT;
+    use std::collections::BTreeMap;
+
+    use rust_i18n::t;
 
     #[test]
-    fn bundled_messages_keep_their_substitutions() {
-        for (template, fields) in [
-            (TEXT.preview_range, &["{field}", "{max}"][..]),
-            (TEXT.preview_missing, &["{field}"]),
-            (TEXT.preview_invalid, &["{field}"]),
-            (TEXT.file_number, &["{number}"]),
-            (TEXT.capture_status, &["{status}"]),
-            (TEXT.update_request, &["{status}"]),
-            (TEXT.audio_fallback, &["{message}"]),
-        ] {
-            for field in fields {
-                assert_eq!(template.matches(field).count(), 1);
-            }
+    fn both_catalogs_are_complete_and_use_the_same_named_arguments() {
+        let en: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../resources/en.json")).unwrap();
+        let zh: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../resources/zh-CN.json")).unwrap();
+        assert!(en.keys().eq(zh.keys()));
+        fn parameters(text: &str) -> Vec<&str> {
+            let mut names: Vec<_> = text
+                .split("%{")
+                .skip(1)
+                .map(|tail| tail.split_once('}').unwrap().0)
+                .collect();
+            names.sort_unstable();
+            names
+        }
+        for (key, english) in &en {
+            let chinese = &zh[key];
+            assert!(
+                !english.trim().is_empty() && !chinese.trim().is_empty(),
+                "{key}"
+            );
+            assert_eq!(parameters(english), parameters(chinese), "{key}");
+            assert_eq!(t!(key.as_str(), locale = "en"), english.as_str(), "{key}");
+            assert_eq!(
+                t!(key.as_str(), locale = "zh-CN"),
+                chinese.as_str(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_formats_and_english_fallback() {
+        assert_eq!(t!("action_overview", locale = "de"), "Overview");
+        assert_eq!(t!("action_overview", locale = "zh-CN"), "概览");
+        for locale in ["en", "zh-CN"] {
+            let text = t!("guide_chunk_size_help", locale = locale, hex = 2017_u32 : {:X}, bytes = 2017_u32);
+            assert!(text.contains("0x7E1") && text.contains("2017 B"));
         }
     }
 }

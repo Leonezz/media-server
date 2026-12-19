@@ -1,5 +1,7 @@
 //! First inspection: source and poster on the left, actionable evidence
 //! and tracks on the right. All samples come from the active immutable index.
+use std::borrow::Cow;
+
 use crate::{
     components::{
         StatusBadge, action, bytes,
@@ -22,13 +24,14 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative,
 };
 use gpui_kit::component::{Icon, Sizable as _};
+use rust_i18n::t;
 
-fn track_type(track: &MediaTrack) -> (IconName, &'static str, String) {
+fn track_type(track: &MediaTrack) -> (IconName, Cow<'static, str>, String) {
     let (icon, name) = match track.kind {
-        TrackKind::Video => (IconName::Film, "视频"),
-        TrackKind::Audio => (IconName::AudioLines, "音频"),
-        TrackKind::Script => (IconName::FileCode, "脚本与元数据"),
-        TrackKind::Signaling => (IconName::Radio, "信令"),
+        TrackKind::Video => (IconName::Film, t!("action_video")),
+        TrackKind::Audio => (IconName::AudioLines, t!("action_audio")),
+        TrackKind::Script => (IconName::FileCode, t!("overview_metadata")),
+        TrackKind::Signaling => (IconName::Radio, t!("present_signaling")),
     };
     let mut details = vec![track.codec.short_name().to_owned()];
     if let (Some(width), Some(height)) = (track.width, track.height) {
@@ -38,7 +41,7 @@ fn track_type(track: &MediaTrack) -> (IconName, &'static str, String) {
         details.push(format!("{rate} Hz"));
     }
     if let Some(channels) = track.channels {
-        details.push(format!("{channels} 声道"));
+        details.push(t!("overview_channels", count = channels).into_owned());
     }
     (icon, name, details.join("   ·   "))
 }
@@ -56,9 +59,11 @@ fn open_frame(services: &AppServices, frame: FrameId, w: &mut Window, cx: &mut A
 
 fn poster_caption(selected: Option<FrameId>, frame: FrameId) -> String {
     match selected {
-        Some(id) if id != frame => format!("当前 #{} 受损 · 预览关键帧 #{}", id.0, frame.0),
-        Some(_) => format!("当前画面  ·  #{}", frame.0),
-        None => format!("关键帧  ·  #{}", frame.0),
+        Some(id) if id != frame => {
+            t!("overview_damaged", frame = id.0, keyframe = frame.0).into_owned()
+        }
+        Some(_) => t!("overview_current", frame = frame.0).into_owned(),
+        None => t!("overview_keyframe", frame = frame.0).into_owned(),
     }
 }
 
@@ -78,14 +83,14 @@ fn poster(
                 IconName::FileCode
             },
             if audio {
-                "音频来源"
+                t!("overview_audio")
             } else {
-                "当前来源没有可预览的画面"
+                t!("overview_no_preview")
             },
             if audio {
-                "选择音频轨道查看波形和频谱。"
+                t!("overview_audio_hint")
             } else {
-                "选择记录查看原始字段和字节。"
+                t!("overview_record_hint")
             },
         )
         .w_full()
@@ -96,9 +101,9 @@ fn poster(
     let unavailable =
         matches!(entry, Some(None)) || tab.session.frame(frame).is_some_and(|f| f.is_corrupted);
     let placeholder = if unavailable {
-        "此帧无法解码 · 查看详情"
+        t!("overview_decode_failed")
     } else {
-        "正在读取画面…"
+        t!("overview_loading")
     };
     let title = poster_caption(images.selected, frame);
     let target = services.clone();
@@ -113,7 +118,9 @@ fn poster(
         .child(
             gpui::base::Button::new("overview-poster")
                 .tab_stop(true)
-                .accessibility_label(format!("{title} · 查看画面 #{}", frame.0))
+                .accessibility_label(
+                    t!("overview_view", label = title, frame = frame.0).into_owned(),
+                )
                 .size_full()
                 .cursor_pointer()
                 .child(picture(entry.flatten(), placeholder).when(!compact, |el| {
@@ -132,15 +139,15 @@ fn poster(
 fn source_name(tab: &SessionState, model: &OverviewProjection<'_>) -> Div {
     use analyzer_app::OverviewSource;
     let origin = match model.source {
-        OverviewSource::Indexing => "索引中 · 部分数据",
-        OverviewSource::Partial => "部分索引",
-        OverviewSource::Frozen => "直播 · 快照冻结",
-        OverviewSource::Following => "直播 · 跟随",
-        OverviewSource::Pinned => "直播 · 固定位置",
-        OverviewSource::Captured => "采集流",
-        OverviewSource::Reconstructed => "重组 FLV",
-        OverviewSource::Elementary => "裸码流",
-        OverviewSource::Recording => "本地文件",
+        OverviewSource::Indexing => t!("overview_indexing"),
+        OverviewSource::Partial => t!("overview_partial"),
+        OverviewSource::Frozen => t!("overview_frozen"),
+        OverviewSource::Following => t!("overview_following"),
+        OverviewSource::Pinned => t!("overview_held"),
+        OverviewSource::Captured => t!("overview_capture"),
+        OverviewSource::Reconstructed => t!("overview_reassembled"),
+        OverviewSource::Elementary => t!("overview_elementary"),
+        OverviewSource::Recording => t!("stage_local_file"),
     };
     div()
         .min_w_0()
@@ -167,30 +174,32 @@ fn source_name(tab: &SessionState, model: &OverviewProjection<'_>) -> Div {
             div()
                 .text_size(metrics().small)
                 .text_color(colors::text_secondary())
-                .child(origin.to_owned()),
+                .child(origin),
         )
 }
 
 fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div {
     let summary = model.summary;
     let (clock, span) = match model.clock {
-        OverviewClock::DecodeMillis(ms) => ("DTS 跨度", duration(ms)),
+        OverviewClock::DecodeMillis(ms) => (t!("overview_dts_span"), duration(ms)),
         OverviewClock::MediaDuration {
             millis,
             presentations,
         } => {
             let mut span = duration(millis);
             if presentations > 1 {
-                span.push_str(&format!(" · {presentations} 段"));
+                span.push_str(&t!("overview_presentations", count = presentations));
             }
-            ("媒体时长", span)
+            (t!("overview_duration"), span)
         }
         OverviewClock::PresentationMicros(us) if us % 1000 == 0 => {
-            ("PTS 跨度", duration(us / 1000))
+            (t!("overview_pts_span"), duration(us / 1000))
         }
-        OverviewClock::PresentationMicros(us) => ("PTS 跨度", analyzer_app::format_micros(us)),
-        OverviewClock::TrackLocal => ("时间基准", "各轨道独立".into()),
-        OverviewClock::Unavailable => ("媒体时钟", "未提供".into()),
+        OverviewClock::PresentationMicros(us) => {
+            (t!("overview_pts_span"), analyzer_app::format_micros(us))
+        }
+        OverviewClock::TrackLocal => (t!("stage_time_base"), t!("overview_independent").into()),
+        OverviewClock::Unavailable => (t!("overview_clock"), t!("overview_unknown").into()),
     };
     let svc = services.clone();
     div()
@@ -207,10 +216,16 @@ fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div
                 .border_color(colors::border())
                 .pt_2()
                 .child(fact(clock, span))
-                .child(fact("已索引大小", bytes(summary.total_bytes)))
-                .child(fact("帧记录", summary.frame_count.to_string()))
-                .child(fact("关键帧", summary.keyframe_count.to_string()))
-                .child(fact("数据包", summary.packet_count.to_string())),
+                .child(fact(t!("overview_indexed"), bytes(summary.total_bytes)))
+                .child(fact(t!("overview_frames"), summary.frame_count.to_string()))
+                .child(fact(
+                    t!("filter_bar_keyframes"),
+                    summary.keyframe_count.to_string(),
+                ))
+                .child(fact(
+                    t!("interleave_packets"),
+                    summary.packet_count.to_string(),
+                )),
         )
         .child(
             div()
@@ -223,7 +238,7 @@ fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div
                     action("overview-timing")
                         .outline()
                         .icon(IconName::ChartGantt)
-                        .label("检查时序")
+                        .label(t!("overview_timing"))
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
                                 AppCommand::SetAnalysisView(AnalysisView::Timing),
@@ -237,7 +252,7 @@ fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div
                     action("overview-stream")
                         .outline()
                         .icon(IconName::Binary)
-                        .label("查看码流")
+                        .label(t!("overview_bitstream"))
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
                                 AppCommand::SetAnalysisView(AnalysisView::Bitstream),
@@ -308,16 +323,23 @@ fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoEleme
         TrackKind::Audio => colors::audio(),
         _ => colors::text_secondary(),
     };
-    let count = format!("{} 条记录", item.records);
+    let count = t!("overview_records", count = item.records).into_owned();
     let command = item.open.clone();
     let target = services.clone();
     action_row(
         ("overview-track", track.id.0 as usize),
-        format!("{name}轨道 {} · {details} · {count}", track.id.0),
+        t!(
+            "overview_track_details",
+            kind = name,
+            codec = details,
+            details = count,
+            track = track.id.0
+        )
+        .into_owned(),
     )
     .child(symbol(icon, color))
     .child(label_pair(
-        format!("{name}  ·  轨道 {}", track.id.0),
+        t!("overview_track", kind = name, track = track.id.0).into_owned(),
         details,
     ))
     .child(
@@ -340,14 +362,14 @@ fn tracks(services: &AppServices, tab: &SessionState, model: &OverviewProjection
         .flex_none()
         .flex()
         .flex_col()
-        .child(section("轨道与封装"))
+        .child(section(t!("overview_tracks")))
         .children(model.tracks.iter().map(|t| track_row(services, t)))
         .when(model.tracks.is_empty(), |el| {
             el.child(
                 div()
                     .py_3()
                     .text_color(colors::text_secondary())
-                    .child("还没有已识别的媒体轨道。"),
+                    .child(t!("overview_empty")),
             )
         })
         .child(
@@ -361,30 +383,41 @@ fn tracks(services: &AppServices, tab: &SessionState, model: &OverviewProjection
                     let (icon, caption) = match g.list {
                         ListViewTab::Packets => (
                             IconName::Package,
-                            format!("数据包  {}", tab.session.packets.len()),
+                            t!("overview_packet_count", count = tab.session.packets.len())
+                                .into_owned(),
                         ),
                         ListViewTab::Signaling => (
                             IconName::Radio,
-                            format!("信令  {}", tab.session.signaling.len()),
+                            t!("overview_signal_count", count = tab.session.signaling.len())
+                                .into_owned(),
                         ),
                         ListViewTab::Transport => (
                             IconName::Network,
                             if tab.transport_view == TransportView::MediaOnly {
-                                format!("恢复传输层  {}", tab.session.transport.len())
+                                t!(
+                                    "overview_restore_transport",
+                                    count = tab.session.transport.len()
+                                )
+                                .into_owned()
                             } else {
-                                format!("传输记录  {}", tab.session.transport.len())
+                                t!(
+                                    "overview_transport_count",
+                                    count = tab.session.transport.len()
+                                )
+                                .into_owned()
                             },
                         ),
                         ListViewTab::MediaFrames => (
                             IconName::Film,
-                            format!("媒体记录  {}", tab.session.frames.len()),
+                            t!("overview_media_count", count = tab.session.frames.len())
+                                .into_owned(),
                         ),
                     };
                     match g.action.as_ref() {
                         None => div()
                             .text_size(metrics().small)
                             .text_color(colors::text_muted())
-                            .child("仅采集了媒体层，未保存传输字节")
+                            .child(t!("overview_stripped"))
                             .into_any_element(),
                         Some(next) => {
                             let command = next.command.clone();
@@ -417,8 +450,12 @@ fn problem_row(
     let position = issue
         .frame_id
         .map(|id| format!("#{}", id.0))
-        .or_else(|| issue.packet_id.map(|id| format!("包 #{}", id.0)))
-        .unwrap_or_else(|| "来源".to_owned());
+        .or_else(|| {
+            issue
+                .packet_id
+                .map(|id| t!("status_packet", packet = id.0).into_owned())
+        })
+        .unwrap_or_else(|| t!("stage_source").into_owned());
     let (title, detail) = crate::widgets::evidence::describe(&tab.session, issue);
     let command = match (issue.code.as_str(), issue.frame_id) {
         ("DTS_ROLLBACK", Some(frame)) if tab.session.format == analyzer_core::InputFormat::Flv => {
@@ -436,7 +473,7 @@ fn problem_row(
         format!("{position} · {title} · {detail}"),
     )
     .child(symbol(icon, ink))
-    .child(label_pair(title.to_owned(), detail))
+    .child(label_pair(title.into_owned(), detail))
     .child(StatusBadge::new(position).tint(ink))
     .child(
         Icon::new(IconName::ChevronRight)
@@ -464,11 +501,11 @@ fn summary(
         .border_color(colors::rule());
     if count == 0 {
         let state = if tab.session.frames.is_empty() && tab.session.packets.is_empty() {
-            "等待媒体记录"
+            t!("overview_waiting")
         } else if tab.coverage.is_some() {
-            "已索引范围内未发现问题"
+            t!("overview_no_issues_indexed")
         } else {
-            "未发现码流问题"
+            t!("overview_no_issues")
         };
         return block
             .child(
@@ -488,9 +525,9 @@ fn summary(
                             let svc = services.clone();
                             let image = services.previews.read(cx).image(tab, id, cx);
                             let placeholder = if image.is_some() {
-                                "不可用"
+                                t!("overview_unavailable")
                             } else {
-                                "读取中"
+                                t!("overview_reading")
                             };
                             let caption = tab
                                 .session
@@ -499,7 +536,10 @@ fn summary(
                                 .unwrap_or_default();
                             gpui::base::Button::new(("overview-key", id.0 as usize))
                                 .tab_stop(true)
-                                .accessibility_label(format!("查看关键帧 #{}  {caption}", id.0))
+                                .accessibility_label(
+                                    t!("overview_view_keyframe", label = caption, frame = id.0)
+                                        .into_owned(),
+                                )
                                 .flex_1()
                                 .min_w_0()
                                 .max_w(px(144.))
@@ -520,7 +560,9 @@ fn summary(
                                         .truncate()
                                         .text_size(metrics().small)
                                         .text_color(colors::text_secondary())
-                                        .child(format!("关键帧 #{}", id.0)),
+                                        .child(
+                                            t!("overview_keyframe_n", frame = id.0).into_owned(),
+                                        ),
                                 )
                                 .on_click(move |_, w, cx| open_frame(&svc, id, w, cx))
                         })),
@@ -534,14 +576,14 @@ fn summary(
             && model.issues.iter().all(|issue| issue.frame_id == Some(*id))
     });
     let label = same.map_or_else(
-        || format!("发现 {count} 个问题"),
-        |id| format!("记录 #{} 有 {count} 个问题", id.0),
+        || t!("overview_issue_count", count = count).into_owned(),
+        |id| t!("overview_record_issues", count = count, record = id.0).into_owned(),
     );
     block
         .child(
             section(label).child(
                 tool("overview-problems")
-                    .label("查看全部")
+                    .label(t!("overview_all"))
                     .icon(IconName::ArrowUpRight)
                     .text_color(colors::accent())
                     .on_click(move |_, w, cx| {
@@ -592,7 +634,7 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
                     .border_color(colors::rule())
                     .text_size(metrics().small)
                     .text_color(colors::text_secondary())
-                    .child("点击轨道检查当前时刻的画面或声音，点击关键帧可直接定位。"),
+                    .child(t!("overview_hint")),
             )
         });
     div()
@@ -611,7 +653,7 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
                     body.child(
                         div()
                             .flex_none()
-                            .child(section("来源信息"))
+                            .child(section(t!("overview_source")))
                             .child(source_details(services, &model)),
                     ),
                 )
@@ -653,10 +695,10 @@ mod tests {
     fn the_poster_always_identifies_its_actual_frame() {
         assert_eq!(
             poster_caption(Some(FrameId(9)), FrameId(3)),
-            "当前 #9 受损 · 预览关键帧 #3"
+            "Current #9 damaged · Previewing keyframe #3"
         );
-        assert!(poster_caption(Some(FrameId(7)), FrameId(7)).contains("当前画面"));
-        assert!(poster_caption(None, FrameId(3)).contains("关键帧"));
+        assert!(poster_caption(Some(FrameId(7)), FrameId(7)).contains("Current picture"));
+        assert!(poster_caption(None, FrameId(3)).contains("Keyframe"));
     }
 
     #[test]

@@ -636,9 +636,9 @@ fn recordings_keep_original_resource_offsets_sample_clocks_and_protect_all_files
             analyzer_app::project_stage_data(&session, EntityAnchor::Signaling(event.id)),
             analyzer_app::StageDataKind::Signaling {
                 direction: analyzer_app::SignalingDirection::LocalFile,
-                preview: Some(("清单原文", _)),
+                preview: Some((label, preview)),
                 ..
-            }
+            } if label == "Raw manifest" && preview == text
         ));
         assert_eq!(
             session.source.file_position(0),

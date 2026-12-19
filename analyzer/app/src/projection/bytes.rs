@@ -1,10 +1,12 @@
 //! A syntax tree always owns local coordinates. The inspector can independently
 //! scroll the whole media or HTTP stream without changing any syntax spans.
+use std::borrow::Cow;
 use std::{ops::Range, sync::Arc};
 
 use analyzer_core::{
     ByteBacking, ByteSource, EntityAnchor, HttpDirection, InspectView, TransportId,
 };
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 use crate::{AppEffect, SessionState, TransportView};
@@ -18,12 +20,12 @@ pub enum ByteDomain {
 }
 
 impl ByteDomain {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Media => "Media",
-            Self::Received => "HTTP Rx",
-            Self::Sent => "HTTP Tx",
-            Self::Local => "Local",
+            Self::Media => t!("bitstream_media"),
+            Self::Received => "HTTP Rx".into(),
+            Self::Sent => "HTTP Tx".into(),
+            Self::Local => t!("records_local"),
         }
     }
 
@@ -107,20 +109,20 @@ impl ByteProjection {
     /// A gap in a field never absorbs framing. Preserve even a one-byte split.
     pub fn describe_field(&self, field: Range<usize>) -> String {
         if field.is_empty() {
-            return "没有存储字节".into();
+            return t!("bytes_none").into();
         }
         let ranges = self.display_ranges(field.clone());
         if ranges.is_empty() {
-            return format!("无 {} 映射", self.domain.label());
+            return t!("bytes_no_mapping", target = self.domain.label()).into_owned();
         }
         let mapped: usize = ranges.iter().map(Range::len).sum();
         let mut label = if mapped < field.len() {
-            format!("已映射 {mapped}/{} B", field.len())
+            t!("bytes_mapped", mapped = mapped, total = field.len()).into_owned()
         } else {
             format!("{mapped} B")
         };
         if ranges.len() > 1 {
-            label += &format!(" · {} 段", ranges.len());
+            label += &t!("bytes_segments", count = ranges.len());
         }
         for part in ranges.iter().take(3) {
             label += &if part.len() == 1 {

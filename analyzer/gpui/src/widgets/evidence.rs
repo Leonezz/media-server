@@ -1,5 +1,7 @@
 //! Evidence links reuse the session's validated destinations. Each is a
 //! single history step even when the destination crosses multiple layers.
+use std::borrow::Cow;
+
 use crate::{
     components::{action, primary},
     design::{colors, metrics},
@@ -8,37 +10,41 @@ use crate::{
 use analyzer_app::{AnalysisView, AppCommand, SessionState};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{Div, ParentElement as _, Styled as _, assets::IconName, div, px};
+use rust_i18n::t;
 
 /// The diagnostics list and the summary share the same indexed evidence.
 /// Never derive sizes, frame IDs or timestamps from the parser's error text.
 pub fn describe<'a>(
     session: &analyzer_core::AnalysisSession,
     issue: &'a analyzer_core::DiagnosticIssue,
-) -> (&'a str, String) {
+) -> (Cow<'a, str>, String) {
     if issue.code == "CORRUPTED_FRAME"
         && let Some((declared, present)) = issue
             .frame_id
             .and_then(|id| session.truncated_nalu_size(id))
     {
         return (
-            "NAL 单元被截断",
-            format!(
-                "长度字段声明 {declared} B，实际仅有 {present} B，缺少 {} B。",
-                declared - present as u64
-            ),
+            t!("evidence_nal"),
+            t!(
+                "evidence_nal_help",
+                declared = declared,
+                available = present,
+                missing = declared - present as u64
+            )
+            .into_owned(),
         );
     }
     let title = match issue.code.as_str() {
-        "DTS_ROLLBACK" => "解码时间回退",
-        "PTS_DISCONTINUITY" => "呈现时间不连续",
-        "CORRUPTED_FRAME" => "帧数据损坏",
-        "LONG_GOP" => "关键帧间隔过长",
-        "MISSING_DECODER_CONFIG" => "缺少解码配置或独立解码起点",
-        "MISSING_REFERENCE" => "缺失参考画面",
-        "RTP_SEQ_GAP" => "RTP 序号不连续",
-        "RTP_OUT_OF_ORDER" => "RTP 包乱序",
-        "RTP_DUP_SEQ" => "RTP 重复包",
-        _ => issue.title.as_str(),
+        "DTS_ROLLBACK" => t!("evidence_dts"),
+        "PTS_DISCONTINUITY" => t!("evidence_pts"),
+        "CORRUPTED_FRAME" => t!("evidence_damaged"),
+        "LONG_GOP" => t!("evidence_interval"),
+        "MISSING_DECODER_CONFIG" => t!("evidence_no_config"),
+        "MISSING_REFERENCE" => t!("evidence_no_ref"),
+        "RTP_SEQ_GAP" => t!("evidence_sequence"),
+        "RTP_OUT_OF_ORDER" => t!("evidence_out_of_order"),
+        "RTP_DUP_SEQ" => t!("evidence_duplicate"),
+        _ => issue.title.as_str().into(),
     };
     if issue.code == "DTS_ROLLBACK"
         && let Some(frame) = issue.frame_id.and_then(|id| session.frame(id))
@@ -51,13 +57,14 @@ pub fn describe<'a>(
         use analyzer_app::format_micros as ms;
         return (
             title,
-            format!(
-                "同轨记录 #{} 为 {}，当前为 {}，回退 {}。",
-                prev.id.0,
-                ms(then),
-                ms(now),
-                ms(then.saturating_sub(now))
-            ),
+            t!(
+                "evidence_regression",
+                record = prev.id.0,
+                previous = ms(then),
+                current = ms(now),
+                delta = ms(then.saturating_sub(now))
+            )
+            .into_owned(),
         );
     }
     (title, issue.detail.clone())
@@ -75,12 +82,13 @@ pub fn frame_actions(services: &AppServices, tab: &SessionState, frame: FrameId)
                     index,
                 );
                 let (button, title) = match item.command {
-                    AppCommand::TraceFrame { http: false, .. } => {
-                        (primary(id).icon(IconName::Binary), "核对原始字段".into())
-                    }
+                    AppCommand::TraceFrame { http: false, .. } => (
+                        primary(id).icon(IconName::Binary),
+                        t!("evidence_fields").into(),
+                    ),
                     AppCommand::TraceFrame { http: true, .. } => (
                         action(id).outline().icon(IconName::Network),
-                        "核对 HTTP 来源".into(),
+                        t!("evidence_http").into(),
                     ),
                     AppCommand::TraceDecodeTime(_)
                     | AppCommand::OpenInView {
@@ -88,14 +96,14 @@ pub fn frame_actions(services: &AppServices, tab: &SessionState, frame: FrameId)
                         ..
                     } => (
                         action(id).outline().icon(IconName::ChartGantt),
-                        "核对时间顺序".into(),
+                        t!("evidence_order").into(),
                     ),
                     AppCommand::OpenInView {
                         view: AnalysisView::Video,
                         anchor: EntityAnchor::Frame(key),
                     } => (
                         action(id).outline().icon(IconName::SkipForward),
-                        format!("下一关键帧 #{}", key.0),
+                        t!("evidence_keyframe", frame = key.0).into_owned(),
                     ),
                     _ => (action(id).outline(), item.label),
                 };
@@ -129,13 +137,14 @@ pub fn frame_issue(services: &AppServices, tab: &SessionState, frame: FrameId) -
             .map(|f| format!("#{}", f.id.0))
             .collect::<Vec<_>>();
         let msg = if affected.is_empty() {
-            format!("#{} 是同轨道的下一个独立解码候选点。", next.0)
+            t!("evidence_keyframe_help", frame = next.0).into_owned()
         } else {
-            format!(
-                "{} 有错误传播风险。可从关键帧 #{} 检查恢复情况。",
-                affected.join("、"),
-                next.0
+            t!(
+                "evidence_propagation",
+                range = affected.join("、"),
+                frame = next.0
             )
+            .into_owned()
         };
         block = block.child(
             div()

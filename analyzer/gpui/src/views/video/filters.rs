@@ -1,5 +1,7 @@
 //! Compare two native filter observations and their signed difference.
 
+use std::borrow::Cow;
+
 use super::matrix::{Grid, component_picker, select, sign_key};
 use crate::{
     components::{choice, control_group, icon_button, tool},
@@ -13,6 +15,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, assets::IconName, div, px,
 };
 use gpui_kit::component::button::Button;
+use rust_i18n::t;
 
 fn move_to(
     services: &AppServices,
@@ -39,7 +42,7 @@ fn controls(
     let mut controls = row().child(component_picker(services, selection)).child(
         div()
             .text_color(colors::warning())
-            .child(format!("像素 ({x}, {y})")),
+            .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
     );
     let Some(report) = report else {
         return controls;
@@ -52,9 +55,9 @@ fn controls(
             let mut next = selection;
             next.filter_step = Some(step);
             let tip = match step {
-                FilterStep::Deblock => "去块滤波后减去滤波前",
-                FilterStep::Sao => "SAO 后减去去块滤波后",
-                FilterStep::Total => "SAO 后减去滤波前",
+                FilterStep::Deblock => t!("filter_view_deblocked"),
+                FilterStep::Sao => t!("filter_view_sao"),
+                FilterStep::Total => t!("filter_view_total"),
             };
             let svc = services.clone();
             let button = choice(("filter-step", step as usize), step == report.step)
@@ -64,15 +67,26 @@ fn controls(
         }
         controls = controls.child(stages);
     }
-    controls = controls.child(format!("变化 {}/{}", report.changed, side * side));
+    controls = controls.child(
+        t!(
+            "filter_view_changes",
+            changed = report.changed,
+            total = side * side
+        )
+        .into_owned(),
+    );
     if let Some([prev, next]) = report.adjacent_changes {
         controls = controls
             .child(move_to(
                 services,
                 selection,
                 Some(prev),
-                icon_button("prev-filter-change", IconName::ChevronLeft, "上一处变化")
-                    .tooltip("按行查看上一个有变化的采样点"),
+                icon_button(
+                    "prev-filter-change",
+                    IconName::ChevronLeft,
+                    t!("filter_view_prev"),
+                )
+                .tooltip(t!("filter_view_prev_hint")),
             ))
             .child(move_to(
                 services,
@@ -80,8 +94,8 @@ fn controls(
                 Some(next),
                 tool("next-filter-change")
                     .icon(IconName::ChevronRight)
-                    .label("下一处变化")
-                    .tooltip("按行查看下一个有变化的采样点"),
+                    .label(t!("filter_view_next"))
+                    .tooltip(t!("filter_view_next_hint")),
             ));
     }
     if report.locked != report.selected {
@@ -91,24 +105,30 @@ fn controls(
             None,
             tool("filter-lock")
                 .icon(IconName::LocateFixed)
-                .label("返回锁定点")
-                .tooltip("将三个矩阵的光标都移回锁定点"),
+                .label(t!("filter_view_return"))
+                .tooltip(t!("filter_view_return_hint")),
         ));
     }
 
-    controls
-        .child(div().flex_1())
-        .child(div().text_color(colors::text_secondary()).child(format!(
-            "{depth}-bit · {side}×{side} · 起点 ({}, {})",
-            report.area.x, report.area.y
-        )))
+    controls.child(div().flex_1()).child(
+        div().text_color(colors::text_secondary()).child(
+            t!(
+                "filter_view_matrix",
+                depth = depth,
+                size = side,
+                x = report.area.x,
+                y = report.area.y
+            )
+            .into_owned(),
+        ),
+    )
 }
 
 fn panel(
     services: &AppServices,
     selection: ReconstructionSelection,
     grid: Grid,
-    label: &'static str,
+    label: Cow<'static, str>,
     signed: bool,
     depth: u8,
     color: Hsla,
@@ -198,7 +218,7 @@ pub(super) fn render(
                     services,
                     selection,
                     grid,
-                    matrix.label,
+                    matrix.label.clone(),
                     matrix.signed,
                     depth,
                     color,
@@ -213,7 +233,7 @@ pub(super) fn render(
                         .child(
                             div()
                                 .text_color(colors::text_secondary())
-                                .child("点击或拖动查看同一位置"),
+                                .child(t!("filter_view_inspect")),
                         )
                         .child(div().text_color(colors::text_secondary()).child(sign_key())),
                 )

@@ -5,6 +5,7 @@ use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use rust_i18n::t;
 
 use crate::{
     components::slots::{StageShell, StageSlotContribution},
@@ -51,14 +52,16 @@ impl StagePresenter for ConfigStagePresenter {
                     .iter()
                     .map(|t| {
                         let kind_lbl = match t.kind {
-                            TrackKind::Video => "视频",
-                            TrackKind::Audio => "音频",
-                            TrackKind::Script => "脚本",
-                            TrackKind::Signaling => "信令",
+                            TrackKind::Video => t!("action_video"),
+                            TrackKind::Audio => t!("action_audio"),
+                            TrackKind::Script => t!("present_script"),
+                            TrackKind::Signaling => t!("present_signaling"),
                         };
                         let params = match (t.width, t.height, t.sample_rate, t.channels) {
                             (Some(w), Some(h), _, _) => format!("{w}×{h}"),
-                            (_, _, Some(sr), Some(ch)) => format!("{sr} Hz · {ch} 声道"),
+                            (_, _, Some(sr), Some(ch)) => {
+                                t!("present_audio", rate = sr, channels = ch).into_owned()
+                            }
                             (_, _, Some(sr), None) => format!("{sr} Hz"),
                             _ => t.label.clone(),
                         };
@@ -102,7 +105,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::text_secondary())
-                                .child("容器中的轨道"),
+                                .child(t!("present_tracks")),
                         )
                         .children(tracks_overview.into_iter().enumerate().map(
                             |(i, (tid, kind_lbl, codec, params))| {
@@ -128,7 +131,14 @@ impl StagePresenter for ConfigStagePresenter {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_primary())
-                                                    .child(format!("轨道 #{} · {codec}", tid.0)),
+                                                    .child(
+                                                        t!(
+                                                            "present_codec",
+                                                            codec = codec,
+                                                            track = tid.0
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -138,7 +148,7 @@ impl StagePresenter for ConfigStagePresenter {
                                     )
                                     .child(
                                         action(("hdr-track-cfg", i))
-                                            .label("查看配置")
+                                            .label(t!("present_config"))
                                             .outline()
                                             .on_click(move |_ev, window, cx| {
                                                 svc.dispatch(
@@ -170,7 +180,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::config())
-                                .child("配置单元"),
+                                .child(t!("present_unit")),
                         )
                         .child(div().flex().flex_wrap().gap_2().children(
                             sub_units.iter().enumerate().map(|(i, (su_id, label))| {
@@ -196,7 +206,7 @@ impl StagePresenter for ConfigStagePresenter {
         }
 
         StageShell::new(body)
-            .header_left(StatusBadge::new("配置记录").config())
+            .header_left(StatusBadge::new(t!("stage_config_record")).config())
             .header_left(
                 div()
                     .text_xs()
