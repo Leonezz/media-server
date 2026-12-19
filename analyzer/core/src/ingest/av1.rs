@@ -45,6 +45,9 @@ pub(super) fn ingest_av1_obu_observed(
             height: None,
             sample_rate: None,
             channels: None,
+            source_track_id: None,
+            init_packet: None,
+            container_info: None,
         }],
         ..Default::default()
     };

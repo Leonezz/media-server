@@ -33,6 +33,7 @@ use codec_common::{
 use codec_opus::packet::OpusPacketSummary;
 use httpflv_client::engine::FlvStreamDemuxConfig;
 use media_core::MediaFrame as StreamMediaFrame;
+use mp4_adapter::inventory::Mp4MoovTrackInventory;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::WireEncode;
 use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure};
@@ -480,7 +481,9 @@ impl LiveSessionAccumulator {
         let slot = match slot_kind {
             TrackKind::Video => &mut self.video_track_idx,
             TrackKind::Audio => &mut self.audio_track_idx,
-            TrackKind::Script | TrackKind::Signaling => &mut self.sig_track_idx,
+            TrackKind::Script | TrackKind::Signaling | TrackKind::Unknown => {
+                &mut self.sig_track_idx
+            }
         };
         if let Some(idx) = *slot
             && (slot_kind != TrackKind::Audio || self.draft.tracks[idx].codec == codec)
@@ -510,6 +513,9 @@ impl LiveSessionAccumulator {
             height: None,
             sample_rate: None,
             channels: None,
+            source_track_id: None,
+            init_packet: None,
+            container_info: None,
         });
         id
     }
@@ -572,8 +578,32 @@ impl LiveSessionAccumulator {
                     return;
                 }
                 if let TapTransportKind::IsobmffBox { box_type } = kind {
+                    // The local playlist tap supplies whole boxes, with manifests and
+                    // other renditions interspersed in this recording's byte source.
+                    let inventory = if box_type == *b"moov"
+                        && let SampleFailures::Recording(first) = &mut self.mp4_failures
+                    {
+                        match Mp4MoovTrackInventory::from_moov_box(
+                            self.draft.packets.len(),
+                            self.wire_buf.len() as u64,
+                            payload.clone(),
+                        ) {
+                            Ok(inventory) => Some(inventory),
+                            Err(error) => {
+                                first.get_or_insert_with(|| error.into());
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let range = self.wire_buf.append_shared(payload);
                     let packet = mp4::push_box(&mut self.draft, box_type, range, ts_us);
+                    if let Some(inventory) = inventory {
+                        // Register before waking any frame waiting on this init.
+                        self.mp4
+                            .register_inventory(&mut self.draft, packet, &inventory);
+                    }
                     self.record_packet(id, packet);
                     return;
                 }
@@ -1583,6 +1613,8 @@ impl LiveSessionAccumulator {
             ));
         }
         let source = self.wire_buf.snapshot(&self.name).with_file_ranges(files)?;
+        self.mp4
+            .finalize_recording(&mut self.draft, &source, observer)?;
         for event in self.draft.signaling.iter_mut() {
             event.direction = "FILE".to_owned();
             if let Some((name, _)) = source.relative_file_position(event.byte_range.start) {
@@ -1653,15 +1685,11 @@ mod tests {
         let fail = |acc: &mut LiveSessionAccumulator| {
             let now = Instant::now();
             let init = TapUnitId(1);
-            acc.push_tap_event(
-                now,
-                TapEvent::TransportUnit {
-                    id: init,
-                    direction: TapDir::Rx,
-                    kind: TapTransportKind::IsobmffBox { box_type: *b"moov" },
-                    payload: Bytes::from_static(b"\0\0\0\x08moov"),
-                },
-            );
+            // Inject an indexed packet directly to isolate bad sample spans from
+            // the independent validation of playlist initialization boxes.
+            let range = acc.wire_buf.append(b"\0\0\0\x08moov");
+            let packet = mp4::push_box(&mut acc.draft, *b"moov", range, 0);
+            acc.record_packet(init, packet);
             for frame_seq in 1..=9 {
                 let config = AudioConfig::Opus(OpusConfig::default());
                 acc.push_media_frame(SequencedMediaFrame {

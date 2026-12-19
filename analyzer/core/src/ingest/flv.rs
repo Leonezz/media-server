@@ -856,6 +856,9 @@ fn ensure_track(
         height: None,
         sample_rate: None,
         channels: None,
+        source_track_id: None,
+        init_packet: None,
+        container_info: None,
     });
     *slot = Some(idx);
     id

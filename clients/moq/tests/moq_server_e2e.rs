@@ -494,6 +494,14 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
         assert!(got_acfg, "missing AudioConfig for {acodec:?}");
         assert!(!got_video.is_empty(), "missing Video frame for {vcodec:?}");
         assert!(!got_audio.is_empty(), "missing Audio frame for {acodec:?}");
+        assert!(
+            got_audio[0].frame.get_decode_timestamp_ns()
+                <= got_video[0]
+                    .frame
+                    .get_decode_timestamp_ns()
+                    .saturating_add(100_000_000),
+            "expected startup audio to arrive with video without a gap for {acodec:?}"
+        );
 
         sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
         timeout(Duration::from_secs(3), pull_task)
@@ -1247,6 +1255,189 @@ async fn stop_interrupts_a_blocked_media_sink() {
         .unwrap();
     drop(frames);
     tokio::time::timeout(Duration::from_secs(4), publisher)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_moq_incremental_catalog_preserves_initial_audio_without_gap() {
+    let env = TestMoqEnv::start(None).await;
+    let stream_name = "incremental_catalog_audio";
+    let push_url = env.raw_quic_url("live", stream_name);
+    let (vcfg, make_vf) = build_video_generator(VideoCodecCommon::AVC);
+    let (acfg_frame, make_af) = build_audio_generator(AudioCodecCommon::OPUS);
+
+    let pub_client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+    );
+    let (pub_tx, pub_rx) = mpsc::channel(64);
+    let push_task = tokio::spawn(async move { pub_client.push(&push_url, pub_rx, None).await });
+
+    // Send only video first so Catalog #0 (video-only) commits on MoqServer.
+    pub_tx
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_tx.send(make_vf(0)).await.unwrap();
+
+    let id = StreamIdentifier::new("live".to_owned(), stream_name.to_owned()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Ok(desc) = env.center.describe(&id).await
+            && desc.video_config.is_some()
+        {
+            assert!(desc.audio_config.is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for video-only catalog"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut sub = env
+        .center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::MoQ,
+            id,
+            PlaybackOptions::default(),
+        ))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        while let Some(frame) = sub.recv().await.unwrap() {
+            if frame.is_video_key_frame() {
+                return;
+            }
+        }
+        panic!("publication ended before initial video keyframe");
+    })
+    .await
+    .unwrap();
+
+    // Now introduce audio incrementally: AudioConfig + 10 Opus frames starting at 0ms.
+    pub_tx.send(acfg_frame).await.unwrap();
+    for i in 0..10u64 {
+        pub_tx.send(make_af(i * 20, i as u8)).await.unwrap();
+    }
+    pub_tx.send(make_vf(200)).await.unwrap();
+    drop(pub_tx);
+
+    let mut got_acfg = false;
+    let mut audio_timestamps = Vec::new();
+    timeout(Duration::from_secs(6), async {
+        while let Some(frame) = sub.recv().await.unwrap() {
+            match frame {
+                MediaFrame::AudioConfig { .. } => got_acfg = true,
+                MediaFrame::Audio { frame_info, .. } => {
+                    audio_timestamps.push(frame_info.timestamp_nano);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(4), push_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(got_acfg, "missing AudioConfig from incremental catalog");
+    assert_eq!(
+        audio_timestamps,
+        (0..10).map(|i| i * 20_000_000).collect::<Vec<_>>(),
+        "expected all 10 startup audio frames starting at timestamp_nano == 0 without gap"
+    );
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_moq_video_only_stream_push_and_pull_without_audio() {
+    let env = TestMoqEnv::start(None).await;
+    let stream_name = "video_only_no_audio";
+    let push_url = env.raw_quic_url("live", stream_name);
+    let pull_url = env.webtransport_url("live", stream_name);
+    let (vcfg, make_vf) = build_video_generator(VideoCodecCommon::AVC);
+
+    let pub_client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+    );
+    let (pub_tx, pub_rx) = mpsc::channel(16);
+    let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(4);
+    let push_task =
+        tokio::spawn(async move { pub_client.push(&push_url, pub_rx, Some(pub_ctrl_rx)).await });
+
+    pub_tx
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_tx.send(make_vf(0)).await.unwrap();
+    pub_tx.send(make_vf(33)).await.unwrap();
+    env.wait_stream_ready("live", stream_name).await;
+
+    let sub_client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+    );
+    let (sink, mut sub_rx) = frame_channel(32);
+    let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(4);
+    let pull_task = tokio::spawn(async move {
+        sub_client
+            .pull_into_sink(&pull_url, sink, Some(sub_ctrl_rx))
+            .await
+    });
+
+    let mut got_vcfg = false;
+    let mut video_frames = 0usize;
+    let mut audio_seen = false;
+    let mut ts_ms = 66u64;
+    let mut tick = interval(Duration::from_millis(25));
+    let deadline = Instant::now() + Duration::from_secs(6);
+
+    while Instant::now() < deadline && (!got_vcfg || video_frames < 2) {
+        tokio::select! {
+            maybe_item = sub_rx.next() => {
+                let Some(item) = maybe_item else { break; };
+                match item.frame {
+                    MediaFrame::VideoConfig { .. } => got_vcfg = true,
+                    MediaFrame::Video { .. } => video_frames += 1,
+                    MediaFrame::AudioConfig { .. } | MediaFrame::Audio { .. } => audio_seen = true,
+                    MediaFrame::Metadata { .. } => {}
+                }
+            }
+            _ = tick.tick() => {
+                let _ = pub_tx.try_send(make_vf(ts_ms));
+                ts_ms += 33;
+            }
+        }
+    }
+
+    assert!(got_vcfg, "missing VideoConfig on video-only stream");
+    assert!(video_frames >= 2, "expected at least 2 video frames");
+    assert!(!audio_seen, "unexpected audio on video-only stream");
+
+    sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+    timeout(Duration::from_secs(3), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+    drop(pub_tx);
+    timeout(Duration::from_secs(3), push_task)
         .await
         .unwrap()
         .unwrap()
