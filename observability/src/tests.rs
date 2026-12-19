@@ -242,6 +242,82 @@ fn guards_are_isolated_and_drop_settles_once() {
 
 #[cfg(feature = "enabled")]
 #[test]
+fn transport_filter_preserves_application_events_and_higher_levels() {
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt};
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(logs.writer())
+        .finish()
+        .with(filter_fn(crate::allow_transport_log));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug!(target: "quinn_proto", "PRIVATE_ROOT");
+        tracing::trace!(target: "quinn_proto::connection", "PRIVATE_FRAME");
+        tracing::debug!(target: "quinn_proto::endpoint", "PRIVATE_REASON");
+        tracing::info!(target: "quinn_proto::connection", "state change");
+        tracing::warn!(target: "quinn_proto", "transport warning");
+        tracing::trace!(target: "quinn_proto_metrics", "application count");
+    });
+    let output = logs.contents();
+    assert!(!output.contains("PRIVATE_"), "{output}");
+    for expected in ["state change", "transport warning", "application count"] {
+        assert!(output.contains(expected), "{output}");
+    }
+}
+
+#[cfg(feature = "enabled")]
+#[test]
+fn event_logs_follow_coalescing_rate_and_storage_decisions() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut config = ObservabilityConfig::default();
+    config.events.coalesce_window_ms = 60_000;
+    let hub = ObservabilityHub::new(config);
+    let node = hub.register_simple("one", DummySessionNode::default());
+    crate::obs_on_close!(node, "test", "finished");
+    for _ in 0..10 {
+        crate::obs_event!(node.events(), Warn, "test", "bad_packet", status = 400);
+    }
+    crate::obs_event!(node.events(), Warn, "test", "bad_packet", status = 403);
+    assert_eq!(logs.contents().matches("bad_packet").count(), 2);
+    drop(node);
+    let page = hub.read_events(&EventQuery::default());
+    assert_eq!(page.events.len(), 4);
+    assert_eq!(page.events[2].occurrences, 9);
+    assert_eq!(page.events[3].kind, "finished");
+    assert_eq!(hub.overview().event_stats.suppressed, 9);
+    assert_eq!(logs.contents().matches("finished").count(), 1);
+
+    let mut config = ObservabilityConfig::default();
+    config.events.max_events_per_node_per_sec = 0;
+    let limited = ObservabilityHub::new(config);
+    crate::obs_event!(limited.events(), Error, "test", "rate_rejected");
+    assert_eq!(limited.overview().event_stats.rejected, 1);
+
+    let mut config = ObservabilityConfig::default();
+    config.events.max_event_bytes = 1;
+    let tiny = ObservabilityHub::new(config);
+    let node = tiny.register_simple("tiny", DummySessionNode::default());
+    crate::obs_event!(node.events(), Error, "test", "oversize_rejected");
+    crate::obs_on_close!(node, "test", "terminal_rejected");
+    drop(node);
+    assert_eq!(tiny.overview().event_stats.rejected, 2);
+    assert!(tiny.read_events(&EventQuery::default()).events.is_empty());
+    let output = logs.contents();
+    assert!(!output.contains("_rejected"), "{output}");
+    assert_eq!(output.matches("bad_packet").count(), 2);
+}
+
+#[cfg(feature = "enabled")]
+#[test]
 fn immutable_summaries_and_separate_hubs() {
     let mut cfg = ObservabilityConfig::default();
     cfg.events.coalesce_window_ms = 50;

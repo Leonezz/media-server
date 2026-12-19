@@ -105,7 +105,7 @@ fn setup_logger_with_observability(
     config: &yam_server::config::LoggerSection,
     _otlp: &observability::OtlpRuntime,
 ) -> Result<(), LoggerError> {
-    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
+    use tracing_subscriber::{EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt};
     let log_writer = tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("yam.log")
@@ -127,7 +127,9 @@ fn setup_logger_with_observability(
     let registry = tracing_subscriber::registry();
     #[cfg(feature = "otlp")]
     let registry = registry.with(_otlp.layer());
-    let subscriber = registry.with(fmt_layer);
+    let subscriber = registry
+        .with(fmt_layer)
+        .with(filter_fn(observability::allow_transport_log));
     tracing::dispatcher::set_global_default(Dispatch::new(subscriber))?;
     Ok(())
 }

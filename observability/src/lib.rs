@@ -20,6 +20,17 @@ mod macros;
 pub mod otlp;
 pub mod window;
 
+/// Apply as a global metadata filter on host subscribers, in addition to
+/// their configured verbosity. Quinn's DEBUG and TRACE call sites can dump
+/// transport errors and whole frames, including arbitrary peer close text.
+/// Application events with the reviewed connection code remain available.
+#[cfg(feature = "enabled")]
+pub fn allow_transport_log(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    *metadata.level() <= tracing::Level::INFO
+        || (target != "quinn_proto" && !target.starts_with("quinn_proto::"))
+}
+
 /// An immutable causal link to the span that registered a publication.
 /// Does not keep the request or its span alive for the duration of the stream.
 #[derive(Clone, Default)]

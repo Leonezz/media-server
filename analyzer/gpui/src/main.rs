@@ -25,14 +25,16 @@ fn main() {
         println!("YAMS Analyzer {}", platform::update::VERSION);
         return;
     }
-    use tracing_subscriber::{EnvFilter, Layer, prelude::*};
+    use tracing_subscriber::{EnvFilter, Layer, filter::filter_fn, prelude::*};
     let logging = tracing_subscriber::fmt::layer().with_filter(EnvFilter::from_default_env());
     let subscriber = tracing_subscriber::registry().with(logging);
     #[cfg(feature = "diagnostics")]
     let profiler = diagnostics::Recorder::default();
     #[cfg(feature = "diagnostics")]
     let subscriber = subscriber.with(profiler.layer());
-    subscriber.init();
+    subscriber
+        .with(filter_fn(observability::allow_transport_log))
+        .init();
 
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 

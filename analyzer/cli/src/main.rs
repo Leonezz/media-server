@@ -12,6 +12,7 @@ use analyzer_core::{
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
+use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
 use yams_diagnostics::{DiagnosticReport, reason, with_context};
 
 #[derive(Parser)]
@@ -133,6 +134,9 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(io::stderr)
+        .log_internal_errors(false)
+        .finish()
+        .with(filter_fn(observability::allow_transport_log))
         .init();
 
     let cli = Cli::parse();
