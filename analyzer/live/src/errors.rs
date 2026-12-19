@@ -52,6 +52,12 @@ pub enum LiveCaptureError {
     MissingHost,
     #[error("Strip transport requires HTTP-FLV, HTTP-fMP4, HLS or DASH")]
     StripTransportUnsupported,
+    #[context]
+    #[error("capture control queue full")]
+    ControlFull,
+    #[context]
+    #[error("capture control queue closed")]
+    ControlClosed,
     #[error("initial capture snapshot unavailable")]
     InitialSnapshot,
     #[error("timed out waiting for capture to stop")]
@@ -74,6 +80,8 @@ impl Diagnostic for LiveCaptureError {
             Self::InvalidUrl(_) => reason!("capture.invalid_url"),
             Self::MissingHost => reason!("capture.missing_host"),
             Self::StripTransportUnsupported => reason!("capture.strip_unsupported"),
+            Self::ControlFull(_) => reason!("capture.control_full"),
+            Self::ControlClosed(_) => reason!("capture.control_closed"),
             Self::InitialSnapshot => reason!("capture.initial_snapshot"),
             Self::StopTimeout => reason!("capture.stop_timeout"),
             Self::UnsupportedWebRtc | Self::UnsupportedScheme => {
@@ -96,10 +104,15 @@ impl LiveCaptureError {
 #[with_context]
 #[derive(Debug, Error)]
 pub enum CaptureFailure {
+    #[context]
+    #[error("capture worker failed")]
+    Worker,
     #[error("capture limit reached")]
     Limit {
         max_bytes: usize,
         max_records: usize,
+        bytes: usize,
+        records: usize,
     },
     #[context]
     #[error("HTTP-FLV capture failed")]
@@ -130,14 +143,19 @@ impl Diagnostic for CaptureFailure {
             Self::Limit {
                 max_bytes,
                 max_records,
+                bytes,
+                records,
             } => {
                 reason!(
                     "capture.limit",
                     max_bytes = *max_bytes,
-                    max_records = *max_records
+                    max_records = *max_records,
+                    bytes = *bytes,
+                    records = *records
                 )
             }
-            Self::HttpFlv(source)
+            Self::Worker(source)
+            | Self::HttpFlv(source)
             | Self::HttpFmp4(source)
             | Self::Hls(source)
             | Self::Dash(source)
@@ -158,6 +176,7 @@ impl CaptureFailure {
         if let Self::Limit {
             max_bytes,
             max_records,
+            ..
         } = *self
         {
             return Issue::Limit {

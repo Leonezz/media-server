@@ -30,18 +30,6 @@ fn stream_protocol(raw: &str) -> Option<LiveProtocol> {
     Some(protocol)
 }
 
-fn protocol_label(protocol: LiveProtocol) -> &'static str {
-    match protocol {
-        LiveProtocol::HttpFlv => "HTTP-FLV",
-        LiveProtocol::HttpFmp4 => "HTTP-fMP4",
-        LiveProtocol::Hls => "HLS",
-        LiveProtocol::Dash => "DASH",
-        LiveProtocol::Rtmp => "RTMP",
-        LiveProtocol::Rtsp => "RTSP",
-        LiveProtocol::Moq => "MoQ",
-    }
-}
-
 fn connect_command(raw: &str, strip_transport: bool) -> Option<AppCommand> {
     let protocol = stream_protocol(raw)?;
     Some(AppCommand::StartLiveCapture {
@@ -386,7 +374,7 @@ impl LiveBar {
                 ),
             )
             .when_some(protocol, |el, p| {
-                el.child(StatusBadge::new(protocol_label(p)).config())
+                el.child(StatusBadge::new(p.label()).config())
             })
             .child(
                 primary("live-connect-btn")

@@ -17,7 +17,9 @@ use analyzer_app::{
 };
 use analyzer_core::{FrameId, SourceId};
 use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, HybridVideoDecoder, YuvHistogram};
-use analyzer_live::{CaptureFailure, LiveCaptureHandle, LiveProtocol, LiveStatus};
+use analyzer_live::{
+    CaptureFailure, LiveCaptureError, LiveCaptureHandle, LiveProtocol, LiveStatus,
+};
 use analyzer_runtime::{
     Export, OpenedSession,
     decode::{
@@ -358,8 +360,16 @@ impl EngineStore {
 
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
-            handle.request_keyframe();
-            self.engine.set_status("已请求关键帧", false);
+            match handle.request_keyframe() {
+                Ok(()) => self.engine.set_status("关键帧请求已入队", false),
+                Err(error) => {
+                    let message = match error {
+                        LiveCaptureError::ControlFull(_) => "控制队列已满，关键帧请求未发送",
+                        _ => "采集已结束，关键帧请求未发送",
+                    };
+                    self.engine.set_status(message, true);
+                }
+            }
             cx.notify();
         }
     }

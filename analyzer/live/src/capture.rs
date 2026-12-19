@@ -30,7 +30,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::bytes::Bytes;
 use url::{Position, Url};
 use wire_codec::WireEncode;
-use yams_diagnostics::{ContextError, Diagnostic, ResultExt, find_source, frame};
+use yams_diagnostics::{
+    ContextError, Diagnostic, ResultExt, find_source, frame, log_failure, reason,
+};
 
 use crate::{
     accumulator::LiveSessionAccumulator,
@@ -49,6 +51,18 @@ pub enum LiveProtocol {
 }
 
 impl LiveProtocol {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HttpFlv => "HTTP-FLV",
+            Self::HttpFmp4 => "HTTP-fMP4",
+            Self::Hls => "HLS",
+            Self::Dash => "DASH",
+            Self::Rtmp => "RTMP",
+            Self::Rtsp => "RTSP",
+            Self::Moq => "MoQ",
+        }
+    }
+
     pub const fn supports_strip(self) -> bool {
         matches!(
             self,
@@ -323,7 +337,9 @@ impl Feed {
         }
     }
 
-    fn push(&self, input: Input) -> ClientUtilsResult<()> {
+    // Tap callbacks cannot return a failure. Rejection always leaves a terminal
+    // result or a latched limit, which also tells the media Sink to close.
+    fn try_push(&self, input: Input) -> bool {
         // MP4 payloads are retained in their source boxes. Charge the frame
         // and its sub-units for metadata, never charge the same bytes twice.
         let (bytes, count) = match &input {
@@ -339,14 +355,20 @@ impl Feed {
         };
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.full || inbox.outcome.is_some() {
-            return Err(ClientUtilsError::SinkClosed);
+            return false;
         }
-        if inbox.bytes.saturating_add(bytes) > self.limits.max_bytes
-            || inbox.records.saturating_add(count) > self.limits.max_records
+        if inbox
+            .bytes
+            .checked_add(bytes)
+            .is_none_or(|v| v > self.limits.max_bytes)
+            || inbox
+                .records
+                .checked_add(count)
+                .is_none_or(|v| v > self.limits.max_records)
         {
             inbox.full = true;
             self.stop.notify_one();
-            return Err(ClientUtilsError::SinkClosed);
+            return false;
         }
         match &input {
             Input::Frame(_) => inbox.frames += 1,
@@ -361,22 +383,41 @@ impl Feed {
         inbox.bytes += bytes;
         inbox.records += count;
         inbox.pending.push(input);
-        Ok(())
+        true
     }
 
     fn finish(&self, result: Result<(), CaptureFailure>) {
         let mut inbox = self.inbox.lock().unwrap();
         // Once a limit closes the sink, its own SinkClosed error must not
         // replace the actual reason the immutable prefix ended.
-        inbox.outcome = Some(if inbox.full {
-            Err(Arc::new(CaptureFailure::Limit {
+        let secondary = if inbox.full {
+            inbox.outcome = Some(Err(Arc::new(CaptureFailure::Limit {
                 max_bytes: self.limits.max_bytes,
                 max_records: self.limits.max_records,
-            }))
+                bytes: inbox.bytes,
+                records: inbox.records,
+            })));
+            result.err()
         } else {
-            result.map_err(Arc::new)
-        });
+            inbox.outcome = Some(result.map_err(Arc::new));
+            None
+        };
+        drop(inbox);
         self.finished.notify_all();
+        if let Some(error) = secondary
+            && !matches!(
+                find_source::<ClientUtilsError>(&error),
+                Some(ClientUtilsError::SinkClosed)
+            )
+        {
+            log_failure!(
+                WARN,
+                "capture.cleanup",
+                &error,
+                error.diagnostic_or("capture.cleanup"),
+                "Additional failure after capture reached its limit"
+            );
+        }
     }
 }
 
@@ -387,7 +428,7 @@ impl WireTap for CaptureWriter {
     const HTTP_BODY: bool = true;
 
     fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
-        let _ = self.0.push(Input::HttpBody(now, kind, raw));
+        self.0.try_push(Input::HttpBody(now, kind, raw));
     }
 
     fn on_event(&mut self, now: Instant, event: TapEvent) {
@@ -397,7 +438,7 @@ impl WireTap for CaptureWriter {
         {
             return;
         }
-        let _ = self.0.push(Input::Tap(now, event));
+        self.0.try_push(Input::Tap(now, event));
     }
 }
 
@@ -442,12 +483,12 @@ impl WireTap for IsobmffHttpTap {
 
     fn on_http_media(&mut self, window: Range<usize>) {
         if !self.strip {
-            let _ = self.inner.0.push(Input::HttpMedia(window));
+            self.inner.0.try_push(Input::HttpMedia(window));
         }
     }
 
     fn on_manifest(&mut self, now: Instant, kind: ManifestKind, raw: Bytes) {
-        let _ = self.inner.0.push(Input::Manifest(now, kind, raw));
+        self.inner.0.try_push(Input::Manifest(now, kind, raw));
     }
 
     fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
@@ -465,10 +506,9 @@ impl WireTap for IsobmffHttpTap {
                 ..
             } => {
                 if !self.strip {
-                    let _ = self
-                        .inner
+                    self.inner
                         .0
-                        .push(Input::HttpBox(now, *id, *box_type, payload.len()));
+                        .try_push(Input::HttpBox(now, *id, *box_type, payload.len()));
                     return;
                 }
             }
@@ -509,7 +549,10 @@ impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
         {
             return Ok(());
         }
-        self.0.push(Input::Frame(item))
+        self.0
+            .try_push(Input::Frame(item))
+            .then_some(())
+            .ok_or(ClientUtilsError::SinkClosed)
     }
 }
 
@@ -525,6 +568,8 @@ pub struct LiveCaptureHandle {
     publisher: Mutex<Publisher>,
     control_tx: mpsc::Sender<ClientControl>,
 }
+
+const STOP_GRACE: Duration = Duration::from_millis(500);
 
 static LIVE_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -573,7 +618,7 @@ impl LiveCaptureHandle {
         let display_name = redact_url(&url);
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
         let feed = Arc::new(Feed::new(format, options.limits, accumulator.stats().2));
-        let (control_tx, mut control_rx) = mpsc::channel(16);
+        let (control_tx, control_rx) = mpsc::channel(16);
         let handle = Arc::new(Self {
             display_name,
             protocol,
@@ -584,77 +629,16 @@ impl LiveCaptureHandle {
                 cached: None,
             }),
         });
-        runtime().spawn(async move {
-            let mut sink = CaptureWriter(feed.clone());
-            let tap = CaptureWriter(feed.clone());
-            // Only the stop branch below owns cancellation. Stop during setup
-            // is reported as Cancelled because there is no session report yet.
-            let pull = async move {
-                let session = SessionOptions::ordered();
-                let strip = options.strip_transport;
-                let control = Some(&mut control_rx);
-                match protocol {
-                    LiveProtocol::HttpFlv => {
-                        let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig {
-                            session, ..Default::default()
-                        });
-                        let result = if strip {
-                            client.with_tap(FlvTagsOnly(tap)).pull(&parsed_url, &mut sink, control).await
-                        } else {
-                            client.with_tap(tap).pull(&parsed_url, &mut sink, control).await
-                        };
-                        capture_result(result, CaptureFailure::HttpFlv, strip)
-                    }
-                    LiveProtocol::HttpFmp4 => capture_result(
-                        HttpFmp4Client::<NativeHttp1Backend>::new(HttpFmp4ClientConfig { session, ..Default::default() })
-                            .with_tap(IsobmffHttpTap::new(tap, strip))
-                            .pull(&parsed_url, &mut sink, control).await,
-                        CaptureFailure::HttpFmp4, strip,
-                    ),
-                    LiveProtocol::Hls => capture_result(
-                        HlsClient::<NativeHttp1Backend>::new(HlsClientConfig { session, ..Default::default() })
-                            .with_tap(IsobmffHttpTap::new(tap, strip))
-                            .pull(&parsed_url, &mut sink, control).await,
-                        CaptureFailure::Hls, strip,
-                    ),
-                    LiveProtocol::Dash => capture_result(
-                        DashClient::<NativeHttp1Backend>::new(DashClientConfig { session, ..Default::default() })
-                            .with_tap(IsobmffHttpTap::new(tap, strip))
-                            .pull(&parsed_url, &mut sink, control).await,
-                        CaptureFailure::Dash, strip,
-                    ),
-                    LiveProtocol::Rtmp => capture_result(
-                        RtmpClient::new(RtmpClientConfig { session, ..Default::default() })
-                            .with_tap(tap)
-                            .pull(&url, &mut sink, control).await,
-                        CaptureFailure::Rtmp, strip,
-                    ),
-                    LiveProtocol::Rtsp => capture_result(
-                        RtspClient::new(RtspClientConfig { session, ..Default::default() })
-                            .with_tap(tap)
-                            .pull(&url, &mut sink, control).await,
-                        CaptureFailure::Rtsp, strip,
-                    ),
-                    LiveProtocol::Moq => capture_result(
-                        MoqClient::new(MoqClientConfig { session, ..Default::default() })
-                            .with_tap(tap)
-                            .pull_into_sink(&url, sink, Some(control_rx)).await,
-                        CaptureFailure::Moq, strip,
-                    ),
-                }
-            };
-            tokio::pin!(pull);
-            let result = tokio::select! {
-                result = &mut pull => result,
-                _ = feed.stop.notified() => {
-                    // Give an established session a chance to send TEARDOWN. During
-                    // DNS/handshake clients may not poll control_rx, so bound the wait.
-                    let _ = control_tx.try_send(ClientControl::Stop);
-                    tokio::time::timeout(Duration::from_millis(500), &mut pull).await.unwrap_or(Ok(()))
-                },
-            };
-            feed.finish(result);
-        });
+        let rt = runtime();
+        let worker = rt.spawn(pull_stream(
+            protocol,
+            url,
+            parsed_url,
+            options.strip_transport,
+            feed.clone(),
+            control_rx,
+        ));
+        rt.spawn(supervise(feed, protocol, worker, control_tx));
         Ok(handle)
     }
 
@@ -758,8 +742,14 @@ impl LiveCaptureHandle {
         }
     }
 
-    pub fn request_keyframe(&self) {
-        let _ = self.control_tx.try_send(ClientControl::RequestKeyFrame);
+    /// Success only confirms admission to the session's control queue.
+    pub fn request_keyframe(&self) -> LiveCaptureResult<()> {
+        use mpsc::error::TrySendError;
+        match self.control_tx.try_send(ClientControl::RequestKeyFrame) {
+            Ok(()) => Ok(()),
+            Err(error @ TrySendError::Full(_)) => Err(error).at(LiveCaptureError::ControlFull),
+            Err(error @ TrySendError::Closed(_)) => Err(error).at(LiveCaptureError::ControlClosed),
+        }
     }
 }
 
@@ -767,6 +757,155 @@ impl Drop for LiveCaptureHandle {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+async fn pull_stream(
+    protocol: LiveProtocol,
+    url: String,
+    parsed_url: Url,
+    strip: bool,
+    feed: Arc<Feed>,
+    mut control_rx: mpsc::Receiver<ClientControl>,
+) -> Result<(), CaptureFailure> {
+    let mut sink = CaptureWriter(feed.clone());
+    let tap = CaptureWriter(feed);
+    let session = SessionOptions::ordered();
+    let control = Some(&mut control_rx);
+    match protocol {
+        LiveProtocol::HttpFlv => {
+            let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig {
+                session,
+                ..Default::default()
+            });
+            let result = if strip {
+                client
+                    .with_tap(FlvTagsOnly(tap))
+                    .pull(&parsed_url, &mut sink, control)
+                    .await
+            } else {
+                client
+                    .with_tap(tap)
+                    .pull(&parsed_url, &mut sink, control)
+                    .await
+            };
+            capture_result(result, CaptureFailure::HttpFlv, strip)
+        }
+        LiveProtocol::HttpFmp4 => capture_result(
+            HttpFmp4Client::<NativeHttp1Backend>::new(HttpFmp4ClientConfig {
+                session,
+                ..Default::default()
+            })
+            .with_tap(IsobmffHttpTap::new(tap, strip))
+            .pull(&parsed_url, &mut sink, control)
+            .await,
+            CaptureFailure::HttpFmp4,
+            strip,
+        ),
+        LiveProtocol::Hls => capture_result(
+            HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                session,
+                ..Default::default()
+            })
+            .with_tap(IsobmffHttpTap::new(tap, strip))
+            .pull(&parsed_url, &mut sink, control)
+            .await,
+            CaptureFailure::Hls,
+            strip,
+        ),
+        LiveProtocol::Dash => capture_result(
+            DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+                session,
+                ..Default::default()
+            })
+            .with_tap(IsobmffHttpTap::new(tap, strip))
+            .pull(&parsed_url, &mut sink, control)
+            .await,
+            CaptureFailure::Dash,
+            strip,
+        ),
+        LiveProtocol::Rtmp => capture_result(
+            RtmpClient::new(RtmpClientConfig {
+                session,
+                ..Default::default()
+            })
+            .with_tap(tap)
+            .pull(&url, &mut sink, control)
+            .await,
+            CaptureFailure::Rtmp,
+            strip,
+        ),
+        LiveProtocol::Rtsp => capture_result(
+            RtspClient::new(RtspClientConfig {
+                session,
+                ..Default::default()
+            })
+            .with_tap(tap)
+            .pull(&url, &mut sink, control)
+            .await,
+            CaptureFailure::Rtsp,
+            strip,
+        ),
+        LiveProtocol::Moq => capture_result(
+            MoqClient::new(MoqClientConfig {
+                session,
+                ..Default::default()
+            })
+            .with_tap(tap)
+            .pull_into_sink(&url, sink, Some(control_rx))
+            .await,
+            CaptureFailure::Moq,
+            strip,
+        ),
+    }
+}
+
+// Only the supervisor publishes a terminal result. Even a panic before the
+// first callback must wake stop waiters and release the final snapshot.
+async fn supervise(
+    feed: Arc<Feed>,
+    protocol: LiveProtocol,
+    mut worker: tokio::task::JoinHandle<Result<(), CaptureFailure>>,
+    control: mpsc::Sender<ClientControl>,
+) {
+    let mut forced = false;
+    let exit = tokio::select! {
+        biased;
+        exit = &mut worker => exit,
+        _ = feed.stop.notified() => {
+            // Include queue admission in the grace period. During setup the
+            // worker may not yet poll control, or may already have exited.
+            let graceful = async {
+                if control.send(ClientControl::Stop).await.is_err() {
+                    // Receiver closure alone cannot distinguish EOF from failure.
+                    tracing::debug!(operation = "capture.stop", "Control receiver already closed");
+                }
+                (&mut worker).await
+            };
+            match tokio::time::timeout(STOP_GRACE, graceful).await {
+                Ok(exit) => exit,
+                Err(error) => {
+                    forced = true;
+                    worker.abort();
+                    log_failure!(WARN, "capture.stop", &error, reason!("capture.force_stop"),
+                        "Capture exceeded its shutdown grace period", protocol = protocol.label());
+                    worker.await
+                }
+            }
+        },
+    };
+    let result = match exit {
+        Ok(result) => result,
+        Err(join) if forced && join.is_cancelled() => Ok(()),
+        Err(join) => Err(join).ctx(CaptureFailure::Worker, |error| {
+            let reason = if error.is_cancelled() {
+                reason!("task.cancelled")
+            } else {
+                reason!("task.panicked")
+            };
+            frame!("capture.worker", protocol = protocol.label()).with_reason(reason)
+        }),
+    };
+    feed.finish(result);
 }
 
 #[track_caller]
@@ -794,6 +933,135 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_handle() -> (LiveCaptureHandle, mpsc::Receiver<ClientControl>) {
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let feed = Arc::new(Feed::new(InputFormat::Flv, CaptureLimits::default(), 13));
+        let handle = LiveCaptureHandle {
+            display_name: "test".into(),
+            protocol: LiveProtocol::HttpFlv,
+            feed,
+            publisher: Mutex::new(Publisher {
+                accumulator: LiveSessionAccumulator::new("test", InputFormat::Flv),
+                cached: None,
+            }),
+            control_tx,
+        };
+        (handle, control_rx)
+    }
+
+    #[tokio::test]
+    async fn collector_panic_preserves_the_join_error_and_unblocks_waiters() {
+        let (handle, rx) = test_handle();
+        let worker = tokio::spawn(async move {
+            drop(rx);
+            panic!("PRIVATE_PANIC");
+        });
+        supervise(
+            handle.feed.clone(),
+            handle.protocol,
+            worker,
+            handle.control_tx.clone(),
+        )
+        .await;
+        assert!(matches!(handle.status(), LiveStatus::Failed(_)));
+        let error = handle.stop_and_wait(Duration::ZERO).unwrap_err();
+        assert!(
+            find_source::<tokio::task::JoinError>(&error)
+                .unwrap()
+                .is_panic()
+        );
+        let message = format!("{error:?} {}", error.public_message());
+        assert!(
+            message.contains("task.panicked") && message.contains("protocol=HTTP-FLV"),
+            "{message}"
+        );
+        assert!(!message.contains("PRIVATE_"));
+        assert!(matches!(
+            handle.request_keyframe(),
+            Err(LiveCaptureError::ControlClosed(_))
+        ));
+    }
+
+    #[test]
+    fn a_limit_reports_an_independent_cleanup_failure_but_not_its_own_closed_sink() {
+        use httpflv_client::errors::HttpFlvClientError;
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for source in [
+            ClientUtilsError::SinkClosed,
+            ClientUtilsError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "PRIVATE_DETAIL",
+            )),
+        ] {
+            let limits = CaptureLimits {
+                max_records: 0,
+                ..Default::default()
+            };
+            let feed = Feed::new(InputFormat::Flv, limits, 13);
+            assert!(!feed.try_push(Input::HttpMedia(0..2)));
+            feed.finish(capture_result(
+                Err::<(), _>(HttpFlvClientError::ClientUtils(source)),
+                CaptureFailure::HttpFlv,
+                false,
+            ));
+            assert!(matches!(
+                feed.inbox.lock().unwrap().status(),
+                LiveStatus::Failed(CaptureIssue::Limit { .. })
+            ));
+        }
+        let output = logs.contents();
+        assert_eq!(output.matches("capture.cleanup").count(), 1, "{output}");
+        assert!(output.contains("io.broken_pipe") && !output.contains("PRIVATE_"));
+        assert!(!output.contains("client.sink_closed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_control_queue_cannot_prevent_a_forced_stop_and_join() {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (handle, rx) = test_handle();
+        handle.request_keyframe().unwrap();
+        let full = handle.request_keyframe().unwrap_err();
+        assert!(matches!(full, LiveCaptureError::ControlFull(_)));
+        assert!(find_source::<mpsc::error::TrySendError<ClientControl>>(&full).is_some());
+        let worker = tokio::spawn(async move {
+            let _rx = rx;
+            std::future::pending().await
+        });
+        let worker_exit = worker.abort_handle();
+        handle.stop();
+        supervise(
+            handle.feed.clone(),
+            handle.protocol,
+            worker,
+            handle.control_tx.clone(),
+        )
+        .await;
+        assert!(worker_exit.is_finished());
+        handle.stop_and_wait(Duration::ZERO).unwrap();
+        assert!(matches!(handle.status(), LiveStatus::Stopped { .. }));
+        let output = logs.contents();
+        assert_eq!(
+            output.matches("operation=\"capture.stop\"").count(),
+            1,
+            "{output}"
+        );
+        assert!(output.contains("capture.force_stop") && !output.contains("task.cancelled"));
+    }
 
     #[test]
     fn supplied_hvcc_consumes_bytes_and_a_subunit_in_the_capture_budget() {
@@ -829,7 +1097,7 @@ mod tests {
                 },
                 0,
             );
-            assert!(feed.push(Input::Frame(config())).is_err());
+            assert!(!feed.try_push(Input::Frame(config())));
             assert!(feed.inbox.lock().unwrap().pending.is_empty());
         }
         let mut live = LiveSessionAccumulator::new("hevc", InputFormat::Rtsp);
