@@ -84,11 +84,7 @@ async fn run() -> AppResult<()> {
                 .long("loglevel"),
         );
     let matches = app.get_matches();
-    let protocol = matches
-        .get_one::<String>("protocol")
-        .unwrap()
-        .parse()
-        .map_err(|_| AppError::UnknownProtocol)?;
+    let protocol = matches.get_one::<String>("protocol").unwrap().parse()?;
     let config = AppConfig {
         protocol,
         server: matches.get_one::<String>("server").unwrap().to_owned(),
