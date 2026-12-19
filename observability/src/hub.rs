@@ -203,8 +203,11 @@ mod imp {
             duration_secs: u64,
             frequency_hz: u32,
         ) -> ObservabilityResult<CpuProfileReport> {
-            let sampler = self.inner.as_ref().map(|i| &i.cpu_sampler);
-            capture_cpu_profile(sampler, duration_secs, frequency_hz).await
+            let inner = self
+                .inner
+                .as_ref()
+                .ok_or(ObservabilityError::ProfilingDisabled)?;
+            capture_cpu_profile(Some(&inner.cpu_sampler), duration_secs, frequency_hz).await
         }
 
         pub fn list_nodes(

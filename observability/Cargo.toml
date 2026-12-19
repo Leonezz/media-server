@@ -57,6 +57,7 @@ otlp = [
 ]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }

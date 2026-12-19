@@ -5,6 +5,7 @@ use axum::{
 };
 use observability::{ObservabilityCapabilities, ObservabilityError};
 use serde::{Deserialize, Serialize};
+use yams_diagnostics::{Diagnostic, log_failure};
 
 use crate::server::{
     HttpServerContext,
@@ -129,7 +130,7 @@ pub(crate) async fn serve_cpu_profile(
     match ctx.observability.capture_cpu_profile(seconds, hz).await {
         Ok(report) => match fmt.as_str() {
             "svg" | "flamegraph" => {
-                let body = if report.flamegraph_svg.is_empty() {
+                let body = if report.idle {
                     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"80\"><rect width=\"100%\" height=\"100%\" fill=\"#09090b\"/><text x=\"20\" y=\"45\" fill=\"#a1a1aa\" font-family=\"monospace\" font-size=\"13\">0 active CPU samples captured (server idle during window)</text></svg>".to_owned()
                 } else {
                     report.flamegraph_svg
@@ -158,6 +159,12 @@ pub(crate) async fn serve_cpu_profile(
             },
             _ => json_response(StatusCode::OK, report),
         },
+        Err(ObservabilityError::ProfilingDisabled) if !ctx.observability.is_active() => {
+            json_response(
+                StatusCode::NOT_IMPLEMENTED,
+                serde_json::json!({ "enabled": false, "error": "CPU profiling is disabled for this instance" }),
+            )
+        }
         Err(ObservabilityError::ProfilingDisabled) => json_response(
             StatusCode::NOT_IMPLEMENTED,
             serde_json::json!({
@@ -174,12 +181,14 @@ pub(crate) async fn serve_cpu_profile(
             }),
         ),
         Err(err) => {
-            yams_diagnostics::log_failure!(
+            log_failure!(
                 ERROR,
                 "http.cpu_profile",
                 &err,
-                yams_diagnostics::reason!("profile.capture_failed"),
-                "CPU profile capture failed"
+                err.diagnostic_or("profile.capture_failed"),
+                "CPU profile capture failed",
+                seconds = seconds,
+                hz = hz
             );
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
