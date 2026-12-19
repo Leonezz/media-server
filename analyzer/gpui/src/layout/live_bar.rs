@@ -1,4 +1,6 @@
-use analyzer_app::{AppCommand, LiveState, SessionId, TransportView, tr};
+use std::borrow::Cow;
+
+use analyzer_app::{AppCommand, LiveState, SessionId, TransportView};
 use analyzer_live::{CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, redact_url};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement, ParentElement,
@@ -12,6 +14,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
+use rust_i18n::t;
 
 use crate::{
     components::{StatusBadge, action, primary, readout, tool},
@@ -59,7 +62,7 @@ fn capacity(bytes: usize) -> String {
 }
 
 fn counts(frames: usize, packets: usize) -> String {
-    tr!(live_counts, frames, packets)
+    t!("live_counts", records = frames, packets = packets).into_owned()
 }
 
 fn budget(usage: CaptureUsage) -> (u32, String) {
@@ -77,20 +80,21 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
         percent(usage.bytes, limits.max_bytes).max(percent(usage.records, limits.max_records));
     (
         used,
-        tr!(
-            live_limits,
-            capacity(usage.bytes),
-            capacity(limits.max_bytes),
-            usage.records,
-            limits.max_records
-        ),
+        t!(
+            "live_limits",
+            bytes = capacity(usage.bytes),
+            limit = capacity(limits.max_bytes),
+            records = usage.records,
+            max_records = limits.max_records
+        )
+        .into_owned(),
     )
 }
 
 // Never put free-form protocol errors (which may quote a signed URL or server
 // response) in a label or tooltip.
 fn failure_reason(error: &CaptureIssue) -> String {
-    crate::stores::engine_store::capture_reason(analyzer_app::messages::Language::current(), error)
+    crate::stores::engine_store::capture_reason(&rust_i18n::locale(), error)
 }
 
 fn capture_feedback(
@@ -98,13 +102,13 @@ fn capture_feedback(
     live: &LiveState,
     attached: bool,
     snapshot: (usize, usize, usize),
-) -> (&'static str, Hsla, String) {
+) -> (Cow<'static, str>, Hsla, String) {
     // The adapter retains the handle until it has delivered the last snapshot.
     if (!status.is_terminal() && !live.is_live) || (status.is_terminal() && attached) {
         return (
-            tr!(live_finishing),
+            t!("live_finishing"),
             colors::warning(),
-            tr!(live_publishing).into(),
+            t!("live_publishing").into(),
         );
     }
     // LiveStatus.bytes is the capture budget, which can count a chunk and
@@ -112,12 +116,19 @@ fn capture_feedback(
     // source before and after stop, including while publication is frozen.
     let (indexed_frames, indexed_packets, indexed_bytes) = snapshot;
     let size = capacity(indexed_bytes);
-    let retained = || tr!(live_indexed, size, counts(indexed_frames, indexed_packets));
+    let retained = || {
+        t!(
+            "live_indexed",
+            size = size,
+            received = counts(indexed_frames, indexed_packets)
+        )
+        .into_owned()
+    };
     match status {
         LiveStatus::Connecting => (
-            tr!(live_connecting),
+            t!("live_connecting"),
             colors::warning(),
-            tr!(live_waiting).into(),
+            t!("live_waiting").into(),
         ),
         LiveStatus::Streaming {
             frames, packets, ..
@@ -128,38 +139,49 @@ fn capture_feedback(
             let received = counts(*frames, *packets);
             if live.paused {
                 (
-                    tr!(live_frozen),
+                    t!("live_frozen"),
                     colors::warning(),
-                    tr!(live_frozen_progress, received, indexed_frames, size),
+                    t!(
+                        "live_frozen_progress",
+                        received = received,
+                        frames = indexed_frames,
+                        size = size
+                    )
+                    .into_owned(),
                 )
             } else if live.following {
                 (
-                    tr!(live_following),
+                    t!("live_following"),
                     colors::audio(),
-                    tr!(live_progress, received, size),
+                    t!("live_progress", received = received, size = size).into_owned(),
                 )
             } else {
                 (
-                    tr!(live_held),
+                    t!("live_held"),
                     colors::accent(),
-                    tr!(live_held_progress, received, size),
+                    t!("live_held_progress", received = received, size = size).into_owned(),
                 )
             }
         }
         LiveStatus::Stopped { .. } => (
-            tr!(live_stopped),
+            t!("live_stopped"),
             colors::text_secondary(),
-            tr!(live_retained, retained()),
+            t!("live_retained", size = retained()).into_owned(),
         ),
         LiveStatus::Failed(CaptureIssue::Limit { .. }) => (
-            tr!(live_full),
+            t!("live_full"),
             colors::warning(),
-            tr!(live_limited, retained()),
+            t!("live_limited", size = retained()).into_owned(),
         ),
         LiveStatus::Failed(error) => (
-            tr!(live_interrupted),
+            t!("live_interrupted"),
             colors::danger(),
-            tr!(live_failure, failure_reason(error), retained()),
+            t!(
+                "live_failure",
+                reason = failure_reason(error),
+                retained = retained()
+            )
+            .into_owned(),
         ),
     }
 }
@@ -199,7 +221,7 @@ impl LiveBar {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr!(live_placeholder))
+                .placeholder(t!("live_placeholder"))
                 .masked(true)
         });
 
@@ -225,7 +247,7 @@ impl LiveBar {
             window,
             |this, window, cx| {
                 this.url_input.update(cx, |input, cx| {
-                    input.set_placeholder(tr!(live_placeholder), window, cx);
+                    input.set_placeholder(t!("live_placeholder"), window, cx);
                 });
             },
         );
@@ -331,21 +353,21 @@ impl LiveBar {
         let invalid = !url.trim().is_empty() && protocol.is_none();
         let http = protocol.is_some_and(LiveProtocol::supports_strip);
         let warning = if self.strip_transport && http {
-            tr!(live_strip_help)
+            t!("live_strip_help")
         } else if http {
-            tr!(live_keep_help)
+            t!("live_keep_help")
         } else if invalid {
-            tr!(live_invalid)
+            t!("live_invalid")
         } else {
-            tr!(live_help)
+            t!("live_help")
         };
         let strip = Checkbox::new("live-strip-transport")
             .small()
             .flex_none()
-            .label(tr!(live_strip))
+            .label(gpui::SharedString::from(t!("live_strip")))
             .checked(self.strip_transport)
             .disabled(pending)
-            .tooltip(tr!(live_strip_hint))
+            .tooltip(t!("live_strip_hint"))
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.strip_transport = *checked;
                 cx.notify();
@@ -355,12 +377,12 @@ impl LiveBar {
                 div()
                     .flex_none()
                     .text_color(colors::text_secondary())
-                    .child(tr!(live_url)),
+                    .child(t!("live_url")),
             )
             .child(
                 div().flex_1().min_w(px(136.)).child(
                     Input::new(&self.url_input)
-                        .aria_label(tr!(live_url))
+                        .aria_label(t!("live_url"))
                         .small()
                         .mask_toggle()
                         .readonly(pending),
@@ -372,25 +394,25 @@ impl LiveBar {
             .child(
                 primary("live-connect-btn")
                     .label(if pending {
-                        tr!(live_connecting_progress)
+                        t!("live_connecting_progress")
                     } else {
-                        tr!(stage_connection)
+                        t!("stage_connection")
                     })
-                    .tooltip(tr!(live_open))
+                    .tooltip(t!("live_open"))
                     .disabled(!enabled)
                     .on_click(cx.listener(|this, _, w, cx| this.connect_current_url(w, cx))),
             )
             .child(
                 tool("live-cancel-btn")
                     .label(if pending {
-                        tr!(filter_bar_hide)
+                        t!("filter_bar_hide")
                     } else {
-                        tr!(export_cancel)
+                        t!("export_cancel")
                     })
                     .tooltip(if pending {
-                        tr!(live_background)
+                        t!("live_background")
                     } else {
-                        tr!(live_close)
+                        t!("live_close")
                     })
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
@@ -405,7 +427,7 @@ impl LiveBar {
             .child(header)
             .child(
                 Self::row().when(http, |el| el.child(strip)).child(
-                    readout("capture-retention", warning)
+                    readout("capture-retention", warning.clone())
                         .flex_1()
                         .min_w(px(122.))
                         .text_color(if invalid || self.strip_transport {
@@ -470,7 +492,10 @@ impl LiveBar {
         let position = tab
             .inspected_frame()
             .filter(|_| running && (live.paused || !live.following));
-        let detail = position.map_or_else(|| detail.clone(), |id| tr!(live_view, detail, id.0));
+        let detail = position.map_or_else(
+            || detail.clone(),
+            |id| t!("live_view", position = detail, record = id.0).into_owned(),
+        );
         let compact = width < px(980.) * crate::design::current().text_size.factor();
         let at_head = live.following && !live.paused;
         let control = |button: gpui_kit::component::button::Button, act: Control| {
@@ -495,9 +520,9 @@ impl LiveBar {
                     colors::audio()
                 };
                 let label = if percent == 0 {
-                    tr!(live_low_usage).to_string()
+                    t!("live_low_usage").into_owned()
                 } else {
-                    tr!(live_usage, percent)
+                    t!("live_usage", percent = percent).into_owned()
                 };
                 el.child(
                     readout("live-budget", format!("{label} · {explanation}"))
@@ -529,19 +554,22 @@ impl LiveBar {
             .when_some(transport, |el, view| {
                 if view == TransportView::NotCaptured {
                     return el.child(
-                        readout("live-media-only", tr!(live_no_http_hint))
+                        readout("live-media-only", t!("live_no_http_hint"))
                             .flex_none()
-                            .child(StatusBadge::new(tr!(live_no_http)).config())
-                            .tooltip(|w, cx| Tooltip::new(tr!(live_reconnect)).build(w, cx)),
+                            .child(StatusBadge::new(t!("live_no_http")).config())
+                            .tooltip(|w, cx| {
+                                Tooltip::new(gpui::SharedString::from(t!("live_reconnect")))
+                                    .build(w, cx)
+                            }),
                     );
                 }
                 el.child(
                     Checkbox::new(("live-strip-view", id.0 as usize))
                         .small()
                         .flex_none()
-                        .label(tr!(live_hide_http))
+                        .label(gpui::SharedString::from(t!("live_hide_http")))
                         .checked(view == TransportView::MediaOnly)
-                        .tooltip(tr!(live_hide_hint))
+                        .tooltip(t!("live_hide_hint"))
                         .on_click(cx.listener(move |this, checked: &bool, w, cx| {
                             if this.services.engine.read(cx).active_tab().id == id {
                                 this.services.dispatch(
@@ -557,14 +585,14 @@ impl LiveBar {
                 el.child(control(
                     action("live-follow-btn")
                         .label(if at_head {
-                            tr!(live_hold)
+                            t!("live_hold")
                         } else {
-                            tr!(live_resume_live)
+                            t!("live_resume_live")
                         })
                         .tooltip(if at_head {
-                            tr!(live_hold_hint)
+                            t!("live_hold_hint")
                         } else {
-                            tr!(live_resume_hint)
+                            t!("live_resume_hint")
                         })
                         .when(at_head, |btn| btn.outline())
                         .when(!at_head, |btn| btn.primary()),
@@ -579,22 +607,22 @@ impl LiveBar {
                             IconName::Pause
                         })
                         .label(if live.paused {
-                            tr!(live_resume)
+                            t!("live_resume")
                         } else {
-                            tr!(live_freeze)
+                            t!("live_freeze")
                         })
                         .tooltip(if live.paused {
-                            tr!(live_resume_data)
+                            t!("live_resume_data")
                         } else {
-                            tr!(live_freeze_hint)
+                            t!("live_freeze_hint")
                         }),
                     Control::Freeze,
                 ))
                 .when(keyframe, |el| {
                     el.child(control(
                         tool("live-idr-btn")
-                            .label(tr!(live_keyframe))
-                            .tooltip(tr!(live_keyframe_hint)),
+                            .label(t!("live_keyframe"))
+                            .tooltip(t!("live_keyframe_hint")),
                         Control::Keyframe,
                     ))
                 })
@@ -604,8 +632,8 @@ impl LiveBar {
                     action("live-stop-btn")
                         .danger()
                         .icon(IconName::Square)
-                        .label(tr!(live_stop))
-                        .tooltip(tr!(live_stop_hint)),
+                        .label(t!("live_stop"))
+                        .tooltip(t!("live_stop_hint")),
                     Control::Stop,
                 ))
             })
@@ -706,11 +734,14 @@ mod tests {
         }
         assert!(failure_reason(&CaptureIssue::MissingInit).contains("moov"));
         assert!(failure_reason(&CaptureIssue::MissingFragment).contains("moof"));
-        assert_eq!(failure_reason(&CaptureIssue::Refused), tr!(capture_refused));
+        assert_eq!(
+            failure_reason(&CaptureIssue::Refused),
+            t!("capture_refused")
+        );
         for status in [401, 403, 404, 503] {
             assert_eq!(
                 failure_reason(&CaptureIssue::HttpStatus(status)),
-                tr!(capture_status, status)
+                t!("capture_status", status = status).into_owned()
             );
         }
     }
@@ -768,7 +799,7 @@ mod tests {
         usage.bytes = 1024;
         assert_eq!(budget(usage).0, 100);
         assert!(budget(usage).1.contains("81 / 100"));
-        assert!(budget(usage).1.contains("协议字节"));
+        assert!(budget(usage).1.contains("protocol bytes"));
     }
 
     #[test]
@@ -785,7 +816,7 @@ mod tests {
         for following in [true, false] {
             live.following = following;
             let (_, _, detail) = capture_feedback(&streaming, &live, true, snapshot);
-            assert!(detail.ends_with("已索引 2.4 KiB"));
+            assert!(detail.ends_with("Indexed 2.4 KiB"));
             assert!(!detail.contains("5.1 KiB"));
         }
         live.is_live = false;
@@ -797,7 +828,7 @@ mod tests {
         assert!(
             capture_feedback(&stopped, &live, false, snapshot)
                 .2
-                .ends_with("已索引 2.4 KiB")
+                .ends_with("Indexed 2.4 KiB")
         );
     }
 
@@ -813,9 +844,9 @@ mod tests {
             bytes: 4096,
         };
         let (badge, _, detail) = capture_feedback(&paused, &live, true, snapshot);
-        assert_eq!(badge, "已冻结");
-        assert!(detail.contains("仍在接收") && detail.contains("12 条记录"));
-        assert!(detail.contains("快照 7 条 · 已索引 1.0 KiB"));
+        assert_eq!(badge, "Frozen");
+        assert!(detail.contains("Receiving") && detail.contains("Records: 12"));
+        assert!(detail.contains("Snapshot records: 7 · Indexed 1.0 KiB"));
         let stopped = LiveStatus::Stopped {
             frames: 12,
             packets: 31,
@@ -824,22 +855,25 @@ mod tests {
         live.is_live = false;
         assert_eq!(
             capture_feedback(&paused, &live, true, snapshot).0,
-            "正在收尾"
+            "Finishing"
         );
         assert_eq!(
             capture_feedback(&stopped, &live, true, snapshot).0,
-            "正在收尾"
+            "Finishing"
         );
         let (badge, _, detail) = capture_feedback(&stopped, &live, false, snapshot);
-        assert_eq!(badge, "已停止");
-        assert_eq!(detail, "保留 7 条记录 · 16 个包 · 已索引 1.0 KiB");
+        assert_eq!(badge, "Stopped");
+        assert_eq!(
+            detail,
+            "Retained Records: 7 · Packets: 16 · Indexed 1.0 KiB"
+        );
         let limit = LiveStatus::Failed(CaptureIssue::Limit {
             max_bytes: 123,
             max_records: 20,
         });
         assert_eq!(
             capture_feedback(&limit, &live, false, snapshot).0,
-            "已达上限"
+            "Limit reached"
         );
     }
 }

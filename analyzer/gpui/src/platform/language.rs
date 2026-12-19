@@ -5,8 +5,42 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use analyzer_app::messages::Language;
 use gpui::{App, Global};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    English,
+    SimplifiedChinese,
+}
+
+impl Language {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::SimplifiedChinese => "zh-CN",
+        }
+    }
+
+    /// Resolve an ordered list of OS language preferences, ignoring unsupported
+    /// languages. All Chinese variants use our Simplified Chinese catalog.
+    pub fn resolve(locales: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        for locale in locales {
+            let code = locale
+                .as_ref()
+                .trim()
+                .split(['-', '_', '.', '@'])
+                .next()
+                .unwrap_or_default();
+            if code.eq_ignore_ascii_case("zh") {
+                return Self::SimplifiedChinese;
+            }
+            if code.eq_ignore_ascii_case("en") {
+                return Self::English;
+            }
+        }
+        Self::English
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Preference {
@@ -103,7 +137,6 @@ impl LanguageSettings {
 
     fn apply(self, cx: &mut App) {
         let language = self.preference.resolve();
-        language.select();
         gpui_kit::component::set_locale(language.tag());
         cx.set_global(self);
     }
@@ -112,6 +145,17 @@ impl LanguageSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Language::{English, SimplifiedChinese};
+
+    #[test]
+    fn resolves_system_preferences_in_order() {
+        for code in ["zh-Hans-CN", "ZH_cn.UTF-8", "zh", "zh-Hant-TW"] {
+            assert_eq!(Language::resolve(["fr", code, "en"]), SimplifiedChinese);
+        }
+        assert_eq!(Language::resolve(["en-GB", "zh-CN"]), English);
+        assert_eq!(Language::resolve(["ja-JP", "C", "zho"]), English);
+        assert_eq!(Language::resolve(Vec::<String>::new()), English);
+    }
 
     #[test]
     fn preference_round_trip_preserves_system_mode() {

@@ -1,9 +1,10 @@
 //! AVC and HEVC inspection uses source coordinates. Keep the overlay out of the RGB
 //! texture so toggling it never changes the sampled values or histogram.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use analyzer_app::{AppCommand, StageDataKind, project_video_block, tr};
+use analyzer_app::{AppCommand, StageDataKind, project_video_block};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{
     BlockDetails, BlockRect, DecodedVideoFrame, MotionVector, Prediction, VideoBlock, VideoBlockMap,
@@ -20,6 +21,7 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use image::{Rgba, RgbaImage};
+use rust_i18n::t;
 
 use crate::{
     design::colors,
@@ -33,29 +35,29 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
     let modes = [
         (
             BlockOverlay::Off,
-            tr!(video_picture),
-            tr!(video_picture_hint),
+            t!("video_picture"),
+            t!("video_picture_hint"),
         ),
         (
             BlockOverlay::Grid,
-            tr!(video_blocks),
-            tr!(video_blocks_hint),
+            t!("video_blocks"),
+            t!("video_blocks_hint"),
         ),
-        (BlockOverlay::Qp, "QP", tr!(video_qp_hint)),
+        (BlockOverlay::Qp, "QP".into(), t!("video_qp_hint")),
         (
             BlockOverlay::Motion,
-            tr!(video_motion),
-            tr!(video_motion_hint),
+            t!("video_motion"),
+            t!("video_motion_hint"),
         ),
         (
             BlockOverlay::References,
-            tr!(video_lists),
-            tr!(video_lists_hint),
+            t!("video_lists"),
+            t!("video_lists_hint"),
         ),
         (
             BlockOverlay::Prediction,
-            tr!(video_prediction),
-            tr!(video_prediction_hint),
+            t!("video_prediction"),
+            t!("video_prediction_hint"),
         ),
     ];
     let selected = video.blocks;
@@ -64,14 +66,14 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
         let label = modes
             .iter()
             .find(|(mode, ..)| *mode == selected)
-            .map_or(tr!(video_picture), |(_, label, _)| *label);
+            .map_or(t!("video_picture"), |(_, label, _)| label.clone());
         return crate::components::action("video-overlay-menu")
             .label(label)
             .dropdown_caret(true)
             .outline()
-            .tooltip(tr!(video_layers))
+            .tooltip(t!("video_layers"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for (mode, name, _) in modes {
+                for (mode, name, _) in modes.iter().cloned() {
                     let vp = viewport.clone();
                     menu = menu.item(PopupMenuItem::new(name).checked(mode == selected).on_click(
                         move |_, _, cx| super::update_video(&vp, cx, |v| v.blocks = mode),
@@ -161,18 +163,18 @@ impl Band {
         }
     }
 
-    fn swatch(self) -> (&'static str, Hsla) {
+    fn swatch(self) -> (Cow<'static, str>, Hsla) {
         match self {
-            Self::L0 => ("L0", motion_color(0)),
-            Self::L1 => ("L1", motion_color(1)),
-            Self::Both => ("Bi", colors::escape()),
-            Self::NoRef => (tr!(video_no_ref), colors::delta()),
-            Self::Unknown => (tr!(video_unknown), colors::danger()),
-            Self::Mode(Prediction::Intra) => ("Intra", colors::audio()),
-            Self::Mode(Prediction::Inter) => ("Inter", colors::field()),
-            Self::Mode(Prediction::Skip) => ("Skip", colors::warning()),
-            Self::Mode(Prediction::Direct) => ("Direct", colors::escape()),
-            Self::Mode(Prediction::Pcm) => ("PCM", colors::text_muted()),
+            Self::L0 => ("L0".into(), motion_color(0)),
+            Self::L1 => ("L1".into(), motion_color(1)),
+            Self::Both => ("Bi".into(), colors::escape()),
+            Self::NoRef => (t!("video_no_ref"), colors::delta()),
+            Self::Unknown => (t!("video_unknown"), colors::danger()),
+            Self::Mode(Prediction::Intra) => ("Intra".into(), colors::audio()),
+            Self::Mode(Prediction::Inter) => ("Inter".into(), colors::field()),
+            Self::Mode(Prediction::Skip) => ("Skip".into(), colors::warning()),
+            Self::Mode(Prediction::Direct) => ("Direct".into(), colors::escape()),
+            Self::Mode(Prediction::Pcm) => ("PCM".into(), colors::text_muted()),
         }
     }
 }
@@ -576,18 +578,18 @@ pub(super) fn readout(
     let Some(block) = video.probe().and_then(|(x, y)| map.at(x, y)) else {
         let details = map.at(0, 0)?.details;
         let message = if video.blocks == BlockOverlay::Motion {
-            tr!(video_motion_help)
+            t!("video_motion_help")
         } else if video
             .visible_pixels()
             .is_some_and(|area| dense(area, sample_step(video.blocks, details)))
         {
             match video.blocks {
-                BlockOverlay::Grid => tr!(video_blocks_help),
-                BlockOverlay::Qp => tr!(video_qp_help),
-                _ => tr!(video_cells_help),
+                BlockOverlay::Grid => t!("video_blocks_help"),
+                BlockOverlay::Qp => t!("video_qp_help"),
+                _ => t!("video_cells_help"),
             }
         } else {
-            tr!(video_pin_help)
+            t!("video_pin_help")
         };
         if video.blocks == BlockOverlay::Qp {
             row = row.child("QP");
@@ -624,7 +626,7 @@ pub(super) fn readout(
         .picture_references(frame_id)
         .and_then(|picture| project_video_block(picture, block))
     else {
-        return Some(row.child(tr!(video_missing_slice)).into_any_element());
+        return Some(row.child(t!("video_missing_slice")).into_any_element());
     };
     let locked = video.locked.is_some();
     let tooltip = probe.tooltip;
@@ -640,14 +642,15 @@ pub(super) fn readout(
             services,
             locked,
             "video-slice",
-            tr!(video_slice, block.slice_index + 1),
+            t!("video_slice", slice = block.slice_index + 1).into_owned(),
             EntityAnchor::SubUnit(probe.slice),
-            tr!(video_slice_hint, block.slice_qp_y),
+            t!("video_slice_hint", qp = block.slice_qp_y).into_owned(),
         ));
     for (list, motion) in probe.motion.into_iter().enumerate() {
         let Some(motion) = motion else {
             if let Some(mv) = block.motion[list] {
-                row = row.child(tr!(video_unresolved, list, mv.ref_idx));
+                row =
+                    row.child(t!("video_unresolved", list = list, index = mv.ref_idx).into_owned());
             }
             continue;
         };
@@ -671,7 +674,7 @@ pub(super) fn readout(
         row = row.child(
             div()
                 .text_color(colors::text_muted())
-                .child(tr!(video_hover)),
+                .child(t!("video_hover")),
         );
     }
     Some(row.into_any_element())

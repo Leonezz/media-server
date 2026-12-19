@@ -1,4 +1,4 @@
-use analyzer_app::{AppCommand, FilterPreset, FilterState, SessionState, tr};
+use analyzer_app::{AppCommand, FilterPreset, FilterState, SessionState};
 use analyzer_core::{EntityAnchor, FieldRegistry, FilterMode, MediaTrack, TrackKind};
 use gpui::{
     App, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement, IntoElement,
@@ -12,6 +12,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     separator::Separator,
 };
+use rust_i18n::t;
 
 use crate::{
     components::segmented,
@@ -37,7 +38,7 @@ impl FilterBar {
 
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr!(filter_bar_placeholder))
+                .placeholder(t!("filter_bar_placeholder"))
                 .default_value(initial_value)
         });
 
@@ -47,7 +48,7 @@ impl FilterBar {
             window,
             |this, window, cx| {
                 this.filter_input.update(cx, |input, cx| {
-                    input.set_placeholder(tr!(filter_bar_placeholder), window, cx);
+                    input.set_placeholder(t!("filter_bar_placeholder"), window, cx);
                 });
             },
         );
@@ -160,14 +161,14 @@ impl FilterBar {
         let button = Button::new(("filter-track", id.0 as usize))
             .xsmall()
             .icon(icon)
-            .accessibility_label(tr!(filter_bar_visibility, label))
+            .accessibility_label(t!("filter_bar_visibility", track = label).into_owned())
             .label(label)
             .selected(visible)
             .toggled(visible)
             .tooltip(if visible {
-                tr!(filter_bar_hide_help)
+                t!("filter_bar_hide_help")
             } else {
-                tr!(filter_bar_show_help)
+                t!("filter_bar_show_help")
             })
             .on_click(move |_, w, cx| {
                 toggle.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx)
@@ -184,15 +185,15 @@ impl FilterBar {
                 let change = services.clone();
                 let inspect = services.clone();
                 let toggle = if visible {
-                    tr!(filter_bar_hide_track)
+                    t!("filter_bar_hide_track")
                 } else {
-                    tr!(filter_bar_show_track)
+                    t!("filter_bar_show_track")
                 };
                 menu.item(PopupMenuItem::new(toggle).on_click(move |_, w, cx| {
                     change.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx);
                 }))
                 .item(
-                    PopupMenuItem::new(tr!(filter_bar_config)).on_click(move |_, w, cx| {
+                    PopupMenuItem::new(t!("filter_bar_config")).on_click(move |_, w, cx| {
                         inspect.dispatch(
                             AppCommand::OpenInView {
                                 view: analyzer_app::AnalysisView::Bitstream,
@@ -208,10 +209,10 @@ impl FilterBar {
 
     fn presets(&self, filter: &FilterState) -> impl IntoElement + use<> {
         let presets = [
-            (tr!(filter_bar_keyframes), FilterPreset::Keyframes),
-            (tr!(filter_bar_errors), FilterPreset::Errors),
-            (tr!(action_video), FilterPreset::VideoOnly),
-            ("CTS != 0", FilterPreset::NonZeroCts),
+            (t!("filter_bar_keyframes"), FilterPreset::Keyframes),
+            (t!("filter_bar_errors"), FilterPreset::Errors),
+            (t!("action_video"), FilterPreset::VideoOnly),
+            ("CTS != 0".into(), FilterPreset::NonZeroCts),
         ];
         let has_text = !filter.filter_input.is_empty();
         let can_reset =
@@ -220,21 +221,22 @@ impl FilterBar {
         let label = presets
             .iter()
             .find(|(_, value)| *value == active && has_text)
-            .map(|(name, _)| *name);
+            .map(|(name, _)| name.clone());
+        let has_preset = label.is_some();
         let services = self.services.clone();
         let button = Button::new("filter-presets-btn")
             .icon(IconName::Funnel)
-            .label(label.unwrap_or(tr!(filter_bar_presets)))
+            .label(label.unwrap_or(t!("filter_bar_presets")))
             .dropdown_caret(true)
             .xsmall()
-            .tooltip(tr!(filter_bar_preset_help));
-        let button = if label.is_some() {
+            .tooltip(t!("filter_bar_preset_help"));
+        let button = if has_preset {
             button.primary()
         } else {
             button.outline()
         };
         button.dropdown_menu(move |mut menu, _, _| {
-            for (name, preset) in presets {
+            for (name, preset) in presets.iter().cloned() {
                 let svc = services.clone();
                 menu = menu.item(
                     PopupMenuItem::new(name)
@@ -248,7 +250,7 @@ impl FilterBar {
             let reset = services.clone();
             menu.separator()
                 .item(
-                    PopupMenuItem::new(tr!(filter_bar_clear))
+                    PopupMenuItem::new(t!("filter_bar_clear"))
                         .disabled(!has_text)
                         .on_click(move |_, w, cx| {
                             clear.dispatch(
@@ -259,7 +261,7 @@ impl FilterBar {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new(tr!(filter_bar_reset))
+                    PopupMenuItem::new(t!("filter_bar_reset"))
                         .disabled(!can_reset)
                         .on_click(move |_, w, cx| {
                             reset.dispatch(AppCommand::ClearFilter, Some(w), cx);
@@ -277,15 +279,15 @@ impl FilterBar {
                 (
                     "match-next-btn",
                     IconName::ChevronDown,
-                    tr!(filter_bar_next),
-                    tr!(filter_bar_next_key),
+                    t!("filter_bar_next"),
+                    t!("filter_bar_next_key"),
                 )
             } else {
                 (
                     "match-prev-btn",
                     IconName::ChevronUp,
-                    tr!(filter_bar_prev),
-                    tr!(filter_bar_prev_key),
+                    t!("filter_bar_prev"),
+                    t!("filter_bar_prev_key"),
                 )
             };
             Button::new(id)
@@ -300,11 +302,11 @@ impl FilterBar {
         let svc = self.services.clone();
         let mode_control = segmented(
             "filter-mode",
-            tr!(filter_bar_unmatched),
+            t!("filter_bar_unmatched"),
             mode,
             &[
-                (tr!(filter_bar_hide), FilterMode::Filter),
-                (tr!(filter_bar_dim), FilterMode::Highlight),
+                (t!("filter_bar_hide"), FilterMode::Filter),
+                (t!("filter_bar_dim"), FilterMode::Highlight),
             ],
             move |value, w, cx| {
                 if value != mode {
@@ -320,9 +322,9 @@ impl FilterBar {
             .text_color(colors::text_secondary())
             .when(filter.has_active_query(), |el| {
                 let label = match (count, filter.filter_match_cursor) {
-                    (0, _) => tr!(filter_bar_empty).to_owned(),
+                    (0, _) => t!("filter_bar_empty").into_owned(),
                     (_, Some(i)) => format!("{}/{count}", i + 1),
-                    _ => tr!(filter_bar_count, count),
+                    _ => t!("filter_bar_count", count = count).into_owned(),
                 };
                 el.child(label)
                     .child(
@@ -335,7 +337,7 @@ impl FilterBar {
                     )
                     .child(Separator::vertical().h(px(14.)))
             })
-            .child(tr!(filter_bar_no_match))
+            .child(t!("filter_bar_no_match"))
             .child(mode_control)
     }
 
@@ -360,7 +362,7 @@ impl FilterBar {
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.filter_input)
-                        .aria_label(tr!(filter_bar_title))
+                        .aria_label(t!("filter_bar_title"))
                         .small()
                         .cleanable(true),
                 ),
@@ -460,14 +462,18 @@ impl Render for FilterBar {
             .when(editing || filter_error.is_some(), |el| {
                 let (hint, color) = match filter_error {
                     Some(error) => (
-                        tr!(
-                            filter_bar_invalid,
-                            analyzer_app::messages::Language::current().analyzer_error(&error)
-                        ),
+                        t!(
+                            "filter_bar_invalid",
+                            reason = analyzer_app::messages::analyzer_error(
+                                &error,
+                                &rust_i18n::locale()
+                            )
+                        )
+                        .into_owned(),
                         colors::danger(),
                     ),
-                    None if has_matches => (tr!(filter_bar_navigate).into(), colors::text_muted()),
-                    None => (tr!(filter_bar_help).into(), colors::text_muted()),
+                    None if has_matches => (t!("filter_bar_navigate").into(), colors::text_muted()),
+                    None => (t!("filter_bar_help").into(), colors::text_muted()),
                 };
                 el.child(
                     div()
@@ -482,7 +488,7 @@ impl Render for FilterBar {
                                 div()
                                     .flex_none()
                                     .text_color(colors::text_muted())
-                                    .child(tr!(filter_bar_complete)),
+                                    .child(t!("filter_bar_complete")),
                             )
                         })
                         .children(suggestions.into_iter().enumerate().map(|(i, sug)| {

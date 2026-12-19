@@ -4,7 +4,7 @@ mod interleave;
 
 use analyzer_app::{
     AppCommand, SessionState, TimelineAxisMode as Axis, TimingField, TimingMode, TimingWindow,
-    format_micros, timing_window, tr,
+    format_micros, timing_window,
 };
 use analyzer_core::{EntityAnchor, FrameKind};
 use gpui::{
@@ -13,6 +13,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{button::Button, tooltip::Tooltip};
+use rust_i18n::t;
 
 use crate::{
     components::{action, data, segmented, toggle, tool, toolbar_icon, workspace::toolbar},
@@ -30,15 +31,16 @@ fn track_controls(services: &AppServices, tab: &SessionState) -> Div {
             let id = track.id;
             let showing = !tab.filter.hidden_tracks.contains(&id);
             let svc = services.clone();
-            let label = tr!(
-                timing_axis,
-                if showing {
-                    tr!(filter_bar_hide)
+            let label = t!(
+                "timing_axis",
+                axis = if showing {
+                    t!("filter_bar_hide")
                 } else {
-                    tr!(workbench_show)
+                    t!("workbench_show")
                 },
-                track.label
-            );
+                suffix = track.label
+            )
+            .into_owned();
             toggle(tool(("time-track", id.0 as usize)), showing)
                 .label(format!("T{}  {}", id.0, track.codec.short_name()))
                 .tooltip(label.clone())
@@ -47,16 +49,6 @@ fn track_controls(services: &AppServices, tab: &SessionState) -> Div {
                     svc.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx)
                 })
         }))
-}
-
-fn clock_label(clock: Axis) -> &'static str {
-    match clock {
-        Axis::Source => tr!(timing_index),
-        Axis::Decode => "DTS",
-        Axis::Presentation => "PTS",
-        Axis::Arrival => tr!(timing_arrival),
-        Axis::PictureOrder => "POC",
-    }
 }
 
 struct Order<'a> {
@@ -89,18 +81,18 @@ impl Order<'_> {
         let label = format!(
             "{} · #{}  {badge} · {} {value}{}",
             if lower {
-                tr!(timing_sorted)
+                t!("timing_sorted")
             } else {
-                tr!(timing_order)
+                t!("timing_order")
             },
             id.0,
-            clock_label(clock),
+            clock.label(),
             if p.damaged {
-                tr!(timing_damaged)
+                t!("timing_damaged")
             } else if p.propagated {
-                tr!(timing_affected)
+                t!("timing_affected")
             } else {
-                ""
+                "".into()
             }
         );
         let svc = self.services.clone();
@@ -183,9 +175,9 @@ impl Order<'_> {
                 .child(name)
         };
         let source = match top {
-            Axis::Source => tr!(timing_order).to_owned(),
-            Axis::PictureOrder => tr!(timing_poc).to_owned(),
-            t => tr!(timing_clock, clock_label(t)),
+            Axis::Source => t!("timing_order").into_owned(),
+            Axis::PictureOrder => t!("timing_poc").into_owned(),
+            t => t!("timing_clock", clock = t.label()).into_owned(),
         };
         let top_row = div()
             .flex_none()
@@ -204,15 +196,22 @@ impl Order<'_> {
                         .text_color(colors::text_muted())
                         .text_size(metrics().small)
                         .font_weight(FontWeight::NORMAL)
-                        .child(tr!(timing_neighbors, p.track.0, m.points.len())),
+                        .child(
+                            t!(
+                                "timing_neighbors",
+                                track = p.track.0,
+                                count = m.points.len()
+                            )
+                            .into_owned(),
+                        ),
                 ),
             )
             .child(top_row);
         let dest = match m.clock {
-            Axis::Presentation => tr!(timing_presentation),
-            Axis::Decode => tr!(timing_decode),
-            Axis::Arrival => tr!(timing_receive),
-            Axis::PictureOrder => tr!(timing_poc_order),
+            Axis::Presentation => t!("timing_presentation"),
+            Axis::Decode => t!("timing_decode"),
+            Axis::Arrival => t!("timing_receive"),
+            Axis::PictureOrder => t!("timing_poc_order"),
             Axis::Source => return graph,
         };
         graph
@@ -231,16 +230,16 @@ impl Order<'_> {
                     .justify_between()
                     .min_h(metrics().row)
                     .gap_3()
-                    .child(label(dest.to_owned()))
+                    .child(label(dest.into_owned()))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .text_color(colors::text_muted())
                             .child(if m.order.len() < m.points.len() {
-                                tr!(timing_no_clock)
+                                t!("timing_no_clock")
                             } else {
-                                tr!(timing_link)
+                                t!("timing_link")
                             }),
                     ),
             )
@@ -325,16 +324,16 @@ fn clock_readout(
             p.id.0,
             p.readout(axis)
         ),
-        _ if axis == Axis::Source => tr!(timing_no_timestamp).to_owned(),
-        _ if !media => tr!(timing_config).to_owned(),
-        _ => tr!(timing_no_previous).to_owned(),
+        _ if axis == Axis::Source => t!("timing_no_timestamp").into_owned(),
+        _ if !media => t!("timing_config").into_owned(),
+        _ => t!("timing_no_previous").into_owned(),
     };
     let first = if axis == Axis::Source {
-        tr!(timing_file_index).to_owned()
+        t!("timing_file_index").into_owned()
     } else if rollback {
-        tr!(timing_regression).to_owned()
+        t!("timing_regression").into_owned()
     } else {
-        tr!(timing_delta, clock_label(axis))
+        t!("timing_delta", delta = axis.label()).into_owned()
     };
     let value = if axis == Axis::Source {
         p.readout(axis)
@@ -343,30 +342,30 @@ fn clock_readout(
     };
     let second = if let (Some(pts), Some(dts)) = (p.pts, p.dts) {
         data::measurement(
-            tr!(timing_pts_delta),
+            t!("timing_pts_delta"),
             format_micros(pts.saturating_sub(dts)),
             format!("PTS {} · DTS {}", format_micros(pts), format_micros(dts)),
             colors::text_primary(),
         )
     } else if let Some(arrival) = p.arrival {
         data::measurement(
-            tr!(timing_first_packet),
+            t!("timing_first_packet"),
             format_micros(arrival),
-            tr!(timing_packets, p.packets),
+            t!("timing_packets", count = p.packets).into_owned(),
             colors::text_primary(),
         )
     } else if let Some(poc) = p.poc {
         data::measurement(
-            tr!(timing_picture_order),
+            t!("timing_picture_order"),
             format!("POC {poc}"),
             format!("GOP {}", p.gop),
             colors::text_primary(),
         )
     } else {
         data::measurement(
-            tr!(locate_presentation),
+            t!("locate_presentation"),
             p.readout(Axis::Presentation),
-            tr!(timing_track_record, p.track.0, p.id.0),
+            t!("timing_track_record", track = p.track.0, record = p.id.0).into_owned(),
             colors::text_primary(),
         )
     };
@@ -398,8 +397,8 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-previous")
                 .icon(IconName::ArrowLeft)
-                .label(tr!(timing_prev_record, frame.0))
-                .tooltip(tr!(timing_prev_hint))
+                .label(t!("timing_prev_record", record = frame.0).into_owned())
+                .tooltip(t!("timing_prev_hint"))
                 .on_click(move |_, w, cx| {
                     let cmd = if axis == Axis::Decode {
                         AppCommand::SelectTimingField {
@@ -418,8 +417,8 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-evidence")
                 .icon(IconName::Clock)
-                .label(tr!(timing_dts, current.0))
-                .tooltip(tr!(timing_flv))
+                .label(t!("timing_dts", record = current.0).into_owned())
+                .tooltip(t!("timing_flv"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         AppCommand::SelectTimingField {
@@ -437,7 +436,7 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             action("reveal-timing-record")
                 .outline()
-                .label(tr!(timing_hidden))
+                .label(t!("timing_hidden"))
                 .on_click(move |_, w, cx| svc.dispatch(AppCommand::ClearFilter, Some(w), cx)),
         );
     }
@@ -457,11 +456,11 @@ fn inspect(services: &AppServices, tab: &SessionState, width: f32) -> Button {
     toolbar_icon(
         action("inspect-timing-field").outline(),
         IconName::Binary,
-        tr!(overview_bitstream),
+        t!("overview_bitstream"),
         width <= 680.,
     )
-    .accessibility_label(tr!(timing_expand))
-    .tooltip(tr!(timing_inspect))
+    .accessibility_label(t!("timing_expand"))
+    .tooltip(t!("timing_inspect"))
     .on_click(move |_, w, cx| {
         svc.dispatch(
             AppCommand::OpenInView {
@@ -478,12 +477,12 @@ fn clock_picker(services: &AppServices, model: &TimingWindow) -> Div {
     let options: Vec<_> = model
         .available
         .iter()
-        .map(|&axis| (clock_label(axis), axis))
+        .map(|&axis| (axis.label(), axis))
         .collect();
     let svc = services.clone();
     segmented(
         "time-axis",
-        tr!(timing_sort),
+        t!("timing_sort"),
         model.clock,
         &options,
         move |axis, w, cx| svc.dispatch(AppCommand::SetTimelineAxis(axis), Some(w), cx),
@@ -504,12 +503,12 @@ pub fn render(
     let tab = services.engine.read(cx).active_tab();
     let svc = services.clone();
     let mut modes = vec![
-        (tr!(timing_track_order), TimingMode::Track),
-        (tr!(guide_interleave), TimingMode::Interleave),
+        (t!("timing_track_order"), TimingMode::Track),
+        (t!("guide_interleave"), TimingMode::Interleave),
     ];
     let can_map = tab.can_map_record();
     if can_map {
-        modes.push((tr!(timing_map), TimingMode::ByteMap));
+        modes.push((t!("timing_map"), TimingMode::ByteMap));
     }
     let active = if !can_map && tab.timing_mode == TimingMode::ByteMap {
         TimingMode::Track
@@ -518,7 +517,7 @@ pub fn render(
     };
     let mode = segmented(
         "timing-mode",
-        tr!(timing_title),
+        t!("timing_title"),
         active,
         &modes,
         move |mode, w, cx| svc.dispatch(AppCommand::SetTimingMode(mode), Some(w), cx),
@@ -542,24 +541,24 @@ pub fn render(
     if let Some(grid) = grid.as_ref() {
         layers = Some(grid.layers);
         details = details
-            .child(data::section(tr!(timing_all)))
+            .child(data::section(t!("timing_all")))
             .child(interleave::render(services, tab, grid))
             .child(
                 div()
                     .text_color(colors::text_secondary())
-                    .child(tr!(timing_columns)),
+                    .child(t!("timing_columns")),
             );
     } else if active == TimingMode::ByteMap
         && let Some(map) = map.as_ref()
     {
         layers = Some(map.layers);
         details = details
-            .child(data::section(tr!(timing_aligned)))
+            .child(data::section(t!("timing_aligned")))
             .child(record_map::render(services, tab, map, width))
             .child(
                 div()
                     .text_color(colors::text_secondary())
-                    .child(tr!(timing_map_help)),
+                    .child(t!("timing_map_help")),
             );
     } else if let Some(lens) = model.as_ref() {
         if lens.available.len() > 1 {
@@ -584,8 +583,8 @@ pub fn render(
     } else {
         details = details.child(data::empty(
             IconName::Clock,
-            tr!(timing_unlinked),
-            tr!(timing_select),
+            t!("timing_unlinked"),
+            t!("timing_select"),
         ));
     }
     if let Some(available) = layers {
@@ -634,7 +633,7 @@ pub fn render(
                                 div()
                                     .text_size(metrics().font)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(tr!(timing_selection)),
+                                    .child(t!("timing_selection")),
                             )
                             .child(layers::controls(services, tab.syntax_scope, map.layers)),
                     )

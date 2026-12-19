@@ -1,12 +1,15 @@
 //! Compare two reconstruction stages for a single locked pixel.
 
-use analyzer_app::{BlockMatrix, MatrixStage, ReconstructionSelection, project_reconstruction, tr};
+use std::borrow::Cow;
+
+use analyzer_app::{BlockMatrix, MatrixStage, ReconstructionSelection, project_reconstruction};
 use analyzer_core::prediction::PredictionTrace;
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement as _,
     Styled, assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::button::Button;
+use rust_i18n::t;
 
 use super::matrix::{Grid, component_picker, select, sign_key};
 use crate::{
@@ -17,17 +20,17 @@ use crate::{
 
 const GRID: f32 = 160.;
 
-fn stage_tip(stage: MatrixStage) -> &'static str {
+fn stage_tip(stage: MatrixStage) -> Cow<'static, str> {
     match stage {
-        MatrixStage::Prediction => tr!(transform_prediction),
-        MatrixStage::Inverse => tr!(transform_inverse),
-        MatrixStage::Residual => tr!(transform_residual),
-        MatrixStage::PreFilter => tr!(transform_sample),
-        MatrixStage::Levels => tr!(transform_coefficients),
-        MatrixStage::Dequant => tr!(transform_dequantized),
-        MatrixStage::DcLevels => tr!(transform_avc_dc),
-        MatrixStage::Hadamard => tr!(transform_hadamard),
-        MatrixStage::DcOutput => tr!(transform_scaled),
+        MatrixStage::Prediction => t!("transform_prediction"),
+        MatrixStage::Inverse => t!("transform_inverse"),
+        MatrixStage::Residual => t!("transform_residual"),
+        MatrixStage::PreFilter => t!("transform_sample"),
+        MatrixStage::Levels => t!("transform_coefficients"),
+        MatrixStage::Dequant => t!("transform_dequantized"),
+        MatrixStage::DcLevels => t!("transform_avc_dc"),
+        MatrixStage::Hadamard => t!("transform_hadamard"),
+        MatrixStage::DcOutput => t!("transform_scaled"),
     }
 }
 
@@ -41,12 +44,12 @@ fn step(
     let next = selection.cell(stage, matrix.adjacent[usize::from(forward)]);
     let svc = services.clone();
     let tip = match (stage.is_sample(), forward) {
-        (true, true) => tr!(transform_next_sample),
-        (true, false) => tr!(transform_prev_sample),
-        (false, true) if stage.is_dc_output() => tr!(transform_next_dc),
-        (false, false) if stage.is_dc_output() => tr!(transform_prev_dc),
-        (false, true) => tr!(transform_next_coeff),
-        (false, false) => tr!(transform_prev_coeff),
+        (true, true) => t!("transform_next_sample"),
+        (true, false) => t!("transform_prev_sample"),
+        (false, true) if stage.is_dc_output() => t!("transform_next_dc"),
+        (false, false) if stage.is_dc_output() => t!("transform_prev_dc"),
+        (false, true) => t!("transform_next_coeff"),
+        (false, false) => t!("transform_prev_coeff"),
     };
     icon_button(
         (
@@ -88,9 +91,9 @@ fn matrix_panel(
         MatrixStage::Prediction | MatrixStage::PreFilter
     );
     let title = if samples {
-        tr!(transform_samples)
+        t!("transform_samples")
     } else {
-        tr!(transform_coeffs)
+        t!("transform_coeffs")
     };
     let mut stages = control_group().flex_wrap();
     for &stage in &matrix.choices {
@@ -119,9 +122,9 @@ fn matrix_panel(
             let active = *zoom;
             *zoom = !active;
             let tip = if active {
-                tr!(transform_full)
+                t!("transform_full")
             } else {
-                tr!(transform_zoom)
+                t!("transform_zoom")
             };
             let svc = services.clone();
             el.child(
@@ -152,7 +155,7 @@ fn matrix_panel(
                 } else {
                     colors::text_secondary()
                 })
-                .child(field.label)
+                .child(field.label.clone())
                 .child(
                     div()
                         .when(!active, |el| el.text_color(colors::text_primary()))
@@ -170,9 +173,9 @@ fn matrix_panel(
                 let svc = services.clone();
                 let next = selection.cell(matrix.stage, marker);
                 let label = if samples {
-                    tr!(dep_pinned)
+                    t!("dep_pinned")
                 } else {
-                    tr!(transform_current_dc)
+                    t!("transform_current_dc")
                 };
                 el.child(
                     tool(("matrix-marker", usize::from(samples)))
@@ -245,7 +248,7 @@ pub(super) fn render(
         .child(
             div()
                 .text_color(colors::warning())
-                .child(tr!(filter_view_pixel, x, y)),
+                .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
         );
     let mut content = div()
         .w_full()
@@ -273,7 +276,7 @@ pub(super) fn render(
                     .p_3()
                     .gap_2()
                     .justify_center()
-                    .child(tr!(transform_empty))
+                    .child(t!("transform_empty"))
                     .child(div().text_color(colors::text_secondary()).child(reason))
                     .into_any_element(),
             };
@@ -297,7 +300,7 @@ pub(super) fn render(
                         .gap_3()
                         .text_color(colors::text_secondary())
                         .when(show_signs, |el| el.child(sign_key()))
-                        .child(tr!(transform_help)),
+                        .child(t!("transform_help")),
                 );
         }
         Err(reason) => {

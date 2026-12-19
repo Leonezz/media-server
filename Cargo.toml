@@ -84,6 +84,7 @@ same-file = "1"
 tempfile = "3"
 dirs = "6"
 sys-locale = "0.3"
+rust-i18n = "4.2.4"
 ring = "0.17.14"
 rustix = { version = "1.1", features = ["fs"] }
 semver = "1.0"

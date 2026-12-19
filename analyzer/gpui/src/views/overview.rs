@@ -1,5 +1,7 @@
 //! First inspection: source and poster on the left, actionable evidence
 //! and tracks on the right. All samples come from the active immutable index.
+use std::borrow::Cow;
+
 use crate::{
     components::{
         StatusBadge, action, bytes,
@@ -11,7 +13,7 @@ use crate::{
 };
 use analyzer_app::{
     AnalysisView, AppCommand, InspectorTab, ListViewTab, OverviewClock, OverviewImages,
-    OverviewProjection, OverviewTrack, SessionState, TransportView, tr,
+    OverviewProjection, OverviewTrack, SessionState, TransportView,
 };
 use analyzer_core::{
     DiagnosticIssue, DiagnosticSeverity, EntityAnchor, FrameId, TrackKind, model::MediaTrack,
@@ -22,13 +24,14 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative,
 };
 use gpui_kit::component::{Icon, Sizable as _};
+use rust_i18n::t;
 
-fn track_type(track: &MediaTrack) -> (IconName, &'static str, String) {
+fn track_type(track: &MediaTrack) -> (IconName, Cow<'static, str>, String) {
     let (icon, name) = match track.kind {
-        TrackKind::Video => (IconName::Film, tr!(action_video)),
-        TrackKind::Audio => (IconName::AudioLines, tr!(action_audio)),
-        TrackKind::Script => (IconName::FileCode, tr!(overview_metadata)),
-        TrackKind::Signaling => (IconName::Radio, tr!(present_signaling)),
+        TrackKind::Video => (IconName::Film, t!("action_video")),
+        TrackKind::Audio => (IconName::AudioLines, t!("action_audio")),
+        TrackKind::Script => (IconName::FileCode, t!("overview_metadata")),
+        TrackKind::Signaling => (IconName::Radio, t!("present_signaling")),
     };
     let mut details = vec![track.codec.short_name().to_owned()];
     if let (Some(width), Some(height)) = (track.width, track.height) {
@@ -38,7 +41,7 @@ fn track_type(track: &MediaTrack) -> (IconName, &'static str, String) {
         details.push(format!("{rate} Hz"));
     }
     if let Some(channels) = track.channels {
-        details.push(tr!(overview_channels, channels));
+        details.push(t!("overview_channels", count = channels).into_owned());
     }
     (icon, name, details.join("   ·   "))
 }
@@ -56,9 +59,11 @@ fn open_frame(services: &AppServices, frame: FrameId, w: &mut Window, cx: &mut A
 
 fn poster_caption(selected: Option<FrameId>, frame: FrameId) -> String {
     match selected {
-        Some(id) if id != frame => tr!(overview_damaged, id.0, frame.0),
-        Some(_) => tr!(overview_current, frame.0),
-        None => tr!(overview_keyframe, frame.0),
+        Some(id) if id != frame => {
+            t!("overview_damaged", frame = id.0, keyframe = frame.0).into_owned()
+        }
+        Some(_) => t!("overview_current", frame = frame.0).into_owned(),
+        None => t!("overview_keyframe", frame = frame.0).into_owned(),
     }
 }
 
@@ -78,14 +83,14 @@ fn poster(
                 IconName::FileCode
             },
             if audio {
-                tr!(overview_audio)
+                t!("overview_audio")
             } else {
-                tr!(overview_no_preview)
+                t!("overview_no_preview")
             },
             if audio {
-                tr!(overview_audio_hint)
+                t!("overview_audio_hint")
             } else {
-                tr!(overview_record_hint)
+                t!("overview_record_hint")
             },
         )
         .w_full()
@@ -96,9 +101,9 @@ fn poster(
     let unavailable =
         matches!(entry, Some(None)) || tab.session.frame(frame).is_some_and(|f| f.is_corrupted);
     let placeholder = if unavailable {
-        tr!(overview_decode_failed)
+        t!("overview_decode_failed")
     } else {
-        tr!(overview_loading)
+        t!("overview_loading")
     };
     let title = poster_caption(images.selected, frame);
     let target = services.clone();
@@ -113,7 +118,9 @@ fn poster(
         .child(
             gpui::base::Button::new("overview-poster")
                 .tab_stop(true)
-                .accessibility_label(tr!(overview_view, title, frame.0))
+                .accessibility_label(
+                    t!("overview_view", label = title, frame = frame.0).into_owned(),
+                )
                 .size_full()
                 .cursor_pointer()
                 .child(picture(entry.flatten(), placeholder).when(!compact, |el| {
@@ -132,15 +139,15 @@ fn poster(
 fn source_name(tab: &SessionState, model: &OverviewProjection<'_>) -> Div {
     use analyzer_app::OverviewSource;
     let origin = match model.source {
-        OverviewSource::Indexing => tr!(overview_indexing),
-        OverviewSource::Partial => tr!(overview_partial),
-        OverviewSource::Frozen => tr!(overview_frozen),
-        OverviewSource::Following => tr!(overview_following),
-        OverviewSource::Pinned => tr!(overview_held),
-        OverviewSource::Captured => tr!(overview_capture),
-        OverviewSource::Reconstructed => tr!(overview_reassembled),
-        OverviewSource::Elementary => tr!(overview_elementary),
-        OverviewSource::Recording => tr!(stage_local_file),
+        OverviewSource::Indexing => t!("overview_indexing"),
+        OverviewSource::Partial => t!("overview_partial"),
+        OverviewSource::Frozen => t!("overview_frozen"),
+        OverviewSource::Following => t!("overview_following"),
+        OverviewSource::Pinned => t!("overview_held"),
+        OverviewSource::Captured => t!("overview_capture"),
+        OverviewSource::Reconstructed => t!("overview_reassembled"),
+        OverviewSource::Elementary => t!("overview_elementary"),
+        OverviewSource::Recording => t!("stage_local_file"),
     };
     div()
         .min_w_0()
@@ -167,32 +174,32 @@ fn source_name(tab: &SessionState, model: &OverviewProjection<'_>) -> Div {
             div()
                 .text_size(metrics().small)
                 .text_color(colors::text_secondary())
-                .child(origin.to_owned()),
+                .child(origin),
         )
 }
 
 fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div {
     let summary = model.summary;
     let (clock, span) = match model.clock {
-        OverviewClock::DecodeMillis(ms) => (tr!(overview_dts_span), duration(ms)),
+        OverviewClock::DecodeMillis(ms) => (t!("overview_dts_span"), duration(ms)),
         OverviewClock::MediaDuration {
             millis,
             presentations,
         } => {
             let mut span = duration(millis);
             if presentations > 1 {
-                span.push_str(&tr!(overview_presentations, presentations));
+                span.push_str(&t!("overview_presentations", count = presentations));
             }
-            (tr!(overview_duration), span)
+            (t!("overview_duration"), span)
         }
         OverviewClock::PresentationMicros(us) if us % 1000 == 0 => {
-            (tr!(overview_pts_span), duration(us / 1000))
+            (t!("overview_pts_span"), duration(us / 1000))
         }
         OverviewClock::PresentationMicros(us) => {
-            (tr!(overview_pts_span), analyzer_app::format_micros(us))
+            (t!("overview_pts_span"), analyzer_app::format_micros(us))
         }
-        OverviewClock::TrackLocal => (tr!(stage_time_base), tr!(overview_independent).into()),
-        OverviewClock::Unavailable => (tr!(overview_clock), tr!(overview_unknown).into()),
+        OverviewClock::TrackLocal => (t!("stage_time_base"), t!("overview_independent").into()),
+        OverviewClock::Unavailable => (t!("overview_clock"), t!("overview_unknown").into()),
     };
     let svc = services.clone();
     div()
@@ -209,14 +216,14 @@ fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div
                 .border_color(colors::border())
                 .pt_2()
                 .child(fact(clock, span))
-                .child(fact(tr!(overview_indexed), bytes(summary.total_bytes)))
-                .child(fact(tr!(overview_frames), summary.frame_count.to_string()))
+                .child(fact(t!("overview_indexed"), bytes(summary.total_bytes)))
+                .child(fact(t!("overview_frames"), summary.frame_count.to_string()))
                 .child(fact(
-                    tr!(filter_bar_keyframes),
+                    t!("filter_bar_keyframes"),
                     summary.keyframe_count.to_string(),
                 ))
                 .child(fact(
-                    tr!(interleave_packets),
+                    t!("interleave_packets"),
                     summary.packet_count.to_string(),
                 )),
         )
@@ -231,7 +238,7 @@ fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div
                     action("overview-timing")
                         .outline()
                         .icon(IconName::ChartGantt)
-                        .label(tr!(overview_timing))
+                        .label(t!("overview_timing"))
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
                                 AppCommand::SetAnalysisView(AnalysisView::Timing),
@@ -245,7 +252,7 @@ fn source_details(services: &AppServices, model: &OverviewProjection<'_>) -> Div
                     action("overview-stream")
                         .outline()
                         .icon(IconName::Binary)
-                        .label(tr!(overview_bitstream))
+                        .label(t!("overview_bitstream"))
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
                                 AppCommand::SetAnalysisView(AnalysisView::Bitstream),
@@ -316,15 +323,25 @@ fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoEleme
         TrackKind::Audio => colors::audio(),
         _ => colors::text_secondary(),
     };
-    let count = tr!(overview_records, item.records);
+    let count = t!("overview_records", count = item.records).into_owned();
     let command = item.open.clone();
     let target = services.clone();
     action_row(
         ("overview-track", track.id.0 as usize),
-        tr!(overview_track_details, name, details, count, track.id.0),
+        t!(
+            "overview_track_details",
+            kind = name,
+            codec = details,
+            details = count,
+            track = track.id.0
+        )
+        .into_owned(),
     )
     .child(symbol(icon, color))
-    .child(label_pair(tr!(overview_track, name, track.id.0), details))
+    .child(label_pair(
+        t!("overview_track", kind = name, track = track.id.0).into_owned(),
+        details,
+    ))
     .child(
         div()
             .flex_none()
@@ -345,14 +362,14 @@ fn tracks(services: &AppServices, tab: &SessionState, model: &OverviewProjection
         .flex_none()
         .flex()
         .flex_col()
-        .child(section(tr!(overview_tracks)))
+        .child(section(t!("overview_tracks")))
         .children(model.tracks.iter().map(|t| track_row(services, t)))
         .when(model.tracks.is_empty(), |el| {
             el.child(
                 div()
                     .py_3()
                     .text_color(colors::text_secondary())
-                    .child(tr!(overview_empty)),
+                    .child(t!("overview_empty")),
             )
         })
         .child(
@@ -366,30 +383,41 @@ fn tracks(services: &AppServices, tab: &SessionState, model: &OverviewProjection
                     let (icon, caption) = match g.list {
                         ListViewTab::Packets => (
                             IconName::Package,
-                            tr!(overview_packet_count, tab.session.packets.len()),
+                            t!("overview_packet_count", count = tab.session.packets.len())
+                                .into_owned(),
                         ),
                         ListViewTab::Signaling => (
                             IconName::Radio,
-                            tr!(overview_signal_count, tab.session.signaling.len()),
+                            t!("overview_signal_count", count = tab.session.signaling.len())
+                                .into_owned(),
                         ),
                         ListViewTab::Transport => (
                             IconName::Network,
                             if tab.transport_view == TransportView::MediaOnly {
-                                tr!(overview_restore_transport, tab.session.transport.len())
+                                t!(
+                                    "overview_restore_transport",
+                                    count = tab.session.transport.len()
+                                )
+                                .into_owned()
                             } else {
-                                tr!(overview_transport_count, tab.session.transport.len())
+                                t!(
+                                    "overview_transport_count",
+                                    count = tab.session.transport.len()
+                                )
+                                .into_owned()
                             },
                         ),
                         ListViewTab::MediaFrames => (
                             IconName::Film,
-                            tr!(overview_media_count, tab.session.frames.len()),
+                            t!("overview_media_count", count = tab.session.frames.len())
+                                .into_owned(),
                         ),
                     };
                     match g.action.as_ref() {
                         None => div()
                             .text_size(metrics().small)
                             .text_color(colors::text_muted())
-                            .child(tr!(overview_stripped))
+                            .child(t!("overview_stripped"))
                             .into_any_element(),
                         Some(next) => {
                             let command = next.command.clone();
@@ -422,8 +450,12 @@ fn problem_row(
     let position = issue
         .frame_id
         .map(|id| format!("#{}", id.0))
-        .or_else(|| issue.packet_id.map(|id| tr!(status_packet, id.0)))
-        .unwrap_or_else(|| tr!(stage_source).to_owned());
+        .or_else(|| {
+            issue
+                .packet_id
+                .map(|id| t!("status_packet", packet = id.0).into_owned())
+        })
+        .unwrap_or_else(|| t!("stage_source").into_owned());
     let (title, detail) = crate::widgets::evidence::describe(&tab.session, issue);
     let command = match (issue.code.as_str(), issue.frame_id) {
         ("DTS_ROLLBACK", Some(frame)) if tab.session.format == analyzer_core::InputFormat::Flv => {
@@ -441,7 +473,7 @@ fn problem_row(
         format!("{position} · {title} · {detail}"),
     )
     .child(symbol(icon, ink))
-    .child(label_pair(title.to_owned(), detail))
+    .child(label_pair(title.into_owned(), detail))
     .child(StatusBadge::new(position).tint(ink))
     .child(
         Icon::new(IconName::ChevronRight)
@@ -469,11 +501,11 @@ fn summary(
         .border_color(colors::rule());
     if count == 0 {
         let state = if tab.session.frames.is_empty() && tab.session.packets.is_empty() {
-            tr!(overview_waiting)
+            t!("overview_waiting")
         } else if tab.coverage.is_some() {
-            tr!(overview_no_issues_indexed)
+            t!("overview_no_issues_indexed")
         } else {
-            tr!(overview_no_issues)
+            t!("overview_no_issues")
         };
         return block
             .child(
@@ -493,9 +525,9 @@ fn summary(
                             let svc = services.clone();
                             let image = services.previews.read(cx).image(tab, id, cx);
                             let placeholder = if image.is_some() {
-                                tr!(overview_unavailable)
+                                t!("overview_unavailable")
                             } else {
-                                tr!(overview_reading)
+                                t!("overview_reading")
                             };
                             let caption = tab
                                 .session
@@ -504,7 +536,10 @@ fn summary(
                                 .unwrap_or_default();
                             gpui::base::Button::new(("overview-key", id.0 as usize))
                                 .tab_stop(true)
-                                .accessibility_label(tr!(overview_view_keyframe, caption, id.0))
+                                .accessibility_label(
+                                    t!("overview_view_keyframe", label = caption, frame = id.0)
+                                        .into_owned(),
+                                )
                                 .flex_1()
                                 .min_w_0()
                                 .max_w(px(144.))
@@ -525,7 +560,9 @@ fn summary(
                                         .truncate()
                                         .text_size(metrics().small)
                                         .text_color(colors::text_secondary())
-                                        .child(tr!(overview_keyframe_n, id.0)),
+                                        .child(
+                                            t!("overview_keyframe_n", frame = id.0).into_owned(),
+                                        ),
                                 )
                                 .on_click(move |_, w, cx| open_frame(&svc, id, w, cx))
                         })),
@@ -539,14 +576,14 @@ fn summary(
             && model.issues.iter().all(|issue| issue.frame_id == Some(*id))
     });
     let label = same.map_or_else(
-        || tr!(overview_issue_count, count),
-        |id| tr!(overview_record_issues, count, id.0),
+        || t!("overview_issue_count", count = count).into_owned(),
+        |id| t!("overview_record_issues", count = count, record = id.0).into_owned(),
     );
     block
         .child(
             section(label).child(
                 tool("overview-problems")
-                    .label(tr!(overview_all))
+                    .label(t!("overview_all"))
                     .icon(IconName::ArrowUpRight)
                     .text_color(colors::accent())
                     .on_click(move |_, w, cx| {
@@ -597,7 +634,7 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
                     .border_color(colors::rule())
                     .text_size(metrics().small)
                     .text_color(colors::text_secondary())
-                    .child(tr!(overview_hint)),
+                    .child(t!("overview_hint")),
             )
         });
     div()
@@ -616,7 +653,7 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
                     body.child(
                         div()
                             .flex_none()
-                            .child(section(tr!(overview_source)))
+                            .child(section(t!("overview_source")))
                             .child(source_details(services, &model)),
                     ),
                 )
@@ -658,10 +695,10 @@ mod tests {
     fn the_poster_always_identifies_its_actual_frame() {
         assert_eq!(
             poster_caption(Some(FrameId(9)), FrameId(3)),
-            "当前 #9 受损 · 预览关键帧 #3"
+            "Current #9 damaged · Previewing keyframe #3"
         );
-        assert!(poster_caption(Some(FrameId(7)), FrameId(7)).contains("当前画面"));
-        assert!(poster_caption(None, FrameId(3)).contains("关键帧"));
+        assert!(poster_caption(Some(FrameId(7)), FrameId(7)).contains("Current picture"));
+        assert!(poster_caption(None, FrameId(3)).contains("Keyframe"));
     }
 
     #[test]

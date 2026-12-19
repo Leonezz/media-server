@@ -1,13 +1,15 @@
 //! Cache the screen-independent evidence separately from the playhead and
 //! drag preview. Video columns preserve byte totals by picture type.
+use std::borrow::Cow;
 use std::{collections::HashMap, rc::Rc};
 
 use analyzer_app::{
-    PresentationLanes, PresentationPoint, SessionState, VideoGroup, VideoHistogram, tr,
+    PresentationLanes, PresentationPoint, SessionState, VideoGroup, VideoHistogram,
 };
 use analyzer_core::{DiagnosticSeverity, FrameId, TrackId};
 use analyzer_runtime::waveforms::Envelope;
 use gpui::{App, Bounds, Hsla, Pixels, TextAlign, Window, fill, point, px, size};
+use rust_i18n::t;
 
 use super::axis::Span;
 use crate::{design::colors, stores::ViewRevision};
@@ -16,12 +18,12 @@ const COLUMNS: usize = 1536;
 const PCM_LIMIT: usize = 768;
 const VIDEO_LIMIT: usize = 768;
 
-pub(super) fn groups() -> [(VideoGroup, &'static str, &'static str); 4] {
+pub(super) fn groups() -> [(VideoGroup, &'static str, Cow<'static, str>); 4] {
     [
-        (VideoGroup::IntraOrKey, "I", tr!(timeline_key)),
-        (VideoGroup::Predicted, "P", "P"),
-        (VideoGroup::Bidirectional, "B", "B"),
-        (VideoGroup::Other, "Δ", tr!(timeline_other)),
+        (VideoGroup::IntraOrKey, "I", t!("timeline_key")),
+        (VideoGroup::Predicted, "P", "P".into()),
+        (VideoGroup::Bidirectional, "B", "B".into()),
+        (VideoGroup::Other, "Δ", t!("timeline_other")),
     ]
 }
 
@@ -122,35 +124,42 @@ impl Plot {
             .min(self.key.span.end)
             .saturating_sub(column.at);
         let parts = groups()
-            .iter()
-            .filter_map(|&(kind, _, label)| {
+            .into_iter()
+            .filter_map(|(kind, _, label)| {
                 let n = column.bytes(kind);
                 (n > 0).then(|| format!("{label} {n} B"))
             })
             .collect::<Vec<_>>();
-        Some(tr!(
-            timeline_bin,
-            interval_label(elapsed),
-            column.count,
-            column.total(),
-            parts.join(" · ")
-        ))
+        Some(
+            t!(
+                "timeline_bin",
+                interval = interval_label(elapsed),
+                count = column.count,
+                bytes = column.total(),
+                details = parts.join(" · ")
+            )
+            .into_owned(),
+        )
     }
 
     pub(super) fn description(&self) -> String {
-        let mut label = tr!(timeline_presentation).to_owned();
+        let mut label = t!("timeline_presentation").into_owned();
         if self.key.video.is_some() {
             if let Some(step) = self.video.interval_us {
-                label.push_str(&tr!(timeline_binned, interval_label(step), self.video.peak));
+                label.push_str(&t!(
+                    "timeline_binned",
+                    interval = interval_label(step),
+                    peak = self.video.peak
+                ));
             } else {
-                label.push_str(tr!(timeline_by_time));
+                label.push_str(&t!("timeline_by_time"));
             }
         }
         if self.key.audio.is_some() {
-            label.push_str(if self.audio_coverage() {
-                tr!(timeline_coverage_desc)
+            label.push_str(&if self.audio_coverage() {
+                t!("timeline_coverage_desc")
             } else {
-                tr!(timeline_peak_desc)
+                t!("timeline_peak_desc")
             });
         }
         label
@@ -261,7 +270,7 @@ impl Plot {
                     &format!(
                         "V{} {}",
                         track.0,
-                        interval.as_deref().unwrap_or(tr!(locate_bytes))
+                        interval.as_deref().unwrap_or(&t!("locate_bytes"))
                     ),
                     false,
                 );
@@ -271,12 +280,12 @@ impl Plot {
                     cx,
                     left + 10.,
                     baseline + 6.,
-                    &tr!(timeline_video, track.0),
+                    &t!("timeline_video", value = track.0),
                     false,
                 );
                 let caption = interval.map_or_else(
-                    || tr!(timeline_byte_count).into(),
-                    |step| tr!(timeline_total, step),
+                    || t!("timeline_byte_count").into(),
+                    |step| t!("timeline_total", size = step).into_owned(),
                 );
                 text(w, cx, left + 10., baseline + 21., &caption, true);
                 if middle - baseline >= 57. && self.video.peak > 0 {
@@ -351,9 +360,9 @@ impl Plot {
             rect(w, left, start, width + LEGEND, 1., colors::border());
             if bottom - start < 38. {
                 let label = if self.audio_coverage() {
-                    tr!(timeline_coverage)
+                    t!("timeline_coverage")
                 } else {
-                    "PCM"
+                    "PCM".into()
                 };
                 text(
                     w,
@@ -369,7 +378,7 @@ impl Plot {
                     cx,
                     left + 10.,
                     start + 5.,
-                    &tr!(timeline_audio, track.0),
+                    &t!("timeline_audio", value = track.0),
                     false,
                 );
                 text(
@@ -377,10 +386,10 @@ impl Plot {
                     cx,
                     left + 10.,
                     start + 20.,
-                    if self.audio_coverage() {
-                        tr!(timeline_coverage)
+                    &if self.audio_coverage() {
+                        t!("timeline_coverage")
                     } else {
-                        tr!(timeline_peak)
+                        t!("timeline_peak")
                     },
                     true,
                 );
@@ -518,15 +527,15 @@ mod tests {
             audio: Vec::new(),
             coverage: Vec::new(),
         };
-        assert!(plot.description().contains("按帧型分色"));
+        assert!(plot.description().contains("colored by frame type"));
         let col = plot.video.column_at(span.start).unwrap();
         let label = plot.column_summary(span.start).unwrap();
-        assert!(label.contains(&format!("{} 帧共 {} B", col.count, col.total())));
-        assert!(label.contains("I / 关键帧"));
-        assert!(label.contains("其他"));
+        assert!(label.contains(&format!("Frames: {} · {} B", col.count, col.total())));
+        assert!(label.contains("I / Keyframe"));
+        assert!(label.contains("Other"));
         assert!(!label.contains("P "));
         assert!(!plot.audio_coverage());
         plot.coverage.push((0., 1.));
-        assert!(plot.description().contains("覆盖区间"));
+        assert!(plot.description().contains("Audio coverage"));
     }
 }

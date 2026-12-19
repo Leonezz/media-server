@@ -1,18 +1,21 @@
 //! Compare two native filter observations and their signed difference.
 
+use std::borrow::Cow;
+
 use super::matrix::{Grid, component_picker, select, sign_key};
 use crate::{
     components::{choice, control_group, icon_button, tool},
     design::colors,
     stores::AppServices,
 };
-use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters, tr};
+use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters};
 use analyzer_core::prediction::PredictionTrace;
 use gpui::{
     AnyElement, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, div, px,
 };
 use gpui_kit::component::button::Button;
+use rust_i18n::t;
 
 fn move_to(
     services: &AppServices,
@@ -39,7 +42,7 @@ fn controls(
     let mut controls = row().child(component_picker(services, selection)).child(
         div()
             .text_color(colors::warning())
-            .child(tr!(filter_view_pixel, x, y)),
+            .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
     );
     let Some(report) = report else {
         return controls;
@@ -52,9 +55,9 @@ fn controls(
             let mut next = selection;
             next.filter_step = Some(step);
             let tip = match step {
-                FilterStep::Deblock => tr!(filter_view_deblocked),
-                FilterStep::Sao => tr!(filter_view_sao),
-                FilterStep::Total => tr!(filter_view_total),
+                FilterStep::Deblock => t!("filter_view_deblocked"),
+                FilterStep::Sao => t!("filter_view_sao"),
+                FilterStep::Total => t!("filter_view_total"),
             };
             let svc = services.clone();
             let button = choice(("filter-step", step as usize), step == report.step)
@@ -64,7 +67,14 @@ fn controls(
         }
         controls = controls.child(stages);
     }
-    controls = controls.child(tr!(filter_view_changes, report.changed, side * side));
+    controls = controls.child(
+        t!(
+            "filter_view_changes",
+            changed = report.changed,
+            total = side * side
+        )
+        .into_owned(),
+    );
     if let Some([prev, next]) = report.adjacent_changes {
         controls = controls
             .child(move_to(
@@ -74,9 +84,9 @@ fn controls(
                 icon_button(
                     "prev-filter-change",
                     IconName::ChevronLeft,
-                    tr!(filter_view_prev),
+                    t!("filter_view_prev"),
                 )
-                .tooltip(tr!(filter_view_prev_hint)),
+                .tooltip(t!("filter_view_prev_hint")),
             ))
             .child(move_to(
                 services,
@@ -84,8 +94,8 @@ fn controls(
                 Some(next),
                 tool("next-filter-change")
                     .icon(IconName::ChevronRight)
-                    .label(tr!(filter_view_next))
-                    .tooltip(tr!(filter_view_next_hint)),
+                    .label(t!("filter_view_next"))
+                    .tooltip(t!("filter_view_next_hint")),
             ));
     }
     if report.locked != report.selected {
@@ -95,27 +105,30 @@ fn controls(
             None,
             tool("filter-lock")
                 .icon(IconName::LocateFixed)
-                .label(tr!(filter_view_return))
-                .tooltip(tr!(filter_view_return_hint)),
+                .label(t!("filter_view_return"))
+                .tooltip(t!("filter_view_return_hint")),
         ));
     }
 
-    controls
-        .child(div().flex_1())
-        .child(div().text_color(colors::text_secondary()).child(tr!(
-            filter_view_matrix,
-            depth,
-            side,
-            report.area.x,
-            report.area.y
-        )))
+    controls.child(div().flex_1()).child(
+        div().text_color(colors::text_secondary()).child(
+            t!(
+                "filter_view_matrix",
+                depth = depth,
+                size = side,
+                x = report.area.x,
+                y = report.area.y
+            )
+            .into_owned(),
+        ),
+    )
 }
 
 fn panel(
     services: &AppServices,
     selection: ReconstructionSelection,
     grid: Grid,
-    label: &'static str,
+    label: Cow<'static, str>,
     signed: bool,
     depth: u8,
     color: Hsla,
@@ -205,7 +218,7 @@ pub(super) fn render(
                     services,
                     selection,
                     grid,
-                    matrix.label,
+                    matrix.label.clone(),
                     matrix.signed,
                     depth,
                     color,
@@ -220,7 +233,7 @@ pub(super) fn render(
                         .child(
                             div()
                                 .text_color(colors::text_secondary())
-                                .child(tr!(filter_view_inspect)),
+                                .child(t!("filter_view_inspect")),
                         )
                         .child(div().text_color(colors::text_secondary()).child(sign_key())),
                 )

@@ -1,46 +1,50 @@
 //! Evidence links reuse the session's validated destinations. Each is a
 //! single history step even when the destination crosses multiple layers.
+use std::borrow::Cow;
+
 use crate::{
     components::{action, primary},
     design::{colors, metrics},
     stores::AppServices,
 };
-use analyzer_app::{AnalysisView, AppCommand, SessionState, tr};
+use analyzer_app::{AnalysisView, AppCommand, SessionState};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{Div, ParentElement as _, Styled as _, assets::IconName, div, px};
+use rust_i18n::t;
 
 /// The diagnostics list and the summary share the same indexed evidence.
 /// Never derive sizes, frame IDs or timestamps from the parser's error text.
 pub fn describe<'a>(
     session: &analyzer_core::AnalysisSession,
     issue: &'a analyzer_core::DiagnosticIssue,
-) -> (&'a str, String) {
+) -> (Cow<'a, str>, String) {
     if issue.code == "CORRUPTED_FRAME"
         && let Some((declared, present)) = issue
             .frame_id
             .and_then(|id| session.truncated_nalu_size(id))
     {
         return (
-            tr!(evidence_nal),
-            tr!(
-                evidence_nal_help,
-                declared,
-                present,
-                declared - present as u64
-            ),
+            t!("evidence_nal"),
+            t!(
+                "evidence_nal_help",
+                declared = declared,
+                available = present,
+                missing = declared - present as u64
+            )
+            .into_owned(),
         );
     }
     let title = match issue.code.as_str() {
-        "DTS_ROLLBACK" => tr!(evidence_dts),
-        "PTS_DISCONTINUITY" => tr!(evidence_pts),
-        "CORRUPTED_FRAME" => tr!(evidence_damaged),
-        "LONG_GOP" => tr!(evidence_interval),
-        "MISSING_DECODER_CONFIG" => tr!(evidence_no_config),
-        "MISSING_REFERENCE" => tr!(evidence_no_ref),
-        "RTP_SEQ_GAP" => tr!(evidence_sequence),
-        "RTP_OUT_OF_ORDER" => tr!(evidence_out_of_order),
-        "RTP_DUP_SEQ" => tr!(evidence_duplicate),
-        _ => issue.title.as_str(),
+        "DTS_ROLLBACK" => t!("evidence_dts"),
+        "PTS_DISCONTINUITY" => t!("evidence_pts"),
+        "CORRUPTED_FRAME" => t!("evidence_damaged"),
+        "LONG_GOP" => t!("evidence_interval"),
+        "MISSING_DECODER_CONFIG" => t!("evidence_no_config"),
+        "MISSING_REFERENCE" => t!("evidence_no_ref"),
+        "RTP_SEQ_GAP" => t!("evidence_sequence"),
+        "RTP_OUT_OF_ORDER" => t!("evidence_out_of_order"),
+        "RTP_DUP_SEQ" => t!("evidence_duplicate"),
+        _ => issue.title.as_str().into(),
     };
     if issue.code == "DTS_ROLLBACK"
         && let Some(frame) = issue.frame_id.and_then(|id| session.frame(id))
@@ -53,13 +57,14 @@ pub fn describe<'a>(
         use analyzer_app::format_micros as ms;
         return (
             title,
-            tr!(
-                evidence_regression,
-                prev.id.0,
-                ms(then),
-                ms(now),
-                ms(then.saturating_sub(now))
-            ),
+            t!(
+                "evidence_regression",
+                record = prev.id.0,
+                previous = ms(then),
+                current = ms(now),
+                delta = ms(then.saturating_sub(now))
+            )
+            .into_owned(),
         );
     }
     (title, issue.detail.clone())
@@ -79,11 +84,11 @@ pub fn frame_actions(services: &AppServices, tab: &SessionState, frame: FrameId)
                 let (button, title) = match item.command {
                     AppCommand::TraceFrame { http: false, .. } => (
                         primary(id).icon(IconName::Binary),
-                        tr!(evidence_fields).into(),
+                        t!("evidence_fields").into(),
                     ),
                     AppCommand::TraceFrame { http: true, .. } => (
                         action(id).outline().icon(IconName::Network),
-                        tr!(evidence_http).into(),
+                        t!("evidence_http").into(),
                     ),
                     AppCommand::TraceDecodeTime(_)
                     | AppCommand::OpenInView {
@@ -91,14 +96,14 @@ pub fn frame_actions(services: &AppServices, tab: &SessionState, frame: FrameId)
                         ..
                     } => (
                         action(id).outline().icon(IconName::ChartGantt),
-                        tr!(evidence_order).into(),
+                        t!("evidence_order").into(),
                     ),
                     AppCommand::OpenInView {
                         view: AnalysisView::Video,
                         anchor: EntityAnchor::Frame(key),
                     } => (
                         action(id).outline().icon(IconName::SkipForward),
-                        tr!(evidence_keyframe, key.0),
+                        t!("evidence_keyframe", frame = key.0).into_owned(),
                     ),
                     _ => (action(id).outline(), item.label),
                 };
@@ -132,9 +137,14 @@ pub fn frame_issue(services: &AppServices, tab: &SessionState, frame: FrameId) -
             .map(|f| format!("#{}", f.id.0))
             .collect::<Vec<_>>();
         let msg = if affected.is_empty() {
-            tr!(evidence_keyframe_help, next.0)
+            t!("evidence_keyframe_help", frame = next.0).into_owned()
         } else {
-            tr!(evidence_propagation, affected.join("、"), next.0)
+            t!(
+                "evidence_propagation",
+                range = affected.join("、"),
+                frame = next.0
+            )
+            .into_owned()
         };
         block = block.child(
             div()

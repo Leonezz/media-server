@@ -1,5 +1,5 @@
 use super::*;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 impl BitstreamView {
     pub(super) fn render_right_data_pane(
@@ -20,9 +20,9 @@ impl BitstreamView {
         let alt = bytes.alternative;
         let backing_label = match &view.backing {
             ByteBacking::Reassembled { source_ranges, .. } => {
-                tr!(bitstream_assembled, source_ranges.len())
+                t!("bitstream_assembled", count = source_ranges.len()).into_owned()
             }
-            ByteBacking::Redacted { .. } => tr!(bitstream_control).into(),
+            ByteBacking::Redacted { .. } => t!("bitstream_control").into(),
             ByteBacking::Http { kind, .. } if show_text => format!(
                 "{} · {} · {} B",
                 domain.label(),
@@ -32,8 +32,8 @@ impl BitstreamView {
             _ => format!(
                 "{} · {} B",
                 match domain {
-                    ByteDomain::Media => tr!(bitstream_media_stream),
-                    ByteDomain::Local => tr!(bitstream_local),
+                    ByteDomain::Media => t!("bitstream_media_stream"),
+                    ByteDomain::Local => t!("bitstream_local"),
                     _ => domain.label(),
                 },
                 bytes.source.len()
@@ -48,7 +48,8 @@ impl BitstreamView {
             .and_then(|offset| bytes.source.relative_file_position(offset))
         {
             let name = file.display();
-            tr!(bitstream_file, name, at, backing_label)
+            t!("bitstream_file", location = name, offset = at : {:X}, size = backing_label)
+                .into_owned()
         } else {
             backing_label
         };
@@ -124,11 +125,11 @@ impl BitstreamView {
                             .flex_none()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(if show_text {
-                                tr!(bitstream_raw)
+                                t!("bitstream_raw")
                             } else if domain == ByteDomain::Local {
-                                "Hex"
+                                "Hex".into()
                             } else {
-                                tr!(bitstream_hex)
+                                t!("bitstream_hex")
                             }),
                     )
                     .when(alt.is_some() && !show_text, |el| {
@@ -140,10 +141,10 @@ impl BitstreamView {
                         el.child(
                             crate::components::segmented(
                                 "byte-domain",
-                                tr!(bitstream_address),
+                                t!("bitstream_address"),
                                 domain,
                                 &[
-                                    (tr!(bitstream_media), ByteDomain::Media),
+                                    (t!("bitstream_media"), ByteDomain::Media),
                                     (wire.label(), wire),
                                 ],
                                 move |source, w, cx| {
@@ -174,11 +175,11 @@ impl BitstreamView {
                         el.child(
                             crate::components::segmented(
                                 "inspector-data-mode",
-                                tr!(bitstream_format),
+                                t!("bitstream_format"),
                                 data_mode,
                                 &[
-                                    (tr!(bitstream_text), InspectorDataMode::Auto),
-                                    ("Hex", InspectorDataMode::ForceHex),
+                                    (t!("bitstream_text"), InspectorDataMode::Auto),
+                                    ("Hex".into(), InspectorDataMode::ForceHex),
                                 ],
                                 move |mode, w, cx| {
                                     svc_mode.dispatch(
@@ -193,7 +194,7 @@ impl BitstreamView {
                     })
                     .when(!show_text, |el| {
                         el.child(
-                            icon_button("byte-locate", IconName::LocateFixed, tr!(bitstream_jump))
+                            icon_button("byte-locate", IconName::LocateFixed, t!("bitstream_jump"))
                                 .on_click(move |_, w, cx| {
                                     w.dispatch_action(Box::new(crate::actions::GoToByte), cx)
                                 }),

@@ -1,7 +1,7 @@
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use crate::design::{self, Accent, Density, TextSize, colors, metrics};
-use analyzer_app::tr;
 use gpui::{
     App, Div, ElementId, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
     Window, assets::IconName, div, prelude::FluentBuilder as _, px,
@@ -10,6 +10,7 @@ use gpui_kit::component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
+use rust_i18n::t;
 
 /// Keep the kit's focus, keyboard and accessibility semantics. Callers
 /// bind commands to the returned button, never to a decorative wrapper.
@@ -142,21 +143,22 @@ pub fn brand(show_name: bool) -> Div {
 /// Explicit values keep the selection stable when options are reordered.
 pub fn segmented<T: Copy + Eq + 'static>(
     id: &'static str,
-    label: &'static str,
+    label: impl std::fmt::Display,
     current: T,
-    options: &[(&'static str, T)],
+    options: &[(impl Clone + Into<SharedString>, T)],
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     control_group().children(
         options
             .iter()
-            .copied()
+            .cloned()
             .enumerate()
             .map(|(index, (title, value))| {
                 let on_select = on_select.clone();
+                let title = title.into();
                 choice((id, index), current == value)
-                    .label(title)
                     .accessibility_label(format!("{label} · {title}"))
+                    .label(title)
                     .on_click(move |_, window, cx| on_select(value, window, cx))
             }),
     )
@@ -168,7 +170,7 @@ pub struct AppearancePicker;
 impl RenderOnce for AppearancePicker {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let active = design::current();
-        let row = |label: &'static str, control: Div| {
+        let row = |label: Cow<'static, str>, control: Div| {
             div()
                 .flex()
                 .items_center()
@@ -184,12 +186,15 @@ impl RenderOnce for AppearancePicker {
             .gap(metrics().gap)
             .text_size(metrics().font)
             .child(row(
-                tr!(appearance_theme),
+                t!("appearance_theme"),
                 segmented(
                     "appearance",
-                    tr!(appearance_theme),
+                    t!("appearance_theme"),
                     active.light,
-                    &[(tr!(appearance_dark), false), (tr!(appearance_light), true)],
+                    &[
+                        (t!("appearance_dark"), false),
+                        (t!("appearance_light"), true),
+                    ],
                     |light, _, cx| {
                         design::Appearance {
                             light,
@@ -200,15 +205,15 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                tr!(appearance_accent),
+                t!("appearance_accent"),
                 segmented(
                     "accent",
-                    tr!(appearance_accent),
+                    t!("appearance_accent"),
                     active.accent,
                     &[
-                        (tr!(appearance_teal), Accent::Teal),
-                        (tr!(appearance_blue), Accent::Azure),
-                        (tr!(appearance_purple), Accent::Plum),
+                        (t!("appearance_teal"), Accent::Teal),
+                        (t!("appearance_blue"), Accent::Azure),
+                        (t!("appearance_purple"), Accent::Plum),
                     ],
                     |accent, _, cx| {
                         design::Appearance {
@@ -220,15 +225,15 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                tr!(appearance_density),
+                t!("appearance_density"),
                 segmented(
                     "density",
-                    tr!(appearance_density),
+                    t!("appearance_density"),
                     active.density,
                     &[
-                        (tr!(appearance_compact), Density::Compact),
-                        (tr!(appearance_standard), Density::Standard),
-                        (tr!(appearance_relaxed), Density::Comfortable),
+                        (t!("appearance_compact"), Density::Compact),
+                        (t!("appearance_standard"), Density::Standard),
+                        (t!("appearance_relaxed"), Density::Comfortable),
                     ],
                     |density, _, cx| {
                         design::Appearance {
@@ -240,10 +245,10 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                tr!(appearance_font),
+                t!("appearance_font"),
                 segmented(
                     "text-size",
-                    tr!(appearance_font),
+                    t!("appearance_font"),
                     active.text_size,
                     &[
                         ("100%", TextSize::Standard),
@@ -260,14 +265,14 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                tr!(appearance_contrast),
+                t!("appearance_contrast"),
                 segmented(
                     "contrast",
-                    tr!(appearance_contrast),
+                    t!("appearance_contrast"),
                     active.high_contrast,
                     &[
-                        (tr!(appearance_standard), false),
-                        (tr!(appearance_high), true),
+                        (t!("appearance_standard"), false),
+                        (t!("appearance_high"), true),
                     ],
                     |high_contrast, _, cx| {
                         design::Appearance {
@@ -279,14 +284,14 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                tr!(appearance_motion),
+                t!("appearance_motion"),
                 segmented(
                     "motion",
-                    tr!(appearance_motion),
+                    t!("appearance_motion"),
                     active.reduce_motion,
                     &[
-                        (tr!(appearance_standard), false),
-                        (tr!(appearance_reduced), true),
+                        (t!("appearance_standard"), false),
+                        (t!("appearance_reduced"), true),
                     ],
                     |reduce_motion, _, cx| {
                         design::Appearance {

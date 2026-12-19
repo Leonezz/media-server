@@ -1,6 +1,6 @@
 //! Image placement, hit testing and pointer gestures share the same viewport.
 use super::*;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
     let store = services.engine.read(cx);
@@ -28,7 +28,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::danger())
-                        .child(tr!(pair_failed)),
+                        .child(t!("pair_failed")),
                 )
                 .child(
                     div()
@@ -44,7 +44,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                 .when_some(key_opt, |el, key_id| {
                     el.child(
                         Button::new("jump-nearest-idr")
-                            .label(tr!(pair_keyframe, key_id.0))
+                            .label(t!("pair_keyframe", frame = key_id.0).into_owned())
                             .xsmall()
                             .primary()
                             .on_click(move |_ev, window, cx| {
@@ -83,7 +83,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
         None => div()
             .text_xs()
             .text_color(colors::text_muted())
-            .child(tr!(pair_loading))
+            .child(t!("pair_loading"))
             .into_any_element(),
     }
 }

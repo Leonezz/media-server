@@ -1,8 +1,9 @@
 //! Layer filters are shared by the syntax tree and the source-order strip.
 //! Neither the byte address domain nor the capture policy changes here.
-use analyzer_app::{AppCommand, SyntaxLayer, SyntaxLayers, SyntaxScope, tr};
+use analyzer_app::{AppCommand, SyntaxLayer, SyntaxLayers, SyntaxScope};
 use gpui::{Div, ParentElement as _, Styled as _, div};
 use gpui_kit::component::{Disableable as _, Sizable as _, checkbox::Checkbox};
+use rust_i18n::t;
 
 use crate::{design::metrics, stores::AppServices};
 
@@ -17,26 +18,27 @@ pub fn controls(services: &AppServices, scope: SyntaxScope, available: SyntaxLay
         let next = scope.layers.toggled(layer, available);
         let label = layer.label();
         let title = if next.is_none() {
-            tr!(layer_last).into()
+            t!("layer_last").into()
         } else {
-            tr!(
-                layer_toggle,
-                if shown {
-                    tr!(filter_bar_hide)
+            t!(
+                "layer_toggle",
+                action = if shown {
+                    t!("filter_bar_hide")
                 } else {
-                    tr!(workbench_show)
+                    t!("workbench_show")
                 },
-                label
+                layer = label
             )
+            .into_owned()
         };
         let svc = services.clone();
         group = group.child(
             Checkbox::new(("syntax-layer", layer as usize))
                 .small()
-                .label(label)
+                .label(gpui::SharedString::from(label.clone()))
                 .checked(shown)
                 .disabled(next.is_none())
-                .accessibility_label(tr!(layer_show, label))
+                .accessibility_label(t!("layer_show", layer = label).into_owned())
                 .tooltip(title)
                 .on_click(move |_, w, cx| {
                     if let Some(layers) = next {

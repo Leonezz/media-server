@@ -1,13 +1,14 @@
 //! Inspect the locked sample or follow native inputs without moving the primary
 //! decoder cursor. A completed graph stays readable during deeper replays.
 
-use analyzer_app::{DependencyGroup, DependencyReport, project_dependencies, tr};
+use analyzer_app::{DependencyGroup, DependencyReport, project_dependencies};
 use analyzer_core::dependencies::Limits;
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{Disableable as _, button::Button, tooltip::Tooltip};
+use rust_i18n::t;
 
 use super::matrix::component_picker;
 use crate::{
@@ -42,23 +43,28 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
     for side in [1, 2, 4] {
         let button = choice(("dependency-side", side as usize), limits.side == side)
             .label(format!("{side}×{side}"))
-            .tooltip(tr!(trace_region));
+            .tooltip(t!("trace_region"));
         region = region.child(request(button, Limits { side, ..limits }));
     }
     let mut depth = control_group();
     for (n, label) in [
-        tr!(dep_direct),
-        tr!(dep_one_layer),
-        tr!(trace_two),
-        tr!(trace_three),
+        t!("dep_direct"),
+        t!("dep_one_layer"),
+        t!("trace_two"),
+        t!("trace_three"),
     ]
     .into_iter()
     .enumerate()
     {
         let tip = if n == 0 {
-            tr!(trace_direct).to_owned()
+            t!("trace_direct").into_owned()
         } else {
-            tr!(trace_limit, limits.probes, limits.bytes / 1024)
+            t!(
+                "trace_limit",
+                samples = limits.probes,
+                kib = limits.bytes / 1024
+            )
+            .into_owned()
         };
         let button = choice(("dependency-depth", n), usize::from(limits.depth) == n)
             .label(label)
@@ -81,30 +87,30 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         .border_color(colors::border())
         .text_color(colors::text_secondary())
         .child(component_picker(services, view.selection))
-        .child(div().text_color(colors::warning()).child(tr!(
-            trace_visible,
-            view.point.0,
-            view.point.1
-        )));
+        .child(
+            div()
+                .text_color(colors::warning())
+                .child(t!("trace_visible", x = view.point.0, y = view.point.1).into_owned()),
+        );
     if state.graph.as_ref().is_some_and(|g| g.focused) {
         let engine = engine.clone();
         toolbar = toolbar
             .child(
                 action("dependency-return")
                     .outline()
-                    .label(tr!(trace_back))
-                    .tooltip(tr!(trace_back_hint))
+                    .label(t!("trace_back"))
+                    .tooltip(t!("trace_back_hint"))
                     .disabled(pending.is_some())
                     .on_click(move |_, _, cx| {
                         engine.update(cx, |store, cx| store.restore_dependencies(cx));
                     }),
             )
-            .child(tr!(trace_single));
+            .child(t!("trace_single"));
     } else {
         toolbar = toolbar
-            .child(tr!(dep_region))
+            .child(t!("dep_region"))
             .child(region)
-            .child(tr!(trace_depth))
+            .child(t!("trace_depth"))
             .child(depth);
     }
     toolbar = toolbar.child(div().flex_1());
@@ -113,12 +119,12 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
             action("stop-dependencies")
                 .outline()
                 .label(if stopping {
-                    tr!(stopping)
+                    t!("stopping")
                 } else {
-                    tr!(trace_stop)
+                    t!("trace_stop")
                 })
                 .disabled(stopping)
-                .tooltip(tr!(trace_stop_hint))
+                .tooltip(t!("trace_stop_hint"))
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| store.stop_dependencies(cx))
                 }),
@@ -126,9 +132,9 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
     } else {
         let export = action("export-dependencies")
             .outline()
-            .label(tr!(trace_export))
+            .label(t!("trace_export"))
             .disabled(state.graph.is_none())
-            .tooltip(tr!(trace_export_hint))
+            .tooltip(t!("trace_export_hint"))
             .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.export_dependencies(cx)));
         toolbar = toolbar.child(export);
     }
@@ -184,7 +190,7 @@ fn navigation(
                                 .child(
                                     toggle(tool(("dependency-node", i)), i == selected)
                                         .label(location.clone())
-                                        .tooltip(tr!(trace_upstream))
+                                        .tooltip(t!("trace_upstream"))
                                         .on_click(move |_, _, cx| {
                                             engine.update(cx, |store, cx| {
                                                 store.select_dependency(i, cx)
@@ -230,10 +236,10 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .px_2()
                 .py_1()
                 .text_color(colors::text_secondary())
-                .child(div().w(px(144.)).flex_none().child(tr!(trace_coordinates)))
-                .child(div().w(px(54.)).child(tr!(trace_value)))
-                .child(div().flex_1().child(tr!(trace_usage)))
-                .child(div().w(px(104.)).child(tr!(stage_source))),
+                .child(div().w(px(144.)).flex_none().child(t!("trace_coordinates")))
+                .child(div().w(px(54.)).child(t!("trace_value")))
+                .child(div().flex_1().child(t!("trace_usage")))
+                .child(div().w(px(104.)).child(t!("stage_source"))),
         );
     }
     content.children(group.rows.into_iter().enumerate().map(|(i, read)| {
@@ -251,8 +257,10 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
             let engine = services.engine.clone();
             action(("dependency-follow", index * 256 + i))
                 .outline()
-                .label(tr!(trace_inputs))
-                .tooltip(tr!(trace_replay, read.status, read.position))
+                .label(t!("trace_inputs"))
+                .tooltip(
+                    t!("trace_replay", title = read.status, target = read.position).into_owned(),
+                )
                 .disabled(pending)
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| store.follow_input(input, cx))
@@ -318,7 +326,7 @@ fn details(
         panel = panel.child(
             div()
                 .text_color(colors::config())
-                .child(tr!(trace_replaying)),
+                .child(t!("trace_replaying")),
         );
     }
     for notice in report
@@ -337,7 +345,7 @@ fn details(
         panel = panel.child(
             div()
                 .text_color(colors::text_secondary())
-                .child(tr!(trace_raw)),
+                .child(t!("trace_raw")),
         );
     }
     panel.children(
@@ -367,9 +375,9 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
     {
         let list = navigation(services, &report, state.selected);
         let hint = if state.graph.as_ref().is_some_and(|g| g.focused) {
-            tr!(trace_switch)
+            t!("trace_switch")
         } else {
-            tr!(trace_help)
+            t!("trace_help")
         };
         let main = div()
             .w_full()

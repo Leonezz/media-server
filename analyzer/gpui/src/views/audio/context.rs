@@ -1,6 +1,6 @@
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
-use analyzer_app::{AppCommand, tr};
+use analyzer_app::AppCommand;
 use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_decode::AudioContext;
 use gpui::StatefulInteractiveElement as _;
@@ -10,6 +10,7 @@ use gpui::{
     point, px, rgb, size,
 };
 use image::{Rgba, RgbaImage};
+use rust_i18n::t;
 
 use crate::{design::colors, stores::AppServices};
 
@@ -412,7 +413,7 @@ impl ChartLayout {
             ));
             probe_description(data, sample, point)
         } else {
-            tr!(audio_legend).to_owned()
+            t!("audio_legend").into_owned()
         };
         let txt = if axis.width < 420. {
             caption.split("      ").next().unwrap_or(&caption)
@@ -440,7 +441,7 @@ fn frequency_bin(fraction: f32, sample_rate: u32, bins: usize) -> usize {
 pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<usize>) -> String {
     let time = clock(data.start_us as f64 / 1e6 + sample as f64 / f64::from(data.pcm.sample_rate));
     let Some(frame) = data.frame_at(sample) else {
-        return tr!(audio_no_samples, time);
+        return t!("audio_no_samples", frame = time).into_owned();
     };
     let count = usize::from(data.pcm.channels);
     let mut caption = format!("{time} · #{}", frame.0);
@@ -448,7 +449,7 @@ pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<
         let Some(hz) = data.frequency_hz(i) else {
             return caption;
         };
-        caption.push_str(&tr!(audio_column, hz));
+        caption.push_str(&t!("audio_column", frequency = hz : {:.2}));
     } else {
         caption.push_str(" · PCM");
     }
@@ -783,7 +784,7 @@ impl RenderOnce for Charts {
             .min_h_0()
             .bg(colors::screen())
             .role(gpui::Role::Group)
-            .aria_label(tr!(audio_description))
+            .aria_label(t!("audio_description"))
             .overflow_hidden()
             .cursor_crosshair()
             .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
@@ -1008,7 +1009,7 @@ mod tests {
                 && probe.contains("R -47.8 dBFS"),
             "{probe}"
         );
-        assert!(probe_description(&data, 2, Some(bin)).contains("无解码样本"));
+        assert!(probe_description(&data, 2, Some(bin)).contains("No decoded samples"));
         assert!(!probe_description(&data, 2, None).contains("PCM"));
     }
 

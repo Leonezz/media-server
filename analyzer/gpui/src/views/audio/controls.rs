@@ -1,7 +1,9 @@
 //! Composition and playback actions for the active audio window.
+use std::borrow::Cow;
+
 use super::*;
 use crate::components::toolbar_icon;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AudioTools {
@@ -34,11 +36,11 @@ pub(super) fn view_selector(services: &AppServices, current: AudioPlot) -> gpui:
     let svc = services.clone();
     segmented(
         "audio-view",
-        tr!(audio_analysis),
+        t!("audio_analysis"),
         current,
         &[
-            (tr!(audio_waveform), AudioPlot::Waveform),
-            (tr!(audio_spectrum), AudioPlot::Spectrum),
+            (t!("audio_waveform"), AudioPlot::Waveform),
+            (t!("audio_spectrum"), AudioPlot::Spectrum),
         ],
         move |plot, window, cx| svc.dispatch(AppCommand::SetAudioPlot(plot), Some(window), cx),
     )
@@ -48,11 +50,11 @@ pub(super) fn scope_selector(services: &AppServices, current: AudioScope) -> gpu
     let svc = services.clone();
     segmented(
         "audio-scope",
-        tr!(audio_scope),
+        t!("audio_scope"),
         current,
         &[
-            (tr!(audio_context), AudioScope::Context),
-            (tr!(audio_frame), AudioScope::Frame),
+            (t!("audio_context"), AudioScope::Context),
+            (t!("audio_frame"), AudioScope::Frame),
         ],
         move |scope, window, cx| {
             svc.dispatch(AppCommand::SetAudioScope(scope), Some(window), cx);
@@ -75,17 +77,17 @@ pub(super) fn probe_controls(
 ) -> gpui::Div {
     let (prev, next, clear) = match plot {
         AudioPlot::Spectrum => (
-            tr!(audio_prev_bin),
-            tr!(audio_next_bin),
-            tr!(audio_follow_hint),
+            t!("audio_prev_bin"),
+            t!("audio_next_bin"),
+            t!("audio_follow_hint"),
         ),
         AudioPlot::Waveform => (
-            tr!(audio_prev_sample),
-            tr!(audio_next_sample),
-            tr!(audio_clear_probe),
+            t!("audio_prev_sample"),
+            t!("audio_next_sample"),
+            t!("audio_clear_probe"),
         ),
     };
-    let action = |id, label: &'static str, tip: &'static str, value: Option<usize>| {
+    let action = |id, label: Cow<'static, str>, tip: Cow<'static, str>, value: Option<usize>| {
         let svc = services.clone();
         let command = match plot {
             AudioPlot::Spectrum => AppCommand::SetSpectrumBin(value),
@@ -95,7 +97,7 @@ pub(super) fn probe_controls(
             .xsmall()
             .outline()
             .label(label)
-            .tooltip(tip)
+            .tooltip(tip.clone())
             .accessibility_label(tip)
             .on_click(move |_, w, cx| svc.dispatch(command.clone(), Some(w), cx))
     };
@@ -114,15 +116,15 @@ pub(super) fn probe_controls(
                 .text_color(colors::text_primary())
                 .child(caption),
         )
-        .child(action("probe-prev", "−", prev, previous).disabled(previous.is_none()))
-        .child(action("probe-next", "+", next, following).disabled(following.is_none()))
+        .child(action("probe-prev", "−".into(), prev, previous).disabled(previous.is_none()))
+        .child(action("probe-next", "+".into(), next, following).disabled(following.is_none()))
         .child(
             action(
                 "probe-clear",
                 if plot == AudioPlot::Spectrum {
-                    tr!(audio_follow)
+                    t!("audio_follow")
                 } else {
-                    tr!(audio_clear)
+                    t!("audio_clear")
                 },
                 clear,
                 None,
@@ -158,25 +160,25 @@ pub(super) fn playback_controls(
     let status = context.playback_status();
     let (label, icon, tip) = match status {
         Some(PlaybackStatus::Opening) => (
-            tr!(audio_opening),
+            t!("audio_opening"),
             IconName::Play,
-            tr!(audio_opening_output),
+            t!("audio_opening_output"),
         ),
         Some(PlaybackStatus::Playing(_)) => {
-            (tr!(audio_pause), IconName::Pause, tr!(audio_pause_hint))
+            (t!("audio_pause"), IconName::Pause, t!("audio_pause_hint"))
         }
         Some(PlaybackStatus::Paused(_)) => {
-            (tr!(audio_resume), IconName::Play, tr!(audio_resume_hint))
+            (t!("audio_resume"), IconName::Play, t!("audio_resume_hint"))
         }
         _ if selected => (
-            tr!(audio_play_selection),
+            t!("audio_play_selection"),
             IconName::Play,
-            tr!(audio_selection_hint),
+            t!("audio_selection_hint"),
         ),
         _ => (
-            tr!(audio_play_window),
+            t!("audio_play_window"),
             IconName::Play,
-            tr!(audio_window_hint),
+            t!("audio_window_hint"),
         ),
     };
     let play = toolbar_icon(
@@ -190,7 +192,7 @@ pub(super) fn playback_controls(
     .tooltip(if shortcuts {
         tip
     } else {
-        tip.trim_end_matches(" · Space")
+        tip.trim_end_matches(" · Space").to_owned().into()
     })
     .primary()
     .when(!tools.narrow(), |b| b.min_w(rems(5.5)))
@@ -198,18 +200,18 @@ pub(super) fn playback_controls(
     let stop = toolbar_icon(
         context_button(services, "audio-stop", AudioContextStore::stop),
         IconName::Square,
-        tr!(audio_stop),
+        t!("audio_stop"),
         tools.compact(),
     )
-    .tooltip(tr!(audio_stop_hint))
+    .tooltip(t!("audio_stop_hint"))
     .outline()
     .disabled(status.is_none());
     let repeat = context_button(services, "audio-loop", AudioContextStore::toggle_repeat)
         .when(tools.compact(), |b| {
-            toolbar_icon(b, IconName::Repeat, tr!(audio_loop), true)
+            toolbar_icon(b, IconName::Repeat, t!("audio_loop"), true)
         })
-        .when(!tools.compact(), |b| b.label(tr!(audio_loop)))
-        .tooltip(tr!(audio_loop_hint));
+        .when(!tools.compact(), |b| b.label(t!("audio_loop")))
+        .tooltip(t!("audio_loop_hint"));
     div()
         .flex()
         .flex_none()
@@ -222,12 +224,12 @@ pub(super) fn playback_controls(
             let audio = services.audio_context.clone();
             row.child(crate::components::divider()).child(segmented(
                 "listen-channel",
-                tr!(audio_channel_select),
+                t!("audio_channel_select"),
                 context.channel,
                 &[
-                    (tr!(audio_stereo), ListenChannel::Both),
-                    (tr!(audio_left), ListenChannel::Left),
-                    (tr!(audio_right), ListenChannel::Right),
+                    (t!("audio_stereo"), ListenChannel::Both),
+                    (t!("audio_left"), ListenChannel::Left),
+                    (t!("audio_right"), ListenChannel::Right),
                 ],
                 move |channel, w, cx| {
                     w.focus(&audio.read(cx).focus.clone(), cx);

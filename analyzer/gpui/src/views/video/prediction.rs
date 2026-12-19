@@ -1,7 +1,7 @@
 //! A locked probe can request one verified partition without changing selection.
 
 use analyzer_app::{
-    AnalysisView, AppCommand, DecisionGroup, DecisionLink, PredictionReport, project_prediction, tr,
+    AnalysisView, AppCommand, DecisionGroup, DecisionLink, PredictionReport, project_prediction,
 };
 use analyzer_core::{EntityAnchor, FrameId, prediction::PredictionTrace};
 use analyzer_decode::DecodeState;
@@ -11,6 +11,7 @@ use gpui::{
     prelude::FluentBuilder, px, size,
 };
 use gpui_kit::component::{Disableable as _, Sizable as _, button::Button};
+use rust_i18n::t;
 
 use crate::{
     components::slots::{StageShell, StageSlotContribution},
@@ -80,8 +81,8 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
     let svc = services.clone();
     let button = match link {
         DecisionLink::Pair(slot, target) => Button::new(("pair-prediction", slot.list))
-            .label(tr!(prediction_compare, target.0))
-            .tooltip(tr!(prediction_compare_hint))
+            .label(t!("prediction_compare", frame = target.0).into_owned())
+            .tooltip(t!("prediction_compare_hint"))
             .on_click(move |_, _, cx| {
                 svc.engine.update(cx, |store, cx| {
                     store.close_prediction(cx);
@@ -89,8 +90,8 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
                 });
             }),
         DecisionLink::Collocated(target) => Button::new(("prediction-source", index))
-            .label(tr!(prediction_open, target.0))
-            .tooltip(tr!(prediction_open_hint))
+            .label(t!("prediction_open", frame = target.0).into_owned())
+            .tooltip(t!("prediction_open_hint"))
             .on_click(move |_, window, cx| {
                 svc.engine
                     .update(cx, |store, cx| store.close_prediction(cx));
@@ -149,7 +150,7 @@ fn group(services: &AppServices, group: DecisionGroup) -> impl IntoElement {
                     el.child(
                         div()
                             .text_color(colors::config())
-                            .child(tr!(prediction_selection)),
+                            .child(t!("prediction_selection")),
                     )
                 })
                 .when_some(row.link, |el, link| {
@@ -167,9 +168,16 @@ fn detail(
     let (x, y) = trace.visible;
     let (u, v) = trace.coded;
     let probe = if trace.visible == trace.coded {
-        tr!(filter_view_pixel, x, y)
+        t!("filter_view_pixel", x = x, y = y).into_owned()
     } else {
-        tr!(prediction_coordinates, x, y, u, v)
+        t!(
+            "prediction_coordinates",
+            x = x,
+            y = y,
+            coded_x = u,
+            coded_y = v
+        )
+        .into_owned()
     };
     let summary = div()
         .flex_1()
@@ -229,7 +237,7 @@ fn detail(
                     el.child(
                         div()
                             .text_color(colors::text_secondary())
-                            .child(tr!(prediction_hint)),
+                            .child(t!("prediction_hint")),
                     )
                 })
                 .child(
@@ -253,8 +261,8 @@ fn detail(
 
 fn slice_label(root: FrameId, target: FrameId, index: Option<usize>) -> String {
     let label = index.map_or_else(
-        || tr!(prediction_slice).to_string(),
-        |i| tr!(video_slice, i + 1),
+        || t!("prediction_slice").into_owned(),
+        |i| t!("video_slice", slice = i + 1).into_owned(),
     );
     if root == target {
         label
@@ -279,12 +287,14 @@ pub(super) fn render(
             .into_any_element()
     };
     let body = match &view.result {
-        None => message(tr!(prediction_replaying, view.point.0, view.point.1)),
+        None => {
+            message(t!("prediction_replaying", x = view.point.0, y = view.point.1).into_owned())
+        }
         Some(Err(error)) => message(error.to_string()),
         Some(Ok(trace)) => match view.page {
             TracePage::Prediction => match project_prediction(&store.active_tab().session, trace) {
                 Some(report) => detail(services, store, trace, report),
-                None => message(tr!(prediction_missing).into()),
+                None => message(t!("prediction_missing").into()),
             },
             TracePage::Reconstruction => {
                 super::reconstruction::render(services, trace, view.selection)
@@ -297,7 +307,7 @@ pub(super) fn render(
     let mut shell = StageShell::new(body).header_left(
         Button::new("exit-prediction")
             .icon(IconName::ChevronLeft)
-            .label(tr!(prediction_back))
+            .label(t!("prediction_back"))
             .xsmall()
             .outline()
             .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.close_prediction(cx))),
@@ -306,13 +316,13 @@ pub(super) fn render(
         let engine = services.engine.clone();
         shell = shell.header_left(crate::components::segmented(
             "trace-page",
-            tr!(prediction_evidence),
+            t!("prediction_evidence"),
             view.page,
             &[
-                (tr!(video_prediction), TracePage::Prediction),
-                (tr!(prediction_residual), TracePage::Reconstruction),
-                (tr!(prediction_filters), TracePage::Filters),
-                (tr!(prediction_dependencies), TracePage::Dependencies),
+                (t!("video_prediction"), TracePage::Prediction),
+                (t!("prediction_residual"), TracePage::Reconstruction),
+                (t!("prediction_filters"), TracePage::Filters),
+                (t!("prediction_dependencies"), TracePage::Dependencies),
             ],
             move |page, _, cx| {
                 engine.update(cx, |store, cx| {
@@ -346,7 +356,7 @@ pub(super) fn render(
             Button::new("prediction-slice")
                 .label(slice_label(trace.frame, frame, index))
                 .disabled(!valid)
-                .tooltip(tr!(prediction_inspect))
+                .tooltip(t!("prediction_inspect"))
                 .xsmall()
                 .outline()
                 .on_click(move |_, window, cx| {
@@ -372,8 +382,8 @@ mod tests {
 
     #[test]
     fn upstream_slices_identify_their_picture_without_guessing_the_index() {
-        assert_eq!(slice_label(FrameId(5), FrameId(5), Some(0)), "切片 1");
-        assert_eq!(slice_label(FrameId(5), FrameId(3), Some(1)), "#3 · 切片 2");
-        assert_eq!(slice_label(FrameId(5), FrameId(3), None), "#3 · 切片");
+        assert_eq!(slice_label(FrameId(5), FrameId(5), Some(0)), "Slice 1");
+        assert_eq!(slice_label(FrameId(5), FrameId(3), Some(1)), "#3 · Slice 2");
+        assert_eq!(slice_label(FrameId(5), FrameId(3), None), "#3 · Slice");
     }
 }

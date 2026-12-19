@@ -5,12 +5,13 @@ use crate::{
     design::colors,
     stores::{AppServices, EngineStore},
 };
-use analyzer_app::{AnalysisView, AppCommand, SessionState, StageDataKind, tr};
+use analyzer_app::{AnalysisView, AppCommand, SessionState, StageDataKind};
 use analyzer_decode::DecodeState;
 use gpui::{
     App, IntoElement, ObjectFit, ParentElement, Styled, StyledImage as _, div, img,
     prelude::FluentBuilder, px,
 };
+use rust_i18n::t;
 
 #[derive(Clone, Copy)]
 pub(super) enum PreviewRole {
@@ -74,24 +75,24 @@ pub(super) fn render(
                     details.push_str(" · ");
                     details.push_str(channel.label());
                     image = picture;
-                    tr!(preview_no_picture).to_owned()
+                    t!("preview_no_picture").into_owned()
                 }
-                None => tr!(pair_decoding).to_owned(),
+                None => t!("pair_decoding").into_owned(),
             }
         } else {
             frame.summary.clone()
         }
     } else if unmatched {
-        tr!(preview_no_match).to_owned()
+        t!("preview_no_match").into_owned()
     } else if timing_view {
-        tr!(preview_select).to_owned()
+        t!("preview_select").into_owned()
     } else {
-        tr!(preview_choose).to_owned()
+        t!("preview_choose").into_owned()
     };
     let badge = if !secondary {
-        StatusBadge::new(tr!(preview_current)).accent()
+        StatusBadge::new(t!("preview_current")).accent()
     } else {
-        StatusBadge::new(tr!(preview_ref)).config()
+        StatusBadge::new(t!("preview_ref")).config()
     };
     let canvas = div()
         .relative()
@@ -181,7 +182,7 @@ pub(super) fn render(
                             colors::text_secondary()
                         })
                         .child(if warning {
-                            tr!(preview_damaged, details)
+                            t!("preview_damaged", reason = details).into_owned()
                         } else {
                             details
                         }),
@@ -189,7 +190,7 @@ pub(super) fn render(
                 .when(timing_view, |el| {
                     el.child(
                         tool("open-preview-view")
-                            .label(tr!(preview_view, view.label()))
+                            .label(t!("preview_view", target = view.label()).into_owned())
                             .on_click(move |_, w, cx| {
                                 more.dispatch(AppCommand::SetAnalysisView(view), Some(w), cx);
                             }),

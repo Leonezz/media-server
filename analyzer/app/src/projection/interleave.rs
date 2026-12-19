@@ -1,14 +1,17 @@
 //! A small source-order window shared by Timing and the layer map. Its
 //! columns are actual records (including configuration and script data),
 //! so sorting a clock or filtering the list cannot alter their provenance.
+use std::borrow::Cow;
+
 use analyzer_core::{
     EntityAnchor, FrameId, FrameKind, HttpSegment, InputFormat, MediaFrame, PacketId, TrackKind,
     TransportId,
 };
+use rust_i18n::t;
 
 use crate::{
     AppEffect, ByteDomain, InspectorDataMode, InspectorTab, SessionState, SyntaxLayer,
-    SyntaxLayers, TimingPoint, TransportView, frame_badge, tr,
+    SyntaxLayers, TimingPoint, TransportView, frame_badge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +36,7 @@ pub struct TransportPart {
 pub struct InterleavedRecord {
     pub point: TimingPoint,
     pub transport: Vec<TransportPart>,
-    pub tag: Option<&'static str>,
+    pub tag: Option<Cow<'static, str>>,
     pub coding: Option<String>,
     pub kind: FrameKind,
     pub badge: &'static str,
@@ -45,7 +48,7 @@ pub struct InterleaveWindow {
     pub records: Vec<InterleavedRecord>,
     pub selected: usize,
     pub layers: SyntaxLayers,
-    pub transport: &'static str,
+    pub transport: Cow<'static, str>,
     pub container: &'static str,
 }
 
@@ -73,15 +76,7 @@ impl SessionState {
                     Some(TransportPart {
                         field: TimingField::Http(id),
                         number,
-                        description: tr!(
-                            interleave_http,
-                            number,
-                            http.kind.label(),
-                            id.0,
-                            part.media.len(),
-                            f.id.0,
-                            part.wire.start
-                        ),
+                        description: t!("interleave_http", part = number, kind = http.kind.label(), transport = id.0, bytes = part.media.len(), record = f.id.0, offset = part.wire.start : {:X}).into_owned(),
                     })
                 })
                 .collect();
@@ -96,13 +91,14 @@ impl SessionState {
                 Some(TransportPart {
                     field: TimingField::Packet(id),
                     number: id.0 as usize,
-                    description: tr!(
-                        interleave_packet,
-                        packet.protocol,
-                        id.0,
-                        packet.byte_range.len(),
-                        packet.all_frame_ids().count()
-                    ),
+                    description: t!(
+                        "interleave_packet",
+                        protocol = packet.protocol,
+                        packet = id.0,
+                        bytes = packet.byte_range.len(),
+                        count = packet.all_frame_ids().count()
+                    )
+                    .into_owned(),
                 })
             })
             .collect()
@@ -159,13 +155,13 @@ impl SessionState {
             let transport = self.transport_parts(f);
             let tag = match session.format {
                 InputFormat::Flv => session.track(f.track_id).map(|t| match t.kind {
-                    TrackKind::Video => tr!(action_video),
-                    TrackKind::Audio => tr!(action_audio),
-                    TrackKind::Script => tr!(present_script),
-                    TrackKind::Signaling => tr!(interleave_control),
+                    TrackKind::Video => t!("action_video"),
+                    TrackKind::Audio => t!("action_audio"),
+                    TrackKind::Script => t!("present_script"),
+                    TrackKind::Signaling => t!("interleave_control"),
                 }),
-                InputFormat::Mp4 => session.mp4_sample_box(f).map(|(_, label)| label),
-                InputFormat::Ivf => Some(tr!(interleave_frame)),
+                InputFormat::Mp4 => session.mp4_sample_box(f).map(|(_, label)| label.into()),
+                InputFormat::Ivf => Some(t!("interleave_frame")),
                 _ => None,
             };
             let badge = frame_badge(session, f);
@@ -173,7 +169,9 @@ impl SessionState {
                 FrameKind::VideoDelta | FrameKind::VideoKey => {
                     Some(format!("{} {}", f.codec.short_name(), badge))
                 }
-                FrameKind::Config => Some(tr!(interleave_config, f.codec.short_name())),
+                FrameKind::Config => {
+                    Some(t!("interleave_config", codec = f.codec.short_name()).into_owned())
+                }
                 FrameKind::Audio => Some(f.codec.short_name().to_owned()),
                 FrameKind::Script | FrameKind::Signaling => None,
             };
@@ -201,9 +199,9 @@ impl SessionState {
             selected: selected - start,
             layers,
             transport: if session.supports_http_mapping() {
-                "HTTP"
+                "HTTP".into()
             } else {
-                tr!(interleave_packets)
+                t!("interleave_packets")
             },
             container: session.format.short_label(),
         })
@@ -488,7 +486,7 @@ mod tests {
         assert_eq!(grid.layers, SyntaxLayers::ALL);
         let column = &grid.records[grid.selected];
         assert_eq!(column.point.id, frame);
-        assert_eq!(column.tag, Some("视频"));
+        assert_eq!(column.tag.as_deref(), Some("Video"));
         assert_eq!(column.transport.len(), 2);
         assert_ne!(column.transport[0].field, column.transport[1].field);
         assert_eq!(
@@ -498,7 +496,7 @@ mod tests {
         assert!(
             column.transport[1]
                 .description
-                .contains("Chunk #2 · 传输记录 #3")
+                .contains("Chunk #2 · Transport #3")
         );
         let previous = timing_window(tab, 7).unwrap().previous.unwrap();
         assert_ne!(previous.id.0 + 1, frame.0);

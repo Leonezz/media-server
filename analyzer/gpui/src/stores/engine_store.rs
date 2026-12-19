@@ -12,9 +12,7 @@ use std::{cell::OnceCell, collections::HashMap, path::PathBuf, sync::Arc, time::
 
 use analyzer_app::{
     AppCommand, AppEffect, AppEvent, ReferenceSlot, ReferenceUsage, ScrollRequest, SessionId,
-    SessionState, StageDataKind, TaskId, VideoComparison, WorkspaceEngine,
-    messages::{Language, Notice},
-    tr,
+    SessionState, StageDataKind, TaskId, VideoComparison, WorkspaceEngine, messages::Notice,
 };
 use analyzer_core::{FrameId, SourceId};
 use analyzer_decode::{
@@ -33,6 +31,7 @@ use analyzer_runtime::{
 use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use gpui_kit::component::WindowExt as _;
 use image::{Frame as ImageFrame, RgbaImage};
+use rust_i18n::t;
 use smallvec::SmallVec;
 use yams_diagnostics::{Diagnostic, log_failure, reason};
 
@@ -71,21 +70,23 @@ struct SessionCache {
     retry: Option<export::SaveRequest>,
 }
 
-pub(crate) fn capture_reason(language: Language, issue: &analyzer_live::CaptureIssue) -> String {
+pub(crate) fn capture_reason(language: &str, issue: &analyzer_live::CaptureIssue) -> String {
     use analyzer_live::CaptureIssue;
     match issue {
-        CaptureIssue::MissingInit => language.capture_init(),
-        CaptureIssue::MissingFragment => language.capture_fragment(),
-        CaptureIssue::HttpStatus(code) => return language.capture_status(code),
-        CaptureIssue::Timeout => language.capture_timeout(),
-        CaptureIssue::Refused => language.capture_refused(),
-        CaptureIssue::Authentication => language.capture_auth(),
-        CaptureIssue::Tls => language.capture_tls(),
-        CaptureIssue::Resolve => language.capture_host(),
-        CaptureIssue::Limit { .. } => language.capture_limit(),
-        CaptureIssue::Other => language.capture_failed(),
+        CaptureIssue::MissingInit => t!("capture_init", locale = language),
+        CaptureIssue::MissingFragment => t!("capture_fragment", locale = language),
+        CaptureIssue::HttpStatus(code) => {
+            t!("capture_status", locale = language, status = code)
+        }
+        CaptureIssue::Timeout => t!("capture_timeout", locale = language),
+        CaptureIssue::Refused => t!("capture_refused", locale = language),
+        CaptureIssue::Authentication => t!("capture_auth", locale = language),
+        CaptureIssue::Tls => t!("capture_tls", locale = language),
+        CaptureIssue::Resolve => t!("capture_host", locale = language),
+        CaptureIssue::Limit { .. } => t!("capture_limit", locale = language),
+        CaptureIssue::Other => t!("capture_failed", locale = language),
     }
-    .to_owned()
+    .into_owned()
 }
 
 fn start_failure(error: &LiveCaptureError) -> Notice {
@@ -95,16 +96,30 @@ fn start_failure(error: &LiveCaptureError) -> Notice {
         }
         LiveCaptureError::InvalidUrl(_)
         | LiveCaptureError::MissingHost
-        | LiveCaptureError::UnsupportedScheme => Notice::new(Language::live_invalid),
-        LiveCaptureError::Runtime(_) => Notice::new(Language::capture_runtime),
-        LiveCaptureError::StripTransportUnsupported => {
-            Notice::new(Language::capture_strip_unsupported)
+        | LiveCaptureError::UnsupportedScheme => {
+            Notice::new(|locale| t!("live_invalid", locale = locale))
         }
-        LiveCaptureError::ControlFull(_) => Notice::new(Language::capture_queue_full),
-        LiveCaptureError::ControlClosed(_) => Notice::new(Language::capture_queue_closed),
-        LiveCaptureError::InitialSnapshot => Notice::new(Language::capture_snapshot),
-        LiveCaptureError::StopTimeout => Notice::new(Language::capture_stop_timeout),
-        LiveCaptureError::UnsupportedWebRtc => Notice::new(Language::capture_webrtc),
+        LiveCaptureError::Runtime(_) => {
+            Notice::new(|locale| t!("capture_runtime", locale = locale))
+        }
+        LiveCaptureError::StripTransportUnsupported => {
+            Notice::new(|locale| t!("capture_strip_unsupported", locale = locale))
+        }
+        LiveCaptureError::ControlFull(_) => {
+            Notice::new(|locale| t!("capture_queue_full", locale = locale))
+        }
+        LiveCaptureError::ControlClosed(_) => {
+            Notice::new(|locale| t!("capture_queue_closed", locale = locale))
+        }
+        LiveCaptureError::InitialSnapshot => {
+            Notice::new(|locale| t!("capture_snapshot", locale = locale))
+        }
+        LiveCaptureError::StopTimeout => {
+            Notice::new(|locale| t!("capture_stop_timeout", locale = locale))
+        }
+        LiveCaptureError::UnsupportedWebRtc => {
+            Notice::new(|locale| t!("capture_webrtc", locale = locale))
+        }
     }
 }
 
@@ -404,13 +419,16 @@ impl EngineStore {
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
             match handle.request_keyframe() {
-                Ok(()) => self
-                    .engine
-                    .set_status(Notice::new(Language::keyframe_queued), false),
+                Ok(()) => self.engine.set_status(
+                    Notice::new(|locale| t!("keyframe_queued", locale = locale)),
+                    false,
+                ),
                 Err(error) => {
                     let message = match error {
-                        LiveCaptureError::ControlFull(_) => Notice::new(Language::keyframe_full),
-                        _ => Notice::new(Language::keyframe_stopped),
+                        LiveCaptureError::ControlFull(_) => {
+                            Notice::new(|locale| t!("keyframe_full", locale = locale))
+                        }
+                        _ => Notice::new(|locale| t!("keyframe_stopped", locale = locale)),
                     };
                     self.engine.set_status(message, true);
                 }
@@ -475,7 +493,7 @@ impl EngineStore {
                         files: true,
                         directories: false,
                         multiple: true,
-                        prompt: Some(tr!(open_file_prompt).into()),
+                        prompt: Some(t!("open_file_prompt").into()),
                     });
                     cx.spawn(async move |this, cx| {
                         let result = rx.await;
@@ -493,9 +511,10 @@ impl EngineStore {
                                         reason!("dialog.open"),
                                         "Could not show the file chooser"
                                     );
-                                    store
-                                        .engine
-                                        .set_status(Notice::new(Language::open_failed), true);
+                                    store.engine.set_status(
+                                        Notice::new(|locale| t!("open_failed", locale = locale)),
+                                        true,
+                                    );
                                 }
                                 Err(_) => {
                                     tracing::warn!(
@@ -503,9 +522,10 @@ impl EngineStore {
                                         code = "dialog.closed",
                                         "File chooser closed without a result"
                                     );
-                                    store
-                                        .engine
-                                        .set_status(Notice::new(Language::open_closed), true);
+                                    store.engine.set_status(
+                                        Notice::new(|locale| t!("open_closed", locale = locale)),
+                                        true,
+                                    );
                                 }
                             }
                             cx.notify();

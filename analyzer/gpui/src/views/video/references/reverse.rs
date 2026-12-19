@@ -1,6 +1,6 @@
 //! Reverse links use whole-picture coverage, independent of the selected slice.
 
-use analyzer_app::{ReferenceGraph, SessionState, tr};
+use analyzer_app::{ReferenceGraph, SessionState};
 use analyzer_core::{EntityAnchor, FrameId, SubUnitId};
 use analyzer_runtime::reference_scan::{MAX_PICTURES, ReferenceScan};
 use gpui::{
@@ -12,6 +12,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     tooltip::Tooltip,
 };
+use rust_i18n::t;
 
 use super::{counts, location, percent};
 use crate::{
@@ -34,32 +35,40 @@ pub(super) fn readout(
     candidate_slice: Option<SubUnitId>,
 ) -> Readout {
     let edge = scan.and_then(|s| s.edge(user, selected));
-    let mut label = String::from(tr!(ref_unmeasured));
-    let mut hint = tr!(ref_open, location(tab, user));
+    let mut label = String::from(t!("ref_unmeasured"));
+    let mut hint = t!("ref_open", target = location(tab, user)).into_owned();
     let mut used = false;
     if let Some(coverage) = edge.and_then(|e| e.coverage) {
         used = coverage.used > 0;
         label = if used {
             percent(coverage)
         } else {
-            tr!(ref_unused_zero).into()
+            t!("ref_unused_zero").into()
         };
-        hint.push_str(&tr!(ref_usage, selected.0, counts(coverage)));
+        hint.push_str(&t!(
+            "ref_usage",
+            frame = selected.0,
+            coverage = counts(coverage)
+        ));
         if used && let Some(hits) = edge.and_then(|e| e.overlap) {
             label.push_str(&format!(" · ≈{hits} px"));
-            hint.push_str(&tr!(ref_overlap, hits));
+            hint.push_str(&t!("ref_overlap", count = hits));
         }
     } else if let Some(scan) = scan {
         let status = scan
             .frame(user)
-            .map_or(tr!(ref_outside), |row| super::scan_status(row.status));
-        label = status.to_owned();
-        hint.push_str(tr!(ref_candidate_hint));
+            .map_or(t!("ref_outside"), |row| super::scan_status(row.status));
+        label = status.into_owned();
+        hint.push_str(&t!("ref_candidate_hint"));
     }
     let slice = edge.and_then(|e| e.slice).or(candidate_slice);
     if slice.is_some() {
-        let verb = if used { tr!(ref_uses) } else { tr!(ref_lists) };
-        hint.push_str(&tr!(ref_first_slice, verb, selected.0));
+        let verb = if used {
+            t!("ref_uses")
+        } else {
+            t!("ref_lists")
+        };
+        hint.push_str(&t!("ref_first_slice", action = verb, frame = selected.0));
     }
     Readout {
         label,
@@ -82,27 +91,27 @@ pub(super) fn controls(
         return row.child(
             Button::new("stop-gop-scan")
                 .label(if stopping {
-                    tr!(stopping)
+                    t!("stopping")
                 } else {
-                    tr!(ref_stop)
+                    t!("ref_stop")
                 })
                 .xsmall()
                 .outline()
                 .disabled(stopping)
-                .tooltip(tr!(ref_stop_hint))
+                .tooltip(t!("ref_stop_hint"))
                 .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.stop_scan(cx))),
         );
     }
     let region = store.scan_cell(services.viewport.read(cx).video.locked);
-    let mut hint = tr!(ref_scan_hint, MAX_PICTURES);
+    let mut hint = t!("ref_scan_hint", limit = MAX_PICTURES).into_owned();
     if let Some(cell) = region {
-        hint.push_str(&tr!(
-            ref_estimate,
-            cell.width,
-            cell.height,
-            cell.x,
-            cell.y,
-            view.frame.0
+        hint.push_str(&t!(
+            "ref_estimate",
+            width = cell.width,
+            height = cell.height,
+            x = cell.x,
+            y = cell.y,
+            frame = view.frame.0
         ));
     }
     let viewport = services.viewport.clone();
@@ -113,9 +122,9 @@ pub(super) fn controls(
     row.child(
         Button::new("start-gop-scan")
             .label(if ready {
-                tr!(ref_rescan)
+                t!("ref_rescan")
             } else {
-                tr!(ref_scan)
+                t!("ref_scan")
             })
             .xsmall()
             .outline()
@@ -139,10 +148,10 @@ pub(super) fn controls(
         let engine = services.engine.clone();
         row.child(
             Button::new("clear-gop-scan")
-                .label(tr!(audio_clear))
+                .label(t!("audio_clear"))
                 .xsmall()
                 .ghost()
-                .tooltip(tr!(ref_clear))
+                .tooltip(t!("ref_clear"))
                 .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.clear_scan(cx))),
         )
     })
@@ -150,29 +159,35 @@ pub(super) fn controls(
 
 fn extent(scan: &ReferenceScan) -> String {
     let mut label = match (scan.frames.first(), scan.frames.last()) {
-        (Some(first), Some(last)) => tr!(ref_range, first.id.0, last.id.0),
-        _ => tr!(ref_empty).into(),
+        (Some(first), Some(last)) => {
+            t!("ref_range", first = first.id.0, last = last.id.0).into_owned()
+        }
+        _ => t!("ref_empty").into(),
     };
     let verified = scan
         .frames
         .iter()
         .filter(|row| row.status.is_verified())
         .count();
-    label.push_str(&tr!(ref_verified_count, verified, scan.frames.len()));
+    label.push_str(&t!(
+        "ref_verified_count",
+        verified = verified,
+        total = scan.frames.len()
+    ));
     if scan.cancelled {
-        label.push_str(tr!(ref_stopped));
+        label.push_str(&t!("ref_stopped"));
     }
     if scan.truncated {
-        label.push_str(tr!(ref_limited));
+        label.push_str(&t!("ref_limited"));
     }
     if let Some(cell) = scan.region {
-        label.push_str(&tr!(
-            ref_cell,
-            scan.anchor.0,
-            cell.x,
-            cell.y,
-            cell.width,
-            cell.height
+        label.push_str(&t!(
+            "ref_cell",
+            frame = scan.anchor.0,
+            x = cell.x,
+            y = cell.y,
+            width = cell.width,
+            height = cell.height
         ));
     }
     label
@@ -187,9 +202,9 @@ pub(super) fn summary(
     let label = extent(scan);
     let partial =
         scan.cancelled || scan.truncated || scan.frames.iter().any(|f| !f.status.is_verified());
-    let mut hint = tr!(ref_scope, label);
+    let mut hint = t!("ref_scope", scope = label).into_owned();
     if scan.region.is_some() {
-        hint.push_str(tr!(ref_overlap_hint));
+        hint.push_str(&t!("ref_overlap_hint"));
     }
     let mut row = div().w_full().flex().items_center().gap_1().child(
         div()
@@ -206,8 +221,8 @@ pub(super) fn summary(
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
     );
     for (all, title, count) in [
-        (false, tr!(ref_uses), scan.users(graph.frame).len()),
-        (true, tr!(ref_all), graph.dependents.len()),
+        (false, t!("ref_uses"), scan.users(graph.frame).len()),
+        (true, t!("ref_all"), graph.dependents.len()),
     ] {
         let viewport = services.viewport.clone();
         let active = view.show_all_candidates == all;
@@ -219,9 +234,9 @@ pub(super) fn summary(
             .label(format!("{title} · {count}"))
             .selected(active)
             .tooltip(if all {
-                tr!(ref_all_hint)
+                t!("ref_all_hint")
             } else {
-                tr!(ref_verified_hint)
+                t!("ref_verified_hint")
             })
             .on_click(move |_, _, cx| {
                 viewport.update(cx, |vp, cx| {
@@ -264,20 +279,20 @@ mod tests {
         let scan = scan_references(&tab.session, FrameId(3), Some(cell), || false);
         let direct = readout(&tab, Some(&scan), FrameId(3), user, None);
         assert!(direct.used && direct.label.contains("100% · ≈16 px"));
-        assert!(direct.hint.contains("估计重叠"));
-        assert!(direct.hint.contains("256 / 256 个 4×4 单元"));
-        assert!(direct.hint.contains("4096 / 4096 可见亮度样本"));
+        assert!(direct.hint.contains("Estimated overlap"));
+        assert!(direct.hint.contains("256 / 256 4×4 cells"));
+        assert!(direct.hint.contains("4096 / 4096 visible luma samples"));
         assert_eq!(direct.anchor, EntityAnchor::SubUnit(slice));
 
         let unused = readout(&tab, Some(&scan), FrameId(4), user, Some(slice));
         assert!(!unused.used && unused.label.ends_with(" · 0%"));
         assert_eq!(unused.anchor, EntityAnchor::SubUnit(slice));
-        assert!(unused.hint.contains("0 / 256 个 4×4 单元"));
+        assert!(unused.hint.contains("0 / 256 4×4 cells"));
 
         let stopped = scan_references(&tab.session, FrameId(3), None, || true);
         let unknown = readout(&tab, Some(&stopped), FrameId(4), user, Some(slice));
-        assert!(!unknown.used && unknown.label.ends_with("未扫描"));
+        assert!(!unknown.used && unknown.label.ends_with("Unscanned"));
         assert!(!unknown.label.contains('%'));
-        assert!(extent(&stopped).contains("0/3 已核实 · 已停止"));
+        assert!(extent(&stopped).contains("0/3 verified · Stopped"));
     }
 }

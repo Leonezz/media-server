@@ -4,9 +4,11 @@
 mod diagram;
 mod reverse;
 mod strip;
+use std::borrow::Cow;
+
 use analyzer_app::{
     AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceScope, ReferenceSlot, ReferenceUsage,
-    SessionState, tr,
+    SessionState,
 };
 use analyzer_core::{DpbAction, EntityAnchor, FrameId};
 use gpui::{
@@ -15,6 +17,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{Disableable as _, Sizable as _, button::Button, tooltip::Tooltip};
+use rust_i18n::t;
 pub(super) use strip::controls;
 
 use crate::{
@@ -23,16 +26,18 @@ use crate::{
     stores::{AppServices, engine_store::ReferenceWindow},
 };
 
-pub(super) fn scan_status(status: analyzer_runtime::reference_scan::ScanStatus) -> &'static str {
+pub(super) fn scan_status(
+    status: analyzer_runtime::reference_scan::ScanStatus,
+) -> Cow<'static, str> {
     use analyzer_runtime::reference_scan::ScanStatus::*;
     match status {
-        Unscanned => tr!(ref_unscanned),
-        Verified => tr!(ref_verified),
-        NoReferences => tr!(video_no_ref),
-        MissingReferences => tr!(ref_missing_ref),
-        Damaged => tr!(ref_damaged),
-        Unavailable => tr!(ref_unavailable),
-        ReplayLimit => tr!(ref_restricted),
+        Unscanned => t!("ref_unscanned"),
+        Verified => t!("ref_verified"),
+        NoReferences => t!("video_no_ref"),
+        MissingReferences => t!("ref_missing_ref"),
+        Damaged => t!("ref_damaged"),
+        Unavailable => t!("ref_unavailable"),
+        ReplayLimit => t!("ref_restricted"),
     }
 }
 
@@ -42,7 +47,7 @@ fn detail(graph: &ReferenceGraph<'_>) -> String {
         text.push('\n');
         text.push_str(&rps);
     }
-    text.push_str(tr!(ref_lists_help));
+    text.push_str(&t!("ref_lists_help"));
     text
 }
 
@@ -66,13 +71,14 @@ fn percent(area: ReferenceCoverage) -> String {
 
 /// Cropping changes the sample count independently of the cell count.
 fn counts(area: ReferenceCoverage) -> String {
-    tr!(
-        ref_coverage,
-        area.used,
-        area.total,
-        area.used_cells,
-        area.total_cells
+    t!(
+        "ref_coverage",
+        used = area.used,
+        total = area.total,
+        cells = area.used_cells,
+        total_cells = area.total_cells
     )
+    .into_owned()
 }
 
 struct SlotReadout {
@@ -90,15 +96,15 @@ fn slot_readout(
 ) -> SlotReadout {
     let ReferenceSlot { slice, list, index } = slot;
     let action = if paired {
-        tr!(ref_pair)
+        t!("ref_pair")
     } else {
-        tr!(ref_decode_first)
+        t!("ref_decode_first")
     };
     let mut hint = format!("L{list}[{index}] · {action} {}", location(tab, id));
     let Some(coverage) = usage.and_then(|u| u.slot(slice, list, index)) else {
-        hint.push_str(tr!(ref_no_coverage));
+        hint.push_str(&t!("ref_no_coverage"));
         return SlotReadout {
-            label: tr!(ref_unmeasured).into(),
+            label: t!("ref_unmeasured").into(),
             hint,
             used: false,
         };
@@ -106,20 +112,28 @@ fn slot_readout(
     let label = format!(
         "{} {}",
         if coverage.used == 0 {
-            tr!(ref_unused)
+            t!("ref_unused")
         } else {
-            tr!(ref_use)
+            t!("ref_use")
         },
         percent(coverage)
     );
     let status = if coverage.used == 0 {
-        tr!(ref_slot_unused)
+        t!("ref_slot_unused")
     } else {
-        tr!(ref_used)
+        t!("ref_used")
     };
-    hint.push_str(&tr!(ref_slice_usage, status, counts(coverage)));
+    hint.push_str(&t!(
+        "ref_slice_usage",
+        frame = status,
+        coverage = counts(coverage)
+    ));
     if let Some(frame) = usage.and_then(|u| u.target(id)) {
-        hint.push_str(&tr!(ref_frame_usage, percent(frame), counts(frame)));
+        hint.push_str(&t!(
+            "ref_frame_usage",
+            frame = percent(frame),
+            coverage = counts(frame)
+        ));
     }
     SlotReadout {
         label,
@@ -129,12 +143,12 @@ fn slot_readout(
 }
 
 fn location(tab: &SessionState, id: FrameId) -> String {
-    let mut text = tr!(status_frame, id.0);
+    let mut text = t!("status_frame", frame = id.0).into_owned();
     if let Some(picture) = tab.session.picture_references(id) {
         text.push_str(&format!(" · POC {}", picture.poc));
     }
     if !tab.frame_visible(id) {
-        text.push_str(tr!(ref_hidden));
+        text.push_str(&t!("ref_hidden"));
     }
     text
 }
@@ -152,14 +166,20 @@ fn reference_buffer(
     graph: &ReferenceGraph<'_>,
 ) -> impl IntoElement {
     let dpb = &graph.picture.dpb;
-    let heading = tr!(ref_dpb, dpb.before.len(), dpb.after.len(), dpb.marking);
+    let heading = t!(
+        "ref_dpb",
+        before = dpb.before.len(),
+        after = dpb.after.len(),
+        changes = dpb.marking
+    )
+    .into_owned();
     let chips = dpb.changes().map(|change| {
         let id = change.entry.frame;
         let (action, color) = match change.kind {
-            DpbAction::Added => (tr!(ref_added), colors::audio()),
-            DpbAction::Released => (tr!(ref_released), colors::warning()),
-            DpbAction::Retained => (tr!(ref_retained), colors::text_secondary()),
-            DpbAction::Remarked(_) => (tr!(ref_changed), colors::config()),
+            DpbAction::Added => (t!("ref_added"), colors::audio()),
+            DpbAction::Released => (t!("ref_released"), colors::warning()),
+            DpbAction::Retained => (t!("ref_retained"), colors::text_secondary()),
+            DpbAction::Remarked(_) => (t!("ref_changed"), colors::config()),
         };
         let button = Button::new(("dpb-frame", id.0 as usize))
             .xsmall()
@@ -176,12 +196,9 @@ fn reference_buffer(
         .pt_2()
         .border_t_1()
         .border_color(colors::border())
-        .child(
-            div()
-                .id("reference-dpb")
-                .child(heading)
-                .tooltip(|w, cx| Tooltip::new(tr!(ref_dpb_hint)).build(w, cx)),
-        )
+        .child(div().id("reference-dpb").child(heading).tooltip(|w, cx| {
+            Tooltip::new(gpui::SharedString::from(t!("ref_dpb_hint"))).build(w, cx)
+        }))
         .child(div().flex().flex_wrap().gap_1().children(chips))
 }
 
@@ -202,8 +219,8 @@ fn source_node(
         return Node {
             frame: None,
             title,
-            proof: tr!(ref_not_found).into(),
-            hint: tr!(ref_unmatched).into(),
+            proof: t!("ref_not_found").into(),
+            hint: t!("ref_unmatched").into(),
             action: Action::Missing,
             used: false,
             selected: false,
@@ -218,18 +235,18 @@ fn source_node(
                     .expect("observed slots have a vector");
                 (
                     true,
-                    tr!(ref_motion, f32::from(mv.dx) / 4., f32::from(mv.dy) / 4.),
+                    t!("ref_motion", dx = f32::from(mv.dx) / 4. : {:+}, dy = f32::from(mv.dy) / 4. : {:+}).into_owned(),
                 )
             }
-            Some(false) => (false, tr!(ref_block_unused).to_owned()),
+            Some(false) => (false, t!("ref_block_unused").into_owned()),
             None => (
                 false,
                 if tab.video_focus.probe.is_none() {
-                    tr!(ref_pin)
+                    t!("ref_pin")
                 } else {
-                    tr!(ref_no_measurement)
+                    t!("ref_no_measurement")
                 }
-                .to_owned(),
+                .into_owned(),
             ),
         }
     } else {
@@ -257,17 +274,15 @@ fn evidence_note(
 ) -> String {
     let tab = store.active_tab();
     if window.graph.picture.skipped_rasl() {
-        return tr!(ref_rasl).to_owned();
+        return t!("ref_rasl").into_owned();
     }
     if store.scan_running() {
-        return tr!(ref_scanning).to_owned();
+        return t!("ref_scanning").into_owned();
     }
     match scope {
         ReferenceScope::Block => match tab.video_focus.probe {
-            Some((x, y)) => {
-                tr!(ref_pinned, x, y)
-            }
-            None => tr!(ref_pin_hint).into(),
+            Some((x, y)) => t!("ref_pinned", x = x, y = y).into_owned(),
+            None => t!("ref_pin_hint").into(),
         },
         ReferenceScope::Picture => {
             if let Some(pair) = store
@@ -277,23 +292,28 @@ fn evidence_note(
                     .active_reference_usage()
                     .and_then(|u| u.target(pair.target))
             {
-                return tr!(ref_frame_coverage, pair.target.0, percent(usage));
+                return t!(
+                    "ref_frame_coverage",
+                    frame = pair.target.0,
+                    coverage = percent(usage)
+                )
+                .into_owned();
             }
             if window.count(false) == 0 {
                 return if window.graph.slice().is_none() {
-                    tr!(ref_select_slice)
+                    t!("ref_select_slice")
                 } else {
-                    tr!(ref_no_slots)
+                    t!("ref_no_slots")
                 }
-                .to_owned();
+                .into_owned();
             }
-            tr!(ref_select_slot).into()
+            t!("ref_select_slot").into()
         }
         ReferenceScope::Gop => {
             if store.active_reference_scan().is_none() {
-                tr!(ref_scan_needed).into()
+                t!("ref_scan_needed").into()
             } else {
-                tr!(ref_scanned).into()
+                t!("ref_scanned").into()
             }
         }
     }
@@ -328,7 +348,7 @@ pub(super) fn render_graph(
     let center = nodes.len();
     nodes.push(Node {
         frame: Some(graph.frame),
-        title: tr!(ref_current).into(),
+        title: t!("ref_current").into(),
         proof: format!("POC {}", graph.picture.poc),
         hint: detail(graph),
         action: Action::Current,
@@ -343,9 +363,9 @@ pub(super) fn render_graph(
         nodes.push(Node {
             frame: Some(id),
             title: if value.used {
-                tr!(ref_use)
+                t!("ref_use")
             } else {
-                tr!(ref_lists)
+                t!("ref_lists")
             }
             .into(),
             proof: value.label,
@@ -358,7 +378,7 @@ pub(super) fn render_graph(
     let height = services.viewport.read(cx).stage_size.get().height;
     let compact = height < metrics().row * 15.;
     let note = evidence_note(store, scope, window);
-    let explanation = tr!(ref_arrows, note);
+    let explanation = t!("ref_arrows", intro = note).into_owned();
     let mut area = div()
         .flex_none()
         .w_full()
@@ -385,9 +405,9 @@ pub(super) fn render_graph(
                     div()
                         .flex_none()
                         .text_color(colors::accent())
-                        .child(tr!(ref_used_arrow)),
+                        .child(t!("ref_used_arrow")),
                 )
-                .child(div().flex_none().child(tr!(ref_listed_arrow)))
+                .child(div().flex_none().child(t!("ref_listed_arrow")))
                 .child(div().flex_1().min_w_0().truncate().child(note))
                 .tooltip(move |w, cx| Tooltip::new(explanation.clone()).build(w, cx)),
         );
@@ -434,12 +454,15 @@ mod tests {
         };
         let slot = slot_readout(&tab, None, addr, FrameId(3), false);
         assert!(!slot.used);
-        assert_eq!(slot.label, "候选 · 未测");
-        assert!(slot.hint.contains("需先解码当前帧才能对照"));
+        assert_eq!(slot.label, "Candidate · Unmeasured");
+        assert!(
+            slot.hint
+                .contains("Decode the current frame before comparing")
+        );
         let node = source_node(&tab, addr, Some(FrameId(3)), None, None, None, false);
         assert!(matches!(node.action, diagram::Action::Unavailable));
         let paired = slot_readout(&tab, None, addr, FrameId(3), true);
-        assert!(paired.hint.contains("L0[2] · 对照 帧 #3"));
+        assert!(paired.hint.contains("L0[2] · Compare Frame #3"));
     }
 
     #[test]
@@ -483,12 +506,12 @@ mod tests {
         let idle = source(ReferenceSlot { index: 0, ..used }, Some(cell));
         assert_eq!(idle.frame, Some(FrameId(4)));
         assert!(!idle.used && !idle.selected);
-        assert_eq!(idle.proof, "该块未用");
-        assert_eq!(source(used, None).proof, "块无测量");
+        assert_eq!(idle.proof, "Unused by block");
+        assert_eq!(source(used, None).proof, "No block measurement");
         let row = source(used, Some(cell));
         assert_eq!(row.frame, Some(FrameId(3)));
         assert!(row.used && row.selected);
-        assert_eq!(row.proof, "使用 (+0,+0)");
+        assert_eq!(row.proof, "Used (+0,+0)");
         let diagram::Action::Compare(slot) = row.action else {
             panic!("choosing a slot should only change the comparison")
         };

@@ -1,5 +1,5 @@
 use super::*;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 impl RecordList {
     pub(super) fn render_packet_row(
@@ -26,13 +26,14 @@ impl RecordList {
         let svc_pkt = self.services.clone();
         let svc_exp = self.services.clone();
 
-        let hint = tr!(
-            records_packet,
-            pkt_index,
-            pkt_len,
-            pkt.protocol,
-            pkt.summary
-        );
+        let hint = t!(
+            "records_packet",
+            packet = pkt_index,
+            bytes = pkt_len,
+            protocol = pkt.protocol,
+            summary = pkt.summary
+        )
+        .into_owned();
         let left = div()
             .flex_1()
             .min_w_0()
@@ -110,11 +111,11 @@ impl RecordList {
                         return div().into_any_element();
                     };
                     let source = if event.http.is_some() {
-                        tr!(records_http)
+                        t!("records_http")
                     } else if event.byte_range.is_empty() {
-                        tr!(metadata_only)
+                        t!("metadata_only")
                     } else {
-                        tr!(records_source)
+                        t!("records_source")
                     };
                     (
                         &event.protocol,
@@ -132,11 +133,11 @@ impl RecordList {
                         return div().into_any_element();
                     };
                     let source = if sig.redacted_transcript().is_some() {
-                        tr!(records_redacted)
+                        t!("records_redacted")
                     } else if sig.byte_range.is_empty() {
-                        tr!(metadata_only)
+                        t!("metadata_only")
                     } else {
-                        tr!(records_source)
+                        t!("records_source")
                     };
                     let lines = signaling_lines(tab.session.signaling_text(id))
                         .count()
@@ -157,9 +158,9 @@ impl RecordList {
         let narrow = self.columns.get() == ListColumns::Narrow;
         let handshake = direction == "HANDSHAKE";
         let direction = if direction == "FILE" {
-            tr!(records_local)
+            t!("records_local")
         } else {
-            direction.as_str()
+            direction.as_str().into()
         };
         let timestamp = analyzer_app::event_time(&tab.session, timestamp_us);
         let wire_size = match anchor {
@@ -205,7 +206,7 @@ impl RecordList {
                         .flex_none()
                         .whitespace_nowrap()
                         .child(StatusBadge::custom(
-                            direction.to_owned(),
+                            direction.into_owned(),
                             colors::bg_elevated(),
                             colors::text_primary(),
                         )),

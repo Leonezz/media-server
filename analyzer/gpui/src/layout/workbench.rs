@@ -13,7 +13,7 @@ use super::{
 
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::{AnalysisView, tr};
+use analyzer_app::AnalysisView;
 use analyzer_app::{AppCommand, InspectorTab};
 use analyzer_decode::ChannelView;
 use gpui::{
@@ -24,6 +24,7 @@ use gpui_kit::component::{
     WindowExt as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
 };
+use rust_i18n::t;
 
 use crate::{
     actions::{
@@ -265,9 +266,9 @@ impl AnalyzerWorkbench {
             let mut command = Command::new(&cmd_state)
                 .bordered(false)
                 .highlight_matches(true)
-                .aria_label(tr!(workspace_commands))
-                .placeholder(tr!(workbench_search))
-                .empty(|_, _, _| div().p_3().child(tr!(workbench_empty)))
+                .aria_label(t!("workspace_commands"))
+                .placeholder(t!("workbench_search"))
+                .empty(|_, _, _| div().p_3().child(t!("workbench_empty")))
                 .on_query(move |query, window, cx| {
                     let found = engine
                         .read(cx)

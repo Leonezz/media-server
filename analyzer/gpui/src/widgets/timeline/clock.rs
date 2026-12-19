@@ -4,9 +4,10 @@
 mod axis;
 mod plot;
 
+use std::borrow::Cow;
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::{AppCommand, PresentationLanes, SessionId, SessionState, tr};
+use analyzer_app::{AppCommand, PresentationLanes, SessionId, SessionState};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{
     Bounds, Context, Div, InteractiveElement as _, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -18,6 +19,7 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
+use rust_i18n::t;
 
 use super::{Timeline, granularity};
 use crate::{components::bytes, design::colors};
@@ -168,14 +170,14 @@ impl Timeline {
     fn hover_time(&self, tab: &SessionState, p: Cursor) -> String {
         let time = display_time(p.time);
         if p.overview {
-            return tr!(timeline_center_at, time);
+            return t!("timeline_center_at", time = time).into_owned();
         }
         let id = match p.target(tab) {
             Some(EntityAnchor::Frame(id)) => id,
             Some(EntityAnchor::TrackTime { .. }) => {
-                return tr!(timeline_gap, time);
+                return t!("timeline_gap", position = time).into_owned();
             }
-            _ => return tr!(timeline_none, time),
+            _ => return t!("timeline_none", position = time).into_owned(),
         };
         let Some(item) = tab.timeline_model.frame_items.get(id.0 as usize) else {
             return time;
@@ -195,7 +197,7 @@ impl Timeline {
             s.push_str(&self.waveforms.hint(id));
         }
         if pts != time {
-            s.push_str(&tr!(timeline_pointer, time));
+            s.push_str(&t!("timeline_pointer", time = time));
         }
         s
     }
@@ -233,11 +235,11 @@ impl Timeline {
         let Some(total) = lanes.extent().map(Span::from) else {
             let svc = self.services.clone();
             return body.justify_center().px_3().child(
-                bar.child(tr!(timeline_hidden)).child(
+                bar.child(t!("timeline_hidden")).child(
                     Button::new("clock-show")
                         .small()
                         .outline()
-                        .label(tr!(filter_bar_show_track))
+                        .label(t!("filter_bar_show_track"))
                         .on_click(move |_, w, cx| {
                             for kind in [
                                 analyzer_app::TimelineItemCategory::Video,
@@ -291,11 +293,12 @@ impl Timeline {
             .filter(|&p| span.contains(p))
             .map_or(0.5, |p| span.fraction(p));
         let readout = if let Some((a, b)) = drag {
-            tr!(
-                timeline_drag,
-                display_time(a.min(b)),
-                display_time(a.max(b))
+            t!(
+                "timeline_drag",
+                start = display_time(a.min(b)),
+                end = display_time(a.max(b))
             )
+            .into_owned()
         } else if let Some(p) = hover {
             if !p.overview
                 && !p.audio
@@ -321,12 +324,12 @@ impl Timeline {
             f32::from(bounds.get().size.width) / crate::design::current().text_size.factor();
         let zoom = total.duration() as f64 / span.duration() as f64;
         let local = lanes.video.or(lanes.audio).is_some_and(|t| t.local_clock);
-        let control = |id: &'static str, icon, hint: &'static str, range: Span| {
+        let control = |id: &'static str, icon, hint: Cow<'static, str>, range: Span| {
             Button::new(id)
                 .icon(icon)
                 .xsmall()
                 .outline()
-                .tooltip(hint)
+                .tooltip(hint.clone())
                 .accessibility_label(hint)
                 .disabled(range == span)
                 .on_click(cx.listener(move |this, _, _, cx| this.time_view(scale, range, cx)))
@@ -370,11 +373,11 @@ impl Timeline {
             })
             .when(width > 1060. && range.is_none() && hover.is_none(), |el| {
                 el.child(div().text_color(colors::text_muted()).child(if local {
-                    tr!(timeline_local)
+                    t!("timeline_local")
                 } else if plot.video.interval_us.is_some() {
-                    tr!(timeline_summed)
+                    t!("timeline_summed")
                 } else {
-                    tr!(timeline_export)
+                    t!("timeline_export")
                 }))
             })
             .when(plot.audio_coverage(), |el| {
@@ -386,9 +389,9 @@ impl Timeline {
                     Button::new("timeline-wave")
                         .xsmall()
                         .outline()
-                        .label(tr!(timeline_waveform))
+                        .label(t!("timeline_waveform"))
                         .disabled(span == view)
-                        .tooltip(tr!(timeline_waveform_hint))
+                        .tooltip(t!("timeline_waveform_hint"))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.time_view(scale, view, cx)),
                         ),
@@ -406,7 +409,7 @@ impl Timeline {
                             .outline()
                             .label(format!("#{a}–#{b}"))
                             .disabled(!available)
-                            .tooltip(tr!(timeline_export_hint))
+                            .tooltip(t!("timeline_export_hint"))
                             .on_click(move |_, w, cx| {
                                 svc.dispatch(AppCommand::RequestExportSlice, Some(w), cx)
                             }),
@@ -416,8 +419,10 @@ impl Timeline {
                             .icon(IconName::X)
                             .xsmall()
                             .ghost()
-                            .tooltip(tr!(action_clear_range))
-                            .accessibility_label(tr!(timeline_clear_range, a, b))
+                            .tooltip(t!("action_clear_range"))
+                            .accessibility_label(
+                                t!("timeline_clear_range", first = a, last = b).into_owned(),
+                            )
                             .on_click(move |_, w, cx| {
                                 clear.dispatch(AppCommand::ClearRange, Some(w), cx)
                             }),
@@ -433,7 +438,7 @@ impl Timeline {
                     .child(control(
                         "clock-minus",
                         IconName::Minus,
-                        tr!(timeline_zoom_out),
+                        t!("timeline_zoom_out"),
                         span.zoom(total, 0.5, focus),
                     ))
                     .child(
@@ -441,7 +446,7 @@ impl Timeline {
                             .xsmall()
                             .ghost()
                             .label(zoom_text)
-                            .tooltip(tr!(timeline_fit))
+                            .tooltip(t!("timeline_fit"))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.time_view(scale, total, cx)),
                             ),
@@ -449,14 +454,14 @@ impl Timeline {
                     .child(control(
                         "clock-plus",
                         IconName::Plus,
-                        tr!(timeline_zoom_in),
+                        t!("timeline_zoom_in"),
                         span.zoom(total, 2., focus),
                     ))
                     .when_some(cursor.filter(|_| span != total), |el, t| {
                         el.child(control(
                             "clock-center",
                             IconName::LocateFixed,
-                            tr!(timeline_center_frame),
+                            t!("timeline_center_frame"),
                             span.center(total, t),
                         ))
                     }),

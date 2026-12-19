@@ -1,5 +1,5 @@
 use super::preview::{self, PreviewRole};
-use analyzer_app::{AppCommand, SessionState, StageDataKind, SyncLink, SyncMode, tr};
+use analyzer_app::{AppCommand, SessionState, StageDataKind, SyncLink, SyncMode};
 use gpui::{
     Anchor, App, Context, FocusHandle, Focusable, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, assets::IconName, div, prelude::FluentBuilder as _, px,
@@ -8,6 +8,7 @@ use gpui_kit::component::{
     ElementExt as _,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
+use rust_i18n::t;
 
 use crate::{
     components::{action, icon_button, readout, tool},
@@ -105,22 +106,22 @@ impl MediaStage {
 
 fn sync_picker(services: AppServices, selected: SyncMode) -> impl IntoElement {
     let options = [
-        (SyncMode::Pts, "PTS", tr!(compare_pts)),
-        (SyncMode::Dts, "DTS", tr!(compare_dts)),
+        (SyncMode::Pts, "PTS".into(), t!("compare_pts")),
+        (SyncMode::Dts, "DTS".into(), t!("compare_dts")),
         (
             SyncMode::FrameIndex,
-            tr!(records_number),
-            tr!(stage_record_number),
+            t!("records_number"),
+            t!("stage_record_number"),
         ),
         (
             SyncMode::ArrivalUs,
-            tr!(timing_arrival),
-            tr!(compare_arrival),
+            t!("timing_arrival"),
+            t!("compare_arrival"),
         ),
         (
             SyncMode::Off,
-            tr!(help_independent),
-            tr!(compare_independent),
+            t!("help_independent"),
+            t!("compare_independent"),
         ),
     ];
     let (_, label, _) = options.iter().find(|(mode, ..)| *mode == selected).unwrap();
@@ -128,15 +129,15 @@ fn sync_picker(services: AppServices, selected: SyncMode) -> impl IntoElement {
         .label(if selected == SyncMode::Off {
             label.to_string()
         } else {
-            tr!(compare_aligned, label)
+            t!("compare_aligned", axis = label).into_owned()
         })
         .dropdown_caret(true)
         .outline()
-        .accessibility_label(tr!(compare_mode, label))
-        .tooltip(tr!(compare_help))
+        .accessibility_label(t!("compare_mode", mode = label).into_owned())
+        .tooltip(t!("compare_help"))
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
             let engine = &services.engine.read(cx).engine;
-            for (mode, _, name) in options {
+            for (mode, _, name) in options.iter().cloned() {
                 if !engine
                     .secondary_tab
                     .is_some_and(|id| engine.can_sync(id, mode))
@@ -178,10 +179,10 @@ fn comparison(
         .filter(|m| secondary.selection.anchor == m.anchor);
     let unmatched = mode != SyncMode::Off && matched.is_none();
     let status = match (mode, matched) {
-        (SyncMode::Off, _) => tr!(compare_swap_hint).to_owned(),
-        (_, None) => tr!(compare_no_match).to_owned(),
+        (SyncMode::Off, _) => t!("compare_swap_hint").into_owned(),
+        (_, None) => t!("compare_no_match").into_owned(),
         (mode, Some(m)) => match mode {
-            SyncMode::FrameIndex => tr!(compare_delta, m.delta),
+            SyncMode::FrameIndex => t!("compare_delta", delta = m.delta : {:+}).into_owned(),
             SyncMode::ArrivalUs => format!("B − A  {:+} µs", m.delta),
             _ if m.delta % 1000 == 0 => format!("B − A  {:+} ms", m.delta / 1000),
             _ => format!("B − A  {:+} µs", m.delta),
@@ -228,18 +229,18 @@ fn comparison(
                 .child(
                     tool("swap-comparison")
                         .label(if stacked {
-                            tr!(compare_swap)
+                            t!("compare_swap")
                         } else {
-                            tr!(compare_swap_ab)
+                            t!("compare_swap_ab")
                         })
-                        .accessibility_label(tr!(compare_sources))
-                        .tooltip(tr!(compare_inspect))
+                        .accessibility_label(t!("compare_sources"))
+                        .tooltip(t!("compare_inspect"))
                         .on_click(move |_, window, cx| {
                             swap.dispatch(AppCommand::SwapComparison(id), Some(window), cx)
                         }),
                 )
                 .child(
-                    icon_button("close-comparison", IconName::X, tr!(top_end_compare)).on_click(
+                    icon_button("close-comparison", IconName::X, t!("top_end_compare")).on_click(
                         move |_, window, cx| {
                             close.dispatch(AppCommand::SetSecondaryTab(None), Some(window), cx)
                         },
@@ -319,8 +320,8 @@ impl MediaStage {
             Some(p) => p.render(&ctx, contributions, window, cx),
             None => {
                 let hint = match &stage {
-                    StageDataKind::Empty { hint } => *hint,
-                    _ => tr!(compare_unavailable),
+                    StageDataKind::Empty { hint } => hint.clone(),
+                    _ => t!("compare_unavailable"),
                 };
                 div()
                     .size_full()

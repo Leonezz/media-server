@@ -1,17 +1,20 @@
 //! All clock values refer to one track. The window is bounded in record order,
 //! including before a timestamp rollback. Sorting changes the lower row only.
-use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackId};
+use std::borrow::Cow;
 
-use crate::{SessionState, TimelineAxisMode as Axis, tr};
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackId};
+use rust_i18n::t;
+
+use crate::{SessionState, TimelineAxisMode as Axis};
 
 impl Axis {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Source => tr!(timing_index),
-            Self::Decode => "DTS",
-            Self::Presentation => "PTS",
-            Self::Arrival => tr!(timing_arrival),
-            Self::PictureOrder => "POC",
+            Self::Source => t!("timing_index"),
+            Self::Decode => "DTS".into(),
+            Self::Presentation => "PTS".into(),
+            Self::Arrival => t!("timing_arrival"),
+            Self::PictureOrder => "POC".into(),
         }
     }
 }
@@ -239,7 +242,7 @@ mod tests {
         assert_eq!(window.selected().dts, Some(0));
         assert!(window.previous.is_none());
         assert_eq!(window.delta(Axis::Decode), None);
-        assert_ne!(tab.context_guide().title, "DTS 回退");
+        assert_ne!(tab.context_guide().title, "DTS regression");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! there is a real source or an explicitly selected built-in example.
 use std::path::PathBuf;
 
-use analyzer_app::{AppCommand, TaskId, tr};
+use analyzer_app::{AppCommand, TaskId};
 use analyzer_core::IndexPhase;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable,
@@ -14,6 +14,7 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
 };
+use rust_i18n::t;
 
 use super::{
     live_bar::LiveBar,
@@ -136,7 +137,7 @@ fn dispatch(engine: &Entity<EngineStore>, cmd: AppCommand, window: &mut Window, 
 fn action(
     engine: &Entity<EngineStore>,
     id: impl Into<gpui::ElementId>,
-    name: &'static str,
+    name: impl Into<gpui::SharedString>,
     cmd: AppCommand,
 ) -> Button {
     let store = engine.clone();
@@ -148,19 +149,21 @@ fn action(
 
 fn stage(phase: IndexPhase) -> String {
     match phase {
-        IndexPhase::Opening => tr!(open_progress).to_owned(),
-        IndexPhase::Reading { offset, bytes } => tr!(open_reading, offset, bytes),
+        IndexPhase::Opening => t!("open_progress").into_owned(),
+        IndexPhase::Reading { offset, bytes } => {
+            t!("open_reading", offset = offset, total = bytes).into_owned()
+        }
         IndexPhase::Resources { bytes, packets } => {
-            tr!(open_manifest, bytes, packets)
+            t!("open_manifest", bytes = bytes, boxes = packets).into_owned()
         }
         IndexPhase::Packets { processed, count } => {
-            tr!(open_packets, processed, count)
+            t!("open_packets", done = processed, total = count).into_owned()
         }
         IndexPhase::Linking { processed, count } => {
-            tr!(open_indexing, processed, count)
+            t!("open_indexing", done = processed, total = count).into_owned()
         }
-        IndexPhase::Diagnostics => tr!(open_inspecting).to_owned(),
-        IndexPhase::Preparing => tr!(open_preparing).to_owned(),
+        IndexPhase::Diagnostics => t!("open_inspecting").into_owned(),
+        IndexPhase::Preparing => t!("open_preparing").into_owned(),
     }
 }
 
@@ -186,7 +189,7 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
         .get(p.file)
         .and_then(|path| path.file_name())
         .map_or_else(
-            || tr!(open_demo).into(),
+            || t!("open_demo").into(),
             |name| name.to_string_lossy().into_owned(),
         );
     let count = paths.len();
@@ -242,8 +245,8 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
                 let count = tab.session.frames.len();
                 let bytes = crate::components::bytes(tab.session.source.len());
                 let label = match count.checked_sub(1) {
-                    Some(last) => tr!(open_ready, last, bytes),
-                    None => tr!(open_waiting, bytes),
+                    Some(last) => t!("open_ready", last = last, position = bytes).into_owned(),
+                    None => t!("open_waiting", bytes = bytes).into_owned(),
                 };
                 el.child(
                     readout(("open-coverage", task.0 as usize), label.clone())
@@ -256,7 +259,7 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
                 action(
                     engine,
                     ("cancel-open", task.0 as usize),
-                    tr!(export_cancel),
+                    t!("export_cancel"),
                     AppCommand::CancelOpen(task),
                 )
                 .xsmall(),
@@ -290,17 +293,22 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().text_color(colors::warning()).child(tr!(
-                    open_partial,
-                    tab.session.source.len(),
-                    info.total_bytes
-                )))
+                .child(
+                    div().text_color(colors::warning()).child(
+                        t!(
+                            "open_partial",
+                            bytes = tab.session.source.len(),
+                            total = info.total_bytes
+                        )
+                        .into_owned(),
+                    ),
+                )
                 .when_some(tab.source_path.clone(), |el, path| {
                     el.child(
                         action(
                             engine,
                             "reopen-source",
-                            tr!(open_reopen),
+                            t!("open_reopen"),
                             AppCommand::OpenPaths(vec![path]),
                         )
                         .xsmall(),
@@ -313,10 +321,28 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
         show = true;
         let time = super::locate::clock(target.pts_ms);
         let (label, ready) = match tab.resolve_time(target) {
-            TimeMatch::Nearest(id) => (tr!(open_target_ready, time, target.track.0, id.0), true),
-            TimeMatch::Gap => (tr!(open_target_gap, time, target.track.0), true),
-            TimeMatch::Indexing => (tr!(open_target_waiting, time, target.track.0), false),
-            _ => (tr!(open_target_outside, time, target.track.0), false),
+            TimeMatch::Nearest(id) => (
+                t!(
+                    "open_target_ready",
+                    time = time,
+                    track = target.track.0,
+                    record = id.0
+                )
+                .into_owned(),
+                true,
+            ),
+            TimeMatch::Gap => (
+                t!("open_target_gap", time = time, track = target.track.0).into_owned(),
+                true,
+            ),
+            TimeMatch::Indexing => (
+                t!("open_target_waiting", time = time, track = target.track.0).into_owned(),
+                false,
+            ),
+            _ => (
+                t!("open_target_outside", time = time, track = target.track.0).into_owned(),
+                false,
+            ),
         };
         bar = bar.child(
             div()
@@ -338,7 +364,7 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                         action(
                             engine,
                             "jump-to-time",
-                            tr!(open_jump),
+                            t!("open_jump"),
                             AppCommand::Locate(Location::Time(target)),
                         )
                         .xsmall(),
@@ -348,7 +374,7 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                     action(
                         engine,
                         "clear-request",
-                        tr!(open_clear),
+                        t!("open_clear"),
                         AppCommand::DismissTimeRequest,
                     )
                     .ghost()
@@ -369,12 +395,12 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(tr!(open_some_failed))
+                .child(t!("open_some_failed"))
                 .child(
                     action(
                         engine,
                         "retry-files",
-                        tr!(open_retry_files),
+                        t!("open_retry_files"),
                         AppCommand::OpenPaths(store.engine.retry_paths().to_vec()),
                     )
                     .xsmall(),
@@ -383,7 +409,7 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                     action(
                         engine,
                         "dismiss-status",
-                        tr!(open_close),
+                        t!("open_close"),
                         AppCommand::ClearStatus,
                     )
                     .ghost()
@@ -430,7 +456,7 @@ impl AnalyzerWindow {
     fn source_actions(&self, live: bool, cx: &Context<Self>) -> gpui::Div {
         let engine = &self.services.engine;
         let paths = engine.read(cx).engine.retry_paths();
-        let hint = tr!(open_drop);
+        let hint = t!("open_drop");
         let buttons = div()
             .flex()
             .flex_wrap()
@@ -440,7 +466,7 @@ impl AnalyzerWindow {
                 row.child(action(
                     engine,
                     "retry-open",
-                    tr!(open_retry),
+                    t!("open_retry"),
                     AppCommand::OpenPaths(paths.to_vec()),
                 ))
             })
@@ -448,11 +474,11 @@ impl AnalyzerWindow {
                 action(
                     engine,
                     "open-files",
-                    tr!(open_files),
+                    t!("open_files"),
                     AppCommand::RequestOpenFileDialog,
                 )
                 .icon(IconName::FolderOpen)
-                .tooltip(tr!(open_files_hint))
+                .tooltip(t!("open_files_hint"))
                 .primary(),
             )
             .when(!live, |row| {
@@ -460,8 +486,8 @@ impl AnalyzerWindow {
                     crate::components::action("start-live")
                         .outline()
                         .icon(IconName::Radio)
-                        .label(tr!(open_connect))
-                        .tooltip(tr!(open_connect_hint))
+                        .label(t!("open_connect"))
+                        .tooltip(t!("open_connect_hint"))
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_live(w, cx))),
                 )
             });
@@ -472,7 +498,7 @@ impl AnalyzerWindow {
             .flex_col()
             .gap_3()
             .child(
-                readout("drop-source", hint)
+                readout("drop-source", hint.clone())
                     .text_sm()
                     .text_color(colors::text_secondary())
                     .child(hint),
@@ -488,13 +514,13 @@ impl AnalyzerWindow {
         let failed = message.is_some_and(|m| m.1);
         let live = store.engine.live_bar_open;
         let heading = if opening {
-            tr!(open_opening)
+            t!("open_opening")
         } else if store.engine.live_start_pending() {
-            tr!(open_connecting)
+            t!("open_connecting")
         } else if failed {
-            tr!(open_source_failed)
+            t!("open_source_failed")
         } else {
-            tr!(open_choose)
+            t!("open_choose")
         };
         let start = self.services.engine.clone();
         let drop_target = self.services.engine.clone();
@@ -561,7 +587,7 @@ impl AnalyzerWindow {
                                     .child(super::language_picker(cx)),
                             )
                             .child(
-                                readout("source-heading", heading)
+                                readout("source-heading", heading.clone())
                                     .text_size(crate::design::metrics().title)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(heading),
@@ -599,8 +625,8 @@ impl AnalyzerWindow {
 }
 
 fn example_row(engine: &Entity<EngineStore>) -> gpui::Div {
-    let title = tr!(open_http_demo);
-    let description = tr!(open_demo_hint);
+    let title = t!("open_http_demo");
+    let description = t!("open_demo_hint");
     div()
         .mt_1()
         .pt_4()
@@ -628,7 +654,7 @@ fn example_row(engine: &Entity<EngineStore>) -> gpui::Div {
             action(
                 engine,
                 "open-example",
-                tr!(open_open_demo),
+                t!("open_open_demo"),
                 AppCommand::OpenExample,
             )
             .icon(IconName::BookOpen),

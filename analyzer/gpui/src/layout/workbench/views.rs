@@ -15,7 +15,7 @@ use crate::{
     views::{overview, timing},
     widgets::guide::GuideStrip,
 };
-use analyzer_app::{AnalysisView, AppCommand, tr};
+use analyzer_app::{AnalysisView, AppCommand};
 use analyzer_core::EntityAnchor;
 use gpui::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
@@ -27,6 +27,7 @@ use gpui_kit::component::{
     Disableable as _, Icon,
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
+use rust_i18n::t;
 
 struct ViewLayout {
     prefs: Panels,
@@ -154,7 +155,11 @@ impl AnalyzerWorkbench {
             self.services.engine.update(cx, |store, cx| {
                 store.engine.set_status(
                     analyzer_app::messages::Notice::new(|language| {
-                        language.workspace_unavailable(&view.label_in(language))
+                        t!(
+                            "workspace_unavailable",
+                            locale = language,
+                            view = view.label_in(language)
+                        )
                     }),
                     false,
                 );
@@ -253,21 +258,21 @@ impl AnalyzerWorkbench {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (id, icon, hint) = match pane {
-            Panel::Records => ("record-panel", IconName::PanelLeft, tr!(workbench_records)),
+            Panel::Records => ("record-panel", IconName::PanelLeft, t!("workbench_records")),
             Panel::Inspector => (
                 "inspector-panel",
                 IconName::PanelRight,
-                tr!(workbench_inspector),
+                t!("workbench_inspector"),
             ),
         };
         let open = visible.open(pane);
-        toggle(icon_button(id, icon, hint), open)
+        toggle(icon_button(id, icon, hint.clone()), open)
             .tooltip(format!(
                 "{}{hint}",
                 if open {
-                    tr!(filter_bar_hide)
+                    t!("filter_bar_hide")
                 } else {
-                    tr!(workbench_show)
+                    t!("workbench_show")
                 }
             ))
             .on_click(cx.listener(move |this, _, w, cx| {
@@ -310,13 +315,13 @@ impl AnalyzerWorkbench {
         let locate = tab
             .inspected_frame()
             .map(|id| format!("#{}", id.0))
-            .unwrap_or_else(|| tr!(locate_go).into());
+            .unwrap_or_else(|| t!("locate_go").into());
         let history = div()
             .flex_none()
             .flex()
             .items_center()
             .child(
-                icon_button("nav-back", IconName::ArrowLeft, tr!(workbench_back))
+                icon_button("nav-back", IconName::ArrowLeft, t!("workbench_back"))
                     .disabled(!nav.can_back())
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
@@ -324,7 +329,7 @@ impl AnalyzerWorkbench {
                     })),
             )
             .child(
-                icon_button("nav-forward", IconName::ArrowRight, tr!(workbench_forward))
+                icon_button("nav-forward", IconName::ArrowRight, t!("workbench_forward"))
                     .disabled(!nav.can_forward())
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
@@ -344,15 +349,15 @@ impl AnalyzerWorkbench {
                     locate,
                     !layout.docking.docks(Panel::Records),
                 )
-                .accessibility_label(tr!(workbench_locate))
-                .tooltip(tr!(workbench_locate_key))
+                .accessibility_label(t!("workbench_locate"))
+                .tooltip(t!("workbench_locate_key"))
                 .on_click(cx.listener(|this, _, w, cx| {
                     super::super::locate::open(this.services.clone(), false, w, cx)
                 })),
             )
             .child(
                 toggle(
-                    icon_button("record-filter", IconName::Funnel, tr!(workbench_filter)),
+                    icon_button("record-filter", IconName::Funnel, t!("workbench_filter")),
                     visible.filter || active_filter,
                 )
                 .on_click(cx.listener(|this, _, w, cx| {
@@ -372,7 +377,7 @@ impl AnalyzerWorkbench {
             })
             .child(
                 toggle(
-                    icon_button("axis", IconName::PanelBottom, tr!(workbench_timeline)),
+                    icon_button("axis", IconName::PanelBottom, t!("workbench_timeline")),
                     visible.timeline,
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
@@ -388,11 +393,11 @@ impl AnalyzerWorkbench {
                 toolbar_icon(
                     tool("preferences"),
                     IconName::Settings2,
-                    tr!(prefs_title),
+                    t!("prefs_title"),
                     layout.compact,
                 )
-                .accessibility_label(tr!(prefs_title))
-                .tooltip(tr!(workbench_preferences))
+                .accessibility_label(t!("prefs_title"))
+                .tooltip(t!("workbench_preferences"))
                 .on_click(cx.listener(|this, _, w, cx| this.open_preferences(w, cx))),
             )
             .child(
@@ -405,9 +410,9 @@ impl AnalyzerWorkbench {
                             IconName::Maximize
                         },
                         if focus {
-                            tr!(workbench_exit_focus)
+                            t!("workbench_exit_focus")
                         } else {
-                            tr!(prefs_focus)
+                            t!("prefs_focus")
                         },
                     ),
                     focus,
@@ -466,9 +471,12 @@ impl AnalyzerWorkbench {
                     .when(!paired, |el| {
                         el.child(segmented(
                             "timing-evidence",
-                            tr!(workbench_inspector),
+                            t!("workbench_inspector"),
                             preview,
-                            &[(tr!(workbench_syntax), false), (tr!(workbench_media), true)],
+                            &[
+                                (t!("workbench_syntax"), false),
+                                (t!("workbench_media"), true),
+                            ],
                             move |preview, w, cx| {
                                 let _ = owner.update(cx, |this, cx| {
                                     this.views.preview = preview;
@@ -478,12 +486,12 @@ impl AnalyzerWorkbench {
                             },
                         ))
                     })
-                    .when(paired, |el| el.child(tr!(workbench_compare)))
+                    .when(paired, |el| el.child(t!("workbench_compare")))
                     .child(
                         icon_button(
                             "timing-details",
                             IconName::ArrowUpRight,
-                            tr!(workbench_in_bitstream),
+                            t!("workbench_in_bitstream"),
                         )
                         .on_click(move |_, w, cx| {
                             let anchor = services.engine.read(cx).active_tab().selection.anchor;
@@ -662,7 +670,7 @@ impl AnalyzerWorkbench {
                         icon_button(
                             "close-workbench-drawer",
                             IconName::X,
-                            tr!(workbench_close_drawer),
+                            t!("workbench_close_drawer"),
                         )
                         .on_click(close()),
                     ),
@@ -673,13 +681,14 @@ impl AnalyzerWorkbench {
     fn gap(&self, view: AnalysisView, cx: &Context<Self>) -> Div {
         let tab = self.services.engine.read(cx).active_tab();
         let hint = tab.presentation_position().map_or_else(
-            || tr!(workbench_no_pts).to_owned(),
+            || t!("workbench_no_pts").into_owned(),
             |(_, time)| {
-                tr!(
-                    workbench_gap,
-                    view.label(),
-                    analyzer_app::format_micros(time)
+                t!(
+                    "workbench_gap",
+                    kind = view.label(),
+                    time = analyzer_app::format_micros(time)
                 )
+                .into_owned()
             },
         );
         div()
@@ -690,7 +699,7 @@ impl AnalyzerWorkbench {
             .justify_center()
             .gap_3()
             .child(Icon::new(IconName::Clock).text_color(colors::warning()))
-            .child(tr!(workbench_missing, view.label()))
+            .child(t!("workbench_missing", kind = view.label()).into_owned())
             .child(
                 div()
                     .text_sm()
@@ -702,7 +711,7 @@ impl AnalyzerWorkbench {
                     div()
                         .text_sm()
                         .text_color(colors::warning())
-                        .child(tr!(workbench_audio_gap)),
+                        .child(t!("workbench_audio_gap")),
                 )
             })
             .child(
@@ -713,7 +722,7 @@ impl AnalyzerWorkbench {
                     .flex_wrap()
                     .gap_2()
                     .children(
-                        [tr!(workbench_previous), tr!(workbench_next)]
+                        [t!("workbench_previous"), t!("workbench_next")]
                             .into_iter()
                             .zip(tab.gap_neighbors())
                             .filter_map(|(label, id)| {

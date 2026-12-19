@@ -1,10 +1,12 @@
+use std::borrow::Cow;
+
 use super::system::SystemStatus;
 use crate::{
     components::{action, icon_button, keycap, tool, workspace::status_strip},
     design::colors,
     stores::AppServices,
 };
-use analyzer_app::{AppCommand, SessionState, tr};
+use analyzer_app::{AppCommand, SessionState};
 use analyzer_core::EntityAnchor;
 use gpui::{
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -12,6 +14,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_kit::component::tooltip::Tooltip;
+use rust_i18n::t;
 
 pub struct StatusBar {
     services: AppServices,
@@ -36,18 +39,21 @@ impl StatusBar {
 
 pub(super) fn anchor_label(anchor: EntityAnchor) -> String {
     match anchor {
-        EntityAnchor::ContainerHeader => tr!(status_container).into(),
-        EntityAnchor::TrackTime { track, pts_us } => {
-            tr!(status_gap, track.0, analyzer_app::format_micros(pts_us))
-        }
-        EntityAnchor::SourceBytes(start) => tr!(status_bytes, start),
-        EntityAnchor::TrackConfig(id) => tr!(status_config, id.0),
-        EntityAnchor::Frame(id) => tr!(status_frame, id.0),
-        EntityAnchor::Packet(id) => tr!(status_packet, id.0),
-        EntityAnchor::SubUnit(id) => tr!(status_unit, id.0),
-        EntityAnchor::Signaling(id) => tr!(status_signal, id.0),
-        EntityAnchor::Transport(id) => tr!(status_transport, id.0),
-        EntityAnchor::Issue(id) => tr!(status_issue, id.0 + 1),
+        EntityAnchor::ContainerHeader => t!("status_container").into(),
+        EntityAnchor::TrackTime { track, pts_us } => t!(
+            "status_gap",
+            track = track.0,
+            time = analyzer_app::format_micros(pts_us)
+        )
+        .into_owned(),
+        EntityAnchor::SourceBytes(start) => t!("status_bytes", offset = start : {:X}).into_owned(),
+        EntityAnchor::TrackConfig(id) => t!("status_config", track = id.0).into_owned(),
+        EntityAnchor::Frame(id) => t!("status_frame", frame = id.0).into_owned(),
+        EntityAnchor::Packet(id) => t!("status_packet", packet = id.0).into_owned(),
+        EntityAnchor::SubUnit(id) => t!("status_unit", unit = id.0).into_owned(),
+        EntityAnchor::Signaling(id) => t!("status_signal", signal = id.0).into_owned(),
+        EntityAnchor::Transport(id) => t!("status_transport", transport = id.0).into_owned(),
+        EntityAnchor::Issue(id) => t!("status_issue", issue = id.0 + 1).into_owned(),
     }
 }
 
@@ -55,13 +61,13 @@ fn selection_label(tab: &SessionState) -> String {
     let mut label = anchor_label(tab.selection.anchor);
     if let EntityAnchor::Transport(root) = tab.selection.anchor {
         if let Some(source) = tab.mounted_byte_record().filter(|&record| record != root) {
-            label = tr!(status_root, root.0, source.0);
+            label = t!("status_root", root = root.0, transport = source.0).into_owned();
         }
         if let Some(packet) = tab.inspected_packet() {
-            label += &tr!(status_path_packet, packet.0);
+            label += &t!("status_path_packet", packet = packet.0);
         }
         if let Some(frame) = tab.inspected_frame() {
-            label += &tr!(status_path_frame, frame.0);
+            label += &t!("status_path_frame", frame = frame.0);
         }
     }
     if let Some(id) = tab.inspected_frame()
@@ -91,25 +97,25 @@ impl Render for StatusBar {
             .is_some_and(|frame| !tab.frame_visible(frame));
         let width = SystemStatus::remaining_width(window);
         let hint = if !store.engine.live_bar_open && store.engine.live_start_pending() {
-            tr!(open_connecting)
+            t!("open_connecting")
         } else if store.engine.editing_input {
-            tr!(status_escape)
+            t!("status_escape")
         } else if tab.live.is_live && tab.live.paused {
-            tr!(status_resume)
+            t!("status_resume")
         } else if tab.live.is_live && tab.session.frames.is_empty() {
-            tr!(status_waiting)
+            t!("status_waiting")
         } else if tab.live.is_live && tab.filter.visible_frame_ids.is_empty() {
-            tr!(status_no_visible)
+            t!("status_no_visible")
         } else if tab.live.is_live && tab.live.following {
-            tr!(status_follow)
+            t!("status_follow")
         } else if tab.live.is_live {
-            tr!(status_history)
+            t!("status_history")
         } else if tab.session.frames.is_empty() && store.active_live_status().is_some() {
-            tr!(status_no_media)
+            t!("status_no_media")
         } else if tab.session.frames.is_empty() {
-            tr!(status_drop)
+            t!("status_drop")
         } else {
-            ""
+            "".into()
         };
 
         let context = div()
@@ -125,11 +131,11 @@ impl Render for StatusBar {
                     let shortcut =
                         |id: &'static str,
                          key: &'static str,
-                         label: &'static str,
+                         label: Cow<'static, str>,
                          action: Box<dyn gpui::Action>| {
                             tool(id)
                                 .px(px(3.))
-                                .accessibility_label(label)
+                                .accessibility_label(label.clone())
                                 .child(keycap(key))
                                 .child(label)
                                 .on_click(move |_, w, cx| {
@@ -139,20 +145,20 @@ impl Render for StatusBar {
                     el.child(shortcut(
                         "status-region",
                         "F6",
-                        tr!(status_regions),
+                        t!("status_regions"),
                         Box::new(crate::actions::NextRegion),
                     ))
                     .when(store.single_keys && width >= px(820.), |el| {
                         el.child(shortcut(
                             "status-prev",
                             "[",
-                            tr!(status_previous),
+                            t!("status_previous"),
                             Box::new(crate::actions::PrevFrame),
                         ))
                         .child(shortcut(
                             "status-next",
                             "]",
-                            tr!(status_next),
+                            t!("status_next"),
                             Box::new(crate::actions::NextFrame),
                         ))
                     })
@@ -160,7 +166,7 @@ impl Render for StatusBar {
                         el.child(shortcut(
                             "status-command",
                             if store.single_keys { "/" } else { "⌘K" },
-                            tr!(status_commands),
+                            t!("status_commands"),
                             Box::new(crate::actions::OpenCommandPalette),
                         ))
                     })
@@ -168,7 +174,7 @@ impl Render for StatusBar {
                         el.child(shortcut(
                             "status-help",
                             "?",
-                            tr!(status_shortcuts),
+                            t!("status_shortcuts"),
                             Box::new(crate::actions::KeyboardHelp),
                         ))
                     })
@@ -207,18 +213,21 @@ impl Render for StatusBar {
                         && tab.session.audio_duration_us(frame).is_none()
                         && tab.session.frame(frame)?.duration_ms.is_none()
                     {
-                        tr!(status_previous_pts)
+                        t!("status_previous_pts")
                     } else {
-                        tr!(status_aligned)
+                        t!("status_aligned")
                     };
                     let sign = if delta > 0 { "+" } else { "" };
-                    Some(tr!(
-                        status_relation,
-                        relation,
-                        sign,
-                        analyzer_app::format_micros(delta),
-                        id.0
-                    ))
+                    Some(
+                        t!(
+                            "status_relation",
+                            label = relation,
+                            title = sign,
+                            suffix = analyzer_app::format_micros(delta),
+                            source = id.0
+                        )
+                        .into_owned(),
+                    )
                 }),
                 |el, text| {
                     el.child(
@@ -235,7 +244,7 @@ impl Render for StatusBar {
                     div()
                         .flex_none()
                         .text_color(colors::warning())
-                        .child(tr!(status_hidden)),
+                        .child(t!("status_hidden")),
                 )
             })
             .when_some(tab.frame_range(), |el, (first, last)| {
@@ -244,7 +253,7 @@ impl Render for StatusBar {
                         .min_w_0()
                         .truncate()
                         .text_color(colors::config())
-                        .child(tr!(status_range, first, last)),
+                        .child(t!("status_range", first = first, last = last).into_owned()),
                 )
             })
             .when_some(status, |el, (message, is_error)| {
@@ -275,15 +284,15 @@ impl Render for StatusBar {
                         action("retry-save")
                             .outline()
                             .flex_none()
-                            .label(tr!(status_save))
-                            .tooltip(tr!(status_save_hint))
+                            .label(t!("status_save"))
+                            .tooltip(t!("status_save_hint"))
                             .on_click(move |_, _, cx| {
                                 engine.update(cx, |store, cx| store.retry_save(sid, cx));
                             }),
                     )
                 })
                 .child(
-                    icon_button("dismiss-status", IconName::X, tr!(status_dismiss)).on_click(
+                    icon_button("dismiss-status", IconName::X, t!("status_dismiss")).on_click(
                         move |_, window, cx| {
                             services.dispatch(AppCommand::ClearStatus, Some(window), cx);
                         },

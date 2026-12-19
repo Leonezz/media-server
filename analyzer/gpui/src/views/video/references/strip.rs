@@ -1,8 +1,10 @@
 //! Keep reference controls local to the stage. Changing the scope or
 //! comparing a slot never selects another record.
+use std::borrow::Cow;
+
 use super::*;
 use crate::components::{control_group, icon_button, toggle, tool};
-use analyzer_app::tr;
+use rust_i18n::t;
 
 pub(in crate::views::video) fn controls(
     services: &AppServices,
@@ -15,8 +17,8 @@ pub(in crate::views::video) fn controls(
     let viewport = services.viewport.clone();
     let handler = services.clone();
     let view = window.view;
-    let button = toggle(tool("reference-graph").label(tr!(ref_graph)), graph_open)
-        .tooltip(tr!(ref_graph_hint))
+    let button = toggle(tool("reference-graph").label(t!("ref_graph")), graph_open)
+        .tooltip(t!("ref_graph_hint"))
         .on_click(move |_, w, cx| {
             viewport.update(cx, |vp, cx| {
                 vp.video.reference_graph = (!graph_open).then_some(view);
@@ -39,13 +41,13 @@ pub(in crate::views::video) fn controls(
             el.child(
                 toggle(
                     tool("pair-reference").label(if pair.is_some() {
-                        tr!(ref_end)
+                        t!("ref_end")
                     } else {
-                        tr!(ref_compare)
+                        t!("ref_compare")
                     }),
                     pair.is_some(),
                 )
-                .tooltip(tr!(ref_compare_hint))
+                .tooltip(t!("ref_compare_hint"))
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| {
                         if pair.is_some() {
@@ -63,7 +65,7 @@ fn pages(
     services: &AppServices,
     window: &ReferenceWindow<'_>,
     right: bool,
-    label: &'static str,
+    label: Cow<'static, str>,
 ) -> impl IntoElement {
     let count = window.count(right);
     let range = window.range(right);
@@ -89,9 +91,9 @@ fn pages(
             format!(
                 "{label} · {}",
                 if next {
-                    tr!(ref_next)
+                    t!("ref_next")
                 } else {
-                    tr!(ref_previous)
+                    t!("ref_previous")
                 }
             ),
         )
@@ -129,7 +131,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
         return row.when_some(slices.first(), |el, first| {
             el.child(jump(
                 services,
-                tool("graph-first-slice").label(tr!(ref_first)),
+                tool("graph-first-slice").label(t!("ref_first")),
                 EntityAnchor::SubUnit(first.sub_unit_id),
             ))
         });
@@ -151,9 +153,9 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
                 IconName::ChevronLeft
             },
             if next {
-                tr!(ref_next_slice)
+                t!("ref_next_slice")
             } else {
-                tr!(ref_prev_slice)
+                t!("ref_prev_slice")
             },
         );
         match target {
@@ -162,7 +164,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
         }
     };
     row.child(step(false))
-        .child(tr!(ref_page, index + 1, slices.len()))
+        .child(t!("ref_page", index = index + 1, count = slices.len()).into_owned())
         .child(step(true))
 }
 
@@ -175,12 +177,12 @@ pub(super) fn header(
     let svc = services.clone();
     let picker = crate::components::segmented(
         "coverage-scope",
-        tr!(ref_evidence),
+        t!("ref_evidence"),
         scope,
         &[
-            (tr!(ref_block), ReferenceScope::Block),
-            (tr!(ref_frame), ReferenceScope::Picture),
-            ("GOP", ReferenceScope::Gop),
+            (t!("ref_block"), ReferenceScope::Block),
+            (t!("ref_frame"), ReferenceScope::Picture),
+            ("GOP".into(), ReferenceScope::Gop),
         ],
         move |scope, w, cx| svc.dispatch(AppCommand::SetReferenceScope(Some(scope)), Some(w), cx),
     );
@@ -200,9 +202,9 @@ pub(super) fn header(
             window,
             false,
             if scope == ReferenceScope::Block {
-                tr!(ref_block_slot)
+                t!("ref_block_slot")
             } else {
-                tr!(ref_slice_slot)
+                t!("ref_slice_slot")
             },
         ))
         .child(div().text_color(colors::text_muted()).child("→"))
@@ -211,9 +213,9 @@ pub(super) fn header(
             window,
             true,
             if window.users.is_some() {
-                tr!(ref_confirmed)
+                t!("ref_confirmed")
             } else {
-                tr!(ref_later)
+                t!("ref_later")
             },
         ))
         .child(div().flex_1())

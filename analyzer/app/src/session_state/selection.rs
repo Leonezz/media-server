@@ -985,9 +985,9 @@ mod tests {
         assert!(matches!(
             &tab.stage_data,
             StageDataKind::Transport {
-                preview: Some(("HTTP 原文", text)),
+                preview: Some((title, text)),
                 ..
-            } if text == head
+            } if title == "Raw HTTP" && text == head
         ));
         tab.select_byte_offset(10);
         assert_eq!(tab.selection.anchor, EntityAnchor::Transport(response));
@@ -1040,9 +1040,9 @@ mod tests {
             tab.stage_data,
             StageDataKind::Signaling {
                 direction: SignalingDirection::ServerToClient,
-                preview: Some(("脱敏文本 · 仅有局部偏移", _)),
+                preview: Some((ref title, _)),
                 ..
-            }
+            } if title == "Redacted text · Local offsets only"
         ));
         tab.select_byte_offset(2);
         assert_eq!(tab.selection.anchor, EntityAnchor::Signaling(id));

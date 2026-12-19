@@ -1,5 +1,7 @@
-use analyzer_app::tr;
+use std::borrow::Cow;
+
 use gpui::{Action, KeyBinding, assets::IconName};
+use rust_i18n::t;
 
 #[cfg(feature = "diagnostics")]
 gpui_kit::actions!(yams_analyzer, [ToggleProfiler]);
@@ -63,7 +65,7 @@ gpui_kit::actions!(
 /// The palette and the workbench share the same actions. Keep display and
 /// dispatch metadata together so filtering or reordering a section is safe.
 pub(crate) struct PaletteItem {
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub icon: IconName,
     pub keywords: &'static [&'static str],
     pub action: Box<dyn Action>,
@@ -71,7 +73,7 @@ pub(crate) struct PaletteItem {
 
 fn item(
     action: impl Action,
-    label: &'static str,
+    label: Cow<'static, str>,
     icon: IconName,
     keywords: &'static [&'static str],
 ) -> PaletteItem {
@@ -83,19 +85,19 @@ fn item(
     }
 }
 
-pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)> {
+pub(crate) fn palette(single_keys: bool) -> Vec<(Cow<'static, str>, Vec<PaletteItem>)> {
     let key_label = if single_keys {
-        tr!(action_disable_single)
+        t!("action_disable_single")
     } else {
-        tr!(action_enable_single)
+        t!("action_enable_single")
     };
     vec![
         (
-            tr!(action_sources),
+            t!("action_sources"),
             vec![
                 item(
                     OpenFile,
-                    tr!(action_open),
+                    t!("action_open"),
                     IconName::FolderOpen,
                     &[
                         "open", "file", "flv", "mp4", "fmp4", "m4s", "cmaf", "m3u8", "mpd", "hls",
@@ -104,188 +106,188 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                 ),
                 item(
                     CloseSource,
-                    tr!(action_close),
+                    t!("action_close"),
                     IconName::X,
                     &["tab", "close"],
                 ),
                 item(
                     ToggleLiveBar,
-                    tr!(action_live),
+                    t!("action_live"),
                     IconName::Radio,
                     &["live", "rtmp", "rtsp", "http", "stream"],
                 ),
                 item(
                     ExportSlice,
-                    tr!(action_export),
+                    t!("action_export"),
                     IconName::Scissors,
                     &["export", "clip", "range", "slice", "trim"],
                 ),
                 item(
                     ExportReport,
-                    tr!(action_report),
+                    t!("action_report"),
                     IconName::FileText,
                     &["doctor", "report", "markdown", "json", "export"],
                 ),
             ],
         ),
         (
-            tr!(action_views),
+            t!("action_views"),
             vec![
                 item(
                     ShowOverview,
-                    tr!(action_overview),
+                    t!("action_overview"),
                     IconName::LayoutDashboard,
                     &[],
                 ),
-                item(ShowTiming, tr!(action_timing), IconName::ChartGantt, &[]),
-                item(ShowBitstream, tr!(action_syntax), IconName::Binary, &[]),
-                item(ShowVideo, tr!(action_video), IconName::Film, &[]),
-                item(ShowAudio, tr!(action_audio), IconName::AudioLines, &[]),
+                item(ShowTiming, t!("action_timing"), IconName::ChartGantt, &[]),
+                item(ShowBitstream, t!("action_syntax"), IconName::Binary, &[]),
+                item(ShowVideo, t!("action_video"), IconName::Film, &[]),
+                item(ShowAudio, t!("action_audio"), IconName::AudioLines, &[]),
             ],
         ),
         (
-            tr!(action_navigate),
+            t!("action_navigate"),
             vec![
                 item(
                     GoTo,
-                    tr!(action_locate),
+                    t!("action_locate"),
                     IconName::Search,
                     &["locate", "jump", "seek", "timecode", "goto", "pts"],
                 ),
                 item(
                     GoToByte,
-                    tr!(action_offset),
+                    t!("action_offset"),
                     IconName::Binary,
                     &["address", "offset", "hex"],
                 ),
                 item(
                     FocusFilter,
-                    tr!(action_filter),
+                    t!("action_filter"),
                     IconName::Search,
                     &["filter", "search", "query"],
                 ),
                 item(
                     ToggleFilterMode,
-                    tr!(action_filter_mode),
+                    t!("action_filter_mode"),
                     IconName::Funnel,
                     &["filter", "highlight", "dim", "hide"],
                 ),
                 item(
                     ClearRecordFilter,
-                    tr!(action_clear_filter),
+                    t!("action_clear_filter"),
                     IconName::Funnel,
                     &["hidden", "show all", "tracks"],
                 ),
                 item(
                     NextKeyframe,
-                    tr!(action_next_key),
+                    t!("action_next_key"),
                     IconName::ChevronRight,
                     &["next", "keyframe", "idr"],
                 ),
                 item(
                     PrevKeyframe,
-                    tr!(action_prev_key),
+                    t!("action_prev_key"),
                     IconName::ChevronLeft,
                     &["prev", "previous", "keyframe", "idr"],
                 ),
                 item(
                     NextProblem,
-                    tr!(action_next_issue),
+                    t!("action_next_issue"),
                     IconName::Activity,
                     &["problem", "issue", "error", "warning"],
                 ),
                 item(
                     PrevProblem,
-                    tr!(action_prev_issue),
+                    t!("action_prev_issue"),
                     IconName::Activity,
                     &["problem", "issue", "error", "warning"],
                 ),
                 item(
                     HistoryBack,
-                    tr!(action_back),
+                    t!("action_back"),
                     IconName::ChevronLeft,
                     &["history"],
                 ),
                 item(
                     HistoryForward,
-                    tr!(action_forward),
+                    t!("action_forward"),
                     IconName::ChevronRight,
                     &["history"],
                 ),
-                item(TogglePosition, tr!(action_mark), IconName::Bookmark, &[]),
+                item(TogglePosition, t!("action_mark"), IconName::Bookmark, &[]),
                 item(
                     NextPosition,
-                    tr!(action_next_mark),
+                    t!("action_next_mark"),
                     IconName::BookmarkCheck,
                     &[],
                 ),
                 item(
                     ClearSelection,
-                    tr!(action_clear_field),
+                    t!("action_clear_field"),
                     IconName::X,
                     &["syntax", "hex"],
                 ),
                 item(
                     ClearRange,
-                    tr!(action_clear_range),
+                    t!("action_clear_range"),
                     IconName::X,
                     &["clear", "range", "export"],
                 ),
             ],
         ),
         (
-            tr!(action_video),
+            t!("action_video"),
             vec![
                 item(
                     SelectChannelRgb,
-                    tr!(action_rgb),
+                    t!("action_rgb"),
                     IconName::Film,
                     &["video", "channel"],
                 ),
                 item(
                     SelectChannelY,
-                    tr!(action_luma),
+                    t!("action_luma"),
                     IconName::Film,
                     &["video", "channel"],
                 ),
                 item(
                     SelectChannelU,
-                    tr!(action_u),
+                    t!("action_u"),
                     IconName::Film,
                     &["video", "channel", "cb"],
                 ),
                 item(
                     SelectChannelV,
-                    tr!(action_v),
+                    t!("action_v"),
                     IconName::Film,
                     &["video", "channel", "cr"],
                 ),
                 item(
                     ToggleHistogram,
-                    tr!(action_histogram),
+                    t!("action_histogram"),
                     IconName::ChartColumn,
                     &["histogram", "luma", "video"],
                 ),
                 item(
                     ResetZoom,
-                    tr!(action_reset_zoom),
+                    t!("action_reset_zoom"),
                     IconName::RefreshCw,
                     &["zoom", "reset", "100%"],
                 ),
             ],
         ),
         (
-            tr!(action_preferences),
+            t!("action_preferences"),
             vec![
                 item(
                     KeyboardHelp,
-                    tr!(action_shortcuts),
+                    t!("action_shortcuts"),
                     IconName::Keyboard,
                     &["keyboard", "shortcuts", "help"],
                 ),
                 item(
                     Preferences,
-                    tr!(action_appearance),
+                    t!("action_appearance"),
                     IconName::Settings,
                     &[
                         "language", "locale", "i18n", "语言", "中文", "English", "density",
@@ -294,7 +296,7 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                 ),
                 item(
                     ShowSystemStatus,
-                    tr!(action_system),
+                    t!("action_system"),
                     IconName::Activity,
                     &[
                         "CPU",
@@ -311,17 +313,17 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                 #[cfg(feature = "diagnostics")]
                 item(
                     ToggleProfiler,
-                    tr!(action_profile),
+                    t!("action_profile"),
                     IconName::Activity,
                     &["profiler", "diagnostics", "fxprof", "tracing", "性能"],
                 ),
                 item(
                     ToggleGuide,
-                    tr!(action_guide),
+                    t!("action_guide"),
                     IconName::BookOpen,
                     &["help", "explain", "learn", "field"],
                 ),
-                item(ToggleFocus, tr!(action_focus), IconName::Maximize, &[]),
+                item(ToggleFocus, t!("action_focus"), IconName::Maximize, &[]),
                 item(
                     ToggleSingleKeys,
                     key_label,

@@ -1,6 +1,7 @@
 //! The native chooser and retries keep the exact confirmed snapshot. Recheck
 //! every open path for every attempt, including files opened after a failure.
 use analyzer_core::{AnalysisSession, InputFormat};
+use rust_i18n::t;
 
 use super::*;
 use crate::layout::export_dialog;
@@ -24,7 +25,7 @@ impl EngineStore {
         if !export_dialog::available(tab) {
             self.finish_export(
                 task_id,
-                Notice::new(Language::save_report_only),
+                Notice::new(|locale| t!("save_report_only", locale = locale)),
                 true,
                 None,
                 cx,
@@ -34,7 +35,7 @@ impl EngineStore {
         let Some(window) = window else {
             self.finish_export(
                 task_id,
-                Notice::new(Language::save_no_window),
+                Notice::new(|locale| t!("save_no_window", locale = locale)),
                 true,
                 None,
                 cx,
@@ -52,7 +53,7 @@ impl EngineStore {
                 } else {
                     store.finish_export(
                         task_id,
-                        Notice::new(Language::export_cancelled),
+                        Notice::new(|locale| t!("export_cancelled", locale = locale)),
                         false,
                         None,
                         cx,
@@ -106,7 +107,7 @@ impl EngineStore {
                     _ => {
                         self.finish_export(
                             task_id,
-                            Notice::new(Language::save_unsupported),
+                            Notice::new(|locale| t!("save_unsupported", locale = locale)),
                             true,
                             None,
                             cx,
@@ -166,7 +167,9 @@ impl EngineStore {
                                 .write(&request.session, &path, &open_recordings)
                             {
                                 Ok(()) => (
-                                    Notice::new(|language| language.save_done(&path.display())),
+                                    Notice::new(|language| {
+                                        t!("save_done", locale = language, path = path.display())
+                                    }),
                                     None,
                                 ),
                                 Err(err) => {
@@ -181,7 +184,7 @@ impl EngineStore {
                                     );
                                     (
                                         files::file_failure(&err, |language| {
-                                            language.export_failed().to_owned()
+                                            t!("export_failed", locale = language).into_owned()
                                         }),
                                         Some(request),
                                     )
@@ -190,7 +193,10 @@ impl EngineStore {
                         })
                         .await
                 }
-                Ok(Ok(None)) => (Notice::new(Language::export_cancelled), None),
+                Ok(Ok(None)) => (
+                    Notice::new(|locale| t!("export_cancelled", locale = locale)),
+                    None,
+                ),
                 Ok(Err(error)) => {
                     log_failure!(
                         WARN,
@@ -201,7 +207,10 @@ impl EngineStore {
                         task_id = task_id.0,
                         session_id = sid.0
                     );
-                    (Notice::new(Language::save_failed), Some(request))
+                    (
+                        Notice::new(|locale| t!("save_failed", locale = locale)),
+                        Some(request),
+                    )
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -211,7 +220,10 @@ impl EngineStore {
                         session_id = sid.0,
                         "Save dialog closed without a result"
                     );
-                    (Notice::new(Language::save_closed), Some(request))
+                    (
+                        Notice::new(|locale| t!("save_closed", locale = locale)),
+                        Some(request),
+                    )
                 }
             };
             let _ = this.update(cx, |store, cx| {

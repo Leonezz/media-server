@@ -7,7 +7,7 @@ use crate::{
     stores::AppServices,
 };
 use analyzer_app::{
-    AnalysisView, AppCommand, SessionId, StageDataKind, SyncLink, SyncMode, VideoComparison, tr,
+    AnalysisView, AppCommand, SessionId, StageDataKind, SyncLink, SyncMode, VideoComparison,
 };
 use analyzer_core::InputFormat;
 use gpui::{
@@ -15,6 +15,7 @@ use gpui::{
     Subscription, Window, assets::IconName, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use rust_i18n::t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarEvent {
@@ -60,7 +61,7 @@ impl TopBar {
                 let mut menu = menu
                     .scrollable(true)
                     .item(
-                        PopupMenuItem::new(tr!(top_open))
+                        PopupMenuItem::new(t!("top_open"))
                             .icon(IconName::FolderOpen)
                             .on_click(move |_, w, cx| {
                                 open.dispatch(AppCommand::RequestOpenFileDialog, Some(w), cx)
@@ -68,9 +69,9 @@ impl TopBar {
                     )
                     .item(
                         PopupMenuItem::new(if engine.live_bar_open {
-                            tr!(top_hide_live)
+                            t!("top_hide_live")
                         } else {
-                            tr!(top_live)
+                            t!("top_live")
                         })
                         .icon(IconName::Radio)
                         .on_click(move |_, _, cx| {
@@ -78,7 +79,7 @@ impl TopBar {
                         }),
                     )
                     .separator()
-                    .label(tr!(top_sources));
+                    .label(t!("top_sources"));
                 for tab in &engine.tabs {
                     let id = tab.id;
                     let svc = services.clone();
@@ -106,7 +107,7 @@ impl TopBar {
                 let total = active.session.diagnostics.len();
                 menu.separator()
                     .item(
-                        PopupMenuItem::new(tr!(top_issues, total))
+                        PopupMenuItem::new(t!("top_issues", count = total).into_owned())
                             .icon(IconName::ListChecks)
                             .on_click(move |_, _, cx| {
                                 let _ = problems
@@ -114,7 +115,7 @@ impl TopBar {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new(tr!(top_close))
+                        PopupMenuItem::new(t!("top_close"))
                             .icon(IconName::X)
                             .on_click(move |_, w, cx| {
                                 close.dispatch(AppCommand::CloseTab(id), Some(w), cx)
@@ -129,19 +130,19 @@ fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
     toolbar_icon(
         primary("top-export-menu"),
         IconName::Download,
-        tr!(top_export),
+        t!("top_export"),
         compact,
     )
-    .tooltip(tr!(top_export_hint))
+    .tooltip(t!("top_export_hint"))
     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
         let slice = services.clone();
         let report = services.clone();
         let available = super::export_dialog::available(services.engine.read(cx).active_tab());
         menu.item(
             PopupMenuItem::new(if available {
-                tr!(action_export)
+                t!("action_export")
             } else {
-                tr!(top_empty)
+                t!("top_empty")
             })
             .icon(IconName::Scissors)
             .disabled(!available)
@@ -149,7 +150,7 @@ fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
         )
         .separator()
         .item(
-            PopupMenuItem::new(tr!(top_report))
+            PopupMenuItem::new(t!("top_report"))
                 .icon(IconName::FileText)
                 .on_click(move |_, w, cx| {
                     report.dispatch(AppCommand::RequestExportReport, Some(w), cx)
@@ -159,89 +160,93 @@ fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
 }
 
 fn position_list(services: AppServices, count: usize) -> impl IntoElement {
-    icon_button("position-list", IconName::List, tr!(top_marks, count))
-        .when(count > 0, |b| {
-            b.w_auto().px(px(4.)).label(count.to_string())
-        })
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
-            let tab = services.engine.read(cx).active_tab();
-            let session = tab.id;
-            let current = tab.current_position();
-            let mut menu = menu.scrollable(true).label(tr!(top_source_marks));
-            if tab.position_count() == 0 {
-                return menu.label(tr!(top_mark_hint));
-            }
-            for mark in tab.position_marks() {
-                let view = mark.view.label();
-                let label = super::status_bar::anchor_label(mark.anchor);
-                let location = mark
-                    .field
-                    .as_ref()
-                    .map(|field| {
-                        let name = field.path.rsplit('.').next().unwrap_or(&field.path);
-                        match field.byte {
-                            Some(byte) => tr!(top_offset, name, byte),
-                            None => format!(" · {name}"),
+    icon_button(
+        "position-list",
+        IconName::List,
+        t!("top_marks", count = count).into_owned(),
+    )
+    .when(count > 0, |b| {
+        b.w_auto().px(px(4.)).label(count.to_string())
+    })
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+        let tab = services.engine.read(cx).active_tab();
+        let session = tab.id;
+        let current = tab.current_position();
+        let mut menu = menu.scrollable(true).label(t!("top_source_marks"));
+        if tab.position_count() == 0 {
+            return menu.label(t!("top_mark_hint"));
+        }
+        for mark in tab.position_marks() {
+            let view = mark.view.label();
+            let label = super::status_bar::anchor_label(mark.anchor);
+            let location = mark
+                .field
+                .as_ref()
+                .map(|field| {
+                    let name = field.path.rsplit('.').next().unwrap_or(&field.path);
+                    match field.byte {
+                        Some(byte) => {
+                            t!("top_offset", field = name, offset = byte : {:X}).into_owned()
                         }
-                    })
-                    .unwrap_or_default();
-                let svc = services.clone();
-                let entry = mark.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(format!("{view}    {label}{location}"))
-                        .checked(mark == &current)
-                        .on_click(move |_, w, cx| {
-                            svc.dispatch(
-                                AppCommand::RecallPositionMark {
-                                    session,
-                                    position: Box::new(entry.clone()),
-                                },
-                                Some(w),
-                                cx,
-                            )
-                        }),
-                );
-            }
+                        None => format!(" · {name}"),
+                    }
+                })
+                .unwrap_or_default();
             let svc = services.clone();
-            menu.separator().item(
-                PopupMenuItem::new(tr!(action_next_mark))
-                    .icon(IconName::ChevronRight)
+            let entry = mark.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!("{view}    {label}{location}"))
+                    .checked(mark == &current)
                     .on_click(move |_, w, cx| {
-                        svc.dispatch(AppCommand::NextPositionMark, Some(w), cx)
+                        svc.dispatch(
+                            AppCommand::RecallPositionMark {
+                                session,
+                                position: Box::new(entry.clone()),
+                            },
+                            Some(w),
+                            cx,
+                        )
                     }),
-            )
-        })
+            );
+        }
+        let svc = services.clone();
+        menu.separator().item(
+            PopupMenuItem::new(t!("action_next_mark"))
+                .icon(IconName::ChevronRight)
+                .on_click(move |_, w, cx| svc.dispatch(AppCommand::NextPositionMark, Some(w), cx)),
+        )
+    })
 }
 
 fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> impl IntoElement {
     let label = if comparing {
-        tr!(top_comparing)
+        t!("top_comparing")
     } else {
-        tr!(top_pair)
+        t!("top_pair")
     };
     let picker = toolbar_icon(tool("compare-picker"), IconName::Columns2, label, compact);
     toggle(picker, comparing)
-        .accessibility_label(tr!(top_compare))
-        .tooltip(tr!(top_compare_hint))
+        .accessibility_label(t!("top_compare"))
+        .tooltip(t!("top_compare_hint"))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
             let engine = &services.engine.read(cx).engine;
             let tab = engine.active_tab();
             let pin = services.clone();
             let (label, comparison, enabled) =
                 if let Some(VideoComparison::Pinned(id)) = tab.video_focus.comparison {
-                    (tr!(top_unpin, id.0), None, true)
+                    (t!("top_unpin", frame = id.0).into_owned(), None, true)
                 } else if let StageDataKind::Video { frame_id, .. } = tab.stage_data {
                     (
-                        tr!(top_pin, frame_id.0),
+                        t!("top_pin", frame = frame_id.0).into_owned(),
                         Some(VideoComparison::Pinned(frame_id)),
                         true,
                     )
                 } else {
-                    (tr!(top_pin_hint).into(), None, false)
+                    (t!("top_pin_hint").into(), None, false)
                 };
             let mut menu = menu
                 .scrollable(true)
-                .label(tr!(top_same_source))
+                .label(t!("top_same_source"))
                 .item(
                     PopupMenuItem::new(label)
                         .icon(IconName::Pin)
@@ -256,11 +261,11 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
                         }),
                 )
                 .separator()
-                .label(tr!(top_reference));
+                .label(t!("top_reference"));
             if engine.tabs.len() < 2 {
                 let open = services.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(tr!(top_another))
+                    PopupMenuItem::new(t!("top_another"))
                         .icon(IconName::FolderOpen)
                         .on_click(move |_, w, cx| {
                             open.dispatch(AppCommand::RequestOpenFileDialog, Some(w), cx)
@@ -309,7 +314,7 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
                 let svc = services.clone();
                 menu = menu
                     .separator()
-                    .item(PopupMenuItem::new(tr!(top_end_compare)).on_click(
+                    .item(PopupMenuItem::new(t!("top_end_compare")).on_click(
                         move |_, window, cx| {
                             svc.dispatch(AppCommand::SetSecondaryTab(None), Some(window), cx);
                         },
@@ -363,15 +368,15 @@ impl Render for TopBar {
                             IconName::Bookmark
                         },
                         if marked {
-                            tr!(top_remove_mark)
+                            t!("top_remove_mark")
                         } else {
-                            tr!(top_bookmark)
+                            t!("top_bookmark")
                         },
                     ),
                     marked,
                 )
                 .when(!layout.compact, |b| {
-                    b.w_auto().px(px(6.)).label(tr!(top_marks_short))
+                    b.w_auto().px(px(6.)).label(t!("top_marks_short"))
                 })
                 .on_click(move |_, w, cx| {
                     mark.dispatch(AppCommand::TogglePositionMark, Some(w), cx)
@@ -381,13 +386,13 @@ impl Render for TopBar {
             .when(!layout.narrow, |el| el.child(divider()))
             .child(
                 toggle(
-                    icon_button("guide", IconName::BookOpen, tr!(top_guide)),
+                    icon_button("guide", IconName::BookOpen, t!("top_guide")),
                     self.guide_open,
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Guide))),
             )
             .child(
-                icon_button("keyboard", IconName::Keyboard, tr!(action_shortcuts))
+                icon_button("keyboard", IconName::Keyboard, t!("action_shortcuts"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Keyboard))),
             )
             .when(!layout.narrow, |el| el.child(divider()))

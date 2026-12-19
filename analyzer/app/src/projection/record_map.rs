@@ -4,9 +4,10 @@
 use std::ops::Range;
 
 use analyzer_core::{FrameId, FrameKind, HttpPartKind, InputFormat, MediaFrame, SubUnitKind};
+use rust_i18n::t;
 
 use crate::{
-    AppEffect, ByteDomain, ByteProjection, SessionState, SyntaxLayer, SyntaxLayers, TimingField, tr,
+    AppEffect, ByteDomain, ByteProjection, SessionState, SyntaxLayer, SyntaxLayers, TimingField,
 };
 
 #[derive(Debug)]
@@ -302,7 +303,7 @@ impl SessionState {
         if map.lanes.is_empty() {
             map.lane(
                 SyntaxLayer::Container,
-                tr!(stage_record),
+                &t!("stage_record"),
                 vec![RecordPart::media(RecordPartKind::Stored, map.range.clone())],
             );
         }

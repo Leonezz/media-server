@@ -1,9 +1,12 @@
 //! Numeric probe entry is scoped to the picture the user saw when opening it.
+use std::borrow::Cow;
+use std::cell::Cell;
+
 use crate::{
     design::colors,
     stores::{AppServices, EngineStore},
 };
-use analyzer_app::{SessionId, StageDataKind, tr};
+use analyzer_app::{SessionId, StageDataKind};
 use analyzer_core::FrameId;
 use analyzer_decode::DecodeState;
 use gpui::{
@@ -15,7 +18,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
-use std::cell::Cell;
+use rust_i18n::t;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
@@ -43,17 +46,17 @@ fn target(store: &EngineStore) -> Option<Target> {
         })
 }
 
-fn coordinates(s: &str, w: u32, h: u32) -> Result<(u32, u32), &'static str> {
+fn coordinates(s: &str, w: u32, h: u32) -> Result<(u32, u32), Cow<'static, str>> {
     let parse = |field: &str| {
         field
             .trim()
             .parse::<u32>()
-            .map_err(|_| tr!(coordinates_invalid))
+            .map_err(|_| t!("coordinates_invalid"))
     };
-    let (x, y) = s.split_once(',').ok_or(tr!(coordinates_comma))?;
+    let (x, y) = s.split_once(',').ok_or(t!("coordinates_comma"))?;
     let (x, y) = (parse(x)?, parse(y)?);
     if x >= w || y >= h {
-        return Err(tr!(coordinates_outside));
+        return Err(t!("coordinates_outside"));
     }
     Ok((x, y))
 }
@@ -97,7 +100,7 @@ pub(super) fn open(services: AppServices, w: &mut Window, cx: &mut App) {
                 .clone()
                 .update(cx, |input, cx| input.focus(w, cx));
         }
-        d.title(tr!(coordinates_title, destination.id.0))
+        d.title(t!("coordinates_title", frame = destination.id.0).into_owned())
             .centered()
             .w(px(370.))
             .on_ok(|_, _, _| false)
@@ -112,9 +115,9 @@ struct PixelForm {
     _subscriptions: Vec<Subscription>,
 }
 impl PixelForm {
-    fn position(&self, cx: &App) -> Result<(u32, u32), &'static str> {
+    fn position(&self, cx: &App) -> Result<(u32, u32), Cow<'static, str>> {
         if target(self.services.engine.read(cx)) != Some(self.destination) {
-            return Err(tr!(coordinates_changed));
+            return Err(t!("coordinates_changed"));
         }
         coordinates(
             &self.input.read(cx).value(),
@@ -139,9 +142,9 @@ impl PixelForm {
 impl Render for PixelForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let position = self.position(cx);
-        let hint = match position {
-            Ok((x, y)) => tr!(coordinates_range, x, y),
-            Err(error) => error.to_owned(),
+        let hint = match &position {
+            Ok((x, y)) => t!("coordinates_range", x = x, y = y).into_owned(),
+            Err(error) => error.to_string(),
         };
         div()
             .flex()
@@ -152,7 +155,7 @@ impl Render for PixelForm {
                 self.destination.width - 1,
                 self.destination.height - 1
             ))
-            .child(Input::new(&self.input).aria_label(tr!(coordinates_label)))
+            .child(Input::new(&self.input).aria_label(t!("coordinates_label")))
             .child(
                 div()
                     .text_xs()
@@ -167,7 +170,7 @@ impl Render for PixelForm {
                 Button::new("lock-entered-pixel")
                     .small()
                     .primary()
-                    .label(tr!(coordinates_pin))
+                    .label(t!("coordinates_pin"))
                     .disabled(position.is_err())
                     .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
             )

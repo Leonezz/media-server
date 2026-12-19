@@ -1,5 +1,5 @@
 use super::*;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 fn project_rows(tab: &analyzer_app::SessionState) -> Vec<SyntaxRow> {
     #[cfg(feature = "diagnostics")]
@@ -48,7 +48,7 @@ impl BitstreamView {
         let tree_pane = div()
             .id("syntax-outline")
             .role(gpui::Role::Tree)
-            .aria_label(tr!(bitstream_syntax_tree))
+            .aria_label(t!("bitstream_syntax_tree"))
             .size_full()
             .border_1()
             .border_color(if self.focus_handle.is_focused(window) {
@@ -78,13 +78,13 @@ impl BitstreamView {
                         div()
                             .flex_none()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr!(bitstream_tree)),
+                            .child(t!("bitstream_tree")),
                     )
                     .when(tree_width > px(554.), |el| {
                         el.child(
-                            div()
-                                .text_color(colors::text_muted())
-                                .child(tr!(bitstream_rows, visible_nodes.len())),
+                            div().text_color(colors::text_muted()).child(
+                                t!("bitstream_rows", count = visible_nodes.len()).into_owned(),
+                            ),
                         )
                     })
                     .child(div().flex_1())
@@ -92,8 +92,8 @@ impl BitstreamView {
                         el.child(
                             action("reveal-current")
                                 .outline()
-                                .label(tr!(bitstream_reveal))
-                                .tooltip(tr!(bitstream_hidden))
+                                .label(t!("bitstream_reveal"))
+                                .tooltip(t!("bitstream_hidden"))
                                 .on_click(move |_, w, cx| {
                                     reveal.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
                                 }),
@@ -102,8 +102,8 @@ impl BitstreamView {
                     .when(tab.can_compare_field(), |el| {
                         el.child(
                             toggle(tool("compare-same-field"), self.comparison.is_some())
-                                .label(tr!(bitstream_compare))
-                                .tooltip(tr!(bitstream_compare_hint))
+                                .label(t!("bitstream_compare"))
+                                .tooltip(t!("bitstream_compare_hint"))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_comparison(cx))),
                         )
                     })
@@ -111,11 +111,11 @@ impl BitstreamView {
                         el.child(
                             toggle(tool("syntax-path-only"), scope.path_only)
                                 .label(if scope.path_only {
-                                    tr!(bitstream_full)
+                                    t!("bitstream_full")
                                 } else {
-                                    tr!(bitstream_path_only)
+                                    t!("bitstream_path_only")
                                 })
-                                .tooltip(tr!(bitstream_path_hint))
+                                .tooltip(t!("bitstream_path_hint"))
                                 .on_click(move |_, w, cx| {
                                     path.dispatch(
                                         AppCommand::SetSyntaxScope(analyzer_app::SyntaxScope {
@@ -130,10 +130,14 @@ impl BitstreamView {
                     })
                     .when(!scope.path_only, |el| {
                         el.child(
-                            icon_button("fold-roots", IconName::ChevronUp, tr!(bitstream_collapse))
-                                .on_click(move |_, w, cx| {
-                                    fold.dispatch(AppCommand::FoldSyntaxRoots, Some(w), cx)
-                                }),
+                            icon_button(
+                                "fold-roots",
+                                IconName::ChevronUp,
+                                t!("bitstream_collapse"),
+                            )
+                            .on_click(move |_, w, cx| {
+                                fold.dispatch(AppCommand::FoldSyntaxRoots, Some(w), cx)
+                            }),
                         )
                     }),
             )
@@ -146,12 +150,13 @@ impl BitstreamView {
         let damage = tab.damaged_length();
         let err_msg = damage
             .map(|(_, declared, available)| {
-                tr!(
-                    bitstream_nal_short,
-                    declared,
-                    available,
-                    declared - available as u64
+                t!(
+                    "bitstream_nal_short",
+                    declared = declared,
+                    available = available,
+                    missing = declared - available as u64
                 )
+                .into_owned()
             })
             .or_else(|| view.error_message.clone())
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
@@ -271,7 +276,7 @@ impl BitstreamView {
         let shell = div()
             .id("timing-outline")
             .role(gpui::Role::Tree)
-            .aria_label(tr!(bitstream_syntax))
+            .aria_label(t!("bitstream_syntax"))
             .size_full()
             .flex()
             .flex_col()
@@ -295,7 +300,7 @@ impl BitstreamView {
                     .child(
                         tab.inspect_error
                             .clone()
-                            .unwrap_or_else(|| tr!(bitstream_syntax_empty).into()),
+                            .unwrap_or_else(|| t!("bitstream_syntax_empty").into()),
                     ),
             );
         };
@@ -333,7 +338,7 @@ impl BitstreamView {
                     .when(hidden, |bar| {
                         bar.child(
                             crate::components::tool("reveal-timing-field")
-                                .label(tr!(bitstream_reveal))
+                                .label(t!("bitstream_reveal"))
                                 .on_click(move |_, w, cx| {
                                     services.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
                                 }),

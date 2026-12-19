@@ -1,6 +1,6 @@
 //! Resizable measurements for the current selection. This entity observes
 //! probe movement independently of the record list and the workbench chrome.
-use analyzer_app::{AnalysisView, AppCommand, StageDataKind, TimingPoint, format_micros, tr};
+use analyzer_app::{AnalysisView, AppCommand, StageDataKind, TimingPoint, format_micros};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{
     App, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
@@ -11,6 +11,7 @@ use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
 };
+use rust_i18n::t;
 
 use crate::{
     components::{card_title, heading, readout},
@@ -73,18 +74,23 @@ impl MediaInspector {
         let tab = self.services.engine.read(cx).active_tab();
         let session = &tab.session;
         let Some(point) = TimingPoint::new(session, id) else {
-            return note(tr!(inspector_unavailable));
+            return note(t!("inspector_unavailable"));
         };
         let video = tab.analysis_view == AnalysisView::Video;
         let mut meta = group()
-            .child(heading(tr!(inspector_timestamps)))
+            .child(heading(t!("inspector_timestamps")))
             .child(value(
-                tr!(stage_record_size),
+                t!("stage_record_size"),
                 format!("{} B", session.frame_byte_len(id)),
             ))
             .child(value(
-                tr!(stage_track),
-                tr!(inspector_packets, point.track.0, point.packets),
+                t!("stage_track"),
+                t!(
+                    "inspector_packets",
+                    track = point.track.0,
+                    count = point.packets
+                )
+                .into_owned(),
             ))
             .when_some(point.pts, |el, pts| {
                 el.child(value("PTS", format_micros(pts)))
@@ -93,7 +99,7 @@ impl MediaInspector {
                 el.child(value("DTS", format_micros(dts)))
             })
             .when_some(point.arrival, |el, time| {
-                el.child(value(tr!(timing_first_packet), format_micros(time)))
+                el.child(value(t!("timing_first_packet"), format_micros(time)))
             });
         if video {
             meta = meta
@@ -104,7 +110,7 @@ impl MediaInspector {
                 .when_some(point.poc, |el, poc| el.child(value("POC", poc.to_string())));
         }
         if point.pts.is_none() && point.dts.is_none() {
-            meta = meta.child(note(tr!(inspector_no_time)));
+            meta = meta.child(note(t!("inspector_no_time")));
         }
         meta
     }
@@ -112,14 +118,14 @@ impl MediaInspector {
     fn gap(&self, cx: &App) -> Div {
         let tab = self.services.engine.read(cx).active_tab();
         let mut content = group()
-            .child(heading(tr!(inspector_gap)))
+            .child(heading(t!("inspector_gap")))
             .when_some(tab.presentation_position(), |el, (_, time)| {
-                el.child(value(tr!(inspector_cursor), format_micros(time)))
+                el.child(value(t!("inspector_cursor"), format_micros(time)))
             })
             .child(note(if tab.analysis_view == AnalysisView::Audio {
-                tr!(inspector_audio_gap)
+                t!("inspector_audio_gap")
             } else {
-                tr!(inspector_video_gap)
+                t!("inspector_video_gap")
             }));
         for (i, id) in tab.gap_neighbors().into_iter().enumerate() {
             let Some(id) = id else { continue };
@@ -129,11 +135,11 @@ impl MediaInspector {
             let start = time.micros();
             let (label, at) = match (i, tab.session.audio_duration_us(id)) {
                 (0, Some(duration)) => (
-                    tr!(inspector_prev_end),
+                    t!("inspector_prev_end"),
                     start.saturating_add_unsigned(duration),
                 ),
-                (0, None) => (tr!(inspector_prev_pts), start),
-                _ => (tr!(inspector_next_pts), start),
+                (0, None) => (t!("inspector_prev_pts"), start),
+                _ => (t!("inspector_next_pts"), start),
             };
             content = content.child(value(label, format_micros(at)));
         }
@@ -171,7 +177,7 @@ impl Render for MediaInspector {
         let id = match (&tab.stage_data, view) {
             (StageDataKind::Video { frame_id, .. }, AnalysisView::Video)
             | (StageDataKind::Audio { frame_id, .. }, AnalysisView::Audio) => *frame_id,
-            _ => return outer.child(group().child(note(tr!(inspector_select)))),
+            _ => return outer.child(group().child(note(t!("inspector_select")))),
         };
         let body = if audio {
             audio::inspector::measurements(&self.services, cx)
@@ -182,9 +188,9 @@ impl Render for MediaInspector {
         outer
             .child(
                 card_title(if audio {
-                    tr!(inspector_audio)
+                    t!("inspector_audio")
                 } else {
-                    tr!(inspector_video)
+                    t!("inspector_video")
                 })
                 .child(
                     div()
@@ -206,9 +212,9 @@ impl Render for MediaInspector {
                             .ghost()
                             .w_full()
                             .label(if audio {
-                                tr!(inspector_check_audio)
+                                t!("inspector_check_audio")
                             } else {
-                                tr!(inspector_check_frame)
+                                t!("inspector_check_frame")
                             })
                             .icon(gpui::assets::IconName::FileCode)
                             .on_click(move |_, w, cx| {
@@ -228,18 +234,18 @@ impl Render for MediaInspector {
 
 pub(crate) fn stepper(services: &AppServices, audio: bool) -> Div {
     let frame = if audio {
-        tr!(inspector_audio_frame)
+        t!("inspector_audio_frame")
     } else {
-        tr!(inspector_video_frame)
+        t!("inspector_video_frame")
     };
     let step = |forward: bool| {
         let target = services.clone();
         let label = format!(
             "{}{}",
             if forward {
-                tr!(inspector_next)
+                t!("inspector_next")
             } else {
-                tr!(inspector_prev)
+                t!("inspector_prev")
             },
             frame
         );

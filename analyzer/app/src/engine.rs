@@ -1,11 +1,12 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use analyzer_core::{AnalysisSession, EntityAnchor};
+use rust_i18n::t;
 
 use crate::{
     TransportView, ViewTarget,
     command::{AppCommand, AppEffect, AppEvent},
-    messages::{Language, Notice},
+    messages::Notice,
     session_state::{PreparedSession, SessionState},
     types::{
         FilterPreset, OverlayState, ScrollRequest, ScrollTarget, SessionId, SyncLink, SyncMode,
@@ -344,7 +345,10 @@ impl WorkspaceEngine {
             } => {
                 let trimmed = url.trim().to_owned();
                 if trimmed.is_empty() {
-                    self.set_status(Notice::new(Language::prompt_url), true);
+                    self.set_status(
+                        Notice::new(|locale| t!("prompt_url", locale = locale)),
+                        true,
+                    );
                 } else {
                     let sid = self.alloc_session_id();
                     self.clear_status();

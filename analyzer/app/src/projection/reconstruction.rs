@@ -1,10 +1,12 @@
 //! Sample positions and coefficient positions have independent cursors. The
 //! transform mixes a whole block, so a clicked pixel cannot select a frequency.
 
-use crate::tr;
+use std::borrow::Cow;
+
 use analyzer_core::reconstruction::{
     Component, Reconstruction, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
 };
+use rust_i18n::t;
 
 use super::FilterStep;
 
@@ -33,17 +35,17 @@ impl MatrixStage {
         matches!(self, Self::Hadamard | Self::DcOutput)
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Prediction => tr!(recon_prediction),
-            Self::Inverse => tr!(recon_inverse),
-            Self::Residual => tr!(recon_residual),
-            Self::PreFilter => tr!(dep_unfiltered),
-            Self::Levels => tr!(recon_quantized),
-            Self::Dequant => tr!(recon_dequantized),
-            Self::DcLevels => tr!(recon_dc),
-            Self::Hadamard => "Hadamard",
-            Self::DcOutput => tr!(recon_dc_output),
+            Self::Prediction => t!("recon_prediction"),
+            Self::Inverse => t!("recon_inverse"),
+            Self::Residual => t!("recon_residual"),
+            Self::PreFilter => t!("dep_unfiltered"),
+            Self::Levels => t!("recon_quantized"),
+            Self::Dequant => t!("recon_dequantized"),
+            Self::DcLevels => t!("recon_dc"),
+            Self::Hadamard => "Hadamard".into(),
+            Self::DcOutput => t!("recon_dc_output"),
         }
     }
 }
@@ -103,14 +105,14 @@ impl ReconstructionSelection {
 pub struct ReconstructionReport {
     pub summary: String,
     pub samples: BlockMatrix,
-    pub coefficients: Result<BlockMatrix, &'static str>,
+    pub coefficients: Result<BlockMatrix, Cow<'static, str>>,
 }
 
 /// Only a measured row has an associated matrix. Labels for a scan index,
 /// an unclipped sum or a separate DC location are never selection keys.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MatrixField {
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub value: String,
     pub stage: Option<MatrixStage>,
 }
@@ -124,7 +126,7 @@ impl MatrixField {
         }
     }
 
-    fn context(label: &'static str, value: String) -> Self {
+    fn context(label: Cow<'static, str>, value: String) -> Self {
         Self {
             label,
             value,
@@ -150,13 +152,13 @@ pub struct BlockMatrix {
     pub note: String,
 }
 
-fn transform_name(t: &Transform) -> &'static str {
+fn transform_name(t: &Transform) -> Cow<'static, str> {
     match t.kind {
-        TransformKind::Avc4x4 | TransformKind::Avc8x8 => tr!(recon_avc),
-        TransformKind::Dct => "DCT",
-        TransformKind::Dst => "DST",
-        TransformKind::TransformSkip => tr!(recon_skip),
-        TransformKind::TransquantBypass => tr!(recon_bypass),
+        TransformKind::Avc4x4 | TransformKind::Avc8x8 => t!("recon_avc"),
+        TransformKind::Dct => "DCT".into(),
+        TransformKind::Dst => "DST".into(),
+        TransformKind::TransformSkip => t!("recon_skip"),
+        TransformKind::TransquantBypass => t!("recon_bypass"),
     }
 }
 
@@ -164,7 +166,7 @@ pub fn project_reconstruction(
     data: &Reconstruction,
     coded: (u32, u32),
     selection: ReconstructionSelection,
-) -> Result<ReconstructionReport, &'static str> {
+) -> Result<ReconstructionReport, Cow<'static, str>> {
     let block = data.planes[selection.component as usize]
         .as_ref()
         .map_err(|&e| e)?;
@@ -172,30 +174,31 @@ pub fn project_reconstruction(
     let (px, py) = selection.component.point(coded);
     let (x, y) = (px.wrapping_sub(area.x), py.wrapping_sub(area.y));
     if x >= area.width || y >= area.height {
-        return Err(tr!(recon_outside));
+        return Err(t!("recon_outside"));
     }
     let locked = (y * area.width + x) as usize;
     let (kind, transform, reason) = match &block.source {
-        ResidualSource::Coded(t) => (transform_name(t), Some(t.as_ref()), ""),
-        ResidualSource::Uncoded => (tr!(recon_no_residual), None, tr!(recon_no_residual_help)),
-        ResidualSource::Skip => (tr!(recon_skipped), None, tr!(recon_skipped_help)),
-        ResidualSource::NoTransformTree => (tr!(recon_no_tree), None, tr!(recon_no_tree_help)),
-        ResidualSource::Pcm => ("PCM", None, tr!(recon_pcm_help)),
+        ResidualSource::Coded(t) => (transform_name(t), Some(t.as_ref()), "".into()),
+        ResidualSource::Uncoded => (t!("recon_no_residual"), None, t!("recon_no_residual_help")),
+        ResidualSource::Skip => (t!("recon_skipped"), None, t!("recon_skipped_help")),
+        ResidualSource::NoTransformTree => (t!("recon_no_tree"), None, t!("recon_no_tree_help")),
+        ResidualSource::Pcm => ("PCM".into(), None, t!("recon_pcm_help")),
     };
     let qp = transform
         .and_then(|t| t.qp)
         .map(|q| format!(" · QP′ {q}"))
         .unwrap_or_default();
-    let summary = tr!(
-        recon_block,
-        kind,
-        qp,
-        data.bit_depth,
-        area.width,
-        area.height,
-        area.x,
-        area.y
-    );
+    let summary = t!(
+        "recon_block",
+        component = kind,
+        extra = qp,
+        depth = data.bit_depth,
+        width = area.width,
+        height = area.height,
+        x = area.x,
+        y = area.y
+    )
+    .into_owned();
     let samples = sample_matrix(block, transform, locked, selection);
     let coefficients = coefficient_matrix(block, transform, selection).ok_or(reason);
     Ok(ReconstructionReport {
@@ -223,7 +226,7 @@ fn sample_matrix(
     let mut choices = Vec::new();
     let mut fields = Vec::new();
     let pre = block.pre_filter[i];
-    let mut note = tr!(recon_pre_filter).to_owned();
+    let mut note = t!("recon_pre_filter").into_owned();
     if block.source != ResidualSource::Pcm {
         choices.push(Prediction);
         let pred = block.predictor[i];
@@ -237,8 +240,8 @@ fn sample_matrix(
         choices.push(Residual);
         fields.push(MatrixField::metric(Residual, format!("{delta:+}")));
         if sum != i64::from(pre) {
-            fields.push(MatrixField::context(tr!(recon_sum), sum.to_string()));
-            note = tr!(recon_clip, sum, pre);
+            fields.push(MatrixField::context(t!("recon_sum"), sum.to_string()));
+            note = t!("recon_clip", sum = sum, clipped = pre).into_owned();
         }
     }
     choices.push(PreFilter);
@@ -268,7 +271,7 @@ fn sample_matrix(
         marker: Some(locked),
         adjacent: raster_neighbors(i, side * side),
         separate_dc: false,
-        heading: tr!(recon_sample, x, y),
+        heading: t!("recon_sample", x = x, y = y).into_owned(),
         fields,
         note,
     }
@@ -336,12 +339,12 @@ fn coefficient_matrix(
             marker: None,
             adjacent: scan_neighbors(&dc.scan_to_raster, i),
             separate_dc: false,
-            heading: tr!(recon_dc_at, i % side, i / side),
+            heading: t!("recon_dc_at", x = i % side, y = i / side).into_owned(),
             fields: vec![
-                MatrixField::context(tr!(recon_scan_index), scan.to_string()),
+                MatrixField::context(t!("recon_scan_index"), scan.to_string()),
                 MatrixField::metric(DcLevels, dc.levels[i].to_string()),
             ],
-            note: tr!(recon_dc_help).to_owned(),
+            note: t!("recon_dc_help").into_owned(),
         });
     }
     if stage.is_dc_output() {
@@ -364,17 +367,18 @@ fn coefficient_matrix(
             marker: Some(dc.selected),
             adjacent: raster_neighbors(i, dc.levels.len()),
             separate_dc: false,
-            heading: tr!(recon_dc_output_at, i % side, i / side),
+            heading: t!("recon_dc_output_at", x = i % side, y = i / side).into_owned(),
             fields: vec![
                 MatrixField::metric(Hadamard, dc.hadamard[i].to_string()),
                 MatrixField::metric(DcOutput, dc.dequantized[i].to_string()),
             ],
-            note: tr!(
-                recon_block_dc,
-                dc.selected % side,
-                dc.selected / side,
-                dc.dequantized[dc.selected]
-            ),
+            note: t!(
+                "recon_block_dc",
+                x = dc.selected % side,
+                y = dc.selected / side,
+                value = dc.dequantized[dc.selected]
+            )
+            .into_owned(),
         });
     }
     let t = transform?;
@@ -384,7 +388,7 @@ fn coefficient_matrix(
     if let Some(dc) = block.dc.as_ref().filter(|_| i == 0) {
         let n = dc.levels.len().isqrt();
         fields.push(MatrixField::context(
-            tr!(recon_dc_group),
+            t!("recon_dc_group"),
             format!("({}, {})", dc.selected % n, dc.selected / n),
         ));
         fields.push(MatrixField::metric(
@@ -395,12 +399,12 @@ fn coefficient_matrix(
         let scan = t.scan_to_raster.iter().position(|&p| usize::from(p) == i)?;
         if t.scan == Scan::Interleaved {
             fields.push(MatrixField::context(
-                tr!(recon_list_index),
+                t!("recon_list_index"),
                 format!("{} / {}", scan / 16, scan % 16),
             ));
         } else {
             fields.push(MatrixField::context(
-                tr!(recon_scan_index),
+                t!("recon_scan_index"),
                 scan.to_string(),
             ));
         }
@@ -410,15 +414,22 @@ fn coefficient_matrix(
         fields.push(MatrixField::metric(Dequant, dq[i].to_string()));
     }
     let scan = match t.scan {
-        Scan::Zigzag => tr!(recon_zigzag),
-        Scan::Interleaved => tr!(recon_four_lists),
-        Scan::Diagonal => tr!(recon_diagonal),
-        Scan::Horizontal => tr!(recon_horizontal),
-        Scan::Vertical => tr!(recon_vertical),
+        Scan::Zigzag => t!("recon_zigzag"),
+        Scan::Interleaved => t!("recon_four_lists"),
+        Scan::Diagonal => t!("recon_diagonal"),
+        Scan::Horizontal => t!("recon_horizontal"),
+        Scan::Vertical => t!("recon_vertical"),
     };
     let nz = t.levels.iter().filter(|&&v| v != 0).count();
     let domain = if block.dc.is_some() { " AC" } else { "" };
-    let note = tr!(recon_nonzero, scan, domain, nz, t.scan_to_raster.len());
+    let note = t!(
+        "recon_nonzero",
+        component = scan,
+        kind = domain,
+        nonzero = nz,
+        total = t.scan_to_raster.len()
+    )
+    .into_owned();
     Some(BlockMatrix {
         stage,
         choices,
@@ -432,7 +443,7 @@ fn coefficient_matrix(
         } else {
             t.levels.clone()
         },
-        heading: tr!(recon_coefficient, i % side, i / side),
+        heading: t!("recon_coefficient", x = i % side, y = i / side).into_owned(),
         fields,
         note,
     })
@@ -488,7 +499,7 @@ mod tests {
         let at = |s| project_reconstruction(&data, (15, 5), s).unwrap();
         let initial = ReconstructionSelection::default().component(Component::Cb);
         let report = at(initial);
-        assert_eq!(report.samples.heading, "采样 (7, 2)");
+        assert_eq!(report.samples.heading, "Sample (7, 2)");
         assert_eq!(report.samples.marker, Some(11));
         assert_eq!(report.samples.selected, 11);
         let coeff = report.coefficients.unwrap();
@@ -507,7 +518,7 @@ mod tests {
         assert_eq!(coeff.selected, 4);
         assert_eq!(
             coeff.fields[0],
-            MatrixField::context("扫描序号", "1".to_owned())
+            MatrixField::context("Scan index".into(), "1".to_owned())
         );
         assert_eq!(coeff.fields.last().unwrap().stage, Some(coeff.stage));
         assert_eq!(coeff.values[0], -768);
@@ -541,7 +552,7 @@ mod tests {
         }
         assert!(matches!(
             project_reconstruction(&data, (15, 5), moved.component(Component::Cr)),
-            Err("Missing Cr")
+            Err(reason) if reason == "Missing Cr"
         ));
         assert!(project_reconstruction(&data, (7, 5), initial).is_err());
     }
@@ -584,7 +595,7 @@ mod tests {
         block.residual[0] = -130;
         block.pre_filter[0] = 0;
         let report = project_reconstruction(&data, (8, 0), selection).unwrap();
-        assert_eq!(report.samples.note, "求和为 -2，限幅后为 0");
+        assert_eq!(report.samples.note, "Sum -2, clipped to 0");
         assert_eq!(report.samples.values[0], -130);
         let block = data.planes[1].as_mut().unwrap();
         block.source = ResidualSource::Pcm;

@@ -2,6 +2,7 @@
 //! the foreground request may publish a retry, paired with its own error.
 //! Every active job protects its inputs even before a tab exists.
 use super::*;
+use rust_i18n::t;
 
 impl WorkspaceEngine {
     pub(super) fn clear_status(&mut self) {
@@ -75,7 +76,10 @@ impl WorkspaceEngine {
         }
         if self.latest_open == Some(id) {
             self.latest_open = None;
-            self.set_status(Notice::new(Language::index_cancelled), false);
+            self.set_status(
+                Notice::new(|locale| t!("index_cancelled", locale = locale)),
+                false,
+            );
             // A partial tab offers its own Reopen file action.
             if preview.is_none() {
                 self.retry_paths = paths;

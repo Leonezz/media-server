@@ -1,5 +1,5 @@
 use super::*;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 /// An expanded record is cached by identity. Resolve its selection and
 /// semantic color when it becomes visible, including after a theme change.
@@ -261,19 +261,20 @@ impl ListRows {
             let packet = tab.session.packets.get(i)?;
             let overlap = record.packet_overlap(packet)?;
             let partial = if overlap.len() < packet.byte_range.len() {
-                tr!(records_split)
+                t!("records_split")
             } else {
-                ""
+                "".into()
             };
             return Some(ListDisplayRow::Linked {
                 target: RecordLink::Packet(packet.id),
-                label: tr!(
-                    records_chunk,
-                    partial,
-                    packet.index,
-                    packet.protocol,
-                    overlap.start
-                ),
+                label: t!(
+                    "records_chunk",
+                    suffix = partial,
+                    record = packet.index,
+                    summary = packet.protocol,
+                    offset = overlap.start
+                )
+                .into_owned(),
                 byte_len: overlap.len(),
                 is_last: i + 1 == self.transport_packets.end,
             });

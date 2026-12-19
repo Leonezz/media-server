@@ -1,6 +1,6 @@
 mod clock;
 mod media;
-use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension, tr};
+use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension};
 use analyzer_app::{TimelineItem, TimelineItemCategory};
 use gpui::{
     Anchor, Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
@@ -13,6 +13,7 @@ use gpui_kit::component::{
     popover::Popover,
     separator::Separator,
 };
+use rust_i18n::t;
 
 use crate::{
     components::slots::LaneSlot,
@@ -34,7 +35,7 @@ fn hover_text(
         .frame_id
         .and_then(|id| analyzer_app::TimingPoint::new(session, id));
     let mut time = if let Some(arrival) = item.packet_arrival(session) {
-        tr!(timeline_arrival, format_micros(arrival))
+        t!("timeline_arrival", time = format_micros(arrival)).into_owned()
     } else if let Some(t) = timing.as_ref()
         && let Some(pts) = t.pts
     {
@@ -46,7 +47,7 @@ fn hover_text(
             None => format!("PTS {}", format_micros(pts)),
         }
     } else {
-        tr!(stage_no_timestamp).to_string()
+        t!("stage_no_timestamp").into_owned()
     };
     if curve != TimelineCurveOverlay::None {
         let label = match curve {
@@ -88,9 +89,9 @@ fn timeline_navigation(
     };
     let viewport = services.viewport.clone();
     let reset_hint = if cfg!(target_os = "macos") {
-        tr!(timeline_reset_mac)
+        t!("timeline_reset_mac")
     } else {
-        tr!(timeline_reset)
+        t!("timeline_reset")
     };
 
     div()
@@ -105,7 +106,7 @@ fn timeline_navigation(
                 .child(zoom_button(
                     Button::new("tl-zoom-out")
                         .icon(IconName::Minus)
-                        .tooltip(tr!(timeline_zoom_out)),
+                        .tooltip(t!("timeline_zoom_out")),
                     ((zoom * 4.).ceil() - 1.) / 4.,
                 ))
                 .child(zoom_button(
@@ -117,7 +118,7 @@ fn timeline_navigation(
                 .child(zoom_button(
                     Button::new("tl-zoom-in")
                         .icon(IconName::Plus)
-                        .tooltip(tr!(timeline_zoom_in)),
+                        .tooltip(t!("timeline_zoom_in")),
                     ((zoom * 4.).floor() + 1.) / 4.,
                 )),
         )
@@ -126,12 +127,12 @@ fn timeline_navigation(
                 .xsmall()
                 .outline()
                 .icon(IconName::LocateFixed)
-                .when(width >= 900., |btn| btn.label(tr!(locate_go)))
+                .when(width >= 900., |btn| btn.label(t!("locate_go")))
                 .disabled(selection.is_none())
                 .tooltip(if selection.is_some() {
-                    tr!(timeline_center)
+                    t!("timeline_center")
                 } else {
-                    tr!(timeline_outside)
+                    t!("timeline_outside")
                 })
                 .on_click(move |_, _, cx| {
                     if let Some(span) = selection {
@@ -156,16 +157,16 @@ fn effective_dimension(tab: &analyzer_app::SessionState) -> TimelineDimension {
 fn granularity(services: &AppServices, tab: &analyzer_app::SessionState) -> gpui::Div {
     let mut options = vec![];
     if !tab.timeline_model.presentation.is_empty() {
-        options.push((tr!(locate_time), TimelineDimension::Time));
+        options.push((t!("locate_time"), TimelineDimension::Time));
     }
-    options.push((tr!(records_frame_type), TimelineDimension::Frames));
+    options.push((t!("records_frame_type"), TimelineDimension::Frames));
     if !tab.session.packets.is_empty() {
-        options.push((tr!(present_packet), TimelineDimension::Packets));
+        options.push((t!("present_packet"), TimelineDimension::Packets));
     }
     let svc = services.clone();
     crate::components::segmented(
         "timeline-scope",
-        tr!(workbench_timeline),
+        t!("workbench_timeline"),
         effective_dimension(tab),
         &options,
         move |dim, window, cx| {
@@ -300,10 +301,10 @@ impl Render for Timeline {
                 let (total, unit) = match dimension {
                     TimelineDimension::Time | TimelineDimension::Frames => (
                         tab.timeline_model.frame_items.len(),
-                        tr!(records_frame_type),
+                        t!("records_frame_type"),
                     ),
                     TimelineDimension::Packets => {
-                        (tab.timeline_model.packet_items.len(), tr!(present_packet))
+                        (tab.timeline_model.packet_items.len(), t!("present_packet"))
                     }
                 };
                 let count = if layout.rows.len() == total {
@@ -320,9 +321,9 @@ impl Render for Timeline {
                 format!(
                     "{count} {unit} · {} {} · {}",
                     if tab.session.format == analyzer_core::InputFormat::Mp4 {
-                        tr!(overview_duration)
+                        t!("overview_duration")
                     } else {
-                        tr!(overview_dts_span)
+                        t!("overview_dts_span")
                     },
                     crate::components::duration(tab.session.summary.duration_ms),
                     crate::components::bytes(tab.session.summary.total_bytes)
@@ -337,15 +338,15 @@ impl Render for Timeline {
             if dimension == TimelineDimension::Frames {
                 format!("{readout} · {}", self.waveforms.hint(id))
             } else {
-                tr!(timeline_packet_bytes, readout)
+                t!("timeline_packet_bytes", position = readout).into_owned()
             }
         } else {
             readout
         };
         let readout = if let Some((a, b)) = draft {
-            tr!(timeline_range, a, b, b - a + 1)
+            t!("timeline_range", first = a, last = b, count = b - a + 1).into_owned()
         } else if hover_idx.is_some() && width >= 1060. {
-            tr!(timeline_select, readout)
+            t!("timeline_select", position = readout).into_owned()
         } else {
             readout
         };
@@ -381,18 +382,18 @@ impl Render for Timeline {
             + usize::from(type_filter.config)
             + usize::from(type_filter.signaling);
         let curve_short = match curve {
-            TimelineCurveOverlay::None => "",
-            TimelineCurveOverlay::BitrateKbps => tr!(timeline_bitrate),
-            TimelineCurveOverlay::DeltaPtsMs => "ΔPTS",
-            TimelineCurveOverlay::CtsMs => "CTS",
+            TimelineCurveOverlay::None => "".into(),
+            TimelineCurveOverlay::BitrateKbps => t!("timeline_bitrate"),
+            TimelineCurveOverlay::DeltaPtsMs => "ΔPTS".into(),
+            TimelineCurveOverlay::CtsMs => "CTS".into(),
         };
         let view_customized = enabled_cats < 4 || curve != TimelineCurveOverlay::None;
         let view_label = if enabled_cats < 4 {
-            tr!(timeline_visible, enabled_cats)
+            t!("timeline_visible", count = enabled_cats).into_owned()
         } else if curve != TimelineCurveOverlay::None {
-            tr!(timeline_overlay, curve_short)
+            t!("timeline_overlay", overlay = curve_short).into_owned()
         } else {
-            tr!(workbench_show).to_owned()
+            t!("workbench_show").into_owned()
         };
 
         let svc_view_pop = self.services.clone();
@@ -438,7 +439,7 @@ impl Render for Timeline {
                                     div()
                                         .text_color(colors::text_secondary())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(tr!(workbench_timeline)),
+                                        .child(t!("workbench_timeline")),
                                 )
                             })
                             .child(granularity(&self.services, tab))
@@ -451,7 +452,7 @@ impl Render for Timeline {
                                             .when(!compact, |btn| btn.label(view_label))
                                             .dropdown_caret(true)
                                             .xsmall()
-                                            .tooltip(tr!(timeline_options));
+                                            .tooltip(t!("timeline_options"));
                                         if view_customized {
                                             btn.primary()
                                         } else {
@@ -466,25 +467,25 @@ impl Render for Timeline {
                                         let cats = [
                                             (
                                                 "tl-chk-video",
-                                                tr!(action_video),
+                                                t!("action_video"),
                                                 TimelineItemCategory::Video,
                                                 cur_filter.video,
                                             ),
                                             (
                                                 "tl-chk-audio",
-                                                tr!(action_audio),
+                                                t!("action_audio"),
                                                 TimelineItemCategory::Audio,
                                                 cur_filter.audio,
                                             ),
                                             (
                                                 "tl-chk-config",
-                                                tr!(map_config),
+                                                t!("map_config"),
                                                 TimelineItemCategory::Config,
                                                 cur_filter.config,
                                             ),
                                             (
                                                 "tl-chk-sig",
-                                                tr!(present_signaling),
+                                                t!("present_signaling"),
                                                 TimelineItemCategory::Signaling,
                                                 cur_filter.signaling,
                                             ),
@@ -492,16 +493,20 @@ impl Render for Timeline {
                                         let curves = [
                                             (
                                                 "tl-c-off",
-                                                tr!(open_close),
+                                                t!("open_close"),
                                                 TimelineCurveOverlay::None,
                                             ),
                                             (
                                                 "tl-c-br",
-                                                tr!(timeline_bitrate),
+                                                t!("timeline_bitrate"),
                                                 TimelineCurveOverlay::BitrateKbps,
                                             ),
-                                            ("tl-c-dpts", "ΔPTS", TimelineCurveOverlay::DeltaPtsMs),
-                                            ("tl-c-cts", "CTS", TimelineCurveOverlay::CtsMs),
+                                            (
+                                                "tl-c-dpts",
+                                                "ΔPTS".into(),
+                                                TimelineCurveOverlay::DeltaPtsMs,
+                                            ),
+                                            ("tl-c-cts", "CTS".into(), TimelineCurveOverlay::CtsMs),
                                         ];
 
                                         div()
@@ -514,14 +519,14 @@ impl Render for Timeline {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_muted())
-                                                    .child(tr!(filter_bar_show_track)),
+                                                    .child(t!("filter_bar_show_track")),
                                             )
                                             .child(div().flex().flex_col().gap_1().children(
                                                 cats.into_iter().map(|(id, lbl, cat, checked)| {
                                                     let svc = svc_view_pop.clone();
                                                     Checkbox::new(id)
                                                         .xsmall()
-                                                        .label(lbl)
+                                                        .label(gpui::SharedString::from(lbl))
                                                         .checked(checked)
                                                         .on_click(move |_checked, w, cx| {
                                                             svc.dispatch(
@@ -539,7 +544,7 @@ impl Render for Timeline {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_muted())
-                                                    .child(tr!(timeline_curve)),
+                                                    .child(t!("timeline_curve")),
                                             )
                                             .child(
                                                 ButtonGroup::new("tl-curve-group")
@@ -580,8 +585,10 @@ impl Render for Timeline {
                                 .outline()
                                 .icon(IconName::X)
                                 .when(!compact, |bttn| bttn.label(format!("#{a}–#{b}")))
-                                .accessibility_label(tr!(timeline_clear_range, a, b))
-                                .tooltip(tr!(timeline_clear))
+                                .accessibility_label(
+                                    t!("timeline_clear_range", first = a, last = b).into_owned(),
+                                )
+                                .tooltip(t!("timeline_clear"))
                                 .on_click(move |_, w, cx| {
                                     svc.dispatch(AppCommand::ClearRange, Some(w), cx)
                                 }),

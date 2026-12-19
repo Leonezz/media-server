@@ -4,10 +4,11 @@ use crate::{
     components::heading,
     widgets::inspector::{group, note, value},
 };
-use analyzer_app::{AnalysisView, ReferenceSlot, tr};
+use analyzer_app::{AnalysisView, ReferenceSlot};
 use analyzer_core::FrameId;
 use analyzer_decode::{BlockDetails, VideoBlock};
 use gpui::Div;
+use rust_i18n::t;
 
 pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div {
     let store = services.engine.read(cx);
@@ -15,7 +16,7 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
     let Some(frame) = state.and_then(DecodeState::frame) else {
         let reason = match state {
             Some(DecodeState::Undecodable { missing_prereq, .. }) => missing_prereq.to_string(),
-            _ => tr!(pixel_decoding).to_owned(),
+            _ => t!("pixel_decoding").into_owned(),
         };
         return group().child(note(reason));
     };
@@ -29,9 +30,9 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                 .items_center()
                 .justify_between()
                 .child(heading(if locked {
-                    tr!(pixel_pinned)
+                    t!("pixel_pinned")
                 } else {
-                    tr!(pixel_probe)
+                    t!("pixel_probe")
                 }))
                 .when(interactive, |row| {
                     let svc = services.clone();
@@ -39,21 +40,23 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                         Button::new("edit-coordinates")
                             .xsmall()
                             .outline()
-                            .label(tr!(trace_coordinates))
-                            .tooltip(tr!(pixel_pin))
+                            .label(t!("trace_coordinates"))
+                            .tooltip(t!("pixel_pin"))
                             .on_click(move |_, w, cx| super::coordinates::open(svc.clone(), w, cx)),
                     )
                 }),
         )
         .child(value(
-            tr!(stage_resolution),
+            t!("stage_resolution"),
             format!("{} × {}", frame.width, frame.height),
         ));
     if frame.source_bit_depth != 8 {
-        probe = probe.child(note(tr!(pixel_depth, frame.source_bit_depth)));
+        probe = probe.child(note(
+            t!("pixel_depth", depth = frame.source_bit_depth).into_owned(),
+        ));
     }
     if matches!(state, Some(DecodeState::CorruptedBestEffort { .. })) {
-        probe = probe.child(note(tr!(pixel_damaged)));
+        probe = probe.child(note(t!("pixel_damaged")));
     }
     let mut content = div().w_full().flex_none().flex().flex_col();
     let sampled = video.probe().and_then(|(x, y)| frame.probe_pixel(x, y));
@@ -86,7 +89,7 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                         .flex_1(),
                     ),
             )
-            .child(note(tr!(pixel_rgb)));
+            .child(note(t!("pixel_rgb")));
         content = content.child(probe);
         if let Some(block) = frame.blocks.as_ref().and_then(|m| m.at(pixel.x, pixel.y)) {
             content = content.child(block_details(
@@ -99,21 +102,21 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
         }
     } else {
         content = content.child(probe.child(note(if interactive {
-            tr!(pixel_help)
+            t!("pixel_help")
         } else {
-            tr!(pixel_current)
+            t!("pixel_current")
         })));
     }
     if frame.blocks.is_none() {
         content = content.child(
             group()
-                .child(heading(tr!(pixel_blocks_unavailable)))
+                .child(heading(t!("pixel_blocks_unavailable")))
                 .child(note(
                     frame
                         .block_error
                         .as_ref()
                         .map(ToString::to_string)
-                        .unwrap_or_else(|| tr!(pixel_no_blocks).to_owned()),
+                        .unwrap_or_else(|| t!("pixel_no_blocks").into_owned()),
                 )),
         );
     }
@@ -133,18 +136,18 @@ fn block_details(
         .picture_references(id)
         .and_then(|p| p.slices.get(b.slice_index));
     let title = match b.details {
-        BlockDetails::Avc { .. } => tr!(pixel_macroblock, b.address),
+        BlockDetails::Avc { .. } => t!("pixel_macroblock", address = b.address).into_owned(),
         BlockDetails::Hevc { .. } => format!("CTU #{}", b.address),
     };
     let mut section = group()
         .child(heading(title))
-        .child(value(tr!(pixel_prediction), format!("{:?}", b.mode)))
+        .child(value(t!("pixel_prediction"), format!("{:?}", b.mode)))
         .child(value(
-            tr!(pixel_unit),
+            t!("pixel_unit"),
             format!("{} × {}", b.unit_size, b.unit_size),
         ))
         .child(value(
-            tr!(pixel_qp),
+            t!("pixel_qp"),
             format!("{} / {}", b.qp_y, b.slice_qp_y),
         ));
     for (list, mv) in b.motion.into_iter().enumerate() {
@@ -169,12 +172,12 @@ fn block_details(
                 Button::new(("inspect-slot", list))
                     .small()
                     .ghost()
-                    .label(tr!(pixel_compare, target.0))
+                    .label(t!("pixel_compare", frame = target.0).into_owned())
                     .disabled(!can_act)
                     .tooltip(if can_act {
-                        tr!(pixel_motion)
+                        t!("pixel_motion")
                     } else {
-                        tr!(pixel_select)
+                        t!("pixel_select")
                     })
                     .on_click(move |_, _, cx| {
                         engine.update(cx, |store, cx| store.compare_reference(slot, cx))
@@ -186,16 +189,16 @@ fn block_details(
             {
                 section = section
                     .child(value(
-                        tr!(pixel_cell, list),
+                        t!("pixel_cell", list = list).into_owned(),
                         format!("{} / {}", usage.used_cells, usage.total_cells),
                     ))
                     .child(value(
-                        tr!(pixel_luma, list),
+                        t!("pixel_luma", list = list).into_owned(),
                         format!("{} / {}", usage.used, usage.total),
                     ));
             }
         } else {
-            section = section.child(note(tr!(pixel_no_source)));
+            section = section.child(note(t!("pixel_no_source")));
         }
     }
     if can_act && let Some(point) = services.viewport.read(cx).video.locked {
@@ -204,8 +207,8 @@ fn block_details(
             crate::components::action("probe-trace-inspector")
                 .w_full()
                 .outline()
-                .label(tr!(pixel_trace))
-                .tooltip(tr!(pixel_trace_hint))
+                .label(t!("pixel_trace"))
+                .tooltip(t!("pixel_trace_hint"))
                 .disabled(store.prediction_busy())
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| store.start_prediction(point, cx))
@@ -220,7 +223,7 @@ fn block_details(
             Button::new("inspect-block-slice")
                 .xsmall()
                 .outline()
-                .label(tr!(video_slice, b.slice_index + 1))
+                .label(t!("video_slice", slice = b.slice_index + 1).into_owned())
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         AppCommand::OpenInView {

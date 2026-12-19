@@ -1,12 +1,12 @@
 //! A virtual tree owns no nodes here. It mounts one item per visible row.
 //! Disclosure and selection are separate targets with separate semantics.
-use analyzer_app::tr;
 use gpui::{
     Div, ElementId, InteractiveElement as _, ParentElement as _, Pixels, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, assets::IconName, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{Icon, Sizable as _, tooltip::Tooltip};
+use rust_i18n::t;
 
 use crate::design::{colors, metrics};
 
@@ -105,9 +105,9 @@ pub fn disclosure(id: impl Into<ElementId>, expanded: bool) -> Stateful<Div> {
         .role(gpui::Role::Button)
         .aria_expanded(expanded)
         .aria_label(if expanded {
-            tr!(outline_collapse)
+            t!("outline_collapse")
         } else {
-            tr!(outline_expand)
+            t!("outline_expand")
         })
         .flex_none()
         .size(metrics().icon + px(2.))

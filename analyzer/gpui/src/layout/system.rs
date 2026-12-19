@@ -2,13 +2,13 @@
 //! details dialog observe new readings, never the media views or their stores.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use analyzer_app::tr;
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{Disableable as _, WindowExt as _};
+use rust_i18n::t;
 use yams_diagnostics::{Diagnostic, log_failure};
 
 #[cfg(feature = "diagnostics")]
@@ -172,7 +172,7 @@ impl SystemStatus {
         });
         window.open_dialog(cx, move |dialog, window, _| {
             dialog
-                .title(tr!(system_about))
+                .title(t!("system_about"))
                 .w((window.viewport_size().width - px(32.))
                     .min(px(458.) * design::current().text_size.factor()))
                 .child(details.clone())
@@ -215,11 +215,12 @@ impl Render for SystemStatus {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let [cpu, gpu, ram] = self.readings();
         let badge = match self.update {
-            UpdateState::Available(_) => Some(tr!(system_available)),
-            UpdateState::Installing(_) => Some(tr!(system_installing)),
-            UpdateState::Installed { .. } => Some(tr!(system_installed)),
+            UpdateState::Available(_) => Some(t!("system_available")),
+            UpdateState::Installing(_) => Some(t!("system_installing")),
+            UpdateState::Installed { .. } => Some(t!("system_installed")),
             _ => None,
         };
+        let badge = badge.as_deref();
         let icon = if badge.is_some() {
             IconName::Download
         } else {
@@ -230,20 +231,21 @@ impl Render for SystemStatus {
             .global::<Recorder>()
             .remaining()
             .map(|seconds| match seconds {
-                0 => tr!(system_saving).to_owned(),
-                n => tr!(system_recording, n),
+                0 => t!("system_saving").into_owned(),
+                n => t!("system_recording", seconds = n).into_owned(),
             });
         #[cfg(feature = "diagnostics")]
         let icon = recording.as_ref().map_or(icon, |_| IconName::Activity);
         #[cfg(feature = "diagnostics")]
         let badge = recording.as_deref().or(badge);
-        let label = tr!(
-            system_summary,
-            cpu,
-            gpu,
-            ram,
-            badge.unwrap_or(update::VERSION)
-        );
+        let label = t!(
+            "system_summary",
+            cpu = cpu,
+            gpu = gpu,
+            memory = ram,
+            version = badge.unwrap_or(update::VERSION)
+        )
+        .into_owned();
         let expanded = Self::expanded(window);
         tool("system-status")
             .flex_none()
@@ -264,7 +266,7 @@ impl Render for SystemStatus {
                         .text_color(colors::text_secondary())
                         .child(format!("CPU {cpu}"))
                         .child(format!("GPU {gpu}"))
-                        .child(tr!(system_memory, ram))
+                        .child(t!("system_memory", memory = ram).into_owned())
                         .child(
                             div().text_color(colors::accent()).child(
                                 badge
@@ -295,53 +297,55 @@ impl Render for Details {
             .map(|n| n.to_string())
             .unwrap_or_else(unavailable);
         let rows = [
-            ("CPU", cpu),
+            ("CPU".into(), cpu),
             (
-                tr!(system_gpu),
+                t!("system_gpu"),
                 status
                     .usage
                     .gpu_percent
                     .map(|pct| format!("{pct:.1}%"))
                     .unwrap_or_else(unavailable),
             ),
-            (tr!(system_gpu_memory), memory(status.usage.gpu_bytes)),
-            (tr!(system_rss), ram),
-            (tr!(system_peak), memory(status.usage.peak)),
-            (tr!(system_threads), threads),
+            (t!("system_gpu_memory"), memory(status.usage.gpu_bytes)),
+            (t!("system_rss"), ram),
+            (t!("system_peak"), memory(status.usage.peak)),
+            (t!("system_threads"), threads),
         ];
         let (message, button) = match &status.update {
-            UpdateState::Idle => (tr!(system_manual).to_string(), tr!(action_check_update)),
-            UpdateState::Checking => (tr!(system_checking).into(), tr!(system_check_progress)),
-            UpdateState::Current => (tr!(system_latest).into(), tr!(system_recheck)),
+            UpdateState::Idle => (t!("system_manual").into_owned(), t!("action_check_update")),
+            UpdateState::Checking => (t!("system_checking").into(), t!("system_check_progress")),
+            UpdateState::Current => (t!("system_latest").into(), t!("system_recheck")),
             UpdateState::Available(release) if release.installable => (
-                tr!(system_download_hint, release.version),
-                tr!(system_install),
+                t!("system_download_hint", version = release.version).into_owned(),
+                t!("system_install"),
             ),
             UpdateState::Available(release) => (
-                tr!(system_manual_hint, release.version),
-                tr!(system_download),
+                t!("system_manual_hint", version = release.version).into_owned(),
+                t!("system_download"),
             ),
             UpdateState::Installing(progress) => {
                 let (received, total) = progress.bytes();
                 let message = if received == 0 {
-                    tr!(system_verify).into()
+                    t!("system_verify").into()
                 } else if total == 0 {
-                    tr!(system_downloaded, memory(Some(received)))
+                    t!("system_downloaded", size = memory(Some(received))).into_owned()
                 } else if received < total {
-                    tr!(
-                        system_downloading,
-                        memory(Some(received)),
-                        memory(Some(total))
+                    t!(
+                        "system_downloading",
+                        received = memory(Some(received)),
+                        total = memory(Some(total))
                     )
+                    .into_owned()
                 } else {
-                    tr!(system_install_hint).into()
+                    t!("system_install_hint").into()
                 };
-                (message, tr!(system_install_progress))
+                (message, t!("system_install_progress"))
             }
-            UpdateState::Installed { version, .. } => {
-                (tr!(system_restart_hint, version), tr!(system_restart))
-            }
-            UpdateState::Failed(error) => (error.user_message(), tr!(system_recheck)),
+            UpdateState::Installed { version, .. } => (
+                t!("system_restart_hint", version = version).into_owned(),
+                t!("system_restart"),
+            ),
+            UpdateState::Failed(error) => (error.user_message(), t!("system_recheck")),
         };
         let disabled = match status.update {
             UpdateState::Checking | UpdateState::Installing(_) => true,
@@ -350,9 +354,9 @@ impl Render for Details {
         };
         let (link, page) = match &status.update {
             UpdateState::Available(release) if release.installable => {
-                (tr!(system_notes), release.page())
+                (t!("system_notes"), release.page())
             }
-            _ => (tr!(system_releases), update::RELEASES.to_owned()),
+            _ => (t!("system_releases"), update::RELEASES.to_owned()),
         };
         let owner = self.owner.clone();
         let actions = div()
@@ -385,7 +389,9 @@ impl Render for Details {
             .gap_3()
             .text_size(metrics().font)
             .text_color(colors::text_secondary())
-            .child(heading(tr!(system_updates, update::VERSION)))
+            .child(heading(
+                t!("system_updates", version = update::VERSION).into_owned(),
+            ))
             .child(
                 readout("update-state", message.clone())
                     .flex_none()
@@ -398,14 +404,14 @@ impl Render for Details {
         #[cfg(feature = "diagnostics")]
         let body = body.child(profile_controls(window, &self.latency, cx));
         body.child(div().flex_none().w_full().h(px(1.)).bg(colors::border()))
-            .child(heading(tr!(system_process)))
+            .child(heading(t!("system_process")))
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .children(rows.into_iter().map(|(name, value)| {
-                        readout(name, format!("{name} {value}"))
+                    .children(rows.into_iter().enumerate().map(|(index, (name, value))| {
+                        readout(("system-stat", index), format!("{name} {value}"))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -419,7 +425,7 @@ impl Render for Details {
                     .flex_none()
                     .text_size(metrics().small)
                     .text_color(colors::text_muted())
-                    .child(tr!(system_resources)),
+                    .child(t!("system_resources")),
             )
     }
 }
@@ -441,7 +447,7 @@ fn window_latency(window: &Window) -> String {
     } else {
         millis(input.value_at_quantile(0.95))
     };
-    tr!(system_latency, draw, input)
+    t!("system_latency", draw = draw, input = input).into_owned()
 }
 
 #[cfg(feature = "diagnostics")]
@@ -455,31 +461,39 @@ fn profile_controls(
     let recorder = cx.global::<Recorder>();
     let remaining = recorder.remaining();
     let (message, label, failed) = match remaining {
-        Some(0) => (tr!(system_profile_save).into(), tr!(system_saving), false),
+        Some(0) => (t!("system_profile_save").into(), t!("system_saving"), false),
         Some(n) => (
-            tr!(system_profile_record, n),
-            tr!(system_profile_stop),
+            t!("system_profile_record", seconds = n).into_owned(),
+            t!("system_profile_stop"),
             false,
         ),
         None => {
             let (text, failed) = match &recorder.last {
                 Some(Ok(report)) => (
-                    tr!(system_profile_done, report.count, report.lost),
+                    t!(
+                        "system_profile_done",
+                        saved = report.count,
+                        dropped = report.lost
+                    )
+                    .into_owned(),
                     report.lost > 0,
                 ),
                 Some(Err(error)) => (
-                    format!("{} · {}", tr!(profile_failed), error.user_message()),
+                    format!("{} · {}", t!("profile_failed"), error.user_message()),
                     true,
                 ),
-                None => (tr!(system_profile_help, SECONDS), false),
+                None => (
+                    t!("system_profile_help", seconds = SECONDS).into_owned(),
+                    false,
+                ),
             };
-            (text, tr!(system_profile_start), failed)
+            (text, t!("system_profile_start"), failed)
         }
     };
     let overlay = match window.debug_frame_overlay_mode() {
-        DebugFrameOverlayMode::Hidden => tr!(system_overlay_off),
-        DebugFrameOverlayMode::Minimal => tr!(system_overlay_brief),
-        DebugFrameOverlayMode::Full => tr!(system_overlay_detail),
+        DebugFrameOverlayMode::Hidden => t!("system_overlay_off"),
+        DebugFrameOverlayMode::Minimal => t!("system_overlay_brief"),
+        DebugFrameOverlayMode::Full => t!("system_overlay_detail"),
     };
     let saved = recorder.last.as_ref().and_then(|r| r.as_ref().ok());
     div()
@@ -490,7 +504,7 @@ fn profile_controls(
         .border_t_1()
         .border_color(colors::border())
         .pt_3()
-        .child(heading(tr!(system_diagnostics)))
+        .child(heading(t!("system_diagnostics")))
         .child(readout("profile-latency", latency.to_owned()).child(latency.to_owned()))
         .child(
             readout("profile-state", message.clone())
@@ -517,14 +531,14 @@ fn profile_controls(
                 .child(
                     action("frame-overlay")
                         .label(overlay)
-                        .tooltip(tr!(system_overlay_hint))
+                        .tooltip(t!("system_overlay_hint"))
                         .on_click(|_, w, _| w.cycle_debug_frame_overlay_mode()),
                 )
                 .when_some(saved.filter(|_| remaining.is_none()), |el, report| {
                     let path = report.path.clone();
                     el.child(
                         action("show-profile")
-                            .label(tr!(system_reveal))
+                            .label(t!("system_reveal"))
                             .on_click(move |_, _, cx| cx.reveal_path(&path)),
                     )
                 }),
@@ -555,7 +569,7 @@ fn update_owner_reports_once_per_failure_and_only_displays_reviewed_fields() {
     let UpdateState::Failed(message) = UpdateState::failed("install", error) else {
         panic!("an update failure should remain retryable");
     };
-    assert_eq!(message.user_message(), tr!(update_file));
+    assert_eq!(message.user_message(), t!("update_file"));
     let observed = logs.contents();
     assert_eq!(observed.lines().count(), 1);
     for token in [

@@ -6,10 +6,11 @@ mod waveform;
 mod window;
 use controls::{AudioTools, view_selector};
 use gpui_kit::component::tooltip::Tooltip;
+use rust_i18n::t;
 use window::render_audio;
 pub(crate) mod context;
 
-use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind, tr};
+use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind};
 use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_decode::Spectrum;
 use gpui::{
@@ -128,7 +129,7 @@ impl StagePresenter for AudioStagePresenter {
                 crate::components::icon_button(
                     "aud-track-cfg",
                     IconName::FileCode,
-                    tr!(audio_config),
+                    t!("audio_config"),
                 )
                 .on_click(move |_ev, window, cx| {
                     svc_cfg.dispatch(

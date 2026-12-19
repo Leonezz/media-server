@@ -23,6 +23,7 @@ diagnostics = [
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 gpui-kit.workspace = true
+rust-i18n.workspace = true
 arc-swap = { workspace = true, optional = true }
 fxprof-processed-profile = { workspace = true, optional = true }
 image.workspace = true

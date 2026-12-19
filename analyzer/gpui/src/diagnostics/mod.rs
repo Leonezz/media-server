@@ -6,6 +6,7 @@ mod profile;
 mod tests;
 mod trace;
 
+use std::borrow::Cow;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -18,8 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use analyzer_app::tr;
 use gpui::{App, Global, profiler::journal::ForegroundJournalCollector};
+use rust_i18n::t;
 use tracing::{Metadata, Subscriber, subscriber::Interest};
 use tracing_subscriber::{Layer, filter::dynamic_filter_fn, registry::LookupSpan};
 
@@ -102,17 +103,17 @@ pub(crate) enum ProfileError {
 }
 
 impl ProfileError {
-    pub(crate) fn user_message(&self) -> &'static str {
+    pub(crate) fn user_message(&self) -> Cow<'static, str> {
         match self {
-            Self::InvalidSeconds(_) => tr!(profile_duration_parse),
-            Self::DurationRange => tr!(profile_duration_range),
-            Self::Spawn(_) => tr!(profile_spawn),
-            Self::Panicked => tr!(profile_panic),
-            Self::Directory(_) => tr!(profile_directory),
-            Self::Create(_) => tr!(profile_create),
-            Self::Encode(_) => tr!(profile_encode),
-            Self::Flush(_) => tr!(profile_flush),
-            Self::Publish(_) => tr!(profile_publish),
+            Self::InvalidSeconds(_) => t!("profile_duration_parse"),
+            Self::DurationRange => t!("profile_duration_range"),
+            Self::Spawn(_) => t!("profile_spawn"),
+            Self::Panicked => t!("profile_panic"),
+            Self::Directory(_) => t!("profile_directory"),
+            Self::Create(_) => t!("profile_create"),
+            Self::Encode(_) => t!("profile_encode"),
+            Self::Flush(_) => t!("profile_flush"),
+            Self::Publish(_) => t!("profile_publish"),
         }
     }
 

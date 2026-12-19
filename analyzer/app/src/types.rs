@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::{ReferenceSlot, TimelineItemCategory};
 use analyzer_core::{
     EntityAnchor, FrameId, InspectTarget, LayerRole, PacketId, SubUnitId, TrackKind,
 };
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use wire_codec::NodeId;
 
@@ -47,17 +49,17 @@ impl AnalysisView {
         Self::Audio,
     ];
 
-    pub fn label(self) -> &'static str {
-        self.label_in(crate::messages::Language::current())
+    pub fn label(self) -> Cow<'static, str> {
+        self.label_in(&rust_i18n::locale())
     }
 
-    pub fn label_in(self, language: crate::messages::Language) -> &'static str {
+    pub fn label_in(self, language: &str) -> Cow<'static, str> {
         match self {
-            Self::Overview => language.action_overview(),
-            Self::Timing => language.action_timing(),
-            Self::Bitstream => language.workspace_bitstream(),
-            Self::Video => language.action_video(),
-            Self::Audio => language.action_audio(),
+            Self::Overview => t!("action_overview", locale = language),
+            Self::Timing => t!("action_timing", locale = language),
+            Self::Bitstream => t!("workspace_bitstream", locale = language),
+            Self::Video => t!("action_video", locale = language),
+            Self::Audio => t!("action_audio", locale = language),
         }
     }
 
@@ -167,12 +169,12 @@ pub enum TimelineCurveOverlay {
 }
 
 impl TimelineCurveOverlay {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::None => crate::tr!(curve_off),
-            Self::BitrateKbps => crate::tr!(curve_rate),
-            Self::DeltaPtsMs => crate::tr!(curve_pts),
-            Self::CtsMs => crate::tr!(curve_cts),
+            Self::None => t!("curve_off"),
+            Self::BitrateKbps => t!("curve_rate"),
+            Self::DeltaPtsMs => t!("curve_pts"),
+            Self::CtsMs => t!("curve_cts"),
         }
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElement {
     let store = services.engine.read(cx);
@@ -89,15 +89,15 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                             .min_w_0()
                             .truncate()
                             .text_color(colors::text_muted())
-                            .child(tr!(probe_help)),
+                            .child(t!("probe_help")),
                     )
                 })
                 .when_some(trace_point, |el, point| {
                     el.child(
                         Button::new("trace-prediction")
                             .flex_none()
-                            .label(tr!(probe_trace))
-                            .tooltip(tr!(probe_trace_hint))
+                            .label(t!("probe_trace"))
+                            .tooltip(t!("probe_trace_hint"))
                             .xsmall()
                             .outline()
                             .disabled(store.prediction_busy())
@@ -110,8 +110,8 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                     el.child(
                         Button::new("probe-center")
                             .flex_none()
-                            .label(tr!(probe_center))
-                            .tooltip(tr!(probe_center_hint))
+                            .label(t!("probe_center"))
+                            .tooltip(t!("probe_center_hint"))
                             .xsmall()
                             .ghost()
                             .on_click(move |_ev, _w, cx| {
@@ -123,8 +123,8 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                     el.child(
                         Button::new("probe-unlock")
                             .flex_none()
-                            .label(tr!(probe_unlock))
-                            .tooltip(tr!(probe_unlock_hint))
+                            .label(t!("probe_unlock"))
+                            .tooltip(t!("probe_unlock_hint"))
                             .xsmall()
                             .warning()
                             .on_click(move |_ev, _w, cx| {

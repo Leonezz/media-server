@@ -10,13 +10,13 @@ mod workbench;
 
 pub use opening::AnalyzerWindow;
 
-use analyzer_app::{messages::Language, tr};
 use gpui::{App, Div, ParentElement as _, Styled as _, div, prelude::FluentBuilder};
+use rust_i18n::t;
 
 use crate::{
     components::segmented,
     design::colors,
-    platform::language::{LanguageSettings, Preference},
+    platform::language::{Language, LanguageSettings, Preference},
 };
 
 /// Keep both language names readable even if the current locale is unfamiliar.
@@ -24,15 +24,15 @@ fn language_picker(cx: &App) -> Div {
     let settings = cx.global::<LanguageSettings>();
     let control = segmented(
         "analyzer-language",
-        tr!(language_label),
+        t!("language_label"),
         settings.preference,
         &[
-            (tr!(language_system), Preference::System),
+            (t!("language_system"), Preference::System),
             (
-                tr!(language_zh),
+                t!("language_zh"),
                 Preference::Fixed(Language::SimplifiedChinese),
             ),
-            (tr!(language_en), Preference::Fixed(Language::English)),
+            (t!("language_en"), Preference::Fixed(Language::English)),
         ],
         |choice, _, cx| LanguageSettings::change(choice, cx),
     );
@@ -46,7 +46,7 @@ fn language_picker(cx: &App) -> Div {
                 div()
                     .text_xs()
                     .text_color(colors::warning())
-                    .child(tr!(language_temporary)),
+                    .child(t!("language_temporary")),
             )
         })
 }

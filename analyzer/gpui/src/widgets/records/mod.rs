@@ -5,10 +5,12 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
+use std::{cell::Cell, rc::Rc};
+
 use columns::*;
 use rows::*;
 
-use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, SessionState, TransportView, tr};
+use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, SessionState, TransportView};
 use analyzer_core::{
     AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, InputFormat, MediaFrame, PacketId,
     SessionOrigin, SignalingId, SubUnit, SubUnitId, SubUnitKind, TransportId,
@@ -24,7 +26,7 @@ use gpui_kit::component::{
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
-use std::{cell::Cell, rc::Rc};
+use rust_i18n::t;
 
 use crate::{
     components::slots::{RowScroll, RowSlot},
@@ -177,27 +179,27 @@ impl Render for RecordList {
         let options = [
             (
                 ListViewTab::MediaFrames,
-                tr!(records_frame_type),
+                t!("records_frame_type"),
                 frames_cnt,
             ),
-            (ListViewTab::Packets, tr!(interleave_packets), packets_cnt),
-            (ListViewTab::Transport, tr!(layer_transport), transport_cnt),
+            (ListViewTab::Packets, t!("interleave_packets"), packets_cnt),
+            (ListViewTab::Transport, t!("layer_transport"), transport_cnt),
             (
                 ListViewTab::Signaling,
-                tr!(present_signaling),
+                t!("present_signaling"),
                 signaling_cnt,
             ),
         ];
-        let (_, title, count) = options[scroll_idx];
+        let (_, ref title, count) = options[scroll_idx];
         let transport = tab.transport_view == TransportView::Full;
         let picker = tool("record-kind")
             .icon(gpui::assets::IconName::List)
-            .label(title)
-            .accessibility_label(tr!(records_title, title, count))
+            .accessibility_label(t!("records_title", category = title, count = count))
+            .label(title.clone())
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.label(tr!(records_kind));
-                for (kind, label, total) in options {
+                let mut menu = menu.label(t!("records_kind"));
+                for (kind, label, total) in options.iter().cloned() {
                     if kind == ListViewTab::Transport && !transport {
                         continue;
                     }
@@ -229,16 +231,16 @@ impl Render for RecordList {
                     div()
                         .text_size(crate::design::metrics().small)
                         .text_color(colors::text_muted())
-                        .child(tr!(filter_bar_count, count)),
+                        .child(t!("filter_bar_count", count = count).into_owned()),
                 ),
             )
             .when(visible_len == 0, |el| {
                 let hint = match active_tab {
                     ListViewTab::Transport => {
-                        tr!(records_no_transport)
+                        t!("records_no_transport")
                     }
-                    ListViewTab::Signaling => tr!(records_no_signal),
-                    _ => tr!(records_none),
+                    ListViewTab::Signaling => t!("records_no_signal"),
+                    _ => t!("records_none"),
                 };
                 el.child(
                     div()

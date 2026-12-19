@@ -1,10 +1,13 @@
 //! Measurements for the selected access unit. A time-frequency column
 //! summarizes multiple windows. Its peak is deliberately kept separate
 //! from the single-frame spectrum.
-use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind, tr};
+use std::borrow::Cow;
+
+use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind};
 use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_decode::{AudioAnalysis, AudioContext, Spectrum};
 use gpui::{App, Div, ParentElement, Styled, div, prelude::FluentBuilder as _, px, relative};
+use rust_i18n::t;
 
 use super::{
     context::probe_description,
@@ -47,51 +50,58 @@ fn meter(peak: f32) -> Div {
 
 fn levels(analysis: &AudioAnalysis) -> Div {
     let n = analysis.channels.len();
-    let mut section = group().child(heading(tr!(audio_levels)));
-    let row = |label: &'static str, values: Vec<String>, include_channel: bool| {
-        let caption = values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                if !include_channel {
-                    v.clone()
-                } else {
-                    format!("{} {v}", channel_name(n, i))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        readout(label, format!("{label} · {caption}"))
-            .flex()
-            .items_center()
-            .w_full()
-            .gap_1()
-            .text_size(metrics().small)
-            .child(
-                div()
-                    .w(relative(0.34))
-                    .text_color(colors::text_secondary())
-                    .child(label),
-            )
-            .children(values.into_iter().map(|v| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_right()
-                    .text_color(colors::text_primary())
-                    .child(v)
-            }))
-    };
+    let mut section = group().child(heading(t!("audio_levels")));
+    let row =
+        |id: &'static str, label: Cow<'static, str>, values: Vec<String>, include_channel: bool| {
+            let caption = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if !include_channel {
+                        v.clone()
+                    } else {
+                        format!("{} {v}", channel_name(n, i))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            readout(id, format!("{label} · {caption}"))
+                .flex()
+                .items_center()
+                .w_full()
+                .gap_1()
+                .text_size(metrics().small)
+                .child(
+                    div()
+                        .w(relative(0.34))
+                        .text_color(colors::text_secondary())
+                        .child(label),
+                )
+                .children(values.into_iter().map(|v| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_color(colors::text_primary())
+                        .child(v)
+                }))
+        };
     let values = |access: fn(&analyzer_decode::ChannelAnalysis) -> String| {
         analysis.channels.iter().map(access).collect::<Vec<_>>()
     };
     section = section
         .child(row(
-            tr!(audio_channel),
+            "level-channel",
+            t!("audio_channel"),
             (0..n).map(|i| channel_name(n, i)).collect(),
             false,
         ))
-        .child(row(tr!(audio_peak), values(|c| dbfs(c.peak)), true))
+        .child(row(
+            "level-peak",
+            t!("audio_peak"),
+            values(|c| dbfs(c.peak)),
+            true,
+        ))
         .child(
             div()
                 .w_full()
@@ -106,9 +116,15 @@ fn levels(analysis: &AudioAnalysis) -> Div {
                         .map(|ch| div().flex_1().child(meter(ch.peak))),
                 ),
         )
-        .child(row("RMS", values(|c| dbfs(c.rms)), true))
         .child(row(
-            tr!(audio_dominant),
+            "level-rms",
+            "RMS".into(),
+            values(|c| dbfs(c.rms)),
+            true,
+        ))
+        .child(row(
+            "level-dominant",
+            t!("audio_dominant"),
             values(|c| {
                 peak_frequency(&c.spectrum).map_or_else(|| "—".to_owned(), |hz| format!("{hz:.1}"))
             }),
@@ -119,9 +135,9 @@ fn levels(analysis: &AudioAnalysis) -> Div {
         .iter()
         .all(|ch| ch.peak == 0. && ch.rms == 0.)
     {
-        section = section.child(note(tr!(audio_silence)));
+        section = section.child(note(t!("audio_silence")));
     } else if analysis.channels.iter().any(|ch| ch.peak >= 1.) {
-        section = section.child(note(tr!(audio_clipped)).text_color(colors::warning()));
+        section = section.child(note(t!("audio_clipped")).text_color(colors::warning()));
     }
     section
 }
@@ -158,15 +174,15 @@ fn context_probe(
     let (title, label, mode, command) = if let Some(n) = bin {
         let target = closest_bin(data.frequency_hz(n)?, &analysis.channels.first()?.spectrum)?;
         (
-            tr!(audio_spectrogram_value),
-            tr!(audio_inspect_bin),
+            t!("audio_spectrogram_value"),
+            t!("audio_inspect_bin"),
             AudioPlot::Spectrum,
             AppCommand::SetSpectrumBin(Some(target)),
         )
     } else {
         (
-            tr!(audio_waveform_value),
-            tr!(audio_inspect_sample),
+            t!("audio_waveform_value"),
+            t!("audio_inspect_sample"),
             AudioPlot::Waveform,
             AppCommand::SetAudioSample(Some(local)),
         )
@@ -183,7 +199,7 @@ fn context_probe(
                     .child(text),
             )
             .when(bin.is_some(), |section| {
-                section.child(note(tr!(audio_bin_hint)))
+                section.child(note(t!("audio_bin_hint")))
             })
             .child(
                 action("open-frame-probe")
@@ -206,8 +222,8 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
             let sample = focus.sample.filter(|&n| n < analysis.samples_per_channel)?;
             let offset = sample as f64 * 1000. / f64::from(analysis.sample_rate);
             section = section
-                .child(heading(tr!(audio_sample_n, sample)))
-                .child(value(tr!(audio_offset), format!("+{offset:.6} ms")));
+                .child(heading(t!("audio_sample_n", sample = sample).into_owned()))
+                .child(value(t!("audio_offset"), format!("+{offset:.6} ms")));
             for (i, ch) in analysis.channels.iter().enumerate() {
                 let v = *ch.samples.get(sample)?;
                 section = section.child(value(
@@ -221,12 +237,12 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
             let fixed = focus.bin.filter(|&n| n < spectrum.magnitudes.len());
             let n = fixed.or_else(|| dominant(analysis))?;
             let mode = if fixed.is_some() {
-                tr!(audio_pin_bin)
+                t!("audio_pin_bin")
             } else {
-                tr!(audio_follow)
+                t!("audio_follow")
             };
             section = section.child(heading(format!("{mode} {n}"))).child(value(
-                tr!(audio_frequency),
+                t!("audio_frequency"),
                 format!("{:.3} Hz", n as f32 * spectrum.bin_hz),
             ));
             for (i, ch) in analysis.channels.iter().enumerate() {
@@ -236,7 +252,7 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
                     format!("{level} dBFS"),
                 ));
             }
-            section = section.child(note(tr!(audio_estimate_hint)));
+            section = section.child(note(t!("audio_estimate_hint")));
         }
     }
     Some(section)
@@ -249,11 +265,11 @@ fn neighbors(services: &AppServices, data: &AudioContext, id: FrameId) -> Option
     }
     let mut panel =
         group()
-            .child(heading(tr!(audio_compare)))
+            .child(heading(t!("audio_compare")))
             .child(note(if data.pcm.channels == 2 {
-                tr!(audio_rms_stereo)
+                t!("audio_rms_stereo")
             } else {
-                tr!(audio_rms_mono)
+                t!("audio_rms_mono")
             }));
     let end = (at + 3).min(data.spans.len());
     for (i, span) in data.spans[..end]
@@ -267,7 +283,10 @@ fn neighbors(services: &AppServices, data: &AudioContext, id: FrameId) -> Option
         {
             let gap = (span.samples.start - prev.samples.end) as f64 * 1000.
                 / f64::from(data.pcm.sample_rate);
-            panel = panel.child(note(tr!(audio_gap, gap)).text_color(colors::warning()));
+            panel = panel.child(
+                note(t!("audio_gap", duration = gap : {:.2}).into_owned())
+                    .text_color(colors::warning()),
+            );
         }
         let frame = span.frame_id;
         let left = data.span_rms(frame, 0)?;
@@ -277,7 +296,7 @@ fn neighbors(services: &AppServices, data: &AudioContext, id: FrameId) -> Option
         panel = panel.child(
             action_row(
                 ("neighbor-level", frame.0 as usize),
-                tr!(audio_frame_levels, levels, frame.0),
+                t!("audio_frame_levels", rms = levels, frame = frame.0).into_owned(),
             )
             .px_1()
             .py_1()
@@ -324,19 +343,24 @@ pub(crate) fn gap(services: &AppServices, cx: &App) -> Option<Div> {
         .spans
         .partition_point(|span| span.samples.end <= range.start);
     let mut panel = group()
-        .child(heading(tr!(audio_empty)))
+        .child(heading(t!("audio_empty")))
         .child(value(
-            tr!(audio_start),
+            t!("audio_start"),
             format!("{:.3} ms", ms(range.start)),
         ))
-        .child(value(tr!(audio_end), format!("{:.3} ms", ms(range.end))))
-        .child(note(tr!(audio_missing)));
-    for (label, span) in [
+        .child(value(t!("audio_end"), format!("{:.3} ms", ms(range.end))))
+        .child(note(t!("audio_missing")));
+    for (id, label, span) in [
         (
-            tr!(audio_prev_frame),
+            "audio-prev-frame",
+            t!("audio_prev_frame"),
             at.checked_sub(1).and_then(|i| data.spans.get(i)),
         ),
-        (tr!(audio_next_frame), data.spans.get(at)),
+        (
+            "audio-next-frame",
+            t!("audio_next_frame"),
+            data.spans.get(at),
+        ),
     ] {
         let Some(span) = span else {
             continue;
@@ -344,7 +368,7 @@ pub(crate) fn gap(services: &AppServices, cx: &App) -> Option<Div> {
         let frame = span.frame_id;
         let svc = services.clone();
         panel = panel.child(
-            action(label)
+            action(id)
                 .outline()
                 .label(format!("{label} #{}", frame.0))
                 .on_click(move |_, w, cx| {
@@ -371,25 +395,30 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
         av_offset_ms,
     } = &tab.stage_data
     else {
-        return group().child(note(tr!(audio_select)));
+        return group().child(note(t!("audio_select")));
     };
     let focus = tab.audio_focus;
     let mut panel = div().w_full().flex().flex_col().flex_none();
     let mut info = group()
-        .child(heading(tr!(audio_record, params.codec)))
+        .child(heading(
+            t!("audio_record", record = params.codec).into_owned(),
+        ))
         .when_some(params.approx_kbps, |el, rate| {
-            el.child(value(tr!(audio_bitrate), tr!(audio_rate, rate)))
+            el.child(value(
+                t!("audio_bitrate"),
+                t!("audio_rate", rate = rate).into_owned(),
+            ))
         });
     if let Some((video, delta)) = nearest_video.zip(*av_offset_ms) {
         let svc = services.clone();
         info = info
-            .child(value(tr!(audio_delta_pts), format!("{delta:+} ms")))
+            .child(value(t!("audio_delta_pts"), format!("{delta:+} ms")))
             .child(
                 action("audio-nearest-video")
                     .outline()
                     .w_full()
-                    .label(tr!(audio_nearest, video.0))
-                    .tooltip(tr!(audio_nearest_hint))
+                    .label(t!("audio_nearest", frame = video.0).into_owned())
+                    .tooltip(t!("audio_nearest_hint"))
                     .on_click(move |_, w, cx| {
                         svc.dispatch(
                             AppCommand::OpenInView {
@@ -408,21 +437,21 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
         }
         Some(Ok(_)) => {
             return panel
-                .child(group().child(note(tr!(audio_bad_pcm))))
+                .child(group().child(note(t!("audio_bad_pcm"))))
                 .child(info);
         }
         Some(Err(reason)) => {
             return panel
                 .child(
                     group()
-                        .child(heading(tr!(audio_decode_failed)))
+                        .child(heading(t!("audio_decode_failed")))
                         .child(note(reason.to_string())),
                 )
                 .child(info);
         }
         None => {
             return panel
-                .child(group().child(note(tr!(audio_decoding_samples))))
+                .child(group().child(note(t!("audio_decoding_samples"))))
                 .child(info);
         }
     };
@@ -446,16 +475,16 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
         .child(levels(analysis))
         .child(
             group()
-                .child(heading(tr!(audio_decoded_pcm)))
+                .child(heading(t!("audio_decoded_pcm")))
                 .child(value(
-                    tr!(audio_sample_rate),
+                    t!("audio_sample_rate"),
                     format!("{} Hz", analysis.sample_rate),
                 ))
                 .child(value(
-                    tr!(audio_samples_per_channel),
+                    t!("audio_samples_per_channel"),
                     analysis.samples_per_channel.to_string(),
                 ))
-                .child(value(tr!(audio_duration), format!("{duration:.3} ms"))),
+                .child(value(t!("audio_duration"), format!("{duration:.3} ms"))),
         )
         .child(info);
     if context && let Some(plot) = plot {

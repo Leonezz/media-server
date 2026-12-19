@@ -5,12 +5,13 @@ use analyzer_runtime::{
     OpenTarget,
     files::{FileProgress, FileRequest},
 };
+use rust_i18n::t;
 use yams_diagnostics::DiagnosticReport;
 
 // Keep stable diagnostic identifiers next to the localized explanation.
 pub(super) fn file_failure(
     error: &analyzer_core::AnalyzerError,
-    subject: impl Fn(Language) -> String,
+    subject: impl Fn(&str) -> String,
 ) -> Notice {
     let report =
         DiagnosticReport::capture(error).with_fallback(error.diagnostic_or("analyzer.failed"));
@@ -18,7 +19,7 @@ pub(super) fn file_failure(
         format!(
             "{} · {} ({report})",
             subject(language),
-            language.analyzer_error(error)
+            analyzer_app::messages::analyzer_error(error, language)
         )
     })
 }
@@ -44,9 +45,11 @@ fn open_failure(
         file = file
     );
     file_failure(&error, |language| match target {
-        OpenTarget::File(index) => language.file_number(&(index + 1)),
-        OpenTarget::Mp4Pair => language.mp4_pair_failed().to_owned(),
-        OpenTarget::Example => language.example_file().to_owned(),
+        OpenTarget::File(index) => {
+            t!("file_number", locale = language, number = index + 1).into_owned()
+        }
+        OpenTarget::Mp4Pair => t!("mp4_pair_failed", locale = language).into_owned(),
+        OpenTarget::Example => t!("example_file", locale = language).into_owned(),
     })
 }
 
@@ -152,10 +155,7 @@ fn failed_file_opens_report_the_selection_once_without_paths() {
     let batch = FileRequest::default().run(vec![dir.path().join("PRIVATE.flv")]);
     let (target, error) = batch.errors.into_iter().next().unwrap();
     let message = open_failure(TaskId(23), target, error);
-    for (language, prefix) in [
-        (Language::English, "File 1"),
-        (Language::SimplifiedChinese, "第 1 个文件"),
-    ] {
+    for (language, prefix) in [("en", "File 1"), ("zh-CN", "第 1 个文件")] {
         let text = message.text(language);
         assert!(text.starts_with(prefix) && text.contains("io.not_found"));
         assert!(!text.contains("PRIVATE"));

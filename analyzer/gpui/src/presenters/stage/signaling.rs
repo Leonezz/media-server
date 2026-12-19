@@ -1,10 +1,11 @@
-use analyzer_app::{AnalysisView, AppCommand, InspectorTab, MetadataKind, StageDataKind, tr};
+use analyzer_app::{AnalysisView, AppCommand, InspectorTab, MetadataKind, StageDataKind};
 use analyzer_core::{ByteBacking, InspectTarget};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder,
 };
 use gpui_kit::component::theme::ActiveTheme as _;
+use rust_i18n::t;
 
 use crate::{
     components::slots::{StageShell, StageSlotContribution},
@@ -48,9 +49,9 @@ impl StagePresenter for MessageStagePresenter {
                 sections,
             } => {
                 let label = match kind {
-                    MetadataKind::Packet => tr!(present_packet),
-                    MetadataKind::Container => tr!(stage_container_metadata),
-                    MetadataKind::Codec => tr!(present_metadata),
+                    MetadataKind::Packet => t!("present_packet"),
+                    MetadataKind::Container => t!("stage_container_metadata"),
+                    MetadataKind::Codec => t!("present_metadata"),
                 };
                 (label, protocol, headline, sections, None, None)
             }
@@ -62,7 +63,7 @@ impl StagePresenter for MessageStagePresenter {
                 sections,
                 preview,
             } => (
-                *direction,
+                direction.clone(),
                 protocol,
                 headline,
                 sections,
@@ -105,7 +106,7 @@ impl StagePresenter for MessageStagePresenter {
                     .tree
                     .nodes
                     .first()
-                    .map(|node| (tr!(present_http), node.id));
+                    .map(|node| (t!("present_http"), node.id));
             }
             if view.target != InspectTarget::FlvTag {
                 return None;
@@ -115,7 +116,7 @@ impl StagePresenter for MessageStagePresenter {
                 .iter()
                 .skip_while(|node| node.name() != "script_data")
                 .find(|node| node.name() == "marker")
-                .map(|node| (tr!(present_amf), node.id))
+                .map(|node| (t!("present_amf"), node.id))
         });
 
         let mut body = div()
@@ -138,7 +139,7 @@ impl StagePresenter for MessageStagePresenter {
             let inspect = action("inspect-message")
                 .outline()
                 .label(label)
-                .tooltip(tr!(present_syntax))
+                .tooltip(t!("present_syntax"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         AppCommand::SetAnalysisView(AnalysisView::Bitstream),
@@ -160,8 +161,8 @@ impl StagePresenter for MessageStagePresenter {
                 let svc = ctx.services.clone();
                 let expand = action("show-transport-packets")
                     .outline()
-                    .label(tr!(present_linked, count))
-                    .tooltip(tr!(present_chunk_hint))
+                    .label(t!("present_linked", count = count).into_owned())
+                    .tooltip(t!("present_chunk_hint"))
                     .on_click(move |_, w, cx| {
                         svc.dispatch(
                             AppCommand::SetAnalysisView(AnalysisView::Bitstream),

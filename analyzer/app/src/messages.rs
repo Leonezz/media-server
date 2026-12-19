@@ -1,91 +1,43 @@
-//! Analyzer display language. Only the GUI host selects a language. Protocol
-//! fields, filter expressions, serialized identifiers and logs stay unchanged.
-use std::{
-    borrow::Cow,
-    sync::atomic::{AtomicU8, Ordering},
-};
+//! Status messages can outlive the operation that produced them. Snapshot
+//! user-facing text for each bundled locale before dropping the source error.
+use std::borrow::Cow;
 
 mod errors;
+pub use errors::analyzer_error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Language {
-    English,
-    SimplifiedChinese,
-}
-
-// Projections are also prepared on worker threads. Only the choice changes,
-// the bundled catalogs are immutable and have no initialization dependency.
-static CURRENT: AtomicU8 = AtomicU8::new(Language::SimplifiedChinese as u8);
-
-impl Language {
-    pub fn current() -> Self {
-        match CURRENT.load(Ordering::Relaxed) {
-            n if n == Self::English as u8 => Self::English,
-            _ => Self::SimplifiedChinese,
-        }
-    }
-
-    pub fn select(self) {
-        CURRENT.store(self as u8, Ordering::Relaxed);
-    }
-
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::English => "en",
-            Self::SimplifiedChinese => "zh-CN",
-        }
-    }
-
-    /// Resolve an ordered list of OS language preferences, ignoring unsupported
-    /// languages. All Chinese variants use our Simplified Chinese catalog.
-    pub fn resolve(locales: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-        for locale in locales {
-            let code = locale
-                .as_ref()
-                .trim()
-                .split(['-', '_', '.', '@'])
-                .next()
-                .unwrap_or_default();
-            if code.eq_ignore_ascii_case("zh") {
-                return Self::SimplifiedChinese;
-            }
-            if code.eq_ignore_ascii_case("en") {
-                return Self::English;
-            }
-        }
-        Self::English
-    }
-}
-
-include!(concat!(env!("OUT_DIR"), "/messages.rs"));
-
-/// A short notification may outlive the task that produced it. Keep the
-/// rendered alternatives, never a reference to a task, session or error.
-/// Static labels stay borrowed. Per-frame labels use `tr!` directly instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
-    english: Cow<'static, str>,
-    chinese: Cow<'static, str>,
+    texts: Vec<(Cow<'static, str>, Cow<'static, str>)>,
 }
 
 impl Notice {
-    pub fn new<S: Into<Cow<'static, str>>>(render: impl Fn(Language) -> S) -> Self {
-        Self {
-            english: render(Language::English).into(),
-            chinese: render(Language::SimplifiedChinese).into(),
-        }
+    pub fn new<S: Into<Cow<'static, str>>>(render: impl Fn(&str) -> S) -> Self {
+        let texts = rust_i18n::available_locales!()
+            .into_iter()
+            .map(|locale| {
+                let text = render(&locale).into();
+                (locale, text)
+            })
+            .collect();
+        Self { texts }
     }
 
-    pub fn text(&self, language: Language) -> &str {
-        match language {
-            Language::English => &self.english,
-            Language::SimplifiedChinese => &self.chinese,
-        }
+    pub fn text(&self, language: &str) -> &str {
+        let (_, text) = self
+            .texts
+            .iter()
+            .find(|(locale, _)| locale == language)
+            .unwrap_or_else(|| {
+                self.texts
+                    .iter()
+                    .find(|(locale, _)| locale == "en")
+                    .expect("bundled English messages")
+            });
+        text
     }
 
     pub fn current(&self) -> &str {
-        self.text(Language::current())
+        self.text(&rust_i18n::locale())
     }
 }
 
@@ -95,42 +47,51 @@ impl From<&'static str> for Notice {
     }
 }
 
-/// Look up a bundled label or format a message. The arguments are borrowed
-/// like `format!` arguments. Missing keys and incorrect arguments fail to build.
-#[macro_export]
-macro_rules! tr {
-    ($key:ident $(, $arg:expr)* $(,)?) => {
-        $crate::messages::Language::current().$key($(&$arg),*)
-    };
-}
-
 #[cfg(test)]
 mod tests {
-    use super::Language::{self, English, SimplifiedChinese};
+    use std::collections::BTreeMap;
+
+    use rust_i18n::t;
 
     #[test]
-    fn resolves_system_preferences_in_order() {
-        for code in ["zh-Hans-CN", "ZH_cn.UTF-8", "zh", "zh-Hant-TW"] {
-            assert_eq!(Language::resolve(["fr", code, "en"]), SimplifiedChinese);
+    fn both_catalogs_are_complete_and_use_the_same_named_arguments() {
+        let en: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../resources/en.json")).unwrap();
+        let zh: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../resources/zh-CN.json")).unwrap();
+        assert!(en.keys().eq(zh.keys()));
+        fn parameters(text: &str) -> Vec<&str> {
+            let mut names: Vec<_> = text
+                .split("%{")
+                .skip(1)
+                .map(|tail| tail.split_once('}').unwrap().0)
+                .collect();
+            names.sort_unstable();
+            names
         }
-        assert_eq!(Language::resolve(["en-GB", "zh-CN"]), English);
-        assert_eq!(Language::resolve(["ja-JP", "C", "zho"]), English);
-        assert_eq!(Language::resolve(Vec::<String>::new()), English);
+        for (key, english) in &en {
+            let chinese = &zh[key];
+            assert!(
+                !english.trim().is_empty() && !chinese.trim().is_empty(),
+                "{key}"
+            );
+            assert_eq!(parameters(english), parameters(chinese), "{key}");
+            assert_eq!(t!(key.as_str(), locale = "en"), english.as_str(), "{key}");
+            assert_eq!(
+                t!(key.as_str(), locale = "zh-CN"),
+                chinese.as_str(),
+                "{key}"
+            );
+        }
     }
 
     #[test]
-    fn labels_and_numeric_formatting_use_the_selected_catalog() {
-        assert_eq!(English.action_overview(), "Overview");
-        assert_eq!(SimplifiedChinese.action_overview(), "概览");
-        assert!(
-            English
-                .guide_chunk_size_help(&2017_u32, &2017_u32)
-                .contains("0x7E1")
-        );
-        assert!(
-            SimplifiedChinese
-                .guide_chunk_size_help(&2017_u32, &2017_u32)
-                .contains("2017 B")
-        );
+    fn numeric_formats_and_english_fallback() {
+        assert_eq!(t!("action_overview", locale = "de"), "Overview");
+        assert_eq!(t!("action_overview", locale = "zh-CN"), "概览");
+        for locale in ["en", "zh-CN"] {
+            let text = t!("guide_chunk_size_help", locale = locale, hex = 2017_u32 : {:X}, bytes = 2017_u32);
+            assert!(text.contains("0x7E1") && text.contains("2017 B"));
+        }
     }
 }

@@ -1,5 +1,7 @@
 extern crate gpui_kit as gpui;
 
+rust_i18n::i18n!("../app/resources", fallback = "en");
+
 mod actions;
 #[cfg(feature = "diagnostics")]
 mod diagnostics;

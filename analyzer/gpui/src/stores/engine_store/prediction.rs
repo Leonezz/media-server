@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use analyzer_app::{ReconstructionSelection, SessionState, tr};
+use analyzer_app::{ReconstructionSelection, SessionState};
 use analyzer_core::{
     SourceId,
     dependencies::{DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits},
@@ -18,6 +18,7 @@ use analyzer_runtime::{
     dependencies::{trace_dependencies, trace_input},
 };
 use gpui::Context;
+use rust_i18n::t;
 
 use super::{EngineStore, matches_target};
 
@@ -46,13 +47,13 @@ impl DependencyView {
 
     pub fn empty_message(&self) -> String {
         if self.stopping() {
-            tr!(stopping).into()
+            t!("stopping").into()
         } else if self.pending.is_some() {
-            tr!(replaying).into()
+            t!("replaying").into()
         } else {
             self.error
                 .as_ref()
-                .map_or_else(|| tr!(no_input).into(), ToString::to_string)
+                .map_or_else(|| t!("no_input").into(), ToString::to_string)
         }
     }
 
@@ -482,9 +483,9 @@ mod tests {
         assert!(!state.can_replay());
         assert_eq!(state.empty_message(), "No chroma inputs");
         state.pending = Some((Limits::default(), Arc::new(AtomicBool::new(false))));
-        assert_eq!(state.empty_message(), tr!(replaying));
+        assert_eq!(state.empty_message(), t!("replaying"));
         state.stop();
-        assert_eq!(state.empty_message(), tr!(stopping));
+        assert_eq!(state.empty_message(), t!("stopping"));
         state.pending = None;
         assert_eq!(state.empty_message(), "No chroma inputs");
     }

@@ -1,12 +1,13 @@
 //! Window chrome shared by the workbench and the component gallery.
 //! No services, input paths or media data cross this boundary.
-use analyzer_app::{AnalysisView, tr};
+use analyzer_app::AnalysisView;
 use gpui::{
     App, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, assets::IconName, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{Disableable as _, ElementExt as _, Icon, Sizable as _, button::Button};
+use rust_i18n::t;
 
 use super::{action, brand, divider, icon_button, keycap, tool};
 use crate::design::{
@@ -25,8 +26,8 @@ pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) 
         } else {
             IconName::File
         })
-        .accessibility_label(tr!(workspace_source, title))
-        .tooltip(tr!(workspace_switch, title))
+        .accessibility_label(t!("workspace_source", source = title).into_owned())
+        .tooltip(t!("workspace_switch", source = title).into_owned())
         .child(
             div()
                 .truncate()
@@ -42,7 +43,7 @@ pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) 
 }
 
 pub fn command_button(layout: Workspace) -> Button {
-    let label = tr!(workspace_command_key);
+    let label = t!("workspace_command_key");
     if layout.docking != Docking::Both {
         return icon_button("cmd-palette-btn", IconName::Search, label);
     }
@@ -52,7 +53,7 @@ pub fn command_button(layout: Workspace) -> Button {
         .bg(colors::bg_panel())
         .icon(IconName::Search)
         .text_color(colors::text_muted())
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .tooltip(label)
         .child(
             div()
@@ -60,7 +61,7 @@ pub fn command_button(layout: Workspace) -> Button {
                 .flex_1()
                 .ml_1()
                 .truncate()
-                .child(tr!(workspace_commands)),
+                .child(t!("workspace_commands")),
         )
         .child(keycap("⌘ K"))
 }
@@ -126,14 +127,14 @@ pub fn view_tabs(
         let label = view.label();
         let enabled = available(view);
         let (icon, summary) = match view {
-            AnalysisView::Overview => (IconName::LayoutDashboard, tr!(workspace_overview)),
-            AnalysisView::Timing => (IconName::ChartNoAxesGantt, tr!(workspace_timing)),
-            AnalysisView::Bitstream => (IconName::Binary, tr!(workspace_syntax)),
-            AnalysisView::Video => (IconName::Film, tr!(workspace_video)),
-            AnalysisView::Audio => (IconName::AudioLines, tr!(workspace_audio)),
+            AnalysisView::Overview => (IconName::LayoutDashboard, t!("workspace_overview")),
+            AnalysisView::Timing => (IconName::ChartNoAxesGantt, t!("workspace_timing")),
+            AnalysisView::Bitstream => (IconName::Binary, t!("workspace_syntax")),
+            AnalysisView::Video => (IconName::Film, t!("workspace_video")),
+            AnalysisView::Audio => (IconName::AudioLines, t!("workspace_audio")),
         };
         let hint = if !enabled {
-            tr!(workspace_unavailable, label)
+            t!("workspace_unavailable", view = label).into_owned()
         } else if keys {
             format!("{label} · {summary}  {}", i + 1)
         } else {
@@ -162,7 +163,7 @@ pub fn view_tabs(
                     .px(px(if layout.compact { 5. } else { 10. }))
                     .toggled(chosen)
                     .disabled(!enabled)
-                    .accessibility_label(label)
+                    .accessibility_label(label.clone())
                     .tooltip(hint)
                     .when(enabled, |b| b.text_color(color))
                     .when(layout.docking == Docking::Both, |b| {

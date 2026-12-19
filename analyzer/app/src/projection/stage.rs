@@ -1,4 +1,5 @@
-use crate::tr;
+use std::borrow::Cow;
+
 use analyzer_core::model::{
     AvcLuma, AvcSample, BlockDetails, HevcFilters, HevcSao, Prediction, VideoBlock,
 };
@@ -6,6 +7,7 @@ use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
     LineageStack, PictureReferences, SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId,
 };
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,13 +50,13 @@ pub enum SignalingDirection {
 }
 
 impl SignalingDirection {
-    pub fn badge(self) -> &'static str {
+    pub fn badge(self) -> Cow<'static, str> {
         match self {
-            Self::ClientToServer => tr!(stage_outbound),
-            Self::ServerToClient => tr!(stage_inbound),
-            Self::LocalMeta => tr!(stage_container_metadata),
-            Self::LocalFile => tr!(stage_local_file),
-            Self::NetworkPacket => tr!(stage_network_control),
+            Self::ClientToServer => t!("stage_outbound"),
+            Self::ServerToClient => t!("stage_inbound"),
+            Self::LocalMeta => t!("stage_container_metadata"),
+            Self::LocalFile => t!("stage_local_file"),
+            Self::NetworkPacket => t!("stage_network_control"),
         }
     }
 }
@@ -95,35 +97,35 @@ pub enum StageDataKind {
     },
     Transport {
         id: TransportId,
-        direction: &'static str,
+        direction: Cow<'static, str>,
         protocol: String,
         headline: String,
         sections: Vec<SummarySection>,
-        preview: Option<(&'static str, String)>,
+        preview: Option<(Cow<'static, str>, String)>,
     },
     Signaling {
         direction: SignalingDirection,
         protocol: String,
         headline: String,
         sections: Vec<SummarySection>,
-        preview: Option<(&'static str, String)>,
+        preview: Option<(Cow<'static, str>, String)>,
     },
     Empty {
-        hint: &'static str,
+        hint: Cow<'static, str>,
     },
 }
 
-fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
+fn http_preview(record: &HttpRecord) -> Option<(Cow<'static, str>, String)> {
     match record.kind {
         HttpPartKind::Request | HttpPartKind::Response => Some((
-            tr!(stage_http_raw),
+            t!("stage_http_raw"),
             std::str::from_utf8(&record.bytes).ok()?.to_owned(),
         )),
         HttpPartKind::Chunk => {
             // The rest can be binary media. Keep the size line and any extensions verbatim.
             let (line, _) = record.bytes.split_at_checked(record.data_range.start)?;
             let line = std::str::from_utf8(line).ok()?.strip_suffix("\r\n")?;
-            Some((tr!(stage_chunk_header), line.to_owned()))
+            Some((t!("stage_chunk_header"), line.to_owned()))
         }
         HttpPartKind::Body => None,
     }
@@ -132,25 +134,25 @@ fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
 fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKind {
     let Some(event) = session.transport_event(id) else {
         return StageDataKind::Empty {
-            hint: tr!(stage_missing_transport),
+            hint: t!("stage_missing_transport"),
         };
     };
     let direction = match event.direction.as_str() {
-        "Tx" | "TX" => tr!(stage_outbound),
-        "Rx" | "RX" => tr!(stage_inbound),
-        _ => tr!(stage_connection),
+        "Tx" | "TX" => t!("stage_outbound"),
+        "Rx" | "RX" => t!("stage_inbound"),
+        _ => t!("stage_connection"),
     };
     let http = event.http.as_ref();
     let size = event.wire_len();
     let mut rows = vec![
         SummaryRow {
-            key: tr!(stage_arrival).into(),
+            key: t!("stage_arrival").into(),
             value: super::event_time(session, event.timestamp_us)
-                .unwrap_or_else(|| tr!(stage_not_captured).into()),
+                .unwrap_or_else(|| t!("stage_not_captured").into()),
         },
         SummaryRow {
-            key: tr!(stage_record_size).into(),
-            value: size.map_or_else(|| tr!(metadata_only).into(), |len| format!("{len} B")),
+            key: t!("stage_record_size").into(),
+            value: size.map_or_else(|| t!("metadata_only").into(), |len| format!("{len} B")),
         },
     ];
     if let Some(record) = http
@@ -158,11 +160,11 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
     {
         let payload = record.data_range.len();
         rows.push(SummaryRow {
-            key: tr!(stage_chunk_data).into(),
+            key: t!("stage_chunk_data").into(),
             value: format!("{payload} B"),
         });
         rows.push(SummaryRow {
-            key: tr!(stage_chunk_overhead).into(),
+            key: t!("stage_chunk_overhead").into(),
             value: format!("{} B", record.bytes.len().saturating_sub(payload)),
         });
     }
@@ -172,7 +174,7 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
         protocol: event.protocol.clone(),
         headline: event.summary.clone(),
         sections: vec![SummarySection {
-            title: tr!(stage_transport).into(),
+            title: t!("stage_transport").into(),
             rows,
         }],
         preview: http.and_then(http_preview),
@@ -184,10 +186,10 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
     match anchor {
         EntityAnchor::ContainerHeader => project_container_header_stage(session),
         EntityAnchor::TrackTime { .. } => StageDataKind::Empty {
-            hint: tr!(stage_track_gap),
+            hint: t!("stage_track_gap"),
         },
         EntityAnchor::SourceBytes(_) => StageDataKind::Empty {
-            hint: tr!(stage_inspect_source),
+            hint: t!("stage_inspect_source"),
         },
         EntityAnchor::TrackConfig(tid) => project_track_config_stage(session, tid),
         EntityAnchor::Frame(fid) => project_frame_stage(session, fid),
@@ -200,27 +202,28 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 return StageDataKind::Metadata {
                     kind: MetadataKind::Packet,
                     protocol: pkt.protocol.clone(),
-                    headline: tr!(stage_packet, pkt.index, pkt.summary),
+                    headline: t!("stage_packet", packet = pkt.index, protocol = pkt.summary)
+                        .into_owned(),
                     sections: vec![SummarySection {
-                        title: tr!(stage_packet_info).to_owned(),
+                        title: t!("stage_packet_info").into_owned(),
                         rows: vec![
                             SummaryRow {
-                                key: tr!(stage_arrival).to_owned(),
+                                key: t!("stage_arrival").into_owned(),
                                 value: if session.has_packet_arrivals {
                                     super::format_micros(pkt.arrival_us)
                                 } else {
-                                    tr!(stage_not_captured).into()
+                                    t!("stage_not_captured").into()
                                 },
                             },
                             SummaryRow {
-                                key: tr!(stage_sequence).to_owned(),
+                                key: t!("stage_sequence").into_owned(),
                                 value: pkt
                                     .seq
                                     .map(|s| s.to_string())
                                     .unwrap_or_else(|| "—".to_owned()),
                             },
                             SummaryRow {
-                                key: tr!(stage_byte_range).to_owned(),
+                                key: t!("stage_byte_range").into_owned(),
                                 value: format!(
                                     "0x{:06x}..0x{:06x} ({} B)",
                                     pkt.byte_range.start,
@@ -233,14 +236,14 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 };
             }
             StageDataKind::Empty {
-                hint: tr!(stage_missing_packet),
+                hint: t!("stage_missing_packet"),
             }
         }
         EntityAnchor::Transport(id) => project_transport(session, id),
         EntityAnchor::Signaling(sig_id) => {
             let Some(sig) = session.signaling_event(sig_id) else {
                 return StageDataKind::Empty {
-                    hint: tr!(stage_missing_signal),
+                    hint: t!("stage_missing_signal"),
                 };
             };
             let dir = match sig.direction.as_str() {
@@ -256,19 +259,19 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
             };
             let (source, preview) = if let Some(text) = sig.redacted_transcript() {
                 (
-                    tr!(stage_redacted, text.len()),
-                    Some((tr!(stage_redacted_offset), text.to_owned())),
+                    t!("stage_redacted", bytes = text.len()).into_owned(),
+                    Some((t!("stage_redacted_offset"), text.to_owned())),
                 )
             } else if sig.byte_range.is_empty() {
-                (tr!(metadata_only).to_owned(), None)
+                (t!("metadata_only").into_owned(), None)
             } else {
                 let label = match dir {
-                    SignalingDirection::LocalMeta => tr!(stage_parsed_metadata),
-                    SignalingDirection::LocalFile => tr!(stage_manifest),
-                    _ => tr!(stage_message),
+                    SignalingDirection::LocalMeta => t!("stage_parsed_metadata"),
+                    SignalingDirection::LocalFile => t!("stage_manifest"),
+                    _ => t!("stage_message"),
                 };
                 (
-                    tr!(stage_source_bytes, sig.byte_range.len()),
+                    t!("stage_source_bytes", bytes = sig.byte_range.len()).into_owned(),
                     session
                         .signaling_text(sig_id)
                         .map(|t| (label, t.to_owned())),
@@ -279,30 +282,30 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 protocol: sig.protocol.clone(),
                 headline: sig.summary.clone(),
                 sections: vec![SummarySection {
-                    title: tr!(stage_signaling).to_owned(),
+                    title: t!("stage_signaling").into_owned(),
                     rows: vec![
                         SummaryRow {
-                            key: tr!(stage_protocol).to_owned(),
+                            key: t!("stage_protocol").into_owned(),
                             value: sig.protocol.clone(),
                         },
                         if dir == SignalingDirection::LocalFile {
                             SummaryRow {
-                                key: tr!(stage_source).to_owned(),
-                                value: dir.badge().to_owned(),
+                                key: t!("stage_source").into_owned(),
+                                value: dir.badge().into_owned(),
                             }
                         } else {
                             SummaryRow {
-                                key: tr!(stage_direction).to_owned(),
+                                key: t!("stage_direction").into_owned(),
                                 value: sig.direction.clone(),
                             }
                         },
                         SummaryRow {
-                            key: tr!(stage_timestamp).to_owned(),
+                            key: t!("stage_timestamp").into_owned(),
                             value: super::event_time(session, sig.timestamp_us)
-                                .unwrap_or_else(|| tr!(stage_not_captured).into()),
+                                .unwrap_or_else(|| t!("stage_not_captured").into()),
                         },
                         SummaryRow {
-                            key: tr!(stage_byte_source).to_owned(),
+                            key: t!("stage_byte_source").into_owned(),
                             value: source,
                         },
                     ],
@@ -313,7 +316,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
         EntityAnchor::Issue(diag_id) => {
             let Some(issue) = session.diagnostics.get(diag_id.0 as usize) else {
                 return StageDataKind::Empty {
-                    hint: tr!(stage_missing_issue),
+                    hint: t!("stage_missing_issue"),
                 };
             };
             if let Some(fid) = issue.frame_id {
@@ -322,7 +325,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 project_stage_data(session, EntityAnchor::Packet(pkt_id))
             } else {
                 StageDataKind::Empty {
-                    hint: tr!(stage_select_issue),
+                    hint: t!("stage_select_issue"),
                 }
             }
         }
@@ -334,13 +337,13 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         .container_header_range
         .as_ref()
         .map(|r| format!("0x{:06x}..0x{:06x} ({} B)", r.start, r.end, r.len()))
-        .unwrap_or_else(|| tr!(stage_none).to_owned());
+        .unwrap_or_else(|| t!("stage_none").into_owned());
 
     let track_rows: Vec<SummaryRow> = session
         .tracks
         .iter()
         .map(|t| SummaryRow {
-            key: tr!(stage_track_number, t.id.0),
+            key: t!("stage_track_number", track = t.id.0).into_owned(),
             value: format!(
                 "{} · {}{}",
                 t.label,
@@ -355,42 +358,48 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         .collect();
 
     StageDataKind::Config {
-        title: tr!(stage_container_header, session.format.short_label()),
-        subtitle: tr!(
-            stage_summary,
-            session.name,
-            session.summary.total_bytes,
-            session.summary.frame_count,
-            session.summary.duration_ms
-        ),
+        title: t!(
+            "stage_container_header",
+            format = session.format.short_label()
+        )
+        .into_owned(),
+        subtitle: t!(
+            "stage_summary",
+            format = session.name,
+            bytes = session.summary.total_bytes,
+            records = session.summary.frame_count,
+            duration = session.summary.duration_ms
+        )
+        .into_owned(),
         sections: vec![
             SummarySection {
-                title: tr!(stage_container).to_owned(),
+                title: t!("stage_container").into_owned(),
                 rows: vec![
                     SummaryRow {
-                        key: tr!(stage_format).to_owned(),
+                        key: t!("stage_format").into_owned(),
                         value: session.format.short_label().to_owned(),
                     },
                     SummaryRow {
-                        key: tr!(stage_header_bytes).to_owned(),
+                        key: t!("stage_header_bytes").into_owned(),
                         value: range_str,
                     },
                     SummaryRow {
-                        key: tr!(stage_packet_count).to_owned(),
+                        key: t!("stage_packet_count").into_owned(),
                         value: session.summary.packet_count.to_string(),
                     },
                     SummaryRow {
-                        key: tr!(stage_issues).to_owned(),
-                        value: tr!(
-                            stage_counts,
-                            session.summary.error_count,
-                            session.summary.warning_count
-                        ),
+                        key: t!("stage_issues").into_owned(),
+                        value: t!(
+                            "stage_counts",
+                            errors = session.summary.error_count,
+                            warnings = session.summary.warning_count
+                        )
+                        .into_owned(),
                     },
                 ],
             },
             SummarySection {
-                title: tr!(stage_media_tracks).to_owned(),
+                title: t!("stage_media_tracks").into_owned(),
                 rows: track_rows,
             },
         ],
@@ -401,7 +410,7 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
 fn audio_format(rate: u32, channels: Option<u16>) -> String {
     channels.map_or_else(
         || format!("{rate} Hz"),
-        |count| tr!(stage_audio_config, rate, count),
+        |count| t!("stage_audio_config", rate = rate, channels = count).into_owned(),
     )
 }
 
@@ -411,40 +420,40 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
     }
     let Some(track) = session.track(track_id) else {
         return StageDataKind::Empty {
-            hint: tr!(stage_missing_track),
+            hint: t!("stage_missing_track"),
         };
     };
     let mut rows = vec![
         SummaryRow {
-            key: tr!(stage_track).to_owned(),
+            key: t!("stage_track").into_owned(),
             value: track.label.clone(),
         },
         SummaryRow {
-            key: tr!(stage_codec).to_owned(),
+            key: t!("stage_codec").into_owned(),
             value: track.codec.short_name().to_owned(),
         },
         SummaryRow {
-            key: tr!(stage_time_base).to_owned(),
+            key: t!("stage_time_base").into_owned(),
             value: format!("{} Hz", track.timescale),
         },
     ];
     if let (Some(w), Some(h)) = (track.width, track.height) {
         rows.push(SummaryRow {
-            key: tr!(stage_resolution).to_owned(),
+            key: t!("stage_resolution").into_owned(),
             value: format!("{w} × {h}"),
         });
     }
     if let Some(sr) = track.sample_rate {
         rows.push(SummaryRow {
-            key: tr!(stage_audio_parameters).to_owned(),
+            key: t!("stage_audio_parameters").into_owned(),
             value: audio_format(sr, track.channels),
         });
     }
     StageDataKind::Config {
-        title: tr!(stage_track_config, track.label),
+        title: t!("stage_track_config", codec = track.label).into_owned(),
         subtitle: track.codec.short_name().to_owned(),
         sections: vec![SummarySection {
-            title: tr!(stage_track_parameters).to_owned(),
+            title: t!("stage_track_parameters").into_owned(),
             rows,
         }],
         sub_units: Vec::new(),
@@ -551,13 +560,14 @@ impl<'a> ReferenceGraph<'a> {
         let (Some(index), Some(slice)) = (self.slice_index, self.slice()) else {
             return self.picture.to_string();
         };
-        tr!(
-            block_slice,
-            slice,
-            self.picture,
-            index + 1,
-            self.picture.slices.len()
+        t!(
+            "block_slice",
+            details = slice,
+            codec = self.picture,
+            slice = index + 1,
+            count = self.picture.slices.len()
         )
+        .into_owned()
     }
 }
 
@@ -596,7 +606,7 @@ pub fn project_video_references(
     stack: &LineageStack,
 ) -> Option<String> {
     if let Some(reason) = session.reference_error(frame_id) {
-        return Some(tr!(block_no_refs, reason));
+        return Some(t!("block_no_refs", reason = reason).into_owned());
     }
     Some(project_reference_graph(session, frame_id, stack)?.summary())
 }
@@ -633,7 +643,7 @@ pub fn project_video_block(
                 f32::from(mv.dx) / 4.,
                 f32::from(mv.dy) / 4.
             ),
-            tooltip: tr!(block_open, list, mv.dx, mv.dy),
+            tooltip: t!("block_open", list = list, dx = mv.dx, dy = mv.dy).into_owned(),
         })
     });
     Some(VideoBlockProbe {
@@ -644,64 +654,73 @@ pub fn project_video_block(
     })
 }
 
-pub(super) fn avc_direction(mode: u8) -> Option<&'static str> {
+pub(super) fn avc_direction(mode: u8) -> Option<Cow<'static, str>> {
     [
-        tr!(dep_v),
-        tr!(dep_h),
-        "DC",
-        tr!(block_down_left),
-        tr!(block_down_right),
-        tr!(block_vertical_right),
-        tr!(block_horizontal_down),
-        tr!(block_vertical_left),
-        tr!(block_horizontal_up),
+        t!("dep_v"),
+        t!("dep_h"),
+        "DC".into(),
+        t!("block_down_left"),
+        t!("block_down_right"),
+        t!("block_vertical_right"),
+        t!("block_horizontal_down"),
+        t!("block_vertical_left"),
+        t!("block_horizontal_up"),
     ]
-    .get(usize::from(mode))
-    .copied()
+    .into_iter()
+    .nth(usize::from(mode))
 }
 
 fn describe_avc_sample(sample: AvcSample, label: &mut String, tooltip: &mut String) {
     let coded = |flag| {
         if flag {
-            tr!(block_coded)
+            t!("block_coded")
         } else {
-            tr!(block_uncoded)
+            t!("block_uncoded")
         }
     };
     match sample.luma {
-        Some(AvcLuma::Uncoded) => label.push_str(tr!(block_no_y)),
+        Some(AvcLuma::Uncoded) => label.push_str(&t!("block_no_y")),
         Some(AvcLuma::FourByFour { nonzero }) => {
-            label.push_str(&tr!(block_nonzero, nonzero));
-            tooltip.push_str(&tr!(block_luma_count, nonzero));
+            label.push_str(&t!("block_nonzero", count = nonzero));
+            tooltip.push_str(&t!("block_luma_count", count = nonzero));
         }
         Some(AvcLuma::EightByEight { coded: present }) => {
-            label.push_str(if present {
-                tr!(block_y_coeffs)
+            label.push_str(&if present {
+                t!("block_y_coeffs")
             } else {
-                tr!(block_no_y)
+                t!("block_no_y")
             });
-            tooltip.push_str(&tr!(block_missing_count, coded(present)));
+            tooltip.push_str(&t!("block_missing_count", transform = coded(present)));
         }
         Some(AvcLuma::Intra16x16 {
             ac_nonzero,
             dc_coded,
         }) => {
             label.push_str(&format!(" · Y AC {ac_nonzero} · MB DC {}", coded(dc_coded)));
-            tooltip.push_str(&tr!(block_ac, ac_nonzero, coded(dc_coded)));
+            tooltip.push_str(&t!(
+                "block_ac",
+                coefficients = ac_nonzero,
+                dc_group = coded(dc_coded)
+            ));
         }
-        None => tooltip.push_str(tr!(block_unknown_y)),
+        None => tooltip.push_str(&t!("block_unknown_y")),
     }
     if let Some(mode) = sample.chroma_intra_mode
-        && let Some(name) = ["DC", tr!(dep_h), tr!(dep_v), tr!(mv_plane)].get(usize::from(mode))
+        && let Some(name) =
+            ["DC".into(), t!("dep_h"), t!("dep_v"), t!("mv_plane")].get(usize::from(mode))
     {
-        tooltip.push_str(&tr!(block_chroma_prediction, name, mode));
+        tooltip.push_str(&t!(
+            "block_chroma_prediction",
+            direction = name,
+            mode = mode
+        ));
     }
     for (i, plane) in ["Cb", "Cr"].iter().enumerate() {
-        tooltip.push_str(&tr!(
-            block_chroma_ac,
-            plane,
-            sample.chroma_qp[i],
-            sample.chroma_ac[i],
+        tooltip.push_str(&t!(
+            "block_chroma_ac",
+            component = plane,
+            qp = sample.chroma_qp[i],
+            coefficients = sample.chroma_ac[i]
         ));
         if let Some(dc) = sample.chroma_dc {
             tooltip.push_str(&format!(" · MB DC {}", coded(dc[i])));
@@ -711,31 +730,25 @@ fn describe_avc_sample(sample: AvcSample, label: &mut String, tooltip: &mut Stri
 
 fn describe_hevc_filters(filters: HevcFilters, label: &mut String, tooltip: &mut String) {
     if filters.bypass {
-        label.push_str(tr!(block_bypass));
-        tooltip.push_str(tr!(block_bypass_hint));
+        label.push_str(&t!("block_bypass"));
+        tooltip.push_str(&t!("block_bypass_hint"));
     }
     if let Some(d) = filters.deblock {
         if !filters.bypass {
-            label.push_str(&tr!(block_strength, d.left_bs, d.top_bs));
+            label.push_str(&t!("block_strength", left = d.left_bs, top = d.top_bs));
         }
-        tooltip.push_str(&tr!(
-            block_offsets,
-            d.left_bs,
-            d.top_bs,
-            d.beta_offset_div2,
-            d.tc_offset_div2
-        ));
+        tooltip.push_str(&t!("block_offsets", left = d.left_bs, top = d.top_bs, beta = d.beta_offset_div2 : {:+}, tc = d.tc_offset_div2 : {:+}));
     } else {
-        tooltip.push_str(tr!(block_deblock_off));
+        tooltip.push_str(&t!("block_deblock_off"));
     }
     if filters.sao == [HevcSao::Off; 3] {
-        tooltip.push_str(tr!(block_sao_off));
+        tooltip.push_str(&t!("block_sao_off"));
         return;
     }
     if !filters.bypass {
         label.push_str(" · SAO");
     }
-    tooltip.push_str(tr!(block_sao));
+    tooltip.push_str(&t!("block_sao"));
     for (plane, sao) in ["Y", "Cb", "Cr"].into_iter().zip(filters.sao) {
         tooltip.push_str(&format!("\n{plane} · "));
         tooltip.push_str(&describe_sao(sao));
@@ -744,37 +757,41 @@ fn describe_hevc_filters(filters: HevcFilters, label: &mut String, tooltip: &mut
 
 pub(super) fn describe_sao(sao: HevcSao) -> String {
     match sao {
-        HevcSao::Off => tr!(control_off).into(),
-        HevcSao::Band { start, offsets } => tr!(block_start_band, start, offsets),
+        HevcSao::Off => t!("control_off").into(),
+        HevcSao::Band { start, offsets } => {
+            t!("block_start_band", band = start, offsets = offsets : {:?}).into_owned()
+        }
         HevcSao::Edge { class, offsets } => {
             let direction = match class {
-                0 => tr!(block_horizontal),
-                1 => tr!(block_vertical),
-                2 => tr!(block_tl_br),
-                3 => tr!(block_tr_bl),
-                _ => tr!(block_unknown),
+                0 => t!("block_horizontal"),
+                1 => t!("block_vertical"),
+                2 => t!("block_tl_br"),
+                3 => t!("block_tr_bl"),
+                _ => t!("block_unknown"),
             };
-            tr!(block_edge, class, direction, offsets)
+            t!("block_edge", class = class, direction = direction, offsets = offsets : {:?})
+                .into_owned()
         }
     }
 }
 
 fn describe(block: VideoBlock) -> (String, String) {
-    let origin = tr!(
-        block_origin,
-        block.unit.x,
-        block.unit.y,
-        block.slice_qp_y,
-        block.cell.x,
-        block.cell.y
-    );
+    let origin = t!(
+        "block_origin",
+        x = block.unit.x,
+        y = block.unit.y,
+        qp = block.slice_qp_y,
+        sample_x = block.cell.x,
+        sample_y = block.cell.y
+    )
+    .into_owned();
     let size = block.unit_size;
     let mode = match block.mode {
-        Prediction::Intra => tr!(mv_intra),
-        Prediction::Inter => tr!(mv_inter),
-        Prediction::Skip => tr!(block_skip),
-        Prediction::Direct => tr!(block_direct),
-        Prediction::Pcm => "PCM",
+        Prediction::Intra => t!("mv_intra"),
+        Prediction::Inter => t!("mv_inter"),
+        Prediction::Skip => t!("block_skip"),
+        Prediction::Direct => t!("block_direct"),
+        Prediction::Pcm => "PCM".into(),
     };
     match block.details {
         BlockDetails::Avc {
@@ -791,16 +808,18 @@ fn describe(block: VideoBlock) -> (String, String) {
                     && let Some(name) = avc_direction(mode)
                 {
                     label.push_str(&format!(" {name}"));
-                    tooltip.push_str(&tr!(block_prediction, name, mode));
+                    tooltip.push_str(&t!("block_prediction", direction = name, mode = mode));
                 }
                 label.push_str(&format!(" · QP {}", block.qp_y));
                 if let Some(pattern) = cbp {
                     label.push_str(&format!(" · CBP {pattern:#04x}"));
                     let luma = pattern & 15;
-                    tooltip.push_str(&tr!(block_pattern, luma, pattern >> 4));
+                    tooltip.push_str(
+                        &t!("block_pattern", luma = luma : {:04b}, chroma = pattern >> 4),
+                    );
                     if let Some(large) = transform_8x8 {
                         label.push_str(if large { " · Y 8×8" } else { " · Y 4×4" });
-                        tooltip.push_str(tr!(block_y_hint));
+                        tooltip.push_str(&t!("block_y_hint"));
                     }
                 }
                 if let Some(sample) = sample {
@@ -817,26 +836,32 @@ fn describe(block: VideoBlock) -> (String, String) {
         } => {
             let mut label = format!("CTU #{} · CU {size}×{size} · {mode}", block.address);
             match intra_mode {
-                Some(0) => label.push_str(tr!(block_planar)),
+                Some(0) => label.push_str(&t!("block_planar")),
                 Some(1) => label.push_str(" DC"),
-                Some(n @ 2..=34) => label.push_str(&tr!(block_angular, n)),
+                Some(n @ 2..=34) => label.push_str(&t!("block_angular", mode = n)),
                 _ => {}
             }
             let grid_size = block.grid_size;
-            let mut tooltip = tr!(block_tile, tile_id, grid_size, origin);
+            let mut tooltip = t!(
+                "block_tile",
+                tile = tile_id,
+                size = grid_size,
+                details = origin
+            )
+            .into_owned();
             if block.mode != Prediction::Pcm {
                 label.push_str(&format!(" · QP {}", block.qp_y));
             }
             if let Some(coded) = luma_cbf {
-                label.push_str(if coded {
-                    tr!(block_y_coeffs)
+                label.push_str(&if coded {
+                    t!("block_y_coeffs")
                 } else {
-                    tr!(block_no_y)
+                    t!("block_no_y")
                 });
-                tooltip.push_str(if coded {
-                    tr!(block_present)
+                tooltip.push_str(&if coded {
+                    t!("block_present")
                 } else {
-                    tr!(block_absent)
+                    t!("block_absent")
                 });
             }
             describe_hevc_filters(filters, &mut label, &mut tooltip);
@@ -847,7 +872,7 @@ fn describe(block: VideoBlock) -> (String, String) {
 
 fn frame_clocks(session: &AnalysisSession, frame: FrameId) -> String {
     let Some(time) = session.frame_time(frame) else {
-        return tr!(stage_no_timestamp).into();
+        return t!("stage_no_timestamp").into();
     };
     let pts = super::format_micros(time.micros());
     if let Some(dts) = session.decode_time_us(frame) {
@@ -860,7 +885,7 @@ fn frame_clocks(session: &AnalysisSession, frame: FrameId) -> String {
 fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDataKind {
     let Some(frame) = session.frame(frame_id) else {
         return StageDataKind::Empty {
-            hint: tr!(stage_select_frame),
+            hint: t!("stage_select_frame"),
         };
     };
     let track = session.track(frame.track_id);
@@ -904,38 +929,39 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
         FrameKind::Config => {
             let mut rows = vec![
                 SummaryRow {
-                    key: tr!(stage_codec).to_owned(),
+                    key: t!("stage_codec").into_owned(),
                     value: frame.codec.short_name().to_owned(),
                 },
                 SummaryRow {
-                    key: tr!(stage_track).to_owned(),
+                    key: t!("stage_track").into_owned(),
                     value: track
                         .map(|t| t.label.clone())
                         .unwrap_or_else(|| format!("#{}", frame.track_id.0)),
                 },
                 SummaryRow {
-                    key: tr!(stage_media_time).to_owned(),
+                    key: t!("stage_media_time").into_owned(),
                     value: frame_clocks(session, frame_id),
                 },
                 SummaryRow {
-                    key: tr!(stage_size).to_owned(),
-                    value: tr!(
-                        stage_payload,
-                        session.frame_byte_len(frame.id),
-                        frame.payload_range.len()
-                    ),
+                    key: t!("stage_size").into_owned(),
+                    value: t!(
+                        "stage_payload",
+                        bytes = session.frame_byte_len(frame.id),
+                        payload = frame.payload_range.len()
+                    )
+                    .into_owned(),
                 },
             ];
             if let Some(t) = track {
                 if let (Some(w), Some(h)) = (t.width, t.height) {
                     rows.push(SummaryRow {
-                        key: tr!(stage_resolution).to_owned(),
+                        key: t!("stage_resolution").into_owned(),
                         value: format!("{w} × {h}"),
                     });
                 }
                 if let Some(sr) = t.sample_rate {
                     rows.push(SummaryRow {
-                        key: tr!(stage_audio_format).to_owned(),
+                        key: t!("stage_audio_format").into_owned(),
                         value: audio_format(sr, t.channels),
                     });
                 }
@@ -948,10 +974,15 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 .collect();
 
             StageDataKind::Config {
-                title: tr!(stage_decoder_config, frame.index, frame.codec.short_name()),
+                title: t!(
+                    "stage_decoder_config",
+                    index = frame.index,
+                    codec = frame.codec.short_name()
+                )
+                .into_owned(),
                 subtitle: frame.summary.clone(),
                 sections: vec![SummarySection {
-                    title: tr!(stage_config_record).to_owned(),
+                    title: t!("stage_config_record").into_owned(),
                     rows,
                 }],
                 sub_units,
@@ -964,24 +995,24 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             let headline = frame.summary.clone();
             let sections = vec![SummarySection {
                 title: if codec_meta {
-                    tr!(stage_non_vcl)
+                    t!("stage_non_vcl")
                 } else if script {
-                    tr!(stage_script)
+                    t!("stage_script")
                 } else {
-                    tr!(stage_control)
+                    t!("stage_control")
                 }
                 .into(),
                 rows: vec![
                     SummaryRow {
-                        key: tr!(stage_record_number).to_owned(),
+                        key: t!("stage_record_number").into_owned(),
                         value: format!("#{}", frame.index),
                     },
                     SummaryRow {
-                        key: tr!(stage_timestamp).to_owned(),
+                        key: t!("stage_timestamp").into_owned(),
                         value: frame_clocks(session, frame_id),
                     },
                     SummaryRow {
-                        key: tr!(stage_byte_range).to_owned(),
+                        key: t!("stage_byte_range").into_owned(),
                         value: format!(
                             "0x{:06x}..0x{:06x} ({} B)",
                             frame.byte_range.start,
@@ -1018,7 +1049,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
 fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageDataKind {
     let Some(sub) = session.sub_unit(su_id) else {
         return StageDataKind::Empty {
-            hint: tr!(stage_missing_unit),
+            hint: t!("stage_missing_unit"),
         };
     };
     match sub.inspect_target {
@@ -1034,21 +1065,16 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
         | InspectTarget::IvfHeader
         | InspectTarget::AacAudioSpecificConfig => StageDataKind::Config {
             title: sub.label.clone(),
-            subtitle: tr!(
-                stage_config_unit,
-                sub.byte_range.len(),
-                sub.byte_range.start,
-                sub.byte_range.end
-            ),
+            subtitle: t!("stage_config_unit", size = sub.byte_range.len(), start = sub.byte_range.start : {:06x}, end = sub.byte_range.end : {:06x}).into_owned(),
             sections: vec![SummarySection {
-                title: tr!(stage_unit_location).to_owned(),
+                title: t!("stage_unit_location").into_owned(),
                 rows: vec![
                     SummaryRow {
-                        key: tr!(stage_owner_record).to_owned(),
+                        key: t!("stage_owner_record").into_owned(),
                         value: format!("#{}", sub.frame_id.0),
                     },
                     SummaryRow {
-                        key: tr!(stage_size).to_owned(),
+                        key: t!("stage_size").into_owned(),
                         value: format!("{} B", sub.byte_range.len()),
                     },
                 ],
@@ -1066,13 +1092,13 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
                 protocol: analyzer_core::model::sub_unit_badge(&sub.kind).to_owned(),
                 headline: sub.label.clone(),
                 sections: vec![SummarySection {
-                    title: tr!(stage_signal_payload).to_owned(),
+                    title: t!("stage_signal_payload").into_owned(),
                     rows: vec![SummaryRow {
-                        key: tr!(stage_size).to_owned(),
+                        key: t!("stage_size").into_owned(),
                         value: format!("{} B", sub.byte_range.len()),
                     }],
                 }],
-                preview: preview.map(|text| (tr!(stage_message), text)),
+                preview: preview.map(|text| (t!("stage_message"), text)),
             }
         }
         _ => project_frame_stage(session, sub.frame_id),
@@ -1135,7 +1161,7 @@ mod order_tests {
         assert_eq!(
             summary(&session),
             [
-                "未采集".to_owned(),
+                "Not captured".to_owned(),
                 format!("{wire} B"),
                 format!("{data} B"),
                 format!("{} B", wire - data)
@@ -1245,8 +1271,8 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(mb(Some(0x23), Some(true)));
-        assert_eq!(label, "MB #1 · 16×16 · 帧内 · QP 21 · CBP 0x23 · Y 8×8");
-        assert!(tooltip.contains("亮度 0011 · 色度 2"));
+        assert_eq!(label, "MB #1 · 16×16 · Intra · QP 21 · CBP 0x23 · Y 8×8");
+        assert!(tooltip.contains("Luma 0011 · Chroma 2"));
         assert!(describe(mb(Some(1), Some(false))).0.ends_with("Y 4×4"));
         assert!(describe(mb(Some(0x20), Some(true))).0.ends_with("Y 8×8"));
         assert!(!describe(mb(Some(1), None)).0.contains(" · Y "));
@@ -1277,17 +1303,17 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(probe(Some(2), Some(AvcLuma::FourByFour { nonzero: 3 })));
-        assert!(label.contains("帧内 DC"));
-        assert!(label.contains("Y 非零 3"));
-        assert!(tooltip.contains("4×4 采样位置 (8, 16)"));
-        assert!(tooltip.contains("色度预测 · 垂直 (2)"));
-        assert!(tooltip.contains("Cb · QP 19 · 4×4 非零 AC 2 · MB DC 未编码"));
-        assert!(tooltip.contains("Cr · QP 20 · 4×4 非零 AC 0 · MB DC 已编码"));
+        assert!(label.contains("Intra DC"));
+        assert!(label.contains("Y nonzero 3"));
+        assert!(tooltip.contains("4×4 sample at (8, 16)"));
+        assert!(tooltip.contains("Chroma prediction · Vertical (2)"));
+        assert!(tooltip.contains("Cb · QP 19 · 4×4 nonzero AC 2 · MB DC uncoded"));
+        assert!(tooltip.contains("Cr · QP 20 · 4×4 nonzero AC 0 · MB DC coded"));
         let (label, tooltip) =
             describe(probe(Some(8), Some(AvcLuma::EightByEight { coded: true })));
-        assert!(label.contains("帧内 水平偏上"));
-        assert!(label.ends_with("Y 8×8 · 有 Y 系数"));
-        assert!(tooltip.contains("Y 8×8 · 已编码 · 数量未知"));
+        assert!(label.contains("Intra Horizontal up"));
+        assert!(label.ends_with("Y 8×8 · Y coeffs"));
+        assert!(tooltip.contains("Y 8×8 · coded · Count unavailable"));
         let (label, _) = describe(probe(
             None,
             Some(AvcLuma::Intra16x16 {
@@ -1295,12 +1321,12 @@ mod block_tests {
                 dc_coded: true,
             }),
         ));
-        assert!(label.contains("Y AC 0 · MB DC 已编码"));
-        assert!(!label.contains("帧内 DC"));
+        assert!(label.contains("Y AC 0 · MB DC coded"));
+        assert!(!label.contains("Intra DC"));
         let (label, tooltip) = describe(probe(None, None));
-        assert!(!label.contains("系数"));
+        assert!(!label.contains("coeffs"));
         assert!(!tooltip.contains("MB DC"));
-        assert!(!tooltip.contains("预测"));
+        assert!(!tooltip.contains("prediction"));
     }
 
     #[test]
@@ -1333,17 +1359,17 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(probe(false));
-        assert!(label.ends_with("bS 左 1 上 2 · SAO"));
-        assert!(tooltip.contains("左 1 · 上 2"));
-        assert!(tooltip.contains("β 偏移 ÷ 2 -2 · tC 偏移 ÷ 2 +1"));
-        assert!(tooltip.contains("Y · 起始带 12 · [2, 0, -1, 1]"));
-        assert!(tooltip.contains("Cb · 边缘分类 3（右上至左下） · [3, 0, -2, -4]"));
-        assert!(tooltip.ends_with("Cr · 关闭"));
+        assert!(label.ends_with("bS left 1 top 2 · SAO"));
+        assert!(tooltip.contains("Left 1 · Top 2"));
+        assert!(tooltip.contains("β offset ÷ 2 -2 · tC offset ÷ 2 +1"));
+        assert!(tooltip.contains("Y · Start band 12 · [2, 0, -1, 1]"));
+        assert!(tooltip.contains("Cb · Edge class 3 (top-right to bottom-left) · [3, 0, -2, -4]"));
+        assert!(tooltip.ends_with("Cr · Off"));
         let (label, tooltip) = describe(probe(true));
-        assert!(label.ends_with("跳过滤波"));
+        assert!(label.ends_with("Filters bypassed"));
         assert!(!label.contains("SAO"));
-        assert!(tooltip.contains("跳过 CTU 滤波"));
-        assert!(tooltip.contains("Y · 起始带 12"));
+        assert!(tooltip.contains("bypasses the CTU filters"));
+        assert!(tooltip.contains("Y · Start band 12"));
     }
 
     #[test]
@@ -1357,16 +1383,16 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(cu(Some(0), Some(false)));
-        assert!(label.contains("帧内 平面 · QP 21 · 无 Y 系数"));
-        assert!(tooltip.contains("4×4 采样位置 (8, 16)"));
-        assert!(tooltip.contains("已关闭去块滤波\nCTU 已关闭 SAO"));
+        assert!(label.contains("Intra Planar · QP 21 · No Y coeffs"));
+        assert!(tooltip.contains("4×4 sample at (8, 16)"));
+        assert!(tooltip.contains("Deblocking off\nCTU SAO off"));
         assert!(
             describe(cu(Some(1), Some(true)))
                 .0
-                .contains("帧内 DC · QP 21 · 有 Y 系数")
+                .contains("Intra DC · QP 21 · Y coeffs")
         );
-        assert!(describe(cu(Some(34), None)).0.contains("角度 34"));
-        assert!(describe(cu(None, None)).0.ends_with("帧内 · QP 21"));
+        assert!(describe(cu(Some(34), None)).0.contains("Angular 34"));
+        assert!(describe(cu(None, None)).0.ends_with("Intra · QP 21"));
     }
 
     #[test]

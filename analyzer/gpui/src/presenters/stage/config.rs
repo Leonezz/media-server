@@ -1,10 +1,11 @@
+use analyzer_app::AppCommand;
 use analyzer_app::StageDataKind;
-use analyzer_app::{AppCommand, tr};
 use analyzer_core::{EntityAnchor, TrackKind};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use rust_i18n::t;
 
 use crate::{
     components::slots::{StageShell, StageSlotContribution},
@@ -51,14 +52,16 @@ impl StagePresenter for ConfigStagePresenter {
                     .iter()
                     .map(|t| {
                         let kind_lbl = match t.kind {
-                            TrackKind::Video => tr!(action_video),
-                            TrackKind::Audio => tr!(action_audio),
-                            TrackKind::Script => tr!(present_script),
-                            TrackKind::Signaling => tr!(present_signaling),
+                            TrackKind::Video => t!("action_video"),
+                            TrackKind::Audio => t!("action_audio"),
+                            TrackKind::Script => t!("present_script"),
+                            TrackKind::Signaling => t!("present_signaling"),
                         };
                         let params = match (t.width, t.height, t.sample_rate, t.channels) {
                             (Some(w), Some(h), _, _) => format!("{w}×{h}"),
-                            (_, _, Some(sr), Some(ch)) => tr!(present_audio, sr, ch),
+                            (_, _, Some(sr), Some(ch)) => {
+                                t!("present_audio", rate = sr, channels = ch).into_owned()
+                            }
                             (_, _, Some(sr), None) => format!("{sr} Hz"),
                             _ => t.label.clone(),
                         };
@@ -102,7 +105,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::text_secondary())
-                                .child(tr!(present_tracks)),
+                                .child(t!("present_tracks")),
                         )
                         .children(tracks_overview.into_iter().enumerate().map(
                             |(i, (tid, kind_lbl, codec, params))| {
@@ -128,7 +131,14 @@ impl StagePresenter for ConfigStagePresenter {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_primary())
-                                                    .child(tr!(present_codec, codec, tid.0)),
+                                                    .child(
+                                                        t!(
+                                                            "present_codec",
+                                                            codec = codec,
+                                                            track = tid.0
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -138,7 +148,7 @@ impl StagePresenter for ConfigStagePresenter {
                                     )
                                     .child(
                                         action(("hdr-track-cfg", i))
-                                            .label(tr!(present_config))
+                                            .label(t!("present_config"))
                                             .outline()
                                             .on_click(move |_ev, window, cx| {
                                                 svc.dispatch(
@@ -170,7 +180,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::config())
-                                .child(tr!(present_unit)),
+                                .child(t!("present_unit")),
                         )
                         .child(div().flex().flex_wrap().gap_2().children(
                             sub_units.iter().enumerate().map(|(i, (su_id, label))| {
@@ -196,7 +206,7 @@ impl StagePresenter for ConfigStagePresenter {
         }
 
         StageShell::new(body)
-            .header_left(StatusBadge::new(tr!(stage_config_record)).config())
+            .header_left(StatusBadge::new(t!("stage_config_record")).config())
             .header_left(
                 div()
                     .text_xs()

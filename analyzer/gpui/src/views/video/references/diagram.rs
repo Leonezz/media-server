@@ -2,7 +2,7 @@
 //! picture is the only node with both incoming and outgoing edges.
 use super::*;
 use crate::components::data::picture;
-use analyzer_app::tr;
+use rust_i18n::t;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -119,9 +119,9 @@ fn card(
     let name = node
         .frame
         .map(|id| format!("#{}", id.0))
-        .unwrap_or_else(|| tr!(ref_missing).to_owned());
+        .unwrap_or_else(|| t!("ref_missing").into_owned());
     let label = if active {
-        tr!(ref_current_name, name, node.hint)
+        t!("ref_current_name", frame = name, details = node.hint).into_owned()
     } else {
         format!("{} {name} · {} · {}", node.title, node.proof, node.hint)
     };
@@ -162,11 +162,11 @@ fn card(
                     .child(picture(
                         entry.clone().flatten(),
                         if disabled {
-                            tr!(ref_no_source)
+                            t!("ref_no_source")
                         } else if entry.is_some() {
-                            tr!(ref_no_preview)
+                            t!("ref_no_preview")
                         } else {
-                            "…"
+                            "…".into()
                         },
                     )),
             )

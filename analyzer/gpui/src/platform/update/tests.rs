@@ -1,6 +1,6 @@
 use super::*;
-use analyzer_app::tr;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use rust_i18n::t;
 use yams_diagnostics::DiagnosticReport;
 
 fn release(number: &str) -> Release {
@@ -152,7 +152,7 @@ fn invalid_release_metadata_retains_the_parser_and_page_without_peer_text() {
     for field in ["page=3", "line=1", &format!("column={}", cause.column())] {
         assert!(report.contains(field), "{report}");
     }
-    assert_eq!(error.user_message(), tr!(update_metadata));
+    assert_eq!(error.user_message(), t!("update_metadata"));
     let invalid = version("PRIVATE_VERSION").unwrap_err();
     assert!(find_source::<semver::Error>(&invalid).is_some());
     checked_report(&invalid, "update.invalid_version");
@@ -176,7 +176,7 @@ fn request_failure_retains_reqwest_without_the_url() {
     assert!(cause.url().is_none());
     let report = checked_report(&error, "update.request_builder").to_string();
     assert!(report.contains("resource=signature") && report.contains("timeout_s=15"));
-    assert_eq!(error.user_message(), tr!(update_network));
+    assert_eq!(error.user_message(), t!("update_network"));
 
     let nested = io::Error::other(client.get(url).send().unwrap_err());
     let context = read_context(&nested, "archive", 7);
