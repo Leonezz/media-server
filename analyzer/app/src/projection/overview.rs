@@ -46,7 +46,7 @@ pub struct OverviewTrack<'a> {
     pub initialization: Option<analyzer_core::PacketId>,
     pub records: usize,
     pub indexed_samples: usize,
-    pub declared_samples: Option<u32>,
+    pub declared_samples: Option<u64>,
     pub status: Option<String>,
     pub status_reason: Option<String>,
     pub open: AppCommand,
@@ -114,6 +114,20 @@ pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String 
         .into_owned(),
         TrackCapabilityReason::UnsupportedAacProfile => {
             t!("overview_track_reason_aac_profile").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedAacChannels { configuration } => t!(
+            "overview_track_reason_aac_channels",
+            configuration = configuration
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnsupportedAacFrameLength => {
+            t!("overview_track_reason_aac_length").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedAvcFormat => {
+            t!("overview_track_reason_avc_format").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedHevcFormat => {
+            t!("overview_track_reason_hevc_format").into_owned()
         }
         TrackCapabilityReason::UnsupportedOpusMapping { family } => {
             t!("overview_track_reason_opus_mapping", family = family).into_owned()

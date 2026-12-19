@@ -1,6 +1,8 @@
 use std::{ops::Range, path::Path};
 
-use codec_aac::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
+use codec_aac::mpeg4_configuration::audio_specific_config::{
+    AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 
@@ -233,6 +235,12 @@ pub enum TrackCapabilityReason {
         codec: CodecKind,
     },
     UnsupportedAacProfile,
+    UnsupportedAacChannels {
+        configuration: u8,
+    },
+    UnsupportedAacFrameLength,
+    UnsupportedAvcFormat,
+    UnsupportedHevcFormat,
     UnsupportedOpusMapping {
         family: u8,
     },
@@ -271,6 +279,18 @@ impl TrackCapabilityReason {
                 format!("No preview decoder for {}", codec.short_name())
             }
             Self::UnsupportedAacProfile => "Preview requires AAC-LC".to_owned(),
+            Self::UnsupportedAacChannels { configuration } => format!(
+                "AAC preview requires mono or stereo (channelConfiguration {configuration})"
+            ),
+            Self::UnsupportedAacFrameLength => {
+                "AAC preview requires 1024 samples per frame".to_owned()
+            }
+            Self::UnsupportedAvcFormat => {
+                "H.264 preview requires progressive 8-bit monochrome or 4:2:0".to_owned()
+            }
+            Self::UnsupportedHevcFormat => {
+                "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component".to_owned()
+            }
             Self::UnsupportedOpusMapping { family } => {
                 format!("Preview does not support Opus mapping family {family}")
             }
@@ -313,7 +333,7 @@ pub struct TrackContainerInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared_sample_count: Option<u32>,
+    pub declared_sample_count: Option<u64>,
     pub encrypted: bool,
     pub capabilities: TrackCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,9 +428,33 @@ impl CodecKind {
     }
 }
 
-/// The preview decoder checks the outermost object type signalled in the ASC.
-pub fn supports_aac_preview(object_type: AudioObjectType) -> bool {
+/// Shared with the HEVC reconstruction path, which reads the active SPS independently.
+pub fn supports_hevc_preview_format(chroma_idc: u8, luma_depth: u8, chroma_depth: u8) -> bool {
+    chroma_idc == 1 && luma_depth == chroma_depth && matches!(luma_depth, 8 | 10 | 12)
+}
+
+pub fn supports_aac_preview_profile(object_type: AudioObjectType) -> bool {
     object_type == AudioObjectType::AACLC
+}
+
+/// Mirror Symphonia's configuration checks without constructing a decoder during indexing.
+pub fn aac_preview_limit(asc: &AudioSpecificConfig) -> Option<TrackCapabilityReason> {
+    // An explicit SBR/PS wrapper can contain an AAC-LC core.
+    if asc.extension_audio_object_type == AudioObjectType::SBR
+        || !supports_aac_preview_profile(asc.audio_object_type)
+    {
+        return Some(TrackCapabilityReason::UnsupportedAacProfile);
+    }
+    // Configuration 0 requires a program config element, unsupported even for stereo.
+    if !matches!(asc.channel_configuration, 1 | 2) {
+        return Some(TrackCapabilityReason::UnsupportedAacChannels {
+            configuration: asc.channel_configuration,
+        });
+    }
+    if matches!(&asc.specific_config, SpecificConfig::Ga(ga) if ga.frame_length_flag) {
+        return Some(TrackCapabilityReason::UnsupportedAacFrameLength);
+    }
+    None
 }
 
 pub fn supports_opus_preview(mapping_family: u8) -> bool {

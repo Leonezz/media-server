@@ -343,6 +343,15 @@ fn render_inspect_report(
     sub_unit_idx: Option<usize>,
     layer_idx: Option<usize>,
 ) -> AnalyzerResult<String> {
+    if let EntityAnchor::TrackConfig(id) = selection
+        && session.track(id).is_none()
+    {
+        return Err(AnalyzerError::InvalidRange(format!(
+            "track index {} out of range ({} tracks)",
+            id.0,
+            session.tracks.len()
+        )));
+    }
     let anchor = if let (EntityAnchor::Frame(frame_id), Some(su_idx)) = (selection, sub_unit_idx) {
         let subs = session.sub_units_of(frame_id);
         let sub = subs.get(su_idx).ok_or_else(|| {
@@ -569,6 +578,30 @@ mod tests {
         let report =
             render_inspect_report(&session, EntityAnchor::Packet(PacketId(0)), None, None).unwrap();
         assert!(report.contains("major_brand"), "{report}");
+    }
+
+    #[test]
+    fn inspect_rejects_missing_track_even_when_a_container_header_exists() {
+        let inspect = |id| {
+            let cli =
+                Cli::try_parse_from(["yams-probe", "inspect", "--demo", "--track", id]).unwrap();
+            let mut out = Vec::new();
+            let result = run(cli, &mut out);
+            (result, out)
+        };
+        let (result, out) = inspect("999");
+        assert!(matches!(
+            result,
+            Err(ProbeError::Analyze(AnalyzerError::InvalidRange(_)))
+        ));
+        assert!(out.is_empty());
+        let (result, out) = inspect("1");
+        result.unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("AVCProfileIndication")
+        );
     }
 
     #[test]

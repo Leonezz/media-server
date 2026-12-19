@@ -1,6 +1,6 @@
 //! Indexed file input and the public demux configuration shared with streaming readers.
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{Read, Seek, SeekFrom},
 };
 
@@ -8,7 +8,7 @@ use bytes::{Bytes, BytesMut};
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use media_core::{MediaFrame, sample::SampleSource};
 use mp4_formats::{
-    boxes::{FileTypeBox, MovieBox, MovieFragmentBox},
+    boxes::{FileTypeBox, MovieBox},
     fourcc::FourCC,
     header::BoxHeader,
 };
@@ -16,7 +16,8 @@ use wire_codec::WireDecode;
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    fragment::{FragmentSample, FragmentTrackKind},
+    fragment::{FragmentSample, FragmentTrackKind, MAX_FILE_FRAGMENT_SAMPLES, decode_moof},
+    inventory::{Mp4MoovTrackInventory, counts_from_moof_payload},
     timeline::IndexedSample,
 };
 
@@ -180,33 +181,39 @@ impl<R: Read + Seek> Mp4File<R> {
 
     /// Enumerate every declared `moov/trak` across all `moov` boxes in file order without
     /// running playback track selection or consuming this scanned file handle.
-    pub fn inventory_tracks(
-        &mut self,
-    ) -> Mp4AdapterResult<Vec<crate::inventory::Mp4MoovTrackInventory>> {
+    pub fn inventory_tracks(&mut self) -> Mp4AdapterResult<Vec<Mp4MoovTrackInventory>> {
         let mut inventories = Vec::new();
         for (moov_idx, loc) in self.boxes.iter().enumerate() {
             if loc.box_type != FourCC::MOOV {
                 continue;
             }
             let payload = loc.read_payload(&mut self.reader)?;
-            let moov = MovieBox::decode_exact(payload.clone())?;
-            let spans = crate::inventory::scan_moov_track_spans(&payload, loc.payload_start)?;
             let next_moov = self.next_initialization(moov_idx);
-            let has_fragments = self.boxes[moov_idx + 1..next_moov]
+            let mut inventory =
+                Mp4MoovTrackInventory::from_moov_payload(moov_idx, loc.payload_start, payload)?;
+            // Bind counts only to declared IDs in this initialization. Fragment
+            // declarations include tracks the playback demuxer will never select.
+            let mut fragments = self.boxes[moov_idx + 1..next_moov]
                 .iter()
-                .any(|b| b.box_type == FourCC::MOOF);
-            let is_fragmented = moov.has_mvex() || has_fragments;
-            let tracks = crate::inventory::inventory_moov_tracks_with(
-                &moov,
-                is_fragmented,
-                has_fragments,
-                &spans,
-            );
-            inventories.push(crate::inventory::Mp4MoovTrackInventory {
-                init_box: moov_idx,
-                is_fragmented,
-                tracks,
-            });
+                .filter(|b| b.box_type == FourCC::MOOF)
+                .peekable();
+            if fragments.peek().is_some() {
+                inventory.is_fragmented = true;
+                // Match the indexer's first declaration if an ID is repeated.
+                let mut tracks = HashMap::new();
+                for track in &mut inventory.tracks {
+                    tracks.entry(track.track_id).or_insert(track);
+                }
+                for fragment in fragments {
+                    let payload = fragment.read_payload(&mut self.reader)?;
+                    for (id, count) in counts_from_moof_payload(payload)? {
+                        if let Some(track) = tracks.get_mut(&id) {
+                            track.add_fragment_samples(count)?;
+                        }
+                    }
+                }
+            }
+            inventories.push(inventory);
         }
         Ok(inventories)
     }
@@ -309,7 +316,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         let payload = loc.read_payload(&mut reader)?;
         let moov = MovieBox::decode_exact(payload.clone())?;
         let header_size = loc.payload_start - loc.start;
-        let has_fragments = boxes.iter().any(|b| b.box_type == FourCC::MOOF);
+        let has_fragments = boxes[init_box + 1..]
+            .iter()
+            .any(|b| b.box_type == FourCC::MOOF);
         let IndexedTracks {
             mut tracks,
             file_info,
@@ -343,7 +352,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             video_cursor: 0,
             audio_samples,
             audio_cursor: 0,
-            fragment_cursor: 0,
+            // Flat sample offsets can point back into an earlier mdat, but
+            // a moof cannot borrow a future initialization's descriptions.
+            fragment_cursor: init_box + 1,
             current_fragment: None,
             pending_frag_samples: VecDeque::new(),
         })
@@ -369,7 +380,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             .iter()
             .position(|b| b.box_type == FourCC::MOOV)
             .ok_or(Mp4AdapterError::MissingMoov)?;
-        self.fragment_cursor = 0;
+        self.fragment_cursor = self.init_box + 1;
         self.current_fragment = None;
         self.file_info = self.initial_info.clone();
         self.pending_frag_samples.clear();
@@ -466,11 +477,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
                 continue;
             }
             let bytes = loc.read_payload(&mut self.reader)?;
-            crate::fragment::precheck_moof_sample_limit(
-                &bytes,
-                crate::fragment::MAX_FILE_FRAGMENT_SAMPLES,
-            )?;
-            let moof = MovieFragmentBox::decode_exact(bytes)?;
+            let moof = decode_moof(bytes, MAX_FILE_FRAGMENT_SAMPLES)?;
             let pending = self.tracks.prepare_fragment(&moof, loc.start)?;
             self.tracks = pending.tracks;
             if !pending.samples.is_empty() {

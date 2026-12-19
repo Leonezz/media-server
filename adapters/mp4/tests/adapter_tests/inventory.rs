@@ -509,6 +509,92 @@ fn inventory_handles_encrypted_disabled_alternate_and_unknown_handlers() {
 }
 
 #[test]
+fn captured_fragment_counts_validate_the_exact_box_boundary() {
+    use mp4_adapter::{errors::Mp4AdapterError, inventory::fragment_sample_counts};
+    use mp4_formats::errors::Mp4FormatError;
+
+    let fragment = Bytes::from(make_fmp4_fragment_default_base_moof(
+        1,
+        0,
+        &[],
+        0,
+        &[vec![0x0b, 0x77]],
+    ));
+    let (header, _) = mp4_formats::header::BoxHeader::decode_prefix(fragment.clone()).unwrap();
+    let size = header.total_size().unwrap() as usize;
+    assert_eq!(
+        fragment_sample_counts(fragment.slice(..size)).unwrap(),
+        [(1, 0), (2, 1)]
+    );
+    assert!(matches!(
+        fragment_sample_counts(fragment.slice(..size - 1)),
+        Err(Mp4AdapterError::Format(Mp4FormatError::BoxTruncated {
+            box_type: FourCC::MOOF,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        fragment_sample_counts(fragment.slice(size..)),
+        Err(Mp4AdapterError::Format(Mp4FormatError::UnexpectedBoxType {
+            expected: FourCC::MOOF,
+            actual: FourCC::MDAT,
+        }))
+    ));
+    assert!(matches!(
+        fragment_sample_counts(fragment),
+        Err(Mp4AdapterError::Format(Mp4FormatError::Wire(
+            wire_codec::WireCodecError::TrailingBytes(10)
+        )))
+    ));
+}
+
+#[test]
+fn inventory_counts_fragments_for_each_track_and_initialization_including_unselected_audio() {
+    let moov = MovieBox {
+        mvhd: MovieHeaderBox::default(),
+        tracks: vec![
+            make_track(
+                TrackHeaderBox::default_video(1, 640, 360, 0),
+                HandlerType::Video,
+                "Video",
+                *b"und",
+                90_000,
+                0,
+                empty_stbl(avc_entry()),
+            ),
+            make_track(
+                TrackHeaderBox::default_audio(2, 0),
+                HandlerType::Audio,
+                "AC-3",
+                *b"eng",
+                48_000,
+                0,
+                empty_stbl(ac3_entry()),
+            ),
+        ],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: vec![],
+    };
+    let init = wrap_mp4(&moov, &[]);
+    let video = [(len_prefixed_sample(TEST_IDR_NALU), 0, true)];
+    let audio = [vec![0x0b, 0x77], vec![0x0b, 0x77]];
+    let first = make_fmp4_fragment_default_base_moof(1, 0, &video, 0, &audio);
+    let second = make_fmp4_fragment_default_base_moof(2, 3000, &video, 1920, &audio[..1]);
+    let bytes = [&init[..], &first, &second, &init, &first].concat();
+    let mut file = mp4_adapter::demux::Mp4File::scan(Cursor::new(bytes)).unwrap();
+    let inventory = file.inventory_tracks().unwrap();
+    assert_eq!(inventory.len(), 2);
+    for (period, counts) in inventory.iter().zip([[2, 3], [1, 2]]) {
+        assert!(period.is_fragmented);
+        assert!(!period.demux_config().include_audio);
+        assert_eq!(period.tracks[0].sample_count, counts[0]);
+        assert_eq!(period.tracks[1].sample_count, counts[1]);
+    }
+}
+
+#[test]
 fn inventory_preserves_two_supported_audio_tracks_and_fragmented_init_only() {
     let a0 = [0x21u8, 0x10, 0x04, 0x60];
     let moov = MovieBox {

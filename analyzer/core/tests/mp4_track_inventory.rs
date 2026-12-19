@@ -586,6 +586,39 @@ fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
 }
 
 #[test]
+fn orphan_moof_does_not_borrow_a_later_initialization() {
+    use mp4_formats::header::parse_child_boxes;
+
+    let mut bytes = Vec::new();
+    for child in parse_child_boxes(audio_fragment(ac3_entry()).into()).unwrap() {
+        if matches!(child.header.box_type, FourCC::MOOF | FourCC::MDAT) {
+            bytes.extend_from_slice(&child.encode_to_bytes().unwrap());
+        }
+    }
+    let orphan_len = bytes.len();
+    bytes.extend(audio_fragment(aac_entry(2, &[0x11, 0x90])));
+    let session = AnalysisSession::from_bytes("orphan.mp4", bytes.into(), None).unwrap();
+    assert_eq!(session.tracks.len(), 1);
+    let track = &session.tracks[0];
+    let frames = session.track_frames(track.id);
+    assert_eq!(frames.len(), 2, "one configuration and one AAC sample");
+    assert!(session.frame(frames[1]).unwrap().payload_range.start >= orphan_len);
+    assert_eq!(
+        session.mp4_record(frames[1]).unwrap().init,
+        track.init_packet.unwrap()
+    );
+    let orphan = &session.packets[0];
+    assert_eq!(session.mp4_box_type(orphan.id), Some(*b"moof"));
+    assert!(orphan.frame_id.is_none());
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| { d.code == "MP4_MISSING_INIT" && d.packet_id == Some(orphan.id) })
+    );
+}
+
+#[test]
 fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
     let aac = audio_fragment(aac_entry(2, &[0x11, 0x90]));
     let ac3 = audio_fragment(ac3_entry());
@@ -613,6 +646,10 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
         for (i, &supported) in order.iter().enumerate() {
             let track = &session.tracks[i];
             let init = track.init_packet.unwrap();
+            assert_eq!(
+                track.container_info.as_ref().unwrap().declared_sample_count,
+                Some(1)
+            );
             assert_eq!(track.source_track_id, session.tracks[0].source_track_id);
             assert_eq!(session.mp4_box_type(init), Some(*b"moov"));
             if i > 0 {

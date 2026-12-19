@@ -3,11 +3,11 @@
 
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
-use codec_aac::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioPresentation},
     video::{VideoCodecCommon, VideoConfig},
 };
+use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
 use media_core::{
     MediaFrame as Encoded,
     sample::{SampleClock, SamplePayload, SampleSource, SourceSpan},
@@ -274,14 +274,19 @@ pub(super) fn ingest_observed(
         }
     }
     let inventories = file.inventory_tracks()?;
-    if inventories.is_empty() {
-        let media = first_media.ok_or(Mp4AdapterError::MissingMoov)?;
+    let missing_init = match inventories.first() {
+        None => Some(first_media.ok_or(Mp4AdapterError::MissingMoov)?),
+        Some(first) => file.boxes()[..first.init_box]
+            .iter()
+            .position(|b| b.box_type == FourCC::MOOF)
+            .map(|index| PacketId(index as u32)),
+    };
+    if let Some(media) = missing_init {
         draft
             .container_configs
             .mp4
             .index_warnings
             .push(IndexWarning::MissingInit(media));
-        return Ok(draft);
     }
 
     let mut offset = 0;
@@ -412,7 +417,35 @@ struct TrackAccounting {
 
 fn preview_limit(codec: &CodecKind, config: Option<&Encoded>) -> Option<TrackCapabilityReason> {
     if codec.supports_video_preview() {
-        return None;
+        // avc3/hev1 can supply parameter sets in-band. Check known restrictions
+        // only when this sample has an effective sequence configuration.
+        let Encoded::VideoConfig { config, .. } = config? else {
+            return None;
+        };
+        return match config.as_ref() {
+            VideoConfig::H264(avc) => {
+                let sps = avc.sps.as_ref()?;
+                // OpenH264 accepts monochrome and 4:2:0, both progressive 8-bit.
+                (!sps.frame_mbs_only()
+                    || sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
+                    || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
+                    || matches!(
+                        sps.get_chroma_format_idc(),
+                        Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
+                    ))
+                .then_some(TrackCapabilityReason::UnsupportedAvcFormat)
+            }
+            VideoConfig::Hevc(hevc) => {
+                let sps = hevc.sps.as_ref()?;
+                (!crate::model::supports_hevc_preview_format(
+                    sps.chroma_format_idc.as_u8(),
+                    sps.bit_depth_luma.get(),
+                    sps.bit_depth_chroma.get(),
+                ))
+                .then_some(TrackCapabilityReason::UnsupportedHevcFormat)
+            }
+            _ => None,
+        };
     }
     if !matches!(codec, CodecKind::Aac | CodecKind::Opus) {
         return Some(TrackCapabilityReason::NoPreviewDecoder {
@@ -425,17 +458,7 @@ fn preview_limit(codec: &CodecKind, config: Option<&Encoded>) -> Option<TrackCap
         });
     };
     match config.as_ref() {
-        AudioConfig::AAC(asc) => {
-            // Explicit SBR/PS wraps the core object type. An implicit sync
-            // extension leaves the decoder's first object type unchanged.
-            let outer = if asc.extension_audio_object_type == AudioObjectType::SBR {
-                AudioObjectType::SBR
-            } else {
-                asc.audio_object_type
-            };
-            (!crate::model::supports_aac_preview(outer))
-                .then_some(TrackCapabilityReason::UnsupportedAacProfile)
-        }
+        AudioConfig::AAC(asc) => crate::model::aac_preview_limit(asc),
         AudioConfig::Opus(opus) => {
             let family = opus.channel_mapping.as_ref().map_or(0, |m| m.family());
             (!crate::model::supports_opus_preview(family))
@@ -670,6 +693,83 @@ impl Mp4Indexer {
                 .entry((init_packet, inv.track_id))
                 .or_insert_with(|| Track::new(id));
         }
+    }
+
+    /// Local playlists interleave independent renditions. Bind each captured moof
+    /// once via the sample lineage, even if a different moov was received later.
+    pub fn finalize_recording(
+        &self,
+        draft: &mut IngestDraft,
+        source: &ByteSource,
+        observer: &mut dyn crate::IndexObserver,
+    ) -> AnalyzerResult<()> {
+        let mut unique = HashMap::new();
+        for &(init, id) in self.tracks.keys() {
+            unique
+                .entry(id)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(init));
+        }
+        let mut ambiguous = std::collections::HashSet::new();
+        for packet in &draft.packets {
+            if packet.index.is_multiple_of(128) {
+                observer.checkpoint(crate::IndexPhase::Packets {
+                    processed: packet.index,
+                    count: draft.packets.len(),
+                })?;
+            }
+            let start = packet.byte_range.start;
+            if packet.inspect_target != InspectTarget::IsobmffBox
+                || packet.byte_range.len() < 8
+                || source.slice(start + 4..start + 8)? != b"moof"
+            {
+                continue;
+            }
+            let init = packet
+                .frame_id
+                .and_then(|id| draft.container_configs.mp4.frames.get(&id))
+                .map(|record| record.init);
+            let raw = source.slice_bytes(packet.byte_range.clone())?;
+            for (id, count) in mp4_adapter::inventory::fragment_sample_counts(raw)? {
+                if count == 0 {
+                    continue;
+                }
+                // A fragment carrying only unselected tracks can have no linked
+                // frame at all. Never assign a repeated ID to an arbitrary init.
+                let Some(init) = init.or_else(|| unique.get(&id).copied().flatten()) else {
+                    ambiguous.insert(id);
+                    continue;
+                };
+                let Some(track) = self.tracks.get(&(init, id)) else {
+                    continue;
+                };
+                if let Some(info) = &mut draft.tracks[track.id.0 as usize].container_info {
+                    info.declared_sample_count = info
+                        .declared_sample_count
+                        .and_then(|n| n.checked_add(count));
+                    if matches!(
+                        info.capabilities.reason,
+                        Some(
+                            TrackCapabilityReason::EmptyTrack
+                                | TrackCapabilityReason::NoMediaFragmentsYet
+                        )
+                    ) {
+                        info.capabilities.reason = None;
+                    }
+                }
+            }
+        }
+        for track in &mut draft.tracks {
+            if track
+                .source_track_id
+                .is_some_and(|id| ambiguous.contains(&id))
+                && let Some(info) = &mut track.container_info
+            {
+                info.declared_sample_count = None;
+            }
+        }
+        self.finalize_capabilities(draft);
+        Ok(())
     }
 
     /// Reconcile pre-registered track capabilities with the frames actually indexed by demuxing.
@@ -1105,6 +1205,82 @@ mod tests {
     }
 
     #[test]
+    fn preview_checks_video_sequence_formats() {
+        use std::num::NonZeroU32;
+
+        use codec_common::video::{H264VideoConfig, HevcVideoConfig};
+        use codec_h264::{nalu::NalUnit, sps::Sps};
+        use codec_hevc::params::{HevcBitDepth, HevcChromaFormatIdc, HevcSps};
+        use wire_codec::WireDecode;
+
+        let limit = |config: VideoConfig| {
+            preview_limit(
+                &VideoCodecCommon::from(&config).into(),
+                Some(&Encoded::VideoConfig {
+                    timestamp_nano: 0,
+                    config: Box::new(config),
+                    layer_id: None,
+                }),
+            )
+        };
+        let avc = |bytes: &'static [u8]| {
+            let nalu = NalUnit::decode_exact(Bytes::from_static(bytes)).unwrap();
+            limit(
+                H264VideoConfig {
+                    sps: Some(Sps::try_from(&nalu).unwrap()),
+                    pps: None,
+                    sps_ext: None,
+                    avc_decoder_configuration_record: None,
+                }
+                .into(),
+            )
+        };
+        // x264, 64x64 at 5 fps, 8-bit High and High 4:4:4 Predictive.
+        assert_eq!(
+            avc(&[
+                0x67, 0x64, 0, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0,
+                0x28, 0x3c, 0x48, 0x96, 0x58,
+            ]),
+            None
+        );
+        assert_eq!(
+            avc(&[
+                0x67, 0xf4, 0, 0x0a, 0x91, 0x9b, 0x28, 0x84, 0xd8, 8, 0x80, 0, 0, 3, 0, 0x80, 0, 0,
+                5, 7, 0x89, 0x12, 0xcb,
+            ]),
+            Some(TrackCapabilityReason::UnsupportedAvcFormat)
+        );
+
+        let hevc = |sps| {
+            limit(
+                HevcVideoConfig {
+                    sps: Some(sps),
+                    ..Default::default()
+                }
+                .into(),
+            )
+        };
+        let dim = NonZeroU32::new(64).unwrap();
+        let mut sps = HevcSps::minimal_main(dim, dim, Default::default());
+        for depth in [HevcBitDepth::BIT8, HevcBitDepth::BIT10, HevcBitDepth::BIT12] {
+            sps.bit_depth_luma = depth;
+            sps.bit_depth_chroma = depth;
+            assert_eq!(hevc(sps), None);
+        }
+        sps.bit_depth_luma = HevcBitDepth::BIT8;
+        assert_eq!(
+            hevc(sps),
+            Some(TrackCapabilityReason::UnsupportedHevcFormat)
+        );
+        sps.bit_depth_chroma = HevcBitDepth::BIT8;
+        sps.chroma_format_idc = HevcChromaFormatIdc::Chroma444;
+        assert_eq!(
+            hevc(sps),
+            Some(TrackCapabilityReason::UnsupportedHevcFormat)
+        );
+    }
+
+    #[test]
     fn preview_checks_the_signalled_aac_profile_and_opus_mapping() {
         use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
         use codec_opus::head::OpusHead;
@@ -1126,6 +1302,15 @@ mod tests {
             )
         };
         assert_eq!(aac(&[0x11, 0x90]), None);
+        assert_eq!(aac(&[0x11, 0x90, 0x56, 0xe5, 0]), None);
+        assert_eq!(
+            aac(&[0x11, 0xb0, 0x56, 0xe5, 0]),
+            Some(TrackCapabilityReason::UnsupportedAacChannels { configuration: 6 })
+        );
+        assert_eq!(
+            aac(&[0x11, 0x94]),
+            Some(TrackCapabilityReason::UnsupportedAacFrameLength)
+        );
         // The nested AAC-LC core alone does not make explicit HE-AAC playable.
         assert_eq!(
             aac(&[0x2b, 0x11, 0x88, 0]),

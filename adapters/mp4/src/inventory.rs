@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
 use codec_common::audio::AudioConfig;
 use mp4_formats::{
@@ -13,11 +14,13 @@ use mp4_formats::{
     fourcc::FourCC,
     header::BoxHeader,
 };
-use wire_codec::{ByteReader, WireDecode};
+use wire_codec::{ByteReader, WireCodecError, WireDecode};
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
 use crate::{
     demux::Mp4DemuxConfig,
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+    fragment::{MAX_FILE_FRAGMENT_SAMPLES, decode_moof},
     track::{DecodedTrackConfig, decode_sample_entry},
 };
 
@@ -143,7 +146,8 @@ pub struct Mp4TrackInventory {
     pub timescale: u32,
     pub duration_ticks: Option<u64>,
     pub duration_ms: Option<u64>,
-    pub sample_count: u32,
+    /// Samples declared by the flat sample table and all associated fragment runs.
+    pub sample_count: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub sample_rate: Option<u32>,
@@ -151,6 +155,26 @@ pub struct Mp4TrackInventory {
     pub encrypted: bool,
     pub capabilities: Mp4TrackCapabilities,
     pub box_spans: Mp4TrackBoxSpans,
+}
+
+impl Mp4TrackInventory {
+    pub(crate) fn add_fragment_samples(&mut self, count: u64) -> Mp4AdapterResult<()> {
+        self.sample_count = self.sample_count.checked_add(count).ok_or_else(|| {
+            Mp4AdapterError::InvalidFragment("track sample count overflow".into())
+        })?;
+        if self.sample_count > 0
+            && matches!(
+                self.capabilities.reason,
+                Some(
+                    Mp4TrackCapabilityReason::EmptyTrack
+                        | Mp4TrackCapabilityReason::NoMediaFragmentsYet
+                )
+            )
+        {
+            self.capabilities.reason = None;
+        }
+        Ok(())
+    }
 }
 
 /// Inventory of every declared track inside one `moov` box in file order.
@@ -162,6 +186,29 @@ pub struct Mp4MoovTrackInventory {
 }
 
 impl Mp4MoovTrackInventory {
+    /// Inventory a single complete captured moov, retaining absolute byte positions.
+    pub fn from_moov_box(init_box: usize, start: u64, bytes: Bytes) -> Mp4AdapterResult<Self> {
+        let (header, payload) = captured_payload(bytes, FourCC::MOOV)?;
+        let payload_start = start
+            .checked_add(header.header_size)
+            .ok_or(Mp4FormatError::SizeOverflow("moov payload offset"))?;
+        Self::from_moov_payload(init_box, payload_start, payload)
+    }
+
+    pub(crate) fn from_moov_payload(
+        init_box: usize,
+        payload_start: u64,
+        payload: Bytes,
+    ) -> Mp4AdapterResult<Self> {
+        let moov = MovieBox::decode_exact(payload.clone())?;
+        let spans = scan_moov_track_spans(&payload, payload_start)?;
+        Ok(Self {
+            init_box,
+            is_fragmented: moov.has_mvex(),
+            tracks: inventory_moov_tracks_with(&moov, &spans),
+        })
+    }
+
     /// Select from this initialization only, preserving file order within each enabled group.
     /// An absent candidate must disable the kind to prevent automatic selection of an
     /// incompatible description by the playback demuxer.
@@ -184,15 +231,61 @@ impl Mp4MoovTrackInventory {
     }
 }
 
-/// Enumerate every `moov/trak` in file order independently of playback selection and decoders.
-pub fn inventory_moov_tracks(moov: &MovieBox) -> Vec<Mp4TrackInventory> {
-    inventory_moov_tracks_with(moov, moov.has_mvex(), false, &[])
+fn captured_payload(bytes: Bytes, expected: FourCC) -> Mp4FormatResult<(BoxHeader, Bytes)> {
+    let (header, payload) = BoxHeader::decode_prefix(bytes)?;
+    if header.box_type != expected {
+        return Err(Mp4FormatError::UnexpectedBoxType {
+            expected,
+            actual: header.box_type,
+        });
+    }
+    if let Some(size) = header.payload_size {
+        let actual = payload.len() as u64;
+        if actual < size {
+            return Err(Mp4FormatError::BoxTruncated {
+                box_type: expected,
+                expected: size,
+                actual,
+            });
+        }
+        if actual > size {
+            return Err(WireCodecError::TrailingBytes((actual - size) as usize).into());
+        }
+    }
+    Ok((header, payload))
 }
 
-pub(crate) fn inventory_moov_tracks_with(
+/// Return one (source track ID, declared samples) pair per traf of a complete moof.
+/// A track can have multiple trafs. The caller owns the initialization association.
+pub fn fragment_sample_counts(bytes: Bytes) -> Mp4AdapterResult<Vec<(u32, u64)>> {
+    let (_, payload) = captured_payload(bytes, FourCC::MOOF)?;
+    counts_from_moof_payload(payload)
+}
+
+pub(crate) fn counts_from_moof_payload(payload: Bytes) -> Mp4AdapterResult<Vec<(u32, u64)>> {
+    let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
+    // The shared preflight limits the sum across *all* runs in this moof.
+    Ok(moof
+        .trafs
+        .iter()
+        .map(|traf| {
+            let count = traf
+                .truns
+                .iter()
+                .map(|run| u64::from(run.sample_count))
+                .sum();
+            (traf.tfhd.track_id, count)
+        })
+        .collect())
+}
+
+/// Enumerate every `moov/trak` in file order independently of playback selection and decoders.
+pub fn inventory_moov_tracks(moov: &MovieBox) -> Vec<Mp4TrackInventory> {
+    inventory_moov_tracks_with(moov, &[])
+}
+
+fn inventory_moov_tracks_with(
     moov: &MovieBox,
-    is_fragmented: bool,
-    has_fragments: bool,
     spans: &[Mp4TrackBoxSpans],
 ) -> Vec<Mp4TrackInventory> {
     moov.tracks
@@ -200,7 +293,7 @@ pub(crate) fn inventory_moov_tracks_with(
         .enumerate()
         .map(|(index, trak)| {
             let box_spans = spans.get(index).cloned().unwrap_or_default();
-            inventory_single_track(moov, trak, is_fragmented, has_fragments, box_spans)
+            inventory_single_track(moov, trak, box_spans)
         })
         .collect()
 }
@@ -208,8 +301,6 @@ pub(crate) fn inventory_moov_tracks_with(
 fn inventory_single_track(
     moov: &MovieBox,
     trak: &TrackBox,
-    is_fragmented: bool,
-    has_fragments: bool,
     box_spans: Mp4TrackBoxSpans,
 ) -> Mp4TrackInventory {
     let track_id = trak.tkhd.track_id;
@@ -260,8 +351,7 @@ fn inventory_single_track(
         primary_decoded.as_ref(),
         encrypted_entry,
         sample_count,
-        is_fragmented,
-        has_fragments,
+        moov.has_mvex(),
     );
 
     Mp4TrackInventory {
@@ -278,7 +368,7 @@ fn inventory_single_track(
         timescale,
         duration_ticks,
         duration_ms,
-        sample_count,
+        sample_count: u64::from(sample_count),
         width,
         height,
         sample_rate,
@@ -579,7 +669,6 @@ fn classify_capability(
     encrypted_entry: Option<&SampleEntry>,
     sample_count: u32,
     is_fragmented: bool,
-    has_fragments: bool,
 ) -> (bool, Option<Mp4TrackCapabilityReason>) {
     if let Some(entry) = encrypted_entry {
         let original_format = match entry {
@@ -670,7 +759,7 @@ fn classify_capability(
 
     let reason = if sample_count == 0 && !is_fragmented {
         Some(Mp4TrackCapabilityReason::EmptyTrack)
-    } else if sample_count == 0 && is_fragmented && !has_fragments {
+    } else if sample_count == 0 {
         Some(Mp4TrackCapabilityReason::NoMediaFragmentsYet)
     } else {
         None
@@ -680,7 +769,7 @@ fn classify_capability(
 
 /// Header-only scan locating every `moov/trak` and its `mdia/minf/stbl/stsd` byte range.
 /// Never builds a syntax tree or reads sample tables.
-pub(crate) fn scan_moov_track_spans(
+fn scan_moov_track_spans(
     moov_payload: &[u8],
     moov_payload_start: u64,
 ) -> Mp4FormatResult<Vec<Mp4TrackBoxSpans>> {

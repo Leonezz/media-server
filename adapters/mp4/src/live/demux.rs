@@ -10,7 +10,7 @@ use wire_codec::WireDecode;
 use crate::{
     demux::{DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace},
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    fragment::precheck_moof_sample_limit,
+    fragment::decode_moof,
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
@@ -328,8 +328,7 @@ impl Fmp4StreamDemuxEngine {
                     "encountered next moof before mdat for previous fragment".into(),
                 ));
             }
-            precheck_moof_sample_limit(&payload, self.config.max_samples_per_fragment)?;
-            let moof = MovieFragmentBox::decode_exact(payload)?;
+            let moof = decode_moof(payload, self.config.max_samples_per_fragment)?;
             let (total_samples, total_bytes) = count_moof_samples_and_bytes(
                 &moof,
                 self.tracks.trex(),
