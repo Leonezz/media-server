@@ -45,6 +45,7 @@ impl<T: WireTap> Session<'_, T> {
                     MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::VideoTrack { .. }
                     | MoqClientEngineEvent::MediaInterrupted { .. }
+                    | MoqClientEngineEvent::ObjectRejected { .. }
                     | MoqClientEngineEvent::Frame(_)
                     | MoqClientEngineEvent::FetchCompleted(_)
                     | MoqClientEngineEvent::PublishReady

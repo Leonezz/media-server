@@ -8,8 +8,12 @@ use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
 use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
-use media_core::delivery::DeliveryPolicy;
-use moq_client::client::{MoqClient, MoqClientConfig, MoqControl};
+use media_core::{MediaFrame, delivery::DeliveryPolicy};
+use moq_client::{
+    client::{MoqClient, MoqClientConfig, MoqControl},
+    engine::MoqFetchBatch,
+    errors::MoqClientError,
+};
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
     transport::params::SubscriptionFilter,
@@ -20,6 +24,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WebRtcControl};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     cli::{
@@ -401,30 +406,24 @@ pub fn spawn_protocol_pull_source(
                             cancel_fetch.cancelled().await;
                             hard_cancel_fetch.cancel();
                         }));
+                    let end = Location {
+                        group: GroupId(10),
+                        object: ObjectId(1000),
+                    };
                     let batch = client
-                        .fetch(
-                            &cfg.url,
-                            "video",
-                            Location::ZERO,
-                            Location {
-                                group: GroupId(10),
-                                object: ObjectId(1000),
-                            },
-                        )
-                        .await?;
+                        .fetch(&cfg.url, "video", Location::ZERO, end)
+                        .await
+                        .ctx(ClientError::MoqFetch, |e| {
+                            frame!(
+                                "client.moq_fetch",
+                                end_group = end.group.0,
+                                end_object = end.object.0
+                            )
+                            .with_reason(e.diagnostic())
+                        })?;
                     drop(stopper);
                     let objects_len = batch.objects.len();
-                    let frames_len = batch.frames.len() as u64;
-                    for seq_frame in batch.frames {
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            res = frame_tx.send(seq_frame.frame) => {
-                                if res.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let frames_len = deliver_fetch(batch, &frame_tx, &cancel).await?;
                     return Ok(SourceReport {
                         kind: "moq-fetch".into(),
                         target: Some(redact_url_str(&cfg.url)),
@@ -474,6 +473,34 @@ pub fn spawn_protocol_pull_source(
         task,
         keyframe_tx: None,
     })
+}
+
+async fn deliver_fetch(
+    batch: MoqFetchBatch,
+    tx: &mpsc::Sender<MediaFrame>,
+    cancel: &CancellationToken,
+) -> ClientResult<u64> {
+    let objects = batch.objects.len();
+    drop(batch.objects);
+    let mut delivered = 0;
+    for item in batch.frame_prefix {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = tx.send(item.frame) => {
+                if result.is_err() {
+                    break;
+                }
+                delivered += 1;
+            }
+        }
+    }
+    batch
+        .decode_result
+        .map_err(MoqClientError::from)
+        .ctx(ClientError::MoqFetch, |e| {
+            frame!("client.deliver_moq_fetch", objects, delivered).with_reason(e.diagnostic())
+        })?;
+    Ok(delivered)
 }
 
 fn layer_switches(
@@ -527,4 +554,68 @@ fn moq_controls(cfg: &ProtocolPullConfig) -> Vec<(Duration, MoqControl)> {
     live_controls(cfg)
         .map(|(after, cmd)| (after, MoqControl::Client(cmd)))
         .collect()
+}
+
+#[tokio::test]
+async fn standalone_fetch_delivers_the_prefix_and_reports_failed_media() {
+    use client_utils::sink::SequencedMediaFrame;
+    use moq_client::errors::ObjectFailure;
+    use yams_diagnostics::{ContextError, find_source, reason};
+
+    let prefix = || {
+        vec![SequencedMediaFrame {
+            frame_seq: 1,
+            received_at: Instant::now(),
+            frame: MediaFrame::Metadata {
+                timestamp_nano: 7,
+                metadata: Default::default(),
+            },
+        }]
+    };
+    let (tx, mut rx) = mpsc::channel(1);
+    let error = ContextError::with_frame(
+        std::io::Error::other("PRIVATE_CONTENT"),
+        frame!("moq.fetch_object", object = 2u64).with_reason(reason!("moq.test_corrupt")),
+    )
+    .into_variant(ObjectFailure::Fetch);
+    let cancel = CancellationToken::new();
+    let err = deliver_fetch(
+        MoqFetchBatch {
+            objects: vec![],
+            frame_prefix: prefix(),
+            decode_result: Err(error.into()),
+        },
+        &tx,
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rx.try_recv().unwrap().get_presentation_timestamp_ns(), 7);
+    assert!(matches!(err, ClientError::MoqFetch(_)));
+    assert!(find_source::<std::io::Error>(&err).is_some());
+    let report = err.public_message();
+    for part in [
+        "client.deliver_moq_fetch",
+        "delivered=1",
+        "object=2",
+        "moq.test_corrupt",
+    ] {
+        assert!(report.contains(part), "{report}");
+    }
+    assert!(!report.contains("PRIVATE_CONTENT"));
+    drop(rx);
+    assert_eq!(
+        deliver_fetch(
+            MoqFetchBatch {
+                objects: vec![],
+                frame_prefix: prefix(),
+                decode_result: Ok(()),
+            },
+            &tx,
+            &cancel
+        )
+        .await
+        .unwrap(),
+        0
+    );
 }

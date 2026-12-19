@@ -246,7 +246,9 @@ impl<T: WireTap> MoqClient<T> {
     }
 
     /// Execute a standalone MOQT `FETCH` for `track_name` in `[start, end]` inclusive, returning both
-    /// raw [`crate::engine::FetchedMoqObject`]s and depackaged [`client_utils::sink::SequencedMediaFrame`]s.
+    /// raw [`crate::engine::FetchedMoqObject`]s and the contiguous [`MoqFetchBatch::frame_prefix`].
+    /// A complete transfer can contain malformed media. Check [`MoqFetchBatch::decode_result`]
+    /// after delivering the prefix to distinguish that case from successful decoding.
     pub async fn fetch(
         &self,
         url: &str,

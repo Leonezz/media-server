@@ -24,6 +24,8 @@ impl<T: WireTap> Session<'_, T> {
                     MoqClientEngineEvent::FetchCompleted(batch) => {
                         return Ok(batch);
                     }
+                    // A required catalog subscription failed before the batch was ready.
+                    MoqClientEngineEvent::ObjectRejected { error, .. } => return Err(error.into()),
                     MoqClientEngineEvent::PublishFailed(error) => return Err(error.into()),
                     MoqClientEngineEvent::RequestRejected { code, .. } => {
                         return Err(MoqClientError::RequestRejected { code });

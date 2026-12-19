@@ -106,6 +106,9 @@ pub enum ClientError {
 
     #[error("moq client error: {0}")]
     Moq(#[from] moq_client::errors::MoqClientError),
+    #[context]
+    #[error("standalone MoQ fetch failed")]
+    MoqFetch,
 
     #[error("{0}")]
     TurnConfig(#[from] TurnConfigError),
@@ -301,6 +304,7 @@ impl ClientError {
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(error) => error.diagnostic_or("client.moq"),
+            Self::MoqFetch(error) => error.diagnostic_or("client.moq_fetch"),
             Self::TurnConfig(error) => match error {
                 TurnConfigError::Scheme => reason!("turn.scheme"),
                 TurnConfigError::MissingHost => reason!("turn.missing_host"),

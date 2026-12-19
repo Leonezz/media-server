@@ -865,20 +865,21 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
     .unwrap()
     .unwrap();
 
+    assert!(batch.decode_result.is_ok());
     assert!(
         !batch.objects.is_empty(),
         "expected standalone FETCH to return cached GOP video objects"
     );
     assert!(
         batch
-            .frames
+            .frame_prefix
             .iter()
             .any(|f| matches!(f.frame, MediaFrame::VideoConfig { .. })),
         "expected standalone FETCH batch to include VideoConfig from MSF catalog"
     );
     assert!(
         batch
-            .frames
+            .frame_prefix
             .iter()
             .any(|f| matches!(f.frame, MediaFrame::Video { .. })),
         "expected standalone FETCH batch to include depackaged H.264 Video frames"
