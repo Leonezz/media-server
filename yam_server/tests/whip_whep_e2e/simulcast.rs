@@ -6,7 +6,7 @@ use super::{
 };
 use tokio::time::Duration;
 
-pub(super) async fn switch_layers() {
+pub(super) async fn switch_layers(valid_audio: bool) {
     use codec_h264::{nalu::NalUnit, sps::Sps};
     use rtp_formats::{
         codec::h264::{
@@ -197,7 +197,11 @@ pub(super) async fn switch_layers() {
                 .unwrap(),
             );
             let mut raw = hdr.encode_to_vec().unwrap();
-            raw.extend_from_slice(b"SIM_OPUS");
+            if valid_audio {
+                raw.extend_from_slice(b"\xfcSIM_OPUS"); // One 20 ms stereo Opus packet.
+            } else {
+                raw.push(0x03); // Missing frame count. Video must continue on its own.
+            }
             let protected = srtp.outbound.protect_rtp(&raw).unwrap();
             whip_sock.send(&protected).await.unwrap();
         };
@@ -364,13 +368,15 @@ pub(super) async fn switch_layers() {
     let mut whep_video_ssrc: Option<u32> = None;
     let mut last_video_seq: Option<u16> = None;
     let mut last_video_ts: Option<u32> = None;
-    let mut saw_h_payload = false;
+    // Without usable audio, the mix queue may still hold the initial low-layer
+    // IDR when the first high-layer IDR arrives. Wait for live video before PATCH.
+    let mut saw_h_live = false;
 
     for _ in 0..30 {
         let Ok(Ok(n)) =
             tokio::time::timeout(Duration::from_millis(120), whep_sock.recv(&mut recv_buf)).await
         else {
-            if saw_h_payload {
+            if saw_h_live {
                 break;
             }
             continue;
@@ -382,6 +388,7 @@ pub(super) async fn switch_layers() {
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
         let pkt = RtpTrivialPacket::decode_exact(&plain[..]).unwrap();
         if pkt.header.payload_type() == 111 {
+            assert!(valid_audio, "malformed Opus reached the WHEP subscriber");
             continue;
         }
         if let Some(prev_ssrc) = whep_video_ssrc {
@@ -401,18 +408,11 @@ pub(super) async fn switch_layers() {
                 .any(|w| w == b"L_IDR_" || w == b"L_LIVE" || w == b"L_SEED"),
             "default `h` WHEP subscriber must never receive `l` layer payloads before switch"
         );
-        if pkt
-            .payload
-            .windows(8)
-            .any(|w| w == b"H_LIVE_1" || w == b"H_SEED_P")
-            || pkt.payload.windows(7).any(|w| w == b"H_IDR_0")
-        {
-            saw_h_payload = true;
-        }
+        saw_h_live |= pkt.payload.windows(8).any(|w| w == b"H_LIVE_1");
     }
     assert!(
-        saw_h_payload,
-        "WHEP subscriber must initially receive `h` layer video"
+        saw_h_live,
+        "WHEP subscriber must receive live `h` layer video before switching"
     );
 
     // 4. Invalid layer selection -> 400 Bad Request
@@ -563,6 +563,7 @@ pub(super) async fn switch_layers() {
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
         let pkt = RtpTrivialPacket::decode_exact(&plain[..]).unwrap();
         if pkt.header.payload_type() == 111 {
+            assert!(valid_audio, "malformed Opus reached the WHEP subscriber");
             continue;
         }
         // Seamless single-SSRC continuity across layer switch!

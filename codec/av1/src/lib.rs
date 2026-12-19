@@ -264,11 +264,18 @@ mod tests {
     #[test]
     fn obu_inspection_stops_at_the_unit_limit() {
         for count in [16_384, 16_385] {
-            let mut cursor = ByteReader::from_bytes([0x12, 0].repeat(count).into());
+            let bytes = Bytes::from([0x12, 0].repeat(count));
+            let split = split_av1_obus(bytes.clone());
+            let mut cursor = ByteReader::from_bytes(bytes);
             let result = Av1ObuStream::decode_wire(&mut cursor);
             if count == 16_384 {
                 assert!(result.is_ok());
+                assert_eq!(split.unwrap().len(), count);
             } else {
+                assert!(matches!(
+                    split,
+                    Err(Av1CodecError::ObuLimit { max: 16_384 })
+                ));
                 assert!(matches!(
                     result,
                     Err(Av1CodecError::ObuLimit { max: 16_384 })
@@ -306,9 +313,19 @@ mod tests {
         assert!(!state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::new())));
         let damaged = Av1Obu::new(Av1ObuType::SequenceHeader, Bytes::new());
         assert!(!state.is_keyframe(&damaged));
-        let summary = crate::seq::inspect_av1_obus(&[reduced.clone(), damaged, frame.clone()]);
-        assert_eq!(summary.sequence_header_obu, Some(reduced));
-        assert!(!summary.is_keyframe);
+        let units = [reduced, damaged, frame.clone()];
+        for error in [
+            crate::seq::inspect_av1_obus(&units).unwrap_err(),
+            split_av1_obus(encode_av1_obus(&units)).unwrap_err(),
+            inspect_av1_sample(encode_av1_obus(&units)).unwrap_err(),
+        ] {
+            assert!(matches!(error, Av1CodecError::StreamObu(_)));
+            assert!(
+                yams_diagnostics::DiagnosticReport::capture(&error)
+                    .to_string()
+                    .contains("index=1")
+            );
+        }
         assert!(!state.is_keyframe(&frame));
         assert!(state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0]))));
     }

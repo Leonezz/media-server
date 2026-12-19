@@ -13,6 +13,8 @@ use wire_codec::{
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
     obu::{Av1Obu, Av1ObuStream, Av1ObuType},
@@ -947,25 +949,42 @@ impl Av1SequenceState {
     }
 }
 
-/// Inspect a slice of [`Av1Obu`]s for an in-band `SequenceHeader` and `KEY_FRAME` (`OBU_FRAME` / `OBU_FRAME_HEADER`).
-pub fn inspect_av1_obus(obus: &[Av1Obu]) -> Av1TemporalUnitInfo {
-    let mut info = Av1TemporalUnitInfo::default();
-    let mut state = Av1SequenceState::default();
-    for obu in obus {
-        if obu.header.obu_type == Av1ObuType::SequenceHeader {
-            // The temporal-unit summary retains its last successfully parsed header.
-            if let Ok(seq) = Av1SequenceHeader::from_obu(obu) {
-                state.reduced_still_picture_header = seq.reduced_still_picture_header;
-                info.sequence_header = Some(seq);
-                info.sequence_header_obu = Some(obu.clone());
-            } else {
-                state = Av1SequenceState::default();
+impl Av1TemporalUnitInfo {
+    pub(crate) fn observe(
+        &mut self,
+        obu: &Av1Obu,
+        sequence: impl FnOnce() -> Av1CodecResult<Av1SequenceHeader>,
+    ) -> Av1CodecResult<()> {
+        match obu.header.obu_type {
+            Av1ObuType::SequenceHeader => {
+                self.sequence_header = Some(sequence()?);
+                self.sequence_header_obu = Some(obu.clone());
             }
-        } else {
-            info.is_keyframe |= state.is_keyframe(obu);
+            Av1ObuType::Frame | Av1ObuType::FrameHeader => {
+                let reduced = self
+                    .sequence_header
+                    .as_ref()
+                    .is_some_and(|s| s.reduced_still_picture_header);
+                self.is_keyframe |= is_av1_frame_obu_keyframe(&obu.payload, reduced);
+            }
+            _ => {}
         }
+        Ok(())
     }
-    info
+}
+
+/// Inspect a complete temporal unit. A malformed in-band header invalidates
+/// the unit even when an earlier header was valid.
+pub fn inspect_av1_obus(obus: &[Av1Obu]) -> Av1CodecResult<Av1TemporalUnitInfo> {
+    Av1ObuStream::check_count(obus.len())?;
+    let mut info = Av1TemporalUnitInfo::default();
+    for (index, obu) in obus.iter().enumerate() {
+        info.observe(obu, || Av1SequenceHeader::from_obu(obu))
+            .ctx(Av1CodecError::StreamObu, |error| {
+                frame!("av1.inspect_obu", index).with_reason(error.diagnostic())
+            })?;
+    }
+    Ok(info)
 }
 
 /// Inspect a raw low-overhead AV1 OBU sample (`Bytes`) for `SequenceHeader` and `KEY_FRAME`.

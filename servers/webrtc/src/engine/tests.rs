@@ -168,29 +168,54 @@ a=rtpmap:96 VP8/90000\r\n"
     let (pkm, pprof) = pub_keys.unwrap();
     let mut pub_srtp = SrtpContextPair::from_dtls_keying_material(&pkm, pprof, false).unwrap();
 
-    // Send SRTP-encrypted VP8 keyframe from simulated WHIP client
-    let vp8_rtp = RtpTrivialPacket::new(
-        RtpHeaderBuilder::new(96u8.try_into().unwrap())
-            .marker(true)
-            .sequence_number(10)
-            .timestamp(90_000)
-            .ssrc(0xCAFE_0001)
-            .build(),
-        Bytes::from_static(&[
-            0x10, 0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00, 0x77,
-        ]),
-    )
-    .encode_to_bytes()
-    .unwrap();
-    let encrypted_vp8 = pub_srtp.outbound.protect_rtp(&vp8_rtp).unwrap();
-    whip_engine
-        .handle_packet(
-            now + Duration::from_millis(10),
-            TransportId::UdpV4,
-            pub_addr,
-            &encrypted_vp8,
+    // A rejected frame ahead of the real timeline must not leave the first
+    // valid keyframe with a negative presentation time.
+    let mut send = |peer: &mut WebRtcPeerEngine, seq, ts, marker, at, payload| {
+        let packet = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(96u8.try_into().unwrap())
+                .marker(marker)
+                .sequence_number(seq)
+                .timestamp(ts)
+                .ssrc(0xCAFE_0001)
+                .build(),
+            Bytes::from_static(payload),
         )
+        .encode_to_bytes()
         .unwrap();
+        let encrypted = pub_srtp.outbound.protect_rtp(&packet).unwrap();
+        peer.handle_packet(at, TransportId::UdpV4, pub_addr, &encrypted)
+            .unwrap();
+    };
+    send(&mut whip_engine, 9, 180_000, true, now, &[0x80]);
+    assert_eq!(
+        whip_engine.ingress.video_layers[0].rejected_packets.total(),
+        1
+    );
+    assert!(whip_engine.ingress.video_layers[0].ts_anchor.is_none());
+
+    let start = now + Duration::from_millis(5);
+    send(
+        &mut whip_engine,
+        10,
+        90_000,
+        false,
+        start,
+        &[0x10, 0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A],
+    );
+    let layer = &whip_engine.ingress.video_layers[0];
+    assert_eq!(layer.first_fragment, Some((90_000, start)));
+    assert!(layer.ts_anchor.is_none());
+    send(
+        &mut whip_engine,
+        11,
+        90_000,
+        true,
+        now + Duration::from_millis(10),
+        &[0, 0x40, 0x01, 0xF0, 0x00, 0x77],
+    );
+    let layer = &whip_engine.ingress.video_layers[0];
+    assert!(layer.first_fragment.is_none());
+    assert!(layer.ts_anchor.is_some());
 
     let mut ingested = Vec::new();
     while let Some(ev) = whip_engine.pop_event() {
@@ -201,6 +226,7 @@ a=rtpmap:96 VP8/90000\r\n"
     assert_eq!(ingested.len(), 2);
     assert!(matches!(ingested[0], MediaFrame::VideoConfig { .. }));
     assert!(matches!(ingested[1], MediaFrame::Video { .. }));
+    assert_eq!(ingested[1].get_presentation_timestamp_ns(), 0);
 
     // 2. Build pure Sans-I/O WHEP player peer engine and verify Simulcast layer switch + SRTP output!
     let mut whep_ice = IceAgent::new(now, IceAgentConfig::default());

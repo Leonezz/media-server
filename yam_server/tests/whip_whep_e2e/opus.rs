@@ -28,6 +28,9 @@ fn make_test_opus_frame(ts_ms: u64, payload: &[u8]) -> stream_center::gop::Media
         FrameType,
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
     };
+    // Code 0, stereo, 20 ms at 48 kHz. The rest is a transport marker.
+    let mut packet = vec![0xfc];
+    packet.extend_from_slice(payload);
     stream_center::gop::MediaFrame::Audio {
         frame_info: AudioFrameInfo::new(
             AudioCodecCommon::OPUS,
@@ -37,7 +40,7 @@ fn make_test_opus_frame(ts_ms: u64, payload: &[u8]) -> stream_center::gop::Media
             ChannelLayout::Stereo,
             ts_ms * 1_000_000,
         ),
-        payload: tokio_util::bytes::Bytes::copy_from_slice(payload),
+        payload: packet.into(),
     }
 }
 
@@ -212,7 +215,7 @@ impl Loopback {
                 tokio::select! {
                     item = self.output.next() => {
                         if let MediaFrame::Audio { payload: audio, .. } = item.expect("WHEP ended before Opus")
-                            && audio.as_ref() == payload
+                            && audio.strip_prefix(&[0xfc]) == Some(payload)
                         {
                             return;
                         }

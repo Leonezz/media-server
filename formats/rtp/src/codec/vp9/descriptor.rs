@@ -23,18 +23,14 @@ pub enum Vp9PictureId {
 impl Vp9PictureId {
     pub fn try_seven_bit(id: u8) -> Result<Self, RtpError> {
         if id > 0x7F {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "7-bit VP9 PictureID {id} exceeds 127"
-            )));
+            return Err(RtpError::payload_field("vp9.picture_id_7", id, 0, 127));
         }
         Ok(Self::SevenBit(PictureId7::from_masked(id)))
     }
 
     pub fn try_fifteen_bit(id: u16) -> Result<Self, RtpError> {
         if id > 0x7FFF {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "15-bit VP9 PictureID {id} exceeds 32767"
-            )));
+            return Err(RtpError::payload_field("vp9.picture_id_15", id, 0, 32767));
         }
         Ok(Self::FifteenBit(PictureId15::from_masked(id)))
     }
@@ -111,9 +107,7 @@ impl Vp9PDiff {
 
     pub fn try_new(val: u8) -> Result<Self, RtpError> {
         if val == 0 || val > 0x7F {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "RFC 9628 P_DIFF must be in 1..=127, got {val}"
-            )));
+            return Err(RtpError::payload_field("vp9.p_diff", val, 1, 127));
         }
         Ok(Self(NonZeroU8::new(val).unwrap()))
     }
@@ -177,10 +171,7 @@ impl Vp9PDiffList {
 
     pub fn try_from_u8_slice(raw: &[u8]) -> Result<Self, RtpError> {
         if raw.len() > 3 {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "RFC 9628 allows at most 3 P_DIFF entries, got {}",
-                raw.len()
-            )));
+            return Err(RtpError::payload_field("vp9.p_diff_count", raw.len(), 0, 3));
         }
         let mut out = Self::EMPTY;
         for &v in raw {
@@ -191,8 +182,11 @@ impl Vp9PDiffList {
 
     pub fn push(&mut self, pd: Vp9PDiff) -> Result<(), RtpError> {
         if self.len >= 3 {
-            return Err(RtpError::Vp9SequenceFailed(
-                "RFC 9628 allows at most 3 P_DIFF entries".to_owned(),
+            return Err(RtpError::payload_field(
+                "vp9.p_diff_count",
+                self.len() + 1,
+                0,
+                3,
             ));
         }
         self.items[self.len as usize] = pd;
@@ -239,10 +233,7 @@ impl TryFrom<&[Vp9PDiff]> for Vp9PDiffList {
 
     fn try_from(raw: &[Vp9PDiff]) -> Result<Self, Self::Error> {
         if raw.len() > 3 {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "RFC 9628 allows at most 3 P_DIFF entries, got {}",
-                raw.len()
-            )));
+            return Err(RtpError::payload_field("vp9.p_diff_count", raw.len(), 0, 3));
         }
         let mut out = Self::EMPTY;
         for &pd in raw {
@@ -268,10 +259,11 @@ impl Vp9LayerHeader {
         sid: u8,
         inter_layer_predicted: bool,
     ) -> Result<Self, RtpError> {
-        if tid > 7 || sid > 7 {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "VP9 layer indices out of 3-bit range: tid={tid}, sid={sid}"
-            )));
+        if tid > 7 {
+            return Err(RtpError::payload_field("vp9.temporal_id", tid, 0, 7));
+        }
+        if sid > 7 {
+            return Err(RtpError::payload_field("vp9.spatial_id", sid, 0, 7));
         }
         Ok(Self {
             tid,
@@ -358,12 +350,10 @@ pub struct Vp9SpatialResolution {
 
 impl Vp9SpatialResolution {
     pub fn try_new(width: u16, height: u16) -> Result<Self, RtpError> {
-        let w = NonZeroU16::new(width).ok_or_else(|| {
-            RtpError::Vp9SequenceFailed("VP9 SS spatial layer width cannot be 0".to_owned())
-        })?;
-        let h = NonZeroU16::new(height).ok_or_else(|| {
-            RtpError::Vp9SequenceFailed("VP9 SS spatial layer height cannot be 0".to_owned())
-        })?;
+        let w = NonZeroU16::new(width)
+            .ok_or_else(|| RtpError::payload_field("vp9.width", width, 1, u16::MAX as usize))?;
+        let h = NonZeroU16::new(height)
+            .ok_or_else(|| RtpError::payload_field("vp9.height", height, 1, u16::MAX as usize))?;
         Ok(Self {
             width: w,
             height: h,
@@ -402,9 +392,7 @@ impl Vp9PictureGroupEntry {
         p_diffs: Vp9PDiffList,
     ) -> Result<Self, RtpError> {
         if tid > 7 {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "VP9 SS picture_group entry tid {tid} > 7"
-            )));
+            return Err(RtpError::payload_field("vp9.picture_group_tid", tid, 0, 7));
         }
         Ok(Self {
             tid,
@@ -461,25 +449,32 @@ impl Vp9ScalabilityStructure {
 
     pub fn validate(&self) -> Result<(), RtpError> {
         if self.spatial_layers_minus_1 > 7 {
-            return Err(RtpError::Vp9SequenceFailed(format!(
-                "VP9 SS N_S {} exceeds 3-bit limit 7",
-                self.spatial_layers_minus_1
-            )));
+            return Err(RtpError::payload_field(
+                "vp9.spatial_layers_minus_1",
+                self.spatial_layers_minus_1,
+                0,
+                7,
+            ));
         }
         if let Some(res) = &self.resolutions {
             let expected = (self.spatial_layers_minus_1 as usize) + 1;
             if res.len() != expected {
-                return Err(RtpError::Vp9SequenceFailed(format!(
-                    "VP9 SS has {} resolutions, expected N_S + 1 = {expected}",
-                    res.len()
-                )));
+                return Err(RtpError::payload_field(
+                    "vp9.resolution_count",
+                    res.len(),
+                    expected,
+                    expected,
+                ));
             }
         }
         if let Some(pg) = &self.picture_group
             && pg.len() > 255
         {
-            return Err(RtpError::Vp9SequenceFailed(
-                "VP9 SS picture_group length exceeds 255".to_owned(),
+            return Err(RtpError::payload_field(
+                "vp9.picture_group_count",
+                pg.len(),
+                0,
+                255,
             ));
         }
         Ok(())
@@ -693,9 +688,11 @@ impl WireInspect for Vp9PayloadDescriptor {
             if has_p {
                 loop {
                     if p_diffs.len() >= 3 {
-                        return Err(RtpError::Vp9SequenceFailed(
-                            "RFC 9628 VP9 descriptor has more than 3 P_DIFF octets (N=1 on 3rd octet)"
-                                .to_owned(),
+                        return Err(RtpError::payload_field(
+                            "vp9.p_diff_count",
+                            p_diffs.len() + 1,
+                            0,
+                            3,
                         ));
                     }
                     let pd_byte = cursor.u8(f.p_diff)?;
