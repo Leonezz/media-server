@@ -346,7 +346,9 @@ fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoEleme
         TrackKind::Audio => colors::audio(),
         _ => colors::text_secondary(),
     };
-    let count = if item.indexed_samples == 0
+    let count = if track.container_info.is_some() && item.indexed_samples > 0 {
+        t!("overview_indexed_samples", count = item.indexed_samples).into_owned()
+    } else if item.indexed_samples == 0
         && let Some(declared) = item.declared_samples
     {
         t!("overview_declared_samples", count = declared).into_owned()

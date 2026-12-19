@@ -415,14 +415,16 @@ fn audio_format(rate: u32, channels: Option<u16>) -> String {
 }
 
 fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> StageDataKind {
-    if let Some(&cfg) = session.track_configs(track_id).first() {
-        return project_frame_stage(session, cfg);
-    }
     let Some(track) = session.track(track_id) else {
         return StageDataKind::Empty {
             hint: t!("stage_missing_track"),
         };
     };
+    if track.container_info.is_none()
+        && let Some(&cfg) = session.track_configs(track_id).first()
+    {
+        return project_frame_stage(session, cfg);
+    }
     let mut rows = vec![
         SummaryRow {
             key: t!("stage_track").into_owned(),
@@ -472,19 +474,38 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
                 value: count.to_string(),
             });
         }
-        let capability = if let Some(reason) = &info.capabilities.reason {
-            super::overview::format_track_capability_reason(reason)
-        } else if info.capabilities.indexed {
+        let mut capability = if info.capabilities.indexed {
             t!("overview_track_indexed").into_owned()
         } else if info.capabilities.syntax_inspectable {
             t!("overview_track_syntax_only").into_owned()
         } else {
             t!("overview_track_not_indexed").into_owned()
         };
+        if let Some(reason) = &info.capabilities.reason {
+            capability.push_str(" · ");
+            capability.push_str(&super::overview::format_track_capability_reason(reason));
+        }
         rows.push(SummaryRow {
             key: t!("stage_track_capability").into_owned(),
             value: capability,
         });
+        for (label, supported) in [
+            (t!("stage_track_demux"), info.capabilities.demux_supported),
+            (
+                t!("stage_track_preview"),
+                info.capabilities.playback_supported,
+            ),
+        ] {
+            rows.push(SummaryRow {
+                key: label.into_owned(),
+                value: if supported {
+                    t!("stage_track_supported")
+                } else {
+                    t!("overview_unavailable")
+                }
+                .into_owned(),
+            });
+        }
     }
     if let (Some(w), Some(h)) = (track.width, track.height) {
         rows.push(SummaryRow {

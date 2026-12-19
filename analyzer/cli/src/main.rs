@@ -38,7 +38,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
     },
-    /// Inspect a frame, container packet (including MP4 boxes), or signaling message.
+    /// Inspect a frame, track, container packet (including MP4 boxes), or signaling message.
     Inspect {
         #[command(flatten)]
         input: InputArgs,
@@ -51,7 +51,7 @@ enum Command {
         /// Zero-based signaling message number.
         #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
         signaling: Option<u32>,
-        /// Zero-based analyzed track number (navigates to track config / stsd / moov).
+        /// Zero-based selector printed by doctor. The MP4 source track ID can repeat across initializations.
         #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
         track: Option<u32>,
         /// Override the selected layer (0 = outermost, increasing toward codec units).
@@ -289,7 +289,7 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
             );
             let _ = writeln!(out, "Tracks:");
             for t in &session.tracks {
-                let track_num = t.source_track_id.unwrap_or(t.id.0);
+                let track_num = t.id.0;
                 let indexed_samples = session
                     .track_frames(t.id)
                     .len()
@@ -297,7 +297,7 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
                 if let Some(info) = &t.container_info {
                     let _ = writeln!(
                         out,
-                        "  #{track_num} {} [{:?} / {}] ({})",
+                        "  --track {track_num}  {} [{:?} / {}] ({})",
                         t.label,
                         t.kind,
                         t.codec.short_name(),
@@ -306,7 +306,7 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
                 } else {
                     let _ = writeln!(
                         out,
-                        "  #{track_num} {} [{:?} / {}]",
+                        "  --track {track_num}  {} [{:?} / {}]",
                         t.label,
                         t.kind,
                         t.codec.short_name()
@@ -727,11 +727,16 @@ mod tests {
 
         let text = render_doctor_report(&session, ReportFormat::Text).unwrap();
         assert!(
-            text.contains("#3 ") && text.contains("handler=soun") && text.contains("entry=ac-3"),
+            text.contains("--track 0  AC-3 · Track 3 · moov #1")
+                && text.contains("handler=soun")
+                && text.contains("entry=ac-3"),
             "{text}"
         );
         let md = render_doctor_report(&session, ReportFormat::Markdown).unwrap();
-        assert!(md.contains("Track #3") && md.contains("entry=ac-3"), "{md}");
+        assert!(
+            md.contains("`--track 0` AC-3 · Track 3 · moov #1") && md.contains("entry=ac-3"),
+            "{md}"
+        );
         let json = render_doctor_report(&session, ReportFormat::Json).unwrap();
         assert!(
             json.contains("\"source_track_id\": 3")

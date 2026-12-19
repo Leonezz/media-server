@@ -63,18 +63,23 @@ fn switching_language_preserves_selection_bytes_bookmarks_and_decode_generation(
     let handler_reason = analyzer_core::TrackCapabilityReason::UnknownHandler {
         handler: "meta".to_owned(),
     };
-    for (language, unknown_label, oti_text, handler_text) in [
+    let preview_reason = analyzer_core::TrackCapabilityReason::NoPreviewDecoder {
+        codec: analyzer_core::CodecKind::Vp9,
+    };
+    for (language, unknown_label, oti_text, handler_text, preview_text) in [
         (
             "en",
             "Unknown track",
             "Unsupported esds OTI 0x6B",
             "Unsupported handler meta",
+            "No preview decoder for VP9",
         ),
         (
             "zh-CN",
             "未知轨道",
             "不支持的 esds OTI 0x6B",
             "不支持的处理器 meta",
+            "暂无 VP9 预览解码器",
         ),
     ] {
         rust_i18n::set_locale(language);
@@ -86,6 +91,10 @@ fn switching_language_preserves_selection_bytes_bookmarks_and_decode_generation(
         assert_eq!(
             analyzer_app::format_track_capability_reason(&handler_reason),
             handler_text
+        );
+        assert_eq!(
+            analyzer_app::format_track_capability_reason(&preview_reason),
+            preview_text
         );
     }
     rust_i18n::set_locale(&original);

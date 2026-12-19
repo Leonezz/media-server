@@ -1,5 +1,6 @@
 use std::{ops::Range, path::Path};
 
+use codec_aac::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 
@@ -228,6 +229,13 @@ pub enum TrackCapabilityReason {
     SkippedByPlaybackSelection,
     EmptyTrack,
     NoMediaFragmentsYet,
+    NoPreviewDecoder {
+        codec: CodecKind,
+    },
+    UnsupportedAacProfile,
+    UnsupportedOpusMapping {
+        family: u8,
+    },
 }
 
 impl TrackCapabilityReason {
@@ -259,6 +267,13 @@ impl TrackCapabilityReason {
             Self::SkippedByPlaybackSelection => "Skipped by playback selection".to_owned(),
             Self::EmptyTrack => "No samples declared".to_owned(),
             Self::NoMediaFragmentsYet => "Init only; no media fragments yet".to_owned(),
+            Self::NoPreviewDecoder { codec } => {
+                format!("No preview decoder for {}", codec.short_name())
+            }
+            Self::UnsupportedAacProfile => "Preview requires AAC-LC".to_owned(),
+            Self::UnsupportedOpusMapping { family } => {
+                format!("Preview does not support Opus mapping family {family}")
+            }
         }
     }
 }
@@ -266,8 +281,13 @@ impl TrackCapabilityReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackCapabilities {
     pub discovered: bool,
+    /// The adapter can demux this description, independently of track selection.
+    pub demux_supported: bool,
+    /// At least one media sample was indexed. Configuration records do not count.
     pub indexed: bool,
     pub syntax_inspectable: bool,
+    /// Analyzer has a preview backend for the indexed samples' codec and
+    /// configuration. Individual damaged or incomplete frames may still fail.
     pub playback_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<TrackCapabilityReason>,
@@ -339,14 +359,17 @@ impl TrackContainerInfo {
             "discovered"
         };
         parts.push(format!("status={status}"));
-        parts.push(format!(
-            "playback={}",
-            if self.capabilities.playback_supported {
+        for (key, supported) in [
+            ("demux", self.capabilities.demux_supported),
+            ("playback", self.capabilities.playback_supported),
+        ] {
+            let value = if supported {
                 "supported"
             } else {
                 "unsupported"
-            }
-        ));
+            };
+            parts.push(format!("{key}={value}"));
+        }
         if let Some(reason) = &self.capabilities.reason {
             parts.push(format!("reason={}", reason.summary()));
         }
@@ -367,6 +390,10 @@ pub enum CodecKind {
 }
 
 impl CodecKind {
+    pub fn supports_video_preview(&self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc)
+    }
+
     pub fn short_name(&self) -> &str {
         match self {
             Self::H264 => "H.264",
@@ -379,6 +406,15 @@ impl CodecKind {
             Self::Unknown(name) => name.as_str(),
         }
     }
+}
+
+/// The preview decoder checks the outermost object type signalled in the ASC.
+pub fn supports_aac_preview(object_type: AudioObjectType) -> bool {
+    object_type == AudioObjectType::AACLC
+}
+
+pub fn supports_opus_preview(mapping_family: u8) -> bool {
+    mapping_family == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

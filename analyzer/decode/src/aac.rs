@@ -119,7 +119,7 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioI
 fn open_decoder(config: &[u8]) -> Result<Decoder, AudioIssue> {
     let object_type = AudioObjectType::decode_bits(&mut MsbBitReader::new(config))
         .diagnose(AudioIssue::ObjectType)?;
-    if object_type != AudioObjectType::AACLC {
+    if !analyzer_core::model::supports_aac_preview(object_type) {
         return Err(AudioIssue::Unsupported("Only AAC-LC is supported"));
     }
     let mut params = AudioCodecParameters::new();

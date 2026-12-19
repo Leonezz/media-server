@@ -323,11 +323,11 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert!(i0.capabilities.syntax_inspectable);
     assert_eq!(i0.capabilities.reason, None);
 
-    // Track 2: MP3 inside mp4a (OTI 0x6B, NOT AAC, no placeholder channels)
+    // The description signals MPEG-1 Audio. Its OTI does not establish the layer.
     let t1 = &session.tracks[1];
     assert_eq!(t1.source_track_id, Some(2));
     assert_eq!(t1.kind, TrackKind::Audio);
-    assert_eq!(t1.codec, CodecKind::Unknown("MP3".to_owned()));
+    assert_eq!(t1.codec, CodecKind::Unknown("MPEG Audio".to_owned()));
     assert_eq!(t1.channels, None);
     let i1 = t1.container_info.as_ref().unwrap();
     assert_eq!(i1.handler_fourcc, "soun");
@@ -405,6 +405,10 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(jtracks[2]["source_track_id"], 3);
     assert_eq!(jtracks[2]["container_info"]["sample_entry_fourcc"], "ac-3");
     let md = export_doctor_markdown(&session);
+    assert!(
+        md.contains("`--track 1` MPEG Audio · Track 2 · moov #1"),
+        "{md}"
+    );
     assert!(md.contains("oti=0x6B"), "{md}");
     assert!(md.contains("entry=ac-3"), "{md}");
 }
@@ -516,7 +520,8 @@ fn two_supported_audio_tracks_preserve_both_without_duplicates_or_phantom_frames
     let info1 = session.tracks[1].container_info.as_ref().unwrap();
     assert!(info0.capabilities.indexed);
     assert!(!info1.capabilities.indexed);
-    assert!(info1.capabilities.playback_supported);
+    assert!(info1.capabilities.demux_supported);
+    assert!(!info1.capabilities.playback_supported);
     assert_eq!(
         info1.capabilities.reason,
         Some(TrackCapabilityReason::SkippedByPlaybackSelection)
@@ -530,6 +535,146 @@ fn two_supported_audio_tracks_preserve_both_without_duplicates_or_phantom_frames
         inspect_lineage_node(&session, node).unwrap().error_message,
         None
     );
+}
+
+fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
+    };
+    use media_core::MediaFrame;
+    use mp4_adapter::mux::Fmp4Muxer;
+    use mp4_formats::header::parse_child_boxes;
+
+    let asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
+    let config = AudioConfig::from(asc);
+    let format = config.audio_format().unwrap();
+    let mut bytes = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut bytes, Default::default());
+    mux.write_frame(&MediaFrame::AudioConfig {
+        timestamp_nano: 0,
+        audio_format: format,
+        config: Box::new(config),
+    })
+    .unwrap();
+    mux.write_frame(&MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::AAC,
+            FrameType::KeyFrame,
+            format.sample_rate,
+            format.sample_format,
+            format.channels,
+            0,
+        ),
+        payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
+    })
+    .unwrap();
+    mux.finish().unwrap();
+
+    // Keep moof-relative offsets and the same source track ID for every initialization.
+    let mut result = Vec::new();
+    for mut child in parse_child_boxes(bytes.into()).unwrap() {
+        if child.header.box_type == FourCC::MOOV {
+            let mut moov = MovieBox::decode_exact(child.payload).unwrap();
+            moov.tracks[0].mdia.minf.stbl.stsd.entries = vec![entry.clone()];
+            child.payload = moov.encode_to_bytes().unwrap();
+        }
+        result.extend_from_slice(&child.encode_to_bytes().unwrap());
+    }
+    result
+}
+
+#[test]
+fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
+    let aac = audio_fragment(aac_entry(2, &[0x11, 0x90]));
+    let ac3 = audio_fragment(ac3_entry());
+    for order in [
+        &[true, false][..],
+        &[false, true],
+        &[true, false, true],
+        &[true, false, false, true],
+    ] {
+        let bytes = order
+            .iter()
+            .flat_map(|&supported| if supported { &aac } else { &ac3 })
+            .copied()
+            .collect::<Vec<_>>();
+        let session = AnalysisSession::from_bytes("recording.mp4", bytes.into(), None).unwrap();
+        assert_eq!(session.tracks.len(), order.len());
+        assert_eq!(
+            session
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "MP4_UNSUPPORTED_TRACKS")
+                .count(),
+            order.iter().filter(|&&supported| !supported).count()
+        );
+        for (i, &supported) in order.iter().enumerate() {
+            let track = &session.tracks[i];
+            let init = track.init_packet.unwrap();
+            assert_eq!(track.source_track_id, session.tracks[0].source_track_id);
+            assert_eq!(session.mp4_box_type(init), Some(*b"moov"));
+            if i > 0 {
+                assert!(init.0 > session.tracks[i - 1].init_packet.unwrap().0);
+            }
+            assert_eq!(
+                track.container_info.as_ref().unwrap().capabilities.indexed,
+                supported
+            );
+            let frames = session.track_frames(track.id);
+            if supported {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(session.frame(frames[1]).unwrap().kind, FrameKind::Audio);
+                assert_eq!(session.mp4_record(frames[1]).unwrap().init, init);
+                let sample = session.frame(frames[1]).unwrap();
+                let &[moof, mdat] = sample.packet_ids.as_slice() else {
+                    panic!("expected both fragment and media origins");
+                };
+                assert_eq!(session.mp4_box_type(moof), Some(*b"moof"));
+                assert_eq!(session.mp4_box_type(mdat), Some(*b"mdat"));
+                assert!(init.0 < moof.0 && moof.0 < mdat.0);
+                if let Some(next) = session.tracks.get(i + 1) {
+                    assert!(mdat.0 < next.init_packet.unwrap().0);
+                }
+                assert_eq!(
+                    &session.source.as_slice()[sample.payload_range.clone()],
+                    &[0x21, 0x10, 0x04, 0x60]
+                );
+                assert!(sample.payload_range.start > session.packet(init).unwrap().byte_range.end);
+            } else {
+                assert!(frames.is_empty());
+                assert!(
+                    session
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "MP4_UNSUPPORTED_TRACKS" && d.packet_id == Some(init))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_aac_audio_specific_config_is_never_indexed_as_aac() {
+    let twin_vq = audio_fragment(aac_entry(2, &[0x39, 0x90]));
+    let session = AnalysisSession::from_bytes("twin-vq.mp4", twin_vq.into(), None).unwrap();
+    assert_eq!(session.tracks.len(), 1);
+    assert!(matches!(session.tracks[0].codec, CodecKind::Unknown(_)));
+    assert!(session.frames.is_empty());
+}
+
+#[test]
+fn malformed_media_in_a_supported_period_still_fails() {
+    let mut bytes = audio_fragment(ac3_entry());
+    bytes.extend(audio_fragment(aac_entry(2, &[0x11, 0x90])));
+    bytes.extend(encode_raw_box(FourCC::MOOF, &[]).unwrap());
+    assert!(matches!(
+        AnalysisSession::from_bytes("broken.mp4", bytes.into(), None),
+        Err(analyzer_core::AnalyzerError::Mp4(
+            mp4_adapter::errors::Mp4AdapterError::Format(_)
+        ))
+    ));
 }
 
 #[test]
@@ -716,8 +861,7 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     );
 }
 
-#[test]
-fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspection() {
+fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
     // Variable stsz with 35,000 entries exceeds wire-codec's 32K syntax tree node cap.
     let big_stbl = SampleTableBox {
         stsd: SampleDescriptionBox {
@@ -749,7 +893,7 @@ fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspect
         sbgp: Vec::new(),
         sgpd: Vec::new(),
     };
-    let moov = MovieBox {
+    MovieBox {
         mvhd: MovieHeaderBox {
             timescale: NonZeroU32::new(48_000).unwrap(),
             duration: 35_000 * 1152,
@@ -769,18 +913,23 @@ fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspect
             make_track(
                 TrackHeaderBox::default_audio(2, 0),
                 HandlerType::Audio,
-                "AC-3",
+                "Second audio",
                 *b"eng",
                 48_000,
                 0,
-                single_stbl(ac3_entry(), Vec::new(), 0, 0),
+                second,
             ),
         ],
         mvex: None,
         udta: None,
         meta: None,
         pssh: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspection() {
+    let moov = movie_with_large_first_track(single_stbl(ac3_entry(), Vec::new(), 0, 0));
     let session = AnalysisSession::from_bytes("big.mp4", build_mp4(&moov, &[]), None).unwrap();
     assert_eq!(session.tracks.len(), 2);
     assert_eq!(
@@ -826,5 +975,79 @@ fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspect
             .nodes
             .iter()
             .any(|n| n.name() == "box_type" && n.value == ac3_fourcc)
+    );
+}
+
+#[test]
+fn indexed_track_keeps_direct_box_layers_and_its_config_after_moov_truncation() {
+    let asc = &[0x11, 0x90];
+    let payload = [0x21, 0x10, 0x04, 0x60];
+    let mut moov = movie_with_large_first_track(single_stbl(
+        aac_entry(2, asc),
+        vec![payload.len() as u32],
+        1024,
+        0,
+    ));
+    let offset = build_mp4(&moov, &payload).len() - payload.len();
+    moov.tracks[1].mdia.minf.stbl.stco.offsets[0] = offset as u64;
+    let bytes = build_mp4(&moov, &payload);
+    let session = AnalysisSession::from_bytes("big-aac.mp4", bytes.clone(), None).unwrap();
+    let track = &session.tracks[1];
+    let info = track.container_info.as_ref().unwrap();
+    assert!(info.capabilities.indexed);
+    let stack = session.resolve_lineage(EntityAnchor::TrackConfig(track.id));
+    let selected = stack.active_node().unwrap();
+    assert_eq!(selected.target, InspectTarget::AacAudioSpecificConfig);
+    assert_eq!(selected.frame_id, Some(session.track_configs(track.id)[0]));
+    assert_eq!(&bytes[selected.byte_range.clone()], asc);
+    let moov_view = inspect_lineage_node(&session, stack.slots[0].active_node().unwrap()).unwrap();
+    assert_eq!(moov_view.tree.nodes.len(), 32 * 1024);
+    for (index, badge, range) in [
+        (1, "TRAK", &info.trak_byte_range),
+        (2, "STSD", &info.stsd_byte_range),
+    ] {
+        let node = stack.slots[index].active_node().unwrap();
+        assert_eq!(node.badge, badge);
+        assert_eq!(node.packet_id, track.init_packet);
+        assert_eq!(Some(&node.byte_range), range.as_ref());
+        let view = inspect_lineage_node(&session, node).unwrap();
+        assert_eq!(view.raw_bytes, bytes.slice(node.byte_range.clone()));
+        assert_eq!(view.error_message, None);
+        assert!(view.tree.nodes.iter().any(|n| n.name() == "object_type_indication"
+            && n.value == SyntaxValue::UInt(0x40)));
+    }
+}
+
+#[test]
+fn many_free_boxes_before_a_track_preserve_its_inspectable_byte_ranges() {
+    let trak = make_track(
+        TrackHeaderBox::default_audio(1, 0),
+        HandlerType::Audio,
+        "AC-3",
+        *b"eng",
+        48_000,
+        0,
+        single_stbl(ac3_entry(), Vec::new(), 0, 0),
+    );
+    let mut payload = encode_box(FourCC::MVHD, &MovieHeaderBox::default())
+        .unwrap()
+        .to_vec();
+    payload.extend_from_slice(&encode_raw_box(FourCC::FREE, &[]).unwrap().repeat(65_536));
+    let trak_start = 8 + payload.len();
+    payload.extend_from_slice(&encode_box(FourCC::TRAK, &trak).unwrap());
+    let bytes = encode_raw_box(FourCC::MOOV, &payload).unwrap();
+    let session = AnalysisSession::from_bytes("padding.mp4", bytes.clone(), None).unwrap();
+    let info = session.tracks[0].container_info.as_ref().unwrap();
+    assert!(info.capabilities.syntax_inspectable);
+    assert_eq!(info.trak_byte_range, Some(trak_start..bytes.len()));
+    let stack = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(0)));
+    let node = stack.active_node().unwrap();
+    assert_eq!(node.badge, "STSD");
+    assert_eq!(Some(&node.byte_range), info.stsd_byte_range.as_ref());
+    let view = inspect_lineage_node(&session, node).unwrap();
+    assert_eq!(view.error_message, None);
+    assert_eq!(
+        view.raw_bytes,
+        encode_box(FourCC::STSD, &trak.mdia.minf.stbl.stsd).unwrap()
     );
 }

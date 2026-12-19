@@ -107,6 +107,17 @@ pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String 
         TrackCapabilityReason::NoMediaFragmentsYet => {
             t!("overview_track_reason_no_fragments").into_owned()
         }
+        TrackCapabilityReason::NoPreviewDecoder { codec } => t!(
+            "overview_track_reason_no_decoder",
+            codec = codec.short_name()
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnsupportedAacProfile => {
+            t!("overview_track_reason_aac_profile").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedOpusMapping { family } => {
+            t!("overview_track_reason_opus_mapping", family = family).into_owned()
+        }
     }
 }
 
@@ -256,6 +267,8 @@ impl SessionState {
                             } else {
                                 t!("overview_track_not_indexed").into_owned()
                             })
+                        } else if !info.capabilities.playback_supported {
+                            Some(t!("overview_track_no_preview").into_owned())
                         } else {
                             None
                         };
@@ -301,10 +314,14 @@ impl SessionState {
                 } else {
                     AppCommand::OpenInView {
                         view: AnalysisView::Bitstream,
-                        anchor: records
-                            .first()
-                            .copied()
-                            .map_or(EntityAnchor::TrackConfig(track.id), EntityAnchor::Frame),
+                        anchor: if track.container_info.is_some() {
+                            EntityAnchor::TrackConfig(track.id)
+                        } else {
+                            records
+                                .first()
+                                .copied()
+                                .map_or(EntityAnchor::TrackConfig(track.id), EntityAnchor::Frame)
+                        },
                     }
                 };
                 OverviewTrack {
@@ -724,6 +741,127 @@ mod tests {
     }
 
     #[test]
+    fn overview_opens_config_only_tracks_at_the_container_and_reports_missing_preview() {
+        use analyzer_core::{CodecKind, TrackCapabilities, TrackContainerInfo};
+
+        let source = ByteSource::from_bytes("video.mp4", demo::build_demo_flv_bytes());
+        let mut demo = ingest::flv::ingest_flv(&source).unwrap();
+        let plain = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
+            .snapshot(source.clone(), &mut demo);
+        let mut track = demo
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video)
+            .unwrap()
+            .clone();
+        let mut video = demo
+            .frames
+            .iter()
+            .filter(|f| f.track_id == track.id)
+            .cloned();
+        let mut config = video.find(|f| f.kind == FrameKind::Config).unwrap();
+        let mut key = video.find(|f| f.kind == FrameKind::VideoKey).unwrap();
+        // Reuse the demo's frame records to exercise the projection independently
+        // of MP4 parsing. Tracks without an inventory still open the config frame.
+        assert_eq!(
+            crate::project_stage_data(&plain, EntityAnchor::TrackConfig(track.id)),
+            crate::project_stage_data(&plain, EntityAnchor::Frame(config.id))
+        );
+        track.id = TrackId(0);
+        track.codec = CodecKind::Vp9;
+        track.container_info = Some(TrackContainerInfo {
+            handler_fourcc: "vide".into(),
+            handler_name: None,
+            sample_entry_fourcc: Some("vp09".into()),
+            esds_object_type_indication: None,
+            language: None,
+            flags: None,
+            alternate_group: None,
+            declared_duration_ticks: None,
+            declared_duration_ms: None,
+            declared_sample_count: Some(0),
+            encrypted: false,
+            capabilities: TrackCapabilities {
+                discovered: true,
+                demux_supported: true,
+                indexed: false,
+                syntax_inspectable: true,
+                playback_supported: false,
+                reason: Some(TrackCapabilityReason::NoMediaFragmentsYet),
+            },
+            trak_byte_range: None,
+            stsd_byte_range: None,
+        });
+        for (i, frame) in [&mut config, &mut key].into_iter().enumerate() {
+            frame.id = FrameId(i as u32);
+            frame.index = i;
+            frame.track_id = track.id;
+            frame.codec = track.codec.clone();
+            frame.sub_units.clear();
+            frame.packet_ids.clear();
+        }
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![track],
+            frames: vec![config].into(),
+            ..Default::default()
+        };
+        let snapshot = |draft: &mut ingest::IngestDraft| {
+            tab(
+                SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
+                    .snapshot(source.clone(), draft),
+            )
+        };
+        let init = snapshot(&mut draft);
+        let assert_track_status = |tab: &SessionState, expected: &str| {
+            let crate::StageDataKind::Config { sections, .. } =
+                crate::project_stage_data(&tab.session, EntityAnchor::TrackConfig(TrackId(0)))
+            else {
+                panic!("expected track configuration");
+            };
+            let rows = &sections[0].rows;
+            for (key, value) in [
+                ("Sample entry", "vp09"),
+                ("Demuxing", "Supported"),
+                ("Preview", "Unavailable"),
+                ("Capability", expected),
+            ] {
+                assert!(rows.iter().any(|row| row.key == key && row.value == value));
+            }
+        };
+        assert_track_status(&init, "Syntax only · Init only · no media fragments yet");
+        let row = &init.overview().tracks[0];
+        assert_eq!(row.records, 1);
+        assert_eq!(row.indexed_samples, 0);
+        assert_eq!(
+            row.open,
+            AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::TrackConfig(TrackId(0)),
+            }
+        );
+
+        draft.frames.push(key);
+        let capabilities = &mut draft.tracks[0]
+            .container_info
+            .as_mut()
+            .unwrap()
+            .capabilities;
+        capabilities.indexed = true;
+        capabilities.reason = Some(TrackCapabilityReason::NoPreviewDecoder {
+            codec: CodecKind::Vp9,
+        });
+        let indexed = snapshot(&mut draft);
+        assert_track_status(&indexed, "Indexed · No preview decoder for VP9");
+        let row = &indexed.overview().tracks[0];
+        assert_eq!(row.indexed_samples, 1);
+        assert_eq!(row.status.as_deref(), Some("Preview unavailable"));
+        assert_eq!(
+            row.status_reason.as_deref(),
+            Some("No preview decoder for VP9")
+        );
+    }
+
+    #[test]
     fn overview_exposes_unindexed_and_unknown_tracks_with_localized_reasons() {
         use analyzer_core::{
             CodecKind, MediaTrack, PacketId, TrackCapabilities, TrackContainerInfo,
@@ -758,6 +896,7 @@ mod tests {
                         encrypted: false,
                         capabilities: TrackCapabilities {
                             discovered: true,
+                            demux_supported: false,
                             indexed: false,
                             syntax_inspectable: true,
                             playback_supported: false,
@@ -796,6 +935,7 @@ mod tests {
                         encrypted: false,
                         capabilities: TrackCapabilities {
                             discovered: true,
+                            demux_supported: false,
                             indexed: false,
                             syntax_inspectable: true,
                             playback_supported: false,

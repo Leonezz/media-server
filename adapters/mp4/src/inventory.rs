@@ -2,20 +2,24 @@
 
 use std::ops::Range;
 
+use codec_aac::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
+use codec_common::audio::AudioConfig;
 use mp4_formats::{
     boxes::{
         HandlerType, MovieBox, SampleEntry, TrackBox, TrackHeaderFlags, VisualSampleEntryHeader,
     },
     descriptors::ObjectTypeIndication,
+    errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::BoxHeader,
 };
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
-use crate::track::{DecodedTrackConfig, decode_sample_entry};
-
-const MAX_SCAN_CHILD_BOXES: usize = 65_536;
+use crate::{
+    demux::Mp4DemuxConfig,
+    track::{DecodedTrackConfig, decode_sample_entry},
+};
 
 /// Coarse handler classification used by the inventory without misclassifying unknown handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,10 +71,13 @@ pub enum Mp4TrackCodec {
     Vp9,
     Aac,
     Opus,
-    Mp3,
+    /// MPEG-1 or MPEG-2 Audio. Only the elementary stream can confirm its layer.
+    MpegAudio,
     Ac3,
     Eac3,
-    Encrypted { original_format: FourCC },
+    Encrypted {
+        original_format: FourCC,
+    },
     Unknown(String),
 }
 
@@ -103,13 +110,13 @@ pub enum Mp4TrackCapabilityReason {
     NoMediaFragmentsYet,
 }
 
-/// Capability summary separating discovery, sample indexing, syntax inspection, and playback.
+/// Container capabilities. A demuxable description may still lack a preview decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mp4TrackCapabilities {
     pub discovered: bool,
     pub indexed: bool,
     pub syntax_inspectable: bool,
-    pub playback_supported: bool,
+    pub demux_supported: bool,
     pub reason: Option<Mp4TrackCapabilityReason>,
 }
 
@@ -152,6 +159,29 @@ pub struct Mp4MoovTrackInventory {
     pub init_box: usize,
     pub is_fragmented: bool,
     pub tracks: Vec<Mp4TrackInventory>,
+}
+
+impl Mp4MoovTrackInventory {
+    /// Select from this initialization only, preserving file order within each enabled group.
+    /// An absent candidate must disable the kind to prevent automatic selection of an
+    /// incompatible description by the playback demuxer.
+    pub fn demux_config(&self) -> Mp4DemuxConfig {
+        let select = |kind| {
+            self.tracks
+                .iter()
+                .filter(|track| track.kind == kind && track.capabilities.demux_supported)
+                .min_by_key(|track| !track.flags.enabled)
+                .map(|track| track.track_id)
+        };
+        let video_track_id = select(Mp4TrackKind::Video);
+        let audio_track_id = select(Mp4TrackKind::Audio);
+        Mp4DemuxConfig {
+            video_track_id,
+            audio_track_id,
+            include_video: video_track_id.is_some(),
+            include_audio: audio_track_id.is_some(),
+        }
+    }
 }
 
 /// Enumerate every `moov/trak` in file order independently of playback selection and decoders.
@@ -205,9 +235,10 @@ fn inventory_single_track(
     let primary = primary_sample_entry(moov, trak);
     let sample_entry_fourcc = primary.map(|entry| *entry.format().as_bytes());
     let esds_object_type_indication = primary.and_then(extract_esds_oti);
+    let primary_decoded = primary.map(decode_sample_entry);
     let codec = primary.map_or_else(
         || Mp4TrackCodec::Unknown("Unknown".to_owned()),
-        classify_sample_entry_codec,
+        |entry| classify_sample_entry_codec(entry, primary_decoded.as_ref()),
     );
 
     let encrypted_entry = stbl
@@ -217,11 +248,10 @@ fn inventory_single_track(
         .find(|entry| is_encrypted_entry(entry));
     let encrypted = encrypted_entry.is_some();
 
-    let primary_decoded = primary.map(decode_sample_entry);
     let (width, height) = extract_dimensions(kind, trak, primary, primary_decoded.as_ref());
     let (sample_rate, channels) = extract_audio_properties(primary, primary_decoded.as_ref());
 
-    let (playback_supported, reason) = classify_capability(
+    let (demux_supported, reason) = classify_capability(
         kind,
         handler,
         handler_cc,
@@ -258,7 +288,7 @@ fn inventory_single_track(
             discovered: true,
             indexed: false,
             syntax_inspectable: true,
-            playback_supported,
+            demux_supported,
             reason,
         },
         box_spans,
@@ -304,7 +334,35 @@ fn extract_esds_oti(entry: &SampleEntry) -> Option<u8> {
     }
 }
 
-fn classify_sample_entry_codec(entry: &SampleEntry) -> Mp4TrackCodec {
+/// The playback adapter wraps every parsed MPEG-4 ASC in AudioConfig::AAC. Check the
+/// actual core object type, including the one signaled inside explicit SBR or PS.
+fn unsupported_audio_object_type(decoded: &DecodedTrackConfig) -> Option<u8> {
+    let DecodedTrackConfig::Audio {
+        config: AudioConfig::AAC(asc),
+        ..
+    } = decoded
+    else {
+        return None;
+    };
+    match asc.audio_object_type {
+        AudioObjectType::AACMain
+        | AudioObjectType::AACLC
+        | AudioObjectType::AACSSR
+        | AudioObjectType::AACLTP
+        | AudioObjectType::AACScalable
+        | AudioObjectType::ERAACLC
+        | AudioObjectType::ERAACLTP
+        | AudioObjectType::ERAACScalable
+        | AudioObjectType::ERAACLD
+        | AudioObjectType::ERAACELD => None,
+        other => Some(other.into()),
+    }
+}
+
+fn classify_sample_entry_codec(
+    entry: &SampleEntry,
+    decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
+) -> Mp4TrackCodec {
     match entry {
         SampleEntry::Avc { .. } => Mp4TrackCodec::H264,
         SampleEntry::Hevc { .. } => Mp4TrackCodec::Hevc,
@@ -318,8 +376,20 @@ fn classify_sample_entry_codec(entry: &SampleEntry) -> Mp4TrackCodec {
             .as_ref()
             .map(|dc| dc.object_type_indication)
         {
-            Some(oti) if oti.is_aac() => Mp4TrackCodec::Aac,
-            Some(ObjectTypeIndication::Mp3 | ObjectTypeIndication::Mp3Mpeg1) => Mp4TrackCodec::Mp3,
+            Some(ObjectTypeIndication::Mp3 | ObjectTypeIndication::Mp3Mpeg1) => {
+                Mp4TrackCodec::MpegAudio
+            }
+            Some(oti) if oti.is_aac() => match decoded {
+                Some(Ok(config)) => match unsupported_audio_object_type(config) {
+                    Some(aot) => Mp4TrackCodec::Unknown(format!("MPEG-4 Audio (AOT {aot})")),
+                    None => Mp4TrackCodec::Aac,
+                },
+                _ if oti == ObjectTypeIndication::Mpeg4Audio => {
+                    Mp4TrackCodec::Unknown("MPEG-4 Audio".to_owned())
+                }
+                // The MPEG-2 AAC profile OTIs themselves identify AAC.
+                _ => Mp4TrackCodec::Aac,
+            },
             Some(other) => Mp4TrackCodec::Unknown(format!("mp4a (OTI 0x{:02X})", u8::from(other))),
             None => Mp4TrackCodec::Unknown("mp4a".to_owned()),
         },
@@ -420,7 +490,9 @@ fn extract_audio_properties(
     primary: Option<&SampleEntry>,
     primary_decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
 ) -> (Option<u32>, Option<u16>) {
-    if let Some(Ok(DecodedTrackConfig::Audio { format, .. })) = primary_decoded {
+    if let Some(Ok(decoded @ DecodedTrackConfig::Audio { format, .. })) = primary_decoded
+        && unsupported_audio_object_type(decoded).is_none()
+    {
         return (
             Some(format.sample_rate.as_hz()),
             Some(u16::from(format.channels.count())),
@@ -569,6 +641,14 @@ fn classify_capability(
         };
         match result {
             Ok(decoded) => {
+                if unsupported_audio_object_type(decoded).is_some() {
+                    return (
+                        false,
+                        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+                            fourcc: entry.format(),
+                        }),
+                    );
+                }
                 let matches_handler = matches!(
                     (handler, decoded),
                     (HandlerType::Video, DecodedTrackConfig::Video { .. })
@@ -603,98 +683,84 @@ fn classify_capability(
 pub(crate) fn scan_moov_track_spans(
     moov_payload: &[u8],
     moov_payload_start: u64,
-) -> Vec<Mp4TrackBoxSpans> {
+) -> Mp4FormatResult<Vec<Mp4TrackBoxSpans>> {
     let mut out = Vec::new();
-    for_each_child_box(moov_payload, |box_type, box_range, payload_range| {
-        if box_type != FourCC::TRAK {
-            return;
-        }
-        let abs_start = moov_payload_start.checked_add(box_range.start as u64);
-        let abs_end = moov_payload_start.checked_add(box_range.end as u64);
-        let trak_range = abs_start.zip(abs_end).map(|(s, e)| s..e);
-        let trak_payload_start = moov_payload_start.checked_add(payload_range.start as u64);
-        let trak_payload = &moov_payload[payload_range];
-        let stsd_range = trak_payload_start.and_then(|base| {
-            find_nested_box_range(
-                trak_payload,
-                base,
-                &[FourCC::MDIA, FourCC::MINF, FourCC::STBL, FourCC::STSD],
-            )
-        });
-        out.push(Mp4TrackBoxSpans {
-            trak_range,
-            stsd_range,
-        });
-    });
-    out
+    for_each_child_box(
+        moov_payload,
+        moov_payload_start,
+        |kind, range, base, payload| {
+            if kind == FourCC::TRAK {
+                out.push(Mp4TrackBoxSpans {
+                    trak_range: Some(range),
+                    stsd_range: find_nested_box_range(
+                        payload,
+                        base,
+                        &[FourCC::MDIA, FourCC::MINF, FourCC::STBL, FourCC::STSD],
+                    )?,
+                });
+            }
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 fn find_nested_box_range(
     parent_payload: &[u8],
     parent_payload_start: u64,
     path: &[FourCC],
-) -> Option<Range<u64>> {
-    let (&target, rest) = path.split_first()?;
+) -> Mp4FormatResult<Option<Range<u64>>> {
+    let Some((&target, rest)) = path.split_first() else {
+        return Ok(None);
+    };
     let mut found = None;
-    for_each_child_box(parent_payload, |box_type, box_range, payload_range| {
-        if found.is_some() || box_type != target {
-            return;
-        }
-        if rest.is_empty() {
-            if let (Some(start), Some(end)) = (
-                parent_payload_start.checked_add(box_range.start as u64),
-                parent_payload_start.checked_add(box_range.end as u64),
-            ) {
-                found = Some(start..end);
+    for_each_child_box(
+        parent_payload,
+        parent_payload_start,
+        |kind, range, base, payload| {
+            if found.is_none() && kind == target {
+                found = if rest.is_empty() {
+                    Some(range)
+                } else {
+                    find_nested_box_range(payload, base, rest)?
+                };
             }
-        } else if let Some(child_base) =
-            parent_payload_start.checked_add(payload_range.start as u64)
-        {
-            found = find_nested_box_range(&parent_payload[payload_range], child_base, rest);
-        }
-    });
-    found
+            Ok(())
+        },
+    )?;
+    Ok(found)
 }
 
-fn for_each_child_box(bytes: &[u8], mut f: impl FnMut(FourCC, Range<usize>, Range<usize>)) {
-    let mut offset = 0usize;
-    let mut count = 0usize;
-    while offset < bytes.len() && count < MAX_SCAN_CHILD_BOXES {
-        let slice = &bytes[offset..];
-        let mut reader = ByteReader::from_slice(slice);
-        let Ok(hdr) = BoxHeader::decode(&mut reader) else {
-            break;
+// Each iteration consumes at least one 8-byte header from the bounded parent.
+// Do not cap the number of siblings independently of the production parser: a
+// long run of padding boxes must not hide a later track or sample description.
+fn for_each_child_box(
+    bytes: &[u8],
+    base: u64,
+    mut visit: impl FnMut(FourCC, Range<u64>, u64, &[u8]) -> Mp4FormatResult<()>,
+) -> Mp4FormatResult<()> {
+    let absolute = |offset: usize| {
+        base.checked_add(offset as u64)
+            .ok_or(Mp4FormatError::SizeOverflow("child box offset"))
+    };
+    let mut reader = ByteReader::from_slice(bytes);
+    while reader.has_remaining() {
+        let start = bytes.len() - reader.remaining();
+        let header = BoxHeader::decode(&mut reader)?;
+        let payload_start = bytes.len() - reader.remaining();
+        let len = match header.payload_size {
+            Some(size) => usize::try_from(size)
+                .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))?,
+            None => reader.remaining(),
         };
-        let Ok(header_size) = usize::try_from(hdr.header_size) else {
-            break;
-        };
-        if header_size == 0 || header_size > slice.len() {
-            break;
-        }
-        let payload_len = match hdr.payload_size {
-            Some(sz) => {
-                let Ok(len) = usize::try_from(sz) else {
-                    break;
-                };
-                len
-            }
-            None => slice.len() - header_size,
-        };
-        let Some(total) = header_size.checked_add(payload_len) else {
-            break;
-        };
-        let Some(box_end) = offset.checked_add(total) else {
-            break;
-        };
-        if box_end > bytes.len() {
-            break;
-        }
-        let payload_start = offset + header_size;
-        f(hdr.box_type, offset..box_end, payload_start..box_end);
-        offset = box_end;
-        count += 1;
-        if hdr.payload_size.is_none() {
-            break;
-        }
+        reader.advance(len)?;
+        let end = bytes.len() - reader.remaining();
+        visit(
+            header.box_type,
+            absolute(start)?..absolute(end)?,
+            absolute(payload_start)?,
+            &bytes[payload_start..end],
+        )?;
     }
+    Ok(())
 }

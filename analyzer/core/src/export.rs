@@ -187,7 +187,7 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
 
     let _ = writeln!(out, "## Tracks");
     for track in &session.tracks {
-        let track_num = track.source_track_id.unwrap_or(track.id.0);
+        let track_num = track.id.0;
         let indexed_samples = session
             .track_frames(track.id)
             .len()
@@ -195,7 +195,7 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
         if let Some(info) = &track.container_info {
             let _ = writeln!(
                 out,
-                "- Track #{track_num}: {} ({:?}, {}) — {}",
+                "- `--track {track_num}` {} ({:?}, {}) — {}",
                 track.label,
                 track.kind,
                 track.codec.short_name(),
@@ -204,7 +204,7 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "- Track #{track_num}: {} ({:?}, {})",
+                "- `--track {track_num}` {} ({:?}, {})",
                 track.label,
                 track.kind,
                 track.codec.short_name()
