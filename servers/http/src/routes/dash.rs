@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, SecondsFormat};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use dash_formats::{
     mpd::Mpd,
@@ -20,7 +21,7 @@ use dash_formats::{
 };
 
 use crate::{
-    errors::HttpServerResult,
+    errors::{HttpServerError, HttpServerResult},
     server::{HttpServerContext, delivery::WindowRequest},
     sessions::{
         PlaybackLifetime,
@@ -54,9 +55,7 @@ pub(crate) async fn serve(
             .await?;
 
             let mpd = build_mpd(snapshots, &query_suffix);
-            let body = mpd
-                .try_to_xml()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let body = render_manifest(&mpd)?;
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MPD),
@@ -95,6 +94,13 @@ pub(crate) async fn serve(
             Ok((SEGMENT_HEADERS, bytes).into_response())
         }
     }
+}
+
+fn render_manifest(mpd: &Mpd) -> HttpServerResult<String> {
+    mpd.try_to_xml()
+        .ctx(HttpServerError::DashManifest, |error| {
+            frame!("dash.manifest", periods = mpd.periods.len()).with_reason(error.diagnostic())
+        })
 }
 
 fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &str) -> Mpd {
@@ -334,6 +340,37 @@ mod tests {
             part_target_ms: 250,
             window_duration_ms: cur.saturating_sub(first_t).max(1),
         }
+    }
+
+    #[test]
+    fn manifest_output_keeps_the_xml_error_and_never_displays_the_value() {
+        use dash_formats::errors::DashFormatError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        let mut mpd = build_mpd(
+            vec![(
+                "main".into(),
+                "stream/".into(),
+                dummy_snapshot(42, 1, 0, &[1000]),
+            )],
+            "",
+        );
+        mpd.profiles = "PRIVATE\0".into();
+        let error = render_manifest(&mpd).unwrap_err();
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(
+            find_source::<DashFormatError>(&error),
+            Some(DashFormatError::InvalidXmlValue {
+                context: "MPD@profiles"
+            })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "dash.invalid_xml_value");
+        assert!(
+            report.to_string().contains("element=MPD")
+                && report.to_string().contains("field=profiles")
+        );
+        assert!(!report.truncated());
+        assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
     }
 
     #[test]

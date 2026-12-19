@@ -27,11 +27,17 @@ pub enum HttpServerError {
     Fmp4(#[from] HttpFmp4SessionError),
     #[error("CMAF ingest failed")]
     Ingest(#[from] CmafIngestSessionError),
+    #[context]
+    #[error("DASH manifest encoding failed")]
+    DashManifest,
     #[error("CMAF packaging failed")]
     Packager(#[from] CmafPackagerError),
     #[context]
     #[error("WebRTC signaling request body failed")]
     SignalingBody,
+    #[context]
+    #[error("invalid WebRTC signaling response header")]
+    SignalingHeader,
     #[error("WebRTC signaling failed")]
     Signaling(#[from] WebRtcSignalingError),
     #[error("HTTP request failed ({0})")]
@@ -165,7 +171,9 @@ impl HttpServerError {
             Self::Authorization(AuthError::Forbidden { .. }) => StatusCode::FORBIDDEN,
             Self::Authorization(AuthError::Unavailable { .. }) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Parameters(_) => StatusCode::BAD_REQUEST,
-            Self::Serve(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Serve(_) | Self::SignalingHeader(_) | Self::DashManifest(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::Request(status) => *status,
             Self::Flv(error) => flv_status(error),
             Self::Fmp4(error) => fmp4_status(error),
@@ -202,6 +210,7 @@ impl HttpServerError {
                 reason!("publication.frame_too_large", bytes = *bytes)
             }
             Self::Ingest(_) => reason!("cmaf.ingest"),
+            Self::DashManifest(error) => error.diagnostic_or("dash.manifest"),
             Self::Packager(_) => reason!("cmaf.package"),
             Self::SignalingBody(_) => match self.status() {
                 StatusCode::PAYLOAD_TOO_LARGE => reason!("http.body_limit"),
@@ -210,11 +219,8 @@ impl HttpServerError {
                     .and_then(Diagnostic::diagnostic)
                     .unwrap_or_else(|| reason!("http.signaling_body")),
             },
-            Self::Signaling(WebRtcSignalingError::OutcomeUnknown) => {
-                reason!("signaling.outcome_unknown")
-            }
-            Self::Signaling(WebRtcSignalingError::InvalidDescription(_)) => reason!("webrtc.sdp"),
-            Self::Signaling(_) => reason!("signaling.failure"),
+            Self::SignalingHeader(_) => reason!("signaling.invalid_header"),
+            Self::Signaling(error) => error.diagnostic_or("signaling.failure"),
             Self::Serve(_) => reason!("http.serve"),
             Self::Request(status) => reason!("http.request", status = status.as_u16()),
             Self::Authorization(error) => error.reason(),

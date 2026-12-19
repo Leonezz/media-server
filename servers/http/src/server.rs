@@ -119,16 +119,27 @@ async fn limit_request(
         if let Some(decision) = &decision {
             req.extensions_mut().insert(decision.clone());
         }
+        let response = next.run(req);
+        tokio::pin!(response);
         tokio::select! {
             biased;
             _ = stop.cancelled() => {
                 use axum::response::IntoResponse;
                 if let Some(decision) = decision {
-                    return Ok(HttpServerError::from(decision.abandon()).into_response());
+                    let outcome = decision.abandon();
+                    if matches!(outcome, webrtc_signaling::WebRtcSignalingError::OutcomeUnknown) {
+                        // A reply may already be queued in this poll. Never start
+                        // a new dispatch while draining an existing decision.
+                        use futures::FutureExt;
+                        if let Some(confirmed) = response.now_or_never() {
+                            return Ok(confirmed);
+                        }
+                    }
+                    return Ok(HttpServerError::from(outcome).into_response());
                 }
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             },
-            response = next.run(req) => response,
+            response = &mut response => response,
         }
     } else {
         next.run(req).await

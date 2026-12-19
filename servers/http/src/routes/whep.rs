@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::Response,
 };
 use iana_formats::media_types::mime_matches;
@@ -18,7 +18,9 @@ use crate::{
 use super::{
     media::{Resource, Whep, single_header},
     observability::WebRtcSignalingObs,
-    whip::{bounded_body, build_sdp_created_response, read_offer},
+    whip::{
+        bounded_body, build_sdp_created_response, ice_disclosure, read_offer, signaling_header,
+    },
 };
 
 #[tracing::instrument(target = "yams.span", name = "whep.offer", skip_all)]
@@ -29,11 +31,7 @@ pub(crate) async fn serve(
 ) -> HttpServerResult<Response> {
     let offer_sdp = read_offer(req).await?;
     let stream_key = authorization.payload().stream.to_string();
-    let disclosure = if ctx.client_ice_servers.is_empty() {
-        None
-    } else {
-        ctx.auth.ice_disclosure(&authorization).ok()
-    };
+    let disclosure = ice_disclosure(&ctx, &authorization);
     let proof = ctx.auth.bind_whep_resource(&mut authorization);
     let req = WhepPlayRequest {
         authorization,
@@ -61,17 +59,18 @@ pub(crate) async fn serve(
         },
     )?;
     if let Some(proof) = proof {
-        let mut value =
-            HeaderValue::from_str(&proof).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut value = signaling_header("whep-resource-token", &proof)?;
         value.set_sensitive(true);
         http.headers_mut().insert("whep-resource-token", value);
     }
-    if response.has_simulcast
-        && let Ok(val) = HeaderValue::from_str(&format!(
-            "</webrtc/v1/resource/{}/layer>; rel=\"urn:ietf:params:whep:ext:core:layer\"",
-            response.session_id
-        ))
-    {
+    if response.has_simulcast {
+        let val = signaling_header(
+            "link",
+            &format!(
+                "</webrtc/v1/resource/{}/layer>; rel=\"urn:ietf:params:whep:ext:core:layer\"",
+                response.session_id
+            ),
+        )?;
         http.headers_mut().append(header::LINK, val);
     }
     handoff.claim()?;

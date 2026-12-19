@@ -52,6 +52,24 @@ pub enum WebRtcSignalingError {
     Internal,
 }
 
+impl yams_diagnostics::Diagnostic for WebRtcSignalingError {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
+        use yams_diagnostics::reason;
+        Some(match self {
+            Self::Unavailable => reason!("signaling.unavailable"),
+            Self::OutcomeUnknown => reason!("signaling.outcome_unknown"),
+            Self::Forbidden => reason!("signaling.forbidden"),
+            Self::BadRequest(_) => reason!("signaling.bad_request"),
+            Self::NotFound(_) => reason!("signaling.not_found"),
+            Self::Conflict(_) => reason!("signaling.conflict"),
+            Self::PreconditionFailed(_) => reason!("signaling.precondition_failed"),
+            Self::PreconditionRequired(_) => reason!("signaling.precondition_required"),
+            Self::InvalidDescription(error) => error.diagnostic_or("webrtc.sdp"),
+            Self::Internal(error) => error.diagnostic_or("signaling.internal"),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct WhipPublishRequest {
     pub authorization: AuthorizedRequest<PublishIntent>,
