@@ -32,7 +32,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 use super::{
     WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
     control::{ControlQueue, Inbox, Request},
-    signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource},
+    signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource, decode_sdp},
     transport::{Transport, selected_route},
 };
 use crate::{
@@ -191,15 +191,15 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let negotiation = async {
             let body = response.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
             drop(response);
-            let remote_sdp = String::from_utf8_lossy(&body);
+            let kind = match offer.as_ref().map(|offer| offer.role) {
+                Some(SessionRole::WhipPublish) => "whip-answer",
+                Some(SessionRole::WhepPlay) => "whep-answer",
+                None => "whep-server-offer",
+            };
+            let remote_sdp = decode_sdp(&body, kind, WebRtcClientError::InvalidRemoteSdp)?;
+            self.emit_sdp_tap(kind, TapDir::Rx, remote_sdp);
             let negotiated = if let Some(mut offer) = offer {
-                let kind = if offer.role == SessionRole::WhipPublish {
-                    "whip-answer"
-                } else {
-                    "whep-answer"
-                };
-                self.emit_sdp_tap(kind, TapDir::Rx, &remote_sdp);
-                apply_client_offer_answer(&mut offer, &remote_sdp).ctx(
+                apply_client_offer_answer(&mut offer, remote_sdp).ctx(
                     WebRtcClientError::InvalidRemoteSdp,
                     |e| {
                         frame!("webrtc.answer", kind, bytes = body.len())
@@ -208,9 +208,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 )?;
                 offer
             } else {
-                self.emit_sdp_tap("whep-server-offer", TapDir::Rx, &remote_sdp);
                 let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
-                    server_offer_sdp: &remote_sdp,
+                    server_offer_sdp: remote_sdp,
                     local_ufrag: ice.local_ufrag(),
                     local_pwd: ice.local_pwd(),
                     cert_fingerprint: &cert.sha256_fingerprint,
@@ -230,7 +229,6 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 self.patch_sdp_answer(&resource, &answer.local_sdp).await?;
                 answer
             };
-            drop(remote_sdp);
             drop(body);
             if negotiated.video.is_none() && negotiated.audio.is_none() {
                 return Err(WebRtcClientError::NoSupportedMediaTracks);

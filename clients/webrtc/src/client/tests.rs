@@ -108,8 +108,12 @@ async fn read_request(listener: &TcpListener) -> (TcpStream, String) {
 }
 
 async fn request(listener: &TcpListener, reply: &str) -> String {
+    request_bytes(listener, reply.as_bytes()).await
+}
+
+async fn request_bytes(listener: &TcpListener, reply: &[u8]) -> String {
     let (mut conn, request) = read_request(listener).await;
-    conn.write_all(reply.as_bytes()).await.unwrap();
+    conn.write_all(reply).await.unwrap();
     request.lines().next().unwrap().to_owned()
 }
 
@@ -376,55 +380,76 @@ async fn hyper_signaling_pins_resource_origin_across_exchanges() {
     check_resource_scope::<client_utils::http::hyper_backend::HyperHttpBackend>().await;
 }
 
+const DESCRIPTION_MODES: [(bool, WhepSignalingMode); 3] = [
+    (false, WhepSignalingMode::ClientOffer),
+    (false, WhepSignalingMode::ServerOffer),
+    (true, WhepSignalingMode::ClientOffer),
+];
+
+async fn rejected_description(
+    publish: bool,
+    mode: WhepSignalingMode,
+    reply: &[u8],
+) -> WebRtcClientError {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
+    let client = WebRtcClient::new(WebRtcClientConfig {
+        whep_mode: mode,
+        ..Default::default()
+    })
+    .with_tap(RequestLog::default());
+    let (tx, rx) = mpsc::channel(1);
+    let (ctrl, controls) = mpsc::channel(1);
+    let session = async {
+        if publish {
+            client
+                .push_with_spec(
+                    &url,
+                    WhipPublishSpec {
+                        video_codec: Some(RtpVideoCodec::Vp8),
+                        ..Default::default()
+                    },
+                    rx,
+                    None,
+                )
+                .await
+        } else {
+            client.pull(&url, tx, Some(controls)).await
+        }
+    };
+    let http = async {
+        assert_eq!(
+            request_bytes(&listener, reply).await,
+            "POST /live/stream HTTP/1.1"
+        );
+        assert_eq!(
+            request(&listener, DELETE_REPLY).await,
+            "DELETE /live/session/1 HTTP/1.1"
+        );
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(session, http)
+    })
+    .await
+    .expect("missing resource cleanup");
+    let error = result.unwrap_err();
+    assert!(matches!(error, WebRtcClientError::InvalidRemoteSdp(_)));
+    assert!(
+        ctrl.is_closed(),
+        "a forwarding task kept the caller's control channel open"
+    );
+    assert_eq!(
+        client.shared_tap().lock().unwrap().methods,
+        ["POST", "DELETE"]
+    );
+    error
+}
+
 #[tokio::test]
 async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_control() {
-    for (publish, mode) in [
-        (false, WhepSignalingMode::ClientOffer),
-        (false, WhepSignalingMode::ServerOffer),
-        (true, WhepSignalingMode::ClientOffer),
-    ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
-        let client = WebRtcClient::new(WebRtcClientConfig {
-            whep_mode: mode,
-            ..Default::default()
-        });
-        let (tx, rx) = mpsc::channel(1);
-        let (ctrl, controls) = mpsc::channel(1);
-        let session = async {
-            if publish {
-                client
-                    .push_with_spec(
-                        &url,
-                        WhipPublishSpec {
-                            video_codec: Some(RtpVideoCodec::Vp8),
-                            ..Default::default()
-                        },
-                        rx,
-                        None,
-                    )
-                    .await
-            } else {
-                client.pull(&url, tx, Some(controls)).await
-            }
-        };
-        let http = async {
-            assert_eq!(
-                request(&listener, &malformed_sdp_response()).await,
-                "POST /live/stream HTTP/1.1"
-            );
-            assert_eq!(
-                request(&listener, DELETE_REPLY).await,
-                "DELETE /live/session/1 HTTP/1.1"
-            );
-        };
-        let (result, ()) = timeout(Duration::from_secs(2), async {
-            tokio::join!(session, http)
-        })
-        .await
-        .expect("missing resource cleanup");
-        let error = result.unwrap_err();
-        assert!(matches!(error, WebRtcClientError::InvalidRemoteSdp(_)));
+    let reply = malformed_sdp_response();
+    for (publish, mode) in DESCRIPTION_MODES {
+        let error = rejected_description(publish, mode, reply.as_bytes()).await;
         assert!(
             yams_diagnostics::find_source::<webrtc_proto::errors::WebRtcProtoError>(&error)
                 .is_some()
@@ -435,10 +460,39 @@ async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_c
             "webrtc.answer" | "webrtc.server_offer"
         ));
         assert!(!format!("{error:?} {error} {report}").contains(PRIVATE_SDP_MARKER));
-        assert!(
-            ctrl.is_closed(),
-            "a forwarding task kept the caller's control channel open"
-        );
+    }
+}
+
+fn assert_invalid_utf8(error: &WebRtcClientError, kind: &str, offset: usize) {
+    let cause = yams_diagnostics::find_source::<std::str::Utf8Error>(error).unwrap();
+    assert_eq!(cause.valid_up_to(), offset);
+    let report = yams_diagnostics::DiagnosticReport::capture(error);
+    assert_eq!(report.code(), "webrtc.invalid_utf8");
+    assert_eq!(report.frames()[0].operation(), "webrtc.decode_sdp");
+    let text = report.to_string();
+    assert!(text.contains(&format!("kind={kind}")));
+    assert!(text.contains(&format!("byte_offset={offset}")));
+    assert!(!format!("{error:?} {error} {text}").contains(PRIVATE_SDP_MARKER));
+}
+
+#[tokio::test]
+async fn invalid_utf8_cannot_be_repaired_into_an_offer_or_answer() {
+    // The session name is free text. Lossy decoding would accept this
+    // otherwise valid offer and send a PATCH before detecting any problem.
+    let mut body = VIDEO_SDP
+        .replace("s=-", &format!("s={PRIVATE_SDP_MARKER}!"))
+        .into_bytes();
+    let offset = body.iter().position(|&byte| byte == b'!').unwrap();
+    body[offset] = 0xff;
+    let reply = signaling_response("201 Created\r\nLocation: ./session/1", &body);
+    for (publish, mode) in DESCRIPTION_MODES {
+        let error = rejected_description(publish, mode, &reply).await;
+        let kind = match (publish, mode) {
+            (true, _) => "whip-answer",
+            (false, WhepSignalingMode::ClientOffer) => "whep-answer",
+            (false, WhepSignalingMode::ServerOffer) => "whep-server-offer",
+        };
+        assert_invalid_utf8(&error, kind, offset);
     }
 }
 
@@ -563,32 +617,42 @@ async fn stop_cancels_a_stalled_sdp_body_and_deletes_once() {
     );
 }
 
-fn created_video() -> String {
-    let sdp = concat!(
-        "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
-        "a=group:BUNDLE 0\r\na=ice-ufrag:test\r\na=ice-pwd:testPassword12345678901234\r\n",
-        "a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n",
-        "a=setup:active\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n",
-        "a=mid:0\r\na=sendonly\r\na=rtpmap:96 H264/90000\r\n",
-    );
-    format!(
-        "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nETag: \"initial\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sdp}",
-        sdp.len()
+const VIDEO_SDP: &str = concat!(
+    "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+    "a=group:BUNDLE 0\r\na=ice-ufrag:test\r\na=ice-pwd:testPassword12345678901234\r\n",
+    "a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n",
+    "a=setup:active\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n",
+    "a=mid:0\r\na=sendonly\r\na=rtpmap:96 H264/90000\r\n",
+);
+
+fn signaling_response(status_and_headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut reply = format!(
+        "HTTP/1.1 {status_and_headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    reply.extend_from_slice(body);
+    reply
+}
+
+fn created_video() -> Vec<u8> {
+    signaling_response(
+        "201 Created\r\nLocation: ./session/1\r\nETag: \"initial\"",
+        VIDEO_SDP.as_bytes(),
     )
 }
 
-#[tokio::test]
-async fn empty_restart_reply_stops_the_session_and_deletes_the_resource() {
+async fn rejected_restart(reply: &[u8]) -> WebRtcClientError {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
     let created = created_video();
     let http = async {
         assert_eq!(
-            request(&listener, &created).await,
+            request_bytes(&listener, &created).await,
             "POST /live/stream HTTP/1.1"
         );
         assert_eq!(
-            request(&listener, NO_CONTENT).await,
+            request_bytes(&listener, reply).await,
             "PATCH /live/session/1 HTTP/1.1"
         );
         assert_eq!(
@@ -599,7 +663,8 @@ async fn empty_restart_reply_stops_the_session_and_deletes_the_resource() {
     let client = WebRtcClient::new(WebRtcClientConfig {
         want_audio: false,
         ..Default::default()
-    });
+    })
+    .with_tap(RequestLog::default());
     let (ctrl, controls) = mpsc::channel(1);
     ctrl.send(WebRtcControl::IceRestart).await.unwrap();
     let mut sink = TokioMpscMediaSink::new(mpsc::channel(1).0);
@@ -609,10 +674,31 @@ async fn empty_restart_reply_stops_the_session_and_deletes_the_resource() {
     })
     .await
     .expect("ICE restart left the session waiting for remote credentials");
-    assert!(
-        matches!(result, Err(WebRtcClientError::Protocol(_))),
-        "{result:?}"
+    assert_eq!(
+        client.shared_tap().lock().unwrap().methods,
+        ["POST", "PATCH", "DELETE"]
     );
+    result.unwrap_err()
+}
+
+#[tokio::test]
+async fn empty_restart_reply_stops_the_session_and_deletes_the_resource() {
+    let error = rejected_restart(NO_CONTENT.as_bytes()).await;
+    assert!(matches!(error, WebRtcClientError::Protocol(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn invalid_utf8_restart_reply_fails_before_installing_remote_credentials() {
+    let prefix = format!("a=ice-ufrag:next\r\na=ice-pwd:{PRIVATE_SDP_MARKER}");
+    let mut body = prefix.as_bytes().to_vec();
+    body.extend_from_slice(b"\xff\r\na=mid:0\r\n");
+    let reply = signaling_response("200 OK\r\nETag: \"next\"", &body);
+    let error = rejected_restart(&reply).await;
+    assert!(matches!(
+        error,
+        WebRtcClientError::InvalidIceRestartFragment(_)
+    ));
+    assert_invalid_utf8(&error, "ice-restart-response", prefix.len());
 }
 
 #[tokio::test]
@@ -649,7 +735,7 @@ async fn stop_cancels_a_stalled_restart_patch_and_deletes_once() {
     let (ctrl, controls) = mpsc::channel(4);
     let http = async {
         assert_eq!(
-            request(&listener, &created_video()).await,
+            request_bytes(&listener, &created_video()).await,
             "POST /live/stream HTTP/1.1"
         );
         ctrl.send(WebRtcControl::IceRestart).await.unwrap();
