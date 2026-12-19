@@ -666,6 +666,7 @@ mod tests {
                 );
                 let report =
                     yams_diagnostics::DiagnosticReport::capture(result.as_ref().unwrap_err());
+                assert_eq!(report.code(), "wire.unexpected_eof", "{report}");
                 assert!(report.to_string().contains("index=1"), "{report}");
             } else {
                 assert!(

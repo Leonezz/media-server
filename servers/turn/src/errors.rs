@@ -3,12 +3,12 @@ use std::net::SocketAddr;
 use stun_formats::{attributes::rfc8489::ErrorCode, builder::Signing, message::Message};
 use thiserror::Error;
 use turn_formats::error_codes;
-use yams_diagnostics::{Diagnostic, Reason, find_source, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
 pub enum TurnSessionError {
-    #[context(from = std::io::Error)]
+    #[context(from = std::io::Error, diagnostic)]
     #[error("TURN transport I/O failed")]
     Io,
     #[context]
@@ -69,9 +69,7 @@ pub type TurnSessionResult<T> = Result<T, TurnSessionError>;
 impl Diagnostic for TurnSessionError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Io(_) | Self::BindRelay(_) => {
-                return find_source::<std::io::Error>(self)?.diagnostic();
-            }
+            Self::Io(e) | Self::BindRelay(e) => return e.diagnostic(),
             Self::Read(_) => reason!("turn.read"),
             Self::Timeout(_) => reason!("turn.timeout"),
             Self::Framing(_) => reason!("turn.framing"),

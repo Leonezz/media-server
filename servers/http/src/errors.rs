@@ -18,7 +18,7 @@ use crate::sessions::{
 #[with_context]
 #[derive(Error)]
 pub enum HttpServerError {
-    #[context(from = std::io::Error)]
+    #[context(from = std::io::Error, diagnostic)]
     #[error("HTTP listener failed")]
     Serve,
     #[error("HTTP-FLV session failed")]
@@ -226,7 +226,7 @@ impl HttpServerError {
             },
             Self::SignalingHeader(_) => reason!("signaling.invalid_header"),
             Self::Signaling(error) => error.diagnostic_or("signaling.failure"),
-            Self::Serve(_) => reason!("http.serve"),
+            Self::Serve(e) => e.diagnostic_or("http.serve"),
             Self::Request(status) => reason!("http.request", status = status.as_u16()),
             Self::Authorization(error) => error.reason(),
             Self::Parameters(error) => error.diagnostic_or("http.invalid_parameters"),
@@ -236,9 +236,6 @@ impl HttpServerError {
 
 impl Diagnostic for HttpServerError {
     fn diagnostic(&self) -> Option<Reason> {
-        if let Self::Serve(source) = self {
-            return find_source::<std::io::Error>(source).and_then(Diagnostic::diagnostic);
-        }
         Some(self.reason())
     }
 }

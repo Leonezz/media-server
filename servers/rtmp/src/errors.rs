@@ -31,7 +31,7 @@ pub enum RtmpServerError {
     Wire(#[from] WireCodecError),
     #[error("RTMP handshake failed")]
     HandshakeFailed(#[from] HandshakeError),
-    #[context(from = ChunkMessageError)]
+    #[context(from = ChunkMessageError, diagnostic)]
     #[error("RTMP chunk processing failed")]
     ChunkMessage,
     #[error("flv tag demux error: {0}")]
@@ -75,9 +75,9 @@ impl RtmpServerError {
             Self::Flush(_) => reason!("rtmp.flush"),
             Self::Wire(error) => error.diagnostic().unwrap_or_else(|| reason!("rtmp.wire")),
             Self::HandshakeFailed(error) => error.diagnostic_or("rtmp.handshake"),
-            Self::ChunkMessage(_) => reason!("rtmp.chunk"),
-            Self::FlvDemuxError(_) => reason!("rtmp.flv_tag"),
-            Self::FlvAdapterError(_) => reason!("rtmp.flv_adapter"),
+            Self::ChunkMessage(e) => e.diagnostic_or("rtmp.chunk"),
+            Self::FlvDemuxError(e) => e.diagnostic_or("rtmp.flv_tag"),
+            Self::FlvAdapterError(e) => e.diagnostic_or("rtmp.flv_adapter"),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),
             Self::InvalidStreamParam(e) => e.diagnostic_or("rtmp.invalid_parameter"),

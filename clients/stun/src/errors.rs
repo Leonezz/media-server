@@ -3,15 +3,15 @@ use std::io;
 use thiserror::Error;
 
 use stun_formats::errors::StunMessageError;
-use yams_diagnostics::{Diagnostic, Reason, find_source, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
 pub enum StunClientError {
-    #[context(from = io::Error)]
+    #[context(from = io::Error, diagnostic)]
     #[error("STUN transport I/O failed")]
     Io,
-    #[context(from = StunMessageError)]
+    #[context(from = StunMessageError, diagnostic)]
     #[error("invalid STUN message")]
     Message,
     #[context]
@@ -26,8 +26,7 @@ pub enum StunClientError {
 impl Diagnostic for StunClientError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Io(_) => return find_source::<io::Error>(self)?.diagnostic(),
-            Self::Message(_) => return find_source::<StunMessageError>(self)?.diagnostic(),
+            Self::Io(e) | Self::Message(e) => return e.diagnostic(),
             Self::Timeout(_) => reason!("stun.timeout"),
             Self::Exhausted { transmissions } => {
                 reason!("stun.exhausted", transmissions = *transmissions)

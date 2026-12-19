@@ -17,10 +17,10 @@ pub enum HttpFlvSessionError {
     Io(#[from] io::Error),
     #[error("stream center process event failed: {0:?}")]
     StreamCenterError(#[from] StreamCenterError),
-    #[context(from = FLVError)]
+    #[context(from = FLVError, diagnostic)]
     #[error("HTTP-FLV tag encoding failed")]
     FlvError,
-    #[context(from = FlvAdapterError)]
+    #[context(from = FlvAdapterError, diagnostic)]
     #[error("HTTP-FLV media conversion failed")]
     FlvAdapterError,
 }

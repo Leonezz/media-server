@@ -114,7 +114,7 @@ pub enum ClientError {
     TurnConfig(#[from] TurnConfigError),
     #[error("TURN echo lost packets: queued={queued}, received={received}")]
     TurnLoss { queued: usize, received: usize },
-    #[context(from = turn_client::errors::TurnClientError)]
+    #[context(from = turn_client::errors::TurnClientError, diagnostic)]
     #[error("TURN transaction failed")]
     Turn,
     #[context]
@@ -317,9 +317,7 @@ impl ClientError {
             Self::TurnLoss { queued, received } => {
                 reason!("turn.echo_loss", queued = *queued, received = *received)
             }
-            Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
-                .and_then(Diagnostic::diagnostic)
-                .unwrap_or_else(|| reason!("client.turn")),
+            Self::Turn(e) => e.diagnostic_or("client.turn"),
             Self::TurnEcho(_) => reason!("turn.echo"),
             Self::TurnDeadline(_) => reason!("turn.deadline"),
             Self::TurnAddress(_) => reason!("turn.invalid_server_address"),

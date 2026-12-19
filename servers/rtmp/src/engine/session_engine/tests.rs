@@ -763,6 +763,7 @@ fn unconsumed_limit_and_consumed_amf_failure_keep_chunk_positions() {
     assert_eq!(engine.in_buf.len(), 140);
     let report = DiagnosticReport::capture(&error);
     assert_eq!(report.code(), "rtmp.reassembly_limit");
+    assert_eq!(Some(&error.reason()), report.reason());
     for fact in [
         "chunk_offset=280",
         "consumed_bytes=280",

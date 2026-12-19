@@ -24,7 +24,7 @@ use flv_formats::{
 use smallvec::smallvec;
 use tokio_util::bytes::BytesMut;
 use wire_codec::{WireDecode, WireFrame};
-use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{HttpFlvClientError, HttpFlvClientResult};
 
@@ -260,7 +260,7 @@ impl FlvStreamDemuxEngine {
 
             let frames = flv_adapter::flv_tag_to_media_frames(tag, &mut self.adapter_state).ctx(
                 HttpFlvClientError::FlvAdapter,
-                |_| {
+                |error| {
                     frame!(
                         "httpflv.demux_tag",
                         offset,
@@ -270,7 +270,7 @@ impl FlvStreamDemuxEngine {
                         stream_id = raw_stream_id,
                         timestamp_ms
                     )
-                    .with_reason(reason!("flv.demux"))
+                    .with_reason(error.diagnostic_or("flv.demux"))
                 },
             )?;
             for mut frame in frames {
@@ -397,6 +397,7 @@ mod tests {
                 .unwrap_err();
             let report = DiagnosticReport::capture(&error);
             assert_eq!(report.code(), code);
+            assert_eq!(error.diagnostic().as_ref(), report.reason());
             assert!(report.to_string().contains(&format!("offset={offset}")));
             assert!(!report.to_string().contains("BAD"));
             assert!(find_source::<FLVError>(&error).is_some());

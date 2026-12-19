@@ -7,7 +7,7 @@ use super::*;
 
 #[test]
 fn malformed_server_command_keeps_the_chunk_and_amf_causes_after_handshake() {
-    use yams_diagnostics::{DiagnosticReport, find_source};
+    use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
 
     let now = Instant::now();
     let mut engine = RtmpClientEngine::new(
@@ -41,6 +41,7 @@ fn malformed_server_command_keeps_the_chunk_and_amf_causes_after_handshake() {
     assert!(find_source::<std::str::Utf8Error>(&err).is_some());
     let report = DiagnosticReport::capture(&err);
     assert_eq!(report.code(), "amf.invalid_utf8");
+    assert_eq!(err.diagnostic().as_ref(), report.reason());
     assert!(report.to_string().contains("valid_up_to=6"));
     assert!(!format!("{err} {err:?} {report}").contains("PRIVAT"));
 }
