@@ -9,8 +9,8 @@ use std::{
 use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId, prediction::PredictionTrace};
 use analyzer_decode::{
-    AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder, SessionAudioDecoder,
-    YuvHistogram,
+    AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder, PredictionError,
+    SessionAudioDecoder, YuvHistogram,
 };
 use image::RgbaImage;
 
@@ -63,7 +63,7 @@ impl DecodedPicture {
         session: &AnalysisSession,
         point: (u32, u32),
         cancelled: impl Fn() -> bool,
-    ) -> Result<PredictionTrace, String> {
+    ) -> Result<PredictionTrace, PredictionError> {
         self.trace_prediction_with(&mut HybridVideoDecoder::new(), session, point, cancelled)
     }
 
@@ -75,7 +75,7 @@ impl DecodedPicture {
         session: &AnalysisSession,
         point: (u32, u32),
         cancelled: impl Fn() -> bool,
-    ) -> Result<PredictionTrace, String> {
+    ) -> Result<PredictionTrace, PredictionError> {
         if self.source != session.source_id
             || (session.revision != self.revision && !session.extends_revision(self.revision))
         {
@@ -85,7 +85,7 @@ impl DecodedPicture {
         let DecodeState::Ready(frame) = &*self.state else {
             return Err("Prediction requires an undamaged picture".into());
         };
-        crate::reference_scan::replay_picture(session, id).map_err(|s| s.label().to_string())?;
+        crate::reference_scan::replay_picture(session, id).map_err(|s| s.label())?;
         decoder.trace_prediction(session, id, frame, point, cancelled)
     }
 }

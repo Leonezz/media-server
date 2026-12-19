@@ -7,7 +7,9 @@ mod output;
 mod reconstruct;
 mod trace;
 
-use crate::{DecodedVideoFrame, MAX_ANALYSIS_RECORDS, video::DecodePurpose};
+use crate::{
+    BlockError, DecodedVideoFrame, MAX_ANALYSIS_RECORDS, PredictionError, video::DecodePurpose,
+};
 use analyzer_core::{
     AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame,
     PictureDetails, SourceId, SubUnitKind, TrackId, ingest::pcap::h264_units,
@@ -18,7 +20,7 @@ use codec_h264::{
     nalu_type::NALUType,
     slice::{AvcParameterSets, SliceHeader},
 };
-use reconstruct::{AccessUnit, Preview, Reconstructor};
+use reconstruct::{AccessUnit, Preview, ReconstructionError, Reconstructor};
 
 #[derive(Default)]
 pub(crate) struct AvcDecoder {
@@ -48,7 +50,7 @@ struct Replay {
     key: FrameId,
     last: Option<FrameId>,
     // A failed reference verification disables only this replay's block overlay.
-    inspection: Option<Result<Reconstructor, String>>,
+    inspection: Option<Result<Reconstructor, BlockError>>,
 }
 
 impl AvcDecoder {
@@ -59,7 +61,7 @@ impl AvcDecoder {
         expected: &DecodedVideoFrame,
         capture: &mut crate::prediction::Capture,
         mut cancelled: impl FnMut() -> bool,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, PredictionError> {
         let Some(probe) = self.probe.as_mut().filter(|p| {
             p.source == session.source_id
                 && p.track == target.track_id
@@ -96,7 +98,8 @@ impl AvcDecoder {
             true,
             Some(capture),
             &mut cancelled,
-        )?;
+        )
+        .map_err(|error| error.at_frame(target.id, "probe"))?;
         if map.is_none() || map.as_ref() != expected.avc_blocks() {
             return Err("AVC probe disagrees with the displayed block map".into());
         }
@@ -211,7 +214,15 @@ impl AvcDecoder {
                             preview.blocks = Some(crate::VideoBlockMap::Avc(map).into())
                         }
                         Ok(None) => {}
-                        Err(reason) => {
+                        Err(error) => {
+                            let stage = if !selected {
+                                "reference"
+                            } else if capture.is_some() {
+                                "probe"
+                            } else {
+                                "selected"
+                            };
+                            let reason = error.at_frame(id, stage);
                             if session
                                 .picture_references(id)
                                 .is_none_or(|p| p.is_reference)
@@ -386,51 +397,45 @@ fn inspect_picture(
     selected: bool,
     capture: Option<&mut crate::prediction::Capture>,
     cancelled: impl FnMut() -> bool,
-) -> Result<Option<AvcBlockMap>, String> {
-    let picture = session.picture_references(id).ok_or_else(|| {
-        session
-            .reference_error(id)
-            .unwrap_or("Missing AVC picture index")
-            .to_owned()
-    })?;
+) -> Result<Option<AvcBlockMap>, ReconstructionError> {
+    use ReconstructionError::Invalid;
+
+    let picture = session
+        .picture_references(id)
+        .ok_or(Invalid("Missing AVC picture index"))?;
     if !selected && !picture.is_reference {
         return Ok(None);
     }
     let PictureDetails::Avc { prediction_poc, .. } = picture.details else {
-        return Err("Missing AVC picture order count".into());
+        return Err(Invalid("Missing AVC picture order count"));
     };
     let [slice] = picture.slices.as_slice() else {
-        return Err("AVC block inspection requires one slice per picture".into());
+        return Err(ReconstructionError::SliceCount(picture.slices.len()));
     };
     let unit = session
         .sub_unit(slice.sub_unit_id)
-        .ok_or("Missing AVC slice")?;
-    let nal = session
-        .source
-        .slice_bytes(unit.byte_range.clone())
-        .map_err(|e| e.to_string())?;
+        .ok_or(Invalid("Missing AVC slice"))?;
+    let nal = session.source.slice_bytes(unit.byte_range.clone())?;
     let parameters = session
         .avc_decoder_parameters(id)
-        .ok_or("Missing AVC parameter sets")?;
+        .ok_or(Invalid("Missing AVC parameter sets"))?;
     let lists = slice
         .lists
         .each_ref()
         .map(|list| list.iter().map(|slot| slot.map(|id| id.0)).collect());
-    decoder
-        .decode(
-            AccessUnit {
-                id: id.0,
-                prediction_poc,
-                parameters,
-                nal: &nal,
-                lists,
-            },
-            preview,
-            selected,
-            capture,
-            cancelled,
-        )
-        .map_err(|error| format!("AVC frame #{} · {error}", id.0))
+    decoder.decode(
+        AccessUnit {
+            id: id.0,
+            prediction_poc,
+            parameters,
+            nal: &nal,
+            lists,
+        },
+        preview,
+        selected,
+        capture,
+        cancelled,
+    )
 }
 
 /// Replay standalone configuration records as well as in-band NALs. FLV

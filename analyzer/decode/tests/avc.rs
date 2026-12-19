@@ -9,6 +9,7 @@ use analyzer_decode::{
     MotionVector, Prediction, VideoDecoder,
 };
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
+use yams_diagnostics::{DiagnosticReport, Value, find_source};
 
 // libx264 r3108, medium, I420 at 25 fps, U=V=128. Strip SEI with filter_units=remove_types=6.
 // threads=1:scenecut=0:keyint=24:ref=1:weightp=0:weightb=0:8x8dct=0:partitions=none:no-deblock=1:qp=24
@@ -186,7 +187,7 @@ fn cancelling_before_deblocking_discards_the_avc_trace_and_allows_a_retry() {
         polls += 1;
         polls >= 3
     });
-    assert!(cancelled.unwrap_err().contains("cancelled"));
+    assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
     let retry = replay
         .trace_prediction(&session, idr, &picture, (16, 8), || false)
         .unwrap();
@@ -1080,7 +1081,29 @@ fn unsupported_multi_slice_idr_keeps_pixels_and_drops_previous_blocks() {
     assert_eq!(frame.y_plane[..32 * 64], [80; 32 * 64]);
     assert_eq!(frame.y_plane[32 * 64..], [160; 32 * 64]);
     assert!(frame.blocks.is_none());
-    assert!(frame.block_error.is_some_and(|e| !e.is_empty()));
+    let failure = frame.block_error.as_ref().unwrap();
+    assert_eq!(failure.frame_id(), multi);
+    assert_eq!(failure.stage(), "selected");
+    assert!(failure.to_string().contains("one slice per picture"));
+    let report = DiagnosticReport::capture(failure);
+    assert_eq!(report.code(), "avc.block_slice_count");
+    assert_eq!(
+        report.reason().unwrap().fields()[0].value,
+        Value::Unsigned(2)
+    );
+    let probe = decoder
+        .trace_prediction(&session, multi, &frame, (0, 0), || false)
+        .unwrap_err();
+    assert_eq!(
+        find_source::<analyzer_decode::BlockError>(&probe),
+        Some(failure)
+    );
+    assert_eq!(DiagnosticReport::capture(&probe), report);
+
+    let (scanned, blocked) = decoder.decode_for_scan(&session, multi, || false);
+    assert_eq!(blocked, None);
+    assert_eq!(ready(scanned), frame);
+    assert_eq!(session.next_clean_keyframe(p), Some(multi));
     assert!(ready(decoder.decode_frame(&session, p)).blocks.is_some());
 }
 
@@ -1236,6 +1259,7 @@ fn damaged_target_never_advances_the_prediction_cursor() {
         decoder
             .trace_prediction(&session, p, &good, (0, 0), || false)
             .unwrap_err()
+            .to_string()
             .contains("damaged")
     );
     assert!(matches!(

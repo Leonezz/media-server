@@ -9,8 +9,9 @@ use analyzer_core::{
 };
 
 use crate::{
-    DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap, dependencies::InputCapture,
-    filters::FilterCapture, reconstruction::ReconstructionCapture, video::DecodePurpose,
+    DecodeState, DecodedVideoFrame, HybridVideoDecoder, PredictionError, VideoBlockMap,
+    dependencies::InputCapture, filters::FilterCapture, reconstruction::ReconstructionCapture,
+    video::DecodePurpose,
 };
 
 pub(crate) struct Capture {
@@ -249,7 +250,7 @@ impl HybridVideoDecoder {
         expected: &DecodedVideoFrame,
         visible: (u32, u32),
         cancelled: impl FnMut() -> bool,
-    ) -> Result<PredictionTrace, String> {
+    ) -> Result<PredictionTrace, PredictionError> {
         let result = self.trace_sample(session, frame, expected, visible, cancelled);
         if result.is_err() {
             // No partially verified or cancelled cursor may serve the next probe.
@@ -265,10 +266,13 @@ impl HybridVideoDecoder {
         expected: &DecodedVideoFrame,
         visible: (u32, u32),
         mut cancelled: impl FnMut() -> bool,
-    ) -> Result<PredictionTrace, String> {
+    ) -> Result<PredictionTrace, PredictionError> {
         let indexed = session.frame(frame).ok_or("Missing selected picture")?;
         if indexed.is_corrupted || indexed.is_error_propagated {
             return Err("Prediction trace unavailable for damaged pictures".into());
+        }
+        if let Some(error) = &expected.block_error {
+            return Err(error.clone().into());
         }
         let map = expected.blocks.as_ref().ok_or("No verified block map")?;
         let block = map
@@ -312,11 +316,15 @@ impl HybridVideoDecoder {
             );
             let replay = match replay {
                 DecodeState::Ready(f) => f,
-                DecodeState::CorruptedBestEffort { reason, .. } => return Err(reason),
-                DecodeState::Undecodable { missing_prereq, .. } => return Err(missing_prereq),
+                DecodeState::CorruptedBestEffort { reason, .. } => {
+                    return Err(PredictionError::Replay(reason));
+                }
+                DecodeState::Undecodable { missing_prereq, .. } => {
+                    return Err(PredictionError::Replay(missing_prereq));
+                }
             };
             if let Some(error) = replay.block_error {
-                return Err(error);
+                return Err(error.into());
             }
             if replay != *expected {
                 return Err(

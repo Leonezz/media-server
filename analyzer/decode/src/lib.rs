@@ -25,7 +25,7 @@ pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::{BlockDetails, VideoBlock, VideoBlockMap};
 pub use context::{AudioChannelPlot, AudioContext, AudioSpan, analyze_audio_context};
 pub use demo::build_decodable_demo_flv_bytes;
-pub use errors::{DecodeError, DecodeResult};
+pub use errors::{BlockError, DecodeError, DecodeResult, PredictionError};
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,

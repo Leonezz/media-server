@@ -197,7 +197,7 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
         polls += 1;
         polls >= 4
     });
-    assert!(cancelled.unwrap_err().contains("cancelled"));
+    assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
     for (point, merge, expected) in [
         ((32, 0), Some(SaoMerge::Left(0)), [101, 103, 103]),
         ((0, 32), Some(SaoMerge::Above(0)), [101, 101, 101]),
@@ -634,7 +634,7 @@ fn absent_references_and_truncated_slices_never_reuse_an_earlier_picture() {
     let error = decoder
         .trace_prediction(&incomplete, b.id, good.frame().unwrap(), (1, 2), || false)
         .unwrap_err();
-    assert_eq!(error, missing_prereq);
+    assert_eq!(error.to_string(), missing_prereq);
 
     let first_slice = session.picture_references(ids[1]).unwrap().slices[0].sub_unit_id;
     let end = session.sub_unit(first_slice).unwrap().byte_range.start + 3;
@@ -975,6 +975,7 @@ fn trace_open_gop_follows_the_selected_segment_and_rejects_inconsistent_replay()
         replay
             .trace_prediction(&session, ids[6], &image, (0, 0), || false)
             .unwrap_err()
+            .to_string()
             .contains("disagrees")
     );
     image.y_plane[0] ^= 1;

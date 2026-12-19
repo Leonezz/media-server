@@ -18,21 +18,56 @@ use h264r_decoder::{
     slice::{SliceHeader, SliceType},
 };
 
-use analyzer_core::model::BlockRect;
+use analyzer_core::{AnalyzerError, FrameId, model::BlockRect};
 use codec_h264::{
     errors::H264CodecError, slice::AvcParameterSets, sps::chroma_format_idc::ChromaFormatIdc,
 };
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 use super::AvcBlockMap;
+use crate::BlockError;
 
+#[with_context]
 #[derive(Debug, thiserror::Error)]
+#[error("{}", self.summary())]
 pub(super) enum ReconstructionError {
-    #[error(transparent)]
-    Header(#[from] H264CodecError),
-    #[error("AVC macroblock decoding failed: {0}")]
-    Backend(#[from] h264r_common::error::Error),
-    #[error("{0}")]
+    #[context(from = H264CodecError, diagnostic)]
+    Header,
+    #[context(from = h264r_common::error::Error)]
+    Backend,
+    #[context(from = AnalyzerError, diagnostic)]
+    Source,
+    SliceCount(usize),
     Invalid(&'static str),
+}
+
+impl ReconstructionError {
+    fn summary(&self) -> &'static str {
+        match self {
+            Self::Header(_) => "Invalid AVC slice header",
+            Self::Backend(_) => "AVC macroblock decoding failed",
+            Self::Source(_) => "AVC slice data unavailable",
+            Self::SliceCount(_) => "AVC block inspection requires one slice per picture",
+            Self::Invalid(message) => message,
+        }
+    }
+
+    #[track_caller]
+    pub(super) fn at_frame(self, id: FrameId, stage: &'static str) -> BlockError {
+        BlockError::new(id, stage, self.summary(), self)
+    }
+}
+
+impl Diagnostic for ReconstructionError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Header(error) => error.diagnostic_or("avc.block_header"),
+            Self::Backend(_) => reason!("avc.block_backend"),
+            Self::Source(error) => error.diagnostic_or("avc.block_source"),
+            Self::SliceCount(count) => reason!("avc.block_slice_count", count = *count),
+            Self::Invalid(_) => reason!("avc.block_invalid"),
+        })
+    }
 }
 
 use ReconstructionError::Invalid;
@@ -472,12 +507,66 @@ impl Preview<'_> {
 mod tests {
     use analyzer_core::{AnalysisSession, ByteSource, FrameKind, InputFormat};
     use tokio_util::bytes::Bytes;
+    use yams_diagnostics::{DiagnosticReport, Value, find_source};
 
     use super::*;
 
     fn session(stream: &'static [u8]) -> AnalysisSession {
         let source = ByteSource::from_bytes("sample.h264", Bytes::from_static(stream));
         AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap()
+    }
+
+    #[test]
+    fn reconstruction_preserves_typed_causes_without_printing_untrusted_messages() {
+        use h264r_common::error::Error as BackendError;
+
+        let header =
+            ReconstructionError::from(H264CodecError::SyntaxError("private-header".into()))
+                .at_frame(FrameId(17), "reference");
+        let backend = ReconstructionError::from(BackendError::InvalidSyntax {
+            field: "private-field",
+            reason: "private-backend",
+        })
+        .at_frame(FrameId(17), "reference");
+        let range = ReconstructionError::from(AnalyzerError::InvalidRange("private-range".into()))
+            .at_frame(FrameId(17), "reference");
+        assert!(matches!(
+            find_source::<H264CodecError>(&header),
+            Some(H264CodecError::SyntaxError(message)) if message == "private-header"
+        ));
+        assert!(matches!(
+            find_source::<BackendError>(&backend),
+            Some(BackendError::InvalidSyntax {
+                reason: "private-backend",
+                ..
+            })
+        ));
+        assert!(find_source::<AnalyzerError>(&range).is_some());
+
+        for (failure, code, variant) in [
+            (header, "h264.syntax", "ReconstructionError::Header"),
+            (backend, "avc.block_backend", "ReconstructionError::Backend"),
+            (
+                range,
+                "analyzer.invalid_range",
+                "ReconstructionError::Source",
+            ),
+        ] {
+            let report = DiagnosticReport::capture(&failure);
+            assert_eq!(report.code(), code);
+            let outer = &report.frames()[0];
+            assert_eq!(outer.operation(), "decode.blocks");
+            assert_eq!(outer.fields()[0].value, Value::Unsigned(17));
+            assert_eq!(outer.fields()[1].value, Value::Label("reference"));
+            assert_eq!(report.frames()[1].variant(), Some(variant));
+            assert!(
+                report.frames()[1]
+                    .location()
+                    .file()
+                    .ends_with("reconstruct.rs")
+            );
+            assert!(!format!("{failure} {failure:?} {report}").contains("private-"));
+        }
     }
 
     #[test]

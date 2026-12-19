@@ -433,7 +433,7 @@ impl EngineStore {
                 })
                 .await;
             let _ = this.update(cx, |store, cx| {
-                store.finish_prediction(result);
+                store.finish_prediction(result.map_err(|error| error.to_string()));
                 if let Some(view) = store.active_prediction()
                     && matches!(view.result, Some(Ok(_)))
                 {
