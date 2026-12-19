@@ -105,6 +105,31 @@ async function checkToolSelection(page, site) {
   await page.locator('#studio-start').waitFor();
 }
 
+// A created resource can already have closed by the time decoding times out.
+// This fixture runs one WHIP/WHEP pair. Never include IDs, candidates or SDP.
+async function sessionProgress(api) {
+  const rows = await api('sessions?include_closed=true&kind=webrtc_session', AbortSignal.timeout(1500));
+  const known = (value, options) => options.includes(value) ? value : 'other';
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  return rows.slice(0, 2).map(({ lifecycle, snapshot }) => {
+    const { ice, dtls, media } = snapshot;
+    return {
+      mode: known(media.mode, ['whip_publish', 'whep_play']),
+      state: lifecycle.state === 'active' ? 'active' : known(lifecycle.reason, [
+        'stream_error', 'stream_closed', 'client_delete', 'ice_connect_timeout', 'dtls_fingerprint_mismatch',
+        'dtls_timeout', 'consent_expired', 'close_notify', 'write_timeout',
+      ]),
+      ice: known(ice.state, ['new', 'checking', 'connected', 'completed', 'failed', 'disconnected']),
+      nominated: ice.nominated === true, stunRx: count(ice.stun_rx), stunTx: count(ice.stun_tx),
+      dtls: known(dtls.stage, ['new', 'handshaking', 'connected', 'closed']),
+      tracks: media.tracks.slice(0, 4).map(t => ({
+        codec: known(t.codec, ['H264', 'VP8', 'VP9', 'AV1', 'opus']),
+        rx: count(t.packets_rx), tx: count(t.packets_tx),
+      })),
+    };
+  });
+}
+
 export async function testHostedStudio(browser, base, api, sleepUntil) {
   await checkWebTransport(browser, base, (await api('server-info')).moq);
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
@@ -113,8 +138,19 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
   const errors = [];
   const traffic = [];
   const deletions = [];
+  let whipSession;
   let whepResource;
+  let deleteRequests = 0;
+  const signaling = { whip: null, whep: null };
+  let lastVideo = [];
   page.on('response', res => {
+    if (res.request().method() === 'POST') {
+      if (res.url().startsWith(base + '/webrtc/v1/whip/')) {
+        signaling.whip = res.status();
+        if (res.status() === 201) whipSession = res.headers().location?.split('/').pop();
+      }
+      if (res.url().startsWith(base + '/webrtc/v1/whep/')) signaling.whep = res.status();
+    }
     if (res.status() === 201 && res.url().startsWith(base + '/webrtc/v1/whep/')) {
       whepResource = new URL(res.headers().location, res.url()).href;
     }
@@ -122,12 +158,11 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
       deletions.push(res.status());
     }
   });
-  page.on('pageerror', error => errors.push(error.message.slice(0, 140)));
+  page.on('pageerror', () => errors.push('page error'));
   if (process.env.STUDIO_PLAYBACK_TRACE) {
-    page.on('console', message => console.log('Studio', message.text().slice(0, 200)));
-    page.on('requestfailed', req => console.log('Network', req.failure()?.errorText, new URL(req.url()).pathname));
+    page.on('requestfailed', req => console.log('Hosted request failed', req.resourceType()));
     page.on('response', res => {
-      if (res.status() >= 400) console.log('HTTP', res.status(), res.request().method(), new URL(res.url()).pathname);
+      if (res.status() >= 400) console.log('Hosted HTTP error', res.status(), res.request().resourceType());
     });
   }
   await page.addInitScript(() => {
@@ -147,10 +182,13 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     if (url.startsWith(base + '/')) {
       traffic.push(url);
       // A delayed subscriber DELETE must still finish before WHIP teardown.
-      if (url === whepResource && route.request().method() === 'DELETE') await delay(200);
+      if (route.request().method() === 'DELETE' && url.startsWith(base + '/webrtc/v1/resource/')) {
+        deleteRequests++;
+        if (url === whepResource) await delay(200);
+      }
       return route.continue();
     }
-    errors.push('Unexpected destination ' + new URL(url).origin);
+    errors.push('Unexpected destination');
     return route.abort();
   });
   try {
@@ -198,11 +236,27 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     await studio.getByRole('button', { name: '推流 / 拉流', exact: true }).click();
     await studio.getByRole('button', { name: '开始推流', exact: true }).click();
     await studio.getByText('停止推流', { exact: true }).first().waitFor();
+    // The stop control is available during capture setup. A 201 only confirms
+    // signaling. Start the playback check once this publisher has sent video.
+    await sleepUntil(async () => {
+      if (!whipSession) return false;
+      return (await api('streams')).some(({ lifecycle, snapshot }) =>
+        lifecycle.state === 'active' && snapshot?.topology?.publisher?.session_id === whipSession &&
+        Number.isFinite(snapshot.first_keyframe_ms));
+    }, 'first keyframe from the hosted WHIP publisher');
     await studio.getByRole('button', { name: '浏览器拉流', exact: true }).click();
     await studio.getByRole('button', { name: '在流详情页播放' }).click();
-    await sleepUntil(async () => studio.locator('video').evaluateAll(videos => videos.some(v =>
-      v.srcObject && v.videoWidth > 0 && v.currentTime > .4 && v.getVideoPlaybackQuality().totalVideoFrames > 4
-    )), 'hosted WHEP decode', 30000);
+    // Keep the last attached sample even if teardown clears the video on timeout.
+    await sleepUntil(async () => {
+      const sample = await studio.locator('video').evaluateAll(videos =>
+        videos.filter(v => v.srcObject).map(v => ({
+          width: v.videoWidth, time: v.currentTime, frames: v.getVideoPlaybackQuality().totalVideoFrames,
+          ready: v.readyState, paused: v.paused, error: v.error?.code,
+        })));
+      if (sample.length) lastVideo = sample;
+      return sample.some(v => v.width > 0 && v.time > .4 && v.frames > 4);
+    }, 'hosted WHEP decode', 30000);
+    if (process.env.STUDIO_PLAYBACK_TRACE) console.log('Hosted WHEP decoded', signaling, lastVideo);
     assert.ok(traffic.some(url => url.includes('/webrtc/v1/whep/')));
     assert.ok(whepResource?.startsWith(base + '/webrtc/v1/resource/'));
     assert.ok(traffic.some(url => url.includes('/rest/v1/events/stream')));
@@ -231,10 +285,14 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     assert.deepEqual(errors, []);
     console.log('Hosted Studio: WebTransport origins, explicit connect, HTTPS to loopback, WHIP/WHEP, disconnect and deep links passed');
   } catch (error) {
-    console.error('Hosted errors', errors.slice(0, 6));
-    for (const frame of page.frames()) {
-      console.error((await frame.locator('body').innerText({ timeout: 1500 }).catch(() => '')).slice(-650));
-    }
+    // Never dump DOM text, session URLs, request bodies or browser exceptions.
+    console.error('Hosted Studio failure', JSON.stringify({
+      errors: errors.slice(0, 6), signaling,
+      sessions: await sessionProgress(api).catch(() => 'unavailable'),
+      whepRequested: traffic.some(url => url.startsWith(base + '/webrtc/v1/whep/')),
+      resourceCreated: Boolean(whepResource), deleteRequests, deletions: deletions.slice(-2),
+      lastVideo: lastVideo.slice(0, 4),
+    }));
     throw error;
   } finally {
     await page.close();

@@ -49,7 +49,7 @@ try {
   const kinds = ['http', 'rtmp', 'rtsp', 'webrtc', 'moq'];
   const ports = await unusedPorts(kinds.length);
   const base = `http://127.0.0.1:${ports[0]}`;
-  const api = async key => (await fetch(`${base}/rest/v1/${key}`)).json();
+  const api = async (key, signal) => (await fetch(`${base}/rest/v1/${key}`, { signal })).json();
   site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
   const studio = `http://127.0.0.1:${site.httpServer.address().port}`;
   const server = start(resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server'), [
@@ -96,17 +96,16 @@ try {
       activeId: 'test', targets: [{ id: 'test', name: 'Playback', httpBaseUrl }],
     }));
   }, base);
-  page.on('pageerror', e => errors.push(e.message.slice(0, 160)));
+  page.on('pageerror', () => errors.push('page error'));
   page.on('response', res => {
     if (res.url().startsWith(base) && !res.url().includes('/rest/')) {
       requests.push([res.status(), new URL(res.url()).pathname]);
     }
   });
   if (process.env.STUDIO_PLAYBACK_TRACE) {
-    page.on('console', msg => { if (msg.type() !== 'debug') console.log(msg.type(), msg.text().slice(0, 200)); });
-    page.on('requestfailed', req => console.log('network', req.failure()?.errorText, new URL(req.url()).pathname));
+    page.on('requestfailed', req => console.log('Media request failed', req.resourceType()));
     page.on('response', res => {
-      if (res.url().includes('/dash/')) console.log('HTTP', res.status(), new URL(res.url()).pathname);
+      if (res.url().includes('/dash/')) console.log('DASH response', res.status());
     });
   }
   await page.goto(`${studio}/streams/live/browser`);
@@ -118,7 +117,7 @@ try {
   }
   const playback = () => page.locator('video').evaluateAll(videos => videos.map(v => ({
     width: v.videoWidth, height: v.videoHeight, frames: v.getVideoPlaybackQuality().totalVideoFrames,
-    time: v.currentTime, error: v.error?.message, url: !!(v.getAttribute('src') || v.srcObject),
+    time: v.currentTime, error: v.error?.code, url: !!(v.getAttribute('src') || v.srcObject),
   })).filter(v => v.url));
   const first = await sleepUntil(async () => {
     const snapshot = await playback();
@@ -242,14 +241,16 @@ try {
 } catch (err) {
   if (page) {
     console.error('Page errors', errors.slice(0, 4));
-    console.error('Recent media responses', requests.slice(-12));
-    console.error((await page.locator('body').innerText()).slice(0, 1000));
-    console.error(await page.locator('video').evaluateAll(vs => vs.map(v => [
-      v.videoWidth, v.currentTime, v.getVideoPlaybackQuality().totalVideoFrames, v.error?.message,
+    console.error('Recent media responses', requests.slice(-12).map(([status, path]) =>
+      [status, ['hls', 'dash', 'cmaf', 'httpflv', 'httpfmp4'].find(kind => path.startsWith('/' + kind + '/')) ?? 'other']));
+    console.error(await page.locator('video').evaluateAll(vs => vs.slice(0, 8).map(v => [
+      v.videoWidth, v.currentTime, v.getVideoPlaybackQuality().totalVideoFrames, v.error?.code,
       { paused: v.paused, ready: v.readyState, seeking: v.seeking,
-        ranges: Array.from({ length: v.buffered.length }, (_, i) => [v.buffered.start(i), v.buffered.end(i)]) },
-    ])));
-    if (process.env.STUDIO_SCREENSHOT) await page.screenshot({ path: process.env.STUDIO_SCREENSHOT });
+        ranges: Array.from({ length: Math.min(v.buffered.length, 8) }, (_, i) => [v.buffered.start(i), v.buffered.end(i)]) },
+    ])).catch(() => 'Video state unavailable'));
+    if (process.env.STUDIO_SCREENSHOT) {
+      await page.screenshot({ path: process.env.STUDIO_SCREENSHOT }).catch(() => {});
+    }
   }
   for (const child of children) if (child.log) console.error(child.log);
   throw err;
