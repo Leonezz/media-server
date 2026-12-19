@@ -1,7 +1,9 @@
 use std::io;
 
 use thiserror::Error;
-use yams_diagnostics::{ContextError, Diagnostic, DiagnosticReport, Reason, reason, with_context};
+use yams_diagnostics::{
+    ContextError, Diagnostic, DiagnosticReport, Reason, SourceLocation, reason, with_context,
+};
 
 /// Unified error type for `analyzer-core` stream ingestion, inspection, filtering, and export.
 #[with_context]
@@ -72,9 +74,9 @@ pub enum AnalyzerError {
     #[context]
     #[error("cannot encode Stream Doctor report")]
     DoctorJson,
-    #[context]
-    #[error("cannot encode dependency graph")]
-    DependencyJson,
+    #[context(from = crate::dependencies::DependencyError, diagnostic)]
+    #[error("cannot export dependency graph")]
+    Dependency,
 
     #[error("empty {0} input")]
     EmptyInput(&'static str),
@@ -94,8 +96,13 @@ pub enum AnalyzerError {
     #[error("invalid byte or frame range: {0}")]
     InvalidRange(String),
 
-    #[error("invalid filter expression: {0}")]
-    FilterSyntax(String),
+    #[error("invalid filter expression at byte {offset}: {source}")]
+    FilterSyntax {
+        offset: usize,
+        origin: SourceLocation,
+        #[source]
+        source: crate::filter::FilterError,
+    },
 
     #[error("inspection unavailable: {0}")]
     InspectionUnavailable(String),
@@ -142,7 +149,7 @@ impl Diagnostic for AnalyzerError {
             Self::IvfHeader(error) => return error.diagnostic(),
             Self::SdpEncoding(source) => source.diagnostic_or("sdp.invalid_utf8"),
             Self::DoctorJson(source) => source.diagnostic_or("analyzer.doctor_json"),
-            Self::DependencyJson(source) => source.diagnostic_or("analyzer.dependency_json"),
+            Self::Dependency(source) => source.diagnostic_or("analyzer.dependency"),
             Self::EmptyInput(format) => reason!("analyzer.empty", format = *format),
             Self::ShortHeader {
                 format,
@@ -160,7 +167,12 @@ impl Diagnostic for AnalyzerError {
             }
             Self::MissingNalUnits { bytes } => reason!("annexb.missing_units", bytes = *bytes),
             Self::InvalidRange(_) => reason!("analyzer.invalid_range"),
-            Self::FilterSyntax(_) => reason!("analyzer.filter"),
+            Self::FilterSyntax {
+                offset,
+                origin,
+                source,
+            } => reason!("analyzer.filter", offset = *offset, kind = source.label())
+                .with_origin(*origin),
             Self::InspectionUnavailable(_) => reason!("analyzer.inspection"),
         })
     }
@@ -174,7 +186,7 @@ impl AnalyzerError {
         match self {
             Self::Io(_) => format!("file operation failed ({report})"),
             Self::Mp4(_) => format!("ISO BMFF operation failed ({report})"),
-            Self::FilterSyntax(_) => format!("invalid filter expression ({report})"),
+            Self::FilterSyntax { .. } => format!("invalid filter expression ({report})"),
             _ => format!("{self} ({report})"),
         }
     }

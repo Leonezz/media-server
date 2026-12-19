@@ -129,12 +129,7 @@ fn decode_config(
             let fmt = cfg.audio_format()?;
             (fmt, cfg)
         }
-        other => {
-            return Err(FlvAdapterError::RemuxFailed(format!(
-                "unsupported audio sequence start codec in flv: {:?}",
-                other
-            )));
-        }
+        other => return Err(FlvAdapterError::UnsupportedAudioConfig(other)),
     };
     Ok((audio_format, audio_config))
 }

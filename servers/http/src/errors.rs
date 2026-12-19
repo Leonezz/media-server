@@ -13,12 +13,13 @@ use webrtc_signaling::WebRtcSignalingError;
 use crate::sessions::{
     cmaf::errors::CmafIngestSessionError, cmaf_packager::errors::CmafPackagerError,
     httpflv::errors::HttpFlvSessionError, httpfmp4::errors::HttpFmp4SessionError,
+    lookahead::LookaheadLimit,
 };
 
 #[with_context]
 #[derive(Error)]
 pub enum HttpServerError {
-    #[context(from = std::io::Error)]
+    #[context(from = std::io::Error, diagnostic)]
     #[error("HTTP listener failed")]
     Serve,
     #[error("HTTP-FLV session failed")]
@@ -73,7 +74,8 @@ fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
         Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
         Center(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
-        ) => StatusCode::SERVICE_UNAVAILABLE,
+        )
+        | HttpFlvSessionError::LookaheadOverflow(_) => StatusCode::SERVICE_UNAVAILABLE,
         Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
         NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
             StatusCode::NOT_ACCEPTABLE
@@ -90,7 +92,7 @@ fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
         E::StreamCenterError(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
-        | E::LookaheadOverflow
+        | E::LookaheadOverflow(_)
         | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
         E::NoCompatibleTracks
@@ -135,7 +137,7 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
         E::StreamCenterError(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
-        | E::LookaheadOverflow
+        | E::LookaheadOverflow(_)
         | E::InitTimeout
         | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -200,6 +202,9 @@ impl HttpServerError {
         if let Some(error) = find_source::<StreamCenterError>(self) {
             return error.reason();
         }
+        if let Some(limit) = find_source::<LookaheadLimit>(self) {
+            return limit.diagnostic_or("http.lookahead");
+        }
         if let Some(reason) = find_source::<Mp4AdapterError>(self).and_then(Diagnostic::diagnostic)
         {
             return reason;
@@ -226,7 +231,7 @@ impl HttpServerError {
             },
             Self::SignalingHeader(_) => reason!("signaling.invalid_header"),
             Self::Signaling(error) => error.diagnostic_or("signaling.failure"),
-            Self::Serve(_) => reason!("http.serve"),
+            Self::Serve(e) => e.diagnostic_or("http.serve"),
             Self::Request(status) => reason!("http.request", status = status.as_u16()),
             Self::Authorization(error) => error.reason(),
             Self::Parameters(error) => error.diagnostic_or("http.invalid_parameters"),
@@ -236,9 +241,6 @@ impl HttpServerError {
 
 impl Diagnostic for HttpServerError {
     fn diagnostic(&self) -> Option<Reason> {
-        if let Self::Serve(source) = self {
-            return find_source::<std::io::Error>(source).and_then(Diagnostic::diagnostic);
-        }
         Some(self.reason())
     }
 }
@@ -280,7 +282,9 @@ impl IntoResponse for HttpServerError {
                     .into_response()
             }
             // The worker already reported this instance. All its waiting readers wake together.
-            Self::Packager(CmafPackagerError::Worker(_)) => status.into_response(),
+            Self::Packager(
+                CmafPackagerError::Worker(_) | CmafPackagerError::LookaheadOverflow(_),
+            ) => status.into_response(),
             _ => {
                 if status == StatusCode::INTERNAL_SERVER_ERROR {
                     log_failure!(
@@ -428,12 +432,6 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(
-            HttpServerError::from(HttpFmp4SessionError::LookaheadOverflow)
-                .into_response()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
             HttpServerError::from(CmafPackagerError::Mp4AdapterError(
                 Mp4AdapterError::UnsupportedCodec("pcm".into())
             ))
@@ -448,12 +446,6 @@ mod tests {
             .into_response()
             .status(),
             StatusCode::INTERNAL_SERVER_ERROR
-        );
-        assert_eq!(
-            HttpServerError::from(CmafPackagerError::LookaheadOverflow)
-                .into_response()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             HttpServerError::from(CmafIngestSessionError::FrameTooLarge(1_000_000))

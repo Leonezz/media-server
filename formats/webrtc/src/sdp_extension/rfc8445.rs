@@ -8,7 +8,7 @@ use std::{
 };
 
 use sdp_formats::{
-    attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension},
+    attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension, parse_uint},
     errors::SDPError,
 };
 
@@ -833,14 +833,10 @@ impl wire_codec::TextInspect for Candidate {
             cursor.try_map_str(f.component, tokens[1], |v| v.parse())?;
         let transport: CandidateTransport =
             cursor.try_map_str(f.transport, tokens[2], |v| v.parse())?;
-        let priority: u32 = cursor.parse_uint_str(f.priority, tokens[3], |e| {
-            SDPError::integer("candidate.priority", e)
-        })?;
+        let priority: u32 = parse_uint(cursor, f.priority, tokens[3], "candidate.priority")?;
         let connection_address: CandidateAddress =
             cursor.try_map_str(f.connection_address, tokens[4], |v| v.parse())?;
-        let port: u16 = cursor.parse_uint_str(f.port, tokens[5], |e| {
-            SDPError::integer("candidate.port", e)
-        })?;
+        let port: u16 = parse_uint(cursor, f.port, tokens[5], "candidate.port")?;
         let candidate_type: CandidateType =
             cursor.try_map_str(f.candidate_type, tokens[7], |v| v.parse())?;
 
@@ -855,9 +851,7 @@ impl wire_codec::TextInspect for Candidate {
             if key.eq_ignore_ascii_case("raddr") {
                 rel_addr = Some(cursor.try_map_str(f.rel_addr, val, |v| v.parse())?);
             } else if key.eq_ignore_ascii_case("rport") {
-                rel_port = Some(cursor.parse_uint_str(f.rel_port, val, |e| {
-                    SDPError::integer("candidate.rport", e)
-                })?);
+                rel_port = Some(parse_uint(cursor, f.rel_port, val, "candidate.rport")?);
             } else if key.eq_ignore_ascii_case("tcptype") {
                 tcp_type = Some(cursor.try_map_str(f.tcp_type, val, |v| v.parse())?);
             } else {
@@ -915,8 +909,11 @@ mod tests {
                 error,
                 SDPError::InvalidInteger {
                     field: "candidate.port",
+                    range: Some(ref range),
+                    ref source,
                     ..
-                }
+                } if *range == (prefix.len()..prefix.len() + "PRIVATE_PORT".len())
+                    && *source.kind() == std::num::IntErrorKind::InvalidDigit
             ));
             assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
         }

@@ -21,7 +21,7 @@ diagnostics = [
 ]
 
 [dependencies]
-yams-diagnostics = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
 gpui-kit.workspace = true
 arc-swap = { workspace = true, optional = true }
 fxprof-processed-profile = { workspace = true, optional = true }
@@ -37,7 +37,7 @@ analyzer-decode.workspace = true
 analyzer-live.workspace = true
 analyzer-runtime.workspace = true
 wire-codec.workspace = true
-observability = { workspace = true, features = ["cpu-stats"] }
+observability = { workspace = true, features = ["cpu-stats", "host-logging"] }
 base64.workspace = true
 reqwest.workspace = true
 ring.workspace = true

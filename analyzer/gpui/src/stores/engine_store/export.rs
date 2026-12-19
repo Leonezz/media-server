@@ -44,7 +44,7 @@ impl EngineStore {
                 if let Some(range) = result {
                     store.prompt_export(task_id, sid, session, Export::Slice(range), cx);
                 } else {
-                    store.finish_export(task_id, "已取消导出".into(), false, None, cx);
+                    store.finish_export(task_id, TEXT.export_cancelled.into(), false, None, cx);
                 }
             });
         });
@@ -159,7 +159,11 @@ impl EngineStore {
                                         session_id = sid.0
                                     );
                                     (
-                                        format!("导出失败 · {}", err.public_message()),
+                                        format!(
+                                            "{} · {}",
+                                            TEXT.export_failed,
+                                            err.public_message()
+                                        ),
                                         Some(request),
                                     )
                                 }
@@ -167,7 +171,7 @@ impl EngineStore {
                         })
                         .await
                 }
-                Ok(Ok(None)) => ("已取消导出".to_owned(), None),
+                Ok(Ok(None)) => (TEXT.export_cancelled.to_owned(), None),
                 Ok(Err(error)) => {
                     log_failure!(
                         WARN,
@@ -178,7 +182,7 @@ impl EngineStore {
                         task_id = task_id.0,
                         session_id = sid.0
                     );
-                    ("无法打开保存对话框".into(), Some(request))
+                    (TEXT.save_failed.into(), Some(request))
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -188,7 +192,7 @@ impl EngineStore {
                         session_id = sid.0,
                         "Save dialog closed without a result"
                     );
-                    ("保存对话框未返回结果".into(), Some(request))
+                    (TEXT.save_closed.into(), Some(request))
                 }
             };
             let _ = this.update(cx, |store, cx| {

@@ -10,10 +10,10 @@ use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 pub enum HttpFlvClientError {
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
-    #[context(from = flv_formats::errors::FLVError)]
+    #[context(from = flv_formats::errors::FLVError, diagnostic)]
     #[error("invalid FLV stream")]
     FlvFormat,
-    #[context(from = flv_adapter::errors::FlvAdapterError)]
+    #[context(from = flv_adapter::errors::FlvAdapterError, diagnostic)]
     #[error("FLV tag conversion failed")]
     FlvAdapter,
     #[error("wire codec error: {0}")]
@@ -40,8 +40,8 @@ impl Diagnostic for HttpFlvClientError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::ClientUtils(error) => error.reason(),
-            Self::FlvFormat(_) => reason!("flv.invalid_format"),
-            Self::FlvAdapter(_) => reason!("flv.demux"),
+            Self::FlvFormat(e) => e.diagnostic_or("flv.invalid_format"),
+            Self::FlvAdapter(e) => e.diagnostic_or("flv.demux"),
             Self::WireCodec(error) => return error.diagnostic(),
             Self::InvalidHeaderDataOffset { actual, max } => {
                 reason!("flv.header_offset", actual = *actual, max = *max)

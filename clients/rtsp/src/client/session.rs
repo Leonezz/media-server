@@ -235,6 +235,7 @@ impl Session<TransportStream> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn report(self, mut target: RtspTargetUrl, forced_tcp: bool) -> RtspSessionReport {
         target.url_credentials = None;
+        target.request_uri.set_path("");
         target.request_uri.set_query(None);
         target.request_uri.set_fragment(None);
         let engine = self.engine;
@@ -242,7 +243,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             target,
             local_addr: self.local_addr,
             peer_addr: self.peer_addr,
-            session_id: engine.session_id().map(str::to_owned),
+            session_established: engine.session_established(),
             negotiated_transports: self.negotiated,
             udp_fell_back_to_tcp: self.fell_back || forced_tcp,
             frames_received: engine.frames_received(),
@@ -528,7 +529,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn can_teardown_cleanly(&self) -> bool {
         !self.tcp_unclean
             && !self.engine.has_pending_outbound()
-            && self.engine.session_id().is_some()
+            && self.engine.session_established()
     }
 
     fn can_teardown_on_error(&self, error: &RtspClientError) -> bool {

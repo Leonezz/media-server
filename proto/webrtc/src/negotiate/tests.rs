@@ -735,6 +735,52 @@ a=extmap:5 {EXTMAP_URI_TRANSPORT_WIDE_CC}\r\n\
 }
 
 #[test]
+fn negotiation_debug_omits_both_descriptions_credentials_and_peer_attributes() {
+    let (mut client, mut server) = pending_offers();
+    let answer = recvonly_answer(
+        9,
+        9,
+        "a=fmtp:96 x-extension=PRIVATE_FMTP\r\na=candidate:1 1 udp 2122260223 192.0.2.7 50000 typ host\r\n",
+    );
+    apply_client_offer_answer(&mut client, &answer).unwrap();
+    apply_whep_answer(&mut server, &answer).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert_eq!(server.remote_candidates.len(), 1);
+    assert_eq!(
+        server.video.as_ref().unwrap().fmtp.as_deref(),
+        Some("x-extension=PRIVATE_FMTP")
+    );
+    let config = WhepMsidConfig {
+        default_stream_id: Some("PRIVATE_STREAM".into()),
+        video_msids: vec![Msid::with_track("PRIVATE_MSID", "video0")],
+        ..Default::default()
+    };
+    let layer = WhipSimulcastLayerSpec::new("PRIVATE_RID", 1, None);
+    let text = format!(
+        "{client:?} {server:#?} {:?} {config:?} {layer:?}",
+        client.video
+    );
+    assert!(text.contains("payload_type") && text.contains("clock_rate"));
+    for private in [
+        "PRIVATE_",
+        "pubPassword",
+        "srvPassword",
+        "answerPassword",
+        "answerU",
+        "camera",
+        "192.0.2.7",
+        "BB:CC:DD",
+        "a=ice-",
+        "m=video",
+    ] {
+        assert!(
+            !text.contains(private),
+            "negotiation debug included {private}"
+        );
+    }
+}
+
+#[test]
 fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
     let (mut client, mut server) = pending_offers();
     let answer = recvonly_answer(0, 0, "");
@@ -754,6 +800,218 @@ fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
     assert_eq!(client.video.unwrap().mid, "0");
     assert_eq!(server.video.unwrap().mid, "0");
     assert!(client.transport_cc && server.transport_cc);
+}
+
+#[test]
+fn sendonly_offers_reject_incompatible_answer_directions_without_committing() {
+    use crate::errors::WebRtcProtoError;
+    use sdp_formats::attributes::media_direction::MediaDirection;
+    use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
+    let (mut client, mut server) = pending_offers();
+    let good = recvonly_answer(9, 9, "");
+    let missing = good.replace("a=recvonly\r\n", "");
+    let setup = (client.dtls_setup, server.dtls_setup);
+    for (answer, index, label) in [
+        (good.replace("a=recvonly", "a=sendonly"), 1, "sendonly"),
+        (good.replacen("a=recvonly", "a=sendrecv", 1), 0, "sendrecv"),
+        (missing, 1, "sendrecv"),
+        // Only audio inherits the incompatible session-level direction.
+        (
+            good.replacen("a=recvonly\r\n", "", 1)
+                .replace("a=setup:active", "a=setup:active\r\na=sendonly"),
+            0,
+            "sendonly",
+        ),
+    ] {
+        for error in [
+            apply_client_offer_answer(&mut client, &answer).unwrap_err(),
+            apply_whep_answer(&mut server, &answer).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                WebRtcProtoError::AnswerDirection {
+                    media_index,
+                    expected: MediaDirection::RecvOnly,
+                    actual,
+                    origin,
+                } if media_index == index && actual.to_str() == label
+                    && origin.file().ends_with("answer.rs")
+            ));
+            let report =
+                DiagnosticReport::capture(&error).with_fallback(error.diagnostic().unwrap());
+            assert_eq!(report.code(), "webrtc.answer_direction");
+            let text = format!("{error:?} {error} {report}");
+            assert!(text.contains(&format!("media_index={index}")));
+            assert!(text.contains("expected=recvonly"));
+            assert!(text.contains(&format!("actual={label}")));
+            assert!(!text.contains("answerPassword"));
+        }
+        assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        assert!(client.remote_pwd.is_empty() && server.remote_pwd.is_empty());
+        assert!(client.remote_fingerprint.is_none() && server.remote_fingerprint.is_none());
+        assert_eq!((client.dtls_setup, server.dtls_setup), setup);
+        assert!(client.video.as_ref().unwrap().rtx.is_some());
+        assert!(server.video.as_ref().unwrap().rtx.is_some());
+    }
+    // Media attributes override the incompatible session default on retry.
+    let retry = good.replace("a=setup:active", "a=setup:active\r\na=sendonly");
+    apply_client_offer_answer(&mut client, &retry).unwrap();
+    apply_whep_answer(&mut server, &retry).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert_eq!(server.remote_ufrag, "answerU");
+    assert!(client.audio.is_some() && server.audio.is_some());
+}
+
+#[test]
+fn recvonly_whep_offer_requires_a_sender_and_accepts_inherited_sendonly_on_retry() {
+    use crate::errors::WebRtcProtoError;
+    use sdp_formats::attributes::media_direction::MediaDirection;
+
+    let mut client = build_whep_client_offer(WhepClientOfferParams {
+        local_ufrag: "playU",
+        local_pwd: "playPassword123456789012",
+        cert_fingerprint: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+        local_candidates: &[],
+        want_video: true,
+        want_audio: true,
+        preferred_video_codec: None,
+        enable_trickle: false,
+    })
+    .unwrap();
+    let answer = recvonly_answer(9, 9, "");
+    assert!(matches!(
+        apply_client_offer_answer(&mut client, &answer),
+        Err(WebRtcProtoError::AnswerDirection {
+            media_index: 1,
+            expected: MediaDirection::SendOnly,
+            actual: MediaDirection::RecvOnly,
+            ..
+        })
+    ));
+    assert!(client.remote_ufrag.is_empty());
+    let retry = answer
+        .replace("a=recvonly\r\n", "")
+        .replace("a=setup:active", "a=setup:active\r\na=sendonly");
+    apply_client_offer_answer(&mut client, &retry).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert!(client.audio.is_some() && client.video.is_some());
+}
+
+#[test]
+fn unselected_answer_sections_do_not_constrain_the_accepted_direction() {
+    let wrong_audio = recvonly_answer(9, 9, "").replacen("a=recvonly", "a=sendonly", 1);
+    for answer in [
+        wrong_audio.replace("m=audio 9", "m=audio 0"),
+        wrong_audio.replace("a=mid:1", "a=mid:unknown"),
+        wrong_audio.replace("a=sendonly", "a=inactive"),
+        wrong_audio.replace("opus/48000/2", "PCMU/8000"),
+    ] {
+        let (mut client, mut server) = pending_offers();
+        apply_client_offer_answer(&mut client, &answer).unwrap();
+        apply_whep_answer(&mut server, &answer).unwrap();
+        assert!(client.video.is_some() && server.video.is_some());
+        assert!(client.audio.is_none() && server.audio.is_none());
+    }
+}
+
+#[test]
+fn conflicting_payloads_do_not_silently_drop_a_track_or_commit_an_answer() {
+    use crate::errors::WebRtcProtoError;
+    use sdp_formats::errors::SDPError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let (mut client, mut server) = pending_offers();
+    let good = recvonly_answer(9, 9, "");
+    for (answer, field, pt, index) in [
+        (
+            recvonly_answer(9, 9, "a=rtpmap:96 VP8/90000\r\n"),
+            "rtpmap",
+            96,
+            1,
+        ),
+        (
+            recvonly_answer(9, 9, "a=fmtp:96 x=PRIVATE_A\r\na=fmtp:96 x=PRIVATE_B\r\n"),
+            "fmtp",
+            96,
+            1,
+        ),
+        (
+            good.replace("a=rtpmap:111", "a=rtpmap:111 opus/8000/2\r\na=rtpmap:111"),
+            "rtpmap",
+            111,
+            0,
+        ),
+        // A wrong video direction must not mask a conflicting audio declaration.
+        (
+            good.replace("a=recvonly", "a=sendonly")
+                .replace("a=rtpmap:111", "a=rtpmap:111 opus/8000/2\r\na=rtpmap:111"),
+            "rtpmap",
+            111,
+            0,
+        ),
+    ] {
+        for error in [
+            apply_client_offer_answer(&mut client, &answer).unwrap_err(),
+            apply_whep_answer(&mut server, &answer).unwrap_err(),
+        ] {
+            assert!(matches!(error, WebRtcProtoError::Payloads(_)));
+            assert!(matches!(
+                find_source::<SDPError>(&error),
+                Some(SDPError::ConflictingPayload { attribute, payload_type })
+                    if *attribute == field && *payload_type == pt
+            ));
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "sdp.payload_conflict");
+            assert_eq!(report.frames()[0].operation(), "webrtc.rtp_payloads");
+            assert!(report.frames()[0].location().file().ends_with("answer.rs"));
+            let text = report.to_string();
+            assert!(text.contains(&format!("media_index={index}")));
+            assert!(text.contains(&format!("payload_type={pt}")));
+            assert!(text.contains(&format!("attribute={field}")));
+            assert!(!format!("{error:?} {error} {text}").contains("PRIVATE_"));
+        }
+        assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        assert!(client.video.is_some() && server.video.is_some());
+        assert!(client.audio.is_some() && server.audio.is_some());
+    }
+    apply_client_offer_answer(&mut client, &good).unwrap();
+    apply_whep_answer(&mut server, &good).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert_eq!(server.remote_ufrag, "answerU");
+}
+
+#[test]
+fn optional_payloads_do_not_block_a_supported_offer_alternative() {
+    // PT 95 has no mapping. PT 96 is unknown. PT 102 repeats the same
+    // mapping, its optional RTX has an unusable apt, and 104 is unadvertised.
+    let offer = SAMPLE_OFFER
+        .replace("SAVPF 96 102", "SAVPF 95 96 102")
+        .replace("VP8/90000", "UNKNOWN/90000")
+        .replace(
+            "a=rtpmap:102 H264/90000",
+            concat!(
+                "a=rtpmap:102 h264/90000\r\na=rtpmap:102 H264/90000\r\n",
+                "a=rtpmap:104 VP8/90000\r\na=rtpmap:104 VP9/90000",
+            ),
+        )
+        .replace("apt=102;rtx-time=3000", "apt=invalid");
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+        server_offer_sdp: &offer,
+        local_ufrag: "playerU",
+        local_pwd: "playerPassword1234567890123",
+        cert_fingerprint: fp,
+        local_candidates: &[],
+        want_video: true,
+        want_audio: true,
+    })
+    .unwrap();
+    let video = answer.video.unwrap();
+    assert_eq!(video.payload_type, 102);
+    assert_eq!(video.codec, RtpVideoCodec::H264);
+    assert!(video.rtx.is_none());
+    assert!(answer.audio.is_some());
 }
 
 #[test]
@@ -780,7 +1038,11 @@ fn answer_twcc_requires_feedback_on_the_accepted_payload() {
 #[test]
 fn rejected_media_cannot_contribute_extensions_to_the_answer() {
     let (mut client, mut server) = pending_offers();
-    let answer = recvonly_answer(9, 0, "a=rtcp-fb:96 transport-cc\r\n");
+    let answer = recvonly_answer(
+        9,
+        0,
+        "a=rtcp-fb:96 transport-cc\r\na=rtpmap:96 VP8/90000\r\n",
+    );
     apply_client_offer_answer(&mut client, &answer).unwrap();
     apply_whep_answer(&mut server, &answer).unwrap();
     assert!(client.video.is_none() && server.video.is_none());

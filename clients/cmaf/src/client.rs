@@ -355,7 +355,7 @@ mod tests {
     fn cmaf_push_report_debug_redacts_signed_url() {
         let report = CmafPushReport {
             final_url: Url::parse(
-                "https://user:s3cr3t@ingest.example.com/cmaf/v1/live/cam?sig=top_secret_sig&token=abc#frag_secret",
+                "https://user:s3cr3t@ingest.example.com/PRIVATE_PATH/cmaf/v1/live/cam?sig=top_secret_sig&token=abc#frag_secret",
             )
             .unwrap(),
             response_head: HttpResponseHead {
@@ -369,10 +369,18 @@ mod tests {
             bytes_muxed: 4096,
             bytes_sent: 4096,
         };
-        let formatted = format!("{report:?}");
-        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag_secret"] {
+        assert!(report.final_url.path().contains("PRIVATE_PATH"));
+        let formatted = format!("{report:?} {report:#?}");
+        for secret in [
+            "user",
+            "s3cr3t",
+            "top_secret_sig",
+            "PRIVATE_PATH",
+            "abc",
+            "frag_secret",
+        ] {
             assert!(!formatted.contains(secret), "leaked {secret}: {formatted}");
         }
-        assert!(formatted.contains("https://ingest.example.com/cmaf/v1/live/cam?[REDACTED]"));
+        assert!(formatted.contains("https://ingest.example.com"));
     }
 }

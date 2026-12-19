@@ -1,3 +1,4 @@
+import { MediaFailure } from './media-error.ts';
 import type { PlayerContext, PlayerHandle } from './playback';
 import { assetRequest } from './media-request.ts';
 import { dashTransport, directClock } from './dash-transport.ts';
@@ -5,7 +6,7 @@ import { dashTransport, directClock } from './dash-transport.ts';
 export async function startHls(url: string, ctx: PlayerContext): Promise<PlayerHandle> {
   const { default: Hls, FetchLoader } = await import('hls.js');
   ctx.signal.throwIfAborted();
-  if (!Hls.isSupported()) throw new Error('当前浏览器不支持 HLS 的 MSE 播放');
+  if (!Hls.isSupported()) throw new MediaFailure('hlsUnsupported');
   const player = new Hls({
     loader: FetchLoader, lowLatencyMode: true, backBufferLength: 20,
     fetchSetup: async ({ url: child }, init) => {
@@ -15,7 +16,10 @@ export async function startHls(url: string, ctx: PlayerContext): Promise<PlayerH
   });
   try {
     player.on(Hls.Events.ERROR, (_, data) => {
-      if (data.fatal) ctx.onError(`HLS 播放失败 (${data.details})`);
+      if (!data.fatal) return;
+      const status = data.response?.code;
+      ctx.onError(typeof status !== 'number' ? MediaFailure.from('hlsPlayback', data.error)
+        : MediaFailure.http('hlsPlayback', status, { cause: data.error }));
     });
     player.on(Hls.Events.MANIFEST_PARSED, () => {
       if (!ctx.signal.aborted) void ctx.video.play().catch(() => {});
@@ -58,7 +62,7 @@ export function dashStartupRecovery(video: HTMLVideoElement, signal: AbortSignal
 export async function startDash(url: string, ctx: PlayerContext): Promise<PlayerHandle> {
   const { MediaPlayer } = await import('dashjs');
   ctx.signal.throwIfAborted();
-  if (typeof MediaSource === 'undefined') throw new Error('当前浏览器不支持 DASH 的 MSE 播放');
+  if (typeof MediaSource === 'undefined') throw new MediaFailure('dashUnsupported');
   const player = MediaPlayer().create();
   try {
     player.updateSettings({ debug: { logLevel: 0 } });
@@ -66,7 +70,7 @@ export async function startDash(url: string, ctx: PlayerContext): Promise<Player
     player.extend('XHRLoader', loader, true);
     player.extend('FetchLoader', loader, true);
     player.extend('DashAdapter', directClock, true);
-    player.on(MediaPlayer.events.ERROR, () => ctx.onError('DASH 清单、分片或解码失败'));
+    player.on(MediaPlayer.events.ERROR, (cause: unknown) => ctx.onError(new MediaFailure('dashPlayback', { cause })));
     player.on(MediaPlayer.events.BUFFER_LEVEL_UPDATED, dashStartupRecovery(ctx.video, ctx.signal));
     player.initialize(ctx.video, undefined, true);
     player.clearDefaultUTCTimingSources();

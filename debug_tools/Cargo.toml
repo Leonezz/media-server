@@ -10,5 +10,10 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+thiserror = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

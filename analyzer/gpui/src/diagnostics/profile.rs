@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     thread::ThreadId,
     time::{Instant, SystemTime},
@@ -15,7 +15,9 @@ use fxprof_processed_profile::{
 };
 use smallvec::SmallVec;
 
-use super::{Fields, Mark, Track};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
+
+use super::{Fields, Mark, ProfileError, ProfileResult, Track};
 
 pub(super) struct Capture {
     pub origin: Instant,
@@ -170,17 +172,32 @@ impl Marker for NumericMarker {
 }
 
 /// Publish a complete, private file without overwriting a previous session.
-pub(super) fn save(profile: &Profile, dir: &Path) -> io::Result<PathBuf> {
-    fs::create_dir_all(dir)?;
+pub(super) fn save(profile: &Profile, dir: &Path) -> ProfileResult<PathBuf> {
+    fs::create_dir_all(dir).diagnose(ProfileError::Directory)?;
     let mut file = tempfile::Builder::new()
         .prefix("analyzer-")
-        .tempfile_in(dir)?;
+        .tempfile_in(dir)
+        .diagnose(ProfileError::Create)?;
     let path = file.path().with_extension("json");
     {
         let mut out = BufWriter::new(file.as_file_mut());
-        serde_json::to_writer(&mut out, profile)?;
-        out.flush()?;
+        write(profile, &mut out)?;
     }
-    file.persist_noclobber(&path)?;
+    // Release the temporary file immediately on failure. The cached cause
+    // owns only the original I/O error, not the open file or its path.
+    file.persist_noclobber(&path)
+        .map_err(|error| error.error)
+        .diagnose(ProfileError::Publish)?;
     Ok(path)
+}
+
+pub(super) fn write(profile: &Profile, out: &mut impl Write) -> ProfileResult<()> {
+    serde_json::to_writer(&mut *out, profile).ctx(ProfileError::Encode, |error| {
+        let cause = error.io_error_kind().map_or_else(
+            || reason!("profile.json"),
+            |kind| std::io::Error::from(kind).diagnostic_or("profile.write"),
+        );
+        frame!("profile.encode").with_reason(cause)
+    })?;
+    out.flush().diagnose(ProfileError::Flush)
 }

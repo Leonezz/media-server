@@ -15,10 +15,23 @@ pub mod errors;
 pub mod event_layer;
 pub mod hub;
 pub mod introspect;
+#[cfg(feature = "host-logging")]
+mod log_filter;
 mod macros;
 #[cfg(feature = "otlp-config")]
 pub mod otlp;
 pub mod window;
+
+/// Apply as a global metadata filter on host subscribers, in addition to
+/// their configured verbosity. Quinn's DEBUG and TRACE call sites can dump
+/// transport errors and whole frames, including arbitrary peer close text.
+/// Application events with the reviewed connection code remain available.
+#[cfg(feature = "enabled")]
+pub fn allow_transport_log(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    *metadata.level() <= tracing::Level::INFO
+        || (target != "quinn_proto" && !target.starts_with("quinn_proto::"))
+}
 
 /// An immutable causal link to the span that registered a publication.
 /// Does not keep the request or its span alive for the duration of the stream.
@@ -79,6 +92,8 @@ pub use event_layer::{
 pub use hub::snapshot_json_schema;
 pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport, TelemetryRuntime};
 pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeReport};
+#[cfg(feature = "host-logging")]
+pub use log_filter::env_filter_or;
 #[cfg(feature = "otlp-config")]
 pub use otlp::{OtlpConfig, OtlpEndpoint, OtlpRuntime};
 pub use window::{

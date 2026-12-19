@@ -11,8 +11,10 @@ use syn::{
 /// Mark individual unit variants with `#[context]` or `#[context(from = E)]`.
 /// Place this attribute before `#[derive(Debug, thiserror::Error)]`. Each
 /// selected variant gets its own `#[source] yams_diagnostics::ContextError`.
+/// Use `#[context(from = E, diagnostic)]` to keep E's reviewed diagnostic
+/// alongside the conversion site. This requires E to implement `Diagnostic`.
 /// Supply at most one automatic conversion per source type. For ambiguous
-/// sources, select the variant explicitly with `ResultExt::at` or `ResultExt::ctx`.
+/// sources, select the variant with `ResultExt::at`, `diagnose` or `ctx`.
 #[proc_macro_attribute]
 pub fn with_context(args: TokenStream, input: TokenStream) -> TokenStream {
     parse_macro_input!(args as syn::parse::Nothing);
@@ -54,18 +56,26 @@ fn expand(mut item: ItemEnum) -> Result<TokenStream2> {
             )),
         });
 
-        if let Some(source) = from {
+        if let Some(Conversion { source, diagnostic }) = from {
             let mut generics = item.generics.clone();
             generics.make_where_clause().predicates.push(parse_quote!(
                 #source: ::core::error::Error + ::core::marker::Send + ::core::marker::Sync + 'static
             ));
+            let convert = if diagnostic {
+                generics.make_where_clause().predicates.push(parse_quote!(
+                    #source: ::yams_diagnostics::Diagnostic
+                ));
+                quote!(::yams_diagnostics::ContextError::wrap_diagnostic(source, Self::#id))
+            } else {
+                quote!(::yams_diagnostics::ContextError::new(source).into_variant(Self::#id))
+            };
             let (from_generics, _, from_where) = generics.split_for_impl();
             conversions.push(quote! {
                 #(#[#cfg])*
                 impl #from_generics ::core::convert::From<#source> for #name #ty_generics #from_where {
                     #[track_caller]
                     fn from(source: #source) -> Self {
-                        ::yams_diagnostics::ContextError::new(source).into_variant(Self::#id)
+                        #convert
                     }
                 }
             });
@@ -119,7 +129,12 @@ fn cfg_guard(meta: &Meta) -> Result<Option<Meta>> {
     Ok((!gates.is_empty()).then(|| parse_quote!(cfg_attr(#predicate, #(#gates),*))))
 }
 
-fn parse_source(marker: &Attribute) -> Result<Option<Type>> {
+struct Conversion {
+    source: Type,
+    diagnostic: bool,
+}
+
+fn parse_source(marker: &Attribute) -> Result<Option<Conversion>> {
     if matches!(marker.meta, Meta::Path(_)) {
         return Ok(None);
     }
@@ -130,8 +145,17 @@ fn parse_source(marker: &Attribute) -> Result<Option<Type>> {
         }
         input.parse::<Token![=]>()?;
         let source = input.parse()?;
-        input.parse::<Option<Token![,]>>()?;
-        Ok(Some(source))
+        let diagnostic = if input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
+            let option: Ident = input.parse()?;
+            if option != "diagnostic" {
+                return Err(Error::new_spanned(option, "expected `diagnostic`"));
+            }
+            input.parse::<Option<Token![,]>>()?;
+            true
+        } else {
+            false
+        };
+        Ok(Some(Conversion { source, diagnostic }))
     })
 }
 
@@ -174,6 +198,10 @@ mod tests {
             "#[context()] Read",
             "#[context(debug)] Read",
             "#[context(from = A, from = B)] Read",
+            "#[context(diagnostic)] Read",
+            "#[context(from = A, display)] Read",
+            "#[context(from = A, diagnostic, diagnostic)] Read",
+            "#[context(from = A, diagnostic = true)] Read",
             "#[context] #[error(transparent)] Read",
         ] {
             let item = syn::parse_str(&format!("enum Failure {{ {variant} }}")).unwrap();

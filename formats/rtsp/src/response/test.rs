@@ -7,6 +7,23 @@ mod tests {
     };
 
     #[test]
+    fn session_and_sdp_are_wire_data_only() {
+        let builder = RtspResponse::builder(RtspStatus::OK)
+            .header(RtspHeader::Session, "PRIVATE_TOKEN;timeout=60")
+            .unwrap()
+            .body(
+                crate::header::ContentType::Sdp,
+                "v=0\r\ns=PRIVATE_SESSION\r\n",
+            );
+        assert!(!format!("{builder:?}").contains("PRIVATE_"));
+        let response = builder.build().unwrap();
+        let wire = response.to_string();
+        assert!(wire.contains("PRIVATE_SESSION") && wire.contains("PRIVATE_TOKEN"));
+        let debug = format!("{response:?} {response:#?} {:?}", response.headers());
+        assert!(!debug.contains("PRIVATE_"));
+    }
+
+    #[test]
     fn options() {
         let response = RtspResponse::builder(crate::consts::status::RtspStatus::OK)
             .version(crate::consts::version::RtspVersion::V2)
@@ -92,6 +109,11 @@ Content-Length: 343\r\n",
         assert_eq!(text.trim_end(), format!("{}", parsed).trim_end());
         assert!(parsed.body().is_some());
         assert_eq!(parsed.body_text().unwrap().unwrap().trim_end(), body);
+        let debug = format!("{parsed:?} {parsed:#?} {:?}", parsed.headers());
+        assert!(debug.contains("body_len"));
+        for secret in ["MNobody", "Seminar", "fizzle", "PhonyServer"] {
+            assert!(!debug.contains(secret));
+        }
     }
 
     #[test]

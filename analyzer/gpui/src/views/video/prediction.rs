@@ -276,7 +276,7 @@ pub(super) fn render(
             "正在重放像素 ({}, {})…",
             view.point.0, view.point.1
         )),
-        Some(Err(error)) => message(error.clone()),
+        Some(Err(error)) => message(error.to_string()),
         Some(Ok(trace)) => match view.page {
             TracePage::Prediction => match project_prediction(&store.active_tab().session, trace) {
                 Some(report) => detail(services, store, trace, report),

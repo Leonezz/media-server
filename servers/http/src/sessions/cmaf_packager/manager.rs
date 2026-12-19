@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use observability::ObservabilityHub;
@@ -17,6 +17,7 @@ use stream_center::{
     errors::StreamCenterError, events::PublicationKey, stream_center::StreamCenterHandle,
 };
 use stream_types::{StreamIdentifier, TrackSelection};
+use yams_diagnostics::{ContextError, frame, log_failure, log_task_exit, reason};
 
 use super::{
     config::CmafPackagerConfig,
@@ -28,6 +29,26 @@ use super::{
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DESCRIBE_RETRIES: usize = 4;
+
+// Worker-level packaging errors are already reported by the handle. The
+// manager owns only failures to complete the task itself.
+fn observe_worker_exit(result: Result<(), JoinError>) {
+    if let Err(error) = result {
+        log_task_exit!("cmaf.worker", &error);
+    }
+}
+
+fn reap_finished_workers(tasks: &mut JoinSet<()>) {
+    while let Some(result) = tasks.try_join_next() {
+        observe_worker_exit(result);
+    }
+}
+
+async fn drain_workers(tasks: &mut JoinSet<()>) {
+    while let Some(result) = tasks.join_next().await {
+        observe_worker_exit(result);
+    }
+}
 
 struct CmafPackagerInner {
     config: CmafPackagerConfig,
@@ -49,7 +70,8 @@ impl std::fmt::Debug for CmafPackagerInner {
 impl Drop for CmafPackagerInner {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let tasks = self.tasks.get_mut().unwrap_or_else(|e| e.into_inner());
+        reap_finished_workers(tasks);
         tasks.abort_all();
     }
 }
@@ -133,14 +155,25 @@ impl CmafPackagerManager {
             let mut guard = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-            while tasks.join_next().await.is_some() {}
-        })
-        .await
-        .is_err()
+        if let Err(elapsed) =
+            tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain_workers(&mut tasks)).await
         {
+            log_failure!(
+                WARN,
+                "cmaf.drain",
+                &ContextError::with_frame(
+                    elapsed,
+                    frame!(
+                        "cmaf.drain",
+                        remaining = tasks.len(),
+                        timeout_s = SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+                    )
+                ),
+                reason!("cmaf.drain_timeout"),
+                "CMAF workers exceeded the shutdown deadline"
+            );
             tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+            drain_workers(&mut tasks).await;
         }
         let drained = self
             .inner
@@ -219,7 +252,7 @@ impl CmafPackagerManager {
     ) -> CmafPackagerResult<ResolvedWindow> {
         self.check_access(request)?;
         if let Ok(mut tasks) = self.inner.tasks.try_lock() {
-            while tasks.try_join_next().is_some() {}
+            reap_finished_workers(&mut tasks);
         }
 
         let intent = request.payload();
@@ -304,5 +337,106 @@ impl CmafPackagerManager {
             return Ok(entry.resolved());
         }
         Err(StreamCenterError::Busy.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture_logs() -> (
+        yams_diagnostics::testing::LogBuffer,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.writer())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[tokio::test]
+    async fn request_reaps_a_panicked_worker_without_changing_the_new_request_error() {
+        use server_utils::auth::{AdmissionService, AuthCredential, RequestMeta, authorize};
+        use stream_center::stream_center::StreamCenter;
+
+        let manager = CmafPackagerManager::default();
+        let auth = authorize(
+            &AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::Hls,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
+            PlayIntent {
+                stream: StreamIdentifier::new("live".into(), "next".into()).unwrap(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        let crashed = manager
+            .inner
+            .tasks
+            .lock()
+            .unwrap()
+            .spawn(async { panic!("PRIVATE_WORKER_PAYLOAD") });
+        while !crashed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        let (logs, _guard) = capture_logs();
+        let closed = StreamCenter::new().handle();
+        let result = manager
+            .get_or_start(&auth, &closed, &ObservabilityHub::noop())
+            .await;
+        assert!(matches!(
+            result,
+            Err(CmafPackagerError::StreamCenterError(
+                StreamCenterError::Closed
+            ))
+        ));
+        let output = logs.contents();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(output.contains("task.panicked") && !output.contains("PRIVATE"));
+        manager.shutdown_and_wait().await;
+        assert_eq!(logs.contents(), output);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_reports_worker_panic_and_drain_timeout_once_without_panic_text() {
+        let manager = CmafPackagerManager::default();
+        let (logs, _guard) = capture_logs();
+        let stalled = {
+            let mut tasks = manager.inner.tasks.lock().unwrap();
+            tasks.spawn(async {});
+            tasks.spawn(async { panic!("PRIVATE_WORKER_PAYLOAD") });
+            tasks.spawn(std::future::pending())
+        };
+        manager.shutdown_and_wait().await;
+        assert!(
+            stalled.is_finished(),
+            "shutdown must reap the stalled worker"
+        );
+        manager.shutdown_and_wait().await;
+        let output = logs.contents();
+        assert_eq!(output.lines().count(), 2, "{output}");
+        assert_eq!(output.matches("task.panicked").count(), 1, "{output}");
+        for field in [
+            "ERROR",
+            "cmaf.worker",
+            "task_id=",
+            "WARN",
+            "cmaf.drain_timeout",
+            "remaining=1",
+        ] {
+            assert!(output.contains(field), "{output}");
+        }
+        assert!(!output.contains("PRIVATE"));
+        assert!(!output.contains("task.cancelled"));
     }
 }

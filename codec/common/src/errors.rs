@@ -1,6 +1,6 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
-use yams_diagnostics::{Diagnostic, Reason, find_source, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -41,24 +41,24 @@ pub enum CodecCommonError {
     #[context]
     #[error("failed to split length-prefixed NAL units")]
     SplitNalus,
-    #[context(from = codec_h264::errors::H264CodecError)]
+    #[context(from = codec_h264::errors::H264CodecError, diagnostic)]
     #[error("H.264 NAL unit decode failed")]
     ParseH264NaluFailed,
     #[context]
     #[error("H.264 parameter set encode failed")]
     EncodeH264ParameterSet,
-    #[context(from = codec_hevc::errors::HevcCodecError)]
+    #[context(from = codec_hevc::errors::HevcCodecError, diagnostic)]
     #[error("HEVC decode failed")]
     HevcCodec,
     #[error("opus codec error: {0}")]
     OpusCodec(#[from] codec_opus::errors::OpusCodecError),
-    #[context(from = codec_vp8::errors::Vp8CodecError)]
+    #[context(from = codec_vp8::errors::Vp8CodecError, diagnostic)]
     #[error("VP8 sample failed")]
     Vp8Codec,
-    #[context(from = codec_vp9::errors::Vp9CodecError)]
+    #[context(from = codec_vp9::errors::Vp9CodecError, diagnostic)]
     #[error("VP9 sample failed")]
     Vp9Codec,
-    #[context(from = codec_av1::errors::Av1CodecError)]
+    #[context(from = codec_av1::errors::Av1CodecError, diagnostic)]
     #[error("AV1 codec operation failed")]
     Av1Codec,
     #[context]
@@ -66,6 +66,8 @@ pub enum CodecCommonError {
     WriteAudioConfigFailed,
     #[error("invalid sampling frequency index: {0}")]
     InvalidSamplingFrequencyIndex(u8),
+    #[error("AAC channel configuration {configuration} does not establish a channel count")]
+    UnknownAacChannels { configuration: u8 },
 }
 
 impl Diagnostic for CodecCommonError {
@@ -103,38 +105,56 @@ impl Diagnostic for CodecCommonError {
             Self::InvalidNaluSizeLengthMinueOne(n) => {
                 reason!("codec.invalid_nalu_width", length_minus_one = *n)
             }
+            Self::UnknownAacChannels { configuration } => {
+                reason!("aac.channel_configuration", configuration = *configuration)
+            }
             Self::InvalidSamplingFrequencyIndex(index) => {
                 reason!("codec.invalid_sampling_frequency", index = *index)
             }
             Self::WriteAudioConfigFailed(e) => e.diagnostic_or("codec.encode_audio_config"),
-            Self::ParseH264NaluFailed(e) | Self::EncodeH264ParameterSet(e) => {
-                return find_source::<codec_h264::errors::H264CodecError>(e)
-                    .and_then(Diagnostic::diagnostic);
-            }
-            Self::SplitNalus(_) => find_source::<WireCodecError>(self)
-                .and_then(Diagnostic::diagnostic)
-                .unwrap_or_else(|| reason!("codec.invalid_nalu")),
+            Self::ParseH264NaluFailed(e)
+            | Self::EncodeH264ParameterSet(e)
+            | Self::HevcCodec(e)
+            | Self::Vp8Codec(e)
+            | Self::Vp9Codec(e)
+            | Self::Av1Codec(e) => return e.diagnostic(),
+            Self::SplitNalus(e) => e.diagnostic_or("codec.invalid_nalu"),
             Self::Io(e) => return e.diagnostic(),
             Self::Wire(e) => return e.diagnostic(),
             Self::OpusCodec(e) => return e.diagnostic(),
-            Self::HevcCodec(e) => {
-                return find_source::<codec_hevc::errors::HevcCodecError>(e)
-                    .and_then(Diagnostic::diagnostic);
-            }
-            Self::Vp8Codec(e) => {
-                return find_source::<codec_vp8::errors::Vp8CodecError>(e)
-                    .and_then(Diagnostic::diagnostic);
-            }
-            Self::Vp9Codec(e) => {
-                return find_source::<codec_vp9::errors::Vp9CodecError>(e)
-                    .and_then(Diagnostic::diagnostic);
-            }
-            Self::Av1Codec(e) => {
-                return find_source::<codec_av1::errors::Av1CodecError>(e)
-                    .and_then(Diagnostic::diagnostic);
-            }
         })
     }
 }
 
 pub type CodecCommonResult<T> = Result<T, CodecCommonError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec_h264::errors::H264CodecError;
+    use yams_diagnostics::{DiagnosticReport, Value, find_source};
+
+    #[test]
+    fn implicit_h264_conversion_exposes_the_cause_to_untyped_reporters() {
+        fn parse(line: &mut u32) -> CodecCommonResult<()> {
+            *line = line!() + 1;
+            Err(H264CodecError::MissingSps { id: 7 })?;
+            Ok(())
+        }
+
+        let mut line = 0;
+        let error = parse(&mut line).unwrap_err();
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "h264.missing_sps");
+        assert_eq!(
+            report.reason().unwrap().fields()[0].value,
+            Value::Unsigned(7)
+        );
+        assert_eq!(report.reason(), error.diagnostic().as_ref());
+        assert_eq!(report.frames()[0].location().line(), line);
+        assert!(matches!(
+            find_source::<H264CodecError>(&error),
+            Some(H264CodecError::MissingSps { id: 7 })
+        ));
+    }
+}

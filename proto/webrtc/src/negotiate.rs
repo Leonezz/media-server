@@ -3,7 +3,7 @@
 //! - Client: WHIP Client-Offer (single-layer & Simulcast) + Server-Answer,
 //!   WHEP Client-Offer (multi-codec) + Server-Answer, and WHEP Server-Offer -> Client-Answer.
 
-use std::net::IpAddr;
+use std::{fmt, net::IpAddr};
 
 use codec_common::video::VideoCodecCommon;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
@@ -54,7 +54,7 @@ pub struct NegotiatedRtx {
 }
 
 /// Negotiated Simulcast layer metadata on a WHIP video track.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NegotiatedSimulcastLayer {
     pub rid: String,
     pub paused: bool,
@@ -65,7 +65,18 @@ pub struct NegotiatedSimulcastLayer {
     pub rtx_ssrc: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for NegotiatedSimulcastLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NegotiatedSimulcastLayer")
+            .field("paused", &self.paused)
+            .field("max_width", &self.max_width)
+            .field("max_height", &self.max_height)
+            .field("max_br", &self.max_br)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct NegotiatedTrack<C = RtpCodec> {
     pub mid: String,
     pub payload_type: u8,
@@ -83,6 +94,18 @@ pub struct NegotiatedTrack<C = RtpCodec> {
     pub simulcast: Option<Simulcast>,
     /// Ordered Simulcast layers negotiated on this track (empty for single-layer streams).
     pub simulcast_layers: Vec<NegotiatedSimulcastLayer>,
+}
+
+impl<C: fmt::Debug> fmt::Debug for NegotiatedTrack<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NegotiatedTrack")
+            .field("codec", &self.codec)
+            .field("payload_type", &self.payload_type)
+            .field("clock_rate", &self.clock_rate)
+            .field("rtx", &self.rtx.is_some())
+            .field("simulcast_layers", &self.simulcast_layers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<C> NegotiatedTrack<C> {
@@ -114,7 +137,7 @@ impl<C> NegotiatedTrack<C> {
 }
 
 /// Outgoing RFC 8830 `a=msid` and codec preference configuration for WHEP (`sendonly`) sessions.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct WhepMsidConfig {
     /// Fallback `MediaStream.id` when no upstream publisher `a=msid` is present.
     pub default_stream_id: Option<String>,
@@ -124,6 +147,16 @@ pub struct WhepMsidConfig {
     pub audio_msids: Vec<Msid>,
     /// Upstream publisher's active video codec (so WHEP negotiates the actual stream codec).
     pub preferred_video_codec: Option<VideoCodecCommon>,
+}
+
+impl fmt::Debug for WhepMsidConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WhepMsidConfig")
+            .field("video_msids", &self.video_msids.len())
+            .field("audio_msids", &self.audio_msids.len())
+            .field("preferred_video_codec", &self.preferred_video_codec)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Negotiated RFC 8285 RTP header extension local IDs.
@@ -146,7 +179,7 @@ impl NegotiatedExtMap {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NegotiatedSession {
     pub role: SessionRole,
     pub remote_ufrag: String,
@@ -160,6 +193,18 @@ pub struct NegotiatedSession {
     pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
     pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
     pub answer_sdp: String,
+}
+
+impl fmt::Debug for NegotiatedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NegotiatedSession")
+            .field("role", &self.role)
+            .field("dtls_setup", &self.dtls_setup)
+            .field("remote_candidates", &self.remote_candidates.len())
+            .field("video", &self.video)
+            .field("audio", &self.audio)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct NegotiateParams<'a> {
@@ -191,7 +236,7 @@ pub struct WhepOfferParams<'a> {
 }
 
 /// Client-side Simulcast layer specification for WHIP Offer construction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WhipSimulcastLayerSpec {
     pub rid: String,
     pub ssrc: u32,
@@ -200,6 +245,17 @@ pub struct WhipSimulcastLayerSpec {
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
     pub max_br: Option<u64>,
+}
+
+impl fmt::Debug for WhipSimulcastLayerSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WhipSimulcastLayerSpec")
+            .field("paused", &self.paused)
+            .field("max_width", &self.max_width)
+            .field("max_height", &self.max_height)
+            .field("max_br", &self.max_br)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WhipSimulcastLayerSpec {
@@ -267,7 +323,7 @@ pub struct WhepClientAnswerParams<'a> {
 }
 
 /// Client-side negotiated WebRTC session state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientNegotiatedSession {
     pub role: SessionRole,
     /// Client's generated Offer SDP (Client-Offer mode) or Answer SDP (WHEP Server-Offer mode).
@@ -284,6 +340,18 @@ pub struct ClientNegotiatedSession {
     pub msid_semantic: MsidSemantic,
     pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
     pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+}
+
+impl fmt::Debug for ClientNegotiatedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientNegotiatedSession")
+            .field("role", &self.role)
+            .field("dtls_setup", &self.dtls_setup)
+            .field("remote_candidates", &self.remote_candidates.len())
+            .field("video", &self.video)
+            .field("audio", &self.audio)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Build server local host candidates (`UDP` + optional `ICE-TCP` `tcptype passive`) with RFC 8445 §5.1.2.1 priorities.

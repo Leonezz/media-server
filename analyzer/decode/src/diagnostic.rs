@@ -1,6 +1,7 @@
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackKind};
 
 use crate::{
+    errors::{VideoError, VideoIssue},
     frame::DecodedVideoFrame,
     traits::{DecodeState, VideoDecoder},
 };
@@ -21,7 +22,8 @@ impl VideoDecoder for DiagnosticSoftwareDecoder {
     fn decode_frame(&mut self, session: &AnalysisSession, frame_id: FrameId) -> DecodeState {
         let Some(frame) = session.frame(frame_id) else {
             return DecodeState::Undecodable {
-                missing_prereq: format!("Frame #{} does not exist in session", frame_id.0),
+                missing_prereq: VideoIssue::Invalid("Frame does not exist in session")
+                    .at(frame_id, "select"),
                 nearest_keyframe: None,
             };
         };
@@ -30,11 +32,8 @@ impl VideoDecoder for DiagnosticSoftwareDecoder {
         let is_video_track = track.map(|t| t.kind == TrackKind::Video).unwrap_or(false);
         if !is_video_track {
             return DecodeState::Undecodable {
-                missing_prereq: format!(
-                    "{} frame #{} is not a video frame",
-                    frame.kind.short_badge(),
-                    frame.index
-                ),
+                missing_prereq: VideoIssue::Invalid("Selected frame is not a video frame")
+                    .at(frame_id, "select"),
                 nearest_keyframe: session.nearest_keyframe_before(frame_id),
             };
         }
@@ -57,7 +56,10 @@ impl VideoDecoder for DiagnosticSoftwareDecoder {
             .any(|i| i.code == "MISSING_DECODER_CONFIG");
         if missing_anchor {
             return DecodeState::Undecodable {
-                missing_prereq: "Missing antecedent Decoder Config / Keyframe (IDR)".to_owned(),
+                missing_prereq: VideoIssue::Invalid(
+                    "Missing antecedent Decoder Config / Keyframe (IDR)",
+                )
+                .at(frame_id, "select"),
                 nearest_keyframe: session.nearest_keyframe_before(frame_id),
             };
         }
@@ -72,17 +74,7 @@ impl VideoDecoder for DiagnosticSoftwareDecoder {
         );
 
         if corrupted {
-            let reason = if frame.is_corrupted {
-                format!(
-                    "Bitstream error at frame #{}: {}",
-                    frame.index, frame.summary
-                )
-            } else {
-                format!(
-                    "Reference-chain error propagated in GOP #{} (select previous IDR to clear)",
-                    frame.gop_index
-                )
-            };
+            let reason = VideoError::damaged(frame);
             DecodeState::CorruptedBestEffort { frame: yuv, reason }
         } else {
             DecodeState::Ready(yuv)

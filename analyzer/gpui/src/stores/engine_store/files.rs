@@ -12,9 +12,14 @@ fn open_failure(
     error: analyzer_core::AnalyzerError,
 ) -> String {
     let (kind, file, subject) = match target {
-        OpenTarget::File(index) => ("file", Some(index + 1), format!("第 {} 个文件", index + 1)),
-        OpenTarget::Mp4Pair => ("mp4_pair", None, "MP4 配对失败，已分别打开".to_owned()),
-        OpenTarget::Example => ("example", None, "示例文件".to_owned()),
+        OpenTarget::File(index) => (
+            "file",
+            Some(index + 1),
+            TEXT.file_number
+                .replace("{number}", &(index + 1).to_string()),
+        ),
+        OpenTarget::Mp4Pair => ("mp4_pair", None, TEXT.mp4_pair_failed.to_owned()),
+        OpenTarget::Example => ("example", None, TEXT.example_file.to_owned()),
     };
     log_failure!(
         WARN,
@@ -131,7 +136,10 @@ fn failed_file_opens_report_the_selection_once_without_paths() {
     let batch = FileRequest::default().run(vec![dir.path().join("PRIVATE.flv")]);
     let (target, error) = batch.errors.into_iter().next().unwrap();
     let message = open_failure(TaskId(23), target, error);
-    assert!(message.contains("第 1 个文件") && message.contains("io.not_found"));
+    assert!(
+        message.contains(&TEXT.file_number.replace("{number}", "1"))
+            && message.contains("io.not_found")
+    );
     let observed = logs.contents();
     assert_eq!(observed.lines().count(), 1);
     for field in [

@@ -10,6 +10,7 @@ use openh264::decoder::Decoder;
 use openh264_sys2::{SBufferInfo, videoFormatI420};
 
 use super::DecodedVideoFrame;
+use crate::{VideoError, errors::VideoIssue};
 
 struct Output {
     id: FrameId,
@@ -29,9 +30,9 @@ pub(super) struct OutputQueue {
 }
 
 impl OutputQueue {
-    pub(super) fn new(next_input: usize) -> Result<Self, String> {
+    pub(super) fn new(next_input: usize) -> Result<Self, VideoIssue> {
         Ok(Self {
-            decoder: Decoder::new().map_err(|e| format!("Cannot initialize OpenH264: {e}"))?,
+            decoder: Decoder::new()?,
             pending: VecDeque::new(),
             next_input,
             draining: false,
@@ -71,8 +72,8 @@ impl OutputQueue {
         id: FrameId,
         input: Option<(&[u8], bool)>,
         retain: impl Fn(FrameId) -> bool,
-        mut permanent: impl FnMut(String) -> String,
-    ) -> Result<(), String> {
+        mut permanent: impl FnMut(),
+    ) -> Result<(), VideoError> {
         if let Some((_, true)) = input {
             self.pending.push_back((id, None));
         }
@@ -91,10 +92,9 @@ impl OutputQueue {
         else {
             if self.draining {
                 let missing = self.pending.front().map_or(id, |p| p.0);
-                return Err(format!(
-                    "OpenH264 produced no picture for frame #{}",
-                    missing.0
-                ));
+                return Err(
+                    VideoIssue::Invalid("OpenH264 produced no picture").at(missing, "avc.drain")
+                );
             }
             return Ok(());
         };
@@ -103,7 +103,8 @@ impl OutputQueue {
             .iter()
             .position(|(key, image)| *key == output_id && image.is_none())
             .ok_or_else(|| {
-                permanent(format!("Unexpected AVC output for frame #{}", output_id.0))
+                permanent();
+                VideoIssue::Invalid("Unexpected AVC output").at(output_id, "avc.output")
             })?;
         if image.is_some() {
             self.pending[index].1 = image;
@@ -120,8 +121,8 @@ fn process(
     decoder: &mut Decoder,
     id: FrameId,
     input: Option<&[u8]>,
-    permanent: &mut impl FnMut(String) -> String,
-) -> Result<Option<Output>, String> {
+    permanent: &mut impl FnMut(),
+) -> Result<Option<Output>, VideoError> {
     let mut dst = [ptr::null_mut(); 3];
     let mut info = SBufferInfo {
         uiInBsTimeStamp: u64::from(id.0) + 1,
@@ -133,7 +134,7 @@ fn process(
     let code = match input {
         Some(bytes) => {
             let len = i32::try_from(bytes.len())
-                .map_err(|_| "AVC access unit exceeds the decoder input limit")?;
+                .map_err(|error| VideoIssue::from(error).at(id, "avc.input"))?;
             unsafe {
                 decoder.raw_api().decode_frame_no_delay(
                     bytes.as_ptr(),
@@ -156,13 +157,20 @@ fn process(
             openh264_sys2::dsOutOfMemory => "decoder buffer allocation failed",
             _ => "picture decoding failed",
         };
-        let reason = format!("OpenH264 frame #{} · {reason} ({code:#x})", id.0);
         // Only cache deterministic bitstream failures on a cold seek.
-        return Err(if code & !0x7e == 0 {
-            permanent(reason)
+        if code & !0x7e == 0 {
+            permanent();
+        }
+        let stage = if input.is_none() {
+            "avc.drain"
         } else {
-            reason
-        });
+            "avc.decode"
+        };
+        return Err(VideoIssue::OpenH264 {
+            status: code,
+            summary: reason,
+        }
+        .at(id, stage));
     }
     if info.iBufferStatus == 0 {
         return Ok(None);
@@ -171,12 +179,18 @@ fn process(
         .uiOutYuvTimeStamp
         .checked_sub(1)
         .and_then(|tag| u32::try_from(tag).ok())
-        .ok_or("OpenH264 output has no matching access unit tag")?;
+        .ok_or_else(|| {
+            VideoIssue::Invalid("OpenH264 output has no matching access unit tag")
+                .at(id, "avc.output")
+        })?;
+    // A reordered output belongs to its own tag, not the input that released it.
     let id = FrameId(tag);
     if !retain(id) {
         return Ok(Some(Output { id, image: None }));
     }
-    let frame = session.frame(id).ok_or("Missing AVC output record")?;
+    let frame = session
+        .frame(id)
+        .ok_or_else(|| VideoIssue::Invalid("Missing AVC output record").at(id, "avc.output"))?;
     // SAFETY: a successful picture in the default system-memory decoder
     // initializes the sSystemBuffer union member.
     let layout = unsafe { info.UsrData.sSystemBuffer };
@@ -191,7 +205,7 @@ fn process(
         || layout.iStride[0] < w
         || layout.iStride[1] < w / 2
     {
-        return Err("Invalid OpenH264 I420 output layout".into());
+        return Err(VideoIssue::Invalid("Invalid OpenH264 I420 output layout").at(id, "avc.output"));
     }
     let (w, h) = (w as usize, h as usize);
     let [y, uv] = layout.iStride.map(|s| s as usize);
@@ -204,10 +218,12 @@ fn process(
             .checked_mul(strides[c])
             .and_then(|n| n.checked_add(width))
             .filter(|len| *len <= isize::MAX as usize)
-            .ok_or("OpenH264 plane exceeds address space")?;
+            .ok_or_else(|| {
+                VideoIssue::Invalid("OpenH264 plane exceeds address space").at(id, "avc.output")
+            })?;
         planes[c]
             .try_reserve_exact(width * rows)
-            .map_err(|_| "AVC preview allocation failed")?;
+            .map_err(|error| VideoIssue::from(error).at(id, "avc.output"))?;
         for row in 0..rows {
             // SAFETY: each visible I420 row is valid through the next decoder
             // call. Read no padding, including for a cropped display rectangle.

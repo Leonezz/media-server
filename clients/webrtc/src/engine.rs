@@ -56,7 +56,6 @@ const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 pub use webrtc_proto::peer::Transmit as ClientTransmit;
 
 /// High-level protocol & media events emitted by [`WebRtcClientEngine`].
-#[derive(Debug)]
 pub enum WebRtcClientEvent {
     /// Local candidate gathered asynchronously (STUN `srflx`, TURN `relay`, or active `ICE-TCP`)
     /// ready to be sent via Trickle ICE `PATCH application/trickle-ice-sdpfrag`.
@@ -72,6 +71,18 @@ pub enum WebRtcClientEvent {
     },
     /// Session closed with static diagnostic reason.
     Closed(&'static str),
+}
+
+impl std::fmt::Debug for WebRtcClientEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TrickleLocalCandidate(_) => "TrickleLocalCandidate(..)",
+            Self::MediaEstablished => "MediaEstablished",
+            Self::MediaFrame(_) => "MediaFrame(..)",
+            Self::KeyframeRequested { .. } => "KeyframeRequested(..)",
+            Self::Closed(_) => "Closed(..)",
+        })
+    }
 }
 
 /// Pure Sans-I/O WebRTC client session engine (WHIP publish or WHEP play).

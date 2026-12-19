@@ -130,7 +130,7 @@ pub(super) fn render_audio(
                         .text_color(colors::warning())
                         .child("无法生成时频上下文"),
                 )
-                .child(reason.clone())
+                .child(reason.to_string())
                 .child(
                     context_button(services, "retry-audio-window", |state, cx| {
                         state.refresh(cx)
@@ -381,9 +381,11 @@ pub(super) fn transport(
             )
             .when_some(context.playback_error.as_ref(), |el, error| {
                 el.child(
-                    div()
-                        .text_color(colors::danger())
-                        .child(format!("无法启动试听，仍可查看分析结果 · {error}")),
+                    div().text_color(colors::danger()).child(
+                        analyzer_app::messages::TEXT
+                            .audio_fallback
+                            .replace("{message}", error.user_message()),
+                    ),
                 )
             }),
     )

@@ -14,7 +14,7 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
     let state = store.active_decode_state();
     let Some(frame) = state.and_then(DecodeState::frame) else {
         let reason = match state {
-            Some(DecodeState::Undecodable { missing_prereq, .. }) => missing_prereq.clone(),
+            Some(DecodeState::Undecodable { missing_prereq, .. }) => missing_prereq.to_string(),
             _ => "正在解码画面…".to_owned(),
         };
         return group().child(note(reason));
@@ -112,7 +112,8 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
             group().child(heading("块数据不可用")).child(note(
                 frame
                     .block_error
-                    .clone()
+                    .as_ref()
+                    .map(ToString::to_string)
                     .unwrap_or_else(|| "没有可核实的解码块数据。".to_owned()),
             )),
         );

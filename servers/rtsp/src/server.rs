@@ -1,6 +1,7 @@
 use observability::ObservabilityHub;
 use server_utils::{auth::AdmissionService, tcp::serve_tcp};
 use stream_center::stream_center::StreamCenterHandle;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 use yams_diagnostics::log_failure;
 
@@ -66,45 +67,64 @@ impl RtspServer {
 
             let session_obs = RtspSessionObs::register(&self.obs_hub, addr);
 
-            let mut session = RtspSession::new(
-                self.center.clone(),
-                tcp_stream,
-                addr.to_owned(),
-                self.auth.clone(),
-            )
-            .with_observability(session_obs);
-            async move {
-                let reason = tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        if let Err(error) = session.cleanup_stream_role().await {
-                            log_failure!(WARN, "rtsp.cleanup", &error, error.reason(), "RTSP role closure was not confirmed",
-                                session_id = session.session_id());
-                        }
-                        "server_shutdown"
-                    }
-                    result = session.run() => {
-                        let reason = classify_session_exit(&result);
-                        match result {
-                            Ok(()) => {
-                                tracing::info!(%addr, "rtsp session gracefully closed");
-                            }
-                            Err(error) if is_peer_disconnect(&error) => {
-                                tracing::debug!(session_id = session.session_id(), "RTSP peer closed");
-                            }
-                            Err(error) => {
-                                log_failure!(ERROR, "rtsp.session", &error, error.reason(), "RTSP session failed",
-                                    session_id = session.session_id());
-                            }
-                        }
-                        reason
-                    }
-                };
-                session.finish_observability(reason);
-            }
+            let session =
+                RtspSession::new(self.center.clone(), tcp_stream, addr, self.auth.clone())
+                    .with_observability(session_obs);
+            serve_session(session, shutdown)
         })
         .await?;
         Ok(())
     }
+}
+
+pub(crate) async fn serve_session<IO>(mut session: RtspSession<IO>, shutdown: CancellationToken)
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    // Only live I/O races shutdown. Once an error has been observed, report it
+    // before waiting for the center, even if the TCP drain deadline intervenes.
+    let outcome = tokio::select! {
+        biased;
+        result = session.drive() => Some(result),
+        () = shutdown.cancelled() => None,
+    };
+    let reason = match outcome {
+        Some(Ok(())) => {
+            let result = session.cleanup_stream_role().await;
+            record_session_result(session.session_id(), result)
+        }
+        Some(Err(error)) => {
+            let reason = record_session_result(session.session_id(), Err(error));
+            session.cleanup_after_exit().await;
+            reason
+        }
+        None => {
+            session.cleanup_after_exit().await;
+            "server_shutdown"
+        }
+    };
+    session.finish_observability(reason);
+}
+
+fn record_session_result(session_id: &str, result: RtspServerResult<()>) -> &'static str {
+    let reason = classify_session_exit(&result);
+    match result {
+        Ok(()) => tracing::info!(session_id, "RTSP session gracefully closed"),
+        Err(error) if is_peer_disconnect(&error) => {
+            tracing::debug!(session_id, "RTSP peer closed");
+        }
+        Err(error) => {
+            log_failure!(
+                ERROR,
+                "rtsp.session",
+                &error,
+                error.reason(),
+                "RTSP session failed",
+                session_id = session_id
+            );
+        }
+    }
+    reason
 }
 
 #[cfg(test)]

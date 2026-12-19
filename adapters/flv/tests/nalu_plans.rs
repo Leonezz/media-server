@@ -337,7 +337,21 @@ fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan()
                 .is_err()
         );
         assert_eq!(&out[..], b"already committed");
-        assert!(mux.mux(&large, true).is_err());
+        let error = mux.mux(&large, true).unwrap_err();
+        assert!(matches!(
+            error,
+            flv_adapter::errors::FlvAdapterError::NaluTooLarge(_)
+        ));
+        assert!(matches!(
+            yams_diagnostics::find_source::<wire_codec::WireCodecError>(&error),
+            Some(wire_codec::WireCodecError::LengthOverflow {
+                value: 256,
+                max: 255
+            })
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.length_overflow");
+        assert!(report.to_string().contains("len_bytes=1"));
         assert_eq!(
             bytes(&wire(mux.mux(&frame, true).unwrap(), &mut demux)),
             bytes(&frame)
@@ -413,8 +427,19 @@ fn conflicting_parameters_fail_before_commit_and_require_a_valid_replacement() {
             }
             _ => unreachable!(),
         }
-        assert!(mux.mux(&candidate, true).is_err());
-        assert!(mux.mux(&sample(codec, 0), true).is_err());
+        let err = mux.mux(&candidate, true).unwrap_err();
+        assert!(matches!(
+            err,
+            flv_adapter::errors::FlvAdapterError::EncodeVideoConfig(_)
+        ));
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&err).frames()[0].operation(),
+            "flv.encode_video_config"
+        );
+        assert!(matches!(mux.mux(&sample(codec, 0), true),
+            Err(flv_adapter::errors::FlvAdapterError::VideoConfigRequired {
+                codec: actual, track_id: None, configured: Some(active),
+            }) if actual == codec && active == codec));
         // Introduce a second, conflicting SPS with the same ID on the wire.
         let mut malformed = mux.mux(&config(codec, 2), true).unwrap();
         let FLVTagBody::Video { body, .. } = &mut malformed.body_with_filter.body else {
@@ -442,9 +467,12 @@ fn conflicting_parameters_fail_before_commit_and_require_a_valid_replacement() {
         let tag = FLVTag::decode_exact(malformed.encode_to_bytes().unwrap()).unwrap();
         assert!(flv_tag_to_media_frames(tag, &mut demux).is_err());
         assert_eq!(demux.video_nalu_length_for(0), 1);
-        assert!(
-            flv_tag_to_media_frames(mux.mux(&sample(codec, 0), true).unwrap(), &mut demux).is_err()
-        );
+        let blocked =
+            flv_tag_to_media_frames(mux.mux(&sample(codec, 0), true).unwrap(), &mut demux);
+        assert!(matches!(blocked,
+            Err(flv_adapter::errors::FlvAdapterError::VideoConfigRequired {
+                codec: actual, track_id: Some(0), configured: Some(active),
+            }) if actual == codec && active == codec));
         wire(mux.mux(&active, true).unwrap(), &mut demux);
         assert_eq!(
             bytes(&wire(mux.mux(&sample(codec, 0), true).unwrap(), &mut demux)),

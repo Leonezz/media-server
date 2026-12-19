@@ -256,7 +256,7 @@ tracing-appender = { workspace = true }
 
 yam_server = { workspace = true }
 yam_client = { workspace = true }
-observability = { workspace = true }
+observability = { workspace = true, features = ["host-logging"] }
 stun_client = { workspace = true }
 stun_server = { workspace = true }
 turn_server = { workspace = true }

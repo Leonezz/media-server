@@ -9,8 +9,8 @@ use std::{
 use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId, prediction::PredictionTrace};
 use analyzer_decode::{
-    AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder, SessionAudioDecoder,
-    YuvHistogram,
+    AudioAnalysis, AudioDecoder, ChannelView, DecodeResult, DecodeState, HybridVideoDecoder,
+    PredictionError, SessionAudioDecoder, YuvHistogram,
 };
 use image::RgbaImage;
 
@@ -63,7 +63,7 @@ impl DecodedPicture {
         session: &AnalysisSession,
         point: (u32, u32),
         cancelled: impl Fn() -> bool,
-    ) -> Result<PredictionTrace, String> {
+    ) -> Result<PredictionTrace, PredictionError> {
         self.trace_prediction_with(&mut HybridVideoDecoder::new(), session, point, cancelled)
     }
 
@@ -75,7 +75,7 @@ impl DecodedPicture {
         session: &AnalysisSession,
         point: (u32, u32),
         cancelled: impl Fn() -> bool,
-    ) -> Result<PredictionTrace, String> {
+    ) -> Result<PredictionTrace, PredictionError> {
         if self.source != session.source_id
             || (session.revision != self.revision && !session.extends_revision(self.revision))
         {
@@ -85,7 +85,7 @@ impl DecodedPicture {
         let DecodeState::Ready(frame) = &*self.state else {
             return Err("Prediction requires an undamaged picture".into());
         };
-        crate::reference_scan::replay_picture(session, id).map_err(|s| s.label().to_string())?;
+        crate::reference_scan::replay_picture(session, id).map_err(|s| s.label())?;
         decoder.trace_prediction(session, id, frame, point, cancelled)
     }
 }
@@ -108,7 +108,7 @@ impl RenderedPicture {
             height: frame.map_or(0, |f| f.height),
             corrupted: !matches!(&*self.picture.state, DecodeState::Ready(_)),
             error: match &*self.picture.state {
-                DecodeState::Undecodable { missing_prereq, .. } => Some(missing_prereq.clone()),
+                DecodeState::Undecodable { missing_prereq, .. } => Some(missing_prereq.to_string()),
                 _ => None,
             },
         }
@@ -117,7 +117,7 @@ impl RenderedPicture {
 
 pub struct AnalyzedAudio {
     pub key: DecodeKey,
-    pub analysis: Result<AudioAnalysis, String>,
+    pub analysis: DecodeResult<AudioAnalysis>,
 }
 
 pub enum DecodeOutput {
@@ -194,9 +194,7 @@ impl DecodeJob {
                 #[cfg(feature = "diagnostics")]
                 let _analysis =
                     tracing::trace_span!(target: "analyzer::perf", "Audio analysis").entered();
-                let analysis = chunk
-                    .map(|chunk| chunk.analysis())
-                    .map_err(|err| err.to_string());
+                let analysis = chunk.map(|chunk| chunk.analysis());
                 return Some(DecodeOutput::Audio(AnalyzedAudio { key, analysis }));
             };
             let mut picture = if let Some(mut picture) = cached {
@@ -429,6 +427,34 @@ mod tests {
         ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
     };
     use analyzer_decode::build_decodable_demo_flv_bytes;
+
+    #[test]
+    fn audio_worker_keeps_the_failed_sample_until_the_ui_consumes_it() {
+        let (mut session, mut key) = fixture();
+        let frame = Arc::make_mut(&mut session)
+            .frames
+            .iter_mut()
+            .find(|frame| frame.kind == FrameKind::Audio)
+            .unwrap();
+        frame.is_corrupted = true;
+        key.frame_id = frame.id;
+        key.mode = DecodeMode::Audio;
+        let mut queue = DecodeQueue::default();
+        queue.enqueue(key, session, None);
+        let completed = queue.next_job(key.session_id).unwrap().run();
+        let Some(DecodeOutput::Audio(result)) = queue.finish(completed) else {
+            panic!("expected audio");
+        };
+        assert_eq!(result.key, key);
+        let error = result.analysis.unwrap_err();
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "audio.damaged");
+        let analyzer_decode::DecodeError::DecoderFailed(cause) = error else {
+            panic!("expected a failed sample");
+        };
+        assert_eq!(cause.frame_id(), key.frame_id);
+        assert_eq!(cause.stage(), "aac.config");
+    }
 
     fn fixture() -> (Arc<AnalysisSession>, DecodeKey) {
         let session =

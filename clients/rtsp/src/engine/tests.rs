@@ -81,6 +81,62 @@ fn only_the_matching_final_keepalive_rejection_is_delivered_to_the_driver() {
 }
 
 #[test]
+fn malformed_challenge_preserves_the_dialog_error_and_keeps_background_playback_alive() {
+    use client_utils::errors::AuthChallengeError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let now = Instant::now();
+    for keepalive in [false, true] {
+        let mut engine = RtspClientEngine::new_play(
+            RtspTargetUrl::parse("rtsp://alice:PRIVATE_PASS@127.0.0.1/live?token=PRIVATE").unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            RtspClientEngineConfig::default(),
+            ClockAnchor::new(now, UNIX_EPOCH),
+            now,
+        );
+        let mut tap = MemoryTap::new();
+        if keepalive {
+            engine.phase = RtspClientPhase::Playing;
+            engine.server_methods = vec![RtspMethod::Options];
+            engine.send_keepalive(now, &mut tap).unwrap();
+        } else {
+            engine.step(now, &mut tap).unwrap();
+        }
+        assert_eq!(drain_client_messages(&mut engine, now).len(), 1);
+        let reply = b"RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Digest realm=\"PRIVATE_REALM\"\r\n\r\n";
+        engine.feed_inbound(now, reply);
+        let result = engine.step(now, &mut tap);
+        if keepalive {
+            let Some(RtspClientEvent::KeepaliveRejected(error)) = result.unwrap() else {
+                panic!("expected a recoverable keepalive rejection");
+            };
+            assert!(engine.is_playing());
+            assert_eq!(
+                find_source::<AuthChallengeError>(&error),
+                Some(&AuthChallengeError::MissingNonce)
+            );
+            assert_eq!(error.cseq, 1);
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, RtspClientError::AuthChallenge(_)));
+            assert_eq!(
+                find_source::<AuthChallengeError>(&error),
+                Some(&AuthChallengeError::MissingNonce)
+            );
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "auth.digest_missing_nonce");
+            let output = format!("{report} {error} {error:?}");
+            for fact in ["rtsp.challenge", "method=OPTIONS", "cseq=1", "status=401"] {
+                assert!(output.contains(fact), "{output}");
+            }
+            assert!(!output.contains("PRIVATE"));
+        }
+        assert!(engine.out_buf().is_empty());
+    }
+}
+
+#[test]
 fn pausing_input_preserves_write_stall_and_restarts_only_the_read_watchdog() {
     let now = Instant::now();
     let read = Duration::from_secs(1);
@@ -305,6 +361,15 @@ a=control:control=video\r\n";
     // 4. Engine emits PLAY (CSeq=5)
     let msgs = drain_client_messages(&mut engine, t0);
     assert_eq!(msgs.len(), 1);
+    let RtspMessage::Request(play) = &msgs[0] else {
+        panic!("expected PLAY request");
+    };
+    assert_eq!(
+        play.headers()
+            .get_unique(RtspHeader::Session)
+            .map(String::as_str),
+        Some("sess-abc")
+    );
     let play_ok = RtspResponse::builder(RtspStatus::OK)
         .header(RtspHeader::CSeq, "5")
         .unwrap()
@@ -314,11 +379,12 @@ a=control:control=video\r\n";
         .unwrap();
     engine.feed_inbound(t0, &encode_server_msg(RtspMessage::Response(play_ok)));
     let ev = engine.step(t0, &mut tap).unwrap();
+    assert!(!format!("{engine:?} {ev:#?}").contains("sess-abc"));
     assert!(matches!(
         ev,
         Some(RtspClientEvent::PlayStarted {
             tracks_count: 1,
-            ..
+            session_established: true,
         })
     ));
 
@@ -541,7 +607,17 @@ fn sans_io_udp_with_tcp_fallback_and_publish_pli_feedback() {
         .unwrap();
     engine.feed_inbound(t0, &encode_server_msg(RtspMessage::Response(setup_ok)));
     let _ = engine.step(t0, &mut tap).unwrap();
-    let _ = drain_client_messages(&mut engine, t0); // RECORD
+    let msgs = drain_client_messages(&mut engine, t0);
+    let [RtspMessage::Request(record)] = msgs.as_slice() else {
+        panic!("expected RECORD request");
+    };
+    assert_eq!(
+        record
+            .headers()
+            .get_unique(RtspHeader::Session)
+            .map(String::as_str),
+        Some("pub-sess")
+    );
 
     let record_ok = RtspResponse::builder(RtspStatus::OK)
         .header(RtspHeader::CSeq, "4")
@@ -552,7 +628,14 @@ fn sans_io_udp_with_tcp_fallback_and_publish_pli_feedback() {
         .unwrap();
     engine.feed_inbound(t0, &encode_server_msg(RtspMessage::Response(record_ok)));
     let ev = engine.step(t0, &mut tap).unwrap();
-    assert!(matches!(ev, Some(RtspClientEvent::PublishStarted { .. })));
+    assert!(!format!("{engine:#?} {ev:?}").contains("pub-sess"));
+    assert!(matches!(
+        ev,
+        Some(RtspClientEvent::PublishStarted {
+            session_established: true,
+            ..
+        })
+    ));
 
     // 3. Push a 700B VP8 keyframe -> splits into 3 interleaved RTP packets + 3-unit FrameLineage
     let mut raw_vp8 = vec![0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];

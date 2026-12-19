@@ -13,7 +13,6 @@ crate-type = ["lib"]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }
-tracing = { workspace = true }
 
 wire-codec = { workspace = true }
 codec-h264 = { workspace = true }

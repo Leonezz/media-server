@@ -394,6 +394,21 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
 
     let pipe_rep = pipe_handle.await.unwrap().unwrap();
     assert_eq!(pipe_rep.sinks.len(), 2);
+    let relay = pipe_rep
+        .sinks
+        .iter()
+        .find(|sink| sink.kind == "rtsp-push")
+        .unwrap();
+    let origin = format!("rtsp://127.0.0.1:{}", srv.rtsp_port);
+    for (target, detail) in [
+        (&pull_rep.source.target, &pull_rep.source.detail),
+        (&relay.target, &relay.detail),
+    ] {
+        assert_eq!(target.as_deref(), Some(origin.as_str()));
+        let detail = detail.as_ref().unwrap();
+        assert_eq!(detail["session_established"], true);
+        assert!(detail.get("session_id").is_none());
+    }
     assert!(std::fs::metadata(&flv_out).unwrap().len() > 100);
 
     let _ = push_handle.await.unwrap().unwrap();

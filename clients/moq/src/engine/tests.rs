@@ -62,31 +62,31 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
         let now = Instant::now();
 
         let tap = MemoryTap::new();
-        let mut cli = MoqClientEngine::connect(
-            now,
-            quic_client_cfg,
-            MoqClientEngineParams {
-                local_addr: cli_addr,
-                remote_addr: srv_addr,
-                server_name: "localhost".to_owned(),
-                authority: "localhost:4443".to_owned(),
-                transport_path: "/moq".to_owned(),
-                namespace: ns.clone(),
-                mode: MoqSessionMode::PullSubscribe {
-                    want_video: true,
-                    want_audio: true,
-                    filter: SubscriptionFilter::LatestObject,
-                    group_order: GroupOrder::Ascending,
-                },
-                auth: Some(AuthToken::UseValue {
-                    token_type: 7,
-                    token_value: Bytes::from_static(b"PRIVATE_MOQ_WIRE"),
-                }),
-                moqt_cfg: MoqtEngineConfig::default(),
+        let params = MoqClientEngineParams {
+            local_addr: cli_addr,
+            remote_addr: srv_addr,
+            server_name: "localhost".to_owned(),
+            authority: "localhost:4443".to_owned(),
+            transport_path: "/moq".to_owned(),
+            namespace: ns.clone(),
+            mode: MoqSessionMode::PullSubscribe {
+                want_video: true,
+                want_audio: true,
+                filter: SubscriptionFilter::LatestObject,
+                group_order: GroupOrder::Ascending,
             },
-            tap.clone(),
-        )
-        .unwrap();
+            auth: Some(AuthToken::UseValue {
+                token_type: 7,
+                token_value: Bytes::from_static(b"PRIVATE_MOQ_WIRE"),
+            }),
+            moqt_cfg: MoqtEngineConfig::default(),
+        };
+        let debug = format!("{params:?} {params:#?}");
+        for secret in ["sans_io", "PRIVATE_MOQ_WIRE", "/moq"] {
+            assert!(!debug.contains(secret));
+        }
+        assert!(debug.contains("subscribe"));
+        let mut cli = MoqClientEngine::connect(now, quic_client_cfg, params, tap.clone()).unwrap();
 
         let mut srv_egress = MoqEgressEngine::new(2);
         let _ = srv_egress

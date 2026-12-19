@@ -102,7 +102,9 @@ impl RtmpSession {
                 return Ok(());
             }
             let mut work = 0;
-            while work < 32
+            // If the prefix filled this batch, its error is already known.
+            // Collect it before EOF, a deadline or a new read can mask it.
+            while (work < 32 || self.engine.has_pending_aggregate_error())
                 && let Some(event) = self.engine.step(
                     Instant::now(),
                     Self::now_epoch_ms(),
@@ -118,6 +120,19 @@ impl RtmpSession {
                         RtmpServerError::Timeout(RtmpTimeoutKind::WriteStall { .. })
                     ) {
                         self.flush_after_exit().await;
+                    }
+                    // Parsing the aggregate failed before the driver tried to
+                    // publish its prefix. Report only the secondary failure here.
+                    if let Some(primary) = self.engine.take_pending_aggregate_error() {
+                        log_failure!(
+                            WARN,
+                            "rtmp.aggregate_prefix",
+                            &err,
+                            err.reason(),
+                            "RTMP aggregate prefix delivery failed",
+                            session_id = self.session_id()
+                        );
+                        return Err(primary);
                     }
                     return Err(err);
                 }

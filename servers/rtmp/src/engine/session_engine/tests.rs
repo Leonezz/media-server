@@ -271,12 +271,16 @@ fn publish_rejects_distinct_tracks_in_one_tag_or_across_tags() {
         video(b"\x96\x11vp08\x00\x00\x00\x01\x11\x07\x00\x00\x01\x11"),
         audio(b"\x95\x10mp4a\x05\x00\x00\x02\x12\x08\x07\x00\x00\x02\x11\x90"),
     ] {
+        let error = decode(msg).unwrap_err();
+        assert!(matches!(error, RtmpServerError::FlvDemux(_)));
         assert!(matches!(
-            decode(msg),
-            Err(RtmpServerError::FlvAdapterError(
-                FlvAdapterError::MultipleTracks(_)
-            ))
+            yams_diagnostics::find_source::<FlvAdapterError>(&error),
+            Some(FlvAdapterError::MultipleTracks(_))
         ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "flv.multiple_tracks");
+        assert_eq!(report.frames()[0].operation(), "rtmp.demux");
+        assert!(report.to_string().contains("stream_id=1"));
     }
     let frames = decode(video(b"\x96\x01vp08\x07\x31\x00\x00\x01")).unwrap();
     assert_eq!(frames.len(), 1);
@@ -284,6 +288,131 @@ fn publish_rejects_distinct_tracks_in_one_tag_or_across_tags() {
     assert!(decode(video(b"\x96\x01vp08\x06\x31\x00\x00\x01")).is_err());
     decode(audio(b"\x95\x00mp4a\x07\x11\x90")).unwrap();
     assert!(decode(audio(b"\x95\x00mp4a\x06\x12\x08")).is_err());
+}
+
+#[test]
+fn egress_rejects_invalid_flv_timestamp_before_queueing_bytes() {
+    let now = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    engine.accept_play(now).unwrap();
+    let pending = engine.pending_outbound_len();
+    let frame = sample_vp8_keyframe(u64::from(u32::MAX) + 1);
+    let error = engine.push_egress_frame(now, &frame).unwrap_err();
+    assert!(matches!(error, RtmpServerError::FlvMux(_)));
+    assert!(matches!(
+        yams_diagnostics::find_source::<flv_adapter::errors::FlvAdapterError>(&error),
+        Some(flv_adapter::errors::FlvAdapterError::TimestampOutOfRange { .. })
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "flv.timestamp");
+    assert_eq!(report.reason(), Some(&error.reason()));
+    assert_eq!(report.frames()[0].operation(), "rtmp.mux");
+    assert!(report.to_string().contains("dts_ns=4294967296000000"));
+    assert_eq!(engine.pending_outbound_len(), pending);
+}
+
+#[test]
+fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
+    use flv_adapter::errors::FlvAdapterError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let now = Instant::now();
+    let valid = b"\x91vp08\x31\x00\x00\x01";
+    let sub_tag = |payload: &[u8], filtered| {
+        let mut bytes = BytesMut::new();
+        let mut writer = ByteWriter::new(&mut bytes);
+        FLVTagHeader {
+            tag_type: FLVTagType::Video,
+            data_size: payload.len() as u32,
+            timestamp: 60,
+            filter_enabled: filtered,
+        }
+        .encode(&mut writer)
+        .unwrap();
+        writer.write_slice(payload);
+        writer.write_u32_be(11 + payload.len() as u32);
+        bytes
+    };
+    let prefix = sub_tag(valid, false);
+    for (bad, code) in [
+        (sub_tag(b"PRIVATE", true), "flv.filtered_aggregate_tag"),
+        (sub_tag(b"\x17", false), "wire.unexpected_eof"),
+        (BytesMut::from(&b"\x09"[..]), "wire.unexpected_eof"),
+    ] {
+        for with_prefix in [false, true] {
+            let mut engine = RtmpSessionEngine::new(test_config(), now);
+            drive_simple_handshake(&mut engine, now);
+            engine
+                .accept_publish(now, &RtmpPublishReply::PublishCommand)
+                .unwrap();
+            let mut bytes = BytesMut::new();
+            if with_prefix {
+                bytes.extend_from_slice(&prefix);
+            }
+            bytes.extend_from_slice(&bad);
+            let mut sender = Writer::new();
+            let mut header = test_media_header(500);
+            header.message_type_id = rtmp_formats::message::RtmpMessageType::Aggregate.into();
+            header.message_length = bytes.len() as u32;
+            sender
+                .write(
+                    ChunkMessage {
+                        header,
+                        chunk_message_body: RtmpChunkMessageBody::RtmpUserMessage(Box::new(
+                            RtmpUserMessageBody::Aggregate {
+                                payload: bytes.freeze(),
+                            },
+                        )),
+                    },
+                    amf_formats::Version::Amf0,
+                )
+                .unwrap();
+            sender
+                .write_video_on_stream(1, Bytes::from_static(valid), 700)
+                .unwrap();
+            engine.feed_inbound(now, &sender.take_bytes());
+            let step = |engine: &mut RtmpSessionEngine| engine.step(now, 0, &[0; 1528], &[0; 1528]);
+            if with_prefix {
+                let Some(RtmpEngineEvent::IngressMediaFrames(frames)) = step(&mut engine).unwrap()
+                else {
+                    panic!("expected complete aggregate prefix")
+                };
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].get_decode_timestamp_ns(), 500_000_000);
+                assert!(engine.needs_step());
+            }
+            let remaining = engine.buffered_input();
+            let error = step(&mut engine).unwrap_err();
+            if with_prefix {
+                assert_eq!(engine.buffered_input(), remaining);
+            }
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), code);
+            assert_eq!(report.reason(), Some(&error.reason()));
+            let index = if with_prefix { 1 } else { 0 };
+            assert!(report.to_string().contains(&format!("index={index}")));
+            assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+            if code == "flv.filtered_aggregate_tag" {
+                assert!(matches!(
+                    find_source::<FlvAdapterError>(&error),
+                    Some(FlvAdapterError::FilteredAggregateTag {offset, ..})
+                        if *offset == if with_prefix {prefix.len()} else {0}
+                ));
+            } else {
+                assert!(matches!(
+                    find_source::<wire_codec::WireCodecError>(&error),
+                    Some(wire_codec::WireCodecError::UnexpectedEof { .. })
+                ));
+            }
+            let Some(RtmpEngineEvent::IngressMediaFrames(frames)) = step(&mut engine).unwrap()
+            else {
+                panic!("expected next message without repeated prefix or error")
+            };
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].get_decode_timestamp_ns(), 700_000_000);
+            assert!(step(&mut engine).unwrap().is_none());
+        }
+    }
 }
 
 #[test]
@@ -763,6 +892,7 @@ fn unconsumed_limit_and_consumed_amf_failure_keep_chunk_positions() {
     assert_eq!(engine.in_buf.len(), 140);
     let report = DiagnosticReport::capture(&error);
     assert_eq!(report.code(), "rtmp.reassembly_limit");
+    assert_eq!(Some(&error.reason()), report.reason());
     for fact in [
         "chunk_offset=280",
         "consumed_bytes=280",

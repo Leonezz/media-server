@@ -75,6 +75,24 @@ impl fmt::Debug for Private {
 
 impl Error for Private {}
 
+impl Diagnostic for Private {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
+        None
+    }
+}
+
+#[test]
+fn a_missing_projection_preserves_the_source_and_allows_an_outer_fallback() {
+    let error = Err::<(), _>(Private("PRIVATE"))
+        .diagnose(|e| e)
+        .unwrap_err();
+    assert_eq!(find_source::<Private>(&error).unwrap().0, "PRIVATE");
+    let report = DiagnosticReport::capture(&error).with_fallback(reason!("unknown.failure"));
+    assert_eq!(report.frames().len(), 1);
+    assert_eq!(report.code(), "unknown.failure");
+    assert!(!format!("{error:?} {report}").contains("PRIVATE"));
+}
+
 #[test]
 fn recurring_failures_are_counted_per_owner_and_sampled() {
     let mut failures = yams_diagnostics::FailureCount::default();

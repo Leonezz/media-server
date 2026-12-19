@@ -46,7 +46,7 @@ fn session(port: u16, pool: &Reservations) -> Session {
     };
     Session::new(
         tuple,
-        std::sync::Arc::new(RequireIntegrity),
+        Arc::new(StunAuthenticator::new(Arc::new(RequireIntegrity))),
         addresses,
         pool.clone(),
         mpsc::channel(1).0,
@@ -384,6 +384,216 @@ async fn authenticated_retransmit_reuses_one_signed_reply_and_one_reservation() 
         s.engine.prepare_allocate(&original),
         Ok(AllocateDecision::Prepare(_))
     ));
+}
+
+#[tokio::test]
+async fn malformed_turn_credentials_are_silent_before_allocation_or_management() {
+    use stun_formats::attributes::rfc8489::Username;
+
+    let mut s = session(9999, &Reservations::default());
+    for request in [
+        allocate(),
+        StunMessage::request(methods::REFRESH, TransactionId::new_random()),
+    ] {
+        let mut raw = request
+            .attr(&Username("PRIVATE_USER".into()))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap()
+            .encode()
+            .unwrap();
+        let at = raw.windows(12).position(|w| w == b"PRIVATE_USER").unwrap();
+        raw[at] = 0xff;
+        let malformed = StunMessage::decode(&raw).unwrap();
+        assert!(s.process_message(&malformed).await.unwrap().is_none());
+        assert_installed(&s, &[]);
+    }
+}
+
+#[tokio::test]
+async fn local_auth_failures_drop_only_the_request_and_allow_retry() {
+    use stun_formats::attributes::rfc8489::Username;
+
+    #[derive(Debug)]
+    struct FailingAuth;
+    impl StunCredentialProvider for FailingAuth {
+        fn lookup<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+            Box::pin(async move {
+                match request.credential.username.as_deref() {
+                    Some("offline") => Err(StunAuthError::Unavailable),
+                    Some("oversized") => Err(StunAuthError::challenge(
+                        "PRIVATE_REALM".repeat(6000),
+                        "PRIVATE_NONCE",
+                    )),
+                    _ => Err(StunAuthError::Unauthorized),
+                }
+            })
+        }
+    }
+
+    let mut s = session(9999, &Reservations::default());
+    s.auth = Arc::new(StunAuthenticator::new(Arc::new(FailingAuth)));
+    for user in ["offline", "oversized"] {
+        let message = allocate()
+            .attr(&Username(user.into()))
+            .unwrap()
+            .finish(Signing::fingerprint())
+            .unwrap();
+        assert!(s.process_message(&message).await.unwrap().is_none());
+        assert_installed(&s, &[]);
+    }
+    let retry = allocate().finish(Signing::fingerprint()).unwrap();
+    let reply = s.process_message(&retry).await.unwrap().unwrap();
+    assert_eq!(reply.get_attr::<ErrorCode>().unwrap().unwrap().code, 401);
+    assert_installed(&s, &[]);
+
+    // Seed only the engine's committed state. Failed lookups must never
+    // reach a relay worker, even on a zero-lifetime refresh.
+    let success = StunMessage::success_response(&retry)
+        .finish(Signing::fingerprint())
+        .unwrap();
+    s.engine.commit_allocate(
+        Some("pinned".into()),
+        std::iter::once("127.0.0.1:4000".parse().unwrap()),
+        &success,
+    );
+    for user in ["offline", "oversized"] {
+        let refresh = StunMessage::request(methods::REFRESH, TransactionId::new_random())
+            .attr(&Username(user.into()))
+            .unwrap()
+            .attr(&Lifetime::new(0))
+            .unwrap()
+            .finish(Signing::fingerprint())
+            .unwrap();
+        assert!(s.process_message(&refresh).await.unwrap().is_none());
+        assert!(s.engine.has_family(IPv4::ADDRESS_FAMILY));
+        assert_eq!(s.engine.authenticated_username(), Some("pinned"));
+    }
+}
+
+#[tokio::test]
+async fn verified_rejection_failure_preserves_the_live_allocation_and_its_owner() {
+    use stun_formats::{
+        attributes::rfc8489::{Nonce, Realm, Username},
+        errors::StunMessageError,
+    };
+    use yams_diagnostics::{DiagnosticReport, find_source, testing::LogBuffer};
+
+    #[derive(Debug)]
+    struct Oversized;
+    impl StunCredentialProvider for Oversized {
+        fn lookup<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+            Box::pin(async {
+                Ok(StunDecision::Verify(StunSecret::LongTerm {
+                    realm: "PRIVATE_REALM".repeat(6000),
+                    nonce: "PRIVATE_NONCE".into(),
+                    integrity_key: b"test-key".to_vec(),
+                }))
+            })
+        }
+    }
+
+    let mut s = session(5010, &Reservations::default());
+    let sign = || Signing::fingerprint().with_integrity_key(b"test-key");
+    let allocate = allocate()
+        .attr(&Username("alice".into()))
+        .unwrap()
+        .finish(sign())
+        .unwrap();
+    let reply = s.process_message(&allocate).await.unwrap().unwrap();
+    let relays = response_addresses(&reply);
+    assert_eq!(relays.len(), 1);
+    let task = s.allocations[&IPv4::ADDRESS_FAMILY].clone();
+
+    let release = StunMessage::request(methods::REFRESH, TransactionId::new_random())
+        .attr(&Username("alice".into()))
+        .unwrap()
+        .attr(&Realm("PRIVATE_CLIENT".into()))
+        .unwrap()
+        .attr(&Nonce("PRIVATE_OLD".into()))
+        .unwrap()
+        .attr(&Lifetime::new(0))
+        .unwrap()
+        .finish(sign())
+        .unwrap();
+    let request = s
+        .engine
+        .build_auth_request(&release, StunAction::Manage)
+        .unwrap();
+    let Ok(StunDecision::Verify(secret)) = Oversized.lookup(&request).await else {
+        panic!("expected material")
+    };
+    let Err(error) =
+        s.engine
+            .verify_authenticated_request(&release, request.credential.username, Ok(secret))
+    else {
+        panic!("local encoding failure was discarded")
+    };
+    assert!(matches!(
+        error,
+        TurnSessionError::Authentication(StunAuthFailure::Rejection(_))
+    ));
+    assert!(matches!(
+        find_source::<StunMessageError>(&error),
+        Some(StunMessageError::MessageTooLong)
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "stun.message_too_long");
+    assert!(report.to_string().contains("status=438"));
+    assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let original = s.auth.clone();
+    s.auth = Arc::new(StunAuthenticator::new(Arc::new(Oversized)));
+    for _ in 0..3 {
+        assert!(s.process_message(&release).await.unwrap().is_none());
+        assert_installed(&s, &relays);
+        assert!(task.same_channel(&s.allocations[&IPv4::ADDRESS_FAMILY]));
+        assert_eq!(s.engine.authenticated_username(), Some("alice"));
+    }
+    let counters = recorder.handle().render();
+    assert!(
+        counters
+            .lines()
+            .any(|line| line == "yams_turn_auth_rejection_failed_total 3"),
+        "{counters}"
+    );
+    assert!(!counters.contains("yams_turn_lookup_failed_total"));
+    assert!(!counters.contains("yams_turn_invalid_credentials_total"));
+    assert!(!counters.contains("PRIVATE"));
+    let output = logs.contents();
+    let sampled: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("stun.message_too_long"))
+        .collect();
+    assert_eq!(sampled.len(), 2, "{output}");
+    assert!(sampled[0].contains("count=1"));
+    assert!(sampled[1].contains("count=2"));
+    assert!(!output.contains("PRIVATE"));
+
+    s.auth = original;
+    let released = s.process_message(&release).await.unwrap().unwrap();
+    assert_eq!(released.message_class(), MessageClass::SuccessResponse);
+    assert_eq!(
+        released.get_attr::<Lifetime>().unwrap().unwrap().lifetime(),
+        0
+    );
+    assert!(released.check_integrity(b"test-key") && released.check_fingerprint());
+    let family = tokio::time::timeout(Duration::from_secs(2), s.workers.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    s.allocations.remove(&family);
+    assert!(s.engine.on_allocation_exited(family));
 }
 
 #[tokio::test]

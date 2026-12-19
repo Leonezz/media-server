@@ -49,43 +49,29 @@ impl SdpAttributeExtension for Group {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::TextInspect for Group {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut parts = cursor.remaining_str().split_whitespace();
-        let semantics_tok = parts
-            .next()
-            .ok_or_else(|| "empty group attribute".to_owned())?;
-        let semantics = cursor.try_map_str(f.semantics, semantics_tok, |p| {
-            Ok::<_, String>(p.to_owned())
-        })?;
-        let mut mids = Vec::new();
-        for p in parts {
-            mids.push(cursor.try_map_str(f.mids, p, |m| Ok::<_, String>(m.to_owned()))?);
-        }
+        let semantics_tok =
+            super::required_token(cursor, f.semantics, parts.next(), "group.semantics")?;
+        let semantics = cursor.record_str(f.semantics, semantics_tok).to_owned();
+        let mids = parts
+            .map(|mid| cursor.record_str(f.mids, mid).to_owned())
+            .collect();
         Ok(Self { semantics, mids })
     }
 }
 
 impl FromStr for Group {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
     }

@@ -11,8 +11,10 @@ use flv_formats::tag::{FLVTag, flv_tag_header::FLVTagType};
 use media_core::{MediaFrame, StreamMetadata};
 use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
+use yams_diagnostics::Diagnostic;
 
 use super::*;
+use errors::FlvAdapterError;
 
 fn wire_round_trip(state: &mut FlvDemuxState, frame: &MediaFrame) -> MediaFrame {
     let tag = media_frame_to_flv_tag(frame, 4).unwrap();
@@ -33,11 +35,18 @@ fn negative_composition_time_survives_avc_and_hevc_remux() {
     ] {
         let mut state = FlvDemuxState::default();
         let body = Bytes::from_static(body);
-        assert!(
-            state
-                .demux_body(FLVTagType::Video, 5, body.clone())
-                .is_err()
-        );
+        let err = state
+            .demux_body(FLVTagType::Video, 5, body.clone())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FlvAdapterError::PresentationTimeOutOfRange {
+                track_id: 0,
+                dts_ns: 5_000_000,
+                offset_ns: -12_000_000,
+            }
+        ));
+        assert_eq!(err.diagnostic().unwrap().code(), "flv.presentation_time");
         let frames = state.demux_body(FLVTagType::Video, 33, body).unwrap();
         let [frame @ MediaFrame::Video { frame_info, .. }] = frames.as_slice() else {
             panic!("expected one video frame");
@@ -54,6 +63,45 @@ fn negative_composition_time_survives_avc_and_hevc_remux() {
             frame.get_presentation_timestamp_ns()
         );
     }
+}
+
+#[test]
+fn aac_unusable_layout_keeps_the_previous_configuration_and_typed_failure() {
+    use codec_common::errors::CodecCommonError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let mut state = FlvDemuxState::default();
+    let mono = Bytes::from_static(b"\xaf\x00\x11\x80\x04\xc4\0\0\0\0");
+    let frames = state.demux_body(FLVTagType::Audio, 0, mono).unwrap();
+    let [MediaFrame::AudioConfig { audio_format, .. }] = frames.as_slice() else {
+        panic!("expected mono config");
+    };
+    assert_eq!(audio_format.channels, ChannelLayout::Mono);
+    let no_elements = Bytes::from_static(b"\xaf\x00\x11\x80\x04\xc0\0\0\0\0");
+    let error = state
+        .demux_body(FLVTagType::Audio, 23, no_elements)
+        .unwrap_err();
+    assert!(matches!(
+        find_source::<CodecCommonError>(&error),
+        Some(CodecCommonError::UnknownAacChannels { configuration: 0 })
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "aac.channel_configuration");
+    assert!(report.to_string().contains("flv.decode_audio_config"));
+    assert!(report.to_string().contains("dts_ms=23"));
+    let empty = Bytes::from_static(b"\xaf\x00");
+    assert!(
+        state
+            .demux_body(FLVTagType::Audio, 24, empty)
+            .unwrap()
+            .is_empty()
+    );
+    let raw = Bytes::from_static(b"\xaf\x01\x42");
+    let frames = state.demux_body(FLVTagType::Audio, 46, raw).unwrap();
+    let [MediaFrame::Audio { frame_info, .. }] = frames.as_slice() else {
+        panic!("expected coded frame");
+    };
+    assert_eq!(frame_info.format.channels, ChannelLayout::Mono);
 }
 
 #[test]
@@ -517,10 +565,44 @@ fn mux_reports_out_of_range_timestamps() {
         timestamp_nano: (u64::from(u32::MAX) + 1) * 1_000_000,
         metadata: Box::default(),
     };
+    let err = media_frame_to_flv_tag(&frame, 4).unwrap_err();
+    assert!(
+        matches!(err, FlvAdapterError::TimestampOutOfRange { dts_ns, .. }
+        if dts_ns == (u64::from(u32::MAX) + 1) * 1_000_000)
+    );
+    assert!(yams_diagnostics::find_source::<std::num::TryFromIntError>(&err).is_some());
+    assert_eq!(err.diagnostic().unwrap().code(), "flv.timestamp");
     assert!(matches!(
-        media_frame_to_flv_tag(&frame, 4),
-        Err(errors::FlvAdapterError::RemuxFailed(_))
+        media_frame_to_flv_tag(&frame, 3),
+        Err(FlvAdapterError::InvalidNaluWidth(3))
     ));
+}
+
+#[test]
+fn conflicting_video_declaration_reports_only_codec_names() {
+    let frame = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::CodedFrames,
+            MediaFrameTimestamp::with_timestamp_ms(1),
+        ),
+        payload: codec_common::video::VideoFrameUnit::Vp9 {
+            frame: Bytes::from_static(b"PRIVATE_VIDEO"),
+        },
+    };
+    let error = FlvMuxState::default().mux(&frame, true).unwrap_err();
+    assert!(matches!(
+        error,
+        FlvAdapterError::VideoCodecMismatch {
+            declared: VideoCodecCommon::VP8,
+            actual: VideoCodecCommon::VP9,
+        }
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&error)
+        .with_fallback(error.diagnostic().unwrap());
+    assert_eq!(report.code(), "flv.video_codec_mismatch");
+    assert!(report.to_string().contains("declared=VP8 actual=VP9"));
+    assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
 }
 
 #[test]
@@ -566,7 +648,10 @@ fn signed_avc_composition_round_trips_with_declared_width() {
             .unwrap();
         assert_eq!(frame.get_decode_timestamp_ns(), 100_000_000);
         assert_eq!(frame.get_presentation_timestamp_ns(), 80_000_000);
-        assert!(mux.mux(&frame, true).is_err());
+        assert!(matches!(
+            mux.mux(&frame, true),
+            Err(FlvAdapterError::MissingNaluLength(VideoCodecCommon::AVC))
+        ));
         mux.mux(&cfg, true).unwrap();
         assert_eq!(
             mux.mux(&frame, true)
@@ -584,7 +669,15 @@ fn signed_avc_composition_round_trips_with_declared_width() {
         ] {
             frame.set_decode_timestamp_ns(9_000_000_000_000);
             frame.set_presentation_timestamp_ns((9_000_000 + offset) as u64 * 1_000_000);
-            assert_eq!(mux.mux(&frame, false).is_ok(), valid);
+            let result = mux.mux(&frame, false);
+            if valid {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(FlvAdapterError::CompositionTimeOutOfRange { cts_ms })
+                    if cts_ms == offset)
+                );
+            }
         }
     }
 }

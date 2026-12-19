@@ -8,12 +8,13 @@ use analyzer_core::{
 use codec_opus::{
     OPUS_SAMPLE_RATE_HZ,
     head::{OpusChannelMapping, OpusHead, Q7_8Db},
-    packet::{MAX_CODED_FRAME_LEN, OpusPacket},
+    packet::{MAX_CODED_FRAME_LEN, OpusPacket, OpusPacketSummary},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::{AudioDecoder, DecodeError, DecodeResult, DecodedAudioChunk};
+use crate::{AudioDecoder, DecodeError, DecodeResult, DecodedAudioChunk, errors::AudioIssue};
 
 // A sustained CELT tone can still be several dB low after an 80 ms seek.
 // Warm up for 200 ms, at most 80 packets at the minimum 2.5 ms duration.
@@ -45,26 +46,19 @@ struct Packet {
     samples: usize,
 }
 
-fn failed(error: impl std::fmt::Display) -> DecodeError {
-    DecodeError::DecoderFailed(format!("Opus: {error}"))
-}
-
-fn packet(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Packet> {
+fn packet(session: &AnalysisSession, frame: &MediaFrame) -> Result<Packet, AudioIssue> {
     if frame.kind != FrameKind::Audio || frame.codec != CodecKind::Opus {
-        return Err(DecodeError::UnsupportedTrack(
-            "Expected an Opus audio frame".into(),
-        ));
+        return Err(AudioIssue::Unsupported("Expected an Opus audio frame"));
     }
-    if frame.is_corrupted || frame.payload_range.is_empty() {
-        return Err(failed("damaged or missing packet"));
+    let bytes = session.source.slice_bytes(frame.payload_range.clone())?;
+    if frame.is_corrupted || bytes.is_empty() {
+        // Recover the indexer's structural error without decoding damaged audio.
+        OpusPacketSummary::inspect(&bytes)?;
+        return Err(AudioIssue::Damaged);
     }
-    let bytes = session
-        .source
-        .slice_bytes(frame.payload_range.clone())
-        .map_err(failed)?;
-    let parsed = OpusPacket::decode_exact(bytes.clone()).map_err(failed)?;
-    if parsed.frames.iter().any(|f| f.len() > MAX_CODED_FRAME_LEN) {
-        return Err(failed("coded frame exceeds the Opus size limit"));
+    let parsed = OpusPacket::decode_exact(bytes.clone())?;
+    if let Some(oversized) = parsed.frames.iter().find(|f| f.len() > MAX_CODED_FRAME_LEN) {
+        return Err(AudioIssue::FrameLimit(oversized.len()));
     }
     Ok(Packet {
         bytes,
@@ -73,7 +67,11 @@ fn packet(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Packet>
     })
 }
 
-fn layout(session: &AnalysisSession, frame: &MediaFrame, packet: &Packet) -> DecodeResult<Layout> {
+fn layout(
+    session: &AnalysisSession,
+    frame: &MediaFrame,
+    packet: &Packet,
+) -> Result<Layout, AudioIssue> {
     // Live transport callbacks supply already demuxed packets. A recording's
     // dynamic RTP payload type alone is not sufficient proof of Opus framing.
     let inferred = Layout {
@@ -91,22 +89,38 @@ fn layout(session: &AnalysisSession, frame: &MediaFrame, packet: &Packet) -> Dec
     };
     let header = session
         .frame(configs[index])
-        .ok_or_else(|| failed("missing configuration"))?;
-    if header.codec != CodecKind::Opus || header.is_corrupted {
-        return Err(failed("invalid sequence header"));
+        .ok_or(AudioIssue::MissingHeader)?;
+    if header.codec != CodecKind::Opus {
+        return Err(AudioIssue::InvalidHeader(header.id.0));
     }
+    let context = || {
+        frame!(
+            "opus.header",
+            header_id = header.id.0,
+            offset = header.payload_range.start,
+            bytes = header.payload_range.len()
+        )
+    };
     let bytes = session
         .source
         .slice_bytes(header.payload_range.clone())
-        .map_err(failed)?;
+        .ctx(AudioIssue::Data, |error| {
+            context().with_reason(error.diagnostic())
+        })?;
     let head = if session.format == InputFormat::Mp4 {
-        OpusHead::from(codec_opus::dops::OpusSpecificBox::decode_exact(bytes).map_err(failed)?)
+        codec_opus::dops::OpusSpecificBox::decode_exact(bytes).map(OpusHead::from)
     } else {
-        OpusHead::decode_exact(bytes).map_err(failed)?
-    };
+        OpusHead::decode_exact(bytes)
+    }
+    .ctx(AudioIssue::OpusHeader, |error| {
+        context().with_reason(error.diagnostic())
+    })?;
+    if header.is_corrupted {
+        return Err(AudioIssue::InvalidHeader(header.id.0));
+    }
     if !matches!(head.channel_mapping, OpusChannelMapping::Family0) {
-        return Err(DecodeError::UnsupportedTrack(
-            "Only mono and stereo Opus streams are supported".into(),
+        return Err(AudioIssue::Unsupported(
+            "Only mono and stereo Opus streams are supported",
         ));
     }
     Ok(Layout {
@@ -116,13 +130,25 @@ fn layout(session: &AnalysisSession, frame: &MediaFrame, packet: &Packet) -> Dec
     })
 }
 
-fn feed(decoder: &mut Decoder, packet: &Packet, channels: usize) -> DecodeResult<Vec<f32>> {
+fn feed(decoder: &mut Decoder, packet: &Packet, channels: usize) -> Result<Vec<f32>, AudioIssue> {
     let mut pcm = vec![0.; packet.samples * channels];
-    let samples = decoder
-        .decode_float(&packet.bytes, &mut pcm, false)
-        .map_err(failed)?;
+    let samples = decoder.decode_float(&packet.bytes, &mut pcm, false).ctx(
+        AudioIssue::OpusBackend,
+        |error| {
+            frame!(
+                "opus.decode",
+                samples = packet.samples,
+                channels,
+                rate_hz = OPUS_SAMPLE_RATE_HZ
+            )
+            .with_reason(AudioIssue::opus_reason(error))
+        },
+    )?;
     if samples != packet.samples {
-        return Err(failed("decoded duration does not match the packet"));
+        return Err(AudioIssue::Duration {
+            expected: packet.samples,
+            actual: samples,
+        });
     }
     Ok(pcm)
 }
@@ -132,20 +158,27 @@ fn start_stream(
     track: TrackId,
     index: usize,
     layout: Layout,
-) -> DecodeResult<Stream> {
+) -> Result<Stream, AudioIssue> {
     let channels = match layout.channels {
         1 => Channels::Mono,
         2 => Channels::Stereo,
-        _ => {
-            return Err(DecodeError::UnsupportedTrack(
-                "Invalid Opus channel count".into(),
-            ));
-        }
+        _ => return Err(AudioIssue::Unsupported("Invalid Opus channel count")),
     };
-    let mut decoder = Decoder::new(OPUS_SAMPLE_RATE_HZ, channels).map_err(failed)?;
+    let mut decoder =
+        Decoder::new(OPUS_SAMPLE_RATE_HZ, channels).ctx(AudioIssue::OpusBackend, |error| {
+            frame!(
+                "opus.open",
+                channels = layout.channels,
+                rate_hz = OPUS_SAMPLE_RATE_HZ
+            )
+            .with_reason(AudioIssue::opus_reason(error))
+        })?;
     decoder
         .set_gain(i32::from(layout.gain.raw()))
-        .map_err(failed)?;
+        .ctx(AudioIssue::OpusBackend, |error| {
+            frame!("opus.gain", gain_q8 = layout.gain.raw())
+                .with_reason(AudioIssue::opus_reason(error))
+        })?;
     let mut history = Vec::new();
     let mut samples = 0;
     for &id in session.track_frames(track).range(..index).rev() {
@@ -157,14 +190,19 @@ fn start_stream(
             break;
         }
         samples += previous.samples;
-        history.push(previous);
+        history.push((id, previous));
         if samples >= PREROLL_SAMPLES {
             break;
         }
     }
-    for previous in history.iter().rev() {
+    for (id, previous) in history.iter().rev() {
         if feed(&mut decoder, previous, layout.channels).is_err() {
-            decoder.reset_state().map_err(failed)?;
+            decoder
+                .reset_state()
+                .ctx(AudioIssue::OpusBackend, |error| {
+                    frame!("opus.reset", previous_id = id.0)
+                        .with_reason(AudioIssue::opus_reason(error))
+                })?;
         }
     }
     Ok(Stream {
@@ -188,12 +226,14 @@ impl AudioDecoder for OpusDecoder {
         if !matches!(session.format, InputFormat::Flv | InputFormat::Mp4)
             && session.origin != SessionOrigin::LiveTransport
         {
-            return Err(DecodeError::UnsupportedTrack(
-                "Opus requires MP4, Enhanced FLV or a demuxed live packet".into(),
-            ));
+            return Err(AudioIssue::Unsupported(
+                "Opus requires MP4, Enhanced FLV or a demuxed live packet",
+            )
+            .at(frame, "opus.input"));
         }
-        let target = packet(session, frame)?;
-        let layout = layout(session, frame, &target)?;
+        let target = packet(session, frame).map_err(|issue| issue.at(frame, "opus.packet"))?;
+        let layout =
+            layout(session, frame, &target).map_err(|issue| issue.at(frame, "opus.config"))?;
         let track = frame.track_id;
         let index = session
             .track_frames(track)
@@ -205,9 +245,11 @@ impl AudioDecoder for OpusDecoder {
                 && s.layout == layout
         }) {
             Some(stream) => stream,
-            None => start_stream(session, track, index, layout)?,
+            None => start_stream(session, track, index, layout)
+                .map_err(|issue| issue.at(frame, "opus.start"))?,
         };
-        let samples = feed(&mut stream.decoder, &target, layout.channels)?;
+        let samples = feed(&mut stream.decoder, &target, layout.channels)
+            .map_err(|issue| issue.at(frame, "opus.decode"))?;
         stream.next_index += 1;
         self.active = Some(stream);
         Ok(DecodedAudioChunk {
@@ -304,6 +346,101 @@ mod tests {
         assert!(decoder.decode_audio(&quieter, FrameId(3)).is_err());
         quieter.frames[0].payload_range = 0..1;
         assert!(decoder.decode_audio(&quieter, FrameId(4)).is_err());
+    }
+
+    #[test]
+    fn invalid_opus_packets_and_headers_retain_separate_context() {
+        use codec_opus::errors::OpusCodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let original = session(FLV);
+        let payload = original.frames[1].payload_range.clone();
+        let header = original.frames[0].payload_range.clone();
+        let mut decoder = OpusDecoder::default();
+        let mut bytes = FLV.to_vec();
+        // Code 1 needs an even number of bytes after the TOC.
+        bytes[payload.start] = 0xf9;
+        let source = session(bytes);
+        assert!(source.frames[1].is_corrupted);
+        let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+        assert!(matches!(error, DecodeError::DecoderFailed(_)));
+        assert!(matches!(
+            find_source::<OpusCodecError>(&error),
+            Some(OpusCodecError::OddCode1PayloadLength(n)) if *n == payload.len() - 1
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "opus.code1_length");
+        assert!(report.to_string().contains("stage=opus.packet"));
+        assert!(report.to_string().contains("frame_id=1"));
+
+        // Family 1 requires a channel mapping table after this 19-byte head.
+        let mut bytes = FLV.to_vec();
+        bytes[header.end - 1] = 1;
+        let source = session(bytes);
+        assert!(source.frames[0].is_corrupted);
+        let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+        assert!(find_source::<OpusCodecError>(&error).is_some());
+        assert!(find_source::<wire_codec::WireCodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.unexpected_eof");
+        assert!(report.to_string().contains("stage=opus.config"));
+        assert!(report.to_string().contains("header_id=0"));
+        assert!(report.to_string().contains("frame_id=1"));
+
+        let mut bytes = FLV.to_vec();
+        bytes[header.start..header.start + 8].copy_from_slice(b"PRIVATE!");
+        let source = session(bytes);
+        assert!(source.frames[0].is_corrupted);
+        let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+        assert!(matches!(
+            find_source::<OpusCodecError>(&error),
+            Some(OpusCodecError::InvalidMagicSignature { .. })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "opus.magic");
+        assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+        assert!(decoder.active.is_none());
+    }
+
+    #[test]
+    fn valid_opus_syntax_cannot_clear_independent_damage() {
+        use yams_diagnostics::DiagnosticReport;
+
+        let mut decoder = OpusDecoder::default();
+        for (index, expected) in [(0, "audio.invalid_header"), (1, "audio.damaged")] {
+            let mut source = session(FLV);
+            source.frames[index].is_corrupted = true;
+            let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+            assert_eq!(DiagnosticReport::capture(&error).code(), expected);
+            assert!(decoder.active.is_none());
+        }
+    }
+
+    #[test]
+    fn native_opus_failure_keeps_the_code_and_attempted_pcm_layout() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let source = session(FLV);
+        let mut decoder = Decoder::new(OPUS_SAMPLE_RATE_HZ, Channels::Stereo).unwrap();
+        let mut packet = packet(&source, &source.frames[1]).unwrap();
+        // Deliberately under-size the output buffer for this 20 ms packet.
+        packet.samples = 120;
+        let error = feed(&mut decoder, &packet, 2)
+            .unwrap_err()
+            .at(&source.frames[1], "opus.decode");
+        let backend = find_source::<::opus::Error>(&error).unwrap();
+        assert_eq!(backend.code(), ::opus::ErrorCode::BufferTooSmall);
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "opus.decoder");
+        assert!(report.to_string().contains("samples=120"));
+        assert!(report.to_string().contains("rate_hz=48000"));
+        assert!(report.to_string().contains("channels=2"));
+        assert!(
+            report
+                .to_string()
+                .contains(&format!("status={}", backend.code() as i32))
+        );
+        assert!(!format!("{error} {error:?} {report}").contains(backend.function()));
     }
 
     #[test]

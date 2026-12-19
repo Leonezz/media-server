@@ -242,6 +242,34 @@ fn guards_are_isolated_and_drop_settles_once() {
 
 #[cfg(feature = "enabled")]
 #[test]
+fn transport_filter_preserves_application_events_and_higher_levels() {
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt};
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(logs.writer())
+        .finish()
+        .with(filter_fn(crate::allow_transport_log));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug!(target: "quinn_proto", "PRIVATE_ROOT");
+        tracing::trace!(target: "quinn_proto::connection", "PRIVATE_FRAME");
+        tracing::debug!(target: "quinn_proto::endpoint", "PRIVATE_REASON");
+        tracing::info!(target: "quinn_proto::connection", "state change");
+        tracing::warn!(target: "quinn_proto", "transport warning");
+        tracing::trace!(target: "quinn_proto_metrics", "application count");
+    });
+    let output = logs.contents();
+    assert!(!output.contains("PRIVATE_"), "{output}");
+    for expected in ["state change", "transport warning", "application count"] {
+        assert!(output.contains(expected), "{output}");
+    }
+}
+
+#[cfg(feature = "enabled")]
+#[test]
 fn immutable_summaries_and_separate_hubs() {
     let mut cfg = ObservabilityConfig::default();
     cfg.events.coalesce_window_ms = 50;

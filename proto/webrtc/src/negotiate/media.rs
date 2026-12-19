@@ -36,16 +36,20 @@ use super::{
     codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
 };
 
-pub(super) fn is_inactive(sdp: &Sdp, media: &SDPMediaDescription) -> bool {
-    let direction = media
+pub(super) fn direction(sdp: &Sdp, media: &SDPMediaDescription) -> MediaDirection {
+    media
         .attributes
         .iter()
         .chain(&sdp.attributes)
         .find_map(|attr| match attr {
-            SDPAttribute::MediaDirection(direction) => Some(direction),
+            SDPAttribute::MediaDirection(direction) => Some(*direction),
             _ => None,
-        });
-    matches!(direction, Some(MediaDirection::Inactive))
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn is_inactive(sdp: &Sdp, media: &SDPMediaDescription) -> bool {
+    matches!(direction(sdp, media), MediaDirection::Inactive)
 }
 
 pub(super) struct LocalDescription<'a> {

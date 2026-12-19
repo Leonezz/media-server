@@ -3,7 +3,7 @@ use std::io;
 use thiserror::Error;
 
 use turn_formats::errors::TurnMessageError;
-use yams_diagnostics::{Diagnostic, Reason, find_source, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 /// Operation names are public. Transaction tags also contain private peer data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,10 +30,10 @@ impl TurnOperation {
 #[with_context]
 #[derive(Debug, Error)]
 pub enum TurnClientError {
-    #[context(from = io::Error)]
+    #[context(from = io::Error, diagnostic)]
     #[error("TURN transport I/O failed")]
     Io,
-    #[context(from = TurnMessageError)]
+    #[context(from = TurnMessageError, diagnostic)]
     #[error("TURN encoding failed")]
     Encoding,
     #[context]
@@ -58,8 +58,7 @@ pub enum TurnClientError {
 impl Diagnostic for TurnClientError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Io(_) => return find_source::<io::Error>(self)?.diagnostic(),
-            Self::Encoding(_) => return find_source::<TurnMessageError>(self)?.diagnostic(),
+            Self::Io(e) | Self::Encoding(e) => return e.diagnostic(),
             Self::Attribute(_) => reason!("turn.invalid_attribute"),
             Self::MissingAttribute {
                 operation,

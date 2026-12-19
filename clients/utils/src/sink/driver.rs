@@ -193,7 +193,12 @@ impl<S: FrameSink> DeliveryDriver<S> {
                 // A decoder restart requests one keyframe. Deltas received
                 // while waiting must not each generate fresh RTCP feedback.
                 let waiting = q.waiting_for_keyframe();
-                q.offer(item, now)?;
+                if let Err(error) = q.offer(item, now) {
+                    // Expiry is terminal whichever of offer and progress sees
+                    // it first. A rejected batch still allows a prefix drain.
+                    self.terminated = error == DeliveryError::RecoveryTimeout;
+                    return Err(error.into());
+                }
                 self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
             }
             Queue::Ordered { items, bytes } => {
@@ -379,8 +384,10 @@ mod tests {
             },
         }
     }
-    #[test]
-    fn only_a_secondary_failure_is_logged_and_never_its_payload() {
+    fn capture_delivery_logs() -> (
+        yams_diagnostics::testing::LogBuffer,
+        tracing::subscriber::DefaultGuard,
+    ) {
         let logs = yams_diagnostics::testing::LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -388,7 +395,12 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[test]
+    fn only_a_secondary_failure_is_logged_and_never_its_payload() {
+        let (logs, _guard) = capture_delivery_logs();
         let first = || Err::<(), _>(ClientUtilsError::DeliveryTimeout);
         let io_error = || {
             Err::<(), _>(ClientUtilsError::Io(std::io::Error::new(
@@ -438,7 +450,67 @@ mod tests {
             driver.progress().await,
             Err(ClientUtilsError::Delivery(DeliveryError::RecoveryTimeout))
         ));
+        assert!(driver.is_terminated());
+        driver.drain(false).await.unwrap();
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_offer_timeout_is_terminal_and_not_reported_again_on_drain() {
+        let (sink, _rx) = crate::sink::frame_channel(1);
+        let recovery_timeout = Duration::from_millis(20);
+        let policy = DeliveryPolicy::Live {
+            limits: QueueLimits::new(2, 4096, Duration::from_secs(3)).unwrap(),
+            recovery_timeout,
+        };
+        let mut driver = DeliveryDriver::new(sink, policy, true).unwrap();
+        driver.set_video_track(true);
+        driver.offer(frame(1)).unwrap();
+        assert!(!driver.is_idle());
+        tokio::time::advance(recovery_timeout).await;
+
+        // The next packet wins the race with the driver's deadline poll.
+        let (logs, _guard) = capture_delivery_logs();
+        let primary = driver.offer(frame(2));
+        assert!(driver.is_terminated());
+        let drained = driver.drain(false).await;
+        assert!(drained.is_ok(), "{drained:?}");
+        assert!(matches!(
+            settle_delivery("test.recovery", primary, drained),
+            Err(ClientUtilsError::Delivery(DeliveryError::RecoveryTimeout))
+        ));
+        let output = logs.contents();
+        assert!(output.is_empty(), "{output}");
+        assert_eq!(driver.submitted(), 0);
+        assert!(!driver.can_accept(&frame(3)));
+        assert!(matches!(
+            driver.offer(frame(3)),
+            Err(ClientUtilsError::SinkClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn ordered_overload_still_drains_the_accepted_prefix_once() {
+        use futures::StreamExt;
+
+        let (sink, mut rx) = crate::sink::frame_channel(2);
+        let policy = DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(1, 4096, Duration::from_secs(2)).unwrap(),
+            stall_timeout: Duration::from_secs(2),
+        };
+        let mut driver = DeliveryDriver::new(sink, policy, false).unwrap();
+        driver.offer(frame(1)).unwrap();
+        assert!(matches!(
+            driver.offer(frame(2)),
+            Err(ClientUtilsError::Delivery(DeliveryError::Overloaded))
+        ));
+        assert!(!driver.is_terminated());
+        driver.drain(true).await.unwrap();
+        assert_eq!(driver.submitted(), 1);
+        drop(driver);
+        assert_eq!(rx.next().await.unwrap().frame_seq, 1);
+        assert!(rx.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn repeated_progress_cancellation_never_resubmits_an_accepted_frame() {
         let (start, mut started) = oneshot::channel();

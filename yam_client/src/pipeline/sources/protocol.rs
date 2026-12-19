@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    http::{DefaultHttpBackend, redact_url_for_debug},
+    http::{DefaultHttpBackend, redact_url, redact_url_for_debug},
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
 };
 use dash_client::client::{DashClient, DashClientConfig};
@@ -37,7 +37,7 @@ use crate::{
     target::{
         ProtocolKind, build_http_config, build_moq_cert_verification, build_tls_config,
         discover_moq_hashes, map_ice_policy, map_moq_underlay, map_rtsp_transport, map_whep_mode,
-        parse_headers, parse_ice_servers, redact_url_str,
+        parse_headers, parse_ice_servers,
     },
 };
 
@@ -124,7 +124,7 @@ pub fn spawn_protocol_pull_source(
                     .await?;
                 Ok(SourceReport {
                     kind: "httpflv".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -160,7 +160,7 @@ pub fn spawn_protocol_pull_source(
                     .await?;
                 Ok(SourceReport {
                     kind: "httpfmp4".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -201,7 +201,7 @@ pub fn spawn_protocol_pull_source(
                 .await?;
                 Ok(SourceReport {
                     kind: "hls".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -244,7 +244,7 @@ pub fn spawn_protocol_pull_source(
                 .await?;
                 Ok(SourceReport {
                     kind: "dash".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -279,7 +279,7 @@ pub fn spawn_protocol_pull_source(
                     .await?;
                 Ok(SourceReport {
                     kind: "rtmp".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -322,13 +322,13 @@ pub fn spawn_protocol_pull_source(
                 .await?;
                 Ok(SourceReport {
                     kind: "rtsp".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "peer_addr": report.peer_addr.to_string(),
-                        "session_id": report.session_id,
+                        "session_established": report.session_established,
                         "rtp_packets_received": report.rtp_packets_received,
                         "udp_fell_back_to_tcp": report.udp_fell_back_to_tcp,
                     })),
@@ -363,7 +363,7 @@ pub fn spawn_protocol_pull_source(
                 .await?;
                 Ok(SourceReport {
                     kind: "whep".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -426,7 +426,7 @@ pub fn spawn_protocol_pull_source(
                     let frames_len = deliver_fetch(batch, &frame_tx, &cancel).await?;
                     return Ok(SourceReport {
                         kind: "moq-fetch".into(),
-                        target: Some(redact_url_str(&cfg.url)),
+                        target: Some(redact_url(&cfg.url)),
                         frames_emitted: frames_len,
                         bytes_received: 0,
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -453,7 +453,7 @@ pub fn spawn_protocol_pull_source(
                         ProtocolKind::MoqWebTransport => "moq-wt".into(),
                         _ => "moq-quic".into(),
                     },
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,

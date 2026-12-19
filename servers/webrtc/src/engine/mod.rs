@@ -47,7 +47,6 @@ const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 pub use webrtc_proto::peer::Transmit as PeerTransmit;
 
 /// High-level protocol & media events emitted by [`WebRtcPeerEngine`].
-#[derive(Debug)]
 pub enum WebRtcPeerEvent {
     /// Depacketized `MediaFrame` (or initial Opus/in-band sequence config) ready for `StreamCenter`.
     IngressMediaFrame(MediaFrame),
@@ -61,6 +60,19 @@ pub enum WebRtcPeerEvent {
     UfragRetired(String),
     /// Peer session terminated internally (ICE timeout, consent expiry, DTLS `close_notify` or mismatch).
     Closed(&'static str),
+}
+
+impl std::fmt::Debug for WebRtcPeerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::IngressMediaFrame(_) => "IngressMediaFrame(..)",
+            Self::RequestKeyFrame => "RequestKeyFrame",
+            Self::PeerAddrBound(_) => "PeerAddrBound(..)",
+            Self::UfragRotated(_) => "UfragRotated(..)",
+            Self::UfragRetired(_) => "UfragRetired(..)",
+            Self::Closed(_) => "Closed(..)",
+        })
+    }
 }
 
 /// Pure Sans-I/O WebRTC WHIP / WHEP peer engine.

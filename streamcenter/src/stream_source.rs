@@ -35,6 +35,20 @@ use timeline::Timeline;
 
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
 
+/// Recoverable rejection of one frame. Other layers continue independently.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FrameDrop {
+    #[error("waiting for the first decodable keyframe")]
+    BeforeKeyframe,
+    #[error("invalid video layer identifier ({bytes} bytes)")]
+    InvalidLayer {
+        bytes: usize,
+        source: stream_types::InvalidStreamValue,
+    },
+    #[error("video layer limit reached ({limit})")]
+    LayerLimit { limit: usize },
+}
+
 #[derive(Debug, Hash, Clone, PartialEq, Eq)]
 pub enum PublishProtocol {
     RTMP,
@@ -272,9 +286,12 @@ impl StreamSource {
             self.obs.on_synthesized_metadata(metadata);
         }
         self.timeline.fit_cache(&mut self.cache);
-        let Some(update) = update else {
-            self.obs.on_non_keyframe_dropped();
-            return Ok(());
+        let update = match update {
+            Ok(update) => update,
+            Err(reason) => {
+                self.obs.on_frame_dropped(reason, self.sequence);
+                return Ok(());
+            }
         };
         if frame.is_video_key_frame() {
             self.feedback.received(frame.video_layer());

@@ -3,12 +3,12 @@ use std::net::SocketAddr;
 use stun_formats::{attributes::rfc8489::ErrorCode, builder::Signing, message::Message};
 use thiserror::Error;
 use turn_formats::error_codes;
-use yams_diagnostics::{Diagnostic, Reason, find_source, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
 pub enum TurnSessionError {
-    #[context(from = std::io::Error)]
+    #[context(from = std::io::Error, diagnostic)]
     #[error("TURN transport I/O failed")]
     Io,
     #[context]
@@ -38,6 +38,8 @@ pub enum TurnSessionError {
     UnsupportedAddressFamily(iana_formats::address_family::AddressFamily),
     #[error("peer address family not match: {0}")]
     PeerAddressFamilyNotMatch(iana_formats::address_family::AddressFamily),
+    #[error("TURN authentication failed")]
+    Authentication(#[from] stun_server::errors::StunAuthFailure),
     #[error("stun session error: {0}")]
     StunSessionError(#[from] stun_server::errors::STUNSessionError),
     #[error("stun format error: {0}")]
@@ -69,15 +71,14 @@ pub type TurnSessionResult<T> = Result<T, TurnSessionError>;
 impl Diagnostic for TurnSessionError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Io(_) | Self::BindRelay(_) => {
-                return find_source::<std::io::Error>(self)?.diagnostic();
-            }
+            Self::Io(e) | Self::BindRelay(e) => return e.diagnostic(),
             Self::Read(_) => reason!("turn.read"),
             Self::Timeout(_) => reason!("turn.timeout"),
             Self::Framing(_) => reason!("turn.framing"),
             Self::CommandClosed(_) => reason!("turn.command_closed"),
             Self::ReplyLost(_) => reason!("turn.reply_lost"),
             Self::Worker(_) => reason!("turn.worker"),
+            Self::Authentication(error) => return error.diagnostic(),
             Self::StunSessionError(error) => return error.diagnostic(),
             Self::StunFormatError(error) => return error.diagnostic(),
             Self::TurnFormatError(error) => return error.diagnostic(),
@@ -118,6 +119,7 @@ impl TurnSessionError {
             | Self::Worker(_)
             | Self::ExpectRequest
             | Self::ExpectIndication
+            | Self::Authentication(_)
             | Self::StunSessionError(_) => return Err(self),
             Self::StunFormatError(_) | Self::TurnFormatError(_) | Self::InvalidAllocate => {
                 ErrorCode::new(stun_formats::error_codes::ERROR_CODE_BAD_REQUEST)

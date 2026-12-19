@@ -49,19 +49,19 @@ impl AvcParameters {
                 prefix.push(
                     sps.parameter_set
                         .try_to_nalu()
-                        .at(CodecCommonError::EncodeH264ParameterSet)?,
+                        .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
                 );
             }
             for pps in &record.picture_parameter_sets {
                 prefix.push(
                     pps.parameter_set
                         .try_to_nalu()
-                        .at(CodecCommonError::EncodeH264ParameterSet)?,
+                        .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
                 );
             }
             let signature = record
                 .encode_to_vec()
-                .at(CodecCommonError::EncodeH264ParameterSet)?;
+                .diagnose(CodecCommonError::EncodeH264ParameterSet)?;
             let config = VideoConfig::from(record);
             config.validate_parameter_sets()?;
             self.active = Some(Arc::new(AvcSnapshot {

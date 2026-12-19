@@ -368,7 +368,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 EndpointInfo::new(Some(self.obs.session_id().to_owned()), Some(self.peer_addr));
             let publication = self.center.publish(publish).await?;
             if publisher.grant().is_expired() {
-                publication.close().await?;
+                self.release
+                    .close(publication.lifetime(), publication.close())
+                    .await?;
                 return Err(AuthError::forbidden("expired grant").into());
             }
             self.obs.on_stream_bound(id);
@@ -459,7 +461,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             }
         };
         if grant.is_expired() || description.grant().is_expired() {
-            subscription.close().await?;
+            self.release
+                .close(subscription.lifetime(), subscription.close())
+                .await?;
             return Err(AuthError::forbidden("expired grant").into());
         }
         self.expires_at = grant.expires_at;

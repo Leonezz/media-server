@@ -81,7 +81,7 @@ fn render_channels(
             return panel
                 .child(toolbar)
                 .child(div().text_color(colors::warning()).child("PCM 不可用"))
-                .child(reason.to_owned())
+                .child(reason.to_string())
                 .into_any_element();
         }
         Some(Ok(analysis)) => analysis,

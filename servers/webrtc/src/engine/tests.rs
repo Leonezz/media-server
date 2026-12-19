@@ -35,6 +35,18 @@ use crate::{
     transport::TransportId,
 };
 
+#[test]
+fn peer_event_debug_omits_rotated_and_retired_ice_credentials() {
+    for event in [
+        WebRtcPeerEvent::UfragRotated("PRIVATE_NEXT".into()),
+        WebRtcPeerEvent::UfragRetired("PRIVATE_PREVIOUS".into()),
+    ] {
+        let text = format!("{event:?} {event:#?}");
+        assert!(text.contains("Ufrag"));
+        assert!(!text.contains("PRIVATE_"));
+    }
+}
+
 fn make_stun_binding_request(local_ufrag: &str, remote_ufrag: &str, local_pwd: &str) -> Vec<u8> {
     StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!("{local_ufrag}:{remote_ufrag}")))

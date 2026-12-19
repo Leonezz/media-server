@@ -376,6 +376,51 @@ mod tests {
     }
 
     #[test]
+    fn describe_checks_aac_channels_against_program_elements_and_indexed_layouts() {
+        use codec_common::errors::CodecCommonError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let base = Url::parse("rtsp://host/live?token=PRIVATE_TOKEN").unwrap();
+        let parse = |channels: &str, config: &str| {
+            let sdp = format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+                 m=audio 0 RTP/AVP 98\r\na=rtpmap:98 mpeg4-generic/48000{channels}\r\n\
+                 a=fmtp:98 streamtype=5;profile-level-id=1;mode=AAC-hbr;config={config};sizeLength=13;indexLength=3;indexDeltaLength=3\r\n\
+                 a=control:track1\r\n"
+            );
+            parse_describe_presentation(&sdp, &base)
+        };
+        let mono = "118004C400000000";
+        for (channels, config) in [("/1", mono), ("", mono), ("/8", "11B8")] {
+            let presentation = parse(channels, config).unwrap();
+            assert_eq!(presentation.tracks[0].rtpmap.payload_type, 98);
+        }
+        let conflict = parse("/2", mono).unwrap_err();
+        let report = DiagnosticReport::capture(&conflict);
+        assert_eq!(report.code(), "rtp.mapping");
+        assert!(report.to_string().contains("field=channels"));
+
+        let unknown = parse("/2", "118004C000000000").unwrap_err();
+        assert!(matches!(
+            find_source::<CodecCommonError>(&unknown),
+            Some(CodecCommonError::UnknownAacChannels { configuration: 0 })
+        ));
+        let report = DiagnosticReport::capture(&unknown);
+        assert_eq!(report.code(), "aac.channel_configuration");
+        let output = format!("{unknown:?} {report}");
+        for fact in [
+            "rtsp.select_track",
+            "rtp.validate_payload",
+            "pt=98",
+            "configuration=0",
+        ] {
+            assert!(output.contains(fact), "{output}");
+        }
+        assert!(!output.contains("PRIVATE_TOKEN"));
+        assert!(!output.contains("118004C0"));
+    }
+
+    #[test]
     fn announce_and_describe_sdp_roundtrip_resolves_per_track_setup_urls() {
         let base_url: Url = "rtsp://127.0.0.1:8554/live/multi".parse().unwrap();
         let tracks = RtspPublishTracks::new(

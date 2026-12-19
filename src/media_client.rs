@@ -1,7 +1,9 @@
 use std::{io, process};
 
 use clap::Parser;
-use tracing_subscriber::{EnvFilter, fmt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    EnvFilter, filter::filter_fn, fmt, layer::SubscriberExt, util::SubscriberInitExt,
+};
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
 use logger::LoggerError;
@@ -16,6 +18,7 @@ fn setup_logger(level: &str) -> Result<(), LoggerError> {
         // Avoid tracing's eprintln! fallback on a closed stderr pipe.
         .log_internal_errors(false)
         .finish()
+        .with(filter_fn(observability::allow_transport_log))
         .try_init()?;
     Ok(())
 }

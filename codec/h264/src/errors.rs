@@ -1,8 +1,8 @@
-use std::io;
+use std::{io, num::TryFromIntError};
 
 use thiserror::Error;
 use wire_codec::WireCodecError;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, SourceLocation, reason};
 
 #[derive(Debug, Error)]
 pub enum H264CodecError {
@@ -20,6 +20,22 @@ pub enum H264CodecError {
     ParameterEscape { offset: usize },
     #[error("PPS requires unavailable SPS {id}")]
     MissingSps { id: u8 },
+    #[error("AVC {field} value {actual} outside {min}..={max}", min = u8::MIN, max = u8::MAX)]
+    UnsignedByteRange {
+        field: &'static str,
+        actual: u64,
+        origin: SourceLocation,
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("AVC {field} value {actual} outside {min}..={max}", min = i8::MIN, max = i8::MAX)]
+    SignedByteRange {
+        field: &'static str,
+        actual: i64,
+        origin: SourceLocation,
+        #[source]
+        source: TryFromIntError,
+    },
     #[error("invalid Exp-Golomb code: {0}")]
     InvalidExpGolombCode(String),
     #[error("syntax error: {0}")]
@@ -44,6 +60,32 @@ impl Diagnostic for H264CodecError {
             Self::ParameterEscape { offset } => reason!("h264.parameter_escape", offset),
             Self::MissingSps { id } => reason!("h264.missing_sps", id),
             Self::UnknownNaluType(kind) => reason!("h264.nalu_type", kind),
+            Self::UnsignedByteRange {
+                field,
+                actual,
+                origin,
+                ..
+            } => reason!(
+                "h264.ue_u8_range",
+                field,
+                actual,
+                min = u8::MIN,
+                max = u8::MAX
+            )
+            .with_origin(origin),
+            Self::SignedByteRange {
+                field,
+                actual,
+                origin,
+                ..
+            } => reason!(
+                "h264.se_i8_range",
+                field,
+                actual,
+                min = i8::MIN,
+                max = i8::MAX
+            )
+            .with_origin(origin),
             Self::InvalidExpGolombCode(_) => reason!("h264.exp_golomb"),
             Self::SyntaxError(_) => reason!("h264.syntax"),
             Self::UnknownVideoFormat(format) => reason!("h264.video_format", format),

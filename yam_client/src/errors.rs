@@ -114,7 +114,7 @@ pub enum ClientError {
     TurnConfig(#[from] TurnConfigError),
     #[error("TURN echo lost packets: queued={queued}, received={received}")]
     TurnLoss { queued: usize, received: usize },
-    #[context(from = turn_client::errors::TurnClientError)]
+    #[context(from = turn_client::errors::TurnClientError, diagnostic)]
     #[error("TURN transaction failed")]
     Turn,
     #[context]
@@ -127,11 +127,22 @@ pub enum ClientError {
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
 
-    #[error("flv format error: {0}")]
-    FlvFormat(#[from] flv_formats::errors::FLVError),
+    #[context(from = flv_formats::errors::FLVError, diagnostic)]
+    #[error("FLV format operation failed")]
+    FlvFormat,
 
-    #[error("flv adapter error: {0}")]
-    FlvAdapter(#[from] flv_adapter::errors::FlvAdapterError),
+    #[context(from = flv_adapter::errors::FlvAdapterError, diagnostic)]
+    #[error("FLV media conversion failed")]
+    FlvAdapter,
+    #[error(
+        "FLV metadata and configuration need {required_bytes} bytes before media, limit {limit_bytes}"
+    )]
+    FlvPreMediaLimit {
+        required_bytes: usize,
+        limit_bytes: usize,
+    },
+    #[error("no compatible FLV media frames")]
+    NoFlvMedia { filtered: u64 },
 
     #[context]
     #[error("local MP4 input failed")]
@@ -317,9 +328,7 @@ impl ClientError {
             Self::TurnLoss { queued, received } => {
                 reason!("turn.echo_loss", queued = *queued, received = *received)
             }
-            Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
-                .and_then(Diagnostic::diagnostic)
-                .unwrap_or_else(|| reason!("client.turn")),
+            Self::Turn(e) => e.diagnostic_or("client.turn"),
             Self::TurnEcho(_) => reason!("turn.echo"),
             Self::TurnDeadline(_) => reason!("turn.deadline"),
             Self::TurnAddress(_) => reason!("turn.invalid_server_address"),
@@ -330,7 +339,20 @@ impl ClientError {
             | Self::CodecCommon(_)
             | Self::VideoEncoder(_)
             | Self::AudioEncoder(_) => reason!("client.codec"),
-            Self::FlvInput(_) | Self::FlvAdapter(_) | Self::FlvFormat(_) => reason!("client.flv"),
+            Self::FlvInput(error) | Self::FlvAdapter(error) | Self::FlvFormat(error) => {
+                error.diagnostic_or("client.flv")
+            }
+            Self::FlvPreMediaLimit {
+                required_bytes,
+                limit_bytes,
+            } => reason!(
+                "recording.flv_pre_media_limit",
+                required_bytes = *required_bytes,
+                limit_bytes = *limit_bytes
+            ),
+            Self::NoFlvMedia { filtered } => {
+                reason!("recording.flv_no_media", filtered = *filtered)
+            }
             Self::Mp4Input(_) => reason!("mp4.input"),
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),

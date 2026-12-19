@@ -52,6 +52,31 @@ impl From<&'static str> for HttpProtocolError {
     }
 }
 
+/// Shared HTTP and RTSP challenge syntax. Peer-provided values do not
+/// belong in the error, even when an algorithm is not supported.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum AuthChallengeError {
+    #[error("unsupported WWW-Authenticate scheme")]
+    UnsupportedScheme,
+    #[error("unsupported Digest algorithm")]
+    UnsupportedAlgorithm,
+    #[error("Digest challenge missing realm")]
+    MissingRealm,
+    #[error("Digest challenge missing nonce")]
+    MissingNonce,
+}
+
+impl Diagnostic for AuthChallengeError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::UnsupportedScheme => reason!("auth.unsupported_scheme"),
+            Self::UnsupportedAlgorithm => reason!("auth.digest_algorithm"),
+            Self::MissingRealm => reason!("auth.digest_missing_realm"),
+            Self::MissingNonce => reason!("auth.digest_missing_nonce"),
+        })
+    }
+}
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum ClientUtilsError {
@@ -76,8 +101,9 @@ pub enum ClientUtilsError {
     HttpStatus { status: u16, reason: String },
     #[error("http redirect limit ({0}) exceeded")]
     RedirectLimitExceeded(usize),
-    #[error("auth challenge error: {0}")]
-    AuthChallenge(String),
+    #[context]
+    #[error("HTTP authentication challenge failed")]
+    AuthChallenge,
     #[cfg(feature = "media-sink")]
     #[error("media delivery failed: {0}")]
     Delivery(#[from] media_core::delivery::DeliveryError),
@@ -143,7 +169,7 @@ impl ClientUtilsError {
             },
             Self::HttpStatus { status, .. } => reason!("http.status", status = *status),
             Self::RedirectLimitExceeded(limit) => reason!("http.redirect_limit", limit = *limit),
-            Self::AuthChallenge(_) => reason!("http.auth_challenge"),
+            Self::AuthChallenge(e) => e.diagnostic_or("http.auth_challenge"),
             #[cfg(feature = "media-sink")]
             Self::Delivery(error) => {
                 use media_core::delivery::DeliveryError;

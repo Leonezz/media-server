@@ -136,8 +136,16 @@ fn validate_header(key: &RtspHeader, value: &str) -> RtspMessageResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct RtspHeaders(Vec<(RtspHeader, String)>);
+
+impl fmt::Debug for RtspHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtspHeaders")
+            .field("count", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
 
 impl RtspHeaders {
     pub(crate) fn new(items: Vec<(RtspHeader, String)>) -> Self {

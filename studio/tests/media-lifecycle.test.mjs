@@ -5,8 +5,10 @@ import { useStudioStore } from '../src/core/store.ts';
 import { publishFromBrowser, useBrowserPublishStore } from '../src/components/drawer/browser-publish-store.ts';
 import { uploadCmaf } from '../src/core/media/cmaf-publish.ts';
 import { buildMediaCommand, httpPlaybackCommands, shellQuote, cmafLiveCommand } from '../src/core/media/commands.ts';
-import { nextPlayableTime } from '../src/core/media/fmp4-client.ts';
+import { nextPlayableTime, startFmp4 } from '../src/core/media/fmp4-client.ts';
 import { readLiveBody } from '../src/core/media/live-body.ts';
+import { MediaFailure } from '../src/core/media/media-error.ts';
+import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 import { checkAssetUrl, mediaUrl, compareRequest, currentStreamRoute, streamHref } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 
@@ -46,7 +48,7 @@ test('manifest children are confined to the requested stream and origin', () => 
   for (const url of ['//foreign.example/a', 'http://media.example/a', '../Other/index.m3u8',
     'https://USER@media.example/p/hls/v1/Live/Cam/x', 'data:text/plain,test', '#secret',
     'index.m3u8?token=secret', 'instances/a%2fb/init.mp4', 's.m4s?tracks=auto&Authorization=private']) {
-    assert.throws(() => checkAssetUrl(manifest, url), /超出/);
+    assert.throws(() => checkAssetUrl(manifest, url), { code: 'assetScope' });
   }
 });
 
@@ -57,6 +59,52 @@ test('a long replay begins at the first playable timestamp and only skips real g
   assert.equal(nextPlayableTime(ranges, 29), 31);
   assert.equal(nextPlayableTime(ranges, 32), 32);
   assert.equal(nextPlayableTime(ranges, 51), 51);
+});
+
+test('the asynchronous fMP4 pump preserves a browser error without displaying its text', async t => {
+  const previous = globalThis.MediaSource;
+  globalThis.MediaSource = class extends EventTarget {};
+  t.after(() => {
+    if (previous === undefined) delete globalThis.MediaSource;
+    else globalThis.MediaSource = previous;
+  });
+  t.mock.method(URL, 'createObjectURL', () => 'blob:PRIVATE');
+  const cause = new Error('rtsp://PRIVATE@media.example');
+  const result = Promise.withResolvers();
+  const handle = startFmp4(target.httpBaseUrl, {
+    video: { set src(_) { throw cause; } },
+    signal: new AbortController().signal, onError: result.resolve,
+  });
+  t.after(handle.stop);
+  const error = await result.promise;
+  assert.equal(error.cause, cause);
+  assert.equal(MediaFailure.text(error), messages.mp4Playback);
+});
+
+test('MP4 initialization keeps distinct parser failures behind the same reviewed hint', async t => {
+  const previous = globalThis.MediaSource;
+  globalThis.MediaSource = class extends EventTarget {};
+  t.after(() => {
+    if (previous === undefined) delete globalThis.MediaSource;
+    else globalThis.MediaSource = previous;
+  });
+  let source;
+  t.mock.method(URL, 'createObjectURL', value => { source = value; return 'blob:media'; });
+  const headers = [0, 0x82];
+  t.mock.method(globalThis, 'fetch', async () =>
+    new Response(Uint8Array.of(0, 0, 0, 12, 0x61, 0x76, 0x31, 0x43, headers.shift(), 0, 0, 0)));
+  for (const expected of [/marker/, /version 2/]) {
+    const result = Promise.withResolvers();
+    const handle = startFmp4(target.httpBaseUrl, {
+      video: { set src(_) { source.dispatchEvent(new Event('sourceopen')); } },
+      signal: new AbortController().signal, onError: result.resolve,
+    });
+    t.after(handle.stop);
+    const error = await result.promise;
+    assert.equal(MediaFailure.text(error), messages.mp4Init);
+    assert.equal(error.cause.module, 'BoxParser');
+    assert.match(error.cause.message, expected);
+  }
 });
 
 test('a live reader binds its own response ID and cancels on decoder failure, without attaching credentials', async (t) => {
@@ -87,11 +135,17 @@ test('CMAF submits the Blob once and requires the endpoint acknowledgement', asy
     assert.equal(init.redirect, 'error');
     assert.equal(init.credentials, 'omit');
     assert.deepEqual(init.headers, { 'Content-Type': 'video/mp4' });
-    return new Response('do not display', { status: calls === 1 ? 200 : 409 });
+    return new Response('PRIVATE response', { status: calls === 1 ? 200 : 409, statusText: 'PRIVATE' });
   });
   const stop = new AbortController();
   await uploadCmaf(target, file, 'POST', stop.signal);
-  await assert.rejects(uploadCmaf(target, file, 'PUT', stop.signal), /HTTP 409/);
+  await assert.rejects(uploadCmaf(target, file, 'PUT', stop.signal), error => {
+    assert.match(MediaFailure.text(error, 'upload'), /HTTP 409/);
+    assert.doesNotMatch(MediaFailure.text(error, 'upload'), /PRIVATE/);
+    return error.code === 'uploadUnconfirmed';
+  });
+  await assert.rejects(uploadCmaf(target, new Blob(), 'POST', stop.signal),
+    error => MediaFailure.text(error, 'upload') === messages.emptyUpload);
   stop.abort();
   await assert.rejects(uploadCmaf(target, file, 'PUT', stop.signal), { name: 'AbortError' });
   assert.equal(calls, 2);

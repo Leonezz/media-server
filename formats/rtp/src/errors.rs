@@ -54,6 +54,16 @@ pub enum RtpError {
     WrongPacketizer { expected: &'static str },
     #[error("interleaved NAL unit has no decoding order number")]
     MissingDecodeOrderNumber,
+    #[error("missing associated payload type in RTX parameters")]
+    RtxMissingApt {
+        origin: yams_diagnostics::SourceLocation,
+    },
+    #[error("invalid RTX parameter {parameter}: {source}")]
+    RtxFmtp {
+        parameter: u32,
+        #[source]
+        source: wire_codec::TextFieldError,
+    },
     #[error("unknown rtcp payload type: {0}")]
     UnknownRtcpPayloadType(u8),
     #[error("wrong payload type: {0}")]
@@ -216,6 +226,13 @@ impl Diagnostic for RtpError {
             Self::MissingTimestamp { codec } => reason!("rtp.missing_timestamp", codec),
             Self::WrongPacketizer { expected } => reason!("rtp.wrong_packetizer", expected),
             Self::MissingDecodeOrderNumber => reason!("rtp.missing_don"),
+            Self::RtxMissingApt { origin } => reason!("rtx.missing_apt").with_origin(origin),
+            Self::RtxFmtp {
+                parameter,
+                ref source,
+            } => source
+                .diagnostic_or("rtx.invalid_parameter")
+                .field("parameter", parameter),
             Self::UnknownRtcpPayloadType(pt) => reason!("rtcp.unknown_type", pt),
             Self::WrongPayloadType(_) => reason!("rtp.wrong_type"),
             Self::UnknownSdesType(kind) => reason!("rtcp.unknown_sdes", kind),

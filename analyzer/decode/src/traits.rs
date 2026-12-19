@@ -1,7 +1,7 @@
 use analyzer_core::{AnalysisSession, FrameId};
 
 use crate::{
-    errors::DecodeResult,
+    errors::{DecodeResult, VideoError},
     frame::{DecodedAudioChunk, DecodedVideoFrame},
 };
 
@@ -11,10 +11,10 @@ pub enum DecodeState {
     Ready(DecodedVideoFrame),
     CorruptedBestEffort {
         frame: DecodedVideoFrame,
-        reason: String,
+        reason: VideoError,
     },
     Undecodable {
-        missing_prereq: String,
+        missing_prereq: VideoError,
         nearest_keyframe: Option<FrameId>,
     },
 }

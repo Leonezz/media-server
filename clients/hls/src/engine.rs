@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     time::Duration,
 };
 
@@ -48,14 +49,23 @@ pub enum HlsTrackRole {
 
 /// The same URI and range can carry a different initialization segment
 /// after a discontinuity, even if its tag has left the live window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HlsInit {
     pub url: Url,
     pub byte_range: Option<ByteRange>,
     pub discontinuity_sequence: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for HlsInit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HlsInit")
+            .field("byte_range", &self.byte_range)
+            .field("discontinuity_sequence", &self.discontinuity_sequence)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum HlsAction {
     FetchInit {
         role: HlsTrackRole,
@@ -95,6 +105,64 @@ pub enum HlsAction {
         part: u32,
     },
     Finished,
+}
+
+// Child URLs can inherit a signed query or carry their own stream key.
+impl fmt::Debug for HlsAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FetchInit { role, init } => f
+                .debug_struct("FetchInit")
+                .field("role", role)
+                .field("init", init)
+                .finish(),
+            Self::FetchPart {
+                role,
+                msn,
+                part,
+                byte_range,
+                ..
+            } => f
+                .debug_struct("FetchPart")
+                .field("role", role)
+                .field("msn", msn)
+                .field("part", part)
+                .field("byte_range", byte_range)
+                .finish_non_exhaustive(),
+            Self::FetchSegment {
+                role,
+                msn,
+                byte_range,
+                ..
+            } => f
+                .debug_struct("FetchSegment")
+                .field("role", role)
+                .field("msn", msn)
+                .field("byte_range", byte_range)
+                .finish_non_exhaustive(),
+            Self::FetchPlaylist { role, .. } => f
+                .debug_struct("FetchPlaylist")
+                .field("role", role)
+                .finish_non_exhaustive(),
+            Self::WaitThenReload { role, delay, .. } => f
+                .debug_struct("WaitThenReload")
+                .field("role", role)
+                .field("delay", delay)
+                .finish_non_exhaustive(),
+            Self::MissingSegment { role, msn } => f
+                .debug_struct("MissingSegment")
+                .field("role", role)
+                .field("msn", msn)
+                .finish(),
+            Self::MissingPart { role, msn, part } => f
+                .debug_struct("MissingPart")
+                .field("role", role)
+                .field("msn", msn)
+                .field("part", part)
+                .finish(),
+            Self::Finished => f.write_str("Finished"),
+        }
+    }
 }
 
 impl HlsAction {

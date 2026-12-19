@@ -5,7 +5,9 @@ import {
   InteractiveSeriesChart,
   type InlineSeriesDef,
 } from '@/components/shared/TelemetryWidgets';
+import { fetchPrometheusRange } from '@/core/api-client';
 import { hosted } from '@/core/hosted';
+import { requestErrorText } from '@/core/request-error';
 import { cn } from '@/lib/utils';
 import { PALETTE, PROMQL_PRESETS, type ParsedMetricFamily } from './prom-utils';
 
@@ -81,13 +83,7 @@ scrape_configs:
       const prefix = isLocalDefault ? '/ext-proxy/prom' : base;
       const url = `${prefix}/api/v1/query_range?query=${encodeURIComponent(promQl)}&start=${startSec}&end=${endSec}&step=${stepSec}`;
 
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      if (json.status !== 'success') {
-        throw new Error(json.error || 'PromQL 查询失败');
-      }
-      const result: any[] = json.data?.result ?? [];
+      const result: any[] = await fetchPrometheusRange(url);
       if (result.length === 0) {
         setPromChartTs([]);
         setPromChartSeries([]);
@@ -123,9 +119,7 @@ scrape_configs:
       setPromChartTs(tsSorted);
       setPromChartSeries(defs);
     } catch (err) {
-      setPromQueryErr(
-        `无法连接 Prometheus (${extPromUrl}): ${err instanceof Error ? err.message : String(err)}`,
-      );
+      setPromQueryErr(requestErrorText('prometheus', err));
     } finally {
       setPromQueryBusy(false);
     }

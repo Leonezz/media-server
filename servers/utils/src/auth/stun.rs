@@ -18,12 +18,21 @@ pub struct StunAuthRequest {
     pub action: StunAction,
     pub credential: StunCredential,
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StunAuthError {
+    #[error("STUN credential provider unavailable")]
     Unavailable,
+    #[error("STUN credentials required")]
     Unauthorized,
+    #[error("STUN challenge required")]
     Challenge { realm: String, nonce: String },
+    #[error("STUN request forbidden")]
     Forbidden,
+}
+impl std::fmt::Debug for StunAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 impl StunAuthError {
     pub fn challenge(realm: impl Into<String>, nonce: impl Into<String>) -> Self {

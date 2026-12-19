@@ -22,6 +22,9 @@ enabled = [
     "dep:tracing",
 ]
 
+# Strict RUST_LOG parsing for hosts. Independent of the metrics runtime.
+host-logging = ["dep:tracing-subscriber", "tracing-subscriber/env-filter"]
+
 # Built-in Prometheus exposition via metrics-exporter-prometheus
 prometheus = ["enabled", "dep:metrics-exporter-prometheus"]
 

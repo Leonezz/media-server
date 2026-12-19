@@ -2,15 +2,14 @@ use wire_codec::{
     BitCursor, BitDecode, BitRead, BitReadCursor, ByteCursor, StructSchema, WireInspect,
 };
 
-use crate::errors::H264CodecError;
+use crate::{errors::H264CodecError, reader::ue_u8};
 
 use super::{AuxFormatIdcRelated, SpsExt};
 
 impl AuxFormatIdcRelated {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let bit_depth_aux_minus8 = u8::try_from(cursor.ue(f.bit_depth_aux_minus8)?)
-            .map_err(|_| H264CodecError::SyntaxError("bit_depth_aux_minus8 exceeds u8".into()))?;
+        let bit_depth_aux_minus8 = ue_u8(cursor, f.bit_depth_aux_minus8)?;
         if bit_depth_aux_minus8 > 4 {
             return Err(H264CodecError::SyntaxError(format!(
                 "bit_depth_aux_minus8 out of range [0, 4]: {bit_depth_aux_minus8}"
@@ -41,8 +40,7 @@ impl SpsExt {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
         let f = &Self::F;
         let seq_parameter_set_id = cursor.ue(f.seq_parameter_set_id)?;
-        let aux_format_idc = u8::try_from(cursor.ue(f.aux_format_idc)?)
-            .map_err(|_| H264CodecError::SyntaxError("aux_format_idc exceeds u8".into()))?;
+        let aux_format_idc = ue_u8(cursor, f.aux_format_idc)?;
         let aux_format_idc_related = if aux_format_idc != 0 {
             Some(cursor.scope(
                 f.aux_format_idc_related,

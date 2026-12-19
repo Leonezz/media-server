@@ -141,11 +141,29 @@ impl ContextError {
         &self.0.context
     }
 
+    /// Capture a typed cause's reviewed diagnostic and the selected variant.
+    /// Used by `#[context(from = E, diagnostic)]` and [`ResultExt::diagnose`].
+    #[track_caller]
+    pub fn wrap_diagnostic<D: HasContext>(
+        source: impl Error + Send + Sync + Diagnostic + 'static,
+        wrap: impl FnOnce(Self) -> D,
+    ) -> D {
+        let reason = source.diagnostic();
+        Self::new(source).bind(wrap, reason)
+    }
+
     /// Bind the selected variant without formatting or inspecting the source.
     pub fn into_variant<D: HasContext>(self, wrap: impl FnOnce(Self) -> D) -> D {
+        self.bind(wrap, None)
+    }
+
+    fn bind<D: HasContext>(self, wrap: impl FnOnce(Self) -> D, reason: Option<Reason>) -> D {
         let mut error = wrap(self);
         if let Some((variant, source)) = error.context_mut() {
             let context = &mut source.0.context;
+            if let Some(reason) = reason {
+                context.frame = Some(ContextFrame::new(variant).with_reason(reason));
+            }
             if is_label(variant) {
                 context.variant = Some(variant);
             } else {
@@ -207,6 +225,12 @@ pub trait ResultExt<T, E>: Sized {
     where
         E: Error + Send + Sync + 'static;
 
+    /// Choose a variant and attach the cause's reviewed reason at this site.
+    #[track_caller]
+    fn diagnose<D: HasContext>(self, wrap: impl FnOnce(ContextError) -> D) -> Result<T, D>
+    where
+        E: Error + Send + Sync + Diagnostic + 'static;
+
     /// Inspect the typed cause and construct a frame only on the error path.
     #[track_caller]
     fn ctx<D: HasContext>(
@@ -233,6 +257,16 @@ impl<T, E> ResultExt<T, E> for Result<T, E> {
         match self {
             Ok(value) => Ok(value),
             Err(source) => Err(ContextError::new(source).into_variant(wrap)),
+        }
+    }
+
+    fn diagnose<D: HasContext>(self, wrap: impl FnOnce(ContextError) -> D) -> Result<T, D>
+    where
+        E: Error + Send + Sync + Diagnostic + 'static,
+    {
+        match self {
+            Ok(value) => Ok(value),
+            Err(source) => Err(ContextError::wrap_diagnostic(source, wrap)),
         }
     }
 

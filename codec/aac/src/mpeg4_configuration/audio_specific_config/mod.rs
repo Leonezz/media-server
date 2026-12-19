@@ -59,7 +59,35 @@ pub struct AudioSpecificConfig {
     pub sync_extension_audio_object_type22: Option<SyncExtensionAudioObjectType22>,
 }
 
+/// MPEG-4 Audio channelConfiguration is an index, not the channel count.
+/// Zero needs a program configuration or an object-specific declaration.
+pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
+    match index {
+        1..=6 => Some(index),
+        7 | 12 | 14 => Some(8),
+        11 => Some(7),
+        13 => Some(24),
+        _ => None,
+    }
+}
+
 impl AudioSpecificConfig {
+    /// Coded channels before extensions such as parametric stereo. Returns
+    /// None when the raw configuration cannot establish a representable count.
+    pub fn core_channels(&self) -> Option<u8> {
+        if self.channel_configuration != 0 {
+            return indexed_channels(self.channel_configuration);
+        }
+        match &self.specific_config {
+            SpecificConfig::Ga(config) => config.program_config_element.as_ref()?.channels(),
+            SpecificConfig::SLS(config) => config.program_config_element.as_ref()?.channels(),
+            SpecificConfig::ALS { config, .. } => {
+                u8::try_from(config.channels.checked_add(1)?).ok()
+            }
+            _ => None,
+        }
+    }
+
     pub fn parse(raw: &[u8]) -> AACCodecResult<Self> {
         let mut reader = MsbBitReader::new(raw);
         Self::decode_bits(&mut reader)

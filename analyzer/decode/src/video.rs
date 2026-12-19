@@ -1,6 +1,11 @@
 use analyzer_core::{AnalysisSession, CodecKind, FrameId, FrameKind, TrackKind};
 
-use crate::{DecodeState, VideoDecoder, avc::AvcDecoder, hevc::HevcDecoder};
+use crate::{
+    DecodeState, VideoDecoder,
+    avc::AvcDecoder,
+    errors::{VideoError, VideoIssue},
+    hevc::HevcDecoder,
+};
 
 /// Upper bound on track records in a cold reference scan or sample trace,
 /// including intervening configuration, metadata and decoder read-ahead.
@@ -96,7 +101,8 @@ impl HybridVideoDecoder {
     ) -> DecodeState {
         let Some(frame) = session.frame(frame_id) else {
             return DecodeState::Undecodable {
-                missing_prereq: format!("Frame #{} does not exist in session", frame_id.0),
+                missing_prereq: VideoIssue::Invalid("Frame does not exist in session")
+                    .at(frame_id, "select"),
                 nearest_keyframe: None,
             };
         };
@@ -105,11 +111,8 @@ impl HybridVideoDecoder {
         let is_video_track = track.map(|t| t.kind == TrackKind::Video).unwrap_or(false);
         if !is_video_track {
             return DecodeState::Undecodable {
-                missing_prereq: format!(
-                    "{} frame #{} is not a video frame",
-                    frame.kind.short_badge(),
-                    frame.index
-                ),
+                missing_prereq: VideoIssue::Invalid("Selected frame is not a video frame")
+                    .at(frame_id, "select"),
                 nearest_keyframe: None,
             };
         }
@@ -118,11 +121,7 @@ impl HybridVideoDecoder {
             || !matches!(frame.codec, CodecKind::H264 | CodecKind::Hevc)
         {
             return DecodeState::Undecodable {
-                missing_prereq: format!(
-                    "No picture decoder for {} {}. Bitstream inspection is available.",
-                    frame.codec.short_name(),
-                    frame.kind.short_badge()
-                ),
+                missing_prereq: VideoIssue::unsupported(frame).at(frame_id, "select"),
                 nearest_keyframe: None,
             };
         }
@@ -142,19 +141,7 @@ impl HybridVideoDecoder {
         };
         match decoded {
             Ok(pixels) if frame.is_corrupted || frame.is_error_propagated => {
-                let reason = if frame.is_corrupted {
-                    format!(
-                        "Corrupted frame #{} decoded best-effort: {}",
-                        frame.index, pixels.label
-                    )
-                } else {
-                    format!(
-                        "Error-propagated frame #{} in GOP #{} ({})",
-                        frame.index,
-                        frame.gop_index,
-                        frame.codec.short_name()
-                    )
-                };
+                let reason = VideoError::damaged(frame);
                 DecodeState::CorruptedBestEffort {
                     frame: pixels,
                     reason,

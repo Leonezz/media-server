@@ -84,11 +84,7 @@ async fn run() -> AppResult<()> {
                 .long("loglevel"),
         );
     let matches = app.get_matches();
-    let protocol = matches
-        .get_one::<String>("protocol")
-        .unwrap()
-        .parse()
-        .map_err(|_| AppError::UnknownProtocol)?;
+    let protocol = matches.get_one::<String>("protocol").unwrap().parse()?;
     let config = AppConfig {
         protocol,
         server: matches.get_one::<String>("server").unwrap().to_owned(),
@@ -111,10 +107,9 @@ async fn run() -> AppResult<()> {
             .with_timer(LocalTime::new(format_description!(
                 "[hour]:[minute]:[second]"
             )))
-            .with_env_filter(
-                EnvFilter::try_from_default_env()
-                    .unwrap_or(EnvFilter::new(format!("{}", loglevel))),
-            )
+            .with_env_filter(observability::env_filter_or(|| {
+                EnvFilter::new(loglevel.to_string())
+            }))
             .compact()
             .with_ansi(true)
             .with_writer(io::stderr)

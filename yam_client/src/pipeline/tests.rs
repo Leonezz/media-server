@@ -203,6 +203,67 @@ async fn close_sink(
     done.await
 }
 
+#[test]
+fn queued_recordings_and_capture_require_a_live_commit_owner() {
+    use std::{fs, io::Write};
+
+    use tokio::sync::oneshot;
+
+    use super::sinks::recording::StagedRecording;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("out.mp4");
+        let capture = dir.path().join("events.jsonl");
+        fs::write(&media, b"old media").unwrap();
+        fs::write(&capture, b"old capture").unwrap();
+        let caller = CancellationToken::new();
+
+        for abandon in [true, false] {
+            let mut staged = StagedRecording::open(media.clone()).unwrap();
+            staged.writer.write_all(b"new media").unwrap();
+            let recording =
+                SinkCompletion::Prepared(staged.finish().unwrap(), SinkReport::default());
+            let mut tap = ClientTap::stage(Some(&capture)).unwrap();
+            capture_gap(&mut tap);
+
+            // Occupy the only blocking thread so the commit is definitely
+            // queued when we drop the future or choose to keep waiting.
+            let (entered, ready) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+            });
+            ready.await.unwrap();
+            let mut pending = Box::pin(finish_sinks(vec![recording], true, caller.clone(), tap));
+            assert!(futures::poll!(&mut pending).is_pending());
+            if abandon {
+                drop(pending);
+                release.send(()).unwrap();
+                // This barrier runs behind the detached commit on the same thread.
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                assert_eq!(fs::read(&media).unwrap(), b"old media");
+                assert_eq!(fs::read(&capture).unwrap(), b"old capture");
+            } else {
+                release.send(()).unwrap();
+                assert_eq!(pending.await.unwrap().len(), 1);
+                assert_eq!(fs::read(&media).unwrap(), b"new media");
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
+                assert!(record["event"].as_str().unwrap().contains("SequenceGap"));
+            }
+            blocker.await.unwrap();
+            assert!(!caller.is_cancelled());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    });
+}
+
 #[tokio::test]
 async fn cancellation_after_eof_before_last_sink_finishes_preserves_recording() {
     cancel_during_drain(None).await;

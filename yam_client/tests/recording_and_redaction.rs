@@ -334,14 +334,16 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
                         .unwrap_or("");
                     let path = target.split('?').next().unwrap_or(target);
                     match path {
-                        "/entry/master.m3u8" => {
-                            let loc = format!("http://{addr}/real/index.m3u8?sig={REDIR_SIG_HLS}");
+                        "/PRIVATE_ENTRY/master.m3u8" => {
+                            let loc = format!(
+                                "http://{addr}/PRIVATE_REDIRECT/index.m3u8?sig={REDIR_SIG_HLS}"
+                            );
                             let resp = format!(
                                 "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n"
                             );
                             let _ = sock.write_all(resp.as_bytes()).await;
                         }
-                        "/real/index.m3u8" => {
+                        "/PRIVATE_REDIRECT/index.m3u8" => {
                             let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"/init.mp4\"\n#EXTINF:1.0,\n/seg_1.m4s\n#EXT-X-ENDLIST\n";
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
@@ -349,15 +351,16 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
                             );
                             let _ = sock.write_all(hdr.as_bytes()).await;
                         }
-                        "/entry/manifest.mpd" => {
-                            let loc =
-                                format!("http://{addr}/real/manifest.mpd?sig={REDIR_SIG_DASH}");
+                        "/PRIVATE_ENTRY/manifest.mpd" => {
+                            let loc = format!(
+                                "http://{addr}/PRIVATE_REDIRECT/manifest.mpd?sig={REDIR_SIG_DASH}"
+                            );
                             let resp = format!(
                                 "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n"
                             );
                             let _ = sock.write_all(resp.as_bytes()).await;
                         }
-                        "/real/manifest.mpd" => {
+                        "/PRIVATE_REDIRECT/manifest.mpd" => {
                             let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S">
   <Period id="0" duration="PT1S">
@@ -404,7 +407,7 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
     let hls_rep = commands::pull::execute(
         GlobalOpts::default(),
         default_pull_args(
-            format!("http://{addr}/entry/master.m3u8?sig={INIT_SIG_HLS}"),
+            format!("http://{addr}/PRIVATE_ENTRY/master.m3u8?sig={INIT_SIG_HLS}"),
             None,
         ),
     )
@@ -418,6 +421,10 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
     }))
     .unwrap();
     assert!(
+        !hls_json.contains("PRIVATE_"),
+        "CLI report includes a stream key"
+    );
+    assert!(
         !hls_json.contains(INIT_SIG_HLS),
         "HLS CLI JSON leaked initial URL signature:\n{hls_json}"
     );
@@ -427,18 +434,18 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
     );
     assert_eq!(
         hls_rep.source.target.as_deref(),
-        Some(format!("http://{addr}/entry/master.m3u8?[REDACTED]").as_str())
+        Some(format!("http://{addr}").as_str())
     );
     assert_eq!(
         hls_rep.source.detail.as_ref().unwrap()["final_url"].as_str(),
-        Some(format!("http://{addr}/real/index.m3u8?[REDACTED]").as_str())
+        Some(format!("http://{addr}").as_str())
     );
 
     // 2. DASH pull report serialized via CLI JSON path.
     let dash_rep = commands::pull::execute(
         GlobalOpts::default(),
         default_pull_args(
-            format!("http://{addr}/entry/manifest.mpd?sig={INIT_SIG_DASH}"),
+            format!("http://{addr}/PRIVATE_ENTRY/manifest.mpd?sig={INIT_SIG_DASH}"),
             None,
         ),
     )
@@ -452,6 +459,10 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
     }))
     .unwrap();
     assert!(
+        !dash_json.contains("PRIVATE_"),
+        "CLI report includes a stream key"
+    );
+    assert!(
         !dash_json.contains(INIT_SIG_DASH),
         "DASH CLI JSON leaked initial URL signature:\n{dash_json}"
     );
@@ -461,11 +472,11 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
     );
     assert_eq!(
         dash_rep.source.target.as_deref(),
-        Some(format!("http://{addr}/entry/manifest.mpd?[REDACTED]").as_str())
+        Some(format!("http://{addr}").as_str())
     );
     assert_eq!(
         dash_rep.source.detail.as_ref().unwrap()["final_url"].as_str(),
-        Some(format!("http://{addr}/real/manifest.mpd?[REDACTED]").as_str())
+        Some(format!("http://{addr}").as_str())
     );
 }
 
