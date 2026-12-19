@@ -2,6 +2,7 @@ import { useEffect, useMemo } from 'react';
 import type { NodeReport } from '@/types/observability';
 import { projectNode, summarizeSessions } from '@/domains/telemetry';
 import { AccessError, YamsApiClient } from './api-client';
+import { requestErrorText } from './request-error';
 import { ringSeriesStore } from './ring-series';
 import { useStudioStore } from './store';
 
@@ -128,7 +129,7 @@ export function useTelemetryCoordinator(): void {
           useStudioStore.getState().revokeAccess(generation, err.status);
           controller.abort();
         } else {
-          useStudioStore.getState().setSnapshotError(String(err));
+          useStudioStore.getState().setSnapshotError(requestErrorText('snapshot', err));
         }
       } finally {
         batch.abort();

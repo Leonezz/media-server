@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { protocolActivity } from '../src/components/drawer/connection-status.ts';
 import { archiveHref, diagnosticsSnapshot, selectArchive } from '../src/pages/history/diagnostics.ts';
-import { AccessError, YamsApiClient } from '../src/core/api-client.ts';
+import { AccessError, YamsApiClient, fetchJaegerTraces, fetchPrometheusRange } from '../src/core/api-client.ts';
+import { HttpError, RequestError, noJaegerTraces, requestErrorText } from '../src/core/request-error.ts';
+import messages from '../src/core/request-error.zh-CN.json' with { type: 'json' };
 
 const key = 'live/Cam';
 const node = (kind, id, snapshot, state = 'active') => ({
@@ -73,6 +75,133 @@ test('an archive outside the poll page is fetched by authorized instance ID only
   controller.abort();
   await assert.rejects(client.fetchArchivedInstance('r.12', controller.signal), { name: 'AbortError' });
   assert.equal(requested.includes('r.12'), false);
+});
+
+test('profile and metrics failures keep the original cause out of user messages', async (t) => {
+  const client = new YamsApiClient('https://server.example', 'PRIVATE');
+  const network = new TypeError('Cannot fetch https://server.example/?token=PRIVATE');
+  const body = new TypeError('PRIVATE response stream failed');
+  const replies = [
+    () => new Response('PRIVATE_NOT_JSON'),
+    () => { throw network; },
+    () => new Response(new ReadableStream({ start(controller) { controller.error(body); } })),
+  ];
+  t.mock.method(globalThis, 'fetch', async () => replies.shift()());
+  for (const [operation, kind, cause] of [
+    ['profile', 'invalidJson', SyntaxError],
+    ['profile', 'network', network],
+    ['metrics', 'body', body],
+  ]) {
+    const call = operation === 'profile' ? client.captureCpuProfile() : client.fetchPrometheusText();
+    await assert.rejects(call, (error) => {
+      assert.ok(error instanceof RequestError);
+      assert.equal(error.kind, kind);
+      if (cause === SyntaxError) assert.ok(error.cause instanceof SyntaxError);
+      else assert.equal(error.cause, cause);
+      assert.doesNotMatch(String(error), /PRIVATE|server\.example/);
+      assert.equal(requestErrorText(operation, error), `${messages.actions[operation]}: ${messages.reasons[kind]}`);
+      return true;
+    });
+  }
+  assert.doesNotMatch(requestErrorText('profile', network), /PRIVATE|server\.example/);
+});
+
+test('HTTP failures preserve scoped access rules without reading the error body', async (t) => {
+  const client = new YamsApiClient('https://server.example');
+  const unavailable = new Response('PRIVATE', { status: 503 });
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/metrics')) return unavailable;
+    return new Response('PRIVATE', { status: url.includes('/debug/') ? 401 : 403 });
+  });
+  assert.equal(await client.fetchOverview(), null);
+  await assert.rejects(client.fetchServerInfo(), (error) => error instanceof AccessError && error.status === 403);
+  await assert.rejects(client.captureCpuProfile(), (error) => error instanceof AccessError && error.status === 401);
+  await assert.rejects(client.fetchPrometheusText(), (error) => {
+    assert.ok(error instanceof HttpError);
+    assert.equal(error.status, 503);
+    assert.equal(requestErrorText('metrics', error), `${messages.actions.metrics}: HTTP 503`);
+    return true;
+  });
+  assert.equal(unavailable.bodyUsed, false);
+});
+
+test('cancelling a request or its pending body preserves the abort reason', async (t) => {
+  const client = new YamsApiClient('https://server.example');
+  const stop = new AbortController();
+  t.mock.method(globalThis, 'fetch', async (_, { signal }) => {
+    signal.throwIfAborted();
+    return new Response(new ReadableStream({
+      start(controller) {
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+      },
+    }));
+  });
+  const capture = client.captureCpuProfile(5, 99, stop.signal);
+  stop.abort();
+  await assert.rejects(capture, error => error === stop.signal.reason);
+  await assert.rejects(client.fetchPrometheusText(stop.signal), error => error === stop.signal.reason);
+});
+
+test('history queries separate rejection, empty traces and invalid JSON without exposing user data', async (t) => {
+  const url = 'https://external.example/?token=PRIVATE';
+  const replies = [
+    Response.json({ status: 'error', error: 'Bearer PRIVATE' }),
+    Response.json({ status: 'success', data: { result: [{ values: [] }] } }),
+    Response.json({ data: [] }),
+    Response.json({ data: null, errors: null }),
+    new Response('PRIVATE_NOT_JSON'),
+    new Response('PRIVATE', { status: 429 }),
+  ];
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    assert.equal(input, url);
+    assert.equal(new Headers(init?.headers).has('Authorization'), false);
+    return replies.shift();
+  });
+  await assert.rejects(fetchPrometheusRange(url), (error) => {
+    assert.ok(error instanceof RequestError);
+    assert.equal(error.kind, 'queryRejected');
+    assert.doesNotMatch(String(error), /PRIVATE|external\.example/);
+    assert.equal(requestErrorText('prometheus', error), `${messages.actions.prometheus}: ${messages.reasons.queryRejected}`);
+    return true;
+  });
+  assert.deepEqual(await fetchPrometheusRange(url), [{ values: [] }]);
+  assert.deepEqual(await fetchJaegerTraces(url), []);
+  assert.deepEqual(await fetchJaegerTraces(url), []);
+  assert.doesNotMatch(noJaegerTraces, /PRIVATE|external\.example|https?:/);
+  await assert.rejects(fetchJaegerTraces(url), (error) => {
+    assert.ok(error.cause instanceof SyntaxError);
+    assert.equal(requestErrorText('jaeger', error), `${messages.actions.jaeger}: ${messages.reasons.invalidJson}`);
+    return true;
+  });
+  await assert.rejects(fetchJaegerTraces(url), (error) => {
+    assert.equal(requestErrorText('jaeger', error), `${messages.actions.jaeger}: HTTP 429`);
+    return true;
+  });
+});
+
+test('snapshot errors show only reviewed reasons and valid HTTP statuses', () => {
+  const action = messages.actions.snapshot;
+  const fallback = `${action}: ${messages.reasons.unexpected}`;
+  assert.equal(requestErrorText('snapshot', new HttpError(503)), `${action}: HTTP 503`);
+  assert.equal(requestErrorText('snapshot', new HttpError('PRIVATE')), fallback);
+  assert.equal(requestErrorText('snapshot', new Error('PRIVATE')), fallback);
+  assert.equal(requestErrorText('snapshot', { toString() { assert.fail('unexpected conversion'); } }), fallback);
+  assert.equal(requestErrorText('snapshot', new DOMException('PRIVATE', 'TimeoutError')),
+    `${action}: ${messages.reasons.timeout}`);
+});
+
+test('malformed history envelopes stay distinct from empty result sets', async t => {
+  for (const [read, value] of [
+    [fetchPrometheusRange, null],
+    [fetchPrometheusRange, { status: 'success', data: { result: 'PRIVATE' } }],
+    [fetchJaegerTraces, { data: { token: 'PRIVATE' } }],
+    [fetchJaegerTraces, null],
+    [fetchJaegerTraces, { data: null, errors: ['PRIVATE'] }],
+  ]) {
+    const stub = t.mock.method(globalThis, 'fetch', async () => Response.json(value));
+    await assert.rejects(read('https://external.example/'), { kind: 'invalidResponse' });
+    stub.mock.restore();
+  }
 });
 
 test('a live source alone gives no evidence of a player or another protocol', () => {

@@ -10,6 +10,7 @@ import {
   Play,
 } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
+import { requestErrorText } from '@/core/request-error';
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
 import { useActiveApiClient } from '@/core/telemetry-poller';
@@ -150,7 +151,7 @@ export function CpuProfilerPanel() {
         setSubView('flamegraph');
       }
     } catch (err) {
-      if (!signal.aborted) setProfileErr(err instanceof Error ? err.message : String(err));
+      if (!signal.aborted) setProfileErr(requestErrorText('profile', err));
     } finally {
       stopCountdown();
       captureRef.current = null;
