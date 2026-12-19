@@ -175,12 +175,13 @@ mod tests {
         assert_eq!(parsed_sps.cropped_width(), 1920);
         assert_eq!(parsed_sps.cropped_height(), 1080);
 
-        let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let hvcc = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![vps_nalu.encode_to_bytes().unwrap()],
             vec![sps_nalu.encode_to_bytes().unwrap()],
             vec![pps_nalu.encode_to_bytes().unwrap()],
             &parsed_sps,
-        );
+        )
+        .unwrap();
         assert_eq!(hvcc.length_size, HevcNaluLengthSize::FourBytes);
         let hvcc_bytes = hvcc.encode_to_bytes().unwrap();
         assert_eq!(hvcc_bytes.len(), hvcc.encoded_len());
@@ -207,7 +208,8 @@ mod tests {
         let dim = NonZeroU32::new(64).unwrap();
         let sps = HevcSps::minimal_main(dim, dim, Default::default());
         let mut record =
-            HevcDecoderConfigurationRecord::from_parameter_sets(vec![], vec![], vec![], &sps);
+            HevcDecoderConfigurationRecord::try_from_parameter_sets(vec![], vec![], vec![], &sps)
+                .unwrap();
         let max = HevcBitDepth::try_new(15).unwrap();
         record.bit_depth_luma = max;
         record.bit_depth_chroma = max;
@@ -235,6 +237,16 @@ mod tests {
             }
             let decoded = HevcSps::try_from(sps.to_nalu()).unwrap();
             assert_eq!(decoded, sps);
+            let error = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+                vec![],
+                vec![],
+                vec![],
+                &decoded,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, HevcCodecError::HvccBitDepth {field: failed, bits:16,..} if failed == field)
+            );
             let mut out = tokio_util::bytes::BytesMut::from(&b"keep"[..]);
             let error = bad
                 .encode(&mut wire_codec::ByteWriter::new(&mut out))
@@ -254,12 +266,13 @@ mod tests {
 
         let dim = NonZeroU32::new(64).unwrap();
         let sps = HevcSps::minimal_main(dim, dim, Default::default());
-        let mut record = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![],
             vec![sps.to_nalu().encode_to_bytes().unwrap()],
             vec![],
             &sps,
-        );
+        )
+        .unwrap();
         record.arrays[0].nalus.push(Bytes::from(vec![0; 65536]));
         let mut out = BytesMut::from(&b"keep"[..]);
         let error = record
@@ -314,12 +327,13 @@ mod tests {
         let vps = HevcVps::default().to_nalu().encode_to_bytes().unwrap();
         let sps_bytes = sps.to_nalu().encode_to_bytes().unwrap();
         let pps = HevcPps::default().to_nalu().encode_to_bytes().unwrap();
-        let record = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![vps],
             vec![sps_bytes.clone()],
             vec![pps.clone()],
             &sps,
-        );
+        )
+        .unwrap();
         let report =
             HevcDecoderConfigurationRecord::inspect_bytes(record.encode_to_bytes().unwrap());
         assert_eq!(report.parsed.unwrap(), record);
@@ -522,12 +536,13 @@ mod tests {
         assert_eq!(bad_report.tree.diagnostics[0].node_id, bad_sps_id.id);
 
         // A bad inner field must keep its diagnostic without blocking later NALs.
-        let record = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![],
             vec![bad_nalu, sps.to_nalu().encode_to_bytes().unwrap()],
             vec![],
             &sps,
-        );
+        )
+        .unwrap();
         let raw = record.encode_to_bytes().unwrap();
         assert_eq!(
             HevcDecoderConfigurationRecord::decode_exact(raw.clone()).unwrap(),

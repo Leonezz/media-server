@@ -1038,9 +1038,40 @@ mod tests {
     }
 
     #[test]
+    fn hevc_sdp_synthesis_preserves_unrepresentable_depth_and_missing_data() {
+        use codec_hevc::{errors::HevcCodecError, params::HevcBitDepth};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let (_, _, _, mut cfg) = sample_hevc_config();
+        cfg.sps.as_mut().unwrap().bit_depth_chroma = HevcBitDepth::try_new(16).unwrap();
+        let error = RtpHevcFmtp::try_from(&cfg).unwrap_err();
+        assert!(matches!(
+            find_source::<HevcCodecError>(&error),
+            Some(HevcCodecError::HvccBitDepth {
+                field: "bit_depth_chroma",
+                bits: 16,
+                ..
+            })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "hevc.hvcc_bit_depth");
+        for part in [
+            "rtp.hevc_sprop",
+            "codec.build_hvcc",
+            "width=1280",
+            "bits=16",
+            "hvcc.rs",
+        ] {
+            assert!(report.to_string().contains(part), "{report}");
+        }
+        cfg.sps = None;
+        assert_eq!(RtpHevcFmtp::try_from(&cfg).unwrap(), RtpHevcFmtp::default());
+    }
+
+    #[test]
     fn test_hevc_fmtp_sprop_parameter_sets_roundtrip() {
         let (_, _, _, cfg) = sample_hevc_config();
-        let fmtp = RtpHevcFmtp::from(&cfg);
+        let fmtp = RtpHevcFmtp::try_from(&cfg).unwrap();
         let rendered = fmtp.to_string();
         assert!(rendered.contains("profile-id=1"));
         assert!(rendered.contains("level-id=120"));
@@ -1061,7 +1092,7 @@ mod tests {
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         let (_, _, _, cfg) = sample_hevc_config();
-        let mut params = RtpHevcFmtp::from(&cfg);
+        let mut params = RtpHevcFmtp::try_from(&cfg).unwrap();
         params.sprop_pps.push(Bytes::from_static(&[0x44, 1]));
         let error = params
             .to_string()
@@ -1084,7 +1115,7 @@ mod tests {
 
         let absent = RtpHevcFmtp::default();
         assert!(absent.to_video_config().unwrap().is_none());
-        let mut partial = RtpHevcFmtp::from(&cfg);
+        let mut partial = RtpHevcFmtp::try_from(&cfg).unwrap();
         partial.sprop_sps.clear();
         assert!(partial.to_video_config().unwrap().is_none());
         partial.sprop_vps[0] = partial.sprop_pps[0].clone();
@@ -1109,7 +1140,7 @@ mod tests {
         use codec_hevc::params::{HevcSpsId, HevcVpsId};
 
         let (mut vps, mut sps, mut pps, cfg) = sample_hevc_config();
-        let mut params = RtpHevcFmtp::from(&cfg);
+        let mut params = RtpHevcFmtp::try_from(&cfg).unwrap();
         sps.sps_id = HevcSpsId::try_new(1).unwrap();
         vps.vps_id = HevcVpsId::try_new(1).unwrap();
         sps.vps_id = vps.vps_id;
@@ -1129,7 +1160,7 @@ mod tests {
             (Some(vps), Some(sps), Some(pps))
         );
         config.validate_parameter_sets().unwrap();
-        assert_eq!(RtpHevcFmtp::from(&config), params);
+        assert_eq!(RtpHevcFmtp::try_from(&config).unwrap(), params);
     }
 
     #[test]
@@ -1138,7 +1169,7 @@ mod tests {
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         let (_, _, _, cfg) = sample_hevc_config();
-        let mut params = RtpHevcFmtp::from(&cfg);
+        let mut params = RtpHevcFmtp::try_from(&cfg).unwrap();
         params.sprop_vps.clear();
         params.sprop_sps.clear();
         let prefix = format!("扩展=PRIVATE_VALUE;{params}, ");
@@ -1188,7 +1219,7 @@ mod tests {
         use crate::codec::RtpFmtpSdpInspector;
 
         let (_, _, _, cfg) = sample_hevc_config();
-        let fmtp = RtpHevcFmtp::from(&cfg);
+        let fmtp = RtpHevcFmtp::try_from(&cfg).unwrap();
         let sdp_body = format!(
             "v=0\r\n\
              o=- 1001 1 IN IP4 127.0.0.1\r\n\

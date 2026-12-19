@@ -143,6 +143,15 @@ fn nalu_4byte_normalization_and_parameter_set_validation_across_all_muxers() {
         panic!("expected Hevc sample entry");
     }
 
+    let VideoConfig::Hevc(mut parsed) = hevc_cfg else {
+        unreachable!()
+    };
+    parsed.hvcc = None;
+    let (_, _, _, width) = encode_video_sample_entry(&VideoConfig::Hevc(parsed.clone())).unwrap();
+    assert_eq!(width, Some(4));
+    parsed.pps = None;
+    assert!(encode_video_sample_entry(&VideoConfig::Hevc(parsed)).is_err());
+
     // Parameter-set validation rejects mismatched PPS -> SPS ID
     let mut bad_pps = pps.clone();
     bad_pps.seq_parameter_set_id = sps.seq_parameter_set_id + 1;

@@ -87,9 +87,14 @@ impl RtpHevcFmtp {
     }
 }
 
-impl From<&HevcVideoConfig> for RtpHevcFmtp {
-    fn from(cfg: &HevcVideoConfig) -> Self {
-        if let Some(hvcc) = cfg.to_or_get_hvcc() {
+impl TryFrom<&HevcVideoConfig> for RtpHevcFmtp {
+    type Error = RtpError;
+
+    fn try_from(cfg: &HevcVideoConfig) -> Result<Self, Self::Error> {
+        let record = cfg.to_or_get_hvcc().ctx(RtpError::HevcFmtpError, |e| {
+            frame!("rtp.hevc_sprop", has_record = cfg.hvcc.is_some()).with_reason(e.diagnostic())
+        })?;
+        Ok(if let Some(hvcc) = record {
             let ptl = &hvcc.profile_tier_level;
             let collect_type = |t: HevcNaluType| -> Vec<Bytes> {
                 hvcc.arrays
@@ -110,14 +115,7 @@ impl From<&HevcVideoConfig> for RtpHevcFmtp {
             }
         } else {
             Self::new()
-        }
-    }
-}
-
-impl From<HevcVideoConfig> for RtpHevcFmtp {
-    #[inline]
-    fn from(cfg: HevcVideoConfig) -> Self {
-        Self::from(&cfg)
+        })
     }
 }
 

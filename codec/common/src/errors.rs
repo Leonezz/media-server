@@ -14,6 +14,12 @@ pub enum CodecCommonError {
     #[context]
     #[error("invalid HEVC decoder configuration")]
     ReadHevcConfiguration,
+    #[context]
+    #[error("could not synthesize HEVC decoder record")]
+    BuildHevcConfiguration,
+    #[context]
+    #[error("could not encode HEVC parameter set")]
+    EncodeHevcParameterSet,
     #[error("conflicting HEVC parameter {kind} id {id} at array {array} entry {index}")]
     ConflictingHevcParameter {
         kind: &'static str,
@@ -66,6 +72,8 @@ impl Diagnostic for CodecCommonError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::InvalidParameterSets(_) => reason!("codec.invalid_parameter_sets"),
+            Self::BuildHevcConfiguration(e) => e.diagnostic_or("codec.build_hvcc"),
+            Self::EncodeHevcParameterSet(e) => e.diagnostic_or("codec.encode_hevc_parameter"),
             Self::ReadHevcConfiguration(e) => e.diagnostic_or("codec.read_hvcc"),
             Self::ConflictingHevcParameter {
                 kind,

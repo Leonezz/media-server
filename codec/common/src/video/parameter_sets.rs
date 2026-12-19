@@ -12,7 +12,7 @@ use codec_hevc::{
     slice::HevcParameterSets,
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode};
+use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{H264VideoConfig, HevcVideoConfig, VideoConfig, VideoFrameUnit};
@@ -209,7 +209,64 @@ fn read_hvcc(
     })
 }
 
+fn build_hvcc(
+    vps: Vec<Bytes>,
+    sps: Vec<Bytes>,
+    pps: Vec<Bytes>,
+    selected: &HevcSps,
+) -> CodecCommonResult<HevcDecoderConfigurationRecord> {
+    HevcDecoderConfigurationRecord::try_from_parameter_sets(vps, sps, pps, selected).ctx(
+        CodecCommonError::BuildHevcConfiguration,
+        |e| {
+            frame!(
+                "codec.build_hvcc",
+                sps_id = selected.sps_id.get(),
+                width = selected.cropped_width(),
+                height = selected.cropped_height()
+            )
+            .with_reason(e.diagnostic())
+        },
+    )
+}
+
 impl HevcVideoConfig {
+    /// Keep the original record including extensions and its length width,
+    /// or synthesize a record from the known sets. Without an SPS, wait for
+    /// in-band discovery. A failed encode must never omit a supplied set.
+    pub fn to_or_get_hvcc(&self) -> CodecCommonResult<Option<HevcDecoderConfigurationRecord>> {
+        self.validate_parameter_sets()?;
+        if let Some(record) = &self.hvcc {
+            return Ok(Some(record.clone()));
+        }
+        let Some(sps) = &self.sps else {
+            return Ok(None);
+        };
+        fn encode(kind: &'static str, unit: HevcNalUnit) -> CodecCommonResult<Bytes> {
+            unit.encode_to_bytes()
+                .ctx(CodecCommonError::EncodeHevcParameterSet, |e| {
+                    frame!("codec.encode_hevc_parameter", kind).with_reason(e.diagnostic())
+                })
+        }
+        let vps = self
+            .vps
+            .as_ref()
+            .map(|v| encode("vps", v.to_nalu()))
+            .transpose()?;
+        let pps = self
+            .pps
+            .as_ref()
+            .map(|p| encode("pps", p.to_nalu()))
+            .transpose()?;
+        let sps_nal = encode("sps", sps.to_nalu())?;
+        build_hvcc(
+            vps.into_iter().collect(),
+            vec![sps_nal],
+            pps.into_iter().collect(),
+            sps,
+        )
+        .map(Some)
+    }
+
     pub fn validate_parameter_sets(&self) -> CodecCommonResult<()> {
         if let Some(s) = &self.sps
             && (self.pps.as_ref().is_some_and(|p| p.sps_id != s.sps_id)
@@ -244,12 +301,12 @@ impl HevcVideoConfig {
         let Some(selected) = &parsed.sps else {
             return Ok(None);
         };
-        parsed.hvcc = Some(HevcDecoderConfigurationRecord::from_parameter_sets(
+        parsed.hvcc = Some(build_hvcc(
             vps.to_vec(),
             sps.to_vec(),
             pps.to_vec(),
             selected,
-        ));
+        )?);
         Ok(Some(parsed))
     }
 }

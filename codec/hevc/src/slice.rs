@@ -835,12 +835,13 @@ mod tests {
             NonZeroU32::new(360).unwrap(),
             Default::default(),
         );
-        HevcDecoderConfigurationRecord::from_parameter_sets(
+        HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![HevcVps::default().to_nalu().encode_to_bytes().unwrap()],
             vec![sps.to_nalu().encode_to_bytes().unwrap()],
             vec![HevcPps::default().to_nalu().encode_to_bytes().unwrap()],
             &sps,
         )
+        .unwrap()
     }
 
     #[test]

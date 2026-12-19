@@ -392,12 +392,12 @@ impl HevcDecoderConfigurationRecord {
     pub const FIXED_HEADER_LEN: usize = 23;
 
     /// Build an `hvcC` record from raw `VPS`, `SPS`, and `PPS` NAL units and a parsed [`HevcSps`].
-    pub fn from_parameter_sets(
+    pub fn try_from_parameter_sets(
         vps_nalus: Vec<Bytes>,
         sps_nalus: Vec<Bytes>,
         pps_nalus: Vec<Bytes>,
         parsed_sps: &HevcSps,
-    ) -> Self {
+    ) -> HevcCodecResult<Self> {
         let mut arrays = Vec::with_capacity(3);
         if !vps_nalus.is_empty() {
             arrays.push(HevcParameterSetArray {
@@ -420,7 +420,7 @@ impl HevcDecoderConfigurationRecord {
                 nalus: pps_nalus,
             });
         }
-        Self {
+        let record = Self {
             profile_tier_level: parsed_sps.profile_tier_level,
             min_spatial_segmentation_idc: HevcSpatialSegmentationIdc::ZERO,
             parallelism_type: HevcParallelismType::MixedOrUnknown,
@@ -435,7 +435,9 @@ impl HevcDecoderConfigurationRecord {
             temporal_id_nested: parsed_sps.temporal_id_nesting_flag,
             length_size: HevcNaluLengthSize::FourBytes,
             arrays,
-        }
+        };
+        record.validate_layout()?;
+        Ok(record)
     }
 
     /// Check the bounds of the hvcC layout without interpreting the inner

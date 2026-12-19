@@ -117,7 +117,7 @@ pub fn media_frame_to_rtp_packetizer_item(
             }
             VideoConfig::Hevc(hevc_cfg) => {
                 let mut nal_units = Vec::new();
-                if let Some(hvcc) = hevc_cfg.to_or_get_hvcc() {
+                if let Some(hvcc) = hevc_cfg.to_or_get_hvcc()? {
                     use codec_hevc::nalu::{HevcNalUnit, HevcNaluType};
                     for kind in [
                         HevcNaluType::VpsNut,
@@ -392,12 +392,12 @@ pub fn extract_inband_video_config(
             sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
             sig.extend_from_slice(&sps_bytes);
             sig.extend_from_slice(&pps_bytes);
-            let hvcc = codec_hevc::hvcc::HevcDecoderConfigurationRecord::from_parameter_sets(
+            let hvcc = codec_hevc::hvcc::HevcDecoderConfigurationRecord::try_from_parameter_sets(
                 vps_bytes.into_iter().collect(),
                 vec![sps_bytes],
                 vec![pps_bytes],
                 &sps,
-            );
+            )?;
             (sig, VideoConfig::try_from(hvcc)?)
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Av1(av1)) => {

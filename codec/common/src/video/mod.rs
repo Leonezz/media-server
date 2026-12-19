@@ -12,7 +12,7 @@ use codec_h264::{
 };
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
-    nalu::{HevcNalUnit, HevcNaluType},
+    nalu::HevcNaluType,
     params::{HevcPps, HevcSps, HevcVps},
 };
 use codec_vp8::{
@@ -118,7 +118,7 @@ impl HevcVideoConfig {
             || self.hvcc.as_ref().is_some_and(|h| {
                 h.arrays
                     .iter()
-                    .any(|a| a.nal_unit_type == HevcNaluType::VpsNut)
+                    .any(|a| a.nal_unit_type == HevcNaluType::VpsNut && !a.nalus.is_empty())
             })
     }
 
@@ -127,36 +127,8 @@ impl HevcVideoConfig {
             || self.hvcc.as_ref().is_some_and(|h| {
                 h.arrays
                     .iter()
-                    .any(|a| a.nal_unit_type == HevcNaluType::PpsNut)
+                    .any(|a| a.nal_unit_type == HevcNaluType::PpsNut && !a.nalus.is_empty())
             })
-    }
-
-    /// Return the stored `HEVCDecoderConfigurationRecord`, or synthesize one from `(vps, sps, pps)` if `sps` is present.
-    pub fn to_or_get_hvcc(&self) -> Option<HevcDecoderConfigurationRecord> {
-        if let Some(ref hvcc) = self.hvcc {
-            return Some(hvcc.clone());
-        }
-        let sps = self.sps.as_ref()?;
-        let vps_nalus = self
-            .vps
-            .as_ref()
-            .and_then(|v| HevcNalUnit::from(v).encode_to_bytes().ok())
-            .into_iter()
-            .collect();
-        let sps_nalus = HevcNalUnit::from(sps)
-            .encode_to_bytes()
-            .ok()
-            .into_iter()
-            .collect();
-        let pps_nalus = self
-            .pps
-            .as_ref()
-            .and_then(|p| HevcNalUnit::from(p).encode_to_bytes().ok())
-            .into_iter()
-            .collect();
-        Some(HevcDecoderConfigurationRecord::from_parameter_sets(
-            vps_nalus, sps_nalus, pps_nalus, sps,
-        ))
     }
 }
 
@@ -563,7 +535,7 @@ mod tests {
         let mut other = sps;
         other.sps_id = HevcSpsId::try_new(1).unwrap();
         other.pic_width_in_luma_samples = NonZeroU32::new(384).unwrap();
-        let mut record = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![],
             vec![
                 other.to_nalu().encode_to_bytes().unwrap(),
@@ -571,7 +543,8 @@ mod tests {
             ],
             vec![HevcPps::default().to_nalu().encode_to_bytes().unwrap()],
             &sps,
-        );
+        )
+        .unwrap();
         record.length_size = codec_hevc::hvcc::HevcNaluLengthSize::TwoBytes;
         let value = VideoConfig::try_from(record.clone()).unwrap();
         assert_eq!(value.dimensions(), Some((192, 192)));

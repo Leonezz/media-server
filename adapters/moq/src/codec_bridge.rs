@@ -118,8 +118,7 @@ pub fn build_video_msf_track(
             Ok((track, Some(Bytes::from(raw_avcc))))
         }
         VideoConfig::Hevc(hevc) => {
-            hevc.validate_parameter_sets()?;
-            let mut hvcc = hevc.to_or_get_hvcc().ok_or_else(|| {
+            let mut hvcc = hevc.to_or_get_hvcc()?.ok_or_else(|| {
                 MoqAdapterError::UnsupportedCodec(
                     "HevcVideoConfig lacks both HevcDecoderConfigurationRecord and SPS".to_owned(),
                 )
@@ -554,12 +553,12 @@ pub(crate) fn parse_hevc_payload(
             sig.extend_from_slice(&sps_raw);
             sig.extend_from_slice(&pps_raw);
 
-            let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
+            let hvcc = HevcDecoderConfigurationRecord::try_from_parameter_sets(
                 found_vps.into_iter().collect(),
                 vec![sps_raw],
                 vec![pps_raw],
                 &sps,
-            );
+            )?;
             Some((sig, VideoConfig::try_from(hvcc)?))
         } else {
             None
