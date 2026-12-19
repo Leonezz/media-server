@@ -1,30 +1,216 @@
+use std::{io, sync::Arc};
+
+use client_utils::{dial::DialStage, errors::ClientUtilsError};
 use thiserror::Error;
+use yams_diagnostics::{
+    Diagnostic, DiagnosticReport, Field, Reason, Value, find_source, reason, typed_causes,
+    with_context,
+};
 
 /// Safe capture hints shared by the headless and graphical clients.
 pub const MISSING_INIT: &str = "No MP4 initialization (moov). Open the HLS/DASH manifest, or open the local fragment with its matching initialization file (--init).";
 pub const MISSING_FRAGMENT: &str = "Media data (mdat) without a fragment header (moof). Open regular MP4 locally, or use a fragmented MP4 stream.";
 
+/// Small, localizable terminal state. No client error or network input survives
+/// in a tab after the collector and its inspector buffers are released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum CaptureIssue {
+    #[error(
+        "Capture limit reached ({max_bytes} bytes / {max_records} records). Retained the captured prefix."
+    )]
+    Limit {
+        max_bytes: usize,
+        max_records: usize,
+    },
+    #[error("{MISSING_INIT}")]
+    MissingInit,
+    #[error("{MISSING_FRAGMENT}")]
+    MissingFragment,
+    #[error("Server returned HTTP {0}")]
+    HttpStatus(u16),
+    #[error("Capture timed out")]
+    Timeout,
+    #[error("Connection refused")]
+    Refused,
+    #[error("Authentication failed")]
+    Authentication,
+    #[error("TLS setup failed")]
+    Tls,
+    #[error("Could not resolve stream host")]
+    Resolve,
+    #[error("Stream capture failed")]
+    Other,
+}
+
+#[with_context]
 #[derive(Debug, Error)]
 pub enum LiveCaptureError {
-    #[error("invalid stream URL: {0}")]
-    InvalidUrl(String),
-
+    #[context(from = url::ParseError)]
+    #[error("invalid stream URL")]
+    InvalidUrl,
+    #[error("missing stream host")]
+    MissingHost,
     #[error("Strip transport requires HTTP-FLV, HTTP-fMP4, HLS or DASH")]
     StripTransportUnsupported,
-
     #[error("timed out waiting for capture to stop")]
     StopTimeout,
-
     #[error("WHIP and WHEP capture is not supported")]
     UnsupportedWebRtc,
-
     #[error(
-        "unsupported protocol scheme `{0}` (supported: HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, MoQ)"
+        "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, MoQ)"
     )]
-    UnsupportedScheme(String),
-
-    #[error("client session error: {0}")]
-    ClientFailed(String),
+    UnsupportedScheme,
+    #[error("{}", .0.issue())]
+    Session(#[from] Arc<CaptureFailure>),
 }
 
 pub type LiveCaptureResult<T> = Result<T, LiveCaptureError>;
+
+impl Diagnostic for LiveCaptureError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::InvalidUrl(_) => reason!("capture.invalid_url"),
+            Self::MissingHost => reason!("capture.missing_host"),
+            Self::StripTransportUnsupported => reason!("capture.strip_unsupported"),
+            Self::StopTimeout => reason!("capture.stop_timeout"),
+            Self::UnsupportedWebRtc | Self::UnsupportedScheme => {
+                reason!("capture.unsupported_protocol")
+            }
+            Self::Session(error) => return error.diagnostic(),
+        })
+    }
+}
+
+impl LiveCaptureError {
+    pub fn public_message(&self) -> String {
+        let report =
+            DiagnosticReport::capture(self).with_fallback(self.diagnostic_or("capture.failed"));
+        format!("{self} ({report})")
+    }
+}
+
+/// A completed pull retains its original source for all stop waiters.
+#[with_context]
+#[derive(Debug, Error)]
+pub enum CaptureFailure {
+    #[error("capture limit reached")]
+    Limit {
+        max_bytes: usize,
+        max_records: usize,
+    },
+    #[context]
+    #[error("HTTP-FLV capture failed")]
+    HttpFlv,
+    #[context]
+    #[error("HTTP-fMP4 capture failed")]
+    HttpFmp4,
+    #[context]
+    #[error("HLS capture failed")]
+    Hls,
+    #[context]
+    #[error("DASH capture failed")]
+    Dash,
+    #[context]
+    #[error("RTMP capture failed")]
+    Rtmp,
+    #[context]
+    #[error("RTSP capture failed")]
+    Rtsp,
+    #[context]
+    #[error("MoQ capture failed")]
+    Moq,
+}
+
+impl Diagnostic for CaptureFailure {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Limit {
+                max_bytes,
+                max_records,
+            } => {
+                reason!(
+                    "capture.limit",
+                    max_bytes = *max_bytes,
+                    max_records = *max_records
+                )
+            }
+            Self::HttpFlv(source)
+            | Self::HttpFmp4(source)
+            | Self::Hls(source)
+            | Self::Dash(source)
+            | Self::Rtmp(source)
+            | Self::Rtsp(source)
+            | Self::Moq(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("capture.pull")),
+        })
+    }
+}
+
+impl CaptureFailure {
+    pub fn issue(&self) -> CaptureIssue {
+        use CaptureIssue as Issue;
+        if let Self::Limit {
+            max_bytes,
+            max_records,
+        } = *self
+        {
+            return Issue::Limit {
+                max_bytes,
+                max_records,
+            };
+        }
+        // Stable diagnostic fields select a display hint only. Retry, stop and
+        // protocol behavior always use the original typed error.
+        let reason = self.diagnostic_or("capture.pull");
+        match reason.code() {
+            "mp4.missing_moov" => Issue::MissingInit,
+            "mp4.missing_moof" => Issue::MissingFragment,
+            "http.status" => reason
+                .fields()
+                .iter()
+                .find_map(|field| match *field {
+                    Field {
+                        key: "status",
+                        value: Value::Unsigned(code @ 100..=599),
+                    } => Some(Issue::HttpStatus(code as u16)),
+                    _ => None,
+                })
+                .unwrap_or(Issue::Other),
+            "io.timeout"
+            | "client.dial_timeout"
+            | "client.delivery_timeout"
+            | "client.read_timeout"
+            | "client.timeout"
+            | "rtmp.read_idle"
+            | "rtmp.write_stall"
+            | "rtsp.write_stall" => Issue::Timeout,
+            "io.connection_refused" => Issue::Refused,
+            "http.auth_challenge" | "rtsp.authentication" => Issue::Authentication,
+            "client.tls" => Issue::Tls,
+            "moq.dns" | "moq.no_addresses" => Issue::Resolve,
+            "client.dial" => {
+                for error in typed_causes::<ClientUtilsError>(self) {
+                    match error {
+                        ClientUtilsError::Dial {
+                            stage: DialStage::Resolve,
+                            ..
+                        } => return Issue::Resolve,
+                        ClientUtilsError::ServerName(_)
+                        | ClientUtilsError::TlsInit(_)
+                        | ClientUtilsError::TlsHandshake(_) => return Issue::Tls,
+                        _ => {}
+                    }
+                }
+                match find_source::<io::Error>(self).map(io::Error::kind) {
+                    Some(io::ErrorKind::ConnectionRefused) => Issue::Refused,
+                    Some(io::ErrorKind::TimedOut) => Issue::Timeout,
+                    _ => Issue::Other,
+                }
+            }
+            _ => Issue::Other,
+        }
+    }
+}

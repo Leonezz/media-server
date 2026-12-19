@@ -6,7 +6,7 @@ pub use capture::{
     CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol, LiveStatus,
     open_recording, open_recording_observed, redact_url,
 };
-pub use errors::{LiveCaptureError, LiveCaptureResult};
+pub use errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResult};
 
 #[cfg(test)]
 mod tests {
@@ -376,6 +376,51 @@ mod tests {
         format!("http://127.0.0.1:{port}/secret-stream.flv?key=signed-secret")
     }
 
+    #[test]
+    fn rejected_captures_share_a_typed_cause_without_copying_or_rewriting_peer_text() {
+        for (ext, variant) in [
+            ("flv", "HttpFlv"),
+            ("m4s", "HttpFmp4"),
+            ("m3u8", "Hls"),
+            ("mpd", "Dash"),
+        ] {
+            let response = Bytes::from_static(
+                b"HTTP/1.1 403 PRIVATE_RESPONSE\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            // Substituting query values in the formatted error used to recursively
+            // expand the redaction marker when a value also appeared in it.
+            let url =
+                serve_http(response).replace(".flv?", &format!(".{ext}?")) + &"&k=e".repeat(32);
+            let handle = LiveCaptureHandle::start(url).unwrap();
+            wait_for_eof(&handle);
+            assert_eq!(
+                handle.status(),
+                LiveStatus::Failed(CaptureIssue::HttpStatus(403))
+            );
+            let original = handle.failure().unwrap();
+            for _ in 0..2 {
+                let error = handle.stop_and_wait(Duration::ZERO).unwrap_err();
+                let LiveCaptureError::Session(source) = &error else {
+                    panic!("{error:?}")
+                };
+                assert!(Arc::ptr_eq(source, &original));
+                let message = error.public_message();
+                assert!(
+                    message.contains(&format!("CaptureFailure::{variant}")),
+                    "{message}"
+                );
+                for field in ["http.status", "status=403", "capture.pull", "capture.rs:"] {
+                    assert!(message.contains(field), "{message}");
+                }
+                assert!(message.len() < 1024);
+                let rendered = format!("{message} {error:?}");
+                for private in ["PRIVATE_", "secret", "[redacted]", "http://"] {
+                    assert!(!rendered.contains(private), "{rendered}");
+                }
+            }
+        }
+    }
+
     fn wait_for_eof(handle: &LiveCaptureHandle) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
@@ -632,9 +677,10 @@ mod tests {
             let handle =
                 LiveCaptureHandle::start_with_limits(serve_flv(sample_flv()), limits).unwrap();
             wait_for_eof(&handle);
-            assert!(
-                matches!(handle.status(), LiveStatus::Failed(e) if e.contains("Capture limit"))
-            );
+            assert!(matches!(
+                handle.status(),
+                LiveStatus::Failed(CaptureIssue::Limit { .. })
+            ));
             assert!(handle.stop_and_wait(Duration::from_secs(1)).is_err());
             let session = handle.snapshot();
             assert!(session.frames.is_empty());
@@ -652,7 +698,10 @@ mod tests {
         )
         .unwrap();
         wait_for_eof(&handle);
-        assert!(matches!(handle.status(), LiveStatus::Failed(e) if e.contains("Capture limit")));
+        assert!(matches!(
+            handle.status(),
+            LiveStatus::Failed(CaptureIssue::Limit { .. })
+        ));
         let prefix = handle.snapshot();
         assert!(!prefix.frames.is_empty());
         assert!(prefix.source.len() < bytes.len());
@@ -718,6 +767,10 @@ mod tests {
         );
         let err = LiveProtocol::from_url("bad secret").unwrap_err();
         assert!(!err.to_string().contains("secret"));
+        assert!(yams_diagnostics::find_source::<url::ParseError>(&err).is_some());
+        let err = LiveProtocol::from_url("secret://example.org/private").unwrap_err();
+        assert!(matches!(err, LiveCaptureError::UnsupportedScheme));
+        assert!(!format!("{err:?} {}", err.public_message()).contains("secret"));
         assert!(!redact_url("bad secret").contains("secret"));
     }
 
@@ -840,9 +893,10 @@ mod tests {
 
             let bounded = LiveCaptureHandle::start_with_limits(serve(), exact).unwrap();
             wait_for_eof(&bounded);
-            assert!(
-                matches!(bounded.status(), LiveStatus::Failed(e) if e.contains("Capture limit"))
-            );
+            assert!(matches!(
+                bounded.status(),
+                LiveStatus::Failed(CaptureIssue::Limit { .. })
+            ));
             assert!(bounded.snapshot().source.len() < flv.len());
 
             let short = LiveCaptureHandle::start_with_options(
@@ -857,7 +911,10 @@ mod tests {
             )
             .unwrap();
             wait_for_eof(&short);
-            assert!(matches!(short.status(), LiveStatus::Failed(e) if e.contains("Capture limit")));
+            assert!(matches!(
+                short.status(),
+                LiveStatus::Failed(CaptureIssue::Limit { .. })
+            ));
             let prefix = short.snapshot();
             assert_eq!(prefix.packets.len() + 1, parsed.packets.len());
             assert_eq!(
@@ -1125,7 +1182,11 @@ mod tests {
                 )
                 .unwrap();
                 wait_for_eof(&handle);
-                assert!(matches!(handle.status(), LiveStatus::Failed(e) if !e.contains("secret")));
+                assert!(matches!(handle.status(), LiveStatus::Failed(_)));
+                let error = handle.stop_and_wait(Duration::from_secs(1)).unwrap_err();
+                let message = format!("{error:?} {}", error.public_message());
+                assert!(message.contains("CaptureFailure::HttpFlv"), "{message}");
+                assert!(!message.contains("secret"), "{message}");
                 let session = handle.snapshot();
                 assert!(session.packets.is_empty());
                 if strip_transport {

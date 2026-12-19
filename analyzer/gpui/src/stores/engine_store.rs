@@ -17,7 +17,7 @@ use analyzer_app::{
 };
 use analyzer_core::{FrameId, SourceId};
 use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, HybridVideoDecoder, YuvHistogram};
-use analyzer_live::{LiveCaptureHandle, LiveProtocol, LiveStatus};
+use analyzer_live::{CaptureFailure, LiveCaptureHandle, LiveProtocol, LiveStatus};
 use analyzer_runtime::{
     Export, OpenedSession,
     decode::{
@@ -29,6 +29,7 @@ use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use gpui_kit::component::WindowExt as _;
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
+use yams_diagnostics::{Diagnostic, log_failure};
 
 use super::viewport::BlockOverlay;
 
@@ -646,6 +647,26 @@ impl EngineStore {
                             let event = if status.is_terminal() {
                                 // Keep only the status for the toolbar. The collector and its
                                 // mutable buffers may be released after this last update.
+                                if let Some(error) = handle.failure() {
+                                    match &*error {
+                                        CaptureFailure::Limit { .. } => log_failure!(
+                                            WARN,
+                                            "analyzer.capture",
+                                            error.as_ref(),
+                                            error.diagnostic_or("capture.limit"),
+                                            "Capture reached its retention limit",
+                                            session_id = sid.0
+                                        ),
+                                        _ => log_failure!(
+                                            ERROR,
+                                            "analyzer.capture",
+                                            error.as_ref(),
+                                            error.diagnostic_or("capture.failed"),
+                                            "Stream capture failed",
+                                            session_id = sid.0
+                                        ),
+                                    }
+                                }
                                 store.live_handles.remove(&sid);
                                 store.caches.entry(sid).or_default().terminal_status =
                                     Some(status.clone());

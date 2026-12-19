@@ -18,38 +18,23 @@ use client_utils::{
     },
 };
 use codec_common::video::VideoConfig;
-use dash_client::{
-    client::{DashClient, DashClientConfig},
-    errors::DashClientError,
-};
-use hls_client::{
-    client::{HlsClient, HlsClientConfig},
-    errors::HlsClientError,
-};
-use httpflv_client::{
-    client::{HttpFlvClient, HttpFlvClientConfig},
-    errors::HttpFlvClientError,
-};
-use httpfmp4_client::{
-    client::{HttpFmp4Client, HttpFmp4ClientConfig},
-    errors::HttpFmp4ClientError,
-};
+use dash_client::client::{DashClient, DashClientConfig};
+use hls_client::client::{HlsClient, HlsClientConfig};
+use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
+use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::MediaFrame;
 use moq_client::client::{MoqClient, MoqClientConfig};
-use moq_client::errors::MoqClientError;
-use mp4_adapter::errors::Mp4AdapterError;
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
-use rtmp_client::errors::RtmpClientError;
 use rtsp_client::client::{RtspClient, RtspClientConfig};
-use rtsp_client::errors::RtspClientError;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::bytes::Bytes;
 use url::{Position, Url};
 use wire_codec::WireEncode;
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, find_source, frame};
 
 use crate::{
     accumulator::LiveSessionAccumulator,
-    errors::{LiveCaptureError, LiveCaptureResult},
+    errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResult},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,9 +57,12 @@ impl LiveProtocol {
     }
 
     pub fn from_url(raw: &str) -> LiveCaptureResult<(Self, InputFormat)> {
-        let parsed = Url::parse(raw).map_err(|e| LiveCaptureError::InvalidUrl(e.to_string()))?;
+        Self::from_parsed(&Url::parse(raw)?)
+    }
+
+    fn from_parsed(parsed: &Url) -> LiveCaptureResult<(Self, InputFormat)> {
         match parsed.scheme() {
-            "http" | "https" => match HttpMediaRoute::from_url(&parsed) {
+            "http" | "https" => match HttpMediaRoute::from_url(parsed) {
                 Some(HttpMediaRoute::MoqWebTransport) => Ok((Self::Moq, InputFormat::Unknown)),
                 Some(HttpMediaRoute::Hls) => Ok((Self::Hls, InputFormat::Mp4)),
                 Some(HttpMediaRoute::Dash) => Ok((Self::Dash, InputFormat::Mp4)),
@@ -89,7 +77,7 @@ impl LiveProtocol {
             "rtmp" | "rtmps" => Ok((Self::Rtmp, InputFormat::Unknown)),
             "rtsp" | "rtsps" => Ok((Self::Rtsp, InputFormat::Rtsp)),
             "moq" | "moqt" | "quic" | "wt" => Ok((Self::Moq, InputFormat::Unknown)),
-            other => Err(LiveCaptureError::UnsupportedScheme(other.to_owned())),
+            _ => Err(LiveCaptureError::UnsupportedScheme),
         }
     }
 }
@@ -112,7 +100,7 @@ pub enum LiveStatus {
         packets: usize,
         bytes: usize,
     },
-    Failed(String),
+    Failed(CaptureIssue),
 }
 
 impl LiveStatus {
@@ -276,29 +264,32 @@ struct Inbox {
     bytes: usize,
     records: usize,
     paused: bool,
-    status: LiveStatus,
+    outcome: Option<Result<(), Arc<CaptureFailure>>>,
     full: bool,
 }
 
 impl Inbox {
-    fn update_status(&mut self) {
-        if self.status.is_terminal() {
-            return;
-        }
+    fn status(&self) -> LiveStatus {
         let (frames, packets, bytes) = (self.frames, self.packets, self.bytes);
-        self.status = if self.paused {
-            LiveStatus::Paused {
+        match &self.outcome {
+            Some(Err(error)) => LiveStatus::Failed(error.issue()),
+            Some(Ok(())) => LiveStatus::Stopped {
                 frames,
                 packets,
                 bytes,
-            }
-        } else {
-            LiveStatus::Streaming {
+            },
+            None if self.paused => LiveStatus::Paused {
                 frames,
                 packets,
                 bytes,
-            }
-        };
+            },
+            None if self.records == 0 => LiveStatus::Connecting,
+            None => LiveStatus::Streaming {
+                frames,
+                packets,
+                bytes,
+            },
+        }
     }
 }
 
@@ -321,7 +312,7 @@ impl Feed {
                 packets: 0,
                 bytes,
                 records: 0,
-                status: LiveStatus::Connecting,
+                outcome: None,
                 paused: false,
                 full: false,
             }),
@@ -347,7 +338,7 @@ impl Feed {
             _ => input.cost(),
         };
         let mut inbox = self.inbox.lock().unwrap();
-        if inbox.full || inbox.status.is_terminal() {
+        if inbox.full || inbox.outcome.is_some() {
             return Err(ClientUtilsError::SinkClosed);
         }
         if inbox.bytes.saturating_add(bytes) > self.limits.max_bytes
@@ -370,26 +361,21 @@ impl Feed {
         inbox.bytes += bytes;
         inbox.records += count;
         inbox.pending.push(input);
-        inbox.update_status();
         Ok(())
     }
 
-    fn finish(&self, result: Result<(), String>) {
+    fn finish(&self, result: Result<(), CaptureFailure>) {
         let mut inbox = self.inbox.lock().unwrap();
-        inbox.status = if inbox.full {
-            LiveStatus::Failed(format!(
-                "Capture limit reached ({} bytes / {} records). Retained the captured prefix.",
-                self.limits.max_bytes, self.limits.max_records
-            ))
-        } else if let Err(error) = result {
-            LiveStatus::Failed(error)
+        // Once a limit closes the sink, its own SinkClosed error must not
+        // replace the actual reason the immutable prefix ended.
+        inbox.outcome = Some(if inbox.full {
+            Err(Arc::new(CaptureFailure::Limit {
+                max_bytes: self.limits.max_bytes,
+                max_records: self.limits.max_records,
+            }))
         } else {
-            LiveStatus::Stopped {
-                frames: inbox.frames,
-                packets: inbox.packets,
-                bytes: inbox.bytes,
-            }
-        };
+            result.map_err(Arc::new)
+        });
         self.finished.notify_all();
     }
 }
@@ -576,14 +562,13 @@ impl LiveCaptureHandle {
         options: CaptureOptions,
     ) -> LiveCaptureResult<Arc<Self>> {
         let url = url.into();
-        let (protocol, format) = LiveProtocol::from_url(&url)?;
+        let parsed_url = Url::parse(&url)?;
+        let (protocol, format) = LiveProtocol::from_parsed(&parsed_url)?;
         if options.strip_transport && !protocol.supports_strip() {
             return Err(LiveCaptureError::StripTransportUnsupported);
         }
-        let parsed_url =
-            Url::parse(&url).map_err(|e| LiveCaptureError::InvalidUrl(e.to_string()))?;
         if !parsed_url.has_host() {
-            return Err(LiveCaptureError::InvalidUrl("missing host".into()));
+            return Err(LiveCaptureError::MissingHost);
         }
         let display_name = redact_url(&url);
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
@@ -605,119 +590,58 @@ impl LiveCaptureHandle {
             // Only the stop branch below owns cancellation. Stop during setup
             // is reported as Cancelled because there is no session report yet.
             let pull = async move {
-                let result = match protocol {
+                let session = SessionOptions::ordered();
+                let strip = options.strip_transport;
+                let control = Some(&mut control_rx);
+                match protocol {
                     LiveProtocol::HttpFlv => {
-                        let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig{session:SessionOptions::ordered(),..Default::default()});
-                        if options.strip_transport {
-                            client.with_tap(FlvTagsOnly(tap))
-                                .pull(&parsed_url, &mut sink, Some(&mut control_rx)).await
+                        let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig {
+                            session, ..Default::default()
+                        });
+                        let result = if strip {
+                            client.with_tap(FlvTagsOnly(tap)).pull(&parsed_url, &mut sink, control).await
                         } else {
-                            client.with_tap(tap)
-                                .pull(&parsed_url, &mut sink, Some(&mut control_rx)).await
-                        }
+                            client.with_tap(tap).pull(&parsed_url, &mut sink, control).await
+                        };
+                        capture_result(result, CaptureFailure::HttpFlv, strip)
                     }
-                        .map(|_| ())
-                        .or_else(|e| match e {
-                            HttpFlvClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
-                            HttpFlvClientError::UnexpectedHttpStatus { status, .. }
-                            | HttpFlvClientError::ClientUtils(ClientUtilsError::HttpStatus { status, .. }) =>
-                                Err(format!("HTTP-FLV request returned HTTP {status}")),
-                            // Protocol errors may include the offending header or status line.
-                            HttpFlvClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) =>
-                                Err("HTTP-FLV protocol error".to_owned()),
-                            other => Err(other.to_string()),
-                        }),
-                    LiveProtocol::HttpFmp4 => HttpFmp4Client::<NativeHttp1Backend>::new(
-                        HttpFmp4ClientConfig {
-                            session: SessionOptions::ordered(),
-                            ..Default::default()
-                        },
-                    )
-                    .with_tap(IsobmffHttpTap::new(tap, options.strip_transport))
-                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
-                    .await
-                    .map(|_| ())
-                    .or_else(|e| match e {
-                        HttpFmp4ClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
-                        HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::MissingMoov) => {
-                            Err(crate::errors::MISSING_INIT.to_owned())
-                        }
-                        HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::MissingMoof) => {
-                            Err(crate::errors::MISSING_FRAGMENT.to_owned())
-                        }
-                        HttpFmp4ClientError::UnexpectedHttpStatus { status, .. }
-                        | HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpStatus {
-                            status,
-                            ..
-                        }) => Err(format!("HTTP-fMP4 request returned HTTP {status}")),
-                        HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
-                            Err("HTTP-fMP4 protocol error".to_owned())
-                        }
-                        other => Err(other.to_string()),
-                    }),
-                    LiveProtocol::Hls => HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
-                        session: SessionOptions::ordered(),
-                        ..Default::default()
-                    })
-                    .with_tap(IsobmffHttpTap::new(tap, options.strip_transport))
-                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
-                    .await
-                    .map(|_| ())
-                    .or_else(|e| match e {
-                        HlsClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
-                        HlsClientError::UnexpectedHttpStatus { status, .. }
-                        | HlsClientError::ClientUtils(ClientUtilsError::HttpStatus {
-                            status,
-                            ..
-                        }) => Err(format!("HLS request returned HTTP {status}")),
-                        HlsClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
-                            Err("HLS protocol error".to_owned())
-                        }
-                        other => Err(other.to_string()),
-                    }),
-                    LiveProtocol::Dash => DashClient::<NativeHttp1Backend>::new(DashClientConfig {
-                        session: SessionOptions::ordered(),
-                        ..Default::default()
-                    })
-                    .with_tap(IsobmffHttpTap::new(tap, options.strip_transport))
-                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
-                    .await
-                    .map(|_| ())
-                    .or_else(|e| match e {
-                        DashClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
-                        DashClientError::UnexpectedHttpStatus { status, .. }
-                        | DashClientError::ClientUtils(ClientUtilsError::HttpStatus {
-                            status,
-                            ..
-                        }) => Err(format!("DASH request returned HTTP {status}")),
-                        DashClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
-                            Err("DASH protocol error".to_owned())
-                        }
-                        other => Err(other.to_string()),
-                    }),
-                    LiveProtocol::Rtmp => RtmpClient::new(RtmpClientConfig{session:SessionOptions::ordered(),..Default::default()})
-                        .with_tap(tap)
-                        .pull(&url, &mut sink, Some(&mut control_rx))
-                        .await.map(|_| ()).or_else(|error| match error {
-                            RtmpClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
-                            other => Err(other.to_string()),
-                        }),
-                    LiveProtocol::Rtsp => RtspClient::new(RtspClientConfig{session:SessionOptions::ordered(),..Default::default()})
-                        .with_tap(tap)
-                        .pull(&url, &mut sink, Some(&mut control_rx))
-                        .await.map(|_| ()).or_else(|error| match error {
-                            RtspClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
-                            other => Err(other.to_string()),
-                        }),
-                    LiveProtocol::Moq => MoqClient::new(MoqClientConfig{session:SessionOptions::ordered(),..Default::default()})
-                        .with_tap(tap)
-                        .pull_into_sink(&url, sink, Some(control_rx))
-                        .await.or_else(|error| match error {
-                            MoqClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
-                            other => Err(other.to_string()),
-                        }),
-                };
-                result.map_err(|error| redact_error(error, &parsed_url))
+                    LiveProtocol::HttpFmp4 => capture_result(
+                        HttpFmp4Client::<NativeHttp1Backend>::new(HttpFmp4ClientConfig { session, ..Default::default() })
+                            .with_tap(IsobmffHttpTap::new(tap, strip))
+                            .pull(&parsed_url, &mut sink, control).await,
+                        CaptureFailure::HttpFmp4, strip,
+                    ),
+                    LiveProtocol::Hls => capture_result(
+                        HlsClient::<NativeHttp1Backend>::new(HlsClientConfig { session, ..Default::default() })
+                            .with_tap(IsobmffHttpTap::new(tap, strip))
+                            .pull(&parsed_url, &mut sink, control).await,
+                        CaptureFailure::Hls, strip,
+                    ),
+                    LiveProtocol::Dash => capture_result(
+                        DashClient::<NativeHttp1Backend>::new(DashClientConfig { session, ..Default::default() })
+                            .with_tap(IsobmffHttpTap::new(tap, strip))
+                            .pull(&parsed_url, &mut sink, control).await,
+                        CaptureFailure::Dash, strip,
+                    ),
+                    LiveProtocol::Rtmp => capture_result(
+                        RtmpClient::new(RtmpClientConfig { session, ..Default::default() })
+                            .with_tap(tap)
+                            .pull(&url, &mut sink, control).await,
+                        CaptureFailure::Rtmp, strip,
+                    ),
+                    LiveProtocol::Rtsp => capture_result(
+                        RtspClient::new(RtspClientConfig { session, ..Default::default() })
+                            .with_tap(tap)
+                            .pull(&url, &mut sink, control).await,
+                        CaptureFailure::Rtsp, strip,
+                    ),
+                    LiveProtocol::Moq => capture_result(
+                        MoqClient::new(MoqClientConfig { session, ..Default::default() })
+                            .with_tap(tap)
+                            .pull_into_sink(&url, sink, Some(control_rx)).await,
+                        CaptureFailure::Moq, strip,
+                    ),
+                }
             };
             tokio::pin!(pull);
             let result = tokio::select! {
@@ -748,7 +672,20 @@ impl LiveCaptureHandle {
     }
 
     pub fn status(&self) -> LiveStatus {
-        self.feed.inbox.lock().unwrap().status.clone()
+        self.feed.inbox.lock().unwrap().status()
+    }
+
+    /// The original error is owned by the handle, never by the UI summary.
+    pub fn failure(&self) -> Option<Arc<CaptureFailure>> {
+        self.feed
+            .inbox
+            .lock()
+            .unwrap()
+            .outcome
+            .as_ref()?
+            .as_ref()
+            .err()
+            .cloned()
     }
 
     pub fn snapshot(&self) -> AnalysisSession {
@@ -769,7 +706,7 @@ impl LiveCaptureHandle {
         let mut publisher = self.publisher.lock().unwrap();
         let (pending, terminal) = {
             let mut inbox = self.feed.inbox.lock().unwrap();
-            let terminal = inbox.status.is_terminal();
+            let terminal = inbox.outcome.is_some();
             if respect_pause && inbox.paused && !terminal {
                 return None;
             }
@@ -800,7 +737,6 @@ impl LiveCaptureHandle {
     pub fn set_paused(&self, is_paused: bool) {
         let mut inbox = self.feed.inbox.lock().unwrap();
         inbox.paused = is_paused;
-        inbox.update_status();
     }
 
     pub fn stop(&self) {
@@ -813,12 +749,12 @@ impl LiveCaptureHandle {
         let (inbox, _) = self
             .feed
             .finished
-            .wait_timeout_while(inbox, timeout, |i| !i.status.is_terminal())
+            .wait_timeout_while(inbox, timeout, |i| i.outcome.is_none())
             .unwrap();
-        match &inbox.status {
-            LiveStatus::Stopped { .. } => Ok(()),
-            LiveStatus::Failed(error) => Err(LiveCaptureError::ClientFailed(error.clone())),
-            _ => Err(LiveCaptureError::StopTimeout),
+        match &inbox.outcome {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(LiveCaptureError::Session(error.clone())),
+            None => Err(LiveCaptureError::StopTimeout),
         }
     }
 
@@ -833,24 +769,26 @@ impl Drop for LiveCaptureHandle {
     }
 }
 
-fn redact_error(mut error: String, url: &Url) -> String {
-    error = error.replace(url.as_str(), &redact_url(url.as_str()));
-    for value in [
-        url.username(),
-        url.password().unwrap_or_default(),
-        url.path(),
-        url.query().unwrap_or_default(),
-    ] {
-        if !value.is_empty() && value != "/" {
-            error = error.replace(value, "[redacted]");
-        }
+#[track_caller]
+fn capture_result<T, E>(
+    result: Result<T, E>,
+    wrap: fn(ContextError) -> CaptureFailure,
+    strip_transport: bool,
+) -> Result<(), CaptureFailure>
+where
+    E: std::error::Error + Diagnostic + Send + Sync + 'static,
+{
+    if let Err(error) = &result
+        && matches!(
+            find_source::<ClientUtilsError>(error),
+            Some(ClientUtilsError::Cancelled)
+        )
+    {
+        return Ok(());
     }
-    for (_, value) in url.query_pairs() {
-        if !value.is_empty() {
-            error = error.replace(value.as_ref(), "[redacted]");
-        }
-    }
-    error
+    result.map(|_| ()).ctx(wrap, |e| {
+        frame!("capture.pull", strip_transport).with_reason(e.diagnostic())
+    })
 }
 
 #[cfg(test)]

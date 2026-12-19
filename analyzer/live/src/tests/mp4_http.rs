@@ -89,7 +89,15 @@ fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
             .replace("/secret-stream.flv?", "/hls/live/segment.m4s?");
         let handle = LiveCaptureHandle::start(url).unwrap();
         wait_for_eof(&handle);
-        assert_eq!(handle.status(), LiveStatus::Failed(hint.to_owned()));
+        let LiveStatus::Failed(issue) = handle.status() else {
+            panic!("expected a fragment error")
+        };
+        assert_eq!(issue.to_string(), hint);
+        let error = handle.stop_and_wait(Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.to_string(), hint);
+        assert!(
+            yams_diagnostics::find_source::<mp4_adapter::errors::Mp4AdapterError>(&error).is_some()
+        );
         assert!(handle.snapshot().frames.is_empty());
     }
 }
