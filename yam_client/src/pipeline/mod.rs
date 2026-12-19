@@ -137,6 +137,43 @@ async fn join_stoppable<T>(
     }
 }
 
+// Delayed requests belong to the session future. A protocol failure, a
+// dropped caller or an early EOF must drop even a blocked control send.
+async fn with_controls<T, C>(
+    session: impl Future<Output = T>,
+    tx: mpsc::Sender<C>,
+    mut controls: Vec<(Duration, C)>,
+) -> T {
+    if controls.is_empty() {
+        drop(tx);
+        return session.await;
+    }
+    controls.sort_by_key(|(after, _)| *after);
+    let start = tokio::time::Instant::now();
+    let schedule = async move {
+        for (after, control) in controls {
+            if let Some(delay) = after.checked_sub(start.elapsed()) {
+                tokio::time::sleep(delay).await;
+            }
+            // The receiver may stop accepting control before returning its report.
+            if tx.send(control).await.is_err() {
+                tracing::debug!(
+                    operation = "client.schedule",
+                    code = "client.control_closed",
+                    "Session ended before all scheduled controls could be sent"
+                );
+                return;
+            }
+        }
+    };
+    tokio::pin!(session);
+    tokio::select! {
+        biased;
+        result = &mut session => result,
+        () = schedule => session.await,
+    }
+}
+
 fn spawn_cancel_bridge<C: Send + 'static>(
     cancel: CancellationToken,
     hard_cancel: CancellationToken,

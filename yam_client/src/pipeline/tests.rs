@@ -7,6 +7,42 @@ use crate::{
     },
 };
 
+#[tokio::test(start_paused = true)]
+async fn scheduled_controls_stay_with_the_session_on_error_backpressure_and_drop() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let start = tokio::time::Instant::now();
+    let delay = Duration::from_millis;
+    let failure = async {
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(start.elapsed(), delay(10));
+        assert_eq!(rx.recv().await, Some(2));
+        assert_eq!(start.elapsed(), delay(20));
+        Err::<(), _>(ClientError::Timeout("protocol"))
+    };
+    let controls = vec![(delay(60_000), 3), (delay(20), 2), (delay(10), 1)];
+    let result = with_controls(failure, tx, controls).await;
+    assert!(matches!(result, Err(ClientError::Timeout("protocol"))));
+    assert!(rx.is_closed());
+    assert_eq!(rx.recv().await, None);
+    assert_eq!(start.elapsed(), delay(20));
+
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(1).unwrap();
+    let run = with_controls(std::future::pending::<()>(), tx, vec![(Duration::ZERO, 2)]);
+    assert!(tokio::time::timeout(delay(10), run).await.is_err());
+    assert!(rx.is_closed());
+    assert_eq!(rx.recv().await, Some(1));
+    assert_eq!(rx.recv().await, None);
+
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let finish = async {
+        tokio::time::sleep(delay(100)).await;
+        42
+    };
+    assert_eq!(with_controls(finish, tx, vec![(delay(10), 1)]).await, 42);
+}
+
 fn capture_gap(tap: &mut ClientTap) {
     use client_utils::tap::{TapEvent, TapQosEvent, WireTap};
 
