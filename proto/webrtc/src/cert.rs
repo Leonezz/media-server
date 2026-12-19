@@ -10,6 +10,7 @@ use rcgen::{
     CertificateParams, DistinguishedName, DnType, IsCa, PKCS_ECDSA_P256_SHA256, PublicKeyData,
     SignatureAlgorithm, SigningKey,
 };
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 
@@ -39,7 +40,9 @@ impl PureRustP256Key {
         let doc = self
             .signing_key
             .to_pkcs8_der()
-            .map_err(|e| WebRtcProtoError::Cert(format!("pkcs8 encode failed: {e}")))?;
+            .ctx(WebRtcProtoError::Cert, |_| {
+                frame!("webrtc.certificate.pkcs8_encode").with_reason(reason!("webrtc.certificate"))
+            })?;
         Ok(doc.as_bytes().to_vec())
     }
 }
@@ -62,10 +65,16 @@ impl SigningKey for PureRustP256Key {
 }
 
 /// WebRTC DTLS certificate bundle + pre-formatted SHA-256 SDP fingerprint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebRtcCertificate {
     pub dtls_cert: DtlsCertificate,
     pub sha256_fingerprint: String,
+}
+
+impl std::fmt::Debug for WebRtcCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebRtcCertificate").finish_non_exhaustive()
+    }
 }
 
 /// Backward-compatible alias used by `webrtc-server`.
@@ -76,7 +85,9 @@ impl WebRtcCertificate {
         let key = PureRustP256Key::generate();
 
         let mut params = CertificateParams::new(Vec::<String>::new())
-            .map_err(|e| WebRtcProtoError::Cert(format!("cert params failed: {e}")))?;
+            .ctx(WebRtcProtoError::Cert, |_| {
+                frame!("webrtc.certificate.cert_params").with_reason(reason!("webrtc.certificate"))
+            })?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::OrganizationName, "YAMS WebRTC");
         dn.push(DnType::CommonName, "yams-webrtc");
@@ -92,9 +103,9 @@ impl WebRtcCertificate {
         serial[0] &= 0x7F; // ensure positive ASN.1 INTEGER
         params.serial_number = Some(serial.to_vec().into());
 
-        let cert = params
-            .self_signed(&key)
-            .map_err(|e| WebRtcProtoError::Cert(format!("self_signed failed: {e}")))?;
+        let cert = params.self_signed(&key).ctx(WebRtcProtoError::Cert, |_| {
+            frame!("webrtc.certificate.self_signed").with_reason(reason!("webrtc.certificate"))
+        })?;
 
         let cert_der = cert.der().to_vec();
         let key_der = key.private_key_pkcs8_der()?;

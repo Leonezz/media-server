@@ -439,12 +439,12 @@ async fn stalled_selection_bounds_work_until_the_late_reply_arrives() {
     assert!(expired.is_none());
     selections.complete(&mut session, expired).unwrap();
     for (index, mut reply) in replies.into_iter().enumerate() {
-        let error = if index == 0 {
-            super::timed_out()
+        let error = reply.try_recv().unwrap().unwrap_err();
+        if index == 0 {
+            assert!(matches!(error, WebRtcSignalingError::OutcomeUnknown));
         } else {
-            WebRtcSignalingError::Unavailable
-        };
-        assert_eq!(reply.try_recv().unwrap(), Err(error));
+            assert!(matches!(error, WebRtcSignalingError::Unavailable));
+        }
     }
     assert!(matches!(
         request(&mut selections, &session).try_recv().unwrap(),

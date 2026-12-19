@@ -8,8 +8,12 @@ use std::{
 use stun_formats::{builder::Signing, message::Message as StunMessage, methods::StunMethod};
 use stun_proto::tx_pool::StunTxConfig;
 use tokio_util::bytes::Bytes;
-use turn_client::engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent};
+use turn_client::{
+    engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent, TurnClientState},
+    errors::TurnClientError,
+};
 use webrtc_formats::sdp_extension::rfc8445::{Candidate, CandidateTcpType};
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame};
 
 use crate::{
     demux::{DemuxKind, demux_packet},
@@ -19,16 +23,31 @@ use crate::{
 };
 
 use super::{
-    FullIceEngine, IceAgent, IceEvent, IcePacketOutput, IcePoll, IceRole, IceState, IceTransmit,
-    ResolvedIceServer,
+    FullIceEngine, IceAgent, IceEvent, IceFailure, IcePacketOutput, IcePoll, IceRole, IceState,
+    IceTransmit, ResolvedIceServer,
     checks::{FullTxTag, new_tagged_tx_id},
 };
+
+type TurnBatch = (TransportId, SocketAddr, Vec<Bytes>);
 
 #[derive(Debug)]
 pub(super) struct TurnClientSlot {
     base_transport: TransportId,
     base_addr: SocketAddr,
     engine: TurnClientEngine,
+}
+
+impl IcePoll {
+    fn turn_result(&mut self, relay: usize, event: TurnClientEvent) {
+        let error = match event {
+            TurnClientEvent::Failed { error } => error,
+            TurnClientEvent::Closed => TurnClientError::Closed,
+            _ => return,
+        };
+        let frame = frame!("ice.turn", relay).with_reason(error.diagnostic());
+        self.failures
+            .push(ContextError::with_frame(error, frame).into_variant(IceFailure::Transaction));
+    }
 }
 
 impl FullIceEngine {
@@ -40,8 +59,11 @@ impl FullIceEngine {
     }
 
     pub(super) fn poll_turn_timers(&mut self, now: Instant, poll: &mut IcePoll) {
-        for slot in &mut self.turn_clients {
+        for (relay, slot) in self.turn_clients.iter_mut().enumerate() {
             let tp = slot.engine.handle_timeout(now);
+            for event in tp.events {
+                poll.turn_result(relay, event);
+            }
             for bytes in tp.transmits {
                 poll.transmits.push(IceTransmit {
                     transport_id: slot.base_transport,
@@ -230,7 +252,7 @@ impl IceAgent {
             return poll;
         };
 
-        for endpoint in &self.ice_servers {
+        for (endpoint_index, endpoint) in self.ice_servers.iter().enumerate() {
             let server_addr = endpoint.addr;
             let server = &endpoint.config;
             let Some(&(base_tid, base_addr)) = self
@@ -259,8 +281,14 @@ impl IceAgent {
                     tx_config: StunTxConfig::default(),
                 };
                 let mut turn_cli = TurnClientEngine::new(cfg);
-                let Ok(alloc_bytes) = turn_cli.start_allocate(now) else {
-                    continue;
+                let alloc_bytes = match turn_cli.start_allocate(now).ctx(IceFailure::Gather, |e| {
+                    frame!("ice.turn.allocate", endpoint_index).with_reason(e.diagnostic())
+                }) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        poll.failures.push(error);
+                        continue;
+                    }
                 };
                 full.turn_clients.push(TurnClientSlot {
                     base_transport: base_tid,
@@ -274,11 +302,17 @@ impl IceAgent {
                 });
             } else if !self.relay_only && server.is_stun() {
                 let tx_id = new_tagged_tx_id(self.session_tag);
-                let Ok(req) = StunMessage::request(StunMethod::BINDING, tx_id)
+                let req = match StunMessage::request(StunMethod::BINDING, tx_id)
                     .finish(Signing::fingerprint())
                     .and_then(|msg| msg.encode())
-                else {
-                    continue;
+                    .ctx(IceFailure::Gather, |e| {
+                        frame!("ice.stun.binding", endpoint_index).with_reason(e.diagnostic())
+                    }) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        poll.failures.push(error);
+                        continue;
+                    }
                 };
                 let transmit = full.tx_pool.start_request(
                     now,
@@ -353,17 +387,40 @@ impl IceAgent {
     }
 
     /// Wrap an outbound packet (DTLS / SRTP / SRTCP) through TURN relay `relay_index`.
-    pub fn wrap_turn_payload(
+    /// Missing or retired slots are stale routes. A live slot that cannot
+    /// encode its payload returns the typed cause to its driver.
+    pub(crate) fn wrap_turn_payload(
         &mut self,
         now: Instant,
         relay_index: usize,
         peer_addr: SocketAddr,
         payload: &[u8],
-    ) -> Option<(TransportId, SocketAddr, Vec<Bytes>)> {
-        let full = self.full.as_mut()?;
-        let slot = full.turn_clients.get_mut(relay_index)?;
-        let pkts = slot.engine.send_to_peer(now, peer_addr, payload).ok()?;
-        Some((slot.base_transport, slot.engine.server_addr(), pkts))
+    ) -> Result<Option<TurnBatch>, IceFailure> {
+        let Some(slot) = self
+            .full
+            .as_mut()
+            .and_then(|full| full.turn_clients.get_mut(relay_index))
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            slot.engine.state(),
+            TurnClientState::Active | TurnClientState::Refreshing
+        ) {
+            return Ok(None);
+        }
+        let packets =
+            slot.engine
+                .send_to_peer(now, peer_addr, payload)
+                .ctx(IceFailure::Relay, |e| {
+                    frame!("ice.turn.wrap", relay = relay_index, bytes = payload.len())
+                        .with_reason(e.diagnostic())
+                })?;
+        Ok(Some((
+            slot.base_transport,
+            slot.engine.server_addr(),
+            packets,
+        )))
     }
 
     pub(super) fn handle_turn_server_packet(
@@ -416,7 +473,7 @@ impl IceAgent {
                 TurnClientEvent::PeerData { peer_addr, data } => {
                     peer_packets.push((peer_addr, data));
                 }
-                _ => {}
+                other => out.poll.turn_result(turn_idx, other),
             }
         }
 

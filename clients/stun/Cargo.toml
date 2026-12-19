@@ -10,7 +10,9 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 futures = { workspace = true }
+tracing = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "macros", "rt", "io-util"] }
 tokio-util = { workspace = true, features = ["codec"] }

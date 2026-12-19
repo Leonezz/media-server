@@ -15,6 +15,7 @@ use client_utils::tap::{NoopTap, TapDir, TapEvent, TapHandshakeEvent, WireTap};
 use stun_formats::message::{Message, MessageFramed};
 use stun_proto::tx_pool::{CompletedStunTx, StunTransactionPool, StunTxConfig, StunTxTimeoutEvent};
 use utils::net::protocol::Protocol;
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use crate::errors::{StunClientError, StunClientResult};
 
@@ -86,14 +87,23 @@ impl<T: WireTap> StunClient<T> {
         server_addr: SocketAddr,
         request: Message,
     ) -> StunClientResult<CompletedStunTx<()>> {
-        let socket = UdpSocket::bind(self.local_addr).await?;
+        let socket = UdpSocket::bind(self.local_addr)
+            .await
+            .ctx(StunClientError::Io, |e| {
+                frame!("stun.udp.bind", port = self.local_addr.port()).with_reason(e.diagnostic())
+            })?;
         let tx_id = *request.transaction_id();
         let raw = Bytes::from(request.encode()?);
 
         let mut pool = StunTransactionPool::new(self.tx_config);
         let t0 = Instant::now();
         let initial = pool.start_request(t0, tx_id, server_addr, raw, false, ());
-        socket.send_to(&initial.bytes, initial.dst).await?;
+        socket
+            .send_to(&initial.bytes, initial.dst)
+            .await
+            .ctx(StunClientError::Io, |e| {
+                frame!("stun.udp.send", bytes = initial.bytes.len()).with_reason(e.diagnostic())
+            })?;
         self.emit_handshake_tap(
             t0,
             TapHandshakeEvent::StunTransaction {
@@ -114,7 +124,7 @@ impl<T: WireTap> StunClient<T> {
 
             tokio::select! {
                 recv = socket.recv_from(&mut recv_buf) => {
-                    let (n, src_addr) = recv?;
+                    let (n, src_addr) = recv.ctx(StunClientError::Io, |e| frame!("stun.udp.receive").with_reason(e.diagnostic()))?;
                     let now = Instant::now();
                     let pkt_slice = &recv_buf[..n];
                     if let Ok(msg) = Message::decode(pkt_slice)
@@ -141,7 +151,8 @@ impl<T: WireTap> StunClient<T> {
                     for ev in pool.handle_timeout(now) {
                         match ev {
                             StunTxTimeoutEvent::Retransmit(transmit) => {
-                                socket.send_to(&transmit.bytes, transmit.dst).await?;
+                                socket.send_to(&transmit.bytes, transmit.dst).await
+                                    .ctx(StunClientError::Io, |e| frame!("stun.udp.retransmit", bytes = transmit.bytes.len()).with_reason(e.diagnostic()))?;
                                 self.emit_handshake_tap(
                                     now,
                                     TapHandshakeEvent::StunTransaction {
@@ -155,7 +166,7 @@ impl<T: WireTap> StunClient<T> {
                                 );
                             }
                             StunTxTimeoutEvent::TimedOut { .. } => {
-                                return Err(StunClientError::Timeout);
+                                return Err(StunClientError::Exhausted {transmissions: self.tx_config.max_transmissions.max(1)});
                             }
                         }
                     }
@@ -176,14 +187,30 @@ impl<T: WireTap> StunClient<T> {
         };
         tcp_socket.set_reuseaddr(true)?;
         if self.local_addr.port() != 0 || !self.local_addr.ip().is_unspecified() {
-            tcp_socket.bind(self.local_addr)?;
+            tcp_socket
+                .bind(self.local_addr)
+                .ctx(StunClientError::Io, |e| {
+                    frame!("stun.tcp.bind", port = self.local_addr.port())
+                        .with_reason(e.diagnostic())
+                })?;
         }
         let connect_t0 = Instant::now();
         let deadline = tokio::time::Instant::now() + self.tx_config.reliable_timeout;
         let stream = tokio::time::timeout_at(deadline, tcp_socket.connect(server_addr))
             .await
-            .map_err(|_| StunClientError::Timeout)??;
-        let _ = stream.set_nodelay(true);
+            .ctx(StunClientError::Timeout, |_| frame!("stun.tcp.connect"))?
+            .ctx(StunClientError::Io, |e| {
+                frame!("stun.tcp.connect").with_reason(e.diagnostic())
+            })?;
+        if let Err(error) = stream.set_nodelay(true) {
+            log_failure!(
+                DEBUG,
+                "stun.tcp.nodelay",
+                &error,
+                error.diagnostic_or("io.failure"),
+                "STUN connection continuing with default Nagle setting"
+            );
+        }
         if T::ENABLED {
             let local_addr = stream.local_addr()?;
             let connect_dur = connect_t0.elapsed();
@@ -205,7 +232,10 @@ impl<T: WireTap> StunClient<T> {
         let initial = pool.start_request(t_send, tx_id, server_addr, raw, true, ());
         tokio::time::timeout_at(deadline, framed.send(request))
             .await
-            .map_err(|_| StunClientError::Timeout)??;
+            .ctx(StunClientError::Timeout, |_| frame!("stun.tcp.send"))?
+            .ctx(StunClientError::Message, |e| {
+                frame!("stun.tcp.send").with_reason(e.diagnostic())
+            })?;
         self.emit_handshake_tap(
             t_send,
             TapHandshakeEvent::StunTransaction {
@@ -219,40 +249,38 @@ impl<T: WireTap> StunClient<T> {
         );
 
         loop {
-            tokio::select! {
-                frame = framed.next() => {
-                    match frame {
-                        Some(Ok(msg)) => {
-                            let now = Instant::now();
-                            let raw_rx = if T::ENABLED {
-                                msg.encode().ok().map(Bytes::from)
-                            } else {
-                                None
-                            };
-                            if let Some(done) = pool.on_response(now, server_addr, msg) {
-                                if let Some(raw_bytes) = raw_rx {
-                                    self.emit_handshake_tap(
-                                        now,
-                                        TapHandshakeEvent::StunTransaction {
-                                            tx_id: *done.tx_id.as_bytes(),
-                                            direction: TapDir::Rx,
-                                            peer_addr: server_addr,
-                                            is_retransmit: false,
-                                            rtt: done.rtt,
-                                            raw: raw_bytes,
-                                        },
-                                    );
-                                }
-                                return Ok(done);
-                            }
-                        }
-                        Some(Err(err)) => return Err(err.into()),
-                        None => return Err(StunClientError::Timeout),
+            let msg = tokio::time::timeout_at(deadline, framed.next())
+                .await
+                .ctx(StunClientError::Timeout, |_| frame!("stun.tcp.receive"))?
+                .ok_or(StunClientError::Closed)?
+                .ctx(StunClientError::Message, |e| {
+                    frame!("stun.tcp.receive").with_reason(e.diagnostic())
+                })?;
+            let now = Instant::now();
+            if let Some(done) = pool.on_response(now, server_addr, msg) {
+                if T::ENABLED {
+                    match done.response.encode() {
+                        Ok(raw) => self.emit_handshake_tap(
+                            now,
+                            TapHandshakeEvent::StunTransaction {
+                                tx_id: *done.tx_id.as_bytes(),
+                                direction: TapDir::Rx,
+                                peer_addr: server_addr,
+                                is_retransmit: false,
+                                rtt: done.rtt,
+                                raw: Bytes::from(raw),
+                            },
+                        ),
+                        Err(error) => log_failure!(
+                            WARN,
+                            "stun.tap",
+                            &error,
+                            error.diagnostic_or("stun.message"),
+                            "Could not record the STUN response"
+                        ),
                     }
                 }
-                _ = tokio::time::sleep_until(deadline) => {
-                    return Err(StunClientError::Timeout);
-                }
+                return Ok(done);
             }
         }
     }
@@ -266,6 +294,25 @@ mod tests {
         attributes::rfc8489::XorMappedAddress, builder::Signing, header::TransactionId,
         methods::StunMethod,
     };
+
+    #[tokio::test]
+    async fn tcp_eof_is_not_a_response_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = StunClient::new(Protocol::Tcp, "127.0.0.1:0".parse().unwrap());
+        let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::fingerprint())
+            .unwrap();
+        let (result, ()) = tokio::join!(client.request(addr, req), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            Framed::new(socket, MessageFramed)
+                .next()
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        assert!(matches!(result, Err(StunClientError::Closed)));
+    }
 
     #[tokio::test]
     async fn test_stun_client_udp_retransmit_and_wire_tap() {

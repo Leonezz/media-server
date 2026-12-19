@@ -26,6 +26,7 @@ use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{sync::mpsc, time};
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::rfc8830::Msid;
+use yams_diagnostics::{ContextError, Diagnostic, frame};
 
 use super::{WebRtcServer, routes::SessionRoutes};
 use crate::{
@@ -481,9 +482,22 @@ fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError
         WebRtcServerError::SessionNotFound(id) => {
             WebRtcSignalingError::NotFound(format!("session not found: {id}"))
         }
-        WebRtcServerError::Negotiation(_) | WebRtcServerError::Sdp(_) => {
+        WebRtcServerError::Negotiation(_) => {
             WebRtcSignalingError::BadRequest("invalid or incompatible SDP".into())
         }
-        _ => WebRtcSignalingError::Internal("session setup failed".into()),
+        WebRtcServerError::Sdp(_)
+        | WebRtcServerError::MediaParameters(_)
+        | WebRtcServerError::Proto(
+            webrtc_proto::errors::WebRtcProtoError::Negotiation(_)
+            | webrtc_proto::errors::WebRtcProtoError::Sdp(_),
+        ) => {
+            let frame = frame!("webrtc.negotiate").with_reason(err.diagnostic());
+            ContextError::with_frame(err, frame)
+                .into_variant(WebRtcSignalingError::InvalidDescription)
+        }
+        _ => {
+            let frame = frame!("webrtc.open").with_reason(err.diagnostic());
+            ContextError::with_frame(err, frame).into_variant(WebRtcSignalingError::Internal)
+        }
     }
 }

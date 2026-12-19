@@ -93,7 +93,15 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             && !rx.initial_pli_sent
         {
             rx.initial_pli_sent = true;
-            let _ = self.request_keyframe(now);
+            if let Err(error) = self.request_keyframe(now) {
+                yams_diagnostics::log_failure!(
+                    DEBUG,
+                    "whep.initial_pli",
+                    &error,
+                    yams_diagnostics::reason!("webrtc.pli"),
+                    "Initial keyframe request failed"
+                );
+            }
         }
     }
 

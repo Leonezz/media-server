@@ -7,13 +7,15 @@ use dimpl::{
     Config, Dtls, DtlsCertificate, KeyingMaterial, Output, SrtpProfile, crypto::rust_crypto,
 };
 
+use yams_diagnostics::{ResultExt, frame, reason};
+
 use crate::{
     cert::format_sha256_fingerprint,
     errors::{WebRtcProtoError, WebRtcProtoResult},
 };
 
 /// Result of driving the DTLS state machine on an incoming packet or timeout.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct DtlsPollResult {
     /// Outgoing DTLS records to send on the active peer transport.
     pub outgoing_packets: Vec<Vec<u8>>,
@@ -27,6 +29,17 @@ pub struct DtlsPollResult {
     pub connected: bool,
     /// True if peer sent `close_notify`.
     pub closed: bool,
+}
+
+impl std::fmt::Debug for DtlsPollResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DtlsPollResult")
+            .field("outgoing_packets", &self.outgoing_packets.len())
+            .field("has_keys", &self.srtp_keys.is_some())
+            .field("connected", &self.connected)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Pure Sans-I/O DTLS endpoint for a single WebRTC session.
@@ -47,7 +60,9 @@ impl DtlsSession {
             Config::builder()
                 .with_crypto_provider(rust_crypto::default_provider())
                 .build()
-                .map_err(|e| WebRtcProtoError::Dtls(format!("dtls config failed: {}", e)))?,
+                .ctx(WebRtcProtoError::Dtls, |_| {
+                    frame!("dtls.configure").with_reason(reason!("dtls.config"))
+                })?,
         );
         let dtls = Dtls::new_12(config, cert, now);
         Ok(Self {
@@ -68,7 +83,9 @@ impl DtlsSession {
             Config::builder()
                 .with_crypto_provider(rust_crypto::default_provider())
                 .build()
-                .map_err(|e| WebRtcProtoError::Dtls(format!("dtls config failed: {}", e)))?,
+                .ctx(WebRtcProtoError::Dtls, |_| {
+                    frame!("dtls.configure").with_reason(reason!("dtls.config"))
+                })?,
         );
         let mut dtls = Dtls::new_12(config, cert, now);
         dtls.set_active(true);
@@ -120,10 +137,19 @@ impl DtlsSession {
     ) -> WebRtcProtoResult<DtlsPollResult> {
         self.dtls
             .handle_timeout(now)
-            .map_err(|e| WebRtcProtoError::Dtls(format!("dtls timeout update failed: {}", e)))?;
+            .ctx(WebRtcProtoError::Dtls, |_| {
+                frame!("dtls.advance", server = self.is_server).with_reason(reason!("dtls.timer"))
+            })?;
         self.dtls
             .handle_packet(packet)
-            .map_err(|e| WebRtcProtoError::Dtls(format!("dtls handle_packet failed: {}", e)))?;
+            .ctx(WebRtcProtoError::Dtls, |_| {
+                frame!(
+                    "dtls.receive",
+                    server = self.is_server,
+                    bytes = packet.len()
+                )
+                .with_reason(reason!("dtls.packet"))
+            })?;
         self.drain_output()
     }
 
@@ -131,7 +157,9 @@ impl DtlsSession {
     pub fn handle_timeout(&mut self, now: Instant) -> WebRtcProtoResult<DtlsPollResult> {
         self.dtls
             .handle_timeout(now)
-            .map_err(|e| WebRtcProtoError::Dtls(format!("dtls handle_timeout failed: {}", e)))?;
+            .ctx(WebRtcProtoError::Dtls, |_| {
+                frame!("dtls.advance", server = self.is_server).with_reason(reason!("dtls.timer"))
+            })?;
         self.drain_output()
     }
 

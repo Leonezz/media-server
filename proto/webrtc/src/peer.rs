@@ -18,12 +18,13 @@ use rtp_formats::{
 };
 use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
+use yams_diagnostics::FailureCount;
 
 use crate::{
     demux::{DemuxKind, demux_packet},
     dtls::{DtlsPollResult, DtlsSession},
     errors::{WebRtcProtoError, WebRtcProtoResult},
-    ice::{IceAgent, IceCredentials, IceEvent, IcePoll},
+    ice::{IceAgent, IceCredentials, IceEvent, IceFailure, IcePoll},
     srtp::SrtpContextPair,
     transport::TransportId,
 };
@@ -199,7 +200,36 @@ pub enum TransportEvent<'a> {
 
 type Route = (TransportId, SocketAddr);
 
+// A driver may defer consuming diagnostics across several engine calls, so
+// retain at most one pending example per phase, independently of packet rate.
+#[derive(Default)]
+struct IceFailures {
+    gather: FailureSample,
+    transaction: FailureSample,
+    relay: FailureSample,
+}
+
+#[derive(Default)]
+struct FailureSample {
+    count: FailureCount,
+    pending: Option<(u64, IceFailure)>,
+}
+
+impl IceFailures {
+    fn record(&mut self, error: IceFailure) {
+        let slot = match error {
+            IceFailure::Gather(_) => &mut self.gather,
+            IceFailure::Transaction(_) => &mut self.transaction,
+            IceFailure::Relay(_) => &mut self.relay,
+        };
+        if let Some(count) = slot.count.record() {
+            slot.pending = Some((count, error));
+        }
+    }
+}
+
 pub struct TransportEngine {
+    failures: IceFailures,
     ice: IceAgent,
     dtls: DtlsSession,
     expected_fingerprint: Option<String>,
@@ -215,6 +245,7 @@ pub struct TransportEngine {
 impl TransportEngine {
     pub fn new(ice: IceAgent, dtls: DtlsSession, expected_fingerprint: Option<String>) -> Self {
         Self {
+            failures: IceFailures::default(),
             ice,
             dtls,
             expected_fingerprint,
@@ -260,6 +291,16 @@ impl TransportEngine {
         self.received.clear();
     }
 
+    /// A sampled candidate failure does not by itself terminate the connection.
+    pub fn pop_ice_failure(&mut self) -> Option<(u64, IceFailure)> {
+        self.failures
+            .gather
+            .pending
+            .take()
+            .or_else(|| self.failures.transaction.pending.take())
+            .or_else(|| self.failures.relay.pending.take())
+    }
+
     pub fn pop_transmit(&mut self) -> Option<Transmit> {
         self.transmits.pop_front()
     }
@@ -282,9 +323,7 @@ impl TransportEngine {
         replacement: Option<DtlsSession>,
     ) -> WebRtcProtoResult<()> {
         if self.closed || self.srtp.is_some() || self.dtls.peer_fingerprint().is_some() {
-            return Err(WebRtcProtoError::Dtls(
-                "cannot replace an active DTLS association".into(),
-            ));
+            return Err(WebRtcProtoError::DtlsActive);
         }
         if let Some(dtls) = replacement {
             self.dtls = dtls;
@@ -431,6 +470,9 @@ impl TransportEngine {
             ice: &self.ice,
             poll: &poll,
         });
+        for error in poll.failures {
+            self.failures.record(error);
+        }
         self.transmits
             .extend(poll.transmits.into_iter().map(|tx| Transmit {
                 transport_id: tx.transport_id,
@@ -503,7 +545,7 @@ impl TransportEngine {
                     src_addr: route.1,
                     raw_len: data.len(),
                     is_rtcp,
-                    plaintext,
+                    plaintext: plaintext.map_err(WebRtcProtoError::from),
                 });
             }
             DemuxKind::Stun | DemuxKind::Unknown => {}
@@ -521,15 +563,15 @@ impl TransportEngine {
         if let Some(actual) = poll.peer_fingerprint.as_deref() {
             let Some(expected) = self.expected_fingerprint.as_deref() else {
                 self.terminate(CloseReason::FingerprintMissing, observe);
-                return Err(WebRtcProtoError::Dtls(
-                    "missing expected remote DTLS fingerprint in SDP".into(),
+                return Err(WebRtcProtoError::DtlsClosed(
+                    CloseReason::FingerprintMissing,
                 ));
             };
             if !expected.eq_ignore_ascii_case(actual) {
-                let error =
-                    format!("DTLS peer fingerprint mismatch: expected {expected}, got {actual}");
                 self.terminate(CloseReason::FingerprintMismatch, observe);
-                return Err(WebRtcProtoError::Dtls(error));
+                return Err(WebRtcProtoError::DtlsClosed(
+                    CloseReason::FingerprintMismatch,
+                ));
             }
         }
         for packet in poll.outgoing_packets {
@@ -546,8 +588,8 @@ impl TransportEngine {
                     .is_some_and(|expected| expected.eq_ignore_ascii_case(actual))
             }) else {
                 self.terminate(CloseReason::FingerprintUnverified, observe);
-                return Err(WebRtcProtoError::Dtls(
-                    "peer certificate fingerprint not verified".into(),
+                return Err(WebRtcProtoError::DtlsClosed(
+                    CloseReason::FingerprintUnverified,
                 ));
             };
             self.srtp = Some(SrtpContextPair::from_dtls_keying_material(
@@ -579,17 +621,15 @@ impl TransportEngine {
         mtu: usize,
         history: Option<&rtp_formats::packet::RtpTrivialPacket>,
     ) -> WebRtcProtoResult<Option<usize>> {
-        let before = self.transmits.len();
-        let size = self.send_rtp(now, raw, mtu)?;
-        if self.transmits.len() == before {
+        let Some(size) = self.send_rtp(now, raw, mtu)? else {
             return Ok(None);
-        }
+        };
         if let Some(packet) = history
             && let Some(last) = self.transmits.back_mut()
         {
             last.history = Some(Box::new(packet.clone()));
         }
-        Ok(size)
+        Ok(Some(size))
     }
 
     pub fn send_rtp(
@@ -612,8 +652,9 @@ impl TransportEngine {
         if size > mtu {
             return Err(RtpError::MTUTooSmall(mtu).into());
         }
-        self.queue(now, Bytes::from(protected), true, None);
-        Ok(Some(size))
+        Ok(self
+            .queue(now, Bytes::from(protected), true, None)
+            .then_some(size))
     }
 
     pub fn send_rtcp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<()> {
@@ -626,36 +667,55 @@ impl TransportEngine {
         Ok(())
     }
 
-    fn queue(&mut self, now: Instant, bytes: Bytes, is_media: bool, fallback: Option<Route>) {
+    fn queue(
+        &mut self,
+        now: Instant,
+        bytes: Bytes,
+        is_media: bool,
+        fallback: Option<Route>,
+    ) -> bool {
         let route = self
             .ice
             .selected_pair()
             .map(|p| (p.transport_id, p.peer_addr))
             .or(fallback);
         let Some((transport_id, dst)) = route else {
-            return;
+            return false;
         };
-        if let TransportId::TurnRelay(index) = transport_id {
-            if let Some((base, server, packets)) =
-                self.ice.wrap_turn_payload(now, index, dst, &bytes)
-            {
-                self.transmits
-                    .extend(packets.into_iter().map(|bytes| Transmit {
-                        transport_id: base,
-                        dst: server,
-                        is_media,
-                        history: None,
-                        bytes,
-                    }));
-            }
+        let (transport_id, dst, bytes) = if let TransportId::TurnRelay(index) = transport_id {
+            let (base, server, mut packets) =
+                match self.ice.wrap_turn_payload(now, index, dst, &bytes) {
+                    Ok(Some(batch)) => batch,
+                    Ok(None) => return false,
+                    Err(error) => {
+                        self.failures.record(error);
+                        return false;
+                    }
+                };
+            // send_to_peer prepends any required ChannelBind or permission
+            // request. Only the last packet carries media and RTP history.
+            let Some(payload) = packets.pop() else {
+                return false;
+            };
+            self.transmits
+                .extend(packets.into_iter().map(|bytes| Transmit {
+                    transport_id: base,
+                    dst: server,
+                    is_media: false,
+                    history: None,
+                    bytes,
+                }));
+            (base, server, payload)
         } else {
-            self.transmits.push_back(Transmit {
-                transport_id,
-                dst,
-                is_media,
-                history: None,
-                bytes,
-            });
-        }
+            (transport_id, dst, bytes)
+        };
+        self.transmits.push_back(Transmit {
+            transport_id,
+            dst,
+            is_media,
+            history: None,
+            bytes,
+        });
+        true
     }
 }

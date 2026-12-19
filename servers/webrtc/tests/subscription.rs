@@ -825,16 +825,16 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                         .delete(WebRtcDeleteSessionRequest { authorization })
                         .await
                         .unwrap_err();
-                    assert_eq!(err, WebRtcSignalingError::Forbidden);
+                    assert!(matches!(err, WebRtcSignalingError::Forbidden));
                 }
                 let wrong_action = WebRtcSelectLayerRequest {
                     authorization: resource(id, ResourceAction::SelectLayer),
                     layer: LayerSelection::Auto,
                 };
-                assert_eq!(
-                    bus.select_layer(wrong_action).await.unwrap_err(),
-                    WebRtcSignalingError::Forbidden
-                );
+                assert!(matches!(
+                    bus.select_layer(wrong_action).await,
+                    Err(WebRtcSignalingError::Forbidden)
+                ));
                 assert!(bus.delete(delete(id)).await.unwrap().deleted);
                 wait_for_subscribers(&tx, 0).await;
             }

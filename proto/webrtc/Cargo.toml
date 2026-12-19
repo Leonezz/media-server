@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 aes = { workspace = true }
 aes-gcm = { workspace = true }
 ctr = { workspace = true }
@@ -42,4 +43,6 @@ wire-codec = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
+turn-formats = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

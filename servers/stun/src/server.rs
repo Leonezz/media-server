@@ -13,10 +13,11 @@ use stun_formats::message::{Message, MessageFramed};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::codec::Framed;
 use utils::net::protocol::Protocol;
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, log_task_exit};
 
 use crate::{
     engine::{StunDatagramAction, StunDiscardReason, StunServerEngine},
-    errors::STUNSessionResult,
+    errors::{STUNSessionError, STUNSessionResult},
     obs::StunServerObs,
 };
 
@@ -65,6 +66,7 @@ impl STUNServer {
         let (obs, guard) = StunServerObs::register(&self.obs_hub, socket.local_addr()?, "udp");
         let mut tasks = tokio::task::JoinSet::new();
         let mut peers = HashMap::new();
+        let mut send_failures = FailureCount::default();
         let engine = Arc::new(self.engine);
         // One extra byte distinguishes a truncated datagram from a complete request.
         let mut buf = [0u8; 4097];
@@ -78,12 +80,22 @@ impl STUNServer {
                             peers.remove(&id);
                             match action {
                                 StunDatagramAction::Reply{bytes,error}=>{
-                                    if let Ok(n)=socket.send_to(&bytes,peer).await{obs.on_reply(n,error);}
+                                    match socket.send_to(&bytes, peer).await {
+                                        Ok(n) => obs.on_reply(n, error),
+                                        Err(cause) => if let Some(count) = send_failures.record() {
+                                            log_failure!(WARN, "stun.udp.reply", &cause,
+                                                cause.diagnostic_or("io.failure"),
+                                                "STUN reply dropped", count = count, bytes = bytes.len());
+                                        },
+                                    }
                                 }
                                 StunDatagramAction::Discard(reason)=>obs.on_discard(reason)
                             }
                         }
-                        Err(err)=>{peers.remove(&err.id());tracing::warn!(%err,"STUN request failed");}
+                        Err(error) => {
+                            peers.remove(&error.id());
+                            log_task_exit!("stun.request", &error);
+                        }
                     }
                 }
                 recv=socket.recv_from(&mut buf)=>{
@@ -104,8 +116,15 @@ impl STUNServer {
                 }
             }
         };
-        tasks.shutdown().await;
-        guard.close("stopped");
+        tasks.abort_all();
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result
+                && !error.is_cancelled()
+            {
+                log_task_exit!("stun.request", &error);
+            }
+        }
+        guard.close(if result.is_ok() { "stopped" } else { "failed" });
         result
     }
 
@@ -117,18 +136,25 @@ impl STUNServer {
         let (obs, guard) = StunServerObs::register(&self.obs_hub, listener.local_addr()?, "tcp");
         let engine = Arc::new(self.engine);
         let capacity = Arc::new(tokio::sync::Semaphore::new(128));
-        let result=server_utils::tcp::serve_tcp(listener,stop,move |stream,peer,shutdown|{
-            let permit=capacity.clone().try_acquire_owned();
-            let (engine,auth,obs)=(engine.clone(),self.auth.clone(),obs.clone());
-            async move{
-                let Ok(_permit)=permit else{return};
-                tokio::select!{
+        let result = server_utils::tcp::serve_tcp(listener, stop, move |stream, peer, shutdown| {
+            let permit = capacity.clone().try_acquire_owned();
+            let (engine, auth, obs) = (engine.clone(), self.auth.clone(), obs.clone());
+            async move {
+                let Ok(_permit) = permit else { return };
+                tokio::select! {
                     _=shutdown.cancelled()=>{},
-                    result=handle_tcp_client(stream,peer,&engine,&auth,&obs)=>if let Err(error)=result{tracing::debug!(%error,%peer,"STUN connection closed");}
+                    result = handle_tcp_client(stream, peer, &engine, &auth, &obs) => {
+                        if let Err(error) = result {
+                            log_failure!(DEBUG, "stun.tcp.session", &error,
+                                error.diagnostic_or("stun.session"),
+                                "STUN connection closed", ipv6 = peer.is_ipv6());
+                        }
+                    }
                 }
             }
-        }).await;
-        guard.close("stopped");
+        })
+        .await;
+        guard.close(if result.is_ok() { "stopped" } else { "failed" });
         Ok(result?)
     }
 }
@@ -210,16 +236,24 @@ async fn handle_tcp_client(
     auth: &SharedStunProvider,
     obs: &StunServerObs,
 ) -> STUNSessionResult<()> {
+    const READ_TIMEOUT: Duration = Duration::from_secs(15);
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
     let mut framed = Framed::new(stream, MessageFramed);
-    while let Some(frame) = tokio::time::timeout(Duration::from_secs(15), framed.next())
+    while let Some(frame) = tokio::time::timeout(READ_TIMEOUT, framed.next())
         .await
-        .map_err(|_| crate::errors::STUNSessionError::Timeout)?
+        .ctx(STUNSessionError::Timeout, |_| {
+            frame!("stun.tcp.receive", timeout_s = READ_TIMEOUT.as_secs())
+        })?
     {
         let msg = match frame {
             Ok(m) => m,
-            Err(_) => {
-                obs.on_discard(StunDiscardReason::Malformed);
-                break;
+            Err(error) => {
+                if !matches!(error, stun_formats::errors::StunMessageError::IoError(_)) {
+                    obs.on_discard(StunDiscardReason::Malformed);
+                }
+                return Err(error).ctx(STUNSessionError::MessageError, |e| {
+                    frame!("stun.tcp.receive").with_reason(e.diagnostic())
+                });
             }
         };
         let raw = msg.encode()?;
@@ -228,9 +262,14 @@ async fn handle_tcp_client(
             StunDatagramAction::Reply { bytes, error } => {
                 let tx_len = bytes.len();
                 let resp_msg = Message::decode(&bytes)?;
-                tokio::time::timeout(Duration::from_secs(5), framed.send(resp_msg))
+                tokio::time::timeout(WRITE_TIMEOUT, framed.send(resp_msg))
                     .await
-                    .map_err(|_| crate::errors::STUNSessionError::Timeout)??;
+                    .ctx(STUNSessionError::Timeout, |_| {
+                        frame!("stun.tcp.reply", timeout_s = WRITE_TIMEOUT.as_secs())
+                    })?
+                    .ctx(STUNSessionError::MessageError, |e| {
+                        frame!("stun.tcp.reply", bytes = tx_len).with_reason(e.diagnostic())
+                    })?;
                 obs.on_reply(tx_len, error);
             }
             StunDatagramAction::Discard(reason) => {

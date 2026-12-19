@@ -8,6 +8,7 @@ use stun_proto::tx_pool::extract_transaction_tag;
 use tokio::sync::mpsc;
 #[cfg(test)]
 use tokio::sync::oneshot;
+use yams_diagnostics::FailureCount;
 
 use crate::{
     demux::{DemuxKind, demux_packet},
@@ -31,9 +32,20 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
-    fn packet(&self, pkt: IncomingPacket) {
-        if self.cmd_tx.capacity() > CONTROL_RESERVE {
-            let _ = self.cmd_tx.try_send(SessionCommand::Packet(pkt));
+    fn packet(&self, pkt: IncomingPacket, drops: &mut FailureCount) {
+        if self.cmd_tx.capacity() > CONTROL_RESERVE
+            && self.cmd_tx.try_send(SessionCommand::Packet(pkt)).is_ok()
+        {
+            return;
+        }
+        if let Some(count) = drops.record() {
+            let code = if self.cmd_tx.is_closed() {
+                "queue.closed"
+            } else {
+                "queue.reserved"
+            };
+            tracing::debug!(operation = "webrtc.dispatch", session_id = %self.session_id,
+                code, count, "Packet not enqueued for session");
         }
     }
 }
@@ -41,6 +53,10 @@ impl SessionEntry {
 #[derive(Default)]
 pub(super) struct SessionRoutes {
     pub(super) events: observability::EventSink,
+    packet_drops: FailureCount,
+    unknown_ufrag: FailureCount,
+    missing_ufrag: FailureCount,
+    unbound: FailureCount,
     ufrag_routes: HashMap<String, SessionEntry>,
     addr_routes: HashMap<SocketAddr, SessionEntry>,
     tag_routes: HashMap<u32, SessionEntry>,
@@ -166,14 +182,14 @@ impl SessionRoutes {
         if let TransportId::Tcp(conn_id) = pkt.transport_id
             && let Some(entry) = self.tcp_routes.get(&conn_id)
         {
-            entry.packet(pkt);
+            entry.packet(pkt, &mut self.packet_drops);
             return;
         }
 
         if matches!(pkt.transport_id, TransportId::UdpV4 | TransportId::UdpV6)
             && let Some(entry) = self.addr_routes.get(&pkt.src_addr)
         {
-            entry.packet(pkt);
+            entry.packet(pkt, &mut self.packet_drops);
             return;
         }
 
@@ -184,13 +200,17 @@ impl SessionRoutes {
                     if let TransportId::Tcp(conn_id) = pkt.transport_id {
                         self.tcp_routes.insert(conn_id, entry.clone());
                     }
-                    entry.packet(pkt);
+                    entry.packet(pkt, &mut self.packet_drops);
                 } else {
                     WebRtcServerObs::on_unknown_ufrag(&self.events, pkt.src_addr);
-                    tracing::warn!(
-                        src = %pkt.src_addr,
-                        "WebRtcServer STUN packet for unknown ufrag"
-                    );
+                    if let Some(count) = self.unknown_ufrag.record() {
+                        tracing::debug!(
+                            operation = "webrtc.route",
+                            code = "ice.unknown_ufrag",
+                            count,
+                            "No session for STUN username"
+                        );
+                    }
                 }
                 return;
             }
@@ -198,24 +218,26 @@ impl SessionRoutes {
             if let Some(tag) = extract_transaction_tag(&pkt.data)
                 && let Some(entry) = self.tag_routes.get(&tag)
             {
-                entry.packet(pkt);
+                entry.packet(pkt, &mut self.packet_drops);
                 return;
             }
 
             WebRtcServerObs::on_missing_ufrag(&self.events, pkt.src_addr);
-            tracing::warn!(
-                src = %pkt.src_addr,
-                len = pkt.data.len(),
-                "WebRtcServer failed to route STUN packet by ufrag or session_tag"
-            );
+            if let Some(count) = self.missing_ufrag.record() {
+                tracing::debug!(
+                    operation = "webrtc.route",
+                    code = "ice.missing_ufrag",
+                    len = pkt.data.len(),
+                    count,
+                    "No matching STUN route"
+                );
+            }
         } else {
             WebRtcServerObs::on_unbound_non_stun(&self.events, pkt.src_addr, kind);
-            tracing::warn!(
-                src = %pkt.src_addr,
-                kind = ?kind,
-                len = pkt.data.len(),
-                "WebRtcServer received non-STUN packet from unbound peer"
-            );
+            if let Some(count) = self.unbound.record() {
+                tracing::debug!(operation = "webrtc.route", code = "ice.unbound",
+                    kind = ?kind, len = pkt.data.len(), count, "Packet from unbound peer");
+            }
         }
     }
 
@@ -287,6 +309,7 @@ mod tests {
             );
         }
         assert_eq!(rx.len(), 1);
+        assert_eq!(routes.packet_drops.total(), 99);
         for n in 0..CONTROL_RESERVE {
             let (tx, mut reply) = webrtc_signaling::server::test_reply();
             routes.control("active", tx, |responder| SessionCommand::SelectLayer {

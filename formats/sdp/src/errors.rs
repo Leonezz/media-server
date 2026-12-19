@@ -59,8 +59,9 @@ pub enum SDPError {
 }
 
 impl SDPError {
+    /// Attach a static field name and the failing parser location, including in extension crates.
     #[track_caller]
-    pub(crate) fn integer(field: &'static str, source: ParseIntError) -> Self {
+    pub fn integer(field: &'static str, source: ParseIntError) -> Self {
         Self::InvalidInteger {
             field,
             source,

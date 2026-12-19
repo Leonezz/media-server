@@ -424,8 +424,17 @@ async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_c
         .await
         .expect("missing resource cleanup");
         let error = result.unwrap_err();
-        assert!(matches!(error, WebRtcClientError::InvalidRemoteSdp));
-        assert!(!format!("{error:?} {error}").contains(PRIVATE_SDP_MARKER));
+        assert!(matches!(error, WebRtcClientError::InvalidRemoteSdp(_)));
+        assert!(
+            yams_diagnostics::find_source::<webrtc_proto::errors::WebRtcProtoError>(&error)
+                .is_some()
+        );
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert!(matches!(
+            report.frames()[0].operation(),
+            "webrtc.answer" | "webrtc.server_offer"
+        ));
+        assert!(!format!("{error:?} {error} {report}").contains(PRIVATE_SDP_MARKER));
         assert!(
             ctrl.is_closed(),
             "a forwarding task kept the caller's control channel open"

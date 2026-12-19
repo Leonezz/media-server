@@ -106,8 +106,14 @@ impl SdpAttributeExtension for IceLite {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IceUfrag(pub String);
+
+impl fmt::Debug for IceUfrag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceUfrag").finish_non_exhaustive()
+    }
+}
 
 impl SdpAttributeExtension for IceUfrag {
     fn attr_name() -> &'static str {
@@ -139,8 +145,14 @@ impl SdpAttributeExtension for IceUfrag {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IcePwd(pub String);
+
+impl fmt::Debug for IcePwd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IcePwd").finish_non_exhaustive()
+    }
+}
 
 impl SdpAttributeExtension for IcePwd {
     fn attr_name() -> &'static str {
@@ -303,17 +315,14 @@ impl CandidateComponent {
 }
 
 impl FromStr for CandidateComponent {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let id: u16 = s
             .parse()
-            .map_err(|e| format!("invalid candidate component '{}': {}", s, e))?;
+            .map_err(|e| SDPError::integer("candidate.component", e))?;
         if id == 0 || id > 256 {
-            return Err(format!(
-                "candidate component out of range (1..=256): {}",
-                id
-            ));
+            return Err(SDPError::InvalidAttributeExtension("candidate.component"));
         }
         Ok(Self::from_u16(id))
     }
@@ -344,12 +353,12 @@ impl CandidateTransport {
 }
 
 impl FromStr for CandidateTransport {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return Err("empty candidate transport".to_owned());
+            return Err(SDPError::MissingAttributeValue("candidate.transport"));
         }
         if trimmed.eq_ignore_ascii_case("udp") {
             Ok(Self::Udp)
@@ -390,12 +399,12 @@ impl From<IpAddr> for CandidateAddress {
 }
 
 impl FromStr for CandidateAddress {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return Err("empty candidate connection-address".to_owned());
+            return Err(SDPError::MissingAttributeValue("candidate.address"));
         }
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
             Ok(Self::Ip(ip))
@@ -437,12 +446,12 @@ impl CandidateType {
 }
 
 impl FromStr for CandidateType {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return Err("empty candidate type".to_owned());
+            return Err(SDPError::MissingAttributeValue("candidate.type"));
         }
         if trimmed.eq_ignore_ascii_case("host") {
             Ok(Self::Host)
@@ -483,7 +492,7 @@ impl CandidateTcpType {
 }
 
 impl FromStr for CandidateTcpType {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
@@ -494,7 +503,7 @@ impl FromStr for CandidateTcpType {
         } else if trimmed.eq_ignore_ascii_case("so") {
             Ok(Self::So)
         } else {
-            Err(format!("invalid tcptype '{}'", s))
+            Err(SDPError::InvalidAttributeExtension("candidate.tcptype"))
         }
     }
 }
@@ -562,7 +571,7 @@ impl CandidateExtension {
 }
 
 /// RFC 8839 §5.1 ICE Candidate (`a=candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...`).
-#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[derive(Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_ice_candidate")]
 pub struct Candidate {
     pub foundation: String,
@@ -577,6 +586,16 @@ pub struct Candidate {
     pub tcp_type: Option<CandidateTcpType>,
     #[wire(skip)]
     pub extensions: Vec<CandidateExtension>,
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Candidate")
+            .field("component", &self.component)
+            .field("priority", &self.priority)
+            .field("extension_count", &self.extensions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Candidate {
@@ -784,7 +803,6 @@ impl SdpAttributeExtension for Candidate {
                     .as_deref()
                     .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
                 raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
             }
             _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
@@ -798,7 +816,7 @@ impl wire_codec::InspectLabel for CandidateType {}
 impl wire_codec::InspectLabel for CandidateTcpType {}
 
 impl wire_codec::TextInspect for Candidate {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
@@ -807,21 +825,21 @@ impl wire_codec::TextInspect for Candidate {
         let trimmed = s.trim().strip_prefix("candidate:").unwrap_or(s.trim());
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         if tokens.len() < 8 || !tokens[6].eq_ignore_ascii_case("typ") {
-            return Err(format!("invalid ice candidate: {}", s));
+            return Err(SDPError::InvalidAttributeExtension("candidate"));
         }
         let foundation =
-            cursor.try_map_str(f.foundation, tokens[0], |v| Ok::<_, String>(v.to_owned()))?;
+            cursor.try_map_str(f.foundation, tokens[0], |v| Ok::<_, SDPError>(v.to_owned()))?;
         let component: CandidateComponent =
             cursor.try_map_str(f.component, tokens[1], |v| v.parse())?;
         let transport: CandidateTransport =
             cursor.try_map_str(f.transport, tokens[2], |v| v.parse())?;
         let priority: u32 = cursor.parse_uint_str(f.priority, tokens[3], |e| {
-            format!("invalid candidate priority: {}", e)
+            SDPError::integer("candidate.priority", e)
         })?;
         let connection_address: CandidateAddress =
             cursor.try_map_str(f.connection_address, tokens[4], |v| v.parse())?;
         let port: u16 = cursor.parse_uint_str(f.port, tokens[5], |e| {
-            format!("invalid candidate port: {}", e)
+            SDPError::integer("candidate.port", e)
         })?;
         let candidate_type: CandidateType =
             cursor.try_map_str(f.candidate_type, tokens[7], |v| v.parse())?;
@@ -838,7 +856,7 @@ impl wire_codec::TextInspect for Candidate {
                 rel_addr = Some(cursor.try_map_str(f.rel_addr, val, |v| v.parse())?);
             } else if key.eq_ignore_ascii_case("rport") {
                 rel_port = Some(cursor.parse_uint_str(f.rel_port, val, |e| {
-                    format!("invalid candidate rport '{}': {}", val, e)
+                    SDPError::integer("candidate.rport", e)
                 })?);
             } else if key.eq_ignore_ascii_case("tcptype") {
                 tcp_type = Some(cursor.try_map_str(f.tcp_type, val, |v| v.parse())?);
@@ -865,7 +883,7 @@ impl wire_codec::TextInspect for Candidate {
 }
 
 impl FromStr for Candidate {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
     }
@@ -881,6 +899,45 @@ impl fmt::Display for Candidate {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn rejected_candidates_locate_the_field_without_echoing_its_value() {
+        use wire_codec::{NodeStatus, TextInspect};
+
+        let prefix = "1 1 UDP 1 192.0.2.1 ";
+        let raw = format!("{prefix}PRIVATE_PORT typ host");
+        let report = Candidate::inspect_text(&raw);
+        for error in [
+            raw.parse::<Candidate>().unwrap_err(),
+            report.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                SDPError::InvalidInteger {
+                    field: "candidate.port",
+                    ..
+                }
+            ));
+            assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
+        }
+        let port = report.tree.find_by_path("port").unwrap();
+        assert_eq!(port.status, NodeStatus::Invalid);
+        assert_eq!(
+            port.span.byte_range(),
+            prefix.len()..prefix.len() + "PRIVATE_PORT".len()
+        );
+        assert_eq!(
+            report.tree.find_by_path("priority").unwrap().status,
+            NodeStatus::Ok
+        );
+
+        let valid: Candidate = "1 1 UDP 1 PRIVATE_NAME 9 typ host ufrag PRIVATE_UFRAG"
+            .parse()
+            .unwrap();
+        let pwd = IcePwd("PRIVATE_PASSWORD".into());
+        let ufrag = IceUfrag("PRIVATE_USERNAME".into());
+        assert!(!format!("{valid:?} {pwd:?} {ufrag:?}").contains("PRIVATE_"));
+    }
 
     #[test]
     fn test_candidate_unique_priorities_and_tcp_passive() {

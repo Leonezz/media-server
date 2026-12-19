@@ -21,6 +21,7 @@ use webrtc_proto::peer::{
     CloseReason, ReceivedMedia, TransportEngine, TransportEvent, TransportInput,
 };
 use wire_codec::WireEncode;
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::{
     dtls::DtlsSession,
@@ -84,8 +85,6 @@ pub struct WebRtcPeerEngine {
 /// Reject unsupported format parameters before allocating a media resource.
 pub(crate) fn validate_media(session: &NegotiatedSession) -> WebRtcServerResult<()> {
     use rtp_adapter::sdp::RtpTrackSpec;
-    let invalid =
-        |_| crate::errors::WebRtcServerError::Negotiation("invalid RTP format parameters".into());
     if let Some(track) = &session.video {
         RtpTrackSpec::negotiated(
             track.codec,
@@ -93,7 +92,14 @@ pub(crate) fn validate_media(session: &NegotiatedSession) -> WebRtcServerResult<
             track.clock_rate,
             track.fmtp.as_deref(),
         )
-        .map_err(invalid)?;
+        .ctx(crate::errors::WebRtcServerError::MediaParameters, |_| {
+            frame!(
+                "webrtc.validate_rtp",
+                pt = track.payload_type,
+                clock_rate = track.clock_rate
+            )
+            .with_reason(reason!("webrtc.rtp_parameters"))
+        })?;
     }
     if let Some(track) = &session.audio {
         RtpTrackSpec::negotiated(
@@ -102,7 +108,14 @@ pub(crate) fn validate_media(session: &NegotiatedSession) -> WebRtcServerResult<
             track.clock_rate,
             track.fmtp.as_deref(),
         )
-        .map_err(invalid)?;
+        .ctx(crate::errors::WebRtcServerError::MediaParameters, |_| {
+            frame!(
+                "webrtc.validate_rtp",
+                pt = track.payload_type,
+                clock_rate = track.clock_rate
+            )
+            .with_reason(reason!("webrtc.rtp_parameters"))
+        })?;
     }
     Ok(())
 }
@@ -199,6 +212,10 @@ impl WebRtcPeerEngine {
     /// Acknowledge an accepted transport write before recording sender statistics and RTX history.
     pub fn record_sent_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
         self.mux_engine.on_outgoing_rtp(packet, now);
+    }
+
+    pub fn pop_ice_failure(&mut self) -> Option<(u64, webrtc_proto::ice::IceFailure)> {
+        self.transport.pop_ice_failure()
     }
 
     pub fn pop_transmit(&mut self) -> Option<PeerTransmit> {

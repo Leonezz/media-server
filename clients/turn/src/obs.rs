@@ -10,6 +10,8 @@ use observability::{
     StateCell, ThrottledCell,
 };
 
+use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
 use crate::engine::{TurnClientEngine, TurnClientEvent, TurnClientState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,7 +198,7 @@ impl TurnClientObs {
                 list.sort_by_key(|b| b.channel_number);
                 g.bound_channels.set(list);
             }
-            TurnClientEvent::Failed { reason } => {
+            TurnClientEvent::Failed { error } => {
                 if let Some(ref id) = self.obs_id {
                     observability::obs_event!(
                         g.events(),
@@ -204,7 +206,9 @@ impl TurnClientObs {
                         "turn",
                         "turn.client_failed",
                         node = (id).to_string(),
-                        reason = (reason).to_string(),
+                        reason = DiagnosticReport::capture(error)
+                            .with_fallback(error.diagnostic_or("turn.failure"))
+                            .to_string(),
                     );
                 }
             }

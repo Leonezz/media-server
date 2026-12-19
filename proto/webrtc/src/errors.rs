@@ -1,7 +1,9 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum WebRtcProtoError {
     #[error("io error: {0}")]
@@ -16,20 +18,46 @@ pub enum WebRtcProtoError {
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] rtp_formats::errors::RtpError),
 
-    #[error("certificate generation error: {0}")]
-    Cert(String),
+    #[context]
+    #[error("certificate generation failed")]
+    Cert,
 
-    #[error("dtls error: {0}")]
-    Dtls(String),
+    #[context]
+    #[error("DTLS operation failed")]
+    Dtls,
 
-    #[error("srtp error: {0}")]
-    Srtp(String),
+    #[error("cannot replace an active DTLS association")]
+    DtlsActive,
+
+    #[error("DTLS peer verification failed ({})", .0.as_str())]
+    DtlsClosed(crate::peer::CloseReason),
+
+    #[error("SRTP error: {0}")]
+    Srtp(#[from] crate::srtp::SrtpError),
 
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
 
     #[error("ice error: {0}")]
     Ice(String),
+}
+
+impl Diagnostic for WebRtcProtoError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Io(error) => error.diagnostic_or("webrtc.io"),
+            Self::Stun(error) => error.diagnostic_or("webrtc.stun"),
+            Self::Sdp(error) => error.diagnostic_or("webrtc.sdp"),
+            Self::RtpFormat(_) => reason!("webrtc.rtp_format"),
+            Self::Cert(_) => reason!("webrtc.certificate"),
+            Self::Dtls(_) => reason!("webrtc.dtls"),
+            Self::DtlsActive => reason!("webrtc.dtls_active"),
+            Self::DtlsClosed(reason) => Reason::new(reason.as_str()),
+            Self::Srtp(error) => error.diagnostic_or("webrtc.srtp"),
+            Self::Negotiation(_) => reason!("webrtc.negotiation"),
+            Self::Ice(_) => reason!("webrtc.ice"),
+        })
+    }
 }
 
 pub type WebRtcProtoResult<T> = Result<T, WebRtcProtoError>;

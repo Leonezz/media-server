@@ -4,8 +4,9 @@ pub mod agent;
 pub mod checklist;
 
 pub use agent::{
-    IceAgent, IceAgentConfig, IceCredentials, IceEvent, IcePacketOutput, IcePoll, IceRole,
-    IceState, IceTransmit, ResolvedIceServer, SelectedPair, extract_local_ufrag, random_ice_token,
+    IceAgent, IceAgentConfig, IceCredentials, IceEvent, IceFailure, IcePacketOutput, IcePoll,
+    IceRole, IceState, IceTransmit, ResolvedIceServer, SelectedPair, extract_local_ufrag,
+    random_ice_token,
 };
 pub use checklist::{Checklist, ChecklistPairSummary, ChecklistSnapshot, PairState};
 
@@ -36,6 +37,28 @@ mod tests {
     use crate::{transport::TransportId, types::IceMode};
 
     use super::*;
+
+    #[test]
+    fn debug_output_excludes_ice_identity_and_packet_contents() {
+        let addr = "192.0.2.1:3478".parse().unwrap();
+        let mut packet = IcePacketOutput::default();
+        packet.poll.transmits.push(IceTransmit {
+            transport_id: TransportId::UdpV4,
+            dst: addr,
+            bytes: "PRIVATE_STUN".into(),
+        });
+        packet
+            .poll
+            .events
+            .push(IceEvent::PreviousUfragRetired("PRIVATE_USER".into()));
+        packet
+            .unwrapped_turn_packets
+            .push((0, addr, b"PRIVATE_MEDIA".to_vec()));
+        let output = format!("{packet:?}");
+        assert!(output.contains("PreviousUfragRetired"));
+        assert!(!output.contains("PRIVATE_") && !output.contains("192.0.2.1"));
+        assert!(!output.contains(&format!("{:?}", b"PRIVATE_MEDIA")));
+    }
 
     struct UnknownRequired;
     impl StunAttributeExt for UnknownRequired {

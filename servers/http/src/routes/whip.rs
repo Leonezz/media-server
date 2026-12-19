@@ -15,8 +15,10 @@ use iana_formats::media_types::{
     MIME_APPLICATION_SDP, MIME_APPLICATION_TRICKLE_ICE_SDPFRAG, mime_matches,
 };
 
+use yams_diagnostics::{ResultExt, frame, reason};
+
 use crate::{
-    errors::{HttpServerResult, signaling_status},
+    errors::{HttpServerError, HttpServerResult, signaling_status},
     server::HttpServerContext,
 };
 
@@ -30,13 +32,24 @@ const MAX_SDP_BYTES: usize = 1024 * 1024;
 pub(super) async fn bounded_body(body: Body, limit: usize) -> HttpServerResult<Bytes> {
     tokio::time::timeout(Duration::from_secs(10), to_bytes(body, limit))
         .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into())
+        .ctx(HttpServerError::SignalingBody, |_| {
+            frame!("webrtc.body", limit, timeout_secs = 10)
+        })?
+        .ctx(HttpServerError::SignalingBody, |_| {
+            frame!("webrtc.body", limit)
+        })
 }
 
 async fn read_sdp(body: Body) -> HttpServerResult<String> {
     let bytes = bounded_body(body, MAX_SDP_BYTES).await?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| StatusCode::BAD_REQUEST.into())
+    String::from_utf8(bytes.to_vec()).ctx(HttpServerError::SignalingBody, |e| {
+        frame!(
+            "webrtc.sdp",
+            bytes = bytes.len(),
+            offset = e.utf8_error().valid_up_to()
+        )
+        .with_reason(reason!("webrtc.invalid_utf8"))
+    })
 }
 
 /// WHEP also supports an empty POST without a Content-Type (server offer).

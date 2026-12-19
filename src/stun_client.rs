@@ -1,10 +1,22 @@
-use std::net::IpAddr;
-use stun_client::config::AppConfig;
+use std::{net::IpAddr, process::ExitCode};
+use stun_client::{
+    config::AppConfig,
+    errors::{AppError, AppResult},
+};
 use time::macros::format_description;
 use tracing_subscriber::{EnvFilter, fmt::time::LocalTime};
-mod signal;
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("stun_client failed: {}", error.public_message());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> AppResult<()> {
     let app = clap::builder::Command::new("stun client")
         .version("0.1.0")
         .author("zhuwenq <zhuwenqa@outlook.com>")
@@ -61,21 +73,17 @@ async fn main() {
                 .long("loglevel"),
         );
     let matches = app.get_matches();
-    let protocol = matches.get_one::<String>("protocol").unwrap().parse();
-    if let Err(err) = protocol {
-        tracing::error!("{}", err);
-        return;
-    }
+    let protocol = matches
+        .get_one::<String>("protocol")
+        .unwrap()
+        .parse()
+        .map_err(|_| AppError::UnknownProtocol)?;
     let config = AppConfig {
-        protocol: protocol.unwrap(),
+        protocol,
         server: matches.get_one::<String>("server").unwrap().to_owned(),
         local_addr: matches.get_one::<IpAddr>("localaddr").unwrap().to_owned(),
         local_port: matches.get_one::<u16>("localport").unwrap().to_owned(),
     };
-    if let Err(err) = config.validate() {
-        tracing::error!("{}", err);
-        return;
-    }
 
     let loglevel = if let Some(level) = matches.get_one::<String>("loglevel") {
         if level.eq("none") {
@@ -99,7 +107,13 @@ async fn main() {
             .compact()
             .with_ansi(true)
             .init();
-        tracing::debug!("running with {:?}", config);
     }
-    stun_client::app_run(config, signal::stop()).await;
+    if let Some(addr) = stun_client::app_run(config, tokio::signal::ctrl_c()).await? {
+        println!(
+            "bind test success, mapped address: [{}]:{}",
+            addr.ip(),
+            addr.port()
+        );
+    }
+    Ok(())
 }

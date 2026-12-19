@@ -193,6 +193,33 @@ pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand
 }
 
 #[tokio::test]
+async fn routing_errors_keep_the_queue_state_without_exposing_credentials() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+    let (center, _task) = spawn_center();
+    let cert = ServerCertificate::generate().unwrap();
+    let (session, _, _, _, _commands, notifications) =
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
+    let notice = || SessionNotify::UfragRotated {
+        session_id: session.session_id.clone(),
+        new_ufrag: "PRIVATE".into(),
+    };
+    for _ in 0..session.notify_tx.max_capacity() {
+        session.notify(notice()).unwrap();
+    }
+    let full = session.notify(notice()).unwrap_err();
+    drop(notifications);
+    let closed = session.notify(notice()).unwrap_err();
+    for (err, code) in [(full, "queue.full"), (closed, "queue.closed")] {
+        assert_eq!(err.close_reason(), "routing_overload");
+        let report = DiagnosticReport::capture(&err);
+        assert_eq!(report.code(), code);
+        assert!(report.to_string().contains("kind=rotate_ufrag"));
+        assert!(find_source::<mpsc::error::TrySendError<SessionNotify>>(&err).is_some());
+        assert!(!format!("{err} {err:?} {report}").contains("PRIVATE"));
+    }
+}
+
+#[tokio::test]
 async fn closing_whip_releases_only_its_own_publication() {
     let (center, _task) = spawn_center();
     let cert = ServerCertificate::generate().unwrap();
@@ -324,10 +351,17 @@ async fn test_dtls_fingerprint_mismatch_aborts_session() {
         }
     }
 
-    assert!(
-        mismatch_err.is_some(),
-        "expected DTLS fingerprint mismatch error"
+    let err = mismatch_err.expect("expected DTLS fingerprint mismatch error");
+    assert_eq!(
+        yams_diagnostics::Diagnostic::diagnostic(&err)
+            .unwrap()
+            .code(),
+        "dtls_fingerprint_mismatch"
     );
+    let formatted = format!("{err:?} {err}");
+    for cert in [&wrong_cert, &client_cert] {
+        assert!(!formatted.contains(&cert.sha256_fingerprint));
+    }
     assert!(
         session.engine.is_closed(),
         "engine must be marked closed on mismatch"

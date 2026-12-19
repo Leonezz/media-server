@@ -68,8 +68,15 @@ pub enum ClientError {
     #[error("moq client error: {0}")]
     Moq(#[from] moq_client::errors::MoqClientError),
 
-    #[error("turn client error: {0}")]
-    Turn(#[from] turn_client::errors::TurnClientError),
+    #[context(from = turn_client::errors::TurnClientError)]
+    #[error("TURN transaction failed")]
+    Turn,
+    #[context]
+    #[error("TURN echo socket failed")]
+    TurnEcho,
+    #[context]
+    #[error("TURN command deadline exceeded")]
+    TurnDeadline,
 
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
@@ -200,15 +207,13 @@ impl ClientError {
         use httpflv_client::errors::HttpFlvClientError;
         use httpfmp4_client::errors::HttpFmp4ClientError;
         use rtsp_client::errors::RtspClientError;
-        use webrtc_client::errors::WebRtcClientError;
 
         match self {
             Self::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status })
             | Self::HttpFmp4(HttpFmp4ClientError::UnexpectedHttpStatus { status })
             | Self::Cmaf(CmafClientError::UnexpectedHttpStatus { status })
             | Self::Hls(HlsClientError::UnexpectedHttpStatus { status })
-            | Self::Dash(DashClientError::UnexpectedHttpStatus { status })
-            | Self::WebRtc(WebRtcClientError::UnexpectedHttpStatus { status }) => {
+            | Self::Dash(DashClientError::UnexpectedHttpStatus { status }) => {
                 reason!("http.status", status = *status)
             }
             Self::Rtsp(RtspClientError::UnexpectedStatus { status, method }) => {
@@ -225,8 +230,7 @@ impl ClientError {
             | Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }
-            Self::WebRtc(WebRtcClientError::Timeout(_))
-            | Self::Moq(moq_client::errors::MoqClientError::Timeout(_)) => {
+            Self::Moq(moq_client::errors::MoqClientError::Timeout(_)) => {
                 reason!("client.timeout")
             }
             Self::HttpFlv(_) => reason!("client.httpflv"),
@@ -236,9 +240,13 @@ impl ClientError {
             Self::Dash(_) => reason!("client.dash"),
             Self::Rtsp(_) => reason!("client.rtsp"),
             Self::Rtmp(_) => reason!("client.rtmp"),
-            Self::WebRtc(_) => reason!("client.webrtc"),
+            Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(_) => reason!("client.moq"),
-            Self::Turn(_) => reason!("client.turn"),
+            Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
+                .and_then(Diagnostic::diagnostic)
+                .unwrap_or_else(|| reason!("client.turn")),
+            Self::TurnEcho(_) => reason!("turn.echo"),
+            Self::TurnDeadline(_) => reason!("turn.deadline"),
             Self::TurnAddress(_) => reason!("turn.invalid_server_address"),
             Self::OutputDirectory(_) => reason!("recording.output_directory"),
             Self::Task(_) => reason!("client.task"),

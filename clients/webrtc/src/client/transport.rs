@@ -18,6 +18,8 @@ use webrtc_proto::{
     types::{IceMode, IceServerConfig},
 };
 
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
 use super::{IceTransportPolicy, WebRtcClient, WebRtcClientConfig, tcp::Tcp};
 use crate::{
     engine::{ClientTransmit, WebRtcClientEngine},
@@ -79,12 +81,13 @@ impl Transport {
             self.previous = None;
         }
         let (transport, peer, data) = tokio::select! {
-            packet = Udp::receive(&mut self.current) => packet?,
-            packet = Udp::receive(&mut self.previous) => packet?,
-            result = self.tcp.receive(engine) => {
-                result?;
-                return self.check_tcp(selected_path(engine));
-            }
+            packet = Udp::receive(&mut self.current) => packet.ctx(WebRtcClientError::Socket, |e|
+                frame!("webrtc.udp.receive", previous = false).with_reason(e.diagnostic()))?,
+            packet = Udp::receive(&mut self.previous) => packet.ctx(WebRtcClientError::Socket, |e|
+                frame!("webrtc.udp.receive", previous = true).with_reason(e.diagnostic()))?,
+            // A worker may have queued the final frames before EOF. Only
+            // its ordered close notice or an actual failed write ends a path.
+            result = self.tcp.receive(engine) => return result,
             result = self.outbound.flush_one() => {
                 if let Some(packet) = self.outbound.take_sent_rtp() { engine.record_sent_rtp(&packet, tokio::time::Instant::now().into_std()); }
                 return self.check_write(result, selected_path(engine));
@@ -132,7 +135,14 @@ impl Transport {
                 {
                     self.outbound
                         .send_udp(sock, dst, bytes, is_media, history)
-                        .map_err(write_error)?;
+                        .ctx(WebRtcClientError::Write, |e| {
+                            frame!(
+                                "webrtc.send",
+                                transport = transport_id.protocol_label(),
+                                is_media
+                            )
+                            .with_reason(e.diagnostic())
+                        })?;
                     return Ok(self.outbound.take_sent_rtp());
                 }
             }
@@ -144,7 +154,7 @@ impl Transport {
                     .and_then(|sender| self.outbound.send_tcp(conn_id, sender, bytes, is_media));
                 match result {
                     Ok(true) => return Ok(history),
-                    Ok(false) => tracing::debug!("TCP media packet dropped under backpressure"),
+                    Ok(false) => {} // Shared queue already counted this drop.
                     Err(error) => self.check_write(Err(error), selected)?,
                 }
             }
@@ -159,14 +169,18 @@ impl Transport {
     ) -> WebRtcClientResult<()> {
         match result {
             Err(WriteError::Closed) => self.check_tcp(selected),
-            other => other.map_err(write_error),
+            other => other.ctx(WebRtcClientError::Write, |e| {
+                frame!("webrtc.flush").with_reason(e.diagnostic())
+            }),
         }
     }
 
     fn check_tcp(&mut self, selected: Option<TransportId>) -> WebRtcClientResult<()> {
         self.outbound
             .reconcile_tcp(selected, |id| self.tcp.sender(id).is_some())
-            .map_err(write_error)
+            .ctx(WebRtcClientError::Write, |e| {
+                frame!("webrtc.reconcile_tcp").with_reason(e.diagnostic())
+            })
     }
 
     pub(super) async fn finish(
@@ -174,11 +188,18 @@ impl Transport {
         route: Option<(TransportId, SocketAddr)>,
     ) -> WebRtcClientResult<()> {
         self.tcp.stop_reading();
-        self.outbound.finish(route).await.map_err(write_error)?;
+        self.outbound
+            .finish(route)
+            .await
+            .ctx(WebRtcClientError::Write, |e| {
+                frame!("webrtc.drain").with_reason(e.diagnostic())
+            })?;
         self.tcp
             .finish(route.map(|(id, _)| id))
             .await
-            .map_err(write_error)
+            .ctx(WebRtcClientError::Write, |e| {
+                frame!("webrtc.tcp.finish").with_reason(e.diagnostic())
+            })
     }
 }
 
@@ -197,10 +218,6 @@ pub(super) fn selected_route<T: WireTap>(
     }
 }
 
-fn write_error(error: WriteError) -> WebRtcClientError {
-    WebRtcClientError::Protocol(error.to_string())
-}
-
 struct Udp {
     sockets: BoundUdpSockets,
     v4: Vec<u8>,
@@ -208,8 +225,12 @@ struct Udp {
 }
 
 impl Udp {
-    fn bind(config: &WebRtcClientConfig) -> std::io::Result<Self> {
-        let sockets = bind_dual_stack_udp(config.bind_address, 0)?;
+    fn bind(config: &WebRtcClientConfig) -> WebRtcClientResult<Self> {
+        let sockets =
+            bind_dual_stack_udp(config.bind_address, 0).ctx(WebRtcClientError::Socket, |e| {
+                frame!("webrtc.udp.bind", ipv6 = config.bind_address.is_ipv6())
+                    .with_reason(e.diagnostic())
+            })?;
         Ok(Self {
             v4: if sockets.v4.is_some() {
                 vec![0; 65536]
@@ -365,10 +386,18 @@ mod tests {
         transport.send(check(), Some(TransportId::UdpV4)).unwrap();
         assert!(transport.outbound.is_empty());
         transport.send(check(), None).unwrap();
+        let error = transport
+            .send(check(), Some(TransportId::Tcp(7)))
+            .unwrap_err();
+        assert!(matches!(error, WebRtcClientError::Write(_)));
         assert!(matches!(
-            transport.send(check(), Some(TransportId::Tcp(7))),
-            Err(WebRtcClientError::Protocol(reason)) if reason == "tcp_writer_closed"
+            yams_diagnostics::find_source::<WriteError>(&error),
+            Some(WriteError::Closed)
         ));
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&error).code(),
+            "tcp_writer_closed"
+        );
     }
 
     #[tokio::test(start_paused = true)]

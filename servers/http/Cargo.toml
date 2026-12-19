@@ -25,6 +25,7 @@ num = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 http-body={workspace=true}
+http-body-util={workspace=true}
 hyper={workspace=true,features=["server","http1"]}
 hyper-util={workspace=true,features=["tokio"]}
 futures = { workspace = true }

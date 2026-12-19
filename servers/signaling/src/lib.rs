@@ -25,7 +25,8 @@ use thiserror::Error;
 
 use server_utils::auth::{AuthorizedRequest, PlayIntent, PublishIntent, ResourceIntent};
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[yams_diagnostics::with_context]
+#[derive(Debug, Error)]
 pub enum WebRtcSignalingError {
     #[error("signaling service unavailable")]
     Unavailable,
@@ -43,8 +44,12 @@ pub enum WebRtcSignalingError {
     PreconditionFailed(String),
     #[error("{0}")]
     PreconditionRequired(String),
-    #[error("{0}")]
-    Internal(String),
+    #[context]
+    #[error("invalid or incompatible SDP")]
+    InvalidDescription,
+    #[context]
+    #[error("session signaling failed")]
+    Internal,
 }
 
 #[derive(Clone)]
@@ -340,9 +345,15 @@ mod tests {
             };
             if commit_first {
                 assert!(responder.begin_mutation());
-                assert_eq!(abandon(&decided), WebRtcSignalingError::OutcomeUnknown);
+                assert!(matches!(
+                    abandon(&decided),
+                    WebRtcSignalingError::OutcomeUnknown
+                ));
             } else {
-                assert_eq!(abandon(&decided), WebRtcSignalingError::Unavailable);
+                assert!(matches!(
+                    abandon(&decided),
+                    WebRtcSignalingError::Unavailable
+                ));
             }
             assert!(!responder.begin_mutation());
         }

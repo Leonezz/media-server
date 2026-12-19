@@ -2,6 +2,7 @@
 //! (RFC 8445, RFC 8489, RFC 7675 Consent Freshness, RFC 8838 Trickle ICE, RFC 6544 ICE-TCP, and TURN Relay).
 
 use std::{
+    fmt,
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -79,10 +80,16 @@ impl IceState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IceCredentials {
     pub ufrag: String,
     pub pwd: String,
+}
+
+impl std::fmt::Debug for IceCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceCredentials").finish_non_exhaustive()
+    }
 }
 
 impl IceCredentials {
@@ -103,7 +110,7 @@ pub struct SelectedPair {
     pub nominated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IceTransmit {
     /// Physical local socket (`UdpV4`, `UdpV6`, or `Tcp(conn_id)`) to transmit on.
     pub transport_id: TransportId,
@@ -111,7 +118,16 @@ pub struct IceTransmit {
     pub bytes: Bytes,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for IceTransmit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceTransmit")
+            .field("transport_id", &self.transport_id)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub enum IceEvent {
     LocalCandidateGathered(Candidate),
     SelectedPairUpdated {
@@ -130,14 +146,51 @@ pub enum IceEvent {
     ConsentExpired,
 }
 
+impl fmt::Debug for IceEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalCandidateGathered(_) => f.write_str("LocalCandidateGathered"),
+            Self::SelectedPairUpdated { .. } => f.write_str("SelectedPairUpdated"),
+            Self::StateChanged(state) => f.debug_tuple("StateChanged").field(state).finish(),
+            Self::RoleConflictFlipped(role) => {
+                f.debug_tuple("RoleConflictFlipped").field(role).finish()
+            }
+            Self::StunRttSample(rtt) => f.debug_tuple("StunRttSample").field(rtt).finish(),
+            Self::AuthFailed { kind, .. } => f
+                .debug_struct("AuthFailed")
+                .field("kind", kind)
+                .finish_non_exhaustive(),
+            Self::PreviousUfragRetired(_) => f.write_str("PreviousUfragRetired"),
+            Self::EstablishTimedOut => f.write_str("EstablishTimedOut"),
+            Self::ConsentExpired => f.write_str("ConsentExpired"),
+        }
+    }
+}
+
+/// An individual candidate or relay can fail while other routes remain usable.
+#[yams_diagnostics::with_context]
+#[derive(Debug, thiserror::Error)]
+pub enum IceFailure {
+    #[context]
+    #[error("ICE candidate gathering failed")]
+    Gather,
+    #[context]
+    #[error("TURN transaction failed")]
+    Transaction,
+    #[context]
+    #[error("TURN payload encoding failed")]
+    Relay,
+}
+
 #[derive(Debug, Default)]
 pub struct IcePoll {
+    pub failures: Vec<IceFailure>,
     pub transmits: Vec<IceTransmit>,
     pub events: Vec<IceEvent>,
 }
 
 /// Result of feeding an incoming packet on `(transport_id, src_addr)` into `IceAgent`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct IcePacketOutput {
     pub poll: IcePoll,
     /// Non-STUN inner datagrams (DTLS / SRTP / SRTCP) unwrapped from a TURN `ChannelData` or `DATA` packet.
@@ -146,6 +199,15 @@ pub struct IcePacketOutput {
         SocketAddr, /* peer_addr */
         Vec<u8>,
     )>,
+}
+
+impl fmt::Debug for IcePacketOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IcePacketOutput")
+            .field("poll", &self.poll)
+            .field("unwrapped_packet_count", &self.unwrapped_turn_packets.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// One UDP gather destination, resolved by the owner of the ICE session.
@@ -192,7 +254,6 @@ struct FullIceEngine {
     next_consent_probe_at: Option<Instant>,
 }
 
-#[derive(Debug)]
 pub struct IceAgent {
     mode: IceMode,
     role: IceRole,
@@ -213,6 +274,18 @@ pub struct IceAgent {
     restart_count: u64,
     ice_servers: Vec<ResolvedIceServer>,
     full: Option<FullIceEngine>,
+}
+
+impl fmt::Debug for IceAgent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceAgent")
+            .field("mode", &self.mode)
+            .field("role", &self.role)
+            .field("state", &self.state)
+            .field("relay_only", &self.relay_only)
+            .field("restart_count", &self.restart_count)
+            .finish_non_exhaustive()
+    }
 }
 
 impl IceAgent {

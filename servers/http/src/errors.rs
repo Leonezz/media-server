@@ -29,6 +29,9 @@ pub enum HttpServerError {
     Ingest(#[from] CmafIngestSessionError),
     #[error("CMAF packaging failed")]
     Packager(#[from] CmafPackagerError),
+    #[context]
+    #[error("WebRTC signaling request body failed")]
+    SignalingBody,
     #[error("WebRTC signaling failed")]
     Signaling(#[from] WebRtcSignalingError),
     #[error("HTTP request failed ({0})")]
@@ -161,7 +164,9 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
 pub(crate) fn signaling_status(error: &WebRtcSignalingError) -> StatusCode {
     match error {
         WebRtcSignalingError::Forbidden => StatusCode::FORBIDDEN,
-        WebRtcSignalingError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        WebRtcSignalingError::BadRequest(_) | WebRtcSignalingError::InvalidDescription(_) => {
+            StatusCode::BAD_REQUEST
+        }
         WebRtcSignalingError::NotFound(_) => StatusCode::NOT_FOUND,
         WebRtcSignalingError::Conflict(_) => StatusCode::CONFLICT,
         WebRtcSignalingError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
@@ -182,6 +187,15 @@ impl HttpServerError {
             Self::Fmp4(error) => fmp4_status(error),
             Self::Ingest(error) => ingest_status(error),
             Self::Packager(error) => packager_status(error),
+            Self::SignalingBody(source) => {
+                if find_source::<http_body_util::LengthLimitError>(source).is_some() {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else if find_source::<tokio::time::error::Elapsed>(source).is_some() {
+                    StatusCode::REQUEST_TIMEOUT
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            }
             Self::Signaling(error) => signaling_status(error),
         }
     }
@@ -205,9 +219,17 @@ impl HttpServerError {
             }
             Self::Ingest(_) => reason!("cmaf.ingest"),
             Self::Packager(_) => reason!("cmaf.package"),
+            Self::SignalingBody(_) => match self.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => reason!("http.body_limit"),
+                StatusCode::REQUEST_TIMEOUT => reason!("http.body_timeout"),
+                _ => find_source::<std::io::Error>(self)
+                    .and_then(Diagnostic::diagnostic)
+                    .unwrap_or_else(|| reason!("http.signaling_body")),
+            },
             Self::Signaling(WebRtcSignalingError::OutcomeUnknown) => {
                 reason!("signaling.outcome_unknown")
             }
+            Self::Signaling(WebRtcSignalingError::InvalidDescription(_)) => reason!("webrtc.sdp"),
             Self::Signaling(_) => reason!("signaling.failure"),
             Self::Serve(_) => reason!("http.serve"),
             Self::Request(status) => reason!("http.request", status = status.as_u16()),
@@ -281,6 +303,30 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
             "outcome_unknown"
         );
+    }
+
+    #[test]
+    fn signaling_preserves_private_causes_and_public_statuses() {
+        use yams_diagnostics::{DiagnosticReport, ResultExt};
+        for (wrap, status) in [
+            (
+                WebRtcSignalingError::InvalidDescription as fn(_) -> _,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                WebRtcSignalingError::Internal as fn(_) -> _,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let cause = std::io::Error::other("a=ice-pwd:private");
+            let error = Err::<(), _>(cause).at(wrap).unwrap_err();
+            let http = HttpServerError::from(error);
+            assert!(find_source::<std::io::Error>(&http).is_some());
+            let report = DiagnosticReport::capture(&http).with_fallback(http.reason());
+            assert_eq!(report.frames().len(), 1);
+            assert!(!format!("{report} {http:?} {http}").contains("private"));
+            assert_eq!(http.into_response().status(), status);
+        }
     }
 
     #[test]

@@ -18,9 +18,13 @@ use tokio_util::{
 };
 use webrtc_formats::{rfc4571::Rfc4571Framed, sdp_extension::rfc8445::Candidate};
 use webrtc_proto::transport::{TransportId, WriteError};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
 use super::{IceTransportPolicy, WebRtcClientConfig};
-use crate::{engine::WebRtcClientEngine, errors::WebRtcClientResult};
+use crate::{
+    engine::WebRtcClientEngine,
+    errors::{WebRtcClientError, WebRtcClientResult},
+};
 
 const QUEUE_CAP: usize = 256;
 const UDP_HEAD_START: Duration = Duration::from_millis(300);
@@ -41,7 +45,10 @@ pub(super) struct Tcp {
     next_id: u64,
     tx: mpsc::Sender<Incoming>,
     rx: mpsc::Receiver<Incoming>,
-    dials: BoxStream<'static, (SocketAddr, Option<TcpStream>)>,
+    dials: BoxStream<'static, (SocketAddr, WebRtcClientResult<TcpStream>)>,
+    dial_failures: FailureCount,
+    retired: FailureCount,
+    closing: Option<u64>,
     fallback: bool,
     write_timeout: Duration,
 }
@@ -55,6 +62,9 @@ impl Tcp {
             tx,
             rx,
             dials: stream::empty().boxed(),
+            dial_failures: FailureCount::default(),
+            retired: FailureCount::default(),
+            closing: None,
             fallback: false,
             write_timeout,
         }
@@ -99,8 +109,16 @@ impl Tcp {
                 }
                 let stream = time::timeout(timeout, TcpStream::connect(peer))
                     .await
-                    .ok()
-                    .and_then(Result::ok);
+                    .ctx(WebRtcClientError::Dial, |_| {
+                        frame!("webrtc.tcp.connect", ipv6 = peer.is_ipv6())
+                            .with_reason(reason!("webrtc.connect_timeout"))
+                    })
+                    .and_then(|result| {
+                        result.ctx(WebRtcClientError::Dial, |e| {
+                            frame!("webrtc.tcp.connect", ipv6 = peer.is_ipv6())
+                                .with_reason(e.diagnostic())
+                        })
+                    });
                 (peer, stream)
             })
             .boxed();
@@ -110,20 +128,40 @@ impl Tcp {
         &mut self,
         engine: &mut WebRtcClientEngine<T>,
     ) -> WebRtcClientResult<()> {
+        if let Some(id) = self.closing {
+            return self
+                .complete_close(
+                    id,
+                    engine.ice().selected_pair().map(|pair| pair.transport_id),
+                )
+                .await;
+        }
         if self.fallback && engine.ice().selected_pair().is_some() {
             self.dials = stream::empty().boxed();
             self.fallback = false;
         }
         tokio::select! {
             Some((peer, stream)) = self.dials.next() => {
-                if let Some(stream) = stream
-                    && let Ok(local) = stream.local_addr()
-                {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    let _ = stream.set_nodelay(true);
-                    engine.register_tcp_active_connection(time::Instant::now().into_std(), id, local, peer)?;
-                    self.attach(id, peer, stream);
+                let connected = stream.and_then(|stream| {
+                    let local = stream.local_addr().ctx(WebRtcClientError::Dial, |e|
+                        frame!("webrtc.tcp.local_address").with_reason(e.diagnostic()))?;
+                    Ok((stream, local))
+                });
+                match connected {
+                    Ok((stream, local)) => {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        if let Err(error) = stream.set_nodelay(true) {
+                            log_failure!(DEBUG, "webrtc.tcp.nodelay", &error, error.diagnostic_or("webrtc.tcp"),
+                                "Using default Nagle setting", connection_id = id);
+                        }
+                        engine.register_tcp_active_connection(time::Instant::now().into_std(), id, local, peer)?;
+                        self.attach(id, peer, stream);
+                    }
+                    Err(error) => if let Some(count) = self.dial_failures.record() {
+                        log_failure!(DEBUG, "webrtc.tcp.dial", &error, reason!("webrtc.dial"),
+                            "Skipping unavailable ICE-TCP candidate", count = count);
+                    }
                 }
             }
             Some(event) = self.rx.recv() => match event {
@@ -132,10 +170,42 @@ impl Tcp {
                         engine.handle_packet(time::Instant::now().into_std(), TransportId::Tcp(id), conn.peer, &data)?;
                     }
                 }
-                Incoming::Closed(id) => {
-                    self.connections.remove(&id);
-                }
+                Incoming::Closed(id) => return self.complete_close(id, engine.ice().selected_pair().map(|pair| pair.transport_id)).await,
             }
+        }
+        Ok(())
+    }
+
+    async fn complete_close(
+        &mut self,
+        id: u64,
+        selected: Option<TransportId>,
+    ) -> WebRtcClientResult<()> {
+        let Some(conn) = self.connections.get_mut(&id) else {
+            return Ok(());
+        };
+        // An outer select! may cancel this wait. Keep the handle and the
+        // consumed notice together until we have the writer's actual result.
+        self.closing = Some(id);
+        let result = join_worker(id, &mut conn.worker).await;
+        self.closing = None;
+        self.connections.remove(&id);
+        if selected == Some(TransportId::Tcp(id)) {
+            result.ctx(WebRtcClientError::Write, |e| {
+                frame!("webrtc.tcp.selected", connection_id = id).with_reason(e.diagnostic())
+            })?;
+        } else if let Err(error) = result
+            && let Some(count) = self.retired.record()
+        {
+            log_failure!(
+                DEBUG,
+                "webrtc.tcp.retired",
+                &error,
+                error.diagnostic_or("webrtc.tcp"),
+                "Unselected ICE-TCP path ended",
+                connection_id = id,
+                count = count
+            );
         }
         Ok(())
     }
@@ -173,12 +243,25 @@ impl Tcp {
 
     pub(super) async fn finish(&mut self, selected: Option<TransportId>) -> Result<(), WriteError> {
         if let Some(TransportId::Tcp(id)) = selected {
-            let conn = self.connections.remove(&id).ok_or(WriteError::Closed)?;
+            let mut conn = self.connections.remove(&id).ok_or(WriteError::Closed)?;
             drop(conn.outbound);
-            conn.worker.await.map_err(|_| WriteError::Closed)??;
+            join_worker(id, &mut conn.worker).await?;
         }
         Ok(())
     }
+}
+
+async fn join_worker(
+    id: u64,
+    worker: &mut AbortOnDropHandle<Result<(), WriteError>>,
+) -> Result<(), WriteError> {
+    worker.await.ctx(WriteError::Worker, |e| {
+        frame!("webrtc.tcp.worker", connection_id = id).with_reason(if e.is_cancelled() {
+            reason!("task.cancelled")
+        } else {
+            reason!("task.panicked")
+        })
+    })?
 }
 
 async fn forward(
@@ -203,22 +286,26 @@ async fn forward(
                             tokio::task::yield_now().await;
                             continue;
                         }
-                        if !tx.is_closed() {
-                            let _ = tx.send(Incoming::Frame(id, frame.freeze())).await;
-                        }
-                    }
-                    Some(Err(_)) | None => {
-                        if tx.is_closed() {
+                        // The owner closes the receive half before draining writes.
+                        if !tx.is_closed() && tx.send(Incoming::Frame(id, frame.freeze())).await.is_err() {
                             read_eof = true;
-                        } else {
-                            break;
                         }
                     }
+                    Some(Err(_)) | None if tx.is_closed() => read_eof = true,
+                    Some(Err(cause)) => {
+                        error = WriteError::Tcp(yams_diagnostics::ContextError::with_frame(
+                            cause, frame!("webrtc.tcp.read", connection_id = id)));
+                        break;
+                    }
+                    None => break,
                 }
             }
             outgoing = outbound.recv() => {
                 let Some(bytes) = outgoing else {
-                    let _ = time::timeout(write_timeout, framed.get_mut().shutdown()).await;
+                    time::timeout(write_timeout, framed.get_mut().shutdown()).await
+                        .ctx(WriteError::Timeout, |_| frame!("webrtc.tcp.shutdown", connection_id = id))?
+                        .ctx(WriteError::Tcp, |e| frame!("webrtc.tcp.shutdown", connection_id = id)
+                            .with_reason(e.diagnostic()))?;
                     while let Ok(n) = framed.get_ref().try_read(&mut [0u8; 2048]) {
                         if n == 0 {
                             break;
@@ -226,7 +313,12 @@ async fn forward(
                     }
                     return Ok(());
                 };
-                if codec.encode(bytes, &mut buffer).is_err() { break; }
+                let len = bytes.len();
+                if let Err(cause) = codec.encode(bytes, &mut buffer).ctx(WriteError::Tcp, |e|
+                    frame!("webrtc.tcp.frame", connection_id = id, bytes = len).with_reason(e.diagnostic())) {
+                    error = cause;
+                    break;
+                }
                 if let Err(e) = write_packet(framed.get_mut(), &mut buffer, write_timeout).await {
                     error = e;
                     break;
@@ -234,8 +326,9 @@ async fn forward(
             }
         }
     }
-    drop(outbound);
-    let _ = tx.send(Incoming::Closed(id)).await;
+    // Frames precede EOF in the same queue. If the owner is already
+    // draining, it closed this receiver and awaits our result directly.
+    drop(tx.send(Incoming::Closed(id)).await);
     Err(error)
 }
 
@@ -245,13 +338,22 @@ async fn write_packet(
     idle: Duration,
 ) -> Result<(), WriteError> {
     use tokio::io::AsyncWriteExt;
+    let total = bytes.len();
     while !bytes.is_empty() {
+        let written = total - bytes.len();
         let n = time::timeout(idle, writer.write_buf(bytes))
             .await
-            .map_err(|_| WriteError::Timeout)?
-            .map_err(|_| WriteError::Closed)?;
+            .ctx(WriteError::Timeout, |_| {
+                frame!("webrtc.tcp.write", total, written)
+            })?
+            .ctx(WriteError::Tcp, |e| {
+                frame!("webrtc.tcp.write", total, written).with_reason(e.diagnostic())
+            })?;
         if n == 0 {
-            return Err(WriteError::Closed);
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero))
+                .ctx(WriteError::Tcp, |e| {
+                    frame!("webrtc.tcp.write", total, written).with_reason(e.diagnostic())
+                });
         }
     }
     Ok(())
@@ -275,9 +377,50 @@ mod tests {
                 }
             }
         );
-        assert_eq!(result, Err(WriteError::Timeout));
+        let error = result.unwrap_err();
+        assert!(matches!(error, WriteError::Timeout(_)));
+        assert!(yams_diagnostics::find_source::<time::error::Elapsed>(&error).is_some());
+        assert!(
+            yams_diagnostics::DiagnosticReport::capture(&error)
+                .to_string()
+                .contains("total=4 written=3")
+        );
         assert_eq!(&bytes[..], b"d");
         assert_eq!(peer.read_u8().await.unwrap(), b'c');
+    }
+
+    #[tokio::test]
+    async fn cancelled_join_keeps_the_selected_writer_failure() {
+        use futures::FutureExt;
+        use tokio::sync::oneshot;
+        let mut tcp = Tcp::new(Duration::from_secs(1));
+        let (outbound, _rx) = mpsc::channel(1);
+        let (release, ready) = oneshot::channel();
+        tcp.connections.insert(
+            7,
+            Connection {
+                peer: "127.0.0.1:1234".parse().unwrap(),
+                outbound,
+                worker: AbortOnDropHandle::new(tokio::spawn(async move {
+                    ready.await.unwrap();
+                    Err(WriteError::Tcp(yams_diagnostics::ContextError::new(
+                        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+                    )))
+                })),
+            },
+        );
+        let selected = Some(TransportId::Tcp(7));
+        assert!(tcp.complete_close(7, selected).now_or_never().is_none());
+        assert_eq!(tcp.closing, Some(7));
+        release.send(()).unwrap();
+        let error = tcp.complete_close(7, selected).await.unwrap_err();
+        assert_eq!(
+            yams_diagnostics::find_source::<std::io::Error>(&error)
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert!(tcp.connections.is_empty() && tcp.closing.is_none());
     }
 
     #[tokio::test]

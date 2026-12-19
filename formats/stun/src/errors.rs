@@ -1,4 +1,5 @@
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum StunMessageError {
@@ -20,6 +21,25 @@ pub enum StunMessageError {
     InvalidMessage(String),
     #[error("invalid utf8 in stun attribute: {0}")]
     InvalidUtf8(#[from] std::string::FromUtf8Error),
+}
+
+impl Diagnostic for StunMessageError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::IoError(error) => return error.diagnostic(),
+            Self::Wire(error) => return error.diagnostic(),
+            Self::SyntaxError(_) => reason!("stun.syntax"),
+            Self::InvalidAttribute(_) => reason!("stun.invalid_attribute"),
+            Self::InvalidMessage(_) => reason!("stun.invalid_message"),
+            Self::MessageTooLong => reason!("stun.message_too_long"),
+            Self::ProtectedAttribute(kind) => reason!("stun.protected_attribute", kind = *kind),
+            Self::InvalidMethod(method) => reason!("stun.invalid_method", method = *method),
+            Self::InvalidUtf8(error) => reason!(
+                "stun.invalid_utf8",
+                offset = error.utf8_error().valid_up_to()
+            ),
+        })
+    }
 }
 
 pub type StunMessageResult<T> = Result<T, StunMessageError>;

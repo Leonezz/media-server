@@ -129,7 +129,15 @@ async fn dual_stack_signs_and_installs_only_the_relays_that_bound() {
                     Some("alice".into()),
                 )
                 .unwrap(),
-            Err(e) => e.into_error_response(&message, signing).unwrap(),
+            Err(e) => {
+                assert!(matches!(e, TurnSessionError::BindRelay(_)));
+                let source = yams_diagnostics::find_source::<io::Error>(&e).unwrap();
+                assert_eq!(source.kind(), io::ErrorKind::AddrInUse);
+                let report = yams_diagnostics::DiagnosticReport::capture(&e);
+                assert_eq!(report.code(), "io.address_in_use");
+                assert_eq!(report.frames()[0].operation(), "turn.bind_relay");
+                e.into_error_response(&message, signing).unwrap()
+            }
         };
         assert!(reply.check_integrity(b"test-key"));
         assert!(reply.check_fingerprint());
@@ -408,4 +416,49 @@ async fn invalid_classes_are_silent_and_authenticated_errors_are_signed() {
         assert_eq!(reply.message_class(), MessageClass::ErrorResponse);
         assert!(reply.check_integrity(b"test-key"));
     }
+}
+
+#[tokio::test]
+async fn closed_request_and_lost_reply_distinguish_the_commit_boundary() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let call = || {
+        allocation_call(&tx, "refresh", AddressFamily::IPV4, |result_tx| {
+            AllocationCommond::Refresh {
+                lifetime: None,
+                address_family: None,
+                result_tx,
+            }
+        })
+    };
+    let (result, ()) = tokio::join!(call(), async {
+        drop(rx.recv().await.unwrap());
+    });
+    let lost = result.unwrap_err();
+    assert!(matches!(lost, TurnSessionError::ReplyLost(_)));
+    assert!(yams_diagnostics::find_source::<oneshot::error::RecvError>(&lost).is_some());
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&lost).frames()[0].operation(),
+        "turn.reply"
+    );
+
+    drop(rx);
+    let closed = call().await.unwrap_err();
+    assert!(matches!(closed, TurnSessionError::CommandClosed(_)));
+    assert!(yams_diagnostics::find_source::<mpsc::error::SendError<()>>(&closed).is_some());
+    let report = yams_diagnostics::DiagnosticReport::capture(&closed);
+    assert!(report.to_string().contains("method=refresh"));
+    assert_eq!(report.frames()[0].operation(), "turn.command");
+}
+
+#[test]
+fn lossy_queue_reports_pressure_without_overwriting_the_accepted_datagram() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut dropped = FailureCount::default();
+    let mut send = |value| try_datagram(&tx, value, &mut dropped, "turn.to_client");
+    assert_eq!(send(1), Delivery::Queued);
+    assert_eq!(send(2), Delivery::Dropped);
+    assert_eq!(rx.try_recv().unwrap(), 1);
+    drop(rx);
+    assert_eq!(send(3), Delivery::Closed);
+    assert_eq!(dropped.total(), 1);
 }
