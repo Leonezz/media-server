@@ -1,7 +1,7 @@
 //! A locked probe can request one verified partition without changing selection.
 
 use analyzer_app::{
-    AnalysisView, AppCommand, DecisionGroup, DecisionLink, PredictionReport, project_prediction,
+    AnalysisView, AppCommand, DecisionGroup, DecisionLink, PredictionReport, project_prediction, tr,
 };
 use analyzer_core::{EntityAnchor, FrameId, prediction::PredictionTrace};
 use analyzer_decode::DecodeState;
@@ -80,8 +80,8 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
     let svc = services.clone();
     let button = match link {
         DecisionLink::Pair(slot, target) => Button::new(("pair-prediction", slot.list))
-            .label(format!("对照 #{}", target.0))
-            .tooltip("对照此像素在参考帧的采样位置")
+            .label(tr!(prediction_compare, target.0))
+            .tooltip(tr!(prediction_compare_hint))
             .on_click(move |_, _, cx| {
                 svc.engine.update(cx, |store, cx| {
                     store.close_prediction(cx);
@@ -89,8 +89,8 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
                 });
             }),
         DecisionLink::Collocated(target) => Button::new(("prediction-source", index))
-            .label(format!("打开 #{}", target.0))
-            .tooltip("打开提供同位块运动信息的画面")
+            .label(tr!(prediction_open, target.0))
+            .tooltip(tr!(prediction_open_hint))
             .on_click(move |_, window, cx| {
                 svc.engine
                     .update(cx, |store, cx| store.close_prediction(cx));
@@ -146,7 +146,11 @@ fn group(services: &AppServices, group: DecisionGroup) -> impl IntoElement {
                 )
                 .child(div().flex_1().min_w_0().child(row.value))
                 .when(row.selected, |el| {
-                    el.child(div().text_color(colors::config()).child("当前选择"))
+                    el.child(
+                        div()
+                            .text_color(colors::config())
+                            .child(tr!(prediction_selection)),
+                    )
                 })
                 .when_some(row.link, |el, link| {
                     el.child(link_button(services, link, index))
@@ -163,9 +167,9 @@ fn detail(
     let (x, y) = trace.visible;
     let (u, v) = trace.coded;
     let probe = if trace.visible == trace.coded {
-        format!("像素 ({x}, {y})")
+        tr!(filter_view_pixel, x, y)
     } else {
-        format!("像素 ({x}, {y}) · 编码坐标 ({u}, {v})")
+        tr!(prediction_coordinates, x, y, u, v)
     };
     let summary = div()
         .flex_1()
@@ -225,7 +229,7 @@ fn detail(
                     el.child(
                         div()
                             .text_color(colors::text_secondary())
-                            .child("运动矢量单位为四分之一像素 · 位置使用编码像素坐标"),
+                            .child(tr!(prediction_hint)),
                     )
                 })
                 .child(
@@ -248,7 +252,10 @@ fn detail(
 }
 
 fn slice_label(root: FrameId, target: FrameId, index: Option<usize>) -> String {
-    let label = index.map_or_else(|| "切片".to_string(), |i| format!("切片 {}", i + 1));
+    let label = index.map_or_else(
+        || tr!(prediction_slice).to_string(),
+        |i| tr!(video_slice, i + 1),
+    );
     if root == target {
         label
     } else {
@@ -272,15 +279,12 @@ pub(super) fn render(
             .into_any_element()
     };
     let body = match &view.result {
-        None => message(format!(
-            "正在重放像素 ({}, {})…",
-            view.point.0, view.point.1
-        )),
+        None => message(tr!(prediction_replaying, view.point.0, view.point.1)),
         Some(Err(error)) => message(error.to_string()),
         Some(Ok(trace)) => match view.page {
             TracePage::Prediction => match project_prediction(&store.active_tab().session, trace) {
                 Some(report) => detail(services, store, trace, report),
-                None => message("当前切片已不可用".into()),
+                None => message(tr!(prediction_missing).into()),
             },
             TracePage::Reconstruction => {
                 super::reconstruction::render(services, trace, view.selection)
@@ -293,7 +297,7 @@ pub(super) fn render(
     let mut shell = StageShell::new(body).header_left(
         Button::new("exit-prediction")
             .icon(IconName::ChevronLeft)
-            .label("返回画面")
+            .label(tr!(prediction_back))
             .xsmall()
             .outline()
             .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.close_prediction(cx))),
@@ -302,13 +306,13 @@ pub(super) fn render(
         let engine = services.engine.clone();
         shell = shell.header_left(crate::components::segmented(
             "trace-page",
-            "取样证据",
+            tr!(prediction_evidence),
             view.page,
             &[
-                ("预测", TracePage::Prediction),
-                ("重建与残差", TracePage::Reconstruction),
-                ("环路滤波", TracePage::Filters),
-                ("样本依赖", TracePage::Dependencies),
+                (tr!(video_prediction), TracePage::Prediction),
+                (tr!(prediction_residual), TracePage::Reconstruction),
+                (tr!(prediction_filters), TracePage::Filters),
+                (tr!(prediction_dependencies), TracePage::Dependencies),
             ],
             move |page, _, cx| {
                 engine.update(cx, |store, cx| {
@@ -342,7 +346,7 @@ pub(super) fn render(
             Button::new("prediction-slice")
                 .label(slice_label(trace.frame, frame, index))
                 .disabled(!valid)
-                .tooltip("检查该样本所属的切片")
+                .tooltip(tr!(prediction_inspect))
                 .xsmall()
                 .outline()
                 .on_click(move |_, window, cx| {

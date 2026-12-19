@@ -2,15 +2,15 @@
 //! including before a timestamp rollback. Sorting changes the lower row only.
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackId};
 
-use crate::{SessionState, TimelineAxisMode as Axis};
+use crate::{SessionState, TimelineAxisMode as Axis, tr};
 
 impl Axis {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Source => "Index",
+            Self::Source => tr!(timing_index),
             Self::Decode => "DTS",
             Self::Presentation => "PTS",
-            Self::Arrival => "Arrival",
+            Self::Arrival => tr!(timing_arrival),
             Self::PictureOrder => "POC",
         }
     }

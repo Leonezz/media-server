@@ -1,6 +1,7 @@
 //! Composition and playback actions for the active audio window.
 use super::*;
 use crate::components::toolbar_icon;
+use analyzer_app::tr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AudioTools {
@@ -33,11 +34,11 @@ pub(super) fn view_selector(services: &AppServices, current: AudioPlot) -> gpui:
     let svc = services.clone();
     segmented(
         "audio-view",
-        "单帧分析",
+        tr!(audio_analysis),
         current,
         &[
-            ("采样波形", AudioPlot::Waveform),
-            ("幅度谱", AudioPlot::Spectrum),
+            (tr!(audio_waveform), AudioPlot::Waveform),
+            (tr!(audio_spectrum), AudioPlot::Spectrum),
         ],
         move |plot, window, cx| svc.dispatch(AppCommand::SetAudioPlot(plot), Some(window), cx),
     )
@@ -47,11 +48,11 @@ pub(super) fn scope_selector(services: &AppServices, current: AudioScope) -> gpu
     let svc = services.clone();
     segmented(
         "audio-scope",
-        "音频范围",
+        tr!(audio_scope),
         current,
         &[
-            ("时频上下文", AudioScope::Context),
-            ("单帧", AudioScope::Frame),
+            (tr!(audio_context), AudioScope::Context),
+            (tr!(audio_frame), AudioScope::Frame),
         ],
         move |scope, window, cx| {
             svc.dispatch(AppCommand::SetAudioScope(scope), Some(window), cx);
@@ -73,8 +74,16 @@ pub(super) fn probe_controls(
     legend: String,
 ) -> gpui::Div {
     let (prev, next, clear) = match plot {
-        AudioPlot::Spectrum => ("上一频点", "下一频点", "随各帧最强的非直流频点移动"),
-        AudioPlot::Waveform => ("上一采样点", "下一采样点", "清除采样探针"),
+        AudioPlot::Spectrum => (
+            tr!(audio_prev_bin),
+            tr!(audio_next_bin),
+            tr!(audio_follow_hint),
+        ),
+        AudioPlot::Waveform => (
+            tr!(audio_prev_sample),
+            tr!(audio_next_sample),
+            tr!(audio_clear_probe),
+        ),
     };
     let action = |id, label: &'static str, tip: &'static str, value: Option<usize>| {
         let svc = services.clone();
@@ -111,9 +120,9 @@ pub(super) fn probe_controls(
             action(
                 "probe-clear",
                 if plot == AudioPlot::Spectrum {
-                    "跟随主峰"
+                    tr!(audio_follow)
                 } else {
-                    "清除"
+                    tr!(audio_clear)
                 },
                 clear,
                 None,
@@ -148,11 +157,27 @@ pub(super) fn playback_controls(
 ) -> impl IntoElement + use<> {
     let status = context.playback_status();
     let (label, icon, tip) = match status {
-        Some(PlaybackStatus::Opening) => ("打开中…", IconName::Play, "正在打开音频输出"),
-        Some(PlaybackStatus::Playing(_)) => ("暂停", IconName::Pause, "暂停试听 · Space"),
-        Some(PlaybackStatus::Paused(_)) => ("继续", IconName::Play, "继续试听 · Space"),
-        _ if selected => ("试听选区", IconName::Play, "播放选中范围 · Space"),
-        _ => ("试听窗口", IconName::Play, "播放当前可见窗口 · Space"),
+        Some(PlaybackStatus::Opening) => (
+            tr!(audio_opening),
+            IconName::Play,
+            tr!(audio_opening_output),
+        ),
+        Some(PlaybackStatus::Playing(_)) => {
+            (tr!(audio_pause), IconName::Pause, tr!(audio_pause_hint))
+        }
+        Some(PlaybackStatus::Paused(_)) => {
+            (tr!(audio_resume), IconName::Play, tr!(audio_resume_hint))
+        }
+        _ if selected => (
+            tr!(audio_play_selection),
+            IconName::Play,
+            tr!(audio_selection_hint),
+        ),
+        _ => (
+            tr!(audio_play_window),
+            IconName::Play,
+            tr!(audio_window_hint),
+        ),
     };
     let play = toolbar_icon(
         context_button(services, "audio-play", |state, cx| {
@@ -173,18 +198,18 @@ pub(super) fn playback_controls(
     let stop = toolbar_icon(
         context_button(services, "audio-stop", AudioContextStore::stop),
         IconName::Square,
-        "停止",
+        tr!(audio_stop),
         tools.compact(),
     )
-    .tooltip("停止并返回试听起点")
+    .tooltip(tr!(audio_stop_hint))
     .outline()
     .disabled(status.is_none());
     let repeat = context_button(services, "audio-loop", AudioContextStore::toggle_repeat)
         .when(tools.compact(), |b| {
-            toolbar_icon(b, IconName::Repeat, "循环", true)
+            toolbar_icon(b, IconName::Repeat, tr!(audio_loop), true)
         })
-        .when(!tools.compact(), |b| b.label("循环"))
-        .tooltip("循环试听选区或当前窗口");
+        .when(!tools.compact(), |b| b.label(tr!(audio_loop)))
+        .tooltip(tr!(audio_loop_hint));
     div()
         .flex()
         .flex_none()
@@ -197,12 +222,12 @@ pub(super) fn playback_controls(
             let audio = services.audio_context.clone();
             row.child(crate::components::divider()).child(segmented(
                 "listen-channel",
-                "试听声道",
+                tr!(audio_channel_select),
                 context.channel,
                 &[
-                    ("立体声", ListenChannel::Both),
-                    ("左 L", ListenChannel::Left),
-                    ("右 R", ListenChannel::Right),
+                    (tr!(audio_stereo), ListenChannel::Both),
+                    (tr!(audio_left), ListenChannel::Left),
+                    (tr!(audio_right), ListenChannel::Right),
                 ],
                 move |channel, w, cx| {
                     w.focus(&audio.read(cx).focus.clone(), cx);

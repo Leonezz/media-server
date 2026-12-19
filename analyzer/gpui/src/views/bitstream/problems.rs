@@ -1,4 +1,5 @@
 use super::*;
+use analyzer_app::tr;
 
 impl BitstreamView {
     pub(super) fn render_problems_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -12,7 +13,7 @@ impl BitstreamView {
                 .justify_center()
                 .text_sm()
                 .text_color(colors::text_secondary())
-                .child("当前来源未发现问题")
+                .child(tr!(bitstream_no_issues))
                 .into_any_element();
         }
         let selected = tab.selection.selected_issue;
@@ -47,11 +48,11 @@ impl BitstreamView {
                         };
                         let location = match (issue.frame_id, issue.packet_id) {
                             (Some(frame), Some(packet)) => {
-                                format!("帧 #{} · 包 #{}", frame.0, packet.0)
+                                tr!(bitstream_frame_packet, frame.0, packet.0)
                             }
-                            (Some(frame), None) => format!("帧 #{}", frame.0),
-                            (None, Some(packet)) => format!("包 #{}", packet.0),
-                            (None, None) => "来源".to_owned(),
+                            (Some(frame), None) => tr!(status_frame, frame.0),
+                            (None, Some(packet)) => tr!(status_packet, packet.0),
+                            (None, None) => tr!(stage_source).to_owned(),
                         };
                         let (title, detail) = crate::widgets::evidence::describe(&session, issue);
                         let tooltip = format!("{} · {title}\n{detail}", issue.code);

@@ -24,7 +24,7 @@ impl EngineStore {
         if !export_dialog::available(tab) {
             self.finish_export(
                 task_id,
-                "此来源没有可导出的媒体，可导出分析报告".into(),
+                Notice::new(Language::save_report_only),
                 true,
                 None,
                 cx,
@@ -32,7 +32,13 @@ impl EngineStore {
             return;
         }
         let Some(window) = window else {
-            self.finish_export(task_id, "没有可用的导出窗口".into(), true, None, cx);
+            self.finish_export(
+                task_id,
+                Notice::new(Language::save_no_window),
+                true,
+                None,
+                cx,
+            );
             return;
         };
         // Preview and save the same snapshot even if a live capture appends frames
@@ -44,7 +50,13 @@ impl EngineStore {
                 if let Some(range) = result {
                     store.prompt_export(task_id, sid, session, Export::Slice(range), cx);
                 } else {
-                    store.finish_export(task_id, TEXT.export_cancelled.into(), false, None, cx);
+                    store.finish_export(
+                        task_id,
+                        Notice::new(Language::export_cancelled),
+                        false,
+                        None,
+                        cx,
+                    );
                 }
             });
         });
@@ -92,7 +104,13 @@ impl EngineStore {
                     InputFormat::Ivf => "ivf",
                     InputFormat::AacAdts => "aac",
                     _ => {
-                        self.finish_export(task_id, "不支持此媒体格式".into(), true, None, cx);
+                        self.finish_export(
+                            task_id,
+                            Notice::new(Language::save_unsupported),
+                            true,
+                            None,
+                            cx,
+                        );
                         return;
                     }
                 };
@@ -147,7 +165,10 @@ impl EngineStore {
                                 .export
                                 .write(&request.session, &path, &open_recordings)
                             {
-                                Ok(()) => (format!("已保存至 {}", path.display()), None),
+                                Ok(()) => (
+                                    Notice::new(|language| language.save_done(&path.display())),
+                                    None,
+                                ),
                                 Err(err) => {
                                     log_failure!(
                                         WARN,
@@ -159,11 +180,9 @@ impl EngineStore {
                                         session_id = sid.0
                                     );
                                     (
-                                        format!(
-                                            "{} · {}",
-                                            TEXT.export_failed,
-                                            err.public_message()
-                                        ),
+                                        files::file_failure(&err, |language| {
+                                            language.export_failed().to_owned()
+                                        }),
                                         Some(request),
                                     )
                                 }
@@ -171,7 +190,7 @@ impl EngineStore {
                         })
                         .await
                 }
-                Ok(Ok(None)) => (TEXT.export_cancelled.to_owned(), None),
+                Ok(Ok(None)) => (Notice::new(Language::export_cancelled), None),
                 Ok(Err(error)) => {
                     log_failure!(
                         WARN,
@@ -182,7 +201,7 @@ impl EngineStore {
                         task_id = task_id.0,
                         session_id = sid.0
                     );
-                    (TEXT.save_failed.into(), Some(request))
+                    (Notice::new(Language::save_failed), Some(request))
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -192,7 +211,7 @@ impl EngineStore {
                         session_id = sid.0,
                         "Save dialog closed without a result"
                     );
-                    (TEXT.save_closed.into(), Some(request))
+                    (Notice::new(Language::save_closed), Some(request))
                 }
             };
             let _ = this.update(cx, |store, cx| {
@@ -227,7 +246,7 @@ impl EngineStore {
     fn finish_export(
         &mut self,
         task_id: TaskId,
-        message: String,
+        message: Notice,
         is_error: bool,
         retry: Option<SaveRequest>,
         cx: &mut Context<Self>,
@@ -239,7 +258,7 @@ impl EngineStore {
     fn accept_export(
         &mut self,
         task_id: TaskId,
-        message: String,
+        message: Notice,
         is_error: bool,
         retry: Option<SaveRequest>,
     ) {
@@ -316,7 +335,13 @@ mod tests {
         store.engine.reduce(AppCommand::SetFrameRange((8, 9)));
         assert!(store.can_retry_save());
         assert_eq!(
-            store.active_tab().export_status.as_ref().unwrap().0,
+            store
+                .active_tab()
+                .export_status
+                .as_ref()
+                .unwrap()
+                .0
+                .current(),
             "read-only directory"
         );
         let failed = store.caches[&sid].retry.as_ref().unwrap();
@@ -328,7 +353,13 @@ mod tests {
         store.accept_export(current, "ignored".into(), true, Some(snapshot()));
         assert!(!store.can_retry_save());
         assert_eq!(
-            store.active_tab().export_status.as_ref().unwrap().0,
+            store
+                .active_tab()
+                .export_status
+                .as_ref()
+                .unwrap()
+                .0
+                .current(),
             "Saved"
         );
     }

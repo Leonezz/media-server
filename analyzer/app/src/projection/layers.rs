@@ -12,11 +12,11 @@ pub enum SyntaxLayer {
 impl SyntaxLayer {
     pub const ALL: [Self; 3] = [Self::Transport, Self::Container, Self::Codec];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Transport => "Transport",
-            Self::Container => "Container",
-            Self::Codec => "Codec",
+            Self::Transport => crate::tr!(layer_transport),
+            Self::Container => crate::tr!(layer_container),
+            Self::Codec => crate::tr!(stage_codec),
         }
     }
 }

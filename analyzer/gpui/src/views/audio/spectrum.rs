@@ -1,5 +1,6 @@
 //! Single-frame amplitude, shared probe and exact per-channel bin values.
 use super::*;
+use analyzer_app::tr;
 const SPECTRUM_FLOOR_DB: f32 = -96.;
 
 // A logarithmic scale with a 100 Hz offset keeps DC visible and leaves room
@@ -137,11 +138,16 @@ pub(super) fn spectrum_control(
 ) -> gpui::Div {
     let hz = spectrum.bin_hz;
     let caption = bin.map_or_else(
-        || "没有高于显示下限的非直流峰值，可点击选择频点".to_owned(),
+        || tr!(audio_bin_empty).to_owned(),
         |i| {
-            format!(
-                "{} · 频点 {i} · {:.3} Hz",
-                if fixed { "固定" } else { "跟随主峰" },
+            tr!(
+                audio_bin,
+                i,
+                if fixed {
+                    tr!(audio_pin)
+                } else {
+                    tr!(audio_follow)
+                },
                 i as f32 * hz
             )
         },
@@ -152,7 +158,7 @@ pub(super) fn spectrum_control(
         bin,
         spectrum.magnitudes.len(),
         caption,
-        format!("Hann · 间隔 {hz:.3} Hz · −96 至 0 dBFS"),
+        tr!(audio_resolution, hz),
     )
 }
 

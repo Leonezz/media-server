@@ -13,7 +13,7 @@ use super::{
 
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::AnalysisView;
+use analyzer_app::{AnalysisView, tr};
 use analyzer_app::{AppCommand, InspectorTab};
 use analyzer_decode::ChannelView;
 use gpui::{
@@ -265,13 +265,9 @@ impl AnalyzerWorkbench {
             let mut command = Command::new(&cmd_state)
                 .bordered(false)
                 .highlight_matches(true)
-                .aria_label("命令与定位")
-                .placeholder("搜索命令、字段、#记录、时间或 0x 偏移…")
-                .empty(|_, _, _| {
-                    div()
-                        .p_3()
-                        .child("没有匹配项。可输入 #7、54ms、0x10 或当前语法树的字段名。")
-                })
+                .aria_label(tr!(workspace_commands))
+                .placeholder(tr!(workbench_search))
+                .empty(|_, _, _| div().p_3().child(tr!(workbench_empty)))
                 .on_query(move |query, window, cx| {
                     let found = engine
                         .read(cx)

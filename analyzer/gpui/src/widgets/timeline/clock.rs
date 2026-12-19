@@ -6,7 +6,7 @@ mod plot;
 
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::{AppCommand, PresentationLanes, SessionId, SessionState};
+use analyzer_app::{AppCommand, PresentationLanes, SessionId, SessionState, tr};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{
     Bounds, Context, Div, InteractiveElement as _, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -168,14 +168,14 @@ impl Timeline {
     fn hover_time(&self, tab: &SessionState, p: Cursor) -> String {
         let time = display_time(p.time);
         if p.overview {
-            return format!("居中到 {time}");
+            return tr!(timeline_center_at, time);
         }
         let id = match p.target(tab) {
             Some(EntityAnchor::Frame(id)) => id,
             Some(EntityAnchor::TrackTime { .. }) => {
-                return format!("{time} · 无已确认的音频 · 点击查看空隙");
+                return tr!(timeline_gap, time);
             }
-            _ => return format!("{time} · 此处没有可见记录"),
+            _ => return tr!(timeline_none, time),
         };
         let Some(item) = tab.timeline_model.frame_items.get(id.0 as usize) else {
             return time;
@@ -195,7 +195,7 @@ impl Timeline {
             s.push_str(&self.waveforms.hint(id));
         }
         if pts != time {
-            s.push_str(&format!("   ·   指针 {time}"));
+            s.push_str(&tr!(timeline_pointer, time));
         }
         s
     }
@@ -233,11 +233,11 @@ impl Timeline {
         let Some(total) = lanes.extent().map(Span::from) else {
             let svc = self.services.clone();
             return body.justify_center().px_3().child(
-                bar.child("音视频轨道已隐藏").child(
+                bar.child(tr!(timeline_hidden)).child(
                     Button::new("clock-show")
                         .small()
                         .outline()
-                        .label("显示轨道")
+                        .label(tr!(filter_bar_show_track))
                         .on_click(move |_, w, cx| {
                             for kind in [
                                 analyzer_app::TimelineItemCategory::Video,
@@ -291,8 +291,8 @@ impl Timeline {
             .filter(|&p| span.contains(p))
             .map_or(0.5, |p| span.fraction(p));
         let readout = if let Some((a, b)) = drag {
-            format!(
-                "{} – {} · 松开鼠标选定",
+            tr!(
+                timeline_drag,
                 display_time(a.min(b)),
                 display_time(a.max(b))
             )
@@ -352,7 +352,7 @@ impl Timeline {
             )
             .when(width > 1020. && lanes.video.is_some(), |el| {
                 el.children(
-                    plot::GROUPS
+                    plot::groups()
                         .into_iter()
                         .filter(|(group, _, _)| {
                             plot.video.columns.iter().any(|bar| bar.bytes(*group) > 0)
@@ -370,11 +370,11 @@ impl Timeline {
             })
             .when(width > 1060. && range.is_none() && hover.is_none(), |el| {
                 el.child(div().text_color(colors::text_muted()).child(if local {
-                    "轨道本地时间"
+                    tr!(timeline_local)
                 } else if plot.video.interval_us.is_some() {
-                    "按帧型累计字节 · 放大查看单帧"
+                    tr!(timeline_summed)
                 } else {
-                    "拖选范围可用于导出"
+                    tr!(timeline_export)
                 }))
             })
             .when(plot.audio_coverage(), |el| {
@@ -386,9 +386,9 @@ impl Timeline {
                     Button::new("timeline-wave")
                         .xsmall()
                         .outline()
-                        .label("查看波形")
+                        .label(tr!(timeline_waveform))
                         .disabled(span == view)
-                        .tooltip("放大当前选择附近的时间段并解码波形")
+                        .tooltip(tr!(timeline_waveform_hint))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.time_view(scale, view, cx)),
                         ),
@@ -406,7 +406,7 @@ impl Timeline {
                             .outline()
                             .label(format!("#{a}–#{b}"))
                             .disabled(!available)
-                            .tooltip("在导出表单中预览所选记录")
+                            .tooltip(tr!(timeline_export_hint))
                             .on_click(move |_, w, cx| {
                                 svc.dispatch(AppCommand::RequestExportSlice, Some(w), cx)
                             }),
@@ -416,8 +416,8 @@ impl Timeline {
                             .icon(IconName::X)
                             .xsmall()
                             .ghost()
-                            .tooltip("清除时间轴选区")
-                            .accessibility_label(format!("清除选区 #{a}–#{b}"))
+                            .tooltip(tr!(action_clear_range))
+                            .accessibility_label(tr!(timeline_clear_range, a, b))
                             .on_click(move |_, w, cx| {
                                 clear.dispatch(AppCommand::ClearRange, Some(w), cx)
                             }),
@@ -433,7 +433,7 @@ impl Timeline {
                     .child(control(
                         "clock-minus",
                         IconName::Minus,
-                        "缩小时间轴",
+                        tr!(timeline_zoom_out),
                         span.zoom(total, 0.5, focus),
                     ))
                     .child(
@@ -441,7 +441,7 @@ impl Timeline {
                             .xsmall()
                             .ghost()
                             .label(zoom_text)
-                            .tooltip("显示全部已索引时段")
+                            .tooltip(tr!(timeline_fit))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.time_view(scale, total, cx)),
                             ),
@@ -449,14 +449,14 @@ impl Timeline {
                     .child(control(
                         "clock-plus",
                         IconName::Plus,
-                        "放大时间轴",
+                        tr!(timeline_zoom_in),
                         span.zoom(total, 2., focus),
                     ))
                     .when_some(cursor.filter(|_| span != total), |el, t| {
                         el.child(control(
                             "clock-center",
                             IconName::LocateFixed,
-                            "居中显示所选帧",
+                            tr!(timeline_center_frame),
                             span.center(total, t),
                         ))
                     }),

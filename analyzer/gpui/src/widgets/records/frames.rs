@@ -1,4 +1,5 @@
 use super::*;
+use analyzer_app::tr;
 
 /// Share the same complete readout between the pointer and accessibility
 /// clients. Column widths may hide a clock, and some inputs have no clock.
@@ -10,31 +11,31 @@ pub(super) fn frame_description(
 ) -> String {
     use std::fmt::Write;
     let kind = match badge {
-        "Δ" => "非关键帧 · 无法确定切片类型",
-        "Mix" => "混合切片类型",
-        "KEY" => "关键帧",
-        "CFG" => "配置",
-        "AUD" => "音频",
-        "META" => "元数据",
-        "SIG" => "信令",
+        "Δ" => tr!(records_non_key),
+        "Mix" => tr!(records_mixed),
+        "KEY" => tr!(filter_bar_keyframes),
+        "CFG" => tr!(map_config),
+        "AUD" => tr!(action_audio),
+        "META" => tr!(records_metadata),
+        "SIG" => tr!(present_signaling),
         other => other,
     };
-    let mut label = format!("帧 #{} · {kind} · {}", frame.id.0, frame.codec.short_name());
+    let mut label = tr!(records_frame, kind, frame.id.0, frame.codec.short_name());
     if let Some(dts) = timing.dts {
         write!(label, " · DTS {}", analyzer_app::format_micros(dts)).unwrap();
     }
     if let Some(pts) = timing.pts {
         write!(label, " · PTS {}", analyzer_app::format_micros(pts)).unwrap();
     } else if timing.dts.is_none() {
-        label.push_str(" · 无媒体时间戳");
+        label.push_str(tr!(records_no_pts));
     }
     if let Some(poc) = timing.poc {
         write!(label, " · POC {poc}").unwrap();
     }
     if timing.damaged {
-        label.push_str(" · 帧损坏");
+        label.push_str(tr!(timing_damaged));
     } else if timing.propagated {
-        label.push_str(" · 受前帧损坏影响");
+        label.push_str(tr!(records_affected));
     }
     write!(label, " · {bytes} B").unwrap();
     label
@@ -74,7 +75,7 @@ impl RecordList {
                 div()
                     .text_color(colors::text_primary())
                     .truncate()
-                    .child(format!("{fmt_label} 头部")),
+                    .child(tr!(records_header, fmt_label)),
             );
         let right = div()
             .min_w(px(44.))
@@ -86,7 +87,7 @@ impl RecordList {
 
         RowSlot::new(
             ("hdr-row", position.index),
-            format!("{fmt_label} 头部 · {} B", range.len()),
+            tr!(records_header_bytes, fmt_label, range.len()),
             left,
             right,
         )
@@ -164,7 +165,7 @@ impl RecordList {
         let byte_len = tab.session.frame_byte_len(frame.id);
         let mut hint = frame_description(frame, kind_label, &timing, byte_len);
         if let Some(tag) = marker {
-            hint.push_str(&format!(" · 导出{tag}"));
+            hint.push_str(&tr!(records_export, tag));
         }
         let hint = gpui::SharedString::from(hint);
         let metrics = crate::design::metrics();
@@ -259,7 +260,7 @@ impl RecordList {
                     crate::layout::export_dialog::available(svc_menu.engine.read(cx).active_tab());
                 let svc = svc_menu.clone();
                 menu.item(
-                    PopupMenuItem::new("导出媒体范围…")
+                    PopupMenuItem::new(tr!(action_export))
                         .disabled(!available)
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
@@ -285,8 +286,10 @@ impl RecordList {
     ) -> gpui::AnyElement {
         let tab = self.services.engine.read(cx).active_tab();
         let (kind, ink) = match target {
-            RecordLink::Frame(_) => ("帧", colors::field()),
-            RecordLink::Packet(_) | RecordLink::SamplePacket(..) => ("包", colors::config()),
+            RecordLink::Frame(_) => (tr!(records_frame_type), colors::field()),
+            RecordLink::Packet(_) | RecordLink::SamplePacket(..) => {
+                (tr!(present_packet), colors::config())
+            }
             RecordLink::Unit(id) => {
                 let Some(unit) = tab.session.sub_unit(id) else {
                     return div().into_any_element();
@@ -295,7 +298,7 @@ impl RecordList {
                     .global::<PresenterRegistry>()
                     .style
                     .resolve(&StyleTarget::SubUnit(&unit.kind));
-                ("单元", token.accent)
+                (tr!(records_unit), token.accent)
             }
         };
         let hint = format!("{kind} · {label} · {byte_len} B");

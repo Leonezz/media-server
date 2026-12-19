@@ -1,7 +1,7 @@
 //! Inspect the locked sample or follow native inputs without moving the primary
 //! decoder cursor. A completed graph stays readable during deeper replays.
 
-use analyzer_app::{DependencyGroup, DependencyReport, project_dependencies};
+use analyzer_app::{DependencyGroup, DependencyReport, project_dependencies, tr};
 use analyzer_core::dependencies::Limits;
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, ParentElement,
@@ -42,19 +42,23 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
     for side in [1, 2, 4] {
         let button = choice(("dependency-side", side as usize), limits.side == side)
             .label(format!("{side}×{side}"))
-            .tooltip("在该分量的编码坐标中，以锁定点为中心查看方形区域");
+            .tooltip(tr!(trace_region));
         region = region.child(request(button, Limits { side, ..limits }));
     }
     let mut depth = control_group();
-    for (n, label) in ["直接输入", "1 层", "2 层", "3 层"].into_iter().enumerate() {
+    for (n, label) in [
+        tr!(dep_direct),
+        tr!(dep_one_layer),
+        tr!(trace_two),
+        tr!(trace_three),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let tip = if n == 0 {
-            "显示选中区域直接读取的输入".to_owned()
+            tr!(trace_direct).to_owned()
         } else {
-            format!(
-                "继续追踪上游采样，最多测量 {} 个采样点或读取 {} KiB 数据",
-                limits.probes,
-                limits.bytes / 1024
-            )
+            tr!(trace_limit, limits.probes, limits.bytes / 1024)
         };
         let button = choice(("dependency-depth", n), usize::from(limits.depth) == n)
             .label(label)
@@ -77,30 +81,30 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         .border_color(colors::border())
         .text_color(colors::text_secondary())
         .child(component_picker(services, view.selection))
-        .child(
-            div()
-                .text_color(colors::warning())
-                .child(format!("可见 Y ({}, {})", view.point.0, view.point.1)),
-        );
+        .child(div().text_color(colors::warning()).child(tr!(
+            trace_visible,
+            view.point.0,
+            view.point.1
+        )));
     if state.graph.as_ref().is_some_and(|g| g.focused) {
         let engine = engine.clone();
         toolbar = toolbar
             .child(
                 action("dependency-return")
                     .outline()
-                    .label("返回区域结果")
-                    .tooltip("回到原始采样点和扫描结果，不重复解码")
+                    .label(tr!(trace_back))
+                    .tooltip(tr!(trace_back_hint))
                     .disabled(pending.is_some())
                     .on_click(move |_, _, cx| {
                         engine.update(cx, |store, cx| store.restore_dependencies(cx));
                     }),
             )
-            .child("单条路径 · 最多 3 层");
+            .child(tr!(trace_single));
     } else {
         toolbar = toolbar
-            .child("区域")
+            .child(tr!(dep_region))
             .child(region)
-            .child("追踪深度")
+            .child(tr!(trace_depth))
             .child(depth);
     }
     toolbar = toolbar.child(div().flex_1());
@@ -109,12 +113,12 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
             action("stop-dependencies")
                 .outline()
                 .label(if stopping {
-                    "正在停止…"
+                    tr!(stopping)
                 } else {
-                    "停止重放"
+                    tr!(trace_stop)
                 })
                 .disabled(stopping)
-                .tooltip("停止后保留上一次的结果")
+                .tooltip(tr!(trace_stop_hint))
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| store.stop_dependencies(cx))
                 }),
@@ -122,9 +126,9 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
     } else {
         let export = action("export-dependencies")
             .outline()
-            .label("导出 JSON")
+            .label(tr!(trace_export))
             .disabled(state.graph.is_none())
-            .tooltip("保存实际读取、帧编号、坐标和追踪上限")
+            .tooltip(tr!(trace_export_hint))
             .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.export_dependencies(cx)));
         toolbar = toolbar.child(export);
     }
@@ -180,7 +184,7 @@ fn navigation(
                                 .child(
                                     toggle(tool(("dependency-node", i)), i == selected)
                                         .label(location.clone())
-                                        .tooltip("检查这个采样点的上游输入")
+                                        .tooltip(tr!(trace_upstream))
                                         .on_click(move |_, _, cx| {
                                             engine.update(cx, |store, cx| {
                                                 store.select_dependency(i, cx)
@@ -226,10 +230,10 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .px_2()
                 .py_1()
                 .text_color(colors::text_secondary())
-                .child(div().w(px(144.)).flex_none().child("输入坐标"))
-                .child(div().w(px(54.)).child("数值"))
-                .child(div().flex_1().child("用途 / 权重"))
-                .child(div().w(px(104.)).child("来源")),
+                .child(div().w(px(144.)).flex_none().child(tr!(trace_coordinates)))
+                .child(div().w(px(54.)).child(tr!(trace_value)))
+                .child(div().flex_1().child(tr!(trace_usage)))
+                .child(div().w(px(104.)).child(tr!(stage_source))),
         );
     }
     content.children(group.rows.into_iter().enumerate().map(|(i, read)| {
@@ -247,11 +251,8 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
             let engine = services.engine.clone();
             action(("dependency-follow", index * 256 + i))
                 .outline()
-                .label("追踪输入")
-                .tooltip(format!(
-                    "{} · 仅重放 {} 的输入，保留原结果",
-                    read.status, read.position
-                ))
+                .label(tr!(trace_inputs))
+                .tooltip(tr!(trace_replay, read.status, read.position))
                 .disabled(pending)
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| store.follow_input(input, cx))
@@ -317,7 +318,7 @@ fn details(
         panel = panel.child(
             div()
                 .text_color(colors::config())
-                .child("正在重放输入，当前显示上次的结果。"),
+                .child(tr!(trace_replaying)),
         );
     }
     for notice in report
@@ -336,7 +337,7 @@ fn details(
         panel = panel.child(
             div()
                 .text_color(colors::text_secondary())
-                .child("原始采样 · 没有预测或滤波输入"),
+                .child(tr!(trace_raw)),
         );
     }
     panel.children(
@@ -366,9 +367,9 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
     {
         let list = navigation(services, &report, state.selected);
         let hint = if state.graph.as_ref().is_some_and(|g| g.focused) {
-            "选择其他输入可切换路径。两个坐标之间的箭头表示边界延拓。"
+            tr!(trace_switch)
         } else {
-            "「追踪输入」沿单条路径展开。调整追踪深度会应用到整个区域。读取输入后，输出值也可能不变。"
+            tr!(trace_help)
         };
         let main = div()
             .w_full()

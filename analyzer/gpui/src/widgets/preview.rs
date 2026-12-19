@@ -1,11 +1,11 @@
 //! A compact read-only view of the selected media for Timing and A/B.
 //! Full inspection tools belong to the Audio and Video views.
 use crate::{
-    components::{StatusBadge, tool, workspace::view_name},
+    components::{StatusBadge, tool},
     design::colors,
     stores::{AppServices, EngineStore},
 };
-use analyzer_app::{AnalysisView, AppCommand, SessionState, StageDataKind};
+use analyzer_app::{AnalysisView, AppCommand, SessionState, StageDataKind, tr};
 use analyzer_decode::DecodeState;
 use gpui::{
     App, IntoElement, ObjectFit, ParentElement, Styled, StyledImage as _, div, img,
@@ -74,24 +74,24 @@ pub(super) fn render(
                     details.push_str(" · ");
                     details.push_str(channel.label());
                     image = picture;
-                    "无法预览画面".to_owned()
+                    tr!(preview_no_picture).to_owned()
                 }
-                None => "正在解码…".to_owned(),
+                None => tr!(pair_decoding).to_owned(),
             }
         } else {
             frame.summary.clone()
         }
     } else if unmatched {
-        "没有匹配的帧。可以按记录编号对齐，或分别定位。".to_owned()
+        tr!(preview_no_match).to_owned()
     } else if timing_view {
-        "选择媒体帧预览，或在「码流」中查看这条记录。".to_owned()
+        tr!(preview_select).to_owned()
     } else {
-        "选择要比较的帧".to_owned()
+        tr!(preview_choose).to_owned()
     };
     let badge = if !secondary {
-        StatusBadge::new("A · 当前").accent()
+        StatusBadge::new(tr!(preview_current)).accent()
     } else {
-        StatusBadge::new("B · 对照").config()
+        StatusBadge::new(tr!(preview_ref)).config()
     };
     let canvas = div()
         .relative()
@@ -181,7 +181,7 @@ pub(super) fn render(
                             colors::text_secondary()
                         })
                         .child(if warning {
-                            format!("受损 · {details}")
+                            tr!(preview_damaged, details)
                         } else {
                             details
                         }),
@@ -189,7 +189,7 @@ pub(super) fn render(
                 .when(timing_view, |el| {
                     el.child(
                         tool("open-preview-view")
-                            .label(format!("查看{}", view_name(view)))
+                            .label(tr!(preview_view, view.label()))
                             .on_click(move |_, w, cx| {
                                 more.dispatch(AppCommand::SetAnalysisView(view), Some(w), cx);
                             }),

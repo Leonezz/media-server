@@ -8,7 +8,7 @@ use analyzer_core::{
 
 use crate::{
     AppEffect, ByteDomain, InspectorDataMode, InspectorTab, SessionState, SyntaxLayer,
-    SyntaxLayers, TimingPoint, TransportView, frame_badge,
+    SyntaxLayers, TimingPoint, TransportView, frame_badge, tr,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,8 +73,9 @@ impl SessionState {
                     Some(TransportPart {
                         field: TimingField::Http(id),
                         number,
-                        description: format!(
-                            "HTTP {} #{number} · 传输记录 #{} · {} B 来自记录 #{} · Rx 0x{:X}",
+                        description: tr!(
+                            interleave_http,
+                            number,
                             http.kind.label(),
                             id.0,
                             part.media.len(),
@@ -95,8 +96,8 @@ impl SessionState {
                 Some(TransportPart {
                     field: TimingField::Packet(id),
                     number: id.0 as usize,
-                    description: format!(
-                        "{} 包 #{} · {} B · 关联 {} 条记录",
+                    description: tr!(
+                        interleave_packet,
                         packet.protocol,
                         id.0,
                         packet.byte_range.len(),
@@ -158,13 +159,13 @@ impl SessionState {
             let transport = self.transport_parts(f);
             let tag = match session.format {
                 InputFormat::Flv => session.track(f.track_id).map(|t| match t.kind {
-                    TrackKind::Video => "Video",
-                    TrackKind::Audio => "Audio",
-                    TrackKind::Script => "Script",
-                    TrackKind::Signaling => "Control",
+                    TrackKind::Video => tr!(action_video),
+                    TrackKind::Audio => tr!(action_audio),
+                    TrackKind::Script => tr!(present_script),
+                    TrackKind::Signaling => tr!(interleave_control),
                 }),
                 InputFormat::Mp4 => session.mp4_sample_box(f).map(|(_, label)| label),
-                InputFormat::Ivf => Some("Frame"),
+                InputFormat::Ivf => Some(tr!(interleave_frame)),
                 _ => None,
             };
             let badge = frame_badge(session, f);
@@ -172,7 +173,7 @@ impl SessionState {
                 FrameKind::VideoDelta | FrameKind::VideoKey => {
                     Some(format!("{} {}", f.codec.short_name(), badge))
                 }
-                FrameKind::Config => Some(format!("{} config", f.codec.short_name())),
+                FrameKind::Config => Some(tr!(interleave_config, f.codec.short_name())),
                 FrameKind::Audio => Some(f.codec.short_name().to_owned()),
                 FrameKind::Script | FrameKind::Signaling => None,
             };
@@ -202,7 +203,7 @@ impl SessionState {
             transport: if session.supports_http_mapping() {
                 "HTTP"
             } else {
-                "数据包"
+                tr!(interleave_packets)
             },
             container: session.format.short_label(),
         })
@@ -487,7 +488,7 @@ mod tests {
         assert_eq!(grid.layers, SyntaxLayers::ALL);
         let column = &grid.records[grid.selected];
         assert_eq!(column.point.id, frame);
-        assert_eq!(column.tag, Some("Video"));
+        assert_eq!(column.tag, Some("视频"));
         assert_eq!(column.transport.len(), 2);
         assert_ne!(column.transport[0].field, column.transport[1].field);
         assert_eq!(

@@ -1,7 +1,7 @@
 use super::{Timeline, TimelineLayout};
 use crate::stores::engine_store::render_image;
 use crate::stores::previews::Visible;
-use analyzer_app::{TimelineDimension, TimelineItemCategory};
+use analyzer_app::{TimelineDimension, TimelineItemCategory, tr};
 use analyzer_core::FrameId;
 use analyzer_runtime::waveforms::{self, Envelope};
 use gpui::{Context, RenderImage, Window};
@@ -12,14 +12,14 @@ pub(super) type Video = Visible<Arc<RenderImage>, 256>;
 impl Audio {
     pub(super) fn hint(&self, id: FrameId) -> String {
         match self.cache.get(&id) {
-            None => "正在分析音频…".into(),
-            Some(None) => "未解出采样".into(),
+            None => tr!(timeline_analyzing).into(),
+            Some(None) => tr!(timeline_no_samples).into(),
             Some(Some(peaks)) => {
                 let peak = peaks.iter().copied().fold(0., f32::max);
                 if peak == 0. {
-                    "PCM · 静音".into()
+                    tr!(timeline_silent).into()
                 } else {
-                    format!("PCM 峰值 {:.1} dBFS", 20. * peak.log10())
+                    tr!(timeline_peak_value, 20. * peak.log10())
                 }
             }
         }

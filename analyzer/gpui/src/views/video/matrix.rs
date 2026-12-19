@@ -4,7 +4,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use crate::{components::segmented, design::colors, stores::AppServices};
-use analyzer_app::ReconstructionSelection;
+use analyzer_app::{ReconstructionSelection, tr};
 use analyzer_core::reconstruction::Component;
 use gpui::{
     App, BorderStyle, Bounds, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -24,7 +24,7 @@ pub(super) fn component_picker(
     let svc = services.clone();
     segmented(
         "reconstruction-component",
-        "颜色分量",
+        tr!(matrix_component),
         selection.component,
         &[
             ("Y", Component::Y),
@@ -194,9 +194,7 @@ impl Grid {
             Scale::new(signed, &self.values, depth),
             GridWindow::new(self.side, self.values.len(), self.selected, self.zoom),
         ) else {
-            return panel
-                .text_color(colors::warning())
-                .child("当前样本没有可用的矩阵数据");
+            return panel.text_color(colors::warning()).child(tr!(matrix_empty));
         };
         let bounds = Rc::new(Cell::new(None));
         let target = bounds.clone();
@@ -301,8 +299,8 @@ pub(super) fn sign_key() -> impl IntoElement {
     div()
         .flex()
         .gap_3()
-        .child(legend(signed.color(-1).0, "负值"))
-        .child(legend(signed.color(1).0, "正值"))
+        .child(legend(signed.color(-1).0, tr!(matrix_negative)))
+        .child(legend(signed.color(1).0, tr!(matrix_positive)))
 }
 
 #[cfg(test)]

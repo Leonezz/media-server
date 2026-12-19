@@ -6,7 +6,7 @@ use std::ops::Range;
 use analyzer_core::{FrameId, FrameKind, HttpPartKind, InputFormat, MediaFrame, SubUnitKind};
 
 use crate::{
-    AppEffect, ByteDomain, ByteProjection, SessionState, SyntaxLayer, SyntaxLayers, TimingField,
+    AppEffect, ByteDomain, ByteProjection, SessionState, SyntaxLayer, SyntaxLayers, TimingField, tr,
 };
 
 #[derive(Debug)]
@@ -302,7 +302,7 @@ impl SessionState {
         if map.lanes.is_empty() {
             map.lane(
                 SyntaxLayer::Container,
-                "记录",
+                tr!(stage_record),
                 vec![RecordPart::media(RecordPartKind::Stored, map.range.clone())],
             );
         }

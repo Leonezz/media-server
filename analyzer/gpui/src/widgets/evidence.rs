@@ -5,7 +5,7 @@ use crate::{
     design::{colors, metrics},
     stores::AppServices,
 };
-use analyzer_app::{AnalysisView, AppCommand, SessionState};
+use analyzer_app::{AnalysisView, AppCommand, SessionState, tr};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{Div, ParentElement as _, Styled as _, assets::IconName, div, px};
 
@@ -21,23 +21,25 @@ pub fn describe<'a>(
             .and_then(|id| session.truncated_nalu_size(id))
     {
         return (
-            "NAL 单元被截断",
-            format!(
-                "长度字段声明 {declared} B，实际仅有 {present} B，缺少 {} B。",
+            tr!(evidence_nal),
+            tr!(
+                evidence_nal_help,
+                declared,
+                present,
                 declared - present as u64
             ),
         );
     }
     let title = match issue.code.as_str() {
-        "DTS_ROLLBACK" => "解码时间回退",
-        "PTS_DISCONTINUITY" => "呈现时间不连续",
-        "CORRUPTED_FRAME" => "帧数据损坏",
-        "LONG_GOP" => "关键帧间隔过长",
-        "MISSING_DECODER_CONFIG" => "缺少解码配置或独立解码起点",
-        "MISSING_REFERENCE" => "缺失参考画面",
-        "RTP_SEQ_GAP" => "RTP 序号不连续",
-        "RTP_OUT_OF_ORDER" => "RTP 包乱序",
-        "RTP_DUP_SEQ" => "RTP 重复包",
+        "DTS_ROLLBACK" => tr!(evidence_dts),
+        "PTS_DISCONTINUITY" => tr!(evidence_pts),
+        "CORRUPTED_FRAME" => tr!(evidence_damaged),
+        "LONG_GOP" => tr!(evidence_interval),
+        "MISSING_DECODER_CONFIG" => tr!(evidence_no_config),
+        "MISSING_REFERENCE" => tr!(evidence_no_ref),
+        "RTP_SEQ_GAP" => tr!(evidence_sequence),
+        "RTP_OUT_OF_ORDER" => tr!(evidence_out_of_order),
+        "RTP_DUP_SEQ" => tr!(evidence_duplicate),
         _ => issue.title.as_str(),
     };
     if issue.code == "DTS_ROLLBACK"
@@ -51,8 +53,8 @@ pub fn describe<'a>(
         use analyzer_app::format_micros as ms;
         return (
             title,
-            format!(
-                "同轨记录 #{} 为 {}，当前为 {}，回退 {}。",
+            tr!(
+                evidence_regression,
                 prev.id.0,
                 ms(then),
                 ms(now),
@@ -75,12 +77,13 @@ pub fn frame_actions(services: &AppServices, tab: &SessionState, frame: FrameId)
                     index,
                 );
                 let (button, title) = match item.command {
-                    AppCommand::TraceFrame { http: false, .. } => {
-                        (primary(id).icon(IconName::Binary), "核对原始字段".into())
-                    }
+                    AppCommand::TraceFrame { http: false, .. } => (
+                        primary(id).icon(IconName::Binary),
+                        tr!(evidence_fields).into(),
+                    ),
                     AppCommand::TraceFrame { http: true, .. } => (
                         action(id).outline().icon(IconName::Network),
-                        "核对 HTTP 来源".into(),
+                        tr!(evidence_http).into(),
                     ),
                     AppCommand::TraceDecodeTime(_)
                     | AppCommand::OpenInView {
@@ -88,14 +91,14 @@ pub fn frame_actions(services: &AppServices, tab: &SessionState, frame: FrameId)
                         ..
                     } => (
                         action(id).outline().icon(IconName::ChartGantt),
-                        "核对时间顺序".into(),
+                        tr!(evidence_order).into(),
                     ),
                     AppCommand::OpenInView {
                         view: AnalysisView::Video,
                         anchor: EntityAnchor::Frame(key),
                     } => (
                         action(id).outline().icon(IconName::SkipForward),
-                        format!("下一关键帧 #{}", key.0),
+                        tr!(evidence_keyframe, key.0),
                     ),
                     _ => (action(id).outline(), item.label),
                 };
@@ -129,13 +132,9 @@ pub fn frame_issue(services: &AppServices, tab: &SessionState, frame: FrameId) -
             .map(|f| format!("#{}", f.id.0))
             .collect::<Vec<_>>();
         let msg = if affected.is_empty() {
-            format!("#{} 是同轨道的下一个独立解码候选点。", next.0)
+            tr!(evidence_keyframe_help, next.0)
         } else {
-            format!(
-                "{} 有错误传播风险。可从关键帧 #{} 检查恢复情况。",
-                affected.join("、"),
-                next.0
-            )
+            tr!(evidence_propagation, affected.join("、"), next.0)
         };
         block = block.child(
             div()

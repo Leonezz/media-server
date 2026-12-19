@@ -1,6 +1,6 @@
 //! Reverse links use whole-picture coverage, independent of the selected slice.
 
-use analyzer_app::{ReferenceGraph, SessionState};
+use analyzer_app::{ReferenceGraph, SessionState, tr};
 use analyzer_core::{EntityAnchor, FrameId, SubUnitId};
 use analyzer_runtime::reference_scan::{MAX_PICTURES, ReferenceScan};
 use gpui::{
@@ -34,38 +34,32 @@ pub(super) fn readout(
     candidate_slice: Option<SubUnitId>,
 ) -> Readout {
     let edge = scan.and_then(|s| s.edge(user, selected));
-    let mut label = String::from("候选 · 未测");
-    let mut hint = format!("打开 {}", location(tab, user));
+    let mut label = String::from(tr!(ref_unmeasured));
+    let mut hint = tr!(ref_open, location(tab, user));
     let mut used = false;
     if let Some(coverage) = edge.and_then(|e| e.coverage) {
         used = coverage.used > 0;
         label = if used {
             percent(coverage)
         } else {
-            "已测未用 · 0%".into()
+            tr!(ref_unused_zero).into()
         };
-        hint.push_str(&format!(
-            "\n对 #{} 的使用 · 所有切片及列表去重 · {}",
-            selected.0,
-            counts(coverage)
-        ));
+        hint.push_str(&tr!(ref_usage, selected.0, counts(coverage)));
         if used && let Some(hits) = edge.and_then(|e| e.overlap) {
             label.push_str(&format!(" · ≈{hits} px"));
-            hint.push_str(&format!(
-                "\n估计重叠 · {hits} 个预测样本投影到扫描单元。仅计样本中心，不含插值抽头。"
-            ));
+            hint.push_str(&tr!(ref_overlap, hits));
         }
     } else if let Some(scan) = scan {
         let status = scan
             .frame(user)
-            .map_or("扫描范围外", |row| super::scan_status(row.status));
+            .map_or(tr!(ref_outside), |row| super::scan_status(row.status));
         label = status.to_owned();
-        hint.push_str("\n仅列为候选，尚未确认使用。");
+        hint.push_str(tr!(ref_candidate_hint));
     }
     let slice = edge.and_then(|e| e.slice).or(candidate_slice);
     if slice.is_some() {
-        let verb = if used { "实际使用" } else { "列出" };
-        hint.push_str(&format!("\n打开首个{verb} #{} 的切片。", selected.0));
+        let verb = if used { tr!(ref_uses) } else { tr!(ref_lists) };
+        hint.push_str(&tr!(ref_first_slice, verb, selected.0));
     }
     Readout {
         label,
@@ -88,24 +82,27 @@ pub(super) fn controls(
         return row.child(
             Button::new("stop-gop-scan")
                 .label(if stopping {
-                    "正在停止…"
+                    tr!(stopping)
                 } else {
-                    "停止扫描"
+                    tr!(ref_stop)
                 })
                 .xsmall()
                 .outline()
                 .disabled(stopping)
-                .tooltip("保留已完成的测量，其余帧标记为未扫描")
+                .tooltip(tr!(ref_stop_hint))
                 .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.stop_scan(cx))),
         );
     }
     let region = store.scan_cell(services.viewport.read(cx).video.locked);
-    let mut hint =
-        format!("核实哪些后续帧实际使用了当前帧。最多扫描 {MAX_PICTURES} 帧，可能包含下个 GOP。");
+    let mut hint = tr!(ref_scan_hint, MAX_PICTURES);
     if let Some(cell) = region {
-        hint.push_str(&format!(
-            "\n估算落入 {}×{} 单元的样本数，位置 ({}, {})，帧 #{}。",
-            cell.width, cell.height, cell.x, cell.y, view.frame.0
+        hint.push_str(&tr!(
+            ref_estimate,
+            cell.width,
+            cell.height,
+            cell.x,
+            cell.y,
+            view.frame.0
         ));
     }
     let viewport = services.viewport.clone();
@@ -116,9 +113,9 @@ pub(super) fn controls(
     row.child(
         Button::new("start-gop-scan")
             .label(if ready {
-                "从此处重扫"
+                tr!(ref_rescan)
             } else {
-                "扫描 GOP"
+                tr!(ref_scan)
             })
             .xsmall()
             .outline()
@@ -142,10 +139,10 @@ pub(super) fn controls(
         let engine = services.engine.clone();
         row.child(
             Button::new("clear-gop-scan")
-                .label("清除")
+                .label(tr!(audio_clear))
                 .xsmall()
                 .ghost()
-                .tooltip("清除扫描结果并恢复原时间轴")
+                .tooltip(tr!(ref_clear))
                 .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.clear_scan(cx))),
         )
     })
@@ -153,25 +150,29 @@ pub(super) fn controls(
 
 fn extent(scan: &ReferenceScan) -> String {
     let mut label = match (scan.frames.first(), scan.frames.last()) {
-        (Some(first), Some(last)) => format!("扫描 #{}–#{}", first.id.0, last.id.0),
-        _ => "空扫描".into(),
+        (Some(first), Some(last)) => tr!(ref_range, first.id.0, last.id.0),
+        _ => tr!(ref_empty).into(),
     };
     let verified = scan
         .frames
         .iter()
         .filter(|row| row.status.is_verified())
         .count();
-    label.push_str(&format!(" · {verified}/{} 已核实", scan.frames.len()));
+    label.push_str(&tr!(ref_verified_count, verified, scan.frames.len()));
     if scan.cancelled {
-        label.push_str(" · 已停止");
+        label.push_str(tr!(ref_stopped));
     }
     if scan.truncated {
-        label.push_str(" · 达到上限");
+        label.push_str(tr!(ref_limited));
     }
     if let Some(cell) = scan.region {
-        label.push_str(&format!(
-            " · #{} 单元 ({}, {}) {}×{}",
-            scan.anchor.0, cell.x, cell.y, cell.width, cell.height
+        label.push_str(&tr!(
+            ref_cell,
+            scan.anchor.0,
+            cell.x,
+            cell.y,
+            cell.width,
+            cell.height
         ));
     }
     label
@@ -186,9 +187,9 @@ pub(super) fn summary(
     let label = extent(scan);
     let partial =
         scan.cancelled || scan.truncated || scan.frames.iter().any(|f| !f.status.is_verified());
-    let mut hint = format!("{label}\n实际使用者仅覆盖扫描范围，候选包含全部已索引记录。");
+    let mut hint = tr!(ref_scope, label);
     if scan.region.is_some() {
-        hint.push_str("\n≈ 表示与启动扫描时锁定单元的估计重叠。");
+        hint.push_str(tr!(ref_overlap_hint));
     }
     let mut row = div().w_full().flex().items_center().gap_1().child(
         div()
@@ -205,8 +206,8 @@ pub(super) fn summary(
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
     );
     for (all, title, count) in [
-        (false, "实际使用", scan.users(graph.frame).len()),
-        (true, "全部候选", graph.dependents.len()),
+        (false, tr!(ref_uses), scan.users(graph.frame).len()),
+        (true, tr!(ref_all), graph.dependents.len()),
     ] {
         let viewport = services.viewport.clone();
         let active = view.show_all_candidates == all;
@@ -218,9 +219,9 @@ pub(super) fn summary(
             .label(format!("{title} · {count}"))
             .selected(active)
             .tooltip(if all {
-                "列出该候选的全部帧，包含未扫描的画面"
+                tr!(ref_all_hint)
             } else {
-                "仅查看本次扫描确认实际使用的帧"
+                tr!(ref_verified_hint)
             })
             .on_click(move |_, _, cx| {
                 viewport.update(cx, |vp, cx| {

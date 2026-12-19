@@ -1,4 +1,5 @@
 use super::*;
+use analyzer_app::tr;
 
 impl RecordList {
     pub(super) fn render_packet_row(
@@ -25,9 +26,12 @@ impl RecordList {
         let svc_pkt = self.services.clone();
         let svc_exp = self.services.clone();
 
-        let hint = format!(
-            "包 #{pkt_index} · {} · {} · {pkt_len} B",
-            pkt.protocol, pkt.summary
+        let hint = tr!(
+            records_packet,
+            pkt_index,
+            pkt_len,
+            pkt.protocol,
+            pkt.summary
         );
         let left = div()
             .flex_1()
@@ -106,11 +110,11 @@ impl RecordList {
                         return div().into_any_element();
                     };
                     let source = if event.http.is_some() {
-                        "HTTP 原始字节"
+                        tr!(records_http)
                     } else if event.byte_range.is_empty() {
-                        "仅元数据"
+                        tr!(metadata_only)
                     } else {
-                        "源字节"
+                        tr!(records_source)
                     };
                     (
                         &event.protocol,
@@ -128,11 +132,11 @@ impl RecordList {
                         return div().into_any_element();
                     };
                     let source = if sig.redacted_transcript().is_some() {
-                        "脱敏文本"
+                        tr!(records_redacted)
                     } else if sig.byte_range.is_empty() {
-                        "仅元数据"
+                        tr!(metadata_only)
                     } else {
-                        "源字节"
+                        tr!(records_source)
                     };
                     let lines = signaling_lines(tab.session.signaling_text(id))
                         .count()
@@ -153,7 +157,7 @@ impl RecordList {
         let narrow = self.columns.get() == ListColumns::Narrow;
         let handshake = direction == "HANDSHAKE";
         let direction = if direction == "FILE" {
-            "本地"
+            tr!(records_local)
         } else {
             direction.as_str()
         };

@@ -72,6 +72,8 @@ def macos_app(stage, binary, version, identity, notarize, icons):
     info = {
         "CFBundleExecutable": EXE,
         "CFBundleIdentifier": APP_ID,
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleLocalizations": ["en", "zh-Hans"],
         "CFBundleName": APP,
         "CFBundleDisplayName": APP,
         "CFBundlePackageType": "APPL",

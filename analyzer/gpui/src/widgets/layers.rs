@@ -1,6 +1,6 @@
 //! Layer filters are shared by the syntax tree and the source-order strip.
 //! Neither the byte address domain nor the capture policy changes here.
-use analyzer_app::{AppCommand, SyntaxLayer, SyntaxLayers, SyntaxScope};
+use analyzer_app::{AppCommand, SyntaxLayer, SyntaxLayers, SyntaxScope, tr};
 use gpui::{Div, ParentElement as _, Styled as _, div};
 use gpui_kit::component::{Disableable as _, Sizable as _, checkbox::Checkbox};
 
@@ -15,17 +15,17 @@ pub fn controls(services: &AppServices, scope: SyntaxScope, available: SyntaxLay
         }
         let shown = active.contains(layer);
         let next = scope.layers.toggled(layer, available);
-        let label = match layer {
-            SyntaxLayer::Transport => "传输",
-            SyntaxLayer::Container => "容器",
-            SyntaxLayer::Codec => "编码",
-        };
+        let label = layer.label();
         let title = if next.is_none() {
-            "至少保留一个可用层".into()
+            tr!(layer_last).into()
         } else {
-            format!(
-                "在时序和码流中{}{}层，保留原始字节",
-                if shown { "隐藏" } else { "显示" },
+            tr!(
+                layer_toggle,
+                if shown {
+                    tr!(filter_bar_hide)
+                } else {
+                    tr!(workbench_show)
+                },
                 label
             )
         };
@@ -36,7 +36,7 @@ pub fn controls(services: &AppServices, scope: SyntaxScope, available: SyntaxLay
                 .label(label)
                 .checked(shown)
                 .disabled(next.is_none())
-                .accessibility_label(format!("显示{label}层"))
+                .accessibility_label(tr!(layer_show, label))
                 .tooltip(title)
                 .on_click(move |_, w, cx| {
                     if let Some(layers) = next {

@@ -1,6 +1,6 @@
 //! Resizable measurements for the current selection. This entity observes
 //! probe movement independently of the record list and the workbench chrome.
-use analyzer_app::{AnalysisView, AppCommand, StageDataKind, TimingPoint, format_micros};
+use analyzer_app::{AnalysisView, AppCommand, StageDataKind, TimingPoint, format_micros, tr};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{
     App, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
@@ -73,18 +73,18 @@ impl MediaInspector {
         let tab = self.services.engine.read(cx).active_tab();
         let session = &tab.session;
         let Some(point) = TimingPoint::new(session, id) else {
-            return note("记录不可用");
+            return note(tr!(inspector_unavailable));
         };
         let video = tab.analysis_view == AnalysisView::Video;
         let mut meta = group()
-            .child(heading("记录与时间戳"))
+            .child(heading(tr!(inspector_timestamps)))
             .child(value(
-                "记录大小",
+                tr!(stage_record_size),
                 format!("{} B", session.frame_byte_len(id)),
             ))
             .child(value(
-                "轨道",
-                format!("T{} · {} 个包", point.track.0, point.packets),
+                tr!(stage_track),
+                tr!(inspector_packets, point.track.0, point.packets),
             ))
             .when_some(point.pts, |el, pts| {
                 el.child(value("PTS", format_micros(pts)))
@@ -93,7 +93,7 @@ impl MediaInspector {
                 el.child(value("DTS", format_micros(dts)))
             })
             .when_some(point.arrival, |el, time| {
-                el.child(value("首包到达", format_micros(time)))
+                el.child(value(tr!(timing_first_packet), format_micros(time)))
             });
         if video {
             meta = meta
@@ -104,7 +104,7 @@ impl MediaInspector {
                 .when_some(point.poc, |el, poc| el.child(value("POC", poc.to_string())));
         }
         if point.pts.is_none() && point.dts.is_none() {
-            meta = meta.child(note("该来源没有媒体时间戳。"));
+            meta = meta.child(note(tr!(inspector_no_time)));
         }
         meta
     }
@@ -112,14 +112,14 @@ impl MediaInspector {
     fn gap(&self, cx: &App) -> Div {
         let tab = self.services.engine.read(cx).active_tab();
         let mut content = group()
-            .child(heading("时间缺口"))
+            .child(heading(tr!(inspector_gap)))
             .when_some(tab.presentation_position(), |el, (_, time)| {
-                el.child(value("光标", format_micros(time)))
+                el.child(value(tr!(inspector_cursor), format_micros(time)))
             })
             .child(note(if tab.analysis_view == AnalysisView::Audio {
-                "此处没有解码样本，无法据此判定静音或丢包。"
+                tr!(inspector_audio_gap)
             } else {
-                "该时刻没有对应画面。"
+                tr!(inspector_video_gap)
             }));
         for (i, id) in tab.gap_neighbors().into_iter().enumerate() {
             let Some(id) = id else { continue };
@@ -128,9 +128,12 @@ impl MediaInspector {
             };
             let start = time.micros();
             let (label, at) = match (i, tab.session.audio_duration_us(id)) {
-                (0, Some(duration)) => ("前帧结束", start.saturating_add_unsigned(duration)),
-                (0, None) => ("前帧 PTS", start),
-                _ => ("后帧 PTS", start),
+                (0, Some(duration)) => (
+                    tr!(inspector_prev_end),
+                    start.saturating_add_unsigned(duration),
+                ),
+                (0, None) => (tr!(inspector_prev_pts), start),
+                _ => (tr!(inspector_next_pts), start),
             };
             content = content.child(value(label, format_micros(at)));
         }
@@ -168,7 +171,7 @@ impl Render for MediaInspector {
         let id = match (&tab.stage_data, view) {
             (StageDataKind::Video { frame_id, .. }, AnalysisView::Video)
             | (StageDataKind::Audio { frame_id, .. }, AnalysisView::Audio) => *frame_id,
-            _ => return outer.child(group().child(note("选中媒体帧后可查看测量。"))),
+            _ => return outer.child(group().child(note(tr!(inspector_select)))),
         };
         let body = if audio {
             audio::inspector::measurements(&self.services, cx)
@@ -179,9 +182,9 @@ impl Render for MediaInspector {
         outer
             .child(
                 card_title(if audio {
-                    "音频帧测量"
+                    tr!(inspector_audio)
                 } else {
-                    "画面检查器"
+                    tr!(inspector_video)
                 })
                 .child(
                     div()
@@ -203,9 +206,9 @@ impl Render for MediaInspector {
                             .ghost()
                             .w_full()
                             .label(if audio {
-                                "核对音频载荷"
+                                tr!(inspector_check_audio)
                             } else {
-                                "检查当前帧码流"
+                                tr!(inspector_check_frame)
                             })
                             .icon(gpui::assets::IconName::FileCode)
                             .on_click(move |_, w, cx| {
@@ -224,10 +227,22 @@ impl Render for MediaInspector {
 }
 
 pub(crate) fn stepper(services: &AppServices, audio: bool) -> Div {
-    let frame = if audio { "音频帧" } else { "视频帧" };
+    let frame = if audio {
+        tr!(inspector_audio_frame)
+    } else {
+        tr!(inspector_video_frame)
+    };
     let step = |forward: bool| {
         let target = services.clone();
-        let label = format!("{}{}", if forward { "下一" } else { "上一" }, frame);
+        let label = format!(
+            "{}{}",
+            if forward {
+                tr!(inspector_next)
+            } else {
+                tr!(inspector_prev)
+            },
+            frame
+        );
         crate::components::icon_button(
             ("media-step", usize::from(forward)),
             if forward {

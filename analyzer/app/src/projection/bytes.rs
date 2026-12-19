@@ -7,7 +7,7 @@ use analyzer_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{AppEffect, SessionState, TransportView};
+use crate::{AppEffect, SessionState, TransportView, tr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ByteDomain {
@@ -20,10 +20,10 @@ pub enum ByteDomain {
 impl ByteDomain {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Media => "Media",
+            Self::Media => tr!(bitstream_media),
             Self::Received => "HTTP Rx",
             Self::Sent => "HTTP Tx",
-            Self::Local => "Local",
+            Self::Local => tr!(records_local),
         }
     }
 
@@ -107,20 +107,20 @@ impl ByteProjection {
     /// A gap in a field never absorbs framing. Preserve even a one-byte split.
     pub fn describe_field(&self, field: Range<usize>) -> String {
         if field.is_empty() {
-            return "没有存储字节".into();
+            return tr!(bytes_none).into();
         }
         let ranges = self.display_ranges(field.clone());
         if ranges.is_empty() {
-            return format!("无 {} 映射", self.domain.label());
+            return tr!(bytes_no_mapping, self.domain.label());
         }
         let mapped: usize = ranges.iter().map(Range::len).sum();
         let mut label = if mapped < field.len() {
-            format!("已映射 {mapped}/{} B", field.len())
+            tr!(bytes_mapped, mapped, field.len())
         } else {
             format!("{mapped} B")
         };
         if ranges.len() > 1 {
-            label += &format!(" · {} 段", ranges.len());
+            label += &tr!(bytes_segments, ranges.len());
         }
         for part in ranges.iter().take(3) {
             label += &if part.len() == 1 {

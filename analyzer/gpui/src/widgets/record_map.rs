@@ -1,7 +1,7 @@
 //! The same map is a timing lens and an optional companion to Syntax & Hex.
 //! Positions and widths use an unpadded byte axis. Small targets have a
 //! keyboard action and an accessible full label even below one text glyph.
-use analyzer_app::{AppCommand, RecordLane, RecordMap, SessionState, SyntaxLayer};
+use analyzer_app::{AppCommand, RecordLane, RecordMap, SessionState, SyntaxLayer, tr};
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
@@ -21,8 +21,8 @@ pub fn toggle(services: &AppServices, tab: &SessionState) -> Button {
         crate::components::tool("byte-map-toggle"),
         tab.record_map_open,
     )
-    .label("字节映射")
-    .tooltip("按媒体字节位置对齐当前记录的传输、容器和编码结构")
+    .label(tr!(timing_map))
+    .tooltip(tr!(map_align))
     .on_click(move |_, w, cx| svc.dispatch(AppCommand::ToggleRecordMap, Some(w), cx))
 }
 
@@ -38,23 +38,23 @@ fn part_label(kind: analyzer_app::RecordPartKind, compact: bool) -> String {
     use analyzer_app::RecordPartKind::*;
     match kind {
         Http(kind, number) => return format!("{} #{number}", kind.label()),
-        TagHeader => "标签头",
-        MediaHeader if compact => "头部",
-        MediaHeader => "媒体头",
-        Header => "头部",
-        ScriptData => "脚本数据",
-        Payload => "载荷",
-        Stored => "记录字节",
-        AdtsHeader => "ADTS 头",
-        AacPayload => "AAC 载荷",
-        NaluLength if compact => "长度",
-        NaluLength => "NAL 长度",
+        TagHeader => tr!(map_tag),
+        MediaHeader if compact => tr!(map_header),
+        MediaHeader => tr!(map_media),
+        Header => tr!(map_header),
+        ScriptData => tr!(map_script),
+        Payload => tr!(map_payload),
+        Stored => tr!(map_bytes),
+        AdtsHeader => tr!(map_adts),
+        AacPayload => tr!(map_aac),
+        NaluLength if compact => tr!(map_length),
+        NaluLength => tr!(map_nal_size),
         Nalu => "NAL",
         TruncatedNalu if compact => "NAL !",
-        TruncatedNalu => "截断的 NAL",
+        TruncatedNalu => tr!(map_truncated),
         Obu => "OBU",
-        Configuration => "配置",
-        StartCode => "起始码",
+        Configuration => tr!(map_config),
+        StartCode => tr!(map_start),
     }
     .to_owned()
 }
@@ -104,7 +104,7 @@ fn lane(
     let title = if row.omitted == 0 {
         row.label.clone()
     } else {
-        format!("{} · 省略 {} 段", row.label, row.omitted)
+        tr!(map_omitted, row.label, row.omitted)
     };
     let axis = div()
         .relative()
@@ -122,7 +122,7 @@ fn lane(
             let overlap = map.field_overlap(part);
             let coverage = overlap
                 .as_ref()
-                .map_or_else(String::new, |r| format!(" · 所选字段覆盖 {} B", r.len()));
+                .map_or_else(String::new, |r| tr!(map_coverage, r.len()));
             let damaged = part.kind == analyzer_app::RecordPartKind::TruncatedNalu;
             let tint = if damaged { colors::danger() } else { color };
             let rx = part
@@ -130,13 +130,18 @@ fn lane(
                 .map(|v| format!(" · Rx 0x{v:X}"))
                 .unwrap_or_default();
             let transport = match part.field {
-                analyzer_app::TimingField::Http(id) => format!(" · 传输记录 #{}", id.0),
+                analyzer_app::TimingField::Http(id) => tr!(map_transport, id.0),
                 _ => String::new(),
             };
-            let status = if selected { " · 已选" } else { "" };
+            let status = if selected { tr!(timing_selected) } else { "" };
             let label = format!("{} · {len} B", part_label(part.kind, false));
-            let hint = format!(
-                "{} · {label}{transport} · 记录 #{} +{} · 媒体 0x{:X}{rx}{coverage}{status}",
+            let hint = tr!(
+                map_position,
+                label,
+                transport,
+                rx,
+                coverage,
+                status,
                 row.label,
                 frame.0,
                 start - map.range.start,
@@ -240,22 +245,24 @@ fn lane(
 pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap, width: f32) -> Div {
     let layers = tab.syntax_scope.layers.effective(map.layers);
     let damage = tab.damaged_length().map(|(_, declared, available)| {
-        format!(
-            "声明 {declared} B · 仅有 {available} B · 缺少 {} B",
+        tr!(
+            map_declared,
+            declared,
+            available,
             declared - available as u64
         )
     });
     let summary = damage.clone().unwrap_or_else(|| {
         map.field_span.as_ref().map_or_else(
-            || "按字节比例".to_owned(),
-            |r| format!("字段 +{} · {} B", r.start - map.range.start, r.len()),
+            || tr!(map_scale).to_owned(),
+            |r| tr!(map_field, r.start - map.range.start, r.len()),
         )
     });
     let address = map.cursor.map_or_else(
-        || "无映射字节".to_owned(),
-        |b| format!("+{}  ·  媒体 0x{b:X}", b - map.range.start),
+        || tr!(map_empty).to_owned(),
+        |b| tr!(map_address, b, b - map.range.start),
     );
-    let label = format!("记录 #{}  ·  {} B", map.frame.0, map.range.len());
+    let label = tr!(map_record, map.frame.0, map.range.len());
     let omitted: usize = map
         .lanes
         .iter()
@@ -271,47 +278,44 @@ pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap, width
         .gap(px(2.))
         .text_size(metrics().small)
         .child(
-            readout(
-                "map-range",
-                format!("{label} · {address} · {summary} · 按字节比例"),
-            )
-            .flex()
-            .items_center()
-            .gap_3()
-            .whitespace_nowrap()
-            .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors::text_secondary())
-                    .child(address),
-            )
-            .child(div().flex_1())
-            .when(omitted > 0, |el| {
-                el.child(
+            readout("map-range", tr!(map_summary, label, address, summary))
+                .flex()
+                .items_center()
+                .gap_3()
+                .whitespace_nowrap()
+                .min_w_0()
+                .child(
                     div()
-                        .text_color(colors::warning())
-                        .child(format!("省略 {omitted} 段")),
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
                 )
-            })
-            .child(
-                div()
-                    .text_color(if damage.is_some() {
-                        colors::danger()
-                    } else {
-                        colors::text_muted()
-                    })
-                    .min_w_0()
-                    .truncate()
-                    .child(summary),
-            ),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors::text_secondary())
+                        .child(address),
+                )
+                .child(div().flex_1())
+                .when(omitted > 0, |el| {
+                    el.child(
+                        div()
+                            .text_color(colors::warning())
+                            .child(tr!(map_omit, omitted)),
+                    )
+                })
+                .child(
+                    div()
+                        .text_color(if damage.is_some() {
+                            colors::danger()
+                        } else {
+                            colors::text_muted()
+                        })
+                        .min_w_0()
+                        .truncate()
+                        .child(summary),
+                ),
         )
         .children(
             map.lanes

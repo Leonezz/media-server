@@ -1,13 +1,13 @@
 use crate::{
     components::{
         divider, icon_button, primary, toggle, tool, toolbar_icon,
-        workspace::{command_button, masthead, source_button, view_name},
+        workspace::{command_button, masthead, source_button},
     },
     design::{colors, layout::Workspace},
     stores::AppServices,
 };
 use analyzer_app::{
-    AnalysisView, AppCommand, SessionId, StageDataKind, SyncLink, SyncMode, VideoComparison,
+    AnalysisView, AppCommand, SessionId, StageDataKind, SyncLink, SyncMode, VideoComparison, tr,
 };
 use analyzer_core::InputFormat;
 use gpui::{
@@ -60,7 +60,7 @@ impl TopBar {
                 let mut menu = menu
                     .scrollable(true)
                     .item(
-                        PopupMenuItem::new("打开媒体文件…    ⌘O")
+                        PopupMenuItem::new(tr!(top_open))
                             .icon(IconName::FolderOpen)
                             .on_click(move |_, w, cx| {
                                 open.dispatch(AppCommand::RequestOpenFileDialog, Some(w), cx)
@@ -68,9 +68,9 @@ impl TopBar {
                     )
                     .item(
                         PopupMenuItem::new(if engine.live_bar_open {
-                            "收起直播栏"
+                            tr!(top_hide_live)
                         } else {
-                            "连接直播流…"
+                            tr!(top_live)
                         })
                         .icon(IconName::Radio)
                         .on_click(move |_, _, cx| {
@@ -78,7 +78,7 @@ impl TopBar {
                         }),
                     )
                     .separator()
-                    .label("已打开的来源");
+                    .label(tr!(top_sources));
                 for tab in &engine.tabs {
                     let id = tab.id;
                     let svc = services.clone();
@@ -106,7 +106,7 @@ impl TopBar {
                 let total = active.session.diagnostics.len();
                 menu.separator()
                     .item(
-                        PopupMenuItem::new(format!("查看来源问题  {total}"))
+                        PopupMenuItem::new(tr!(top_issues, total))
                             .icon(IconName::ListChecks)
                             .on_click(move |_, _, cx| {
                                 let _ = problems
@@ -114,7 +114,7 @@ impl TopBar {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("关闭当前来源    ⌘W")
+                        PopupMenuItem::new(tr!(top_close))
                             .icon(IconName::X)
                             .on_click(move |_, w, cx| {
                                 close.dispatch(AppCommand::CloseTab(id), Some(w), cx)
@@ -129,19 +129,19 @@ fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
     toolbar_icon(
         primary("top-export-menu"),
         IconName::Download,
-        "导出",
+        tr!(top_export),
         compact,
     )
-    .tooltip("导出媒体范围或分析报告")
+    .tooltip(tr!(top_export_hint))
     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
         let slice = services.clone();
         let report = services.clone();
         let available = super::export_dialog::available(services.engine.read(cx).active_tab());
         menu.item(
             PopupMenuItem::new(if available {
-                "导出媒体范围…"
+                tr!(action_export)
             } else {
-                "当前来源没有可导出的媒体"
+                tr!(top_empty)
             })
             .icon(IconName::Scissors)
             .disabled(!available)
@@ -149,7 +149,7 @@ fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
         )
         .separator()
         .item(
-            PopupMenuItem::new("分析报告 · Markdown / JSON…")
+            PopupMenuItem::new(tr!(top_report))
                 .icon(IconName::FileText)
                 .on_click(move |_, w, cx| {
                     report.dispatch(AppCommand::RequestExportReport, Some(w), cx)
@@ -159,91 +159,89 @@ fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
 }
 
 fn position_list(services: AppServices, count: usize) -> impl IntoElement {
-    icon_button(
-        "position-list",
-        IconName::List,
-        format!("已标记的位置 · {count}"),
-    )
-    .when(count > 0, |b| {
-        b.w_auto().px(px(4.)).label(count.to_string())
-    })
-    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
-        let tab = services.engine.read(cx).active_tab();
-        let session = tab.id;
-        let current = tab.current_position();
-        let mut menu = menu.scrollable(true).label("当前来源的标记");
-        if tab.position_count() == 0 {
-            return menu.label("点击书签图标，保存当前视图和选择");
-        }
-        for mark in tab.position_marks() {
-            let view = view_name(mark.view);
-            let label = super::status_bar::anchor_label(mark.anchor);
-            let location = mark
-                .field
-                .as_ref()
-                .map(|field| {
-                    let name = field.path.rsplit('.').next().unwrap_or(&field.path);
-                    match field.byte {
-                        Some(byte) => format!(" · {name} · 局部偏移 0x{byte:X}"),
-                        None => format!(" · {name}"),
-                    }
-                })
-                .unwrap_or_default();
+    icon_button("position-list", IconName::List, tr!(top_marks, count))
+        .when(count > 0, |b| {
+            b.w_auto().px(px(4.)).label(count.to_string())
+        })
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+            let tab = services.engine.read(cx).active_tab();
+            let session = tab.id;
+            let current = tab.current_position();
+            let mut menu = menu.scrollable(true).label(tr!(top_source_marks));
+            if tab.position_count() == 0 {
+                return menu.label(tr!(top_mark_hint));
+            }
+            for mark in tab.position_marks() {
+                let view = mark.view.label();
+                let label = super::status_bar::anchor_label(mark.anchor);
+                let location = mark
+                    .field
+                    .as_ref()
+                    .map(|field| {
+                        let name = field.path.rsplit('.').next().unwrap_or(&field.path);
+                        match field.byte {
+                            Some(byte) => tr!(top_offset, name, byte),
+                            None => format!(" · {name}"),
+                        }
+                    })
+                    .unwrap_or_default();
+                let svc = services.clone();
+                let entry = mark.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("{view}    {label}{location}"))
+                        .checked(mark == &current)
+                        .on_click(move |_, w, cx| {
+                            svc.dispatch(
+                                AppCommand::RecallPositionMark {
+                                    session,
+                                    position: Box::new(entry.clone()),
+                                },
+                                Some(w),
+                                cx,
+                            )
+                        }),
+                );
+            }
             let svc = services.clone();
-            let entry = mark.clone();
-            menu = menu.item(
-                PopupMenuItem::new(format!("{view}    {label}{location}"))
-                    .checked(mark == &current)
+            menu.separator().item(
+                PopupMenuItem::new(tr!(action_next_mark))
+                    .icon(IconName::ChevronRight)
                     .on_click(move |_, w, cx| {
-                        svc.dispatch(
-                            AppCommand::RecallPositionMark {
-                                session,
-                                position: Box::new(entry.clone()),
-                            },
-                            Some(w),
-                            cx,
-                        )
+                        svc.dispatch(AppCommand::NextPositionMark, Some(w), cx)
                     }),
-            );
-        }
-        let svc = services.clone();
-        menu.separator().item(
-            PopupMenuItem::new("下一个标记")
-                .icon(IconName::ChevronRight)
-                .on_click(move |_, w, cx| svc.dispatch(AppCommand::NextPositionMark, Some(w), cx)),
-        )
-    })
+            )
+        })
 }
 
 fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> impl IntoElement {
     let label = if comparing {
-        "比较中"
+        tr!(top_comparing)
     } else {
-        "双帧对照"
+        tr!(top_pair)
     };
     let picker = toolbar_icon(tool("compare-picker"), IconName::Columns2, label, compact);
     toggle(picker, comparing)
-        .accessibility_label("双帧对照与跨来源比较")
-        .tooltip("固定当前帧，或按时间和编号比较两个来源")
+        .accessibility_label(tr!(top_compare))
+        .tooltip(tr!(top_compare_hint))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
             let engine = &services.engine.read(cx).engine;
             let tab = engine.active_tab();
             let pin = services.clone();
             let (label, comparison, enabled) =
                 if let Some(VideoComparison::Pinned(id)) = tab.video_focus.comparison {
-                    (format!("取消固定 #{}", id.0), None, true)
+                    (tr!(top_unpin, id.0), None, true)
                 } else if let StageDataKind::Video { frame_id, .. } = tab.stage_data {
                     (
-                        format!("固定 #{}，与下一张选中的画面对照", frame_id.0),
+                        tr!(top_pin, frame_id.0),
                         Some(VideoComparison::Pinned(frame_id)),
                         true,
                     )
                 } else {
-                    ("选中视频帧后可固定画面".into(), None, false)
+                    (tr!(top_pin_hint).into(), None, false)
                 };
             let mut menu = menu
                 .scrollable(true)
-                .label("同一来源 · 双帧对照")
+                .label(tr!(top_same_source))
                 .item(
                     PopupMenuItem::new(label)
                         .icon(IconName::Pin)
@@ -258,11 +256,11 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
                         }),
                 )
                 .separator()
-                .label("跨来源比较 · 选择参考来源 B");
+                .label(tr!(top_reference));
             if engine.tabs.len() < 2 {
                 let open = services.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("打开另一份媒体…")
+                    PopupMenuItem::new(tr!(top_another))
                         .icon(IconName::FolderOpen)
                         .on_click(move |_, w, cx| {
                             open.dispatch(AppCommand::RequestOpenFileDialog, Some(w), cx)
@@ -311,11 +309,11 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
                 let svc = services.clone();
                 menu = menu
                     .separator()
-                    .item(
-                        PopupMenuItem::new("结束跨来源比较").on_click(move |_, window, cx| {
+                    .item(PopupMenuItem::new(tr!(top_end_compare)).on_click(
+                        move |_, window, cx| {
                             svc.dispatch(AppCommand::SetSecondaryTab(None), Some(window), cx);
-                        }),
-                    );
+                        },
+                    ));
             }
             menu
         })
@@ -365,14 +363,16 @@ impl Render for TopBar {
                             IconName::Bookmark
                         },
                         if marked {
-                            "移除当前位置标记"
+                            tr!(top_remove_mark)
                         } else {
-                            "标记当前视图和位置"
+                            tr!(top_bookmark)
                         },
                     ),
                     marked,
                 )
-                .when(!layout.compact, |b| b.w_auto().px(px(6.)).label("标记"))
+                .when(!layout.compact, |b| {
+                    b.w_auto().px(px(6.)).label(tr!(top_marks_short))
+                })
                 .on_click(move |_, w, cx| {
                     mark.dispatch(AppCommand::TogglePositionMark, Some(w), cx)
                 }),
@@ -381,13 +381,13 @@ impl Render for TopBar {
             .when(!layout.narrow, |el| el.child(divider()))
             .child(
                 toggle(
-                    icon_button("guide", IconName::BookOpen, "上下文讲解 · F1"),
+                    icon_button("guide", IconName::BookOpen, tr!(top_guide)),
                     self.guide_open,
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Guide))),
             )
             .child(
-                icon_button("keyboard", IconName::Keyboard, "快捷键与区域导航")
+                icon_button("keyboard", IconName::Keyboard, tr!(action_shortcuts))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Keyboard))),
             )
             .when(!layout.narrow, |el| el.child(divider()))

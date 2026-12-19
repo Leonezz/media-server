@@ -47,13 +47,17 @@ impl AnalysisView {
         Self::Audio,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        self.label_in(crate::messages::Language::current())
+    }
+
+    pub fn label_in(self, language: crate::messages::Language) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Timing => "Timing",
-            Self::Bitstream => "Bitstream",
-            Self::Video => "Video",
-            Self::Audio => "Audio",
+            Self::Overview => language.action_overview(),
+            Self::Timing => language.action_timing(),
+            Self::Bitstream => language.workspace_bitstream(),
+            Self::Video => language.action_video(),
+            Self::Audio => language.action_audio(),
         }
     }
 
@@ -163,12 +167,12 @@ pub enum TimelineCurveOverlay {
 }
 
 impl TimelineCurveOverlay {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::None => "Curve: Off",
-            Self::BitrateKbps => "Curve: Bitrate",
-            Self::DeltaPtsMs => "Curve: ΔPTS",
-            Self::CtsMs => "Curve: CTS",
+            Self::None => crate::tr!(curve_off),
+            Self::BitrateKbps => crate::tr!(curve_rate),
+            Self::DeltaPtsMs => crate::tr!(curve_pts),
+            Self::CtsMs => crate::tr!(curve_cts),
         }
     }
 

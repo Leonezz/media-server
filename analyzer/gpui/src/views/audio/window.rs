@@ -10,6 +10,7 @@ use crate::{
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use std::ops::Range;
 
+use analyzer_app::tr;
 pub(super) fn duration_selector(
     services: &AppServices,
     seconds: u32,
@@ -26,8 +27,8 @@ pub(super) fn duration_selector(
     let picker = if tools.narrow() {
         tool("audio-window-menu")
             .label(format!("{seconds} s"))
-            .accessibility_label(format!("上下文时长 · {seconds} s"))
-            .tooltip("设置时频图的时间窗口")
+            .accessibility_label(tr!(audio_span, seconds))
+            .tooltip(tr!(audio_span_hint))
             .dropdown_caret(true)
             .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut menu, _, _| {
                 for (label, n) in DURATIONS {
@@ -42,7 +43,14 @@ pub(super) fn duration_selector(
             })
             .into_any_element()
     } else {
-        segmented("audio-window", "上下文时长", seconds, &DURATIONS, set).into_any_element()
+        segmented(
+            "audio-window",
+            tr!(audio_context_length),
+            seconds,
+            &DURATIONS,
+            set,
+        )
+        .into_any_element()
     };
     div()
         .flex()
@@ -50,13 +58,13 @@ pub(super) fn duration_selector(
         .gap_2()
         .items_center()
         .child(divider())
-        .when(!tools.compact(), |row| row.child("窗口"))
+        .when(!tools.compact(), |row| row.child(tr!(audio_window)))
         .child(picker)
         .when(context.appended, |row| {
             row.child(
                 context_button(services, "refresh-context", |state, cx| state.refresh(cx))
-                    .label("更新")
-                    .tooltip("将新收到的音频纳入此窗口")
+                    .label(tr!(audio_refresh))
+                    .tooltip(tr!(audio_refresh_hint))
                     .ghost(),
             )
         })
@@ -90,7 +98,7 @@ pub(super) fn render_audio(
             .when(!full, |row| {
                 row.child(
                     tool("open-audio-analysis")
-                        .label("分析并试听")
+                        .label(tr!(audio_listen))
                         .icon(IconName::AudioLines)
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
@@ -110,10 +118,10 @@ pub(super) fn render_audio(
             .items_center()
             .justify_center()
             .gap_3()
-            .child("跟随直播时窗口会持续移动。固定当前帧后可查看波形和时频图，采集继续。")
+            .child(tr!(audio_moving))
             .child(
                 crate::components::action("pin-live-audio")
-                    .label("固定当前帧")
+                    .label(tr!(audio_hold))
                     .outline()
                     .on_click(move |_, w, cx| {
                         svc.dispatch(AppCommand::SetLiveFollow(false), Some(w), cx)
@@ -128,18 +136,18 @@ pub(super) fn render_audio(
                 .child(
                     div()
                         .text_color(colors::warning())
-                        .child("无法生成时频上下文"),
+                        .child(tr!(audio_context_failed)),
                 )
                 .child(reason.to_string())
                 .child(
                     context_button(services, "retry-audio-window", |state, cx| {
                         state.refresh(cx)
                     })
-                    .label("重试")
+                    .label(tr!(open_retry))
                     .outline(),
                 );
         } else {
-            panel = panel.child("正在解码相邻音频并计算时频图…");
+            panel = panel.child(tr!(audio_computing));
         }
         return panel.into_any_element();
     };
@@ -200,11 +208,11 @@ pub(super) fn transport(
     let selected = plot.selection.is_some();
     let zoomed = plot.visible != (0..data.samples());
     let caption = if selected {
-        "选区"
+        tr!(audio_selection)
     } else if zoomed {
-        "可见范围"
+        tr!(audio_visible)
     } else {
-        "实际窗口"
+        tr!(audio_actual)
     };
     let duration = range.len() as f64 * 1000. / rate;
     let elapsed = context
@@ -220,22 +228,22 @@ pub(super) fn transport(
     let ms = |n: usize| data.start_us as f64 / 1000. + n as f64 * 1000. / rate;
     let single_keys = services.engine.read(cx).single_keys;
     let range_info = if selected {
-        format!(
-            "{:.2}–{:.2} ms · 每声道 {} 样本",
+        tr!(
+            audio_window_samples,
             ms(range.start),
             ms(range.end),
             range.len()
         )
     } else if single_keys {
-        "点击定位帧 · 拖动选区 · 空格播放或暂停".to_owned()
+        tr!(audio_interact).to_owned()
     } else {
-        "点击定位帧 · 拖动选择试听范围".to_owned()
+        tr!(audio_select_hint).to_owned()
     };
     let status = if covered == 0 {
-        "当前选区没有解码样本，无法测量或试听".to_owned()
+        tr!(audio_empty_hint).to_owned()
     } else if covered < range.len() {
         let gap = (range.len() - covered) as f64 * 1000. / rate;
-        format!("缺口 {gap:.2} ms · 试听和 WAV 以静音占位")
+        tr!(audio_gap_hint, gap)
     } else {
         String::new()
     };
@@ -268,32 +276,30 @@ pub(super) fn transport(
     );
     let zoom = context_button(services, "context-zoom", |s, cx| s.zoom(false, cx))
         .when(tools.compact(), |b| {
-            toolbar_icon(b, IconName::ZoomIn, "放大选区", true)
+            toolbar_icon(b, IconName::ZoomIn, tr!(audio_zoom), true)
         })
-        .when(!tools.compact(), |b| b.label("放大选区"))
+        .when(!tools.compact(), |b| b.label(tr!(audio_zoom)))
         .outline()
         .disabled(!selected || covered == 0);
     let fit = context_button(services, "context-fit", |s, cx| s.zoom(true, cx))
         .when(tools.compact(), |b| {
-            toolbar_icon(b, IconName::RotateCcw, "复位", true)
+            toolbar_icon(b, IconName::RotateCcw, tr!(audio_reset), true)
         })
-        .when(!tools.compact(), |b| b.label("复位"))
+        .when(!tools.compact(), |b| b.label(tr!(audio_reset)))
         .ghost()
-        .tooltip("显示整个窗口并清除选区")
+        .tooltip(tr!(audio_reset_hint))
         .disabled(!selected && !zoomed);
     let target = if selected {
-        "导出选区 WAV"
+        tr!(audio_save_selection)
     } else {
-        "导出窗口 WAV"
+        tr!(audio_save_window)
     };
     let export = context_button(services, "context-export", |s, cx| s.save_wave(cx))
         .when(tools.compact(), |b| {
             toolbar_icon(b, IconName::Download, target, true)
         })
         .when(!tools.compact(), |b| b.label(target))
-        .tooltip(format!(
-            "{target} · 保存所有声道的 32 位浮点 WAV，时间缺口以静音占位"
-        ))
+        .tooltip(tr!(audio_save_hint, target))
         .outline()
         .disabled(covered == 0);
     let regions = div()
@@ -302,11 +308,11 @@ pub(super) fn transport(
         .items_center()
         .gap_1()
         .child(
-            select("listen-current", "选本帧", exact).tooltip("仅选取这帧在当前窗口内的解码样本"),
+            select("listen-current", tr!(audio_select_frame), exact).tooltip(tr!(audio_frame_hint)),
         )
         .child(
-            select("listen-around", "含邻帧", neighbors)
-                .tooltip("连同紧邻的前后帧一起选取，在时间缺口处停止"),
+            select("listen-around", tr!(audio_neighbors), neighbors)
+                .tooltip(tr!(audio_neighbors_hint)),
         );
     let row = div()
         .id("listen-actions")
@@ -369,7 +375,7 @@ pub(super) fn transport(
                     })
                     .child(div().flex_1())
                     .when(data.skipped > 0, |row| {
-                        row.child(format!("跳过 {} 帧", data.skipped))
+                        row.child(tr!(audio_skipped, data.skipped))
                     })
                     .when(!status.is_empty(), |row| {
                         row.child(
@@ -381,11 +387,9 @@ pub(super) fn transport(
             )
             .when_some(context.playback_error.as_ref(), |el, error| {
                 el.child(
-                    div().text_color(colors::danger()).child(
-                        analyzer_app::messages::TEXT
-                            .audio_fallback
-                            .replace("{message}", error.user_message()),
-                    ),
+                    div()
+                        .text_color(colors::danger())
+                        .child(tr!(audio_fallback, error.user_message())),
                 )
             }),
     )

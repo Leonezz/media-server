@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use analyzer_app::tr;
 use gpui::{App, Global, profiler::journal::ForegroundJournalCollector};
 use tracing::{Metadata, Subscriber, subscriber::Interest};
 use tracing_subscriber::{Layer, filter::dynamic_filter_fn, registry::LookupSpan};
@@ -102,18 +103,16 @@ pub(crate) enum ProfileError {
 
 impl ProfileError {
     pub(crate) fn user_message(&self) -> &'static str {
-        use analyzer_app::messages::TEXT;
-
         match self {
-            Self::InvalidSeconds(_) => TEXT.profile_duration_parse,
-            Self::DurationRange => TEXT.profile_duration_range,
-            Self::Spawn(_) => TEXT.profile_spawn,
-            Self::Panicked => TEXT.profile_panic,
-            Self::Directory(_) => TEXT.profile_directory,
-            Self::Create(_) => TEXT.profile_create,
-            Self::Encode(_) => TEXT.profile_encode,
-            Self::Flush(_) => TEXT.profile_flush,
-            Self::Publish(_) => TEXT.profile_publish,
+            Self::InvalidSeconds(_) => tr!(profile_duration_parse),
+            Self::DurationRange => tr!(profile_duration_range),
+            Self::Spawn(_) => tr!(profile_spawn),
+            Self::Panicked => tr!(profile_panic),
+            Self::Directory(_) => tr!(profile_directory),
+            Self::Create(_) => tr!(profile_create),
+            Self::Encode(_) => tr!(profile_encode),
+            Self::Flush(_) => tr!(profile_flush),
+            Self::Publish(_) => tr!(profile_publish),
         }
     }
 

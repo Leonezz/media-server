@@ -1,6 +1,6 @@
 //! Compare two reconstruction stages for a single locked pixel.
 
-use analyzer_app::{BlockMatrix, MatrixStage, ReconstructionSelection, project_reconstruction};
+use analyzer_app::{BlockMatrix, MatrixStage, ReconstructionSelection, project_reconstruction, tr};
 use analyzer_core::prediction::PredictionTrace;
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement as _,
@@ -19,15 +19,15 @@ const GRID: f32 = 160.;
 
 fn stage_tip(stage: MatrixStage) -> &'static str {
     match stage {
-        MatrixStage::Prediction => "加入残差前的预测值",
-        MatrixStage::Inverse => "在残差旋转或差分重建前的数值",
-        MatrixStage::Residual => "加到预测值上的有符号残差，求和后再限幅",
-        MatrixStage::PreFilter => "在环路滤波之前重建的采样值",
-        MatrixStage::Levels => "按空间位置展示有符号系数，箭头按扫描顺序移动",
-        MatrixStage::Dequant => "反量化后进入逆变换的系数",
-        MatrixStage::DcLevels => "AVC 单独编码的直流系数",
-        MatrixStage::Hadamard => "Hadamard 变换后的 DC 分组",
-        MatrixStage::DcOutput => "缩放后的 DC 输出，高亮格用于当前块",
+        MatrixStage::Prediction => tr!(transform_prediction),
+        MatrixStage::Inverse => tr!(transform_inverse),
+        MatrixStage::Residual => tr!(transform_residual),
+        MatrixStage::PreFilter => tr!(transform_sample),
+        MatrixStage::Levels => tr!(transform_coefficients),
+        MatrixStage::Dequant => tr!(transform_dequantized),
+        MatrixStage::DcLevels => tr!(transform_avc_dc),
+        MatrixStage::Hadamard => tr!(transform_hadamard),
+        MatrixStage::DcOutput => tr!(transform_scaled),
     }
 }
 
@@ -41,12 +41,12 @@ fn step(
     let next = selection.cell(stage, matrix.adjacent[usize::from(forward)]);
     let svc = services.clone();
     let tip = match (stage.is_sample(), forward) {
-        (true, true) => "按行查看下一采样",
-        (true, false) => "按行查看上一采样",
-        (false, true) if stage.is_dc_output() => "按块顺序查看下一项 DC 输出",
-        (false, false) if stage.is_dc_output() => "按块顺序查看上一项 DC 输出",
-        (false, true) => "按扫描顺序查看下一系数",
-        (false, false) => "按扫描顺序查看上一系数",
+        (true, true) => tr!(transform_next_sample),
+        (true, false) => tr!(transform_prev_sample),
+        (false, true) if stage.is_dc_output() => tr!(transform_next_dc),
+        (false, false) if stage.is_dc_output() => tr!(transform_prev_dc),
+        (false, true) => tr!(transform_next_coeff),
+        (false, false) => tr!(transform_prev_coeff),
     };
     icon_button(
         (
@@ -87,7 +87,11 @@ fn matrix_panel(
         matrix.stage,
         MatrixStage::Prediction | MatrixStage::PreFilter
     );
-    let title = if samples { "采样" } else { "系数" };
+    let title = if samples {
+        tr!(transform_samples)
+    } else {
+        tr!(transform_coeffs)
+    };
     let mut stages = control_group().flex_wrap();
     for &stage in &matrix.choices {
         let svc = services.clone();
@@ -115,9 +119,9 @@ fn matrix_panel(
             let active = *zoom;
             *zoom = !active;
             let tip = if active {
-                "显示完整块"
+                tr!(transform_full)
             } else {
-                "放大所选的 4×4 区域，查看精确值"
+                tr!(transform_zoom)
             };
             let svc = services.clone();
             el.child(
@@ -165,7 +169,11 @@ fn matrix_panel(
             |el, marker| {
                 let svc = services.clone();
                 let next = selection.cell(matrix.stage, marker);
-                let label = if samples { "锁定点" } else { "当前块 DC" };
+                let label = if samples {
+                    tr!(dep_pinned)
+                } else {
+                    tr!(transform_current_dc)
+                };
                 el.child(
                     tool(("matrix-marker", usize::from(samples)))
                         .icon(IconName::LocateFixed)
@@ -237,7 +245,7 @@ pub(super) fn render(
         .child(
             div()
                 .text_color(colors::warning())
-                .child(format!("像素 ({x}, {y})")),
+                .child(tr!(filter_view_pixel, x, y)),
         );
     let mut content = div()
         .w_full()
@@ -265,7 +273,7 @@ pub(super) fn render(
                     .p_3()
                     .gap_2()
                     .justify_center()
-                    .child("无变换系数")
+                    .child(tr!(transform_empty))
                     .child(div().text_color(colors::text_secondary()).child(reason))
                     .into_any_element(),
             };
@@ -289,7 +297,7 @@ pub(super) fn render(
                         .gap_3()
                         .text_color(colors::text_secondary())
                         .when(show_signs, |el| el.child(sign_key()))
-                        .child("点击格子查看数值。箭头按行移动采样点，按扫描顺序移动系数。"),
+                        .child(tr!(transform_help)),
                 );
         }
         Err(reason) => {

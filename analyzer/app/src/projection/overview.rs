@@ -5,7 +5,7 @@ use analyzer_core::{
     SessionOrigin, SessionSummary, TrackKind,
 };
 
-use crate::{AnalysisView, AppCommand, ListViewTab, SessionState, TransportView};
+use crate::{AnalysisView, AppCommand, ListViewTab, SessionState, TransportView, tr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverviewClock {
@@ -267,58 +267,45 @@ impl SessionState {
         if self.can_browse(ListViewTab::Packets) {
             row(
                 ListViewTab::Packets,
-                format!(
-                    "{}   ·   {} {}",
+                tr!(
+                    overview_packet_summary,
                     session.format.short_label(),
-                    session.packets.len(),
-                    if session.packets.len() == 1 {
-                        "packet"
-                    } else {
-                        "packets"
-                    }
+                    session.packets.len()
                 ),
-                Some("Browse packets"),
+                Some(tr!(overview_browser_packets)),
             );
         }
         let count = session.transport.len();
         if self.transport_view == TransportView::NotCaptured {
             row(
                 ListViewTab::Transport,
-                "HTTP transport   ·   Not captured (media only)".to_owned(),
+                tr!(overview_transport_absent).into(),
                 None,
             );
         } else if self.can_browse(ListViewTab::Transport) {
-            let hidden = self.transport_view == TransportView::MediaOnly;
             let title = if session.origin == SessionOrigin::ReconstructedFlv {
-                "HTTP transport"
+                tr!(overview_http_transport)
             } else {
-                "Transport"
+                tr!(layer_transport)
             };
-            let noun = if count == 1 { "record" } else { "records" };
-            let state = if hidden { "hidden" } else { "captured" };
-            row(
-                ListViewTab::Transport,
-                format!("{title}   ·   {count} {noun} {state}"),
-                Some(if hidden {
-                    "Restore & browse"
-                } else {
-                    "Browse transport"
-                }),
-            );
+            let (caption, action) = if self.transport_view == TransportView::MediaOnly {
+                (
+                    tr!(overview_hidden, title, count),
+                    tr!(overview_restore_browse),
+                )
+            } else {
+                (
+                    tr!(overview_captured, title, count),
+                    tr!(overview_browse_transport),
+                )
+            };
+            row(ListViewTab::Transport, caption, Some(action));
         }
         if self.can_browse(ListViewTab::Signaling) {
             row(
                 ListViewTab::Signaling,
-                format!(
-                    "Signaling   ·   {} control {}",
-                    session.signaling.len(),
-                    if session.signaling.len() == 1 {
-                        "message"
-                    } else {
-                        "messages"
-                    }
-                ),
-                Some("Browse signaling"),
+                tr!(overview_signal_summary, session.signaling.len()),
+                Some(tr!(overview_browse_signaling)),
             );
         }
         rows
@@ -360,7 +347,7 @@ impl SessionState {
             return actions;
         };
         actions.push(EvidenceAction {
-            label: "Inspect bytes".into(),
+            label: tr!(evidence_fields).into(),
             command: AppCommand::TraceFrame { frame, http: false },
         });
         if self.transport_view == TransportView::Full
@@ -371,7 +358,7 @@ impl SessionState {
                 .is_empty()
         {
             actions.push(EvidenceAction {
-                label: "Trace HTTP".into(),
+                label: tr!(evidence_http).into(),
                 command: AppCommand::TraceFrame { frame, http: true },
             });
         }
@@ -380,7 +367,12 @@ impl SessionState {
                 .frame_diagnostics(frame)
                 .any(|d| d.code == "DTS_ROLLBACK");
             actions.push(EvidenceAction {
-                label: if rollback { "DTS rollback" } else { "Timing" }.into(),
+                label: if rollback {
+                    tr!(guide_dts_regression)
+                } else {
+                    tr!(action_timing)
+                }
+                .into(),
                 command: if rollback
                     && matches!(self.session.format, InputFormat::Flv | InputFormat::Mp4)
                 {
@@ -397,7 +389,7 @@ impl SessionState {
             && let Some(key) = session.next_clean_keyframe(frame)
         {
             actions.push(EvidenceAction {
-                label: format!("Next key #{}", key.0),
+                label: tr!(evidence_keyframe, key.0),
                 command: AppCommand::OpenInView {
                     view: AnalysisView::Video,
                     anchor: EntityAnchor::Frame(key),
@@ -480,7 +472,7 @@ mod tests {
         assert_eq!(lists.len(), 2);
         assert_eq!(lists[0].list, ListViewTab::Packets);
         assert_eq!(lists[1].list, ListViewTab::Transport);
-        assert!(lists[1].caption.contains("hidden"));
+        assert!(lists[1].caption.contains("已隐藏"));
         let browse = lists[1].action.take().unwrap().command;
         engine.reduce(browse.clone());
         let tab = engine.active_tab();

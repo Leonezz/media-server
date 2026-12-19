@@ -9,7 +9,7 @@ use wire_codec::{BitHit, BitPos, NodeId};
 use super::SessionState;
 use crate::{
     AnalysisView, AppEffect, FieldPosition, InspectLayer, InspectorDataMode, InspectorTab,
-    ListViewTab, NavEntry, StageDataKind, TransportView, project_stage_data,
+    ListViewTab, NavEntry, StageDataKind, TransportView,
 };
 
 /// All entity IDs here are resolved together from the same anchor. Slot changes only
@@ -604,7 +604,7 @@ impl SessionState {
             _ => {}
         }
         self.filter.update_cursor(self.selection.selected_frame);
-        self.stage_data = project_stage_data(&self.session, self.selection.stage_anchor());
+        self.refresh_stage_data();
         self.inspector_data_mode = InspectorDataMode::Auto;
         self.refresh_inspect_view();
         self.request_selected_decode()

@@ -422,7 +422,7 @@ impl Drop for DecodeQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_app::{ReferenceRegion, ReferenceSlot, project_reference_point};
+    use analyzer_app::{ReferenceRegion, ReferenceSlot, project_reference_point, tr};
     use analyzer_core::{
         ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
     };
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(trace.frame, key.frame_id);
         assert_eq!(trace.unit.motion[0].unwrap().dx, -16);
         let report = analyzer_app::project_prediction(&input, &trace).unwrap();
-        assert_eq!(report.title, "HEVC · Skip · Merge");
+        assert_eq!(report.title, format!("HEVC · {}", tr!(mv_skip_merge)));
         let reconstruction = analyzer_app::project_reconstruction(
             &trace.reconstruction,
             trace.coded,
@@ -672,14 +672,18 @@ mod tests {
         assert_eq!(filters.changed, 0);
         assert_eq!(filters.adjacent_changes, None);
         assert_eq!(filters.selected, filters.locked);
-        assert_eq!(filters.sample, "Coded Y (32, 32)");
+        assert_eq!(filters.sample, tr!(filter_coded, "Y", 32, 32));
         assert_eq!(filters.matrices[0].values, filters.matrices[1].values);
         assert!(filters.matrices[2].values.iter().all(|&v| v == 0));
         let cb = analyzer_app::ReconstructionSelection::default()
             .component(analyzer_core::reconstruction::Component::Cb);
         let chroma = analyzer_app::project_filters(&trace, cb).unwrap();
-        assert_eq!(chroma.sample, "Coded Cb (16, 16)");
-        assert!(chroma.locked_settings.contains("SAO Off"));
+        assert_eq!(chroma.sample, tr!(filter_coded, "Cb", 16, 16));
+        assert!(
+            chroma
+                .locked_settings
+                .contains(&format!("SAO {}", tr!(control_off)))
+        );
         let mut missing = trace.clone();
         missing.filters = Err("Incomplete filter window");
         assert_eq!(

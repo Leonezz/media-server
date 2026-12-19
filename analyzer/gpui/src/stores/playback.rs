@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use analyzer_app::tr;
 use analyzer_decode::AudioContext;
 use rodio::{
     ChannelCount, CpalError, CpalErrorKind, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink,
@@ -46,15 +47,13 @@ pub(crate) enum PlaybackError {
 
 impl PlaybackError {
     pub(crate) fn user_message(&self) -> &'static str {
-        use analyzer_app::messages::TEXT;
-
         match self {
-            Self::InvalidRange { .. } => TEXT.audio_range,
-            Self::InvalidPcm { .. } => TEXT.audio_pcm,
-            Self::Spawn(_) => TEXT.audio_spawn,
-            Self::WorkerClosed => TEXT.audio_closed,
-            Self::Open(_) => TEXT.audio_open,
-            Self::Output(_) => TEXT.audio_output,
+            Self::InvalidRange { .. } => tr!(audio_range),
+            Self::InvalidPcm { .. } => tr!(audio_pcm),
+            Self::Spawn(_) => tr!(audio_spawn),
+            Self::WorkerClosed => tr!(audio_closed),
+            Self::Open(_) => tr!(audio_open),
+            Self::Output(_) => tr!(audio_output),
         }
     }
 }

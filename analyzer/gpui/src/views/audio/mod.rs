@@ -9,7 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use window::render_audio;
 pub(crate) mod context;
 
-use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind};
+use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind, tr};
 use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_decode::Spectrum;
 use gpui::{
@@ -128,7 +128,7 @@ impl StagePresenter for AudioStagePresenter {
                 crate::components::icon_button(
                     "aud-track-cfg",
                     IconName::FileCode,
-                    "查看音频轨道配置",
+                    tr!(audio_config),
                 )
                 .on_click(move |_ev, window, cx| {
                     svc_cfg.dispatch(

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use analyzer_app::{AppCommand, StageDataKind, project_video_block};
+use analyzer_app::{AppCommand, StageDataKind, project_video_block, tr};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{
     BlockDetails, BlockRect, DecodedVideoFrame, MotionVector, Prediction, VideoBlock, VideoBlockMap,
@@ -30,48 +30,48 @@ use crate::{
 };
 
 pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bool) -> AnyElement {
-    const MODES: [(BlockOverlay, &str, &str); 6] = [
-        (BlockOverlay::Off, "画面", "仅看解码画面"),
+    let modes = [
+        (
+            BlockOverlay::Off,
+            tr!(video_picture),
+            tr!(video_picture_hint),
+        ),
         (
             BlockOverlay::Grid,
-            "块",
-            "标出编码块和 4×4 取样单元，点击画面锁定位置",
+            tr!(video_blocks),
+            tr!(video_blocks_hint),
         ),
-        (
-            BlockOverlay::Qp,
-            "QP",
-            "蓝色表示较低的亮度 QP，红色表示较高的 QP",
-        ),
+        (BlockOverlay::Qp, "QP", tr!(video_qp_hint)),
         (
             BlockOverlay::Motion,
-            "运动",
-            "按画面间距取样，箭头指向预测来源，圆点表示零位移",
+            tr!(video_motion),
+            tr!(video_motion_hint),
         ),
         (
             BlockOverlay::References,
-            "参考列表",
-            "按 4×4 单元标出 L0、L1 或双向预测",
+            tr!(video_lists),
+            tr!(video_lists_hint),
         ),
         (
             BlockOverlay::Prediction,
-            "预测",
-            "查看帧内、帧间、跳过、直接和 PCM 模式",
+            tr!(video_prediction),
+            tr!(video_prediction_hint),
         ),
     ];
     let selected = video.blocks;
     if compact {
         let viewport = services.viewport.clone();
-        let label = MODES
+        let label = modes
             .iter()
             .find(|(mode, ..)| *mode == selected)
-            .map_or("画面", |(_, label, _)| *label);
+            .map_or(tr!(video_picture), |(_, label, _)| *label);
         return crate::components::action("video-overlay-menu")
             .label(label)
             .dropdown_caret(true)
             .outline()
-            .tooltip("切换视频图层")
+            .tooltip(tr!(video_layers))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for (mode, name, _) in MODES {
+                for (mode, name, _) in modes {
                     let vp = viewport.clone();
                     menu = menu.item(PopupMenuItem::new(name).checked(mode == selected).on_click(
                         move |_, _, cx| super::update_video(&vp, cx, |v| v.blocks = mode),
@@ -83,7 +83,7 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
     }
     crate::components::control_group()
         .children(
-            MODES
+            modes
                 .into_iter()
                 .enumerate()
                 .map(|(i, (mode, label, tooltip))| {
@@ -166,8 +166,8 @@ impl Band {
             Self::L0 => ("L0", motion_color(0)),
             Self::L1 => ("L1", motion_color(1)),
             Self::Both => ("Bi", colors::escape()),
-            Self::NoRef => ("无参考", colors::delta()),
-            Self::Unknown => ("未知", colors::danger()),
+            Self::NoRef => (tr!(video_no_ref), colors::delta()),
+            Self::Unknown => (tr!(video_unknown), colors::danger()),
             Self::Mode(Prediction::Intra) => ("Intra", colors::audio()),
             Self::Mode(Prediction::Inter) => ("Inter", colors::field()),
             Self::Mode(Prediction::Skip) => ("Skip", colors::warning()),
@@ -576,18 +576,18 @@ pub(super) fn readout(
     let Some(block) = video.probe().and_then(|(x, y)| map.at(x, y)) else {
         let details = map.at(0, 0)?.details;
         let message = if video.blocks == BlockOverlay::Motion {
-            "按间距取样 · 箭头指向预测来源，圆点表示零位移，锁定像素查看精确值"
+            tr!(video_motion_help)
         } else if video
             .visible_pixels()
             .is_some_and(|area| dense(area, sample_step(video.blocks, details)))
         {
             match video.blocks {
-                BlockOverlay::Grid => "悬停读取编码块，放大查看完整网格",
-                BlockOverlay::Qp => "概图按间距取样，悬停读取实际 QP，放大查看单个块",
-                _ => "概图按间距取样，悬停读取实际单元，放大查看完整分布",
+                BlockOverlay::Grid => tr!(video_blocks_help),
+                BlockOverlay::Qp => tr!(video_qp_help),
+                _ => tr!(video_cells_help),
             }
         } else {
-            "悬停读取编码块，锁定像素可查看切片和参考帧"
+            tr!(video_pin_help)
         };
         if video.blocks == BlockOverlay::Qp {
             row = row.child("QP");
@@ -624,7 +624,7 @@ pub(super) fn readout(
         .picture_references(frame_id)
         .and_then(|picture| project_video_block(picture, block))
     else {
-        return Some(row.child("缺少切片参考信息").into_any_element());
+        return Some(row.child(tr!(video_missing_slice)).into_any_element());
     };
     let locked = video.locked.is_some();
     let tooltip = probe.tooltip;
@@ -640,14 +640,14 @@ pub(super) fn readout(
             services,
             locked,
             "video-slice",
-            format!("切片 {}", block.slice_index + 1),
+            tr!(video_slice, block.slice_index + 1),
             EntityAnchor::SubUnit(probe.slice),
-            format!("查看切片语法 · 切片 QP {}", block.slice_qp_y),
+            tr!(video_slice_hint, block.slice_qp_y),
         ));
     for (list, motion) in probe.motion.into_iter().enumerate() {
         let Some(motion) = motion else {
             if let Some(mv) = block.motion[list] {
-                row = row.child(format!("L{list}[{}] · 帧未解析", mv.ref_idx));
+                row = row.child(tr!(video_unresolved, list, mv.ref_idx));
             }
             continue;
         };
@@ -671,7 +671,7 @@ pub(super) fn readout(
         row = row.child(
             div()
                 .text_color(colors::text_muted())
-                .child("点击画面锁定，悬停读数可查看详情"),
+                .child(tr!(video_hover)),
         );
     }
     Some(row.into_any_element())

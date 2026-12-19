@@ -6,7 +6,7 @@ use crate::{
     design::colors,
     stores::AppServices,
 };
-use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters};
+use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters, tr};
 use analyzer_core::prediction::PredictionTrace;
 use gpui::{
     AnyElement, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
@@ -39,7 +39,7 @@ fn controls(
     let mut controls = row().child(component_picker(services, selection)).child(
         div()
             .text_color(colors::warning())
-            .child(format!("像素 ({x}, {y})")),
+            .child(tr!(filter_view_pixel, x, y)),
     );
     let Some(report) = report else {
         return controls;
@@ -52,9 +52,9 @@ fn controls(
             let mut next = selection;
             next.filter_step = Some(step);
             let tip = match step {
-                FilterStep::Deblock => "去块滤波后减去滤波前",
-                FilterStep::Sao => "SAO 后减去去块滤波后",
-                FilterStep::Total => "SAO 后减去滤波前",
+                FilterStep::Deblock => tr!(filter_view_deblocked),
+                FilterStep::Sao => tr!(filter_view_sao),
+                FilterStep::Total => tr!(filter_view_total),
             };
             let svc = services.clone();
             let button = choice(("filter-step", step as usize), step == report.step)
@@ -64,15 +64,19 @@ fn controls(
         }
         controls = controls.child(stages);
     }
-    controls = controls.child(format!("变化 {}/{}", report.changed, side * side));
+    controls = controls.child(tr!(filter_view_changes, report.changed, side * side));
     if let Some([prev, next]) = report.adjacent_changes {
         controls = controls
             .child(move_to(
                 services,
                 selection,
                 Some(prev),
-                icon_button("prev-filter-change", IconName::ChevronLeft, "上一处变化")
-                    .tooltip("按行查看上一个有变化的采样点"),
+                icon_button(
+                    "prev-filter-change",
+                    IconName::ChevronLeft,
+                    tr!(filter_view_prev),
+                )
+                .tooltip(tr!(filter_view_prev_hint)),
             ))
             .child(move_to(
                 services,
@@ -80,8 +84,8 @@ fn controls(
                 Some(next),
                 tool("next-filter-change")
                     .icon(IconName::ChevronRight)
-                    .label("下一处变化")
-                    .tooltip("按行查看下一个有变化的采样点"),
+                    .label(tr!(filter_view_next))
+                    .tooltip(tr!(filter_view_next_hint)),
             ));
     }
     if report.locked != report.selected {
@@ -91,16 +95,19 @@ fn controls(
             None,
             tool("filter-lock")
                 .icon(IconName::LocateFixed)
-                .label("返回锁定点")
-                .tooltip("将三个矩阵的光标都移回锁定点"),
+                .label(tr!(filter_view_return))
+                .tooltip(tr!(filter_view_return_hint)),
         ));
     }
 
     controls
         .child(div().flex_1())
-        .child(div().text_color(colors::text_secondary()).child(format!(
-            "{depth}-bit · {side}×{side} · 起点 ({}, {})",
-            report.area.x, report.area.y
+        .child(div().text_color(colors::text_secondary()).child(tr!(
+            filter_view_matrix,
+            depth,
+            side,
+            report.area.x,
+            report.area.y
         )))
 }
 
@@ -213,7 +220,7 @@ pub(super) fn render(
                         .child(
                             div()
                                 .text_color(colors::text_secondary())
-                                .child("点击或拖动查看同一位置"),
+                                .child(tr!(filter_view_inspect)),
                         )
                         .child(div().text_color(colors::text_secondary()).child(sign_key())),
                 )

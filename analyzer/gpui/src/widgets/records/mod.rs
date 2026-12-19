@@ -8,7 +8,7 @@ mod tests;
 use columns::*;
 use rows::*;
 
-use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, SessionState, TransportView};
+use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, SessionState, TransportView, tr};
 use analyzer_core::{
     AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, InputFormat, MediaFrame, PacketId,
     SessionOrigin, SignalingId, SubUnit, SubUnitId, SubUnitKind, TransportId,
@@ -175,20 +175,28 @@ impl Render for RecordList {
 
         let svc_tab = self.services.clone();
         let options = [
-            (ListViewTab::MediaFrames, "帧", frames_cnt),
-            (ListViewTab::Packets, "数据包", packets_cnt),
-            (ListViewTab::Transport, "传输", transport_cnt),
-            (ListViewTab::Signaling, "信令", signaling_cnt),
+            (
+                ListViewTab::MediaFrames,
+                tr!(records_frame_type),
+                frames_cnt,
+            ),
+            (ListViewTab::Packets, tr!(interleave_packets), packets_cnt),
+            (ListViewTab::Transport, tr!(layer_transport), transport_cnt),
+            (
+                ListViewTab::Signaling,
+                tr!(present_signaling),
+                signaling_cnt,
+            ),
         ];
         let (_, title, count) = options[scroll_idx];
         let transport = tab.transport_view == TransportView::Full;
         let picker = tool("record-kind")
             .icon(gpui::assets::IconName::List)
             .label(title)
-            .accessibility_label(format!("记录列表 · {title} · {count}"))
+            .accessibility_label(tr!(records_title, title, count))
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.label("记录类型");
+                let mut menu = menu.label(tr!(records_kind));
                 for (kind, label, total) in options {
                     if kind == ListViewTab::Transport && !transport {
                         continue;
@@ -221,16 +229,16 @@ impl Render for RecordList {
                     div()
                         .text_size(crate::design::metrics().small)
                         .text_color(colors::text_muted())
-                        .child(format!("{count} 条")),
+                        .child(tr!(filter_bar_count, count)),
                 ),
             )
             .when(visible_len == 0, |el| {
                 let hint = match active_tab {
                     ListViewTab::Transport => {
-                        "没有传输记录。采集 HTTP 媒体流时可保留请求、响应和分块。"
+                        tr!(records_no_transport)
                     }
-                    ListViewTab::Signaling => "没有协议控制信令。FLV 元数据可在帧或数据包中查看。",
-                    _ => "当前没有可见记录，请检查筛选条件。",
+                    ListViewTab::Signaling => tr!(records_no_signal),
+                    _ => tr!(records_none),
                 };
                 el.child(
                     div()

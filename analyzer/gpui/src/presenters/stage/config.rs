@@ -1,5 +1,5 @@
-use analyzer_app::AppCommand;
 use analyzer_app::StageDataKind;
+use analyzer_app::{AppCommand, tr};
 use analyzer_core::{EntityAnchor, TrackKind};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
@@ -51,14 +51,14 @@ impl StagePresenter for ConfigStagePresenter {
                     .iter()
                     .map(|t| {
                         let kind_lbl = match t.kind {
-                            TrackKind::Video => "视频",
-                            TrackKind::Audio => "音频",
-                            TrackKind::Script => "脚本",
-                            TrackKind::Signaling => "信令",
+                            TrackKind::Video => tr!(action_video),
+                            TrackKind::Audio => tr!(action_audio),
+                            TrackKind::Script => tr!(present_script),
+                            TrackKind::Signaling => tr!(present_signaling),
                         };
                         let params = match (t.width, t.height, t.sample_rate, t.channels) {
                             (Some(w), Some(h), _, _) => format!("{w}×{h}"),
-                            (_, _, Some(sr), Some(ch)) => format!("{sr} Hz · {ch} 声道"),
+                            (_, _, Some(sr), Some(ch)) => tr!(present_audio, sr, ch),
                             (_, _, Some(sr), None) => format!("{sr} Hz"),
                             _ => t.label.clone(),
                         };
@@ -102,7 +102,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::text_secondary())
-                                .child("容器中的轨道"),
+                                .child(tr!(present_tracks)),
                         )
                         .children(tracks_overview.into_iter().enumerate().map(
                             |(i, (tid, kind_lbl, codec, params))| {
@@ -128,7 +128,7 @@ impl StagePresenter for ConfigStagePresenter {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_primary())
-                                                    .child(format!("轨道 #{} · {codec}", tid.0)),
+                                                    .child(tr!(present_codec, codec, tid.0)),
                                             )
                                             .child(
                                                 div()
@@ -138,7 +138,7 @@ impl StagePresenter for ConfigStagePresenter {
                                     )
                                     .child(
                                         action(("hdr-track-cfg", i))
-                                            .label("查看配置")
+                                            .label(tr!(present_config))
                                             .outline()
                                             .on_click(move |_ev, window, cx| {
                                                 svc.dispatch(
@@ -170,7 +170,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::config())
-                                .child("配置单元"),
+                                .child(tr!(present_unit)),
                         )
                         .child(div().flex().flex_wrap().gap_2().children(
                             sub_units.iter().enumerate().map(|(i, (su_id, label))| {
@@ -196,7 +196,7 @@ impl StagePresenter for ConfigStagePresenter {
         }
 
         StageShell::new(body)
-            .header_left(StatusBadge::new("配置记录").config())
+            .header_left(StatusBadge::new(tr!(stage_config_record)).config())
             .header_left(
                 div()
                     .text_xs()

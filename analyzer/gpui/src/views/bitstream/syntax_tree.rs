@@ -1,4 +1,5 @@
 use super::*;
+use analyzer_app::tr;
 
 fn project_rows(tab: &analyzer_app::SessionState) -> Vec<SyntaxRow> {
     #[cfg(feature = "diagnostics")]
@@ -47,7 +48,7 @@ impl BitstreamView {
         let tree_pane = div()
             .id("syntax-outline")
             .role(gpui::Role::Tree)
-            .aria_label("码流语法树")
+            .aria_label(tr!(bitstream_syntax_tree))
             .size_full()
             .border_1()
             .border_color(if self.focus_handle.is_focused(window) {
@@ -77,13 +78,13 @@ impl BitstreamView {
                         div()
                             .flex_none()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("语法树"),
+                            .child(tr!(bitstream_tree)),
                     )
                     .when(tree_width > px(554.), |el| {
                         el.child(
                             div()
                                 .text_color(colors::text_muted())
-                                .child(format!("{} 行 · 局部偏移", visible_nodes.len())),
+                                .child(tr!(bitstream_rows, visible_nodes.len())),
                         )
                     })
                     .child(div().flex_1())
@@ -91,8 +92,8 @@ impl BitstreamView {
                         el.child(
                             action("reveal-current")
                                 .outline()
-                                .label("显示字段")
-                                .tooltip("当前字段已隐藏，展开所在层和路径")
+                                .label(tr!(bitstream_reveal))
+                                .tooltip(tr!(bitstream_hidden))
                                 .on_click(move |_, w, cx| {
                                     reveal.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
                                 }),
@@ -101,8 +102,8 @@ impl BitstreamView {
                     .when(tab.can_compare_field(), |el| {
                         el.child(
                             toggle(tool("compare-same-field"), self.comparison.is_some())
-                                .label("字段对照")
-                                .tooltip("比较相邻同轨记录、候选参考或相邻分块的同路径字段")
+                                .label(tr!(bitstream_compare))
+                                .tooltip(tr!(bitstream_compare_hint))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_comparison(cx))),
                         )
                     })
@@ -110,11 +111,11 @@ impl BitstreamView {
                         el.child(
                             toggle(tool("syntax-path-only"), scope.path_only)
                                 .label(if scope.path_only {
-                                    "完整树"
+                                    tr!(bitstream_full)
                                 } else {
-                                    "仅路径"
+                                    tr!(bitstream_path_only)
                                 })
-                                .tooltip("只显示选中字段和各层祖先，保留折叠状态")
+                                .tooltip(tr!(bitstream_path_hint))
                                 .on_click(move |_, w, cx| {
                                     path.dispatch(
                                         AppCommand::SetSyntaxScope(analyzer_app::SyntaxScope {
@@ -129,14 +130,10 @@ impl BitstreamView {
                     })
                     .when(!scope.path_only, |el| {
                         el.child(
-                            icon_button(
-                                "fold-roots",
-                                IconName::ChevronUp,
-                                "收起顶层分支，保留字段和字节位置",
-                            )
-                            .on_click(move |_, w, cx| {
-                                fold.dispatch(AppCommand::FoldSyntaxRoots, Some(w), cx)
-                            }),
+                            icon_button("fold-roots", IconName::ChevronUp, tr!(bitstream_collapse))
+                                .on_click(move |_, w, cx| {
+                                    fold.dispatch(AppCommand::FoldSyntaxRoots, Some(w), cx)
+                                }),
                         )
                     }),
             )
@@ -149,8 +146,10 @@ impl BitstreamView {
         let damage = tab.damaged_length();
         let err_msg = damage
             .map(|(_, declared, available)| {
-                format!(
-                    "NAL 声明 {declared} B · 仅有 {available} B · 缺少 {} B",
+                tr!(
+                    bitstream_nal_short,
+                    declared,
+                    available,
                     declared - available as u64
                 )
             })
@@ -272,7 +271,7 @@ impl BitstreamView {
         let shell = div()
             .id("timing-outline")
             .role(gpui::Role::Tree)
-            .aria_label("记录语法")
+            .aria_label(tr!(bitstream_syntax))
             .size_full()
             .flex()
             .flex_col()
@@ -296,7 +295,7 @@ impl BitstreamView {
                     .child(
                         tab.inspect_error
                             .clone()
-                            .unwrap_or_else(|| "当前记录没有可展开的语法。".into()),
+                            .unwrap_or_else(|| tr!(bitstream_syntax_empty).into()),
                     ),
             );
         };
@@ -334,7 +333,7 @@ impl BitstreamView {
                     .when(hidden, |bar| {
                         bar.child(
                             crate::components::tool("reveal-timing-field")
-                                .label("显示字段")
+                                .label(tr!(bitstream_reveal))
                                 .on_click(move |_, w, cx| {
                                     services.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
                                 }),

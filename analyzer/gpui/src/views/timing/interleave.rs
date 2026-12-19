@@ -2,7 +2,7 @@
 //! The strip is bounded by the available width, never by total recording length.
 use analyzer_app::{
     AppCommand, InterleaveWindow, InterleavedRecord, SessionState, SyntaxLayer,
-    TimelineAxisMode as Clock, TimingField,
+    TimelineAxisMode as Clock, TimingField, tr,
 };
 use analyzer_core::{EntityAnchor, FrameKind};
 use gpui::{
@@ -25,13 +25,13 @@ enum Row {
 impl Row {
     fn label(self, model: &InterleaveWindow) -> &'static str {
         match self {
-            Self::Record => "记录",
+            Self::Record => tr!(stage_record),
             Self::Transport => model.transport,
             Self::Container => model.container,
-            Self::Codec => "编码",
+            Self::Codec => tr!(stage_codec),
             Self::Time(Clock::Decode) => "DTS (ms)",
             Self::Time(Clock::Presentation) => "PTS (ms)",
-            Self::Time(Clock::Arrival) => "到达 (ms)",
+            Self::Time(Clock::Arrival) => tr!(timing_arrival_ms),
             Self::Time(clock) => clock.label(),
         }
     }
@@ -68,8 +68,8 @@ impl Column<'_> {
                 Some(_) => field == self.selected,
                 None => self.selected.is_none() && matches!(self.row, Row::Record),
             };
-        let suffix = if current { " · 已选" } else { "" };
-        let title = format!("记录 #{} · {hint}{suffix}", frame.0);
+        let suffix = if current { tr!(timing_selected) } else { "" };
+        let title = tr!(timing_record, hint, suffix, frame.0);
         let svc = self.services.clone();
         let action = match field {
             Some(field) => AppCommand::SelectTimingField { frame, field },
@@ -127,11 +127,11 @@ impl Column<'_> {
             .flatten();
         let next = position.map_or(0, |i| (i + 1) % parts.len());
         let label = position.map_or_else(
-            || format!("{} 段", parts.len()),
+            || tr!(timing_segments, parts.len()),
             |i| format!("#{} · {}/{}", parts[i].number, i + 1, parts.len()),
         );
-        let hint = format!(
-            "打开分段 {} / {} · {}",
+        let hint = tr!(
+            timing_open_segment,
             next + 1,
             parts.len(),
             parts[next].description
@@ -169,7 +169,7 @@ impl Column<'_> {
             Row::Record => self.button(
                 0,
                 format!("#{}", point.id.0),
-                format!("轨道 {} · 文件顺序", point.track.0),
+                tr!(timing_source_order, point.track.0),
                 if point.damaged {
                     colors::danger()
                 } else {
@@ -181,7 +181,7 @@ impl Column<'_> {
             Row::Container if let Some(tag) = e.tag => self.button(
                 0,
                 tag.to_owned(),
-                format!("{tag} · 容器头部"),
+                tr!(timing_container, tag),
                 color,
                 Some(TimingField::Container),
             ),
@@ -195,7 +195,7 @@ impl Column<'_> {
                 self.button(
                     0,
                     label.clone(),
-                    format!("{label} · 编码载荷"),
+                    tr!(timing_payload, label),
                     ink,
                     Some(TimingField::Codec),
                 )

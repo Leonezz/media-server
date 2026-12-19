@@ -2,6 +2,7 @@
 //! comparing a slot never selects another record.
 use super::*;
 use crate::components::{control_group, icon_button, toggle, tool};
+use analyzer_app::tr;
 
 pub(in crate::views::video) fn controls(
     services: &AppServices,
@@ -14,8 +15,8 @@ pub(in crate::views::video) fn controls(
     let viewport = services.viewport.clone();
     let handler = services.clone();
     let view = window.view;
-    let button = toggle(tool("reference-graph").label("引用图"), graph_open)
-        .tooltip("选择参考来源、检查使用证据和后续使用者")
+    let button = toggle(tool("reference-graph").label(tr!(ref_graph)), graph_open)
+        .tooltip(tr!(ref_graph_hint))
         .on_click(move |_, w, cx| {
             viewport.update(cx, |vp, cx| {
                 vp.video.reference_graph = (!graph_open).then_some(view);
@@ -38,13 +39,13 @@ pub(in crate::views::video) fn controls(
             el.child(
                 toggle(
                     tool("pair-reference").label(if pair.is_some() {
-                        "结束对照"
+                        tr!(ref_end)
                     } else {
-                        "对照参考帧"
+                        tr!(ref_compare)
                     }),
                     pair.is_some(),
                 )
-                .tooltip("并排查看参考帧。点选引用图中的槽位可以切换对照，当前帧保持不变")
+                .tooltip(tr!(ref_compare_hint))
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| {
                         if pair.is_some() {
@@ -85,7 +86,14 @@ fn pages(
             } else {
                 IconName::ChevronLeft
             },
-            format!("{label} · {}", if next { "下一页" } else { "上一页" }),
+            format!(
+                "{label} · {}",
+                if next {
+                    tr!(ref_next)
+                } else {
+                    tr!(ref_previous)
+                }
+            ),
         )
         .disabled(if next {
             range.end == count
@@ -121,7 +129,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
         return row.when_some(slices.first(), |el, first| {
             el.child(jump(
                 services,
-                tool("graph-first-slice").label("定位首个切片"),
+                tool("graph-first-slice").label(tr!(ref_first)),
                 EntityAnchor::SubUnit(first.sub_unit_id),
             ))
         });
@@ -142,7 +150,11 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
             } else {
                 IconName::ChevronLeft
             },
-            if next { "下一切片" } else { "上一切片" },
+            if next {
+                tr!(ref_next_slice)
+            } else {
+                tr!(ref_prev_slice)
+            },
         );
         match target {
             Some(s) => jump(services, btn, EntityAnchor::SubUnit(s.sub_unit_id)),
@@ -150,7 +162,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
         }
     };
     row.child(step(false))
-        .child(format!("切片 {}/{}", index + 1, slices.len()))
+        .child(tr!(ref_page, index + 1, slices.len()))
         .child(step(true))
 }
 
@@ -163,11 +175,11 @@ pub(super) fn header(
     let svc = services.clone();
     let picker = crate::components::segmented(
         "coverage-scope",
-        "引用证据范围",
+        tr!(ref_evidence),
         scope,
         &[
-            ("所选块", ReferenceScope::Block),
-            ("当前帧", ReferenceScope::Picture),
+            (tr!(ref_block), ReferenceScope::Block),
+            (tr!(ref_frame), ReferenceScope::Picture),
             ("GOP", ReferenceScope::Gop),
         ],
         move |scope, w, cx| svc.dispatch(AppCommand::SetReferenceScope(Some(scope)), Some(w), cx),
@@ -188,9 +200,9 @@ pub(super) fn header(
             window,
             false,
             if scope == ReferenceScope::Block {
-                "块参考槽"
+                tr!(ref_block_slot)
             } else {
-                "切片参考槽"
+                tr!(ref_slice_slot)
             },
         ))
         .child(div().text_color(colors::text_muted()).child("→"))
@@ -199,9 +211,9 @@ pub(super) fn header(
             window,
             true,
             if window.users.is_some() {
-                "已证实使用"
+                tr!(ref_confirmed)
             } else {
-                "后续候选"
+                tr!(ref_later)
             },
         ))
         .child(div().flex_1())

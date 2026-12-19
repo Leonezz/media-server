@@ -3,7 +3,7 @@
 use std::{collections::HashMap, rc::Rc};
 
 use analyzer_app::{
-    PresentationLanes, PresentationPoint, SessionState, VideoGroup, VideoHistogram,
+    PresentationLanes, PresentationPoint, SessionState, VideoGroup, VideoHistogram, tr,
 };
 use analyzer_core::{DiagnosticSeverity, FrameId, TrackId};
 use analyzer_runtime::waveforms::Envelope;
@@ -16,12 +16,14 @@ const COLUMNS: usize = 1536;
 const PCM_LIMIT: usize = 768;
 const VIDEO_LIMIT: usize = 768;
 
-pub(super) const GROUPS: [(VideoGroup, &str, &str); 4] = [
-    (VideoGroup::IntraOrKey, "I", "I / 关键帧"),
-    (VideoGroup::Predicted, "P", "P"),
-    (VideoGroup::Bidirectional, "B", "B"),
-    (VideoGroup::Other, "Δ", "其他"),
-];
+pub(super) fn groups() -> [(VideoGroup, &'static str, &'static str); 4] {
+    [
+        (VideoGroup::IntraOrKey, "I", tr!(timeline_key)),
+        (VideoGroup::Predicted, "P", "P"),
+        (VideoGroup::Bidirectional, "B", "B"),
+        (VideoGroup::Other, "Δ", tr!(timeline_other)),
+    ]
+}
 
 pub(super) fn interval_label(us: i64) -> String {
     if us >= 1_000_000 && us % 1_000_000 == 0 {
@@ -119,15 +121,15 @@ impl Plot {
             .saturating_add(step)
             .min(self.key.span.end)
             .saturating_sub(column.at);
-        let parts = GROUPS
+        let parts = groups()
             .iter()
             .filter_map(|&(kind, _, label)| {
                 let n = column.bytes(kind);
                 (n > 0).then(|| format!("{label} {n} B"))
             })
             .collect::<Vec<_>>();
-        Some(format!(
-            "{} 内 {} 帧共 {} B · {}",
+        Some(tr!(
+            timeline_bin,
             interval_label(elapsed),
             column.count,
             column.total(),
@@ -136,23 +138,19 @@ impl Plot {
     }
 
     pub(super) fn description(&self) -> String {
-        let mut label = "呈现时间轴".to_owned();
+        let mut label = tr!(timeline_presentation).to_owned();
         if self.key.video.is_some() {
             if let Some(step) = self.video.interval_us {
-                label.push_str(&format!(
-                    " · 视频按帧型分色，每 {} 累计字节，最高 {} B",
-                    interval_label(step),
-                    self.video.peak
-                ));
+                label.push_str(&tr!(timeline_binned, interval_label(step), self.video.peak));
             } else {
-                label.push_str(" · 视频按呈现时间显示字节数");
+                label.push_str(tr!(timeline_by_time));
             }
         }
         if self.key.audio.is_some() {
             label.push_str(if self.audio_coverage() {
-                " · 音频覆盖区间"
+                tr!(timeline_coverage_desc)
             } else {
-                " · 音频采样峰值"
+                tr!(timeline_peak_desc)
             });
         }
         label
@@ -260,7 +258,11 @@ impl Plot {
                     cx,
                     left + 9.,
                     baseline + 5.,
-                    &format!("V{} {}", track.0, interval.as_deref().unwrap_or("字节")),
+                    &format!(
+                        "V{} {}",
+                        track.0,
+                        interval.as_deref().unwrap_or(tr!(locate_bytes))
+                    ),
                     false,
                 );
             } else {
@@ -269,11 +271,13 @@ impl Plot {
                     cx,
                     left + 10.,
                     baseline + 6.,
-                    &format!("视频 {}", track.0),
+                    &tr!(timeline_video, track.0),
                     false,
                 );
-                let caption =
-                    interval.map_or_else(|| "字节数".into(), |step| format!("{step} 合计"));
+                let caption = interval.map_or_else(
+                    || tr!(timeline_byte_count).into(),
+                    |step| tr!(timeline_total, step),
+                );
                 text(w, cx, left + 10., baseline + 21., &caption, true);
                 if middle - baseline >= 57. && self.video.peak > 0 {
                     let peak = crate::components::bytes(self.video.peak as usize);
@@ -317,7 +321,7 @@ impl Plot {
                 let base = middle - 3.;
                 let mut bottom = base;
                 let mut cumulative = 0;
-                for (kind, badge, _) in GROUPS {
+                for (kind, badge, _) in groups() {
                     let bytes = b.bytes(kind);
                     if bytes == 0 {
                         continue;
@@ -347,7 +351,7 @@ impl Plot {
             rect(w, left, start, width + LEGEND, 1., colors::border());
             if bottom - start < 38. {
                 let label = if self.audio_coverage() {
-                    "覆盖"
+                    tr!(timeline_coverage)
                 } else {
                     "PCM"
                 };
@@ -365,7 +369,7 @@ impl Plot {
                     cx,
                     left + 10.,
                     start + 5.,
-                    &format!("音频 {}", track.0),
+                    &tr!(timeline_audio, track.0),
                     false,
                 );
                 text(
@@ -374,9 +378,9 @@ impl Plot {
                     left + 10.,
                     start + 20.,
                     if self.audio_coverage() {
-                        "覆盖"
+                        tr!(timeline_coverage)
                     } else {
-                        "PCM 峰值"
+                        tr!(timeline_peak)
                     },
                     true,
                 );

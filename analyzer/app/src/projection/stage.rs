@@ -1,3 +1,4 @@
+use crate::tr;
 use analyzer_core::model::{
     AvcLuma, AvcSample, BlockDetails, HevcFilters, HevcSao, Prediction, VideoBlock,
 };
@@ -47,13 +48,13 @@ pub enum SignalingDirection {
 }
 
 impl SignalingDirection {
-    pub const fn badge(self) -> &'static str {
+    pub fn badge(self) -> &'static str {
         match self {
-            Self::ClientToServer => "客户端 → 服务端",
-            Self::ServerToClient => "服务端 → 客户端",
-            Self::LocalMeta => "容器元数据",
-            Self::LocalFile => "本地文件",
-            Self::NetworkPacket => "网络控制",
+            Self::ClientToServer => tr!(stage_outbound),
+            Self::ServerToClient => tr!(stage_inbound),
+            Self::LocalMeta => tr!(stage_container_metadata),
+            Self::LocalFile => tr!(stage_local_file),
+            Self::NetworkPacket => tr!(stage_network_control),
         }
     }
 }
@@ -115,14 +116,14 @@ pub enum StageDataKind {
 fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
     match record.kind {
         HttpPartKind::Request | HttpPartKind::Response => Some((
-            "HTTP 原文",
+            tr!(stage_http_raw),
             std::str::from_utf8(&record.bytes).ok()?.to_owned(),
         )),
         HttpPartKind::Chunk => {
             // The rest can be binary media. Keep the size line and any extensions verbatim.
             let (line, _) = record.bytes.split_at_checked(record.data_range.start)?;
             let line = std::str::from_utf8(line).ok()?.strip_suffix("\r\n")?;
-            Some(("分块大小（十六进制）与扩展", line.to_owned()))
+            Some((tr!(stage_chunk_header), line.to_owned()))
         }
         HttpPartKind::Body => None,
     }
@@ -131,28 +132,25 @@ fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
 fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKind {
     let Some(event) = session.transport_event(id) else {
         return StageDataKind::Empty {
-            hint: "找不到这条传输记录",
+            hint: tr!(stage_missing_transport),
         };
     };
     let direction = match event.direction.as_str() {
-        "Tx" | "TX" => "客户端 → 服务端",
-        "Rx" | "RX" => "服务端 → 客户端",
-        _ => "连接",
+        "Tx" | "TX" => tr!(stage_outbound),
+        "Rx" | "RX" => tr!(stage_inbound),
+        _ => tr!(stage_connection),
     };
     let http = event.http.as_ref();
     let size = event.wire_len();
     let mut rows = vec![
         SummaryRow {
-            key: "到达时间".into(),
+            key: tr!(stage_arrival).into(),
             value: super::event_time(session, event.timestamp_us)
-                .unwrap_or_else(|| "未采集".into()),
+                .unwrap_or_else(|| tr!(stage_not_captured).into()),
         },
         SummaryRow {
-            key: "记录大小".into(),
-            value: size.map_or_else(
-                || crate::messages::TEXT.metadata_only.into(),
-                |len| format!("{len} B"),
-            ),
+            key: tr!(stage_record_size).into(),
+            value: size.map_or_else(|| tr!(metadata_only).into(), |len| format!("{len} B")),
         },
     ];
     if let Some(record) = http
@@ -160,11 +158,11 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
     {
         let payload = record.data_range.len();
         rows.push(SummaryRow {
-            key: "分块数据".into(),
+            key: tr!(stage_chunk_data).into(),
             value: format!("{payload} B"),
         });
         rows.push(SummaryRow {
-            key: "分块开销".into(),
+            key: tr!(stage_chunk_overhead).into(),
             value: format!("{} B", record.bytes.len().saturating_sub(payload)),
         });
     }
@@ -174,7 +172,7 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
         protocol: event.protocol.clone(),
         headline: event.summary.clone(),
         sections: vec![SummarySection {
-            title: "传输层".into(),
+            title: tr!(stage_transport).into(),
             rows,
         }],
         preview: http.and_then(http_preview),
@@ -186,10 +184,10 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
     match anchor {
         EntityAnchor::ContainerHeader => project_container_header_stage(session),
         EntityAnchor::TrackTime { .. } => StageDataKind::Empty {
-            hint: "当前轨道在此时间没有记录。",
+            hint: tr!(stage_track_gap),
         },
         EntityAnchor::SourceBytes(_) => StageDataKind::Empty {
-            hint: "可在码流中检查容器结构和源字节。",
+            hint: tr!(stage_inspect_source),
         },
         EntityAnchor::TrackConfig(tid) => project_track_config_stage(session, tid),
         EntityAnchor::Frame(fid) => project_frame_stage(session, fid),
@@ -202,27 +200,27 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 return StageDataKind::Metadata {
                     kind: MetadataKind::Packet,
                     protocol: pkt.protocol.clone(),
-                    headline: format!("包 #{} · {}", pkt.index, pkt.summary),
+                    headline: tr!(stage_packet, pkt.index, pkt.summary),
                     sections: vec![SummarySection {
-                        title: "包信息".to_owned(),
+                        title: tr!(stage_packet_info).to_owned(),
                         rows: vec![
                             SummaryRow {
-                                key: "到达时间".to_owned(),
+                                key: tr!(stage_arrival).to_owned(),
                                 value: if session.has_packet_arrivals {
                                     super::format_micros(pkt.arrival_us)
                                 } else {
-                                    "未采集".into()
+                                    tr!(stage_not_captured).into()
                                 },
                             },
                             SummaryRow {
-                                key: "序列号".to_owned(),
+                                key: tr!(stage_sequence).to_owned(),
                                 value: pkt
                                     .seq
                                     .map(|s| s.to_string())
                                     .unwrap_or_else(|| "—".to_owned()),
                             },
                             SummaryRow {
-                                key: "字节范围".to_owned(),
+                                key: tr!(stage_byte_range).to_owned(),
                                 value: format!(
                                     "0x{:06x}..0x{:06x} ({} B)",
                                     pkt.byte_range.start,
@@ -235,14 +233,14 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 };
             }
             StageDataKind::Empty {
-                hint: "当前来源没有这个包",
+                hint: tr!(stage_missing_packet),
             }
         }
         EntityAnchor::Transport(id) => project_transport(session, id),
         EntityAnchor::Signaling(sig_id) => {
             let Some(sig) = session.signaling_event(sig_id) else {
                 return StageDataKind::Empty {
-                    hint: "找不到这条信令",
+                    hint: tr!(stage_missing_signal),
                 };
             };
             let dir = match sig.direction.as_str() {
@@ -258,19 +256,19 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
             };
             let (source, preview) = if let Some(text) = sig.redacted_transcript() {
                 (
-                    format!("{} B · 脱敏文本", text.len()),
-                    Some(("脱敏文本 · 仅有局部偏移", text.to_owned())),
+                    tr!(stage_redacted, text.len()),
+                    Some((tr!(stage_redacted_offset), text.to_owned())),
                 )
             } else if sig.byte_range.is_empty() {
-                (crate::messages::TEXT.metadata_only.to_owned(), None)
+                (tr!(metadata_only).to_owned(), None)
             } else {
                 let label = match dir {
-                    SignalingDirection::LocalMeta => "已解析的元数据",
-                    SignalingDirection::LocalFile => "清单原文",
-                    _ => "报文原文",
+                    SignalingDirection::LocalMeta => tr!(stage_parsed_metadata),
+                    SignalingDirection::LocalFile => tr!(stage_manifest),
+                    _ => tr!(stage_message),
                 };
                 (
-                    format!("{} B · 源字节", sig.byte_range.len()),
+                    tr!(stage_source_bytes, sig.byte_range.len()),
                     session
                         .signaling_text(sig_id)
                         .map(|t| (label, t.to_owned())),
@@ -281,30 +279,30 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 protocol: sig.protocol.clone(),
                 headline: sig.summary.clone(),
                 sections: vec![SummarySection {
-                    title: "协议信令".to_owned(),
+                    title: tr!(stage_signaling).to_owned(),
                     rows: vec![
                         SummaryRow {
-                            key: "协议".to_owned(),
+                            key: tr!(stage_protocol).to_owned(),
                             value: sig.protocol.clone(),
                         },
                         if dir == SignalingDirection::LocalFile {
                             SummaryRow {
-                                key: "来源".to_owned(),
+                                key: tr!(stage_source).to_owned(),
                                 value: dir.badge().to_owned(),
                             }
                         } else {
                             SummaryRow {
-                                key: "方向".to_owned(),
+                                key: tr!(stage_direction).to_owned(),
                                 value: sig.direction.clone(),
                             }
                         },
                         SummaryRow {
-                            key: "时间戳".to_owned(),
+                            key: tr!(stage_timestamp).to_owned(),
                             value: super::event_time(session, sig.timestamp_us)
-                                .unwrap_or_else(|| "未采集".into()),
+                                .unwrap_or_else(|| tr!(stage_not_captured).into()),
                         },
                         SummaryRow {
-                            key: "字节来源".to_owned(),
+                            key: tr!(stage_byte_source).to_owned(),
                             value: source,
                         },
                     ],
@@ -315,7 +313,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
         EntityAnchor::Issue(diag_id) => {
             let Some(issue) = session.diagnostics.get(diag_id.0 as usize) else {
                 return StageDataKind::Empty {
-                    hint: "找不到该问题",
+                    hint: tr!(stage_missing_issue),
                 };
             };
             if let Some(fid) = issue.frame_id {
@@ -324,7 +322,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 project_stage_data(session, EntityAnchor::Packet(pkt_id))
             } else {
                 StageDataKind::Empty {
-                    hint: "请选择有关联记录或包的问题",
+                    hint: tr!(stage_select_issue),
                 }
             }
         }
@@ -336,13 +334,13 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         .container_header_range
         .as_ref()
         .map(|r| format!("0x{:06x}..0x{:06x} ({} B)", r.start, r.end, r.len()))
-        .unwrap_or_else(|| "无".to_owned());
+        .unwrap_or_else(|| tr!(stage_none).to_owned());
 
     let track_rows: Vec<SummaryRow> = session
         .tracks
         .iter()
         .map(|t| SummaryRow {
-            key: format!("轨道 #{}", t.id.0),
+            key: tr!(stage_track_number, t.id.0),
             value: format!(
                 "{} · {}{}",
                 t.label,
@@ -357,9 +355,9 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         .collect();
 
     StageDataKind::Config {
-        title: format!("{} 容器头", session.format.short_label()),
-        subtitle: format!(
-            "{} · {} B · {} 条记录 · {} ms",
+        title: tr!(stage_container_header, session.format.short_label()),
+        subtitle: tr!(
+            stage_summary,
             session.name,
             session.summary.total_bytes,
             session.summary.frame_count,
@@ -367,31 +365,32 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         ),
         sections: vec![
             SummarySection {
-                title: "封装与码流".to_owned(),
+                title: tr!(stage_container).to_owned(),
                 rows: vec![
                     SummaryRow {
-                        key: "格式".to_owned(),
+                        key: tr!(stage_format).to_owned(),
                         value: session.format.short_label().to_owned(),
                     },
                     SummaryRow {
-                        key: "头部字节".to_owned(),
+                        key: tr!(stage_header_bytes).to_owned(),
                         value: range_str,
                     },
                     SummaryRow {
-                        key: "包数".to_owned(),
+                        key: tr!(stage_packet_count).to_owned(),
                         value: session.summary.packet_count.to_string(),
                     },
                     SummaryRow {
-                        key: "问题".to_owned(),
-                        value: format!(
-                            "{} 个错误、{} 个警告",
-                            session.summary.error_count, session.summary.warning_count
+                        key: tr!(stage_issues).to_owned(),
+                        value: tr!(
+                            stage_counts,
+                            session.summary.error_count,
+                            session.summary.warning_count
                         ),
                     },
                 ],
             },
             SummarySection {
-                title: "媒体轨道".to_owned(),
+                title: tr!(stage_media_tracks).to_owned(),
                 rows: track_rows,
             },
         ],
@@ -402,7 +401,7 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
 fn audio_format(rate: u32, channels: Option<u16>) -> String {
     channels.map_or_else(
         || format!("{rate} Hz"),
-        |count| format!("{rate} Hz · {count} 声道"),
+        |count| tr!(stage_audio_config, rate, count),
     )
 }
 
@@ -412,40 +411,40 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
     }
     let Some(track) = session.track(track_id) else {
         return StageDataKind::Empty {
-            hint: "找不到该轨道",
+            hint: tr!(stage_missing_track),
         };
     };
     let mut rows = vec![
         SummaryRow {
-            key: "轨道".to_owned(),
+            key: tr!(stage_track).to_owned(),
             value: track.label.clone(),
         },
         SummaryRow {
-            key: "编码".to_owned(),
+            key: tr!(stage_codec).to_owned(),
             value: track.codec.short_name().to_owned(),
         },
         SummaryRow {
-            key: "时间基准".to_owned(),
+            key: tr!(stage_time_base).to_owned(),
             value: format!("{} Hz", track.timescale),
         },
     ];
     if let (Some(w), Some(h)) = (track.width, track.height) {
         rows.push(SummaryRow {
-            key: "分辨率".to_owned(),
+            key: tr!(stage_resolution).to_owned(),
             value: format!("{w} × {h}"),
         });
     }
     if let Some(sr) = track.sample_rate {
         rows.push(SummaryRow {
-            key: "音频参数".to_owned(),
+            key: tr!(stage_audio_parameters).to_owned(),
             value: audio_format(sr, track.channels),
         });
     }
     StageDataKind::Config {
-        title: format!("轨道配置 · {}", track.label),
+        title: tr!(stage_track_config, track.label),
         subtitle: track.codec.short_name().to_owned(),
         sections: vec![SummarySection {
-            title: "轨道参数".to_owned(),
+            title: tr!(stage_track_parameters).to_owned(),
             rows,
         }],
         sub_units: Vec::new(),
@@ -552,8 +551,9 @@ impl<'a> ReferenceGraph<'a> {
         let (Some(index), Some(slice)) = (self.slice_index, self.slice()) else {
             return self.picture.to_string();
         };
-        format!(
-            "{} · Slice {}/{} · {slice}",
+        tr!(
+            block_slice,
+            slice,
             self.picture,
             index + 1,
             self.picture.slices.len()
@@ -596,7 +596,7 @@ pub fn project_video_references(
     stack: &LineageStack,
 ) -> Option<String> {
     if let Some(reason) = session.reference_error(frame_id) {
-        return Some(format!("References unavailable · {reason}"));
+        return Some(tr!(block_no_refs, reason));
     }
     Some(project_reference_graph(session, frame_id, stack)?.summary())
 }
@@ -633,10 +633,7 @@ pub fn project_video_block(
                 f32::from(mv.dx) / 4.,
                 f32::from(mv.dy) / 4.
             ),
-            tooltip: format!(
-                "Open actual L{list} reference · MV ({}, {}) in quarter pixels",
-                mv.dx, mv.dy
-            ),
+            tooltip: tr!(block_open, list, mv.dx, mv.dy),
         })
     });
     Some(VideoBlockProbe {
@@ -649,57 +646,62 @@ pub fn project_video_block(
 
 pub(super) fn avc_direction(mode: u8) -> Option<&'static str> {
     [
-        "Vertical",
-        "Horizontal",
+        tr!(dep_v),
+        tr!(dep_h),
         "DC",
-        "Diagonal down-left",
-        "Diagonal down-right",
-        "Vertical right",
-        "Horizontal down",
-        "Vertical left",
-        "Horizontal up",
+        tr!(block_down_left),
+        tr!(block_down_right),
+        tr!(block_vertical_right),
+        tr!(block_horizontal_down),
+        tr!(block_vertical_left),
+        tr!(block_horizontal_up),
     ]
     .get(usize::from(mode))
     .copied()
 }
 
 fn describe_avc_sample(sample: AvcSample, label: &mut String, tooltip: &mut String) {
-    let coded = |flag| if flag { "coded" } else { "uncoded" };
+    let coded = |flag| {
+        if flag {
+            tr!(block_coded)
+        } else {
+            tr!(block_uncoded)
+        }
+    };
     match sample.luma {
-        Some(AvcLuma::Uncoded) => label.push_str(" · No Y coeffs"),
+        Some(AvcLuma::Uncoded) => label.push_str(tr!(block_no_y)),
         Some(AvcLuma::FourByFour { nonzero }) => {
-            label.push_str(&format!(" · Y nonzero {nonzero}"));
-            tooltip.push_str(&format!("\nY 4×4 · {nonzero} nonzero coefficients"));
+            label.push_str(&tr!(block_nonzero, nonzero));
+            tooltip.push_str(&tr!(block_luma_count, nonzero));
         }
         Some(AvcLuma::EightByEight { coded: present }) => {
             label.push_str(if present {
-                " · Y coeffs"
+                tr!(block_y_coeffs)
             } else {
-                " · No Y coeffs"
+                tr!(block_no_y)
             });
-            tooltip.push_str(&format!("\nY 8×8 · {} · Count unavailable", coded(present)));
+            tooltip.push_str(&tr!(block_missing_count, coded(present)));
         }
         Some(AvcLuma::Intra16x16 {
             ac_nonzero,
             dc_coded,
         }) => {
             label.push_str(&format!(" · Y AC {ac_nonzero} · MB DC {}", coded(dc_coded)));
-            tooltip.push_str(&format!(
-                "\nIntra 16×16 · Y DC group {}\nY 4×4 · {ac_nonzero} nonzero AC coefficients",
-                coded(dc_coded)
-            ));
+            tooltip.push_str(&tr!(block_ac, ac_nonzero, coded(dc_coded)));
         }
-        None => tooltip.push_str("\nY coefficient count unavailable"),
+        None => tooltip.push_str(tr!(block_unknown_y)),
     }
     if let Some(mode) = sample.chroma_intra_mode
-        && let Some(name) = ["DC", "Horizontal", "Vertical", "Plane"].get(usize::from(mode))
+        && let Some(name) = ["DC", tr!(dep_h), tr!(dep_v), tr!(mv_plane)].get(usize::from(mode))
     {
-        tooltip.push_str(&format!("\nChroma prediction · {name} ({mode})"));
+        tooltip.push_str(&tr!(block_chroma_prediction, name, mode));
     }
     for (i, plane) in ["Cb", "Cr"].iter().enumerate() {
-        tooltip.push_str(&format!(
-            "\n{plane} · QP {} · 4×4 nonzero AC {}",
-            sample.chroma_qp[i], sample.chroma_ac[i],
+        tooltip.push_str(&tr!(
+            block_chroma_ac,
+            plane,
+            sample.chroma_qp[i],
+            sample.chroma_ac[i],
         ));
         if let Some(dc) = sample.chroma_dc {
             tooltip.push_str(&format!(" · MB DC {}", coded(dc[i])));
@@ -709,28 +711,31 @@ fn describe_avc_sample(sample: AvcSample, label: &mut String, tooltip: &mut Stri
 
 fn describe_hevc_filters(filters: HevcFilters, label: &mut String, tooltip: &mut String) {
     if filters.bypass {
-        label.push_str(" · Filters bypassed");
-        tooltip.push_str("\nThis sample bypasses the CTU filters.");
+        label.push_str(tr!(block_bypass));
+        tooltip.push_str(tr!(block_bypass_hint));
     }
     if let Some(d) = filters.deblock {
         if !filters.bypass {
-            label.push_str(&format!(" · bS left {} top {}", d.left_bs, d.top_bs));
+            label.push_str(&tr!(block_strength, d.left_bs, d.top_bs));
         }
-        tooltip.push_str(&format!(
-            "\nDeblocking strength · Left {} · Top {}\nβ offset ÷ 2 {:+} · tC offset ÷ 2 {:+}",
-            d.left_bs, d.top_bs, d.beta_offset_div2, d.tc_offset_div2
+        tooltip.push_str(&tr!(
+            block_offsets,
+            d.left_bs,
+            d.top_bs,
+            d.beta_offset_div2,
+            d.tc_offset_div2
         ));
     } else {
-        tooltip.push_str("\nDeblocking off");
+        tooltip.push_str(tr!(block_deblock_off));
     }
     if filters.sao == [HevcSao::Off; 3] {
-        tooltip.push_str("\nCTU SAO off");
+        tooltip.push_str(tr!(block_sao_off));
         return;
     }
     if !filters.bypass {
         label.push_str(" · SAO");
     }
-    tooltip.push_str("\nCTU sample adaptive offsets");
+    tooltip.push_str(tr!(block_sao));
     for (plane, sao) in ["Y", "Cb", "Cr"].into_iter().zip(filters.sao) {
         tooltip.push_str(&format!("\n{plane} · "));
         tooltip.push_str(&describe_sao(sao));
@@ -739,32 +744,36 @@ fn describe_hevc_filters(filters: HevcFilters, label: &mut String, tooltip: &mut
 
 pub(super) fn describe_sao(sao: HevcSao) -> String {
     match sao {
-        HevcSao::Off => "Off".into(),
-        HevcSao::Band { start, offsets } => format!("Start band {start} · {offsets:?}"),
+        HevcSao::Off => tr!(control_off).into(),
+        HevcSao::Band { start, offsets } => tr!(block_start_band, start, offsets),
         HevcSao::Edge { class, offsets } => {
             let direction = match class {
-                0 => "horizontal",
-                1 => "vertical",
-                2 => "top-left to bottom-right",
-                3 => "top-right to bottom-left",
-                _ => "unknown",
+                0 => tr!(block_horizontal),
+                1 => tr!(block_vertical),
+                2 => tr!(block_tl_br),
+                3 => tr!(block_tr_bl),
+                _ => tr!(block_unknown),
             };
-            format!("Edge class {class} ({direction}) · {offsets:?}")
+            tr!(block_edge, class, direction, offsets)
         }
     }
 }
 
 fn describe(block: VideoBlock) -> (String, String) {
-    let origin = format!(
-        "Origin ({}, {}) · Slice QP {}\n4×4 sample at ({}, {})",
-        block.unit.x, block.unit.y, block.slice_qp_y, block.cell.x, block.cell.y
+    let origin = tr!(
+        block_origin,
+        block.unit.x,
+        block.unit.y,
+        block.slice_qp_y,
+        block.cell.x,
+        block.cell.y
     );
     let size = block.unit_size;
     let mode = match block.mode {
-        Prediction::Intra => "Intra",
-        Prediction::Inter => "Inter",
-        Prediction::Skip => "Skip",
-        Prediction::Direct => "Direct",
+        Prediction::Intra => tr!(mv_intra),
+        Prediction::Inter => tr!(mv_inter),
+        Prediction::Skip => tr!(block_skip),
+        Prediction::Direct => tr!(block_direct),
         Prediction::Pcm => "PCM",
     };
     match block.details {
@@ -782,19 +791,16 @@ fn describe(block: VideoBlock) -> (String, String) {
                     && let Some(name) = avc_direction(mode)
                 {
                     label.push_str(&format!(" {name}"));
-                    tooltip.push_str(&format!("\nY prediction · {name} ({mode})"));
+                    tooltip.push_str(&tr!(block_prediction, name, mode));
                 }
                 label.push_str(&format!(" · QP {}", block.qp_y));
                 if let Some(pattern) = cbp {
                     label.push_str(&format!(" · CBP {pattern:#04x}"));
                     let luma = pattern & 15;
-                    tooltip.push_str(&format!(
-                        "\nCoded block pattern · Luma {luma:04b} · Chroma {}",
-                        pattern >> 4
-                    ));
+                    tooltip.push_str(&tr!(block_pattern, luma, pattern >> 4));
                     if let Some(large) = transform_8x8 {
                         label.push_str(if large { " · Y 8×8" } else { " · Y 4×4" });
-                        tooltip.push_str("\nY indicates the luma transform size.");
+                        tooltip.push_str(tr!(block_y_hint));
                     }
                 }
                 if let Some(sample) = sample {
@@ -811,26 +817,26 @@ fn describe(block: VideoBlock) -> (String, String) {
         } => {
             let mut label = format!("CTU #{} · CU {size}×{size} · {mode}", block.address);
             match intra_mode {
-                Some(0) => label.push_str(" Planar"),
+                Some(0) => label.push_str(tr!(block_planar)),
                 Some(1) => label.push_str(" DC"),
-                Some(n @ 2..=34) => label.push_str(&format!(" Angular {n}")),
+                Some(n @ 2..=34) => label.push_str(&tr!(block_angular, n)),
                 _ => {}
             }
             let grid_size = block.grid_size;
-            let mut tooltip = format!("Tile {tile_id} · CTU {grid_size}×{grid_size} · {origin}");
+            let mut tooltip = tr!(block_tile, tile_id, grid_size, origin);
             if block.mode != Prediction::Pcm {
                 label.push_str(&format!(" · QP {}", block.qp_y));
             }
             if let Some(coded) = luma_cbf {
                 label.push_str(if coded {
-                    " · Y coeffs"
+                    tr!(block_y_coeffs)
                 } else {
-                    " · No Y coeffs"
+                    tr!(block_no_y)
                 });
                 tooltip.push_str(if coded {
-                    "\nThe luma transform block at this sample has coded coefficients."
+                    tr!(block_present)
                 } else {
-                    "\nThe luma transform block at this sample has no coded coefficients."
+                    tr!(block_absent)
                 });
             }
             describe_hevc_filters(filters, &mut label, &mut tooltip);
@@ -841,7 +847,7 @@ fn describe(block: VideoBlock) -> (String, String) {
 
 fn frame_clocks(session: &AnalysisSession, frame: FrameId) -> String {
     let Some(time) = session.frame_time(frame) else {
-        return "无媒体时间戳".into();
+        return tr!(stage_no_timestamp).into();
     };
     let pts = super::format_micros(time.micros());
     if let Some(dts) = session.decode_time_us(frame) {
@@ -854,7 +860,7 @@ fn frame_clocks(session: &AnalysisSession, frame: FrameId) -> String {
 fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDataKind {
     let Some(frame) = session.frame(frame_id) else {
         return StageDataKind::Empty {
-            hint: "请从时间轴或列表选择一帧",
+            hint: tr!(stage_select_frame),
         };
     };
     let track = session.track(frame.track_id);
@@ -898,23 +904,23 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
         FrameKind::Config => {
             let mut rows = vec![
                 SummaryRow {
-                    key: "编码".to_owned(),
+                    key: tr!(stage_codec).to_owned(),
                     value: frame.codec.short_name().to_owned(),
                 },
                 SummaryRow {
-                    key: "轨道".to_owned(),
+                    key: tr!(stage_track).to_owned(),
                     value: track
                         .map(|t| t.label.clone())
                         .unwrap_or_else(|| format!("#{}", frame.track_id.0)),
                 },
                 SummaryRow {
-                    key: "媒体时间".to_owned(),
+                    key: tr!(stage_media_time).to_owned(),
                     value: frame_clocks(session, frame_id),
                 },
                 SummaryRow {
-                    key: "大小".to_owned(),
-                    value: format!(
-                        "{} B（载荷 {} B）",
+                    key: tr!(stage_size).to_owned(),
+                    value: tr!(
+                        stage_payload,
                         session.frame_byte_len(frame.id),
                         frame.payload_range.len()
                     ),
@@ -923,13 +929,13 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             if let Some(t) = track {
                 if let (Some(w), Some(h)) = (t.width, t.height) {
                     rows.push(SummaryRow {
-                        key: "分辨率".to_owned(),
+                        key: tr!(stage_resolution).to_owned(),
                         value: format!("{w} × {h}"),
                     });
                 }
                 if let Some(sr) = t.sample_rate {
                     rows.push(SummaryRow {
-                        key: "音频格式".to_owned(),
+                        key: tr!(stage_audio_format).to_owned(),
                         value: audio_format(sr, t.channels),
                     });
                 }
@@ -942,10 +948,10 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 .collect();
 
             StageDataKind::Config {
-                title: format!("解码配置 #{} · {}", frame.index, frame.codec.short_name()),
+                title: tr!(stage_decoder_config, frame.index, frame.codec.short_name()),
                 subtitle: frame.summary.clone(),
                 sections: vec![SummarySection {
-                    title: "配置记录".to_owned(),
+                    title: tr!(stage_config_record).to_owned(),
                     rows,
                 }],
                 sub_units,
@@ -958,24 +964,24 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             let headline = frame.summary.clone();
             let sections = vec![SummarySection {
                 title: if codec_meta {
-                    "非 VCL 单元"
+                    tr!(stage_non_vcl)
                 } else if script {
-                    "脚本元数据"
+                    tr!(stage_script)
                 } else {
-                    "控制帧"
+                    tr!(stage_control)
                 }
                 .into(),
                 rows: vec![
                     SummaryRow {
-                        key: "记录编号".to_owned(),
+                        key: tr!(stage_record_number).to_owned(),
                         value: format!("#{}", frame.index),
                     },
                     SummaryRow {
-                        key: "时间戳".to_owned(),
+                        key: tr!(stage_timestamp).to_owned(),
                         value: frame_clocks(session, frame_id),
                     },
                     SummaryRow {
-                        key: "字节范围".to_owned(),
+                        key: tr!(stage_byte_range).to_owned(),
                         value: format!(
                             "0x{:06x}..0x{:06x} ({} B)",
                             frame.byte_range.start,
@@ -1012,7 +1018,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
 fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageDataKind {
     let Some(sub) = session.sub_unit(su_id) else {
         return StageDataKind::Empty {
-            hint: "找不到该编码单元",
+            hint: tr!(stage_missing_unit),
         };
     };
     match sub.inspect_target {
@@ -1028,21 +1034,21 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
         | InspectTarget::IvfHeader
         | InspectTarget::AacAudioSpecificConfig => StageDataKind::Config {
             title: sub.label.clone(),
-            subtitle: format!(
-                "编码配置单元 · {} B (0x{:06x}..0x{:06x})",
+            subtitle: tr!(
+                stage_config_unit,
                 sub.byte_range.len(),
                 sub.byte_range.start,
                 sub.byte_range.end
             ),
             sections: vec![SummarySection {
-                title: "单元位置".to_owned(),
+                title: tr!(stage_unit_location).to_owned(),
                 rows: vec![
                     SummaryRow {
-                        key: "所属记录".to_owned(),
+                        key: tr!(stage_owner_record).to_owned(),
                         value: format!("#{}", sub.frame_id.0),
                     },
                     SummaryRow {
-                        key: "大小".to_owned(),
+                        key: tr!(stage_size).to_owned(),
                         value: format!("{} B", sub.byte_range.len()),
                     },
                 ],
@@ -1060,13 +1066,13 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
                 protocol: analyzer_core::model::sub_unit_badge(&sub.kind).to_owned(),
                 headline: sub.label.clone(),
                 sections: vec![SummarySection {
-                    title: "信令载荷".to_owned(),
+                    title: tr!(stage_signal_payload).to_owned(),
                     rows: vec![SummaryRow {
-                        key: "大小".to_owned(),
+                        key: tr!(stage_size).to_owned(),
                         value: format!("{} B", sub.byte_range.len()),
                     }],
                 }],
-                preview: preview.map(|text| ("报文原文", text)),
+                preview: preview.map(|text| (tr!(stage_message), text)),
             }
         }
         _ => project_frame_stage(session, sub.frame_id),
@@ -1239,8 +1245,8 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(mb(Some(0x23), Some(true)));
-        assert_eq!(label, "MB #1 · 16×16 · Intra · QP 21 · CBP 0x23 · Y 8×8");
-        assert!(tooltip.contains("Luma 0011 · Chroma 2"));
+        assert_eq!(label, "MB #1 · 16×16 · 帧内 · QP 21 · CBP 0x23 · Y 8×8");
+        assert!(tooltip.contains("亮度 0011 · 色度 2"));
         assert!(describe(mb(Some(1), Some(false))).0.ends_with("Y 4×4"));
         assert!(describe(mb(Some(0x20), Some(true))).0.ends_with("Y 8×8"));
         assert!(!describe(mb(Some(1), None)).0.contains(" · Y "));
@@ -1271,17 +1277,17 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(probe(Some(2), Some(AvcLuma::FourByFour { nonzero: 3 })));
-        assert!(label.contains("Intra DC"));
-        assert!(label.contains("Y nonzero 3"));
-        assert!(tooltip.contains("4×4 sample at (8, 16)"));
-        assert!(tooltip.contains("Chroma prediction · Vertical (2)"));
-        assert!(tooltip.contains("Cb · QP 19 · 4×4 nonzero AC 2 · MB DC uncoded"));
-        assert!(tooltip.contains("Cr · QP 20 · 4×4 nonzero AC 0 · MB DC coded"));
+        assert!(label.contains("帧内 DC"));
+        assert!(label.contains("Y 非零 3"));
+        assert!(tooltip.contains("4×4 采样位置 (8, 16)"));
+        assert!(tooltip.contains("色度预测 · 垂直 (2)"));
+        assert!(tooltip.contains("Cb · QP 19 · 4×4 非零 AC 2 · MB DC 未编码"));
+        assert!(tooltip.contains("Cr · QP 20 · 4×4 非零 AC 0 · MB DC 已编码"));
         let (label, tooltip) =
             describe(probe(Some(8), Some(AvcLuma::EightByEight { coded: true })));
-        assert!(label.contains("Intra Horizontal up"));
-        assert!(label.ends_with("Y 8×8 · Y coeffs"));
-        assert!(tooltip.contains("Y 8×8 · coded · Count unavailable"));
+        assert!(label.contains("帧内 水平偏上"));
+        assert!(label.ends_with("Y 8×8 · 有 Y 系数"));
+        assert!(tooltip.contains("Y 8×8 · 已编码 · 数量未知"));
         let (label, _) = describe(probe(
             None,
             Some(AvcLuma::Intra16x16 {
@@ -1289,12 +1295,12 @@ mod block_tests {
                 dc_coded: true,
             }),
         ));
-        assert!(label.contains("Y AC 0 · MB DC coded"));
-        assert!(!label.contains("Intra DC"));
+        assert!(label.contains("Y AC 0 · MB DC 已编码"));
+        assert!(!label.contains("帧内 DC"));
         let (label, tooltip) = describe(probe(None, None));
-        assert!(!label.contains("coeffs"));
+        assert!(!label.contains("系数"));
         assert!(!tooltip.contains("MB DC"));
-        assert!(!tooltip.contains("prediction"));
+        assert!(!tooltip.contains("预测"));
     }
 
     #[test]
@@ -1327,17 +1333,17 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(probe(false));
-        assert!(label.ends_with("bS left 1 top 2 · SAO"));
-        assert!(tooltip.contains("Left 1 · Top 2"));
-        assert!(tooltip.contains("β offset ÷ 2 -2 · tC offset ÷ 2 +1"));
-        assert!(tooltip.contains("Y · Start band 12 · [2, 0, -1, 1]"));
-        assert!(tooltip.contains("Cb · Edge class 3 (top-right to bottom-left) · [3, 0, -2, -4]"));
-        assert!(tooltip.ends_with("Cr · Off"));
+        assert!(label.ends_with("bS 左 1 上 2 · SAO"));
+        assert!(tooltip.contains("左 1 · 上 2"));
+        assert!(tooltip.contains("β 偏移 ÷ 2 -2 · tC 偏移 ÷ 2 +1"));
+        assert!(tooltip.contains("Y · 起始带 12 · [2, 0, -1, 1]"));
+        assert!(tooltip.contains("Cb · 边缘分类 3（右上至左下） · [3, 0, -2, -4]"));
+        assert!(tooltip.ends_with("Cr · 关闭"));
         let (label, tooltip) = describe(probe(true));
-        assert!(label.ends_with("Filters bypassed"));
+        assert!(label.ends_with("跳过滤波"));
         assert!(!label.contains("SAO"));
-        assert!(tooltip.contains("bypasses the CTU filters"));
-        assert!(tooltip.contains("Y · Start band 12"));
+        assert!(tooltip.contains("跳过 CTU 滤波"));
+        assert!(tooltip.contains("Y · 起始带 12"));
     }
 
     #[test]
@@ -1351,16 +1357,16 @@ mod block_tests {
             })
         };
         let (label, tooltip) = describe(cu(Some(0), Some(false)));
-        assert!(label.contains("Intra Planar · QP 21 · No Y coeffs"));
-        assert!(tooltip.contains("4×4 sample at (8, 16)"));
-        assert!(tooltip.contains("Deblocking off\nCTU SAO off"));
+        assert!(label.contains("帧内 平面 · QP 21 · 无 Y 系数"));
+        assert!(tooltip.contains("4×4 采样位置 (8, 16)"));
+        assert!(tooltip.contains("已关闭去块滤波\nCTU 已关闭 SAO"));
         assert!(
             describe(cu(Some(1), Some(true)))
                 .0
-                .contains("Intra DC · QP 21 · Y coeffs")
+                .contains("帧内 DC · QP 21 · 有 Y 系数")
         );
-        assert!(describe(cu(Some(34), None)).0.contains("Angular 34"));
-        assert!(describe(cu(None, None)).0.ends_with("Intra · QP 21"));
+        assert!(describe(cu(Some(34), None)).0.contains("角度 34"));
+        assert!(describe(cu(None, None)).0.ends_with("帧内 · QP 21"));
     }
 
     #[test]

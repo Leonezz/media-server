@@ -2,7 +2,7 @@
 //! timeline. The two rows share a viewport and one column per order position.
 
 use analyzer_app::{
-    AppCommand, PresentationBasis, SessionId, StageDataKind, project_reference_order,
+    AppCommand, PresentationBasis, SessionId, StageDataKind, project_reference_order, tr,
 };
 use analyzer_core::{AnalysisSession, ClockDomain, EntityAnchor, FrameId};
 use analyzer_runtime::reference_scan::{ReferenceScan, ScanFrame};
@@ -43,9 +43,9 @@ impl ReferenceLane {
         let decoded: Vec<_> = frames.iter().map(|f| f.id).collect();
         let order = project_reference_order(&tab.session, &decoded);
         let (basis, message) = match &order {
-            Some((PresentationBasis::Pts, _)) => ("PTS", "按媒体时间戳排列呈现顺序"),
-            Some((PresentationBasis::Poc, _)) => ("POC", "每个 GOP 内按 POC 估算呈现顺序"),
-            None => ("未知", "时钟或 POC 缺失或不唯一，无法还原呈现顺序"),
+            Some((PresentationBasis::Pts, _)) => ("PTS", tr!(scan_pts)),
+            Some((PresentationBasis::Poc, _)) => ("POC", tr!(scan_poc)),
+            None => (tr!(video_unknown), tr!(scan_missing)),
         };
         let reveal = (tab.id, scan.anchor, selected, frames.len());
         if self.revealed != Some(reveal) {
@@ -54,20 +54,15 @@ impl ReferenceLane {
             }
             self.revealed = Some(reveal);
         }
-        let mut scope = format!(
-            "GOP 扫描  ·  #{}–#{}  ·  {} 帧",
-            first.0,
-            last.0,
-            frames.len()
-        );
+        let mut scope = tr!(scan_range, first.0, last.0, frames.len());
         if scan.truncated {
-            scope.push_str("  ·  已截断");
+            scope.push_str(tr!(scan_truncated));
         }
         if scan.cancelled {
-            scope.push_str("  ·  已取消");
+            scope.push_str(tr!(scan_cancelled));
         }
         if !decoded.contains(&selected) {
-            scope.push_str(&format!("  ·  #{} 在扫描范围外", selected.0));
+            scope.push_str(&tr!(scan_outside, selected.0));
         }
         let card =
             |frame: &ScanFrame, row| picture(services, &tab.session, scan, frame, selected, row);
@@ -124,8 +119,8 @@ impl ReferenceLane {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(label("解码", "帧号"))
-                                .child(label("呈现", basis)),
+                                .child(label(tr!(scan_decode), tr!(scan_number)))
+                                .child(label(tr!(scan_present), basis)),
                         )
                         .child(
                             div()
@@ -185,26 +180,23 @@ fn picture(
         .map(|e| (id, selected, e))
         .or_else(|| scan.edge(selected, id).map(|e| (selected, id, e)));
     let (label, color): (String, Hsla) = if current {
-        ("所选".into(), colors::text_primary())
+        (tr!(scan_selected).into(), colors::text_primary())
     } else if let Some((user, target, edge)) = link {
-        tip.push_str(&format!("\n#{} 列出 #{}", user.0, target.0));
+        tip.push_str(&tr!(scan_lists, user.0, target.0));
         match edge.coverage {
             Some(area) => {
-                tip.push_str(&format!(
-                    " · {} / {} 个可见亮度样本使用了该画面",
-                    area.used, area.total
-                ));
+                tip.push_str(&tr!(scan_usage, area.used, area.total));
                 if area.used == 0 {
-                    ("已测未用 · 0%".into(), colors::text_secondary())
+                    (tr!(ref_unused_zero).into(), colors::text_secondary())
                 } else if user == id {
-                    (format!("使用 #{}", selected.0), colors::config())
+                    (tr!(scan_uses, selected.0), colors::config())
                 } else {
-                    (format!("被 #{} 使用", selected.0), colors::audio())
+                    (tr!(scan_used_by, selected.0), colors::audio())
                 }
             }
             None => {
-                tip.push_str(" · 使用情况待核实");
-                ("候选".into(), colors::warning())
+                tip.push_str(tr!(scan_unverified));
+                (tr!(scan_candidate).into(), colors::warning())
             }
         }
     } else {

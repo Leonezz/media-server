@@ -1,3 +1,4 @@
+use analyzer_app::tr;
 use gpui::{Action, KeyBinding, assets::IconName};
 
 #[cfg(feature = "diagnostics")]
@@ -84,195 +85,216 @@ fn item(
 
 pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)> {
     let key_label = if single_keys {
-        "关闭单键快捷操作"
+        tr!(action_disable_single)
     } else {
-        "开启单键快捷操作"
+        tr!(action_enable_single)
     };
     vec![
         (
-            "来源与导出",
+            tr!(action_sources),
             vec![
                 item(
                     OpenFile,
-                    "打开媒体文件…",
+                    tr!(action_open),
                     IconName::FolderOpen,
                     &[
                         "open", "file", "flv", "mp4", "fmp4", "m4s", "cmaf", "m3u8", "mpd", "hls",
                         "dash", "pcap", "h264",
                     ],
                 ),
-                item(CloseSource, "关闭当前来源", IconName::X, &["tab", "close"]),
+                item(
+                    CloseSource,
+                    tr!(action_close),
+                    IconName::X,
+                    &["tab", "close"],
+                ),
                 item(
                     ToggleLiveBar,
-                    "展开或收起直播栏",
+                    tr!(action_live),
                     IconName::Radio,
                     &["live", "rtmp", "rtsp", "http", "stream"],
                 ),
                 item(
                     ExportSlice,
-                    "导出媒体范围…",
+                    tr!(action_export),
                     IconName::Scissors,
                     &["export", "clip", "range", "slice", "trim"],
                 ),
                 item(
                     ExportReport,
-                    "导出分析报告 · Markdown / JSON…",
+                    tr!(action_report),
                     IconName::FileText,
                     &["doctor", "report", "markdown", "json", "export"],
                 ),
             ],
         ),
         (
-            "分析视图",
+            tr!(action_views),
             vec![
-                item(ShowOverview, "概览", IconName::LayoutDashboard, &[]),
-                item(ShowTiming, "时序", IconName::ChartGantt, &[]),
-                item(ShowBitstream, "码流 · 语法树与 Hex", IconName::Binary, &[]),
-                item(ShowVideo, "视频", IconName::Film, &[]),
-                item(ShowAudio, "音频", IconName::AudioLines, &[]),
+                item(
+                    ShowOverview,
+                    tr!(action_overview),
+                    IconName::LayoutDashboard,
+                    &[],
+                ),
+                item(ShowTiming, tr!(action_timing), IconName::ChartGantt, &[]),
+                item(ShowBitstream, tr!(action_syntax), IconName::Binary, &[]),
+                item(ShowVideo, tr!(action_video), IconName::Film, &[]),
+                item(ShowAudio, tr!(action_audio), IconName::AudioLines, &[]),
             ],
         ),
         (
-            "定位与筛选",
+            tr!(action_navigate),
             vec![
                 item(
                     GoTo,
-                    "定位到记录、时间、字节或字段…",
+                    tr!(action_locate),
                     IconName::Search,
                     &["locate", "jump", "seek", "timecode", "goto", "pts"],
                 ),
                 item(
                     GoToByte,
-                    "定位到字节偏移…",
+                    tr!(action_offset),
                     IconName::Binary,
                     &["address", "offset", "hex"],
                 ),
                 item(
                     FocusFilter,
-                    "筛选记录",
+                    tr!(action_filter),
                     IconName::Search,
                     &["filter", "search", "query"],
                 ),
                 item(
                     ToggleFilterMode,
-                    "切换筛选或高亮",
+                    tr!(action_filter_mode),
                     IconName::Funnel,
                     &["filter", "highlight", "dim", "hide"],
                 ),
                 item(
                     ClearRecordFilter,
-                    "清除记录筛选",
+                    tr!(action_clear_filter),
                     IconName::Funnel,
                     &["hidden", "show all", "tracks"],
                 ),
                 item(
                     NextKeyframe,
-                    "下一关键帧",
+                    tr!(action_next_key),
                     IconName::ChevronRight,
                     &["next", "keyframe", "idr"],
                 ),
                 item(
                     PrevKeyframe,
-                    "上一关键帧",
+                    tr!(action_prev_key),
                     IconName::ChevronLeft,
                     &["prev", "previous", "keyframe", "idr"],
                 ),
                 item(
                     NextProblem,
-                    "下一个问题",
+                    tr!(action_next_issue),
                     IconName::Activity,
                     &["problem", "issue", "error", "warning"],
                 ),
                 item(
                     PrevProblem,
-                    "上一个问题",
+                    tr!(action_prev_issue),
                     IconName::Activity,
                     &["problem", "issue", "error", "warning"],
                 ),
-                item(HistoryBack, "后退", IconName::ChevronLeft, &["history"]),
-                item(HistoryForward, "前进", IconName::ChevronRight, &["history"]),
                 item(
-                    TogglePosition,
-                    "标记或移除当前位置",
-                    IconName::Bookmark,
+                    HistoryBack,
+                    tr!(action_back),
+                    IconName::ChevronLeft,
+                    &["history"],
+                ),
+                item(
+                    HistoryForward,
+                    tr!(action_forward),
+                    IconName::ChevronRight,
+                    &["history"],
+                ),
+                item(TogglePosition, tr!(action_mark), IconName::Bookmark, &[]),
+                item(
+                    NextPosition,
+                    tr!(action_next_mark),
+                    IconName::BookmarkCheck,
                     &[],
                 ),
-                item(NextPosition, "下一个标记", IconName::BookmarkCheck, &[]),
                 item(
                     ClearSelection,
-                    "清除字段和字节选择",
+                    tr!(action_clear_field),
                     IconName::X,
                     &["syntax", "hex"],
                 ),
                 item(
                     ClearRange,
-                    "清除时间轴选区",
+                    tr!(action_clear_range),
                     IconName::X,
                     &["clear", "range", "export"],
                 ),
             ],
         ),
         (
-            "视频",
+            tr!(action_video),
             vec![
                 item(
                     SelectChannelRgb,
-                    "RGB 预览",
+                    tr!(action_rgb),
                     IconName::Film,
                     &["video", "channel"],
                 ),
                 item(
                     SelectChannelY,
-                    "亮度 · Y",
+                    tr!(action_luma),
                     IconName::Film,
                     &["video", "channel"],
                 ),
                 item(
                     SelectChannelU,
-                    "色度 · U",
+                    tr!(action_u),
                     IconName::Film,
                     &["video", "channel", "cb"],
                 ),
                 item(
                     SelectChannelV,
-                    "色度 · V",
+                    tr!(action_v),
                     IconName::Film,
                     &["video", "channel", "cr"],
                 ),
                 item(
                     ToggleHistogram,
-                    "显示或隐藏亮度直方图",
+                    tr!(action_histogram),
                     IconName::ChartColumn,
                     &["histogram", "luma", "video"],
                 ),
                 item(
                     ResetZoom,
-                    "恢复画布缩放",
+                    tr!(action_reset_zoom),
                     IconName::RefreshCw,
                     &["zoom", "reset", "100%"],
                 ),
             ],
         ),
         (
-            "应用与偏好设置",
+            tr!(action_preferences),
             vec![
                 item(
                     KeyboardHelp,
-                    "快捷键与区域导航",
+                    tr!(action_shortcuts),
                     IconName::Keyboard,
                     &["keyboard", "shortcuts", "help"],
                 ),
                 item(
                     Preferences,
-                    "外观与布局…",
+                    tr!(action_appearance),
                     IconName::Settings,
                     &[
-                        "density", "layout", "accent", "theme", "contrast", "motion", "keyboard",
+                        "language", "locale", "i18n", "语言", "中文", "English", "density",
+                        "layout", "accent", "theme", "contrast", "motion", "keyboard",
                     ],
                 ),
                 item(
                     ShowSystemStatus,
-                    "进程资源与软件更新…",
+                    tr!(action_system),
                     IconName::Activity,
                     &[
                         "CPU",
@@ -289,17 +311,17 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                 #[cfg(feature = "diagnostics")]
                 item(
                     ToggleProfiler,
-                    "开始或停止性能录制",
+                    tr!(action_profile),
                     IconName::Activity,
                     &["profiler", "diagnostics", "fxprof", "tracing", "性能"],
                 ),
                 item(
                     ToggleGuide,
-                    "显示或隐藏上下文讲解",
+                    tr!(action_guide),
                     IconName::BookOpen,
                     &["help", "explain", "learn", "field"],
                 ),
-                item(ToggleFocus, "切换专注视图", IconName::Maximize, &[]),
+                item(ToggleFocus, tr!(action_focus), IconName::Maximize, &[]),
                 item(
                     ToggleSingleKeys,
                     key_label,

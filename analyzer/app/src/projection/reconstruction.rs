@@ -1,6 +1,7 @@
 //! Sample positions and coefficient positions have independent cursors. The
 //! transform mixes a whole block, so a clicked pixel cannot select a frequency.
 
+use crate::tr;
 use analyzer_core::reconstruction::{
     Component, Reconstruction, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
 };
@@ -34,15 +35,15 @@ impl MatrixStage {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Prediction => "预测值",
-            Self::Inverse => "逆变换",
-            Self::Residual => "残差",
-            Self::PreFilter => "滤波前",
-            Self::Levels => "量化值",
-            Self::Dequant => "反量化",
-            Self::DcLevels => "DC 系数",
+            Self::Prediction => tr!(recon_prediction),
+            Self::Inverse => tr!(recon_inverse),
+            Self::Residual => tr!(recon_residual),
+            Self::PreFilter => tr!(dep_unfiltered),
+            Self::Levels => tr!(recon_quantized),
+            Self::Dequant => tr!(recon_dequantized),
+            Self::DcLevels => tr!(recon_dc),
             Self::Hadamard => "Hadamard",
-            Self::DcOutput => "DC 输出",
+            Self::DcOutput => tr!(recon_dc_output),
         }
     }
 }
@@ -151,11 +152,11 @@ pub struct BlockMatrix {
 
 fn transform_name(t: &Transform) -> &'static str {
     match t.kind {
-        TransformKind::Avc4x4 | TransformKind::Avc8x8 => "AVC 整数变换",
+        TransformKind::Avc4x4 | TransformKind::Avc8x8 => tr!(recon_avc),
         TransformKind::Dct => "DCT",
         TransformKind::Dst => "DST",
-        TransformKind::TransformSkip => "变换跳过",
-        TransformKind::TransquantBypass => "变换与量化旁路",
+        TransformKind::TransformSkip => tr!(recon_skip),
+        TransformKind::TransquantBypass => tr!(recon_bypass),
     }
 }
 
@@ -171,39 +172,29 @@ pub fn project_reconstruction(
     let (px, py) = selection.component.point(coded);
     let (x, y) = (px.wrapping_sub(area.x), py.wrapping_sub(area.y));
     if x >= area.width || y >= area.height {
-        return Err("锁定的采样点超出当前重建块");
+        return Err(tr!(recon_outside));
     }
     let locked = (y * area.width + x) as usize;
     let (kind, transform, reason) = match &block.source {
         ResidualSource::Coded(t) => (transform_name(t), Some(t.as_ref()), ""),
-        ResidualSource::Uncoded => (
-            "未编码残差的块",
-            None,
-            "解码器直接使用预测值，这个块的残差为零。",
-        ),
-        ResidualSource::Skip => (
-            "跳过的编码单元",
-            None,
-            "整个编码单元使用运动补偿得到的预测值，没有需要解码的变换系数。",
-        ),
-        ResidualSource::NoTransformTree => (
-            "无变换树",
-            None,
-            "根编码块标志为零，整个编码单元直接使用预测值。",
-        ),
-        ResidualSource::Pcm => (
-            "PCM",
-            None,
-            "码流中直接存储了 PCM 采样，没有预测、残差或变换。",
-        ),
+        ResidualSource::Uncoded => (tr!(recon_no_residual), None, tr!(recon_no_residual_help)),
+        ResidualSource::Skip => (tr!(recon_skipped), None, tr!(recon_skipped_help)),
+        ResidualSource::NoTransformTree => (tr!(recon_no_tree), None, tr!(recon_no_tree_help)),
+        ResidualSource::Pcm => ("PCM", None, tr!(recon_pcm_help)),
     };
     let qp = transform
         .and_then(|t| t.qp)
         .map(|q| format!(" · QP′ {q}"))
         .unwrap_or_default();
-    let summary = format!(
-        "{}-bit · {}×{} {kind} · 编码原点 ({}, {}){qp}",
-        data.bit_depth, area.width, area.height, area.x, area.y
+    let summary = tr!(
+        recon_block,
+        kind,
+        qp,
+        data.bit_depth,
+        area.width,
+        area.height,
+        area.x,
+        area.y
     );
     let samples = sample_matrix(block, transform, locked, selection);
     let coefficients = coefficient_matrix(block, transform, selection).ok_or(reason);
@@ -232,7 +223,7 @@ fn sample_matrix(
     let mut choices = Vec::new();
     let mut fields = Vec::new();
     let pre = block.pre_filter[i];
-    let mut note = "环路滤波前的采样值".to_owned();
+    let mut note = tr!(recon_pre_filter).to_owned();
     if block.source != ResidualSource::Pcm {
         choices.push(Prediction);
         let pred = block.predictor[i];
@@ -246,8 +237,8 @@ fn sample_matrix(
         choices.push(Residual);
         fields.push(MatrixField::metric(Residual, format!("{delta:+}")));
         if sum != i64::from(pre) {
-            fields.push(MatrixField::context("限幅前总和", sum.to_string()));
-            note = format!("求和为 {sum}，限幅后为 {pre}");
+            fields.push(MatrixField::context(tr!(recon_sum), sum.to_string()));
+            note = tr!(recon_clip, sum, pre);
         }
     }
     choices.push(PreFilter);
@@ -277,7 +268,7 @@ fn sample_matrix(
         marker: Some(locked),
         adjacent: raster_neighbors(i, side * side),
         separate_dc: false,
-        heading: format!("采样 ({x}, {y})"),
+        heading: tr!(recon_sample, x, y),
         fields,
         note,
     }
@@ -345,12 +336,12 @@ fn coefficient_matrix(
             marker: None,
             adjacent: scan_neighbors(&dc.scan_to_raster, i),
             separate_dc: false,
-            heading: format!("DC 系数 ({}, {})", i % side, i / side),
+            heading: tr!(recon_dc_at, i % side, i / side),
             fields: vec![
-                MatrixField::context("扫描序号", scan.to_string()),
+                MatrixField::context(tr!(recon_scan_index), scan.to_string()),
                 MatrixField::metric(DcLevels, dc.levels[i].to_string()),
             ],
-            note: "每个 DC 输出都由全组输入系数组合得到".to_owned(),
+            note: tr!(recon_dc_help).to_owned(),
         });
     }
     if stage.is_dc_output() {
@@ -373,13 +364,13 @@ fn coefficient_matrix(
             marker: Some(dc.selected),
             adjacent: raster_neighbors(i, dc.levels.len()),
             separate_dc: false,
-            heading: format!("DC 输出 ({}, {})", i % side, i / side),
+            heading: tr!(recon_dc_output_at, i % side, i / side),
             fields: vec![
                 MatrixField::metric(Hadamard, dc.hadamard[i].to_string()),
                 MatrixField::metric(DcOutput, dc.dequantized[i].to_string()),
             ],
-            note: format!(
-                "块 DC ({}, {}) = {}",
+            note: tr!(
+                recon_block_dc,
                 dc.selected % side,
                 dc.selected / side,
                 dc.dequantized[dc.selected]
@@ -393,7 +384,7 @@ fn coefficient_matrix(
     if let Some(dc) = block.dc.as_ref().filter(|_| i == 0) {
         let n = dc.levels.len().isqrt();
         fields.push(MatrixField::context(
-            "DC 分组",
+            tr!(recon_dc_group),
             format!("({}, {})", dc.selected % n, dc.selected / n),
         ));
         fields.push(MatrixField::metric(
@@ -404,11 +395,14 @@ fn coefficient_matrix(
         let scan = t.scan_to_raster.iter().position(|&p| usize::from(p) == i)?;
         if t.scan == Scan::Interleaved {
             fields.push(MatrixField::context(
-                "列表 / 序号",
+                tr!(recon_list_index),
                 format!("{} / {}", scan / 16, scan % 16),
             ));
         } else {
-            fields.push(MatrixField::context("扫描序号", scan.to_string()));
+            fields.push(MatrixField::context(
+                tr!(recon_scan_index),
+                scan.to_string(),
+            ));
         }
         fields.push(MatrixField::metric(Levels, t.levels[i].to_string()));
     }
@@ -416,15 +410,15 @@ fn coefficient_matrix(
         fields.push(MatrixField::metric(Dequant, dq[i].to_string()));
     }
     let scan = match t.scan {
-        Scan::Zigzag => "之字形扫描",
-        Scan::Interleaved => "4 个列表",
-        Scan::Diagonal => "对角扫描",
-        Scan::Horizontal => "水平扫描",
-        Scan::Vertical => "垂直扫描",
+        Scan::Zigzag => tr!(recon_zigzag),
+        Scan::Interleaved => tr!(recon_four_lists),
+        Scan::Diagonal => tr!(recon_diagonal),
+        Scan::Horizontal => tr!(recon_horizontal),
+        Scan::Vertical => tr!(recon_vertical),
     };
     let nz = t.levels.iter().filter(|&&v| v != 0).count();
     let domain = if block.dc.is_some() { " AC" } else { "" };
-    let note = format!("{scan} · 非零{domain} {nz}/{}", t.scan_to_raster.len());
+    let note = tr!(recon_nonzero, scan, domain, nz, t.scan_to_raster.len());
     Some(BlockMatrix {
         stage,
         choices,
@@ -438,7 +432,7 @@ fn coefficient_matrix(
         } else {
             t.levels.clone()
         },
-        heading: format!("系数 ({}, {})", i % side, i / side),
+        heading: tr!(recon_coefficient, i % side, i / side),
         fields,
         note,
     })

@@ -4,7 +4,7 @@ use crate::{
     design::colors,
     stores::AppServices,
 };
-use analyzer_app::{AppCommand, SessionState};
+use analyzer_app::{AppCommand, SessionState, tr};
 use analyzer_core::EntityAnchor;
 use gpui::{
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -36,20 +36,18 @@ impl StatusBar {
 
 pub(super) fn anchor_label(anchor: EntityAnchor) -> String {
     match anchor {
-        EntityAnchor::ContainerHeader => "容器头".into(),
-        EntityAnchor::TrackTime { track, pts_us } => format!(
-            "轨道 {} · {} · 空隙",
-            track.0,
-            analyzer_app::format_micros(pts_us)
-        ),
-        EntityAnchor::SourceBytes(start) => format!("来源字节 · 0x{start:X}"),
-        EntityAnchor::TrackConfig(id) => format!("轨道 #{} 配置", id.0),
-        EntityAnchor::Frame(id) => format!("帧 #{}", id.0),
-        EntityAnchor::Packet(id) => format!("包 #{}", id.0),
-        EntityAnchor::SubUnit(id) => format!("编码单元 #{}", id.0),
-        EntityAnchor::Signaling(id) => format!("信令 #{}", id.0),
-        EntityAnchor::Transport(id) => format!("传输 #{}", id.0),
-        EntityAnchor::Issue(id) => format!("问题 {}", id.0 + 1),
+        EntityAnchor::ContainerHeader => tr!(status_container).into(),
+        EntityAnchor::TrackTime { track, pts_us } => {
+            tr!(status_gap, track.0, analyzer_app::format_micros(pts_us))
+        }
+        EntityAnchor::SourceBytes(start) => tr!(status_bytes, start),
+        EntityAnchor::TrackConfig(id) => tr!(status_config, id.0),
+        EntityAnchor::Frame(id) => tr!(status_frame, id.0),
+        EntityAnchor::Packet(id) => tr!(status_packet, id.0),
+        EntityAnchor::SubUnit(id) => tr!(status_unit, id.0),
+        EntityAnchor::Signaling(id) => tr!(status_signal, id.0),
+        EntityAnchor::Transport(id) => tr!(status_transport, id.0),
+        EntityAnchor::Issue(id) => tr!(status_issue, id.0 + 1),
     }
 }
 
@@ -57,13 +55,13 @@ fn selection_label(tab: &SessionState) -> String {
     let mut label = anchor_label(tab.selection.anchor);
     if let EntityAnchor::Transport(root) = tab.selection.anchor {
         if let Some(source) = tab.mounted_byte_record().filter(|&record| record != root) {
-            label = format!("树根传输 #{} · 字节来自传输 #{}", root.0, source.0);
+            label = tr!(status_root, root.0, source.0);
         }
         if let Some(packet) = tab.inspected_packet() {
-            label += &format!(" › 包 #{}", packet.0);
+            label += &tr!(status_path_packet, packet.0);
         }
         if let Some(frame) = tab.inspected_frame() {
-            label += &format!(" › 帧 #{}", frame.0);
+            label += &tr!(status_path_frame, frame.0);
         }
     }
     if let Some(id) = tab.inspected_frame()
@@ -93,23 +91,23 @@ impl Render for StatusBar {
             .is_some_and(|frame| !tab.frame_visible(frame));
         let width = SystemStatus::remaining_width(window);
         let hint = if !store.engine.live_bar_open && store.engine.live_start_pending() {
-            "正在连接直播…"
+            tr!(open_connecting)
         } else if store.engine.editing_input {
-            "Esc  返回工作台"
+            tr!(status_escape)
         } else if tab.live.is_live && tab.live.paused {
-            "恢复更新可保留选择，回到实时会定位到最新可见帧"
+            tr!(status_resume)
         } else if tab.live.is_live && tab.session.frames.is_empty() {
-            "等待媒体数据 · 停止后保留已采集内容"
+            tr!(status_waiting)
         } else if tab.live.is_live && tab.filter.visible_frame_ids.is_empty() {
-            "没有可见帧，请检查记录筛选和隐藏的轨道"
+            tr!(status_no_visible)
         } else if tab.live.is_live && tab.live.following {
-            "正在跟随直播 · 选择一帧即可固定查看位置"
+            tr!(status_follow)
         } else if tab.live.is_live {
-            "正在查看历史位置 · 回到实时可跟随最新可见帧"
+            tr!(status_history)
         } else if tab.session.frames.is_empty() && store.active_live_status().is_some() {
-            "未采集到媒体帧 · 可从来源菜单重新连接"
+            tr!(status_no_media)
         } else if tab.session.frames.is_empty() {
-            "拖入媒体文件或抓包文件"
+            tr!(status_drop)
         } else {
             ""
         };
@@ -141,20 +139,20 @@ impl Render for StatusBar {
                     el.child(shortcut(
                         "status-region",
                         "F6",
-                        "切换区域",
+                        tr!(status_regions),
                         Box::new(crate::actions::NextRegion),
                     ))
                     .when(store.single_keys && width >= px(820.), |el| {
                         el.child(shortcut(
                             "status-prev",
                             "[",
-                            "上一帧",
+                            tr!(status_previous),
                             Box::new(crate::actions::PrevFrame),
                         ))
                         .child(shortcut(
                             "status-next",
                             "]",
-                            "下一帧",
+                            tr!(status_next),
                             Box::new(crate::actions::NextFrame),
                         ))
                     })
@@ -162,7 +160,7 @@ impl Render for StatusBar {
                         el.child(shortcut(
                             "status-command",
                             if store.single_keys { "/" } else { "⌘K" },
-                            "命令",
+                            tr!(status_commands),
                             Box::new(crate::actions::OpenCommandPalette),
                         ))
                     })
@@ -170,7 +168,7 @@ impl Render for StatusBar {
                         el.child(shortcut(
                             "status-help",
                             "?",
-                            "快捷键",
+                            tr!(status_shortcuts),
                             Box::new(crate::actions::KeyboardHelp),
                         ))
                     })
@@ -209,13 +207,15 @@ impl Render for StatusBar {
                         && tab.session.audio_duration_us(frame).is_none()
                         && tab.session.frame(frame)?.duration_ms.is_none()
                     {
-                        "前一 PTS"
+                        tr!(status_previous_pts)
                     } else {
-                        "已对齐"
+                        tr!(status_aligned)
                     };
                     let sign = if delta > 0 { "+" } else { "" };
-                    Some(format!(
-                        "{relation} · {sign}{} · 来源 #{}",
+                    Some(tr!(
+                        status_relation,
+                        relation,
+                        sign,
                         analyzer_app::format_micros(delta),
                         id.0
                     ))
@@ -235,7 +235,7 @@ impl Render for StatusBar {
                     div()
                         .flex_none()
                         .text_color(colors::warning())
-                        .child("所选帧被筛选隐藏"),
+                        .child(tr!(status_hidden)),
                 )
             })
             .when_some(tab.frame_range(), |el, (first, last)| {
@@ -244,11 +244,12 @@ impl Render for StatusBar {
                         .min_w_0()
                         .truncate()
                         .text_color(colors::config())
-                        .child(format!("范围 #{first}–#{last}")),
+                        .child(tr!(status_range, first, last)),
                 )
             })
             .when_some(status, |el, (message, is_error)| {
                 let services = self.services.clone();
+                let message = message.current().to_owned();
                 let full = message.clone();
                 el.child(
                     div()
@@ -274,15 +275,15 @@ impl Render for StatusBar {
                         action("retry-save")
                             .outline()
                             .flex_none()
-                            .label("重新保存…")
-                            .tooltip("为同一快照与范围重新选择路径")
+                            .label(tr!(status_save))
+                            .tooltip(tr!(status_save_hint))
                             .on_click(move |_, _, cx| {
                                 engine.update(cx, |store, cx| store.retry_save(sid, cx));
                             }),
                     )
                 })
                 .child(
-                    icon_button("dismiss-status", IconName::X, "关闭通知").on_click(
+                    icon_button("dismiss-status", IconName::X, tr!(status_dismiss)).on_click(
                         move |_, window, cx| {
                             services.dispatch(AppCommand::ClearStatus, Some(window), cx);
                         },

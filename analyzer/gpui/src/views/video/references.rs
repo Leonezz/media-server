@@ -6,7 +6,7 @@ mod reverse;
 mod strip;
 use analyzer_app::{
     AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceScope, ReferenceSlot, ReferenceUsage,
-    SessionState,
+    SessionState, tr,
 };
 use analyzer_core::{DpbAction, EntityAnchor, FrameId};
 use gpui::{
@@ -26,13 +26,13 @@ use crate::{
 pub(super) fn scan_status(status: analyzer_runtime::reference_scan::ScanStatus) -> &'static str {
     use analyzer_runtime::reference_scan::ScanStatus::*;
     match status {
-        Unscanned => "未扫描",
-        Verified => "已核实",
-        NoReferences => "无参考",
-        MissingReferences => "参考缺失",
-        Damaged => "损坏",
-        Unavailable => "无法测量",
-        ReplayLimit => "重放受限",
+        Unscanned => tr!(ref_unscanned),
+        Verified => tr!(ref_verified),
+        NoReferences => tr!(video_no_ref),
+        MissingReferences => tr!(ref_missing_ref),
+        Damaged => tr!(ref_damaged),
+        Unavailable => tr!(ref_unavailable),
+        ReplayLimit => tr!(ref_restricted),
     }
 }
 
@@ -42,7 +42,7 @@ fn detail(graph: &ReferenceGraph<'_>) -> String {
         text.push('\n');
         text.push_str(&rps);
     }
-    text.push_str("\nL0 和 L1 列出候选帧。百分比表示该槽位覆盖的可见切片面积。\n两张表可以覆盖同一位置。锁定像素后切换到所选块可核实实际使用。");
+    text.push_str(tr!(ref_lists_help));
     text
 }
 
@@ -66,9 +66,12 @@ fn percent(area: ReferenceCoverage) -> String {
 
 /// Cropping changes the sample count independently of the cell count.
 fn counts(area: ReferenceCoverage) -> String {
-    format!(
-        "{} / {} 可见亮度样本 · {} / {} 个 4×4 单元",
-        area.used, area.total, area.used_cells, area.total_cells
+    tr!(
+        ref_coverage,
+        area.used,
+        area.total,
+        area.used_cells,
+        area.total_cells
     )
 }
 
@@ -87,15 +90,15 @@ fn slot_readout(
 ) -> SlotReadout {
     let ReferenceSlot { slice, list, index } = slot;
     let action = if paired {
-        "对照"
+        tr!(ref_pair)
     } else {
-        "需先解码当前帧才能对照"
+        tr!(ref_decode_first)
     };
     let mut hint = format!("L{list}[{index}] · {action} {}", location(tab, id));
     let Some(coverage) = usage.and_then(|u| u.slot(slice, list, index)) else {
-        hint.push_str("\n候选帧 · 当前切片尚无覆盖测量。");
+        hint.push_str(tr!(ref_no_coverage));
         return SlotReadout {
-            label: "候选 · 未测".into(),
+            label: tr!(ref_unmeasured).into(),
             hint,
             used: false,
         };
@@ -103,24 +106,20 @@ fn slot_readout(
     let label = format!(
         "{} {}",
         if coverage.used == 0 {
-            "已测未用"
+            tr!(ref_unused)
         } else {
-            "使用"
+            tr!(ref_use)
         },
         percent(coverage)
     );
     let status = if coverage.used == 0 {
-        "该槽位未用"
+        tr!(ref_slot_unused)
     } else {
-        "已使用"
+        tr!(ref_used)
     };
-    hint.push_str(&format!("\n{status} · 所选切片 · {}", counts(coverage)));
+    hint.push_str(&tr!(ref_slice_usage, status, counts(coverage)));
     if let Some(frame) = usage.and_then(|u| u.target(id)) {
-        hint.push_str(&format!(
-            "\n整帧 · {} · {} 所有槽位去重",
-            percent(frame),
-            counts(frame)
-        ));
+        hint.push_str(&tr!(ref_frame_usage, percent(frame), counts(frame)));
     }
     SlotReadout {
         label,
@@ -130,12 +129,12 @@ fn slot_readout(
 }
 
 fn location(tab: &SessionState, id: FrameId) -> String {
-    let mut text = format!("帧 #{}", id.0);
+    let mut text = tr!(status_frame, id.0);
     if let Some(picture) = tab.session.picture_references(id) {
         text.push_str(&format!(" · POC {}", picture.poc));
     }
     if !tab.frame_visible(id) {
-        text.push_str(" · 已被当前筛选条件隐藏");
+        text.push_str(tr!(ref_hidden));
     }
     text
 }
@@ -153,19 +152,14 @@ fn reference_buffer(
     graph: &ReferenceGraph<'_>,
 ) -> impl IntoElement {
     let dpb = &graph.picture.dpb;
-    let heading = format!(
-        "参考帧缓冲 DPB  {} → {}  ·  {}",
-        dpb.before.len(),
-        dpb.after.len(),
-        dpb.marking
-    );
+    let heading = tr!(ref_dpb, dpb.before.len(), dpb.after.len(), dpb.marking);
     let chips = dpb.changes().map(|change| {
         let id = change.entry.frame;
         let (action, color) = match change.kind {
-            DpbAction::Added => ("加入", colors::audio()),
-            DpbAction::Released => ("释放", colors::warning()),
-            DpbAction::Retained => ("保留", colors::text_secondary()),
-            DpbAction::Remarked(_) => ("标记变更", colors::config()),
+            DpbAction::Added => (tr!(ref_added), colors::audio()),
+            DpbAction::Released => (tr!(ref_released), colors::warning()),
+            DpbAction::Retained => (tr!(ref_retained), colors::text_secondary()),
+            DpbAction::Remarked(_) => (tr!(ref_changed), colors::config()),
         };
         let button = Button::new(("dpb-frame", id.0 as usize))
             .xsmall()
@@ -182,9 +176,12 @@ fn reference_buffer(
         .pt_2()
         .border_t_1()
         .border_color(colors::border())
-        .child(div().id("reference-dpb").child(heading).tooltip(|w, cx| {
-            Tooltip::new("参考标记前后的解码图像缓冲。+ 加入，− 释放，ST 短期，LT 长期。AVC 显示 FrameNum 或 LongTermFrameIdx。保留不代表已使用。").build(w, cx)
-        }))
+        .child(
+            div()
+                .id("reference-dpb")
+                .child(heading)
+                .tooltip(|w, cx| Tooltip::new(tr!(ref_dpb_hint)).build(w, cx)),
+        )
         .child(div().flex().flex_wrap().gap_1().children(chips))
 }
 
@@ -205,8 +202,8 @@ fn source_node(
         return Node {
             frame: None,
             title,
-            proof: "未找到来源".into(),
-            hint: "该参考槽在当前解码链中没有匹配画面".into(),
+            proof: tr!(ref_not_found).into(),
+            hint: tr!(ref_unmatched).into(),
             action: Action::Missing,
             used: false,
             selected: false,
@@ -221,20 +218,16 @@ fn source_node(
                     .expect("observed slots have a vector");
                 (
                     true,
-                    format!(
-                        "使用 ({:+},{:+})",
-                        f32::from(mv.dx) / 4.,
-                        f32::from(mv.dy) / 4.
-                    ),
+                    tr!(ref_motion, f32::from(mv.dx) / 4., f32::from(mv.dy) / 4.),
                 )
             }
-            Some(false) => (false, "该块未用".to_owned()),
+            Some(false) => (false, tr!(ref_block_unused).to_owned()),
             None => (
                 false,
                 if tab.video_focus.probe.is_none() {
-                    "待锁定像素"
+                    tr!(ref_pin)
                 } else {
-                    "块无测量"
+                    tr!(ref_no_measurement)
                 }
                 .to_owned(),
             ),
@@ -264,17 +257,17 @@ fn evidence_note(
 ) -> String {
     let tab = store.active_tab();
     if window.graph.picture.skipped_rasl() {
-        return "随机访问时跳过 RASL，部分候选可能在采集区间之前。".to_owned();
+        return tr!(ref_rasl).to_owned();
     }
     if store.scan_running() {
-        return "正在核实后续使用者。停止后保留已完成的测量。".to_owned();
+        return tr!(ref_scanning).to_owned();
     }
     match scope {
         ReferenceScope::Block => match tab.video_focus.probe {
             Some((x, y)) => {
-                format!("({x}, {y}) · 位移单位为像素，零位移也可能实际使用 · 右侧按整帧统计")
+                tr!(ref_pinned, x, y)
             }
-            None => "点击画面锁定像素，再查看该块用到的 L0、L1 与位移。".into(),
+            None => tr!(ref_pin_hint).into(),
         },
         ReferenceScope::Picture => {
             if let Some(pair) = store
@@ -284,27 +277,23 @@ fn evidence_note(
                     .active_reference_usage()
                     .and_then(|u| u.target(pair.target))
             {
-                return format!(
-                    "来源 #{} 覆盖整帧 {} · 槽位按切片统计，双向预测的覆盖可能重叠",
-                    pair.target.0,
-                    percent(usage)
-                );
+                return tr!(ref_frame_coverage, pair.target.0, percent(usage));
             }
             if window.count(false) == 0 {
                 return if window.graph.slice().is_none() {
-                    "选择一个切片检查参考列表。"
+                    tr!(ref_select_slice)
                 } else {
-                    "当前切片没有活动参考槽。扫描 GOP 可核实后续使用者。"
+                    tr!(ref_no_slots)
                 }
                 .to_owned();
             }
-            "选择左侧槽位对照画面 · 百分比按当前切片的可见亮度样本计算，双向预测可重叠".into()
+            tr!(ref_select_slot).into()
         }
         ReferenceScope::Gop => {
             if store.active_reference_scan().is_none() {
-                "扫描后可核实使用者。未扫描区间无法判断是否使用。".into()
+                tr!(ref_scan_needed).into()
             } else {
-                "使用者仅覆盖已扫描区间 · ≈ 表示落入扫描时所选单元的样本估计值".into()
+                tr!(ref_scanned).into()
             }
         }
     }
@@ -339,7 +328,7 @@ pub(super) fn render_graph(
     let center = nodes.len();
     nodes.push(Node {
         frame: Some(graph.frame),
-        title: "当前".into(),
+        title: tr!(ref_current).into(),
         proof: format!("POC {}", graph.picture.poc),
         hint: detail(graph),
         action: Action::Current,
@@ -353,7 +342,12 @@ pub(super) fn render_graph(
         let value = reverse::readout(tab, scan, graph.frame, id, slice);
         nodes.push(Node {
             frame: Some(id),
-            title: if value.used { "使用" } else { "列出" }.into(),
+            title: if value.used {
+                tr!(ref_use)
+            } else {
+                tr!(ref_lists)
+            }
+            .into(),
             proof: value.label,
             hint: value.hint,
             action: Action::Open(value.anchor),
@@ -364,8 +358,7 @@ pub(super) fn render_graph(
     let height = services.viewport.read(cx).stage_size.get().height;
     let compact = height < metrics().row * 15.;
     let note = evidence_note(store, scope, window);
-    let explanation =
-        format!("{note}\n实线箭头从来源指向使用帧。虚线只说明在列表中，不能据此确定使用。");
+    let explanation = tr!(ref_arrows, note);
     let mut area = div()
         .flex_none()
         .w_full()
@@ -392,9 +385,9 @@ pub(super) fn render_graph(
                     div()
                         .flex_none()
                         .text_color(colors::accent())
-                        .child("→ 已证实使用"),
+                        .child(tr!(ref_used_arrow)),
                 )
-                .child(div().flex_none().child("┄ 仅列出"))
+                .child(div().flex_none().child(tr!(ref_listed_arrow)))
                 .child(div().flex_1().min_w_0().truncate().child(note))
                 .tooltip(move |w, cx| Tooltip::new(explanation.clone()).build(w, cx)),
         );

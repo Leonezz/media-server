@@ -1,6 +1,7 @@
 //! Compare native samples across the same spatial window. A stage's delta
 //! always comes from its two observations, including when they are equal.
 
+use crate::tr;
 use analyzer_core::{
     model::{BlockDetails, BlockRect, VideoBlock},
     prediction::PredictionTrace,
@@ -19,9 +20,9 @@ pub enum FilterStep {
 impl FilterStep {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Deblock => "去块滤波",
+            Self::Deblock => tr!(filter_deblock),
             Self::Sao => "SAO",
-            Self::Total => "总变化",
+            Self::Total => tr!(filter_net_change),
         }
     }
 }
@@ -58,7 +59,7 @@ pub fn project_filters(
     let region = &data.planes[c];
     let locked = region
         .index_at(selection.component.point(trace.coded))
-        .ok_or("锁定的采样点超出了滤波观察区域")?;
+        .ok_or(tr!(filter_outside))?;
     let settings = describe_settings(trace.block, data.settings, c)?;
     compare(region, locked, selection, settings)
 }
@@ -78,40 +79,39 @@ fn describe_settings(
             },
         ) => {
             let mode = match disable_idc {
-                0 => "已启用",
-                1 => return Ok("AVC · 当前切片关闭去块滤波 (idc 1)".into()),
-                2 => "仅在切片内",
-                _ => return Err("未知的 AVC 去块滤波模式"),
+                0 => tr!(filter_enabled),
+                1 => return Ok(tr!(filter_avc_off).into()),
+                2 => tr!(filter_in_slice),
+                _ => return Err(tr!(filter_unknown)),
             };
-            Ok(format!(
-                "AVC · {mode} (idc {disable_idc}) · αC0 偏移 {alpha_c0:+} · β 偏移 {beta:+}"
-            ))
+            Ok(tr!(filter_avc, mode, disable_idc, alpha_c0, beta))
         }
         (BlockDetails::Hevc { filters, .. }, FilterSettings::Hevc { merge, .. }) => {
-            let mut label = format!("锁定的 CTU #{}", block.address);
+            let mut label = tr!(filter_pinned_ctu, block.address);
             if filters.bypass {
-                label.push_str(" · 锁定点跳过两次滤波");
+                label.push_str(tr!(filter_bypass));
             }
             if let Some(d) = filters.deblock {
-                label.push_str(&format!(
-                    " · bS 左 {} 上 {} · β 偏移 ÷ 2 {:+} · tC 偏移 ÷ 2 {:+}",
-                    d.left_bs, d.top_bs, d.beta_offset_div2, d.tc_offset_div2
+                label.push_str(&tr!(
+                    filter_strength,
+                    d.left_bs,
+                    d.top_bs,
+                    d.beta_offset_div2,
+                    d.tc_offset_div2
                 ));
             } else {
-                label.push_str(" · 此 CTU 关闭去块滤波");
+                label.push_str(tr!(filter_ctu_off));
             }
             label.push_str(" · SAO ");
             label.push_str(&describe_sao(filters.sao[c]));
             match merge {
-                Some(SaoMerge::Left(addr)) => label.push_str(&format!(" · 合并自左侧 CTU #{addr}")),
-                Some(SaoMerge::Above(addr)) => {
-                    label.push_str(&format!(" · 合并自上方 CTU #{addr}"))
-                }
+                Some(SaoMerge::Left(addr)) => label.push_str(&tr!(filter_merge_left, addr)),
+                Some(SaoMerge::Above(addr)) => label.push_str(&tr!(filter_merge_above, addr)),
                 None => {}
             }
             Ok(label)
         }
-        _ => Err("滤波参数与锁定画面不一致"),
+        _ => Err(tr!(filter_mismatch)),
     }
 }
 
@@ -133,7 +133,7 @@ fn compare(
         || locked >= len
         || [pre.len(), middle.len(), output.len()] != [len; 3]
     {
-        return Err("Incomplete filter window");
+        return Err(tr!(filter_incomplete));
     }
     let selected = selection.filter_cell.filter(|&i| i < len).unwrap_or(locked);
     let choices: &[_] = if region.after_sao.is_some() {
@@ -153,9 +153,27 @@ fn compare(
         .filter(|s| choices.contains(s))
         .unwrap_or(default);
     let (from_label, from, to_label, to, change) = match step {
-        Deblock => ("滤波前", pre, "去块后", middle, "去块差值"),
-        Sao => ("去块后", middle, "SAO 后", output, "SAO 差值"),
-        Total => ("滤波前", pre, "SAO 后", output, "总差值"),
+        Deblock => (
+            tr!(dep_unfiltered),
+            pre,
+            tr!(dep_deblocked),
+            middle,
+            tr!(filter_deblock_delta),
+        ),
+        Sao => (
+            tr!(dep_deblocked),
+            middle,
+            tr!(filter_after_sao),
+            output,
+            tr!(filter_sao_delta),
+        ),
+        Total => (
+            tr!(dep_unfiltered),
+            pre,
+            tr!(filter_after_sao),
+            output,
+            tr!(filter_total_delta),
+        ),
     };
     let delta: Vec<_> = to
         .iter()
@@ -171,16 +189,16 @@ fn compare(
         .next_back()
         .zip(others.next())
         .map(|(a, b)| [a, b]);
-    let sample = format!(
-        "Coded {} ({}, {})",
+    let sample = tr!(
+        filter_coded,
         ["Y", "Cb", "Cr"][selection.component as usize],
         area.x as usize + selected % side,
         area.y as usize + selected / side
     );
     let [a, b, z] = [pre[selected], middle[selected], output[selected]].map(i32::from);
-    let mut path = format!("滤波前 {a} → 去块后 {b} ({:+})", b - a);
+    let mut path = tr!(filter_before, a, b, b - a);
     if region.after_sao.is_some() {
-        path.push_str(&format!(" → SAO {z} ({:+}) · 净变化 {:+}", z - b, z - a));
+        path.push_str(&tr!(filter_after, z, z - b, z - a));
     }
     let matrix = |label: &'static str, values: &[u16]| FilterMatrix {
         label,
@@ -246,7 +264,7 @@ mod tests {
         assert_eq!(report.matrices[2].values, [-1, 2, 0, -1]);
         assert_eq!(report.adjacent_changes, Some([0, 3]));
         assert_eq!(report.changed, 3);
-        assert_eq!(report.sample, "Coded Y (31, 48)");
+        assert_eq!(report.sample, "编码坐标 Y (31, 48)");
         assert_eq!(
             report.path,
             "滤波前 102 → 去块后 100 (-2) → SAO 102 (+2) · 净变化 +0"
@@ -279,7 +297,7 @@ mod tests {
         let report = compare(&region, 2, selection, String::new()).unwrap();
         assert_eq!(report.changed, 1);
         assert_eq!(report.adjacent_changes, None);
-        assert_eq!(report.sample, "Coded Y (31, 49)");
+        assert_eq!(report.sample, "编码坐标 Y (31, 49)");
     }
 
     #[test]

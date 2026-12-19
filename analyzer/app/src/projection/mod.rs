@@ -1,6 +1,10 @@
+use std::ops::Range;
+
 use analyzer_core::{EntityAnchor, LayerRole};
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
+
+use crate::tr;
+
 mod bytes;
 pub use bytes::{ByteDomain, ByteProjection};
 mod dependencies;
@@ -72,24 +76,24 @@ pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAct
         wire_codec::SyntaxValue::UInt(v) => {
             if name_lc.contains("sps") && name_lc.contains("id") {
                 actions.push(SemanticAction {
-                    label: format!("Filter SPS id {v}"),
+                    label: tr!(syntax_filter_id, "SPS", v),
                     target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
                 });
             } else if name_lc.contains("pps") && name_lc.contains("id") {
                 actions.push(SemanticAction {
-                    label: format!("Filter PPS id {v}"),
+                    label: tr!(syntax_filter_id, "PPS", v),
                     target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
                 });
             } else {
                 actions.push(SemanticAction {
-                    label: format!("Filter {} == {v}", node.name()),
+                    label: tr!(syntax_filter_value, node.name(), v),
                     target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
                 });
             }
         }
         wire_codec::SyntaxValue::Bool(v) => {
             actions.push(SemanticAction {
-                label: format!("Filter {} == {v}", node.name()),
+                label: tr!(syntax_filter_value, node.name(), v),
                 target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
             });
         }
@@ -97,7 +101,7 @@ pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAct
             let s = *start as usize;
             let e = s + *len as usize;
             actions.push(SemanticAction {
-                label: format!("Highlight bytes {s}..{e}"),
+                label: tr!(syntax_highlight_bytes, s, e),
                 target: ViewTarget::InspectByteRange(s..e),
             });
         }
@@ -162,9 +166,9 @@ mod tests {
         let read = |stack: &_| project_video_references(&session, FrameId(2), stack).unwrap();
         assert_eq!(read(&stack), "POC 0 · frame_num 0 · reference");
         stack.step_sibling(0, 1);
-        assert!(read(&stack).ends_with("Slice 1/2 · I"));
+        assert!(read(&stack).ends_with("切片 1/2 · I"));
         stack.step_sibling(1, 1);
-        assert!(read(&stack).ends_with("Slice 2/2 · I"));
+        assert!(read(&stack).ends_with("切片 2/2 · I"));
         assert!(matches!(
             project_stage_data(&session, EntityAnchor::Frame(FrameId(3))),
             StageDataKind::Metadata {

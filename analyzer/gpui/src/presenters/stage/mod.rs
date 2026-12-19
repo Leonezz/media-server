@@ -4,7 +4,7 @@ pub mod signaling;
 pub use config::ConfigStagePresenter;
 pub use signaling::MessageStagePresenter;
 
-use analyzer_app::AppCommand;
+use analyzer_app::{AppCommand, tr};
 use analyzer_app::{SummaryRow, SummarySection};
 use analyzer_core::{DiagnosticSeverity, EntityAnchor};
 use gpui::{
@@ -103,7 +103,7 @@ pub(crate) fn render_syntax_highlights(services: &AppServices, cx: &App) -> Opti
     }
 
     let sec = SummarySection {
-        title: format!("语法字段摘要 · {}", view.label),
+        title: tr!(present_summary, view.label),
         rows,
     };
     Some(render_summary_section(&sec).into_any_element())
@@ -156,15 +156,15 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
                 let diag_id = issue.id;
                 let svc = services.clone();
                 let badge = match issue.severity {
-                    DiagnosticSeverity::Error => StatusBadge::new("错误").danger(),
-                    DiagnosticSeverity::Warning => StatusBadge::new("警告").warn(),
-                    DiagnosticSeverity::Info => StatusBadge::new("提示").config(),
+                    DiagnosticSeverity::Error => StatusBadge::new(tr!(filter_bar_errors)).danger(),
+                    DiagnosticSeverity::Warning => StatusBadge::new(tr!(present_warning)).warn(),
+                    DiagnosticSeverity::Info => StatusBadge::new(tr!(present_info)).config(),
                 };
                 let (title, detail) = crate::widgets::evidence::describe(&tab.session, &issue);
                 let title = title.to_owned();
                 data::action_row(
                     ("stage-diag", diag_id.0 as usize),
-                    format!("查看{title} · {detail}"),
+                    tr!(present_details, title, detail),
                 )
                 .py(px(2.))
                 .px_0()

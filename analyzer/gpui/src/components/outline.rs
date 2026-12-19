@@ -1,5 +1,6 @@
 //! A virtual tree owns no nodes here. It mounts one item per visible row.
 //! Disclosure and selection are separate targets with separate semantics.
+use analyzer_app::tr;
 use gpui::{
     Div, ElementId, InteractiveElement as _, ParentElement as _, Pixels, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, assets::IconName, div,
@@ -104,9 +105,9 @@ pub fn disclosure(id: impl Into<ElementId>, expanded: bool) -> Stateful<Div> {
         .role(gpui::Role::Button)
         .aria_expanded(expanded)
         .aria_label(if expanded {
-            "折叠分支"
+            tr!(outline_collapse)
         } else {
-            "展开分支"
+            tr!(outline_expand)
         })
         .flex_none()
         .size(metrics().icon + px(2.))

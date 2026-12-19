@@ -4,7 +4,7 @@ use super::AnalyzerWorkbench;
 use crate::{
     components::{
         action, divider, icon_button, segmented, toggle, tool, toolbar_icon,
-        workspace::{navigation_bar, view_name, view_tabs},
+        workspace::{navigation_bar, view_tabs},
     },
     design::{
         colors,
@@ -15,7 +15,7 @@ use crate::{
     views::{overview, timing},
     widgets::guide::GuideStrip,
 };
-use analyzer_app::{AnalysisView, AppCommand};
+use analyzer_app::{AnalysisView, AppCommand, tr};
 use analyzer_core::EntityAnchor;
 use gpui::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
@@ -152,9 +152,12 @@ impl AnalyzerWorkbench {
         let store = self.services.engine.read(cx);
         if !store.active_tab().view_available(view) {
             self.services.engine.update(cx, |store, cx| {
-                store
-                    .engine
-                    .set_status(format!("该来源没有可分析的{}帧", view_name(view)), false);
+                store.engine.set_status(
+                    analyzer_app::messages::Notice::new(|language| {
+                        language.workspace_unavailable(&view.label_in(language))
+                    }),
+                    false,
+                );
                 cx.notify();
             });
             return;
@@ -250,12 +253,23 @@ impl AnalyzerWorkbench {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (id, icon, hint) = match pane {
-            Panel::Records => ("record-panel", IconName::PanelLeft, "记录列表"),
-            Panel::Inspector => ("inspector-panel", IconName::PanelRight, "检查器"),
+            Panel::Records => ("record-panel", IconName::PanelLeft, tr!(workbench_records)),
+            Panel::Inspector => (
+                "inspector-panel",
+                IconName::PanelRight,
+                tr!(workbench_inspector),
+            ),
         };
         let open = visible.open(pane);
         toggle(icon_button(id, icon, hint), open)
-            .tooltip(format!("{}{hint}", if open { "隐藏" } else { "显示" }))
+            .tooltip(format!(
+                "{}{hint}",
+                if open {
+                    tr!(filter_bar_hide)
+                } else {
+                    tr!(workbench_show)
+                }
+            ))
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.views.toggle(view, pane, w.viewport_size().width, cx);
                 if open {
@@ -296,13 +310,13 @@ impl AnalyzerWorkbench {
         let locate = tab
             .inspected_frame()
             .map(|id| format!("#{}", id.0))
-            .unwrap_or_else(|| "定位".into());
+            .unwrap_or_else(|| tr!(locate_go).into());
         let history = div()
             .flex_none()
             .flex()
             .items_center()
             .child(
-                icon_button("nav-back", IconName::ArrowLeft, "后退 · ⌥←")
+                icon_button("nav-back", IconName::ArrowLeft, tr!(workbench_back))
                     .disabled(!nav.can_back())
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
@@ -310,7 +324,7 @@ impl AnalyzerWorkbench {
                     })),
             )
             .child(
-                icon_button("nav-forward", IconName::ArrowRight, "前进 · ⌥→")
+                icon_button("nav-forward", IconName::ArrowRight, tr!(workbench_forward))
                     .disabled(!nav.can_forward())
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
@@ -330,15 +344,15 @@ impl AnalyzerWorkbench {
                     locate,
                     !layout.docking.docks(Panel::Records),
                 )
-                .accessibility_label("定位到记录、时间、字节或字段")
-                .tooltip("定位到记录、时间、字节或字段 · ⌘G")
+                .accessibility_label(tr!(workbench_locate))
+                .tooltip(tr!(workbench_locate_key))
                 .on_click(cx.listener(|this, _, w, cx| {
                     super::super::locate::open(this.services.clone(), false, w, cx)
                 })),
             )
             .child(
                 toggle(
-                    icon_button("record-filter", IconName::Funnel, "筛选记录 · ⌘F"),
+                    icon_button("record-filter", IconName::Funnel, tr!(workbench_filter)),
                     visible.filter || active_filter,
                 )
                 .on_click(cx.listener(|this, _, w, cx| {
@@ -358,7 +372,7 @@ impl AnalyzerWorkbench {
             })
             .child(
                 toggle(
-                    icon_button("axis", IconName::PanelBottom, "时间轴"),
+                    icon_button("axis", IconName::PanelBottom, tr!(workbench_timeline)),
                     visible.timeline,
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
@@ -374,11 +388,11 @@ impl AnalyzerWorkbench {
                 toolbar_icon(
                     tool("preferences"),
                     IconName::Settings2,
-                    "布局",
+                    tr!(prefs_title),
                     layout.compact,
                 )
-                .accessibility_label("外观与布局")
-                .tooltip("外观与布局 · ⌘,")
+                .accessibility_label(tr!(prefs_title))
+                .tooltip(tr!(workbench_preferences))
                 .on_click(cx.listener(|this, _, w, cx| this.open_preferences(w, cx))),
             )
             .child(
@@ -391,9 +405,9 @@ impl AnalyzerWorkbench {
                             IconName::Maximize
                         },
                         if focus {
-                            "退出专注 · Esc"
+                            tr!(workbench_exit_focus)
                         } else {
-                            "专注当前视图"
+                            tr!(prefs_focus)
                         },
                     ),
                     focus,
@@ -452,9 +466,9 @@ impl AnalyzerWorkbench {
                     .when(!paired, |el| {
                         el.child(segmented(
                             "timing-evidence",
-                            "检查器",
+                            tr!(workbench_inspector),
                             preview,
-                            &[("语法", false), ("视听", true)],
+                            &[(tr!(workbench_syntax), false), (tr!(workbench_media), true)],
                             move |preview, w, cx| {
                                 let _ = owner.update(cx, |this, cx| {
                                     this.views.preview = preview;
@@ -464,20 +478,24 @@ impl AnalyzerWorkbench {
                             },
                         ))
                     })
-                    .when(paired, |el| el.child("跨来源比较"))
+                    .when(paired, |el| el.child(tr!(workbench_compare)))
                     .child(
-                        icon_button("timing-details", IconName::ArrowUpRight, "在码流中展开")
-                            .on_click(move |_, w, cx| {
-                                let anchor = services.engine.read(cx).active_tab().selection.anchor;
-                                services.dispatch(
-                                    AppCommand::OpenInView {
-                                        view: AnalysisView::Bitstream,
-                                        anchor,
-                                    },
-                                    Some(w),
-                                    cx,
-                                );
-                            }),
+                        icon_button(
+                            "timing-details",
+                            IconName::ArrowUpRight,
+                            tr!(workbench_in_bitstream),
+                        )
+                        .on_click(move |_, w, cx| {
+                            let anchor = services.engine.read(cx).active_tab().selection.anchor;
+                            services.dispatch(
+                                AppCommand::OpenInView {
+                                    view: AnalysisView::Bitstream,
+                                    anchor,
+                                },
+                                Some(w),
+                                cx,
+                            );
+                        }),
                     ),
             )
             .child(
@@ -641,8 +659,12 @@ impl AnalyzerWorkbench {
                     .shadow_sm()
                     .bg(colors::bg_panel())
                     .child(
-                        icon_button("close-workbench-drawer", IconName::X, "关闭抽屉 · Esc")
-                            .on_click(close()),
+                        icon_button(
+                            "close-workbench-drawer",
+                            IconName::X,
+                            tr!(workbench_close_drawer),
+                        )
+                        .on_click(close()),
                     ),
             )
         })
@@ -651,11 +673,11 @@ impl AnalyzerWorkbench {
     fn gap(&self, view: AnalysisView, cx: &Context<Self>) -> Div {
         let tab = self.services.engine.read(cx).active_tab();
         let hint = tab.presentation_position().map_or_else(
-            || "当前记录没有对应的呈现时间。".to_owned(),
+            || tr!(workbench_no_pts).to_owned(),
             |(_, time)| {
-                format!(
-                    "{}轨道在 {} 没有已确认的样本。",
-                    view_name(view),
+                tr!(
+                    workbench_gap,
+                    view.label(),
                     analyzer_app::format_micros(time)
                 )
             },
@@ -668,7 +690,7 @@ impl AnalyzerWorkbench {
             .justify_center()
             .gap_3()
             .child(Icon::new(IconName::Clock).text_color(colors::warning()))
-            .child(format!("当前位置没有可用的{}", view_name(view)))
+            .child(tr!(workbench_missing, view.label()))
             .child(
                 div()
                     .text_sm()
@@ -680,7 +702,7 @@ impl AnalyzerWorkbench {
                     div()
                         .text_sm()
                         .text_color(colors::warning())
-                        .child("无法确认此处的音频样本，电平与试听已暂停。"),
+                        .child(tr!(workbench_audio_gap)),
                 )
             })
             .child(
@@ -691,7 +713,7 @@ impl AnalyzerWorkbench {
                     .flex_wrap()
                     .gap_2()
                     .children(
-                        ["上一个", "下一个"]
+                        [tr!(workbench_previous), tr!(workbench_next)]
                             .into_iter()
                             .zip(tab.gap_neighbors())
                             .filter_map(|(label, id)| {

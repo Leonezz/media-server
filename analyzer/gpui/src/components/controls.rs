@@ -1,6 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use crate::design::{self, Accent, Density, TextSize, colors, metrics};
+use analyzer_app::tr;
 use gpui::{
     App, Div, ElementId, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
     Window, assets::IconName, div, prelude::FluentBuilder as _, px,
@@ -183,12 +184,12 @@ impl RenderOnce for AppearancePicker {
             .gap(metrics().gap)
             .text_size(metrics().font)
             .child(row(
-                "外观",
+                tr!(appearance_theme),
                 segmented(
                     "appearance",
-                    "外观",
+                    tr!(appearance_theme),
                     active.light,
-                    &[("深色", false), ("浅色", true)],
+                    &[(tr!(appearance_dark), false), (tr!(appearance_light), true)],
                     |light, _, cx| {
                         design::Appearance {
                             light,
@@ -199,15 +200,15 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                "强调色",
+                tr!(appearance_accent),
                 segmented(
                     "accent",
-                    "强调色",
+                    tr!(appearance_accent),
                     active.accent,
                     &[
-                        ("青绿", Accent::Teal),
-                        ("蓝色", Accent::Azure),
-                        ("紫色", Accent::Plum),
+                        (tr!(appearance_teal), Accent::Teal),
+                        (tr!(appearance_blue), Accent::Azure),
+                        (tr!(appearance_purple), Accent::Plum),
                     ],
                     |accent, _, cx| {
                         design::Appearance {
@@ -219,15 +220,15 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                "密度",
+                tr!(appearance_density),
                 segmented(
                     "density",
-                    "密度",
+                    tr!(appearance_density),
                     active.density,
                     &[
-                        ("紧凑", Density::Compact),
-                        ("标准", Density::Standard),
-                        ("宽松", Density::Comfortable),
+                        (tr!(appearance_compact), Density::Compact),
+                        (tr!(appearance_standard), Density::Standard),
+                        (tr!(appearance_relaxed), Density::Comfortable),
                     ],
                     |density, _, cx| {
                         design::Appearance {
@@ -239,10 +240,10 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                "字号",
+                tr!(appearance_font),
                 segmented(
                     "text-size",
-                    "字号",
+                    tr!(appearance_font),
                     active.text_size,
                     &[
                         ("100%", TextSize::Standard),
@@ -259,12 +260,15 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                "对比度",
+                tr!(appearance_contrast),
                 segmented(
                     "contrast",
-                    "对比度",
+                    tr!(appearance_contrast),
                     active.high_contrast,
-                    &[("标准", false), ("增强", true)],
+                    &[
+                        (tr!(appearance_standard), false),
+                        (tr!(appearance_high), true),
+                    ],
                     |high_contrast, _, cx| {
                         design::Appearance {
                             high_contrast,
@@ -275,12 +279,15 @@ impl RenderOnce for AppearancePicker {
                 ),
             ))
             .child(row(
-                "动效",
+                tr!(appearance_motion),
                 segmented(
                     "motion",
-                    "动效",
+                    tr!(appearance_motion),
                     active.reduce_motion,
-                    &[("标准", false), ("减少", true)],
+                    &[
+                        (tr!(appearance_standard), false),
+                        (tr!(appearance_reduced), true),
+                    ],
                     |reduce_motion, _, cx| {
                         design::Appearance {
                             reduce_motion,

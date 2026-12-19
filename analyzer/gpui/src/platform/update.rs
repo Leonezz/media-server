@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use analyzer_app::tr;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{StatusCode, blocking::Client, redirect};
 use ring::signature;
@@ -62,18 +63,16 @@ type Result<T> = std::result::Result<T, UpdateError>;
 
 impl UpdateError {
     pub(crate) fn user_message(&self) -> String {
-        use analyzer_app::messages::TEXT;
-
         match self {
-            Self::Network(_) => TEXT.update_network,
+            Self::Network(_) => tr!(update_network),
             Self::Request { status, .. } => {
-                return TEXT.update_request.replace("{status}", status.as_str());
+                return tr!(update_request, status.as_str());
             }
-            Self::Metadata(_) => TEXT.update_metadata,
-            Self::Untrusted(_) => TEXT.update_untrusted,
-            Self::Manual(_) => TEXT.update_manual,
-            Self::Package(_) => TEXT.update_package,
-            Self::File(_) => TEXT.update_file,
+            Self::Metadata(_) => tr!(update_metadata),
+            Self::Untrusted(_) => tr!(update_untrusted),
+            Self::Manual(_) => tr!(update_manual),
+            Self::Package(_) => tr!(update_package),
+            Self::File(_) => tr!(update_file),
         }
         .to_owned()
     }

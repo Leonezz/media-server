@@ -1,4 +1,4 @@
-use analyzer_app::{AppCommand, LiveState, SessionId, TransportView, messages::TEXT};
+use analyzer_app::{AppCommand, LiveState, SessionId, TransportView, tr};
 use analyzer_live::{CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, redact_url};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement, ParentElement,
@@ -59,7 +59,7 @@ fn capacity(bytes: usize) -> String {
 }
 
 fn counts(frames: usize, packets: usize) -> String {
-    format!("{frames} 条记录 · {packets} 个包")
+    tr!(live_counts, frames, packets)
 }
 
 fn budget(usage: CaptureUsage) -> (u32, String) {
@@ -77,8 +77,8 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
         percent(usage.bytes, limits.max_bytes).max(percent(usage.records, limits.max_records));
     (
         used,
-        format!(
-            "{} / {} · {} / {} 条记录（含元数据）。待处理数据、保留的协议字节和重组的媒体都占用采集额度。任一上限触发后停止采集，已收部分仍可查看。",
+        tr!(
+            live_limits,
             capacity(usage.bytes),
             capacity(limits.max_bytes),
             usage.records,
@@ -90,21 +90,7 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
 // Never put free-form protocol errors (which may quote a signed URL or server
 // response) in a label or tooltip.
 fn failure_reason(error: &CaptureIssue) -> String {
-    match error {
-        CaptureIssue::MissingInit => TEXT.capture_init,
-        CaptureIssue::MissingFragment => TEXT.capture_fragment,
-        CaptureIssue::HttpStatus(code) => {
-            return TEXT.capture_status.replace("{status}", &code.to_string());
-        }
-        CaptureIssue::Timeout => TEXT.capture_timeout,
-        CaptureIssue::Refused => TEXT.capture_refused,
-        CaptureIssue::Authentication => TEXT.capture_auth,
-        CaptureIssue::Tls => TEXT.capture_tls,
-        CaptureIssue::Resolve => TEXT.capture_host,
-        CaptureIssue::Limit { .. } => TEXT.capture_limit,
-        CaptureIssue::Other => TEXT.capture_failed,
-    }
-    .to_owned()
+    crate::stores::engine_store::capture_reason(analyzer_app::messages::Language::current(), error)
 }
 
 fn capture_feedback(
@@ -116,9 +102,9 @@ fn capture_feedback(
     // The adapter retains the handle until it has delivered the last snapshot.
     if (!status.is_terminal() && !live.is_live) || (status.is_terminal() && attached) {
         return (
-            "正在收尾",
+            tr!(live_finishing),
             colors::warning(),
-            "正在发布最后一份快照…".into(),
+            tr!(live_publishing).into(),
         );
     }
     // LiveStatus.bytes is the capture budget, which can count a chunk and
@@ -126,14 +112,13 @@ fn capture_feedback(
     // source before and after stop, including while publication is frozen.
     let (indexed_frames, indexed_packets, indexed_bytes) = snapshot;
     let size = capacity(indexed_bytes);
-    let retained = || {
-        format!(
-            "{} · 已索引 {size}",
-            counts(indexed_frames, indexed_packets)
-        )
-    };
+    let retained = || tr!(live_indexed, size, counts(indexed_frames, indexed_packets));
     match status {
-        LiveStatus::Connecting => ("正在连接", colors::warning(), "正在等待媒体数据…".into()),
+        LiveStatus::Connecting => (
+            tr!(live_connecting),
+            colors::warning(),
+            tr!(live_waiting).into(),
+        ),
         LiveStatus::Streaming {
             frames, packets, ..
         }
@@ -143,38 +128,38 @@ fn capture_feedback(
             let received = counts(*frames, *packets);
             if live.paused {
                 (
-                    "已冻结",
+                    tr!(live_frozen),
                     colors::warning(),
-                    format!("仍在接收 · {received}  /  快照 {indexed_frames} 条 · 已索引 {size}"),
+                    tr!(live_frozen_progress, received, indexed_frames, size),
                 )
             } else if live.following {
                 (
-                    "实时跟随",
+                    tr!(live_following),
                     colors::audio(),
-                    format!("已接收 {received} · 已索引 {size}"),
+                    tr!(live_progress, received, size),
                 )
             } else {
                 (
-                    "位置已固定",
+                    tr!(live_held),
                     colors::accent(),
-                    format!("仍在接收 · {received} · 已索引 {size}"),
+                    tr!(live_held_progress, received, size),
                 )
             }
         }
         LiveStatus::Stopped { .. } => (
-            "已停止",
+            tr!(live_stopped),
             colors::text_secondary(),
-            format!("保留 {}", retained()),
+            tr!(live_retained, retained()),
         ),
         LiveStatus::Failed(CaptureIssue::Limit { .. }) => (
-            "已达上限",
+            tr!(live_full),
             colors::warning(),
-            format!("已停止采集 · 保留 {}", retained()),
+            tr!(live_limited, retained()),
         ),
         LiveStatus::Failed(error) => (
-            "接收中断",
+            tr!(live_interrupted),
             colors::danger(),
-            format!("{} · 保留 {}", failure_reason(error), retained()),
+            tr!(live_failure, failure_reason(error), retained()),
         ),
     }
 }
@@ -214,7 +199,7 @@ impl LiveBar {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴 HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP 或 MoQ 地址")
+                .placeholder(tr!(live_placeholder))
                 .masked(true)
         });
 
@@ -236,12 +221,20 @@ impl LiveBar {
             cx.notify();
         });
         let sub_input = cx.subscribe_in(&url_input, window, Self::on_input_event);
+        let language = cx.observe_global_in::<crate::platform::language::LanguageSettings>(
+            window,
+            |this, window, cx| {
+                this.url_input.update(cx, |input, cx| {
+                    input.set_placeholder(tr!(live_placeholder), window, cx);
+                });
+            },
+        );
 
         Self {
             services,
             url_input,
             strip_transport: false,
-            _subscriptions: vec![sub_store, sub_input],
+            _subscriptions: vec![sub_store, sub_input, language],
         }
     }
 
@@ -338,21 +331,21 @@ impl LiveBar {
         let invalid = !url.trim().is_empty() && protocol.is_none();
         let http = protocol.is_some_and(LiveProtocol::supports_strip);
         let warning = if self.strip_transport && http {
-            "保留媒体和播放清单。采集后无法恢复 HTTP 请求、响应、分块和尾部字段。"
+            tr!(live_strip_help)
         } else if http {
-            "保留完整 HTTP 字节。查看时可随时隐藏传输层。"
+            tr!(live_keep_help)
         } else if invalid {
-            "请检查协议和主机名。支持 HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP 和 MoQ。"
+            tr!(live_invalid)
         } else {
-            "直播会在新来源中打开。达到容量或记录数上限时停止接收，已收数据仍可查看。"
+            tr!(live_help)
         };
         let strip = Checkbox::new("live-strip-transport")
             .small()
             .flex_none()
-            .label("仅采集媒体层")
+            .label(tr!(live_strip))
             .checked(self.strip_transport)
             .disabled(pending)
-            .tooltip("Strip transport · 不保存 HTTP 传输层字节，仅对本次连接生效")
+            .tooltip(tr!(live_strip_hint))
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.strip_transport = *checked;
                 cx.notify();
@@ -362,12 +355,12 @@ impl LiveBar {
                 div()
                     .flex_none()
                     .text_color(colors::text_secondary())
-                    .child("直播地址"),
+                    .child(tr!(live_url)),
             )
             .child(
                 div().flex_1().min_w(px(136.)).child(
                     Input::new(&self.url_input)
-                        .aria_label("直播地址")
+                        .aria_label(tr!(live_url))
                         .small()
                         .mask_toggle()
                         .readonly(pending),
@@ -378,18 +371,26 @@ impl LiveBar {
             })
             .child(
                 primary("live-connect-btn")
-                    .label(if pending { "正在连接…" } else { "连接" })
-                    .tooltip("在新来源打开直播 · Enter")
+                    .label(if pending {
+                        tr!(live_connecting_progress)
+                    } else {
+                        tr!(stage_connection)
+                    })
+                    .tooltip(tr!(live_open))
                     .disabled(!enabled)
                     .on_click(cx.listener(|this, _, w, cx| this.connect_current_url(w, cx))),
             )
             .child(
                 tool("live-cancel-btn")
-                    .label(if pending { "隐藏" } else { "取消" })
-                    .tooltip(if pending {
-                        "在后台继续连接"
+                    .label(if pending {
+                        tr!(filter_bar_hide)
                     } else {
-                        "丢弃地址并关闭 · Esc"
+                        tr!(export_cancel)
+                    })
+                    .tooltip(if pending {
+                        tr!(live_background)
+                    } else {
+                        tr!(live_close)
                     })
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
@@ -469,8 +470,7 @@ impl LiveBar {
         let position = tab
             .inspected_frame()
             .filter(|_| running && (live.paused || !live.following));
-        let detail =
-            position.map_or_else(|| detail.clone(), |id| format!("查看 #{} · {detail}", id.0));
+        let detail = position.map_or_else(|| detail.clone(), |id| tr!(live_view, detail, id.0));
         let compact = width < px(980.) * crate::design::current().text_size.factor();
         let at_head = live.following && !live.paused;
         let control = |button: gpui_kit::component::button::Button, act: Control| {
@@ -495,9 +495,9 @@ impl LiveBar {
                     colors::audio()
                 };
                 let label = if percent == 0 {
-                    "采集额度 <1%".to_string()
+                    tr!(live_low_usage).to_string()
                 } else {
-                    format!("采集额度 {percent}%")
+                    tr!(live_usage, percent)
                 };
                 el.child(
                     readout("live-budget", format!("{label} · {explanation}"))
@@ -529,27 +529,19 @@ impl LiveBar {
             .when_some(transport, |el, view| {
                 if view == TransportView::NotCaptured {
                     return el.child(
-                        readout(
-                            "live-media-only",
-                            "未采集 HTTP，重新连接时关闭仅采集媒体层才能查看",
-                        )
-                        .flex_none()
-                        .child(StatusBadge::new("未采集 HTTP").config())
-                        .tooltip(|w, cx| {
-                            Tooltip::new(
-                                "此来源缺少 HTTP 字节。重新连接时取消「仅采集媒体层」即可保留。",
-                            )
-                            .build(w, cx)
-                        }),
+                        readout("live-media-only", tr!(live_no_http_hint))
+                            .flex_none()
+                            .child(StatusBadge::new(tr!(live_no_http)).config())
+                            .tooltip(|w, cx| Tooltip::new(tr!(live_reconnect)).build(w, cx)),
                     );
                 }
                 el.child(
                     Checkbox::new(("live-strip-view", id.0 as usize))
                         .small()
                         .flex_none()
-                        .label("隐藏 HTTP")
+                        .label(tr!(live_hide_http))
                         .checked(view == TransportView::MediaOnly)
-                        .tooltip("仅影响当前视图。仍会采集 HTTP 字节，取消勾选即可显示。")
+                        .tooltip(tr!(live_hide_hint))
                         .on_click(cx.listener(move |this, checked: &bool, w, cx| {
                             if this.services.engine.read(cx).active_tab().id == id {
                                 this.services.dispatch(
@@ -565,14 +557,14 @@ impl LiveBar {
                 el.child(control(
                     action("live-follow-btn")
                         .label(if at_head {
-                            "固定位置"
+                            tr!(live_hold)
                         } else {
-                            "回到实时"
+                            tr!(live_resume_live)
                         })
                         .tooltip(if at_head {
-                            "固定当前选择，界面继续更新已收数据"
+                            tr!(live_hold_hint)
                         } else {
-                            "恢复界面更新，跟随最新可见帧"
+                            tr!(live_resume_hint)
                         })
                         .when(at_head, |btn| btn.outline())
                         .when(!at_head, |btn| btn.primary()),
@@ -587,22 +579,22 @@ impl LiveBar {
                             IconName::Pause
                         })
                         .label(if live.paused {
-                            "恢复更新"
+                            tr!(live_resume)
                         } else {
-                            "冻结快照"
+                            tr!(live_freeze)
                         })
                         .tooltip(if live.paused {
-                            "显示后台已收数据，保留当前查看位置"
+                            tr!(live_resume_data)
                         } else {
-                            "停止更新界面，后台继续接收直到达到上限"
+                            tr!(live_freeze_hint)
                         }),
                     Control::Freeze,
                 ))
                 .when(keyframe, |el| {
                     el.child(control(
                         tool("live-idr-btn")
-                            .label("请求关键帧")
-                            .tooltip("向服务器请求一张新的关键帧"),
+                            .label(tr!(live_keyframe))
+                            .tooltip(tr!(live_keyframe_hint)),
                         Control::Keyframe,
                     ))
                 })
@@ -612,8 +604,8 @@ impl LiveBar {
                     action("live-stop-btn")
                         .danger()
                         .icon(IconName::Square)
-                        .label("停止采集")
-                        .tooltip("结束接收，保留最后一份快照供回看"),
+                        .label(tr!(live_stop))
+                        .tooltip(tr!(live_stop_hint)),
                     Control::Stop,
                 ))
             })
@@ -714,11 +706,11 @@ mod tests {
         }
         assert!(failure_reason(&CaptureIssue::MissingInit).contains("moov"));
         assert!(failure_reason(&CaptureIssue::MissingFragment).contains("moof"));
-        assert_eq!(failure_reason(&CaptureIssue::Refused), TEXT.capture_refused);
+        assert_eq!(failure_reason(&CaptureIssue::Refused), tr!(capture_refused));
         for status in [401, 403, 404, 503] {
             assert_eq!(
                 failure_reason(&CaptureIssue::HttpStatus(status)),
-                TEXT.capture_status.replace("{status}", &status.to_string())
+                tr!(capture_status, status)
             );
         }
     }

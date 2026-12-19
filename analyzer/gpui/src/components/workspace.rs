@@ -1,6 +1,6 @@
 //! Window chrome shared by the workbench and the component gallery.
 //! No services, input paths or media data cross this boundary.
-use analyzer_app::AnalysisView;
+use analyzer_app::{AnalysisView, tr};
 use gpui::{
     App, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, assets::IconName, div,
@@ -15,16 +15,6 @@ use crate::design::{
     metrics,
 };
 
-pub fn view_name(view: AnalysisView) -> &'static str {
-    match view {
-        AnalysisView::Overview => "概览",
-        AnalysisView::Timing => "时序",
-        AnalysisView::Bitstream => "码流",
-        AnalysisView::Video => "视频",
-        AnalysisView::Audio => "音频",
-    }
-}
-
 pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) -> Button {
     let title = title.into();
     tool("source-picker")
@@ -35,8 +25,8 @@ pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) 
         } else {
             IconName::File
         })
-        .accessibility_label(format!("来源 · {title}"))
-        .tooltip(format!("{title} · 切换来源、打开文件或连接直播"))
+        .accessibility_label(tr!(workspace_source, title))
+        .tooltip(tr!(workspace_switch, title))
         .child(
             div()
                 .truncate()
@@ -52,7 +42,7 @@ pub fn source_button(title: impl Into<SharedString>, live: bool, width: Pixels) 
 }
 
 pub fn command_button(layout: Workspace) -> Button {
-    let label = "命令与定位 · ⌘K";
+    let label = tr!(workspace_command_key);
     if layout.docking != Docking::Both {
         return icon_button("cmd-palette-btn", IconName::Search, label);
     }
@@ -70,7 +60,7 @@ pub fn command_button(layout: Workspace) -> Button {
                 .flex_1()
                 .ml_1()
                 .truncate()
-                .child("命令与定位"),
+                .child(tr!(workspace_commands)),
         )
         .child(keycap("⌘ K"))
 }
@@ -133,17 +123,17 @@ pub fn view_tabs(
     select: impl Fn(AnalysisView, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let entries = AnalysisView::ALL.into_iter().enumerate().map(|(i, view)| {
-        let label = view_name(view);
+        let label = view.label();
         let enabled = available(view);
         let (icon, summary) = match view {
-            AnalysisView::Overview => (IconName::LayoutDashboard, "来源、轨道与问题"),
-            AnalysisView::Timing => (IconName::ChartNoAxesGantt, "比较轨道的时间戳和顺序"),
-            AnalysisView::Bitstream => (IconName::Binary, "逐层展开语法和原始字节"),
-            AnalysisView::Video => (IconName::Film, "画面、引用关系与像素"),
-            AnalysisView::Audio => (IconName::AudioLines, "采样、频谱与试听"),
+            AnalysisView::Overview => (IconName::LayoutDashboard, tr!(workspace_overview)),
+            AnalysisView::Timing => (IconName::ChartNoAxesGantt, tr!(workspace_timing)),
+            AnalysisView::Bitstream => (IconName::Binary, tr!(workspace_syntax)),
+            AnalysisView::Video => (IconName::Film, tr!(workspace_video)),
+            AnalysisView::Audio => (IconName::AudioLines, tr!(workspace_audio)),
         };
         let hint = if !enabled {
-            format!("当前来源没有可分析的{label}帧")
+            tr!(workspace_unavailable, label)
         } else if keys {
             format!("{label} · {summary}  {}", i + 1)
         } else {

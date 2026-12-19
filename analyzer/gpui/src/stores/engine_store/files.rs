@@ -5,21 +5,33 @@ use analyzer_runtime::{
     OpenTarget,
     files::{FileProgress, FileRequest},
 };
+use yams_diagnostics::DiagnosticReport;
+
+// Keep stable diagnostic identifiers next to the localized explanation.
+pub(super) fn file_failure(
+    error: &analyzer_core::AnalyzerError,
+    subject: impl Fn(Language) -> String,
+) -> Notice {
+    let report =
+        DiagnosticReport::capture(error).with_fallback(error.diagnostic_or("analyzer.failed"));
+    Notice::new(|language| {
+        format!(
+            "{} · {} ({report})",
+            subject(language),
+            language.analyzer_error(error)
+        )
+    })
+}
 
 fn open_failure(
     task_id: TaskId,
     target: OpenTarget,
     error: analyzer_core::AnalyzerError,
-) -> String {
-    let (kind, file, subject) = match target {
-        OpenTarget::File(index) => (
-            "file",
-            Some(index + 1),
-            TEXT.file_number
-                .replace("{number}", &(index + 1).to_string()),
-        ),
-        OpenTarget::Mp4Pair => ("mp4_pair", None, TEXT.mp4_pair_failed.to_owned()),
-        OpenTarget::Example => ("example", None, TEXT.example_file.to_owned()),
+) -> Notice {
+    let (kind, file) = match target {
+        OpenTarget::File(index) => ("file", Some(index + 1)),
+        OpenTarget::Mp4Pair => ("mp4_pair", None),
+        OpenTarget::Example => ("example", None),
     };
     log_failure!(
         WARN,
@@ -31,7 +43,11 @@ fn open_failure(
         input = kind,
         file = file
     );
-    format!("{subject} · {}", error.public_message())
+    file_failure(&error, |language| match target {
+        OpenTarget::File(index) => language.file_number(&(index + 1)),
+        OpenTarget::Mp4Pair => language.mp4_pair_failed().to_owned(),
+        OpenTarget::Example => language.example_file().to_owned(),
+    })
 }
 
 pub(crate) struct Opening {
@@ -136,10 +152,14 @@ fn failed_file_opens_report_the_selection_once_without_paths() {
     let batch = FileRequest::default().run(vec![dir.path().join("PRIVATE.flv")]);
     let (target, error) = batch.errors.into_iter().next().unwrap();
     let message = open_failure(TaskId(23), target, error);
-    assert!(
-        message.contains(&TEXT.file_number.replace("{number}", "1"))
-            && message.contains("io.not_found")
-    );
+    for (language, prefix) in [
+        (Language::English, "File 1"),
+        (Language::SimplifiedChinese, "第 1 个文件"),
+    ] {
+        let text = message.text(language);
+        assert!(text.starts_with(prefix) && text.contains("io.not_found"));
+        assert!(!text.contains("PRIVATE"));
+    }
     let observed = logs.contents();
     assert_eq!(observed.lines().count(), 1);
     for field in [
@@ -151,5 +171,5 @@ fn failed_file_opens_report_the_selection_once_without_paths() {
     ] {
         assert!(observed.contains(field), "{observed}");
     }
-    assert!(!message.contains("PRIVATE") && !observed.contains("PRIVATE"));
+    assert!(!observed.contains("PRIVATE"));
 }
