@@ -5,10 +5,10 @@ use std::{
 };
 
 use analyzer_core::{
-    AnalysisSession, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind, FrameTime,
-    HttpMediaMapping, HttpPartKind, HttpRecord, InputFormat, InspectTarget, MediaFrame, MediaTrack,
-    PacketId, PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, SubUnit,
-    SubUnitId, SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
+    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind,
+    FrameTime, HttpMediaMapping, HttpPartKind, HttpRecord, InputFormat, InspectTarget, MediaFrame,
+    MediaTrack, PacketId, PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId,
+    SubUnit, SubUnitId, SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
     ingest::{
         IngestDraft, avc_nalu_label,
         flv::FlvTagIndexer,
@@ -34,6 +34,7 @@ use httpflv_client::engine::FlvStreamDemuxConfig;
 use media_core::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::WireEncode;
+use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure};
 
 /// The sink and the wire tap can publish in either order. Session-local IDs refer to
 /// different address spaces, and one packet can be shared by several media frames.
@@ -263,6 +264,8 @@ struct VideoTrack {
 /// Incrementally index a single capture. The client supplies actual FLV tags for
 /// HTTP-FLV. Other transports retain packets and reconstructed media separately.
 pub struct LiveSessionAccumulator {
+    flv_failures: FailureCount,
+    mp4_failures: SampleFailures,
     name: String,
     format: InputFormat,
     wire_buf: CaptureBytes,
@@ -283,7 +286,30 @@ pub struct LiveSessionAccumulator {
     published_packets: usize,
 }
 
+// A live viewer can keep the next sample. A local recording must account
+// for every delivered frame and return the first indexing error to its owner.
+enum SampleFailures {
+    Live(FailureCount),
+    Recording(Option<AnalyzerError>),
+}
+
 impl LiveSessionAccumulator {
+    pub(crate) fn recording(name: impl Into<String>) -> Self {
+        Self {
+            mp4_failures: SampleFailures::Recording(None),
+            ..Self::new(name, InputFormat::Mp4)
+        }
+    }
+
+    pub(crate) fn check_recording(&mut self) -> analyzer_core::AnalyzerResult<()> {
+        if let SampleFailures::Recording(error) = &mut self.mp4_failures
+            && let Some(error) = error.take()
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn new(name: impl Into<String>, format: InputFormat) -> Self {
         let name = name.into();
         let name = if name.contains("://") {
@@ -311,6 +337,8 @@ impl LiveSessionAccumulator {
             builder: SessionBuilder::new(format, origin),
             flv: FlvTagIndexer::default(),
             mp4: Mp4Indexer::default(),
+            flv_failures: FailureCount::default(),
+            mp4_failures: SampleFailures::Live(FailureCount::default()),
             http: HttpProgress::default(),
             lineage: Lineage::default(),
             video_track_idx: None,
@@ -376,7 +404,36 @@ impl LiveSessionAccumulator {
                 self.builder.mark_prefix_changed();
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "Invalid ISO BMFF frame provenance"),
+            Err(error) => match &mut self.mp4_failures {
+                SampleFailures::Live(failures) => {
+                    if let Some(count) = failures.record() {
+                        log_failure!(
+                            WARN,
+                            "analyzer.index_mp4",
+                            &error,
+                            error.diagnostic_or("mp4.sample"),
+                            "Skipped ISO BMFF sample with invalid source",
+                            count = count,
+                            frame_seq = seq,
+                            track_id = source.sample.track_id,
+                            init = init.0
+                        );
+                    }
+                }
+                SampleFailures::Recording(first) => {
+                    first.get_or_insert_with(|| {
+                        let context = frame!(
+                            "recording.index_sample",
+                            frame_seq = seq,
+                            track_id = source.sample.track_id,
+                            init = init.0
+                        )
+                        .with_reason(error.diagnostic());
+                        ContextError::with_frame(error, context)
+                            .into_variant(AnalyzerError::RecordingSample)
+                    });
+                }
+            },
         }
     }
 
@@ -445,7 +502,18 @@ impl LiveSessionAccumulator {
         let offset = self.wire_buf.len();
         if let Err(err) = self.flv.push_tag(&mut self.draft, tag, offset) {
             // Only successfully parsed whole tags belong to the reconstructed file.
-            tracing::warn!(%err, "skipping unindexable FLV tag");
+            if let Some(count) = self.flv_failures.record() {
+                log_failure!(
+                    WARN,
+                    "analyzer.index_flv",
+                    &err,
+                    err.diagnostic_or("flv.tag"),
+                    "Skipped unindexable FLV tag",
+                    count = count,
+                    offset = offset,
+                    bytes = tag.len()
+                );
+            }
             return;
         }
         let header = self
@@ -1554,6 +1622,7 @@ impl LiveSessionAccumulator {
         delivered: usize,
         observer: &mut dyn analyzer_core::IndexObserver,
     ) -> analyzer_core::AnalyzerResult<AnalysisSession> {
+        self.check_recording()?;
         if self.draft.frames.len() != delivered || !self.lineage.mp4_media.is_empty() {
             return Err(analyzer_core::AnalyzerError::InvalidRange(
                 "a delivered sample could not be linked to its original boxes".into(),
@@ -1601,6 +1670,105 @@ mod tests {
     use codec_common::audio::{
         AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
     };
+
+    #[test]
+    fn failed_indexes_are_sampled_per_capture_or_returned_to_the_recording_owner() {
+        use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
+        use yams_diagnostics::typed_causes;
+
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut flv = LiveSessionAccumulator::new("PRIVATE", InputFormat::Flv);
+        let original = flv.stats();
+        for ts in 0..9 {
+            flv.push_flv_tag(ts, &Bytes::from_static(b"\x08\0\0"));
+        }
+        assert_eq!(flv.flv_failures.total(), 9);
+        assert_eq!(flv.stats(), original);
+        let fail = |acc: &mut LiveSessionAccumulator| {
+            let now = Instant::now();
+            let init = TapUnitId(1);
+            acc.push_tap_event(
+                now,
+                TapEvent::TransportUnit {
+                    id: init,
+                    direction: TapDir::Rx,
+                    kind: TapTransportKind::IsobmffBox { box_type: *b"moov" },
+                    payload: Bytes::from_static(b"\0\0\0\x08moov"),
+                },
+            );
+            for frame_seq in 1..=9 {
+                let config = AudioConfig::Opus(OpusConfig::default());
+                acc.push_media_frame(SequencedMediaFrame {
+                    frame_seq,
+                    received_at: now,
+                    frame: StreamMediaFrame::AudioConfig {
+                        timestamp_nano: 0,
+                        audio_format: config.audio_format().unwrap(),
+                        config: Box::new(config),
+                    },
+                });
+                acc.push_tap_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::FrameLineage {
+                        frame_seq,
+                        units: Default::default(),
+                        missing_fragments: 0,
+                        is_keyframe: true,
+                        source: Some(TapSampleSource {
+                            init,
+                            discontinuity_sequence: None,
+                            sample: SampleSource {
+                                track_id: 7,
+                                generation: 0,
+                                description_index: 1,
+                                payload: SamplePayload::Description(SourceSpan {
+                                    offset: 8,
+                                    size: frame_seq as u32,
+                                }),
+                            },
+                        }),
+                    }),
+                );
+            }
+            assert_eq!(acc.stats(), (0, 1, 8));
+        };
+        let mut live = LiveSessionAccumulator::new("PRIVATE", InputFormat::Mp4);
+        fail(&mut live);
+        let observed = logs.contents();
+        for operation in ["analyzer.index_flv", "analyzer.index_mp4"] {
+            let lines: Vec<_> = observed.lines().filter(|l| l.contains(operation)).collect();
+            assert_eq!(lines.len(), 4, "{observed}");
+            for (line, count) in lines.iter().zip([1, 2, 4, 8]) {
+                assert!(line.contains(&format!("count={count}")), "{line}");
+            }
+        }
+        assert!(observed.contains("wire.unexpected_eof"), "{observed}");
+        assert!(observed.contains("mp4.sample_range"));
+        assert!(!observed.contains("PRIVATE"));
+
+        let mut recording = LiveSessionAccumulator::recording("PRIVATE");
+        fail(&mut recording);
+        let error = recording.finish_recording(vec![], 9, &mut ()).unwrap_err();
+        assert!(matches!(error, AnalyzerError::RecordingSample(_)));
+        assert!(typed_causes::<AnalyzerError>(&error).any(|e| matches!(
+            e,
+            AnalyzerError::SampleRange {
+                packet: 0,
+                offset: 8,
+                size: 1,
+                available: 8
+            }
+        )));
+        assert!(error.public_message().contains("frame_seq=1 track_id=7"));
+        assert_eq!(logs.contents(), observed);
+    }
 
     #[test]
     fn live_opus_indexes_demuxed_payloads_and_rejects_multistream_layouts() {

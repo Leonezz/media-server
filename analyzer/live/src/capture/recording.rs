@@ -226,7 +226,7 @@ pub fn open_recording_observed(
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let at = Instant::now();
-    let mut recording = LiveSessionAccumulator::new(name, InputFormat::Mp4);
+    let mut recording = LiveSessionAccumulator::recording(name);
     let feed = Arc::new(Feed::new(InputFormat::Mp4, LIMITS, 0));
     let mut sink = CaptureWriter(feed.clone());
     let tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), true);
@@ -282,6 +282,7 @@ pub fn open_recording_observed(
             observer.checkpoint(phase)?;
             for input in pending {
                 input.apply(&mut recording, Some(at));
+                recording.check_recording()?;
             }
             result
         }))?;

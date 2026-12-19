@@ -26,6 +26,23 @@ pub enum AnalyzerError {
     #[error("ISO BMFF: {0}")]
     Mp4(#[from] mp4_adapter::errors::Mp4AdapterError),
 
+    #[context]
+    #[error("could not index a recorded media sample")]
+    RecordingSample,
+    #[error(
+        "sample outside its ISO BMFF box (packet {packet}, offset {offset}, size {size}, available {available})"
+    )]
+    SampleRange {
+        packet: u32,
+        offset: u64,
+        size: u32,
+        available: usize,
+    },
+    #[error("missing or inconsistent MP4 source box for track {track_id}")]
+    InvalidSampleSource { track_id: u32, init: u32 },
+    #[error("sample codec differs from MP4 track {track_id}")]
+    SampleCodecMismatch { track_id: u32, init: u32 },
+
     #[error("unsupported or unrecognized input format: {0}")]
     UnsupportedFormat(String),
 
@@ -83,6 +100,25 @@ impl Diagnostic for AnalyzerError {
             Self::Cancelled => reason!("analyzer.cancelled"),
             Self::Io(error) => return error.diagnostic(),
             Self::Mp4(error) => return error.diagnostic(),
+            Self::RecordingSample(source) => source.diagnostic_or("recording.sample"),
+            Self::SampleRange {
+                packet,
+                offset,
+                size,
+                available,
+            } => reason!(
+                "mp4.sample_range",
+                packet = *packet,
+                offset = *offset,
+                size = *size,
+                available = *available
+            ),
+            Self::InvalidSampleSource { track_id, init } => {
+                reason!("mp4.sample_source", track_id = *track_id, init = *init)
+            }
+            Self::SampleCodecMismatch { track_id, init } => {
+                reason!("mp4.sample_codec", track_id = *track_id, init = *init)
+            }
             Self::RecordingRuntime(_) => reason!("analyzer.runtime"),
             Self::LocalHls(source) | Self::LocalDash(source) => {
                 source.diagnostic_or("analyzer.recording")
