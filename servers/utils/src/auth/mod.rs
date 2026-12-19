@@ -299,6 +299,26 @@ impl<T> AuthorizedRequest<T> {
     }
 }
 
+/// Kept separate from policy denials so protocols can distinguish an outage
+/// from a credential challenge without interpreting provider text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuthUnavailable {
+    #[error("authorization provider unavailable")]
+    Provider,
+    #[error("authorization capacity exhausted")]
+    Capacity {
+        close: bool,
+        #[source]
+        source: Arc<tokio::sync::TryAcquireError>,
+    },
+    #[error("authentication deadline exceeded")]
+    Timeout {
+        timeout_ms: u64,
+        #[source]
+        source: Arc<tokio::time::error::Elapsed>,
+    },
+}
+
 #[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
     #[error("authentication required")]
@@ -309,7 +329,11 @@ pub enum AuthError {
     #[error("forbidden")]
     Forbidden { reason: String },
     #[error("authorization temporarily unavailable")]
-    Unavailable,
+    Unavailable {
+        #[source]
+        source: AuthUnavailable,
+        at: yams_diagnostics::SourceLocation,
+    },
 }
 impl fmt::Debug for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -327,7 +351,31 @@ impl AuthError {
         match self {
             Self::Unauthorized { .. } => yams_diagnostics::reason!("auth.unauthorized"),
             Self::Forbidden { .. } => yams_diagnostics::reason!("auth.forbidden"),
-            Self::Unavailable => yams_diagnostics::reason!("auth.unavailable"),
+            Self::Unavailable { source, at } => {
+                let reason = yams_diagnostics::reason!("auth.unavailable").with_origin(*at);
+                match source {
+                    AuthUnavailable::Provider => reason.field("cause", "provider"),
+                    AuthUnavailable::Capacity { close, .. } => {
+                        reason.field("cause", "capacity").field("close", *close)
+                    }
+                    AuthUnavailable::Timeout { timeout_ms, .. } => reason
+                        .field("cause", "timeout")
+                        .field("timeout_ms", *timeout_ms),
+                }
+            }
+        }
+    }
+
+    #[track_caller]
+    pub fn unavailable() -> Self {
+        Self::outage(AuthUnavailable::Provider)
+    }
+
+    #[track_caller]
+    fn outage(source: AuthUnavailable) -> Self {
+        Self::Unavailable {
+            source,
+            at: yams_diagnostics::SourceLocation::caller(),
         }
     }
 

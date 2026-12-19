@@ -1,4 +1,41 @@
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
+
+/// Account for the final HTTP result, including errors before dispatch. A
+/// dropped request has no status. Domain events below describe separate facts.
+pub(crate) struct PendingSignaling(Option<&'static str>);
+
+impl PendingSignaling {
+    pub(crate) fn begin(method: &Method, route: &str) -> Option<Self> {
+        let endpoint = match (method, route) {
+            (&Method::POST, "/webrtc/v1/whip/{app}/{stream}") => "whip",
+            (&Method::POST, "/webrtc/v1/whep/{app}/{stream}") => "whep",
+            (&Method::PATCH, "/webrtc/v1/resource/{session_id}") => "patch",
+            (&Method::DELETE, "/webrtc/v1/resource/{session_id}") => "delete",
+            (&Method::PATCH, "/webrtc/v1/resource/{session_id}/layer") => "select_layer",
+            (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => "reset_layer",
+            _ => return None,
+        };
+        Some(Self(Some(endpoint)))
+    }
+
+    pub(crate) fn on_status(mut self, status: StatusCode) {
+        if let Some(endpoint) = self.0.take() {
+            observability::counter!("yams.webrtc.signaling_requests_total",
+                "endpoint" => endpoint, "status" => status.as_str().to_owned())
+            .increment(1);
+        }
+    }
+}
+
+impl Drop for PendingSignaling {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.0 {
+            observability::counter!("yams.webrtc.signaling_cancelled_before_headers_total",
+                "endpoint" => endpoint)
+            .increment(1);
+        }
+    }
+}
 
 /// Domain probe for HTTP WHIP / WHEP signaling endpoints.
 pub(crate) struct WebRtcSignalingObs;
@@ -13,12 +50,6 @@ impl WebRtcSignalingObs {
         if !hub.is_active() {
             return;
         }
-        observability::counter!(
-            "yams.webrtc.signaling_requests_total",
-            "endpoint" => endpoint,
-            "status" => "201"
-        )
-        .increment(1);
         observability::obs_event!(
             hub.events(),
             Info,
@@ -39,12 +70,6 @@ impl WebRtcSignalingObs {
         if !hub.is_active() {
             return;
         }
-        observability::counter!(
-            "yams.webrtc.signaling_requests_total",
-            "endpoint" => endpoint,
-            "status" => status.as_u16().to_string()
-        )
-        .increment(1);
         observability::obs_event!(
             hub.events(),
             Warn,
@@ -56,21 +81,6 @@ impl WebRtcSignalingObs {
         );
     }
 
-    pub(crate) fn on_service_unavailable(
-        hub: &observability::ObservabilityHub,
-        endpoint: &'static str,
-    ) {
-        if !hub.is_active() {
-            return;
-        }
-        observability::counter!(
-            "yams.webrtc.signaling_requests_total",
-            "endpoint" => endpoint,
-            "status" => "503"
-        )
-        .increment(1);
-    }
-
     pub(crate) fn on_patched(
         hub: &observability::ObservabilityHub,
         session_id: &str,
@@ -80,12 +90,6 @@ impl WebRtcSignalingObs {
         if !hub.is_active() {
             return;
         }
-        observability::counter!(
-            "yams.webrtc.signaling_requests_total",
-            "endpoint" => "patch",
-            "status" => status.as_u16().to_string()
-        )
-        .increment(1);
         if status.is_success() {
             observability::obs_event!(
                 hub.events(),
@@ -108,21 +112,8 @@ impl WebRtcSignalingObs {
         }
     }
 
-    pub(crate) fn on_deleted(
-        hub: &observability::ObservabilityHub,
-        session_id: &str,
-        deleted: bool,
-    ) {
-        if !hub.is_active() {
-            return;
-        }
-        if deleted {
-            observability::counter!(
-                "yams.webrtc.signaling_requests_total",
-                "endpoint" => "delete",
-                "status" => "200"
-            )
-            .increment(1);
+    pub(crate) fn on_deleted(hub: &observability::ObservabilityHub, session_id: &str) {
+        if hub.is_active() {
             observability::obs_event!(
                 hub.events(),
                 Info,
@@ -130,13 +121,6 @@ impl WebRtcSignalingObs {
                 "signaling.deleted",
                 node = (session_id).to_string(),
             );
-        } else {
-            observability::counter!(
-                "yams.webrtc.signaling_requests_total",
-                "endpoint" => "delete",
-                "status" => "404"
-            )
-            .increment(1);
         }
     }
 }

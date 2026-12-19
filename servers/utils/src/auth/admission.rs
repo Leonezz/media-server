@@ -11,8 +11,8 @@ use utils::net::BrowserOrigins;
 
 use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
-    AuthRequest, Authenticator, AuthorizedRequest, Decision, Grant, Identity, Intent,
-    ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
+    AuthRequest, AuthUnavailable, Authenticator, AuthorizedRequest, Decision, Grant, Identity,
+    Intent, ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
     RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
 };
 
@@ -361,18 +361,29 @@ impl AdmissionService {
         close: bool,
     ) -> Result<Identity, AuthError> {
         let lane = if close { &self.close } else { &self.requests };
-        let _lease = lane.try_acquire().map_err(|_| AuthError::Unavailable)?;
+        let _lease = lane.try_acquire().map_err(|source| {
+            AuthError::outage(AuthUnavailable::Capacity {
+                close,
+                source: Arc::new(source),
+            })
+        })?;
         let request = AuthRequest {
             meta,
             credential,
             rtsp,
         };
+        const TIMEOUT_MS: u64 = 3000;
         let identity = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_millis(TIMEOUT_MS),
             self.authenticator.authenticate(&request),
         )
         .await
-        .map_err(|_| AuthError::Unavailable)??;
+        .map_err(|source| {
+            AuthError::outage(AuthUnavailable::Timeout {
+                timeout_ms: TIMEOUT_MS,
+                source: Arc::new(source),
+            })
+        })??;
         if identity.subject == Subject::Anonymous && credential != &AuthCredential::None
             || identity.expires_at.is_some_and(|t| t <= Instant::now())
         {

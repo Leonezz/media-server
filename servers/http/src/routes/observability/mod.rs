@@ -21,7 +21,7 @@ use axum::{
 
 pub(crate) use entities::{get_session, get_stream, list_sessions, list_streams};
 pub(crate) use events::{list_events, stream_events};
-pub(crate) use signaling::WebRtcSignalingObs;
+pub(crate) use signaling::{PendingSignaling, WebRtcSignalingObs};
 pub(crate) use system::{
     serve_cpu_profile, serve_moq_endpoint, serve_overview, serve_prometheus, serve_server_info,
     serve_system_cpu,

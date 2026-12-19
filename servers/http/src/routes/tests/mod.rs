@@ -388,6 +388,278 @@ async fn paths_and_parameters_have_one_unambiguous_representation() {
 }
 
 #[tokio::test]
+async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offer() {
+    #[derive(Debug)]
+    struct DenyIce;
+    impl AccessPolicy for DenyIce {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            if matches!(input.action, Action::DiscoverIce(_)) {
+                Err(AuthError::unavailable())
+            } else {
+                Ok(Decision::Allow(Approval::default()))
+            }
+        }
+    }
+    let (bus, mut dispatcher) = channel();
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: StreamCenter::new().handle(),
+        signaling: Some(bus),
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::new(Arc::new(Policy::default()), Arc::new(DenyIce)),
+        client_ice_servers: vec![ice_formats::IceServerConfig::turn(
+            "turn:example.test",
+            "PRIVATE_USER",
+            "PRIVATE_PASS",
+        )],
+        cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
+    });
+    let mut req = request(
+        Method::POST,
+        "/webrtc/v1/whep/app/PRIVATE_STREAM",
+        Body::empty(),
+    );
+    req.headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer approved".parse().unwrap());
+    let (response, claimed) = tokio::join!(app.oneshot(req), async {
+        let Command::Play(call) = dispatcher.recv().await.unwrap() else {
+            panic!("expected WHEP")
+        };
+        call.responder
+            .offer(
+                WhepPlayResponse {
+                    session_id: "session".into(),
+                    sdp: "sdp".into(),
+                    etag: "etag".into(),
+                    has_simulcast: false,
+                },
+                3,
+                || true,
+                std::future::pending(),
+            )
+            .await
+    });
+    let response = response.unwrap();
+    assert!(claimed);
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert!(!response.headers().contains_key(header::LINK));
+    let text = logs.contents();
+    assert_eq!(
+        text.matches("operation=\"http.ice_disclosure\"").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("auth.unavailable") && text.contains("cause=provider"),
+        "{text}"
+    );
+    assert!(!text.contains("PRIVATE"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn authorization_outage_is_reported_once_before_any_body_or_dispatch() {
+    #[derive(Debug)]
+    struct Slow;
+    impl Authenticator for Slow {
+        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let (bus, mut dispatcher) = channel();
+    let app = router(
+        AdmissionService::new(Arc::new(Slow), Arc::new(Policy::default())),
+        bus,
+        &StreamCenter::new(),
+    );
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let stream = futures::stream::poll_fn::<Result<Bytes, std::io::Error>, _>(|_| {
+        panic!("read denied body")
+    });
+    let mut req = request(
+        Method::POST,
+        "/webrtc/v1/whip/live/PRIVATE_STREAM",
+        Body::from_stream(stream),
+    );
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer PRIVATE_TOKEN".parse().unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(dispatcher.recv().await.is_none());
+    let text = logs.contents();
+    assert_eq!(
+        text.matches("code=\"auth.unavailable\"").count(),
+        1,
+        "{text}"
+    );
+    for field in ["cause=timeout", "timeout_ms=3000", "admission.rs:"] {
+        assert!(text.contains(field), "{text}");
+    }
+    assert!(!text.contains("PRIVATE"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_keeps_known_replies_and_marks_only_unconfirmed_commits_unknown() {
+    use tokio_util::sync::CancellationToken;
+    for case in [
+        "confirmed_shutdown",
+        "closed_before",
+        "closed_after",
+        "deadline_before",
+        "deadline_after",
+    ] {
+        let stop = CancellationToken::new();
+        let (bus, mut dispatcher) = channel();
+        let app = router(
+            AdmissionService::local_development(),
+            bus,
+            &StreamCenter::new(),
+        );
+        let mut req = request(Method::DELETE, "/webrtc/v1/resource/session", Body::empty());
+        req.extensions_mut().insert(stop.clone());
+        let mut response = Box::pin(app.oneshot(req));
+        let Command::Delete(call) = (tokio::select! {
+            cmd = dispatcher.recv() => cmd.unwrap(),
+            res = &mut response => panic!("early response {res:?}"),
+        }) else {
+            panic!("expected delete")
+        };
+        if !case.ends_with("before") {
+            assert!(call.responder.begin_mutation());
+        }
+        if case == "confirmed_shutdown" {
+            call.responder
+                .send(Ok(webrtc_signaling::WebRtcDeleteSessionResponse {
+                    deleted: true,
+                }))
+                .unwrap();
+            stop.cancel();
+            assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+            continue;
+        }
+        let mut responder = Some(call.responder);
+        if case.starts_with("closed") {
+            drop(responder.take());
+        } else {
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        }
+        let res = response.await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(res.into_body(), 1024).await.unwrap();
+        if case.ends_with("before") {
+            assert!(body.is_empty(), "{case}");
+        } else {
+            assert_eq!(&body[..], br#"{"code":"outcome_unknown"}"#, "{case}");
+        }
+        if let Some(responder) = responder {
+            assert!(!responder.begin_mutation());
+        }
+    }
+}
+
+#[test]
+fn signaling_response_failure_retains_only_header_identity_and_source() {
+    use crate::routes::whip::build_sdp_created_response;
+    for (id, etag, header) in [
+        ("PRIVATE\n", "ok", "location"),
+        ("session", "PRIVATE\n", "etag"),
+    ] {
+        let error = build_sdp_created_response(id, etag, Bytes::from_static(b"PRIVATE_SDP"), &[])
+            .unwrap_err();
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(yams_diagnostics::find_source::<header::InvalidHeaderValue>(&error).is_some());
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "signaling.invalid_header");
+        assert!(report.to_string().contains(&format!("field={header}")));
+        assert!(!format!("{report} {error:?} {error}").contains("PRIVATE"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resource_shutdown_cannot_hide_a_committed_mutation_or_start_a_queued_one() {
+    use tokio_util::sync::CancellationToken;
+
+    for (method, suffix) in [
+        (Method::DELETE, ""),
+        (Method::PATCH, ""),
+        (Method::PATCH, "/layer"),
+        (Method::DELETE, "/layer"),
+    ] {
+        for committed in [false, true] {
+            let stop = CancellationToken::new();
+            let (bus, mut dispatcher) = channel();
+            let app = router(
+                AdmissionService::local_development(),
+                bus,
+                &StreamCenter::new(),
+            );
+            let path = format!("/webrtc/v1/resource/session{suffix}");
+            let (content_type, body) = if suffix.is_empty() {
+                ("application/sdp", "v=0\r\n")
+            } else {
+                ("application/json", r#"{"layer":"low"}"#)
+            };
+            let mut req = request(method.clone(), &path, Body::from(body));
+            req.extensions_mut().insert(stop.clone());
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            let mut response = Box::pin(app.oneshot(req));
+            let command = tokio::select! {
+                command = dispatcher.recv() => command.unwrap(),
+                res = &mut response => panic!("early response {res:?}"),
+            };
+            let begin = || match &command {
+                Command::Patch(call) => call.responder.begin_mutation(),
+                Command::Delete(call) => call.responder.begin_mutation(),
+                Command::SelectLayer(call) => call.responder.begin_mutation(),
+                _ => panic!("unexpected open"),
+            };
+            if committed {
+                assert!(begin());
+            }
+            stop.cancel();
+            let res = response.await.unwrap();
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = to_bytes(res.into_body(), 1024).await.unwrap();
+            if committed {
+                assert_eq!(
+                    &body[..],
+                    br#"{"code":"outcome_unknown"}"#,
+                    "{method} {suffix}"
+                );
+            } else {
+                assert!(body.is_empty());
+            }
+            assert!(!begin());
+        }
+    }
+}
+
+#[tokio::test]
 async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization() {
     let policy = Arc::new(Policy::default());
     let app = router(

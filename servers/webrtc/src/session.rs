@@ -183,6 +183,35 @@ struct SessionFailures {
     publish_drops: FailureCount,
 }
 
+/// Closing sends the cleanup command and waits for acknowledgement from
+/// the owner of this exact publication or subscription. Bound that wait,
+/// including the fallback after an unexpected session task exit.
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReleaseError {
+    #[context]
+    #[error("WebRTC resource release failed")]
+    Center,
+    #[context]
+    #[error("WebRTC resource release timed out")]
+    Deadline,
+}
+
+pub(crate) async fn settle_release(
+    release: impl Future<Output = StreamCenterResult<()>>,
+) -> Result<(), ReleaseError> {
+    const TIMEOUT_MS: u64 = 10_000;
+    time::timeout(std::time::Duration::from_millis(TIMEOUT_MS), release)
+        .await
+        .ctx(ReleaseError::Deadline, |_| {
+            frame!("webrtc.release", timeout_ms = TIMEOUT_MS)
+                .with_reason(reason!("webrtc.release_timeout"))
+        })?
+        .ctx(ReleaseError::Center, |error| {
+            frame!("webrtc.release").with_reason(error.reason())
+        })
+}
+
 pub enum StreamHandle {
     Publish(Publication),
     Subscribe(Box<Subscription>),
@@ -283,13 +312,14 @@ impl WebRtcSession {
     #[cfg(test)]
     pub(crate) async fn run(self) {
         self.run_until(tokio_util::sync::CancellationToken::new(), None)
-            .await;
+            .await
+            .unwrap();
     }
     pub(crate) async fn run_until(
         mut self,
         shutdown: tokio_util::sync::CancellationToken,
         expiry: Option<tokio::time::Instant>,
-    ) {
+    ) -> Result<(), ReleaseError> {
         let expired = async move {
             match expiry {
                 Some(d) => tokio::time::sleep_until(d).await,
@@ -470,7 +500,7 @@ impl WebRtcSession {
         if let Some(answer) = answer {
             answer.complete(&mut self, Err(closed()));
         }
-        self.cleanup(close_override).await;
+        self.cleanup(close_override).await
     }
 
     fn reject_commands(&mut self) {
@@ -516,7 +546,7 @@ impl WebRtcSession {
                         authorization
                             .authorize_restart()
                             .map_err(|error| match error {
-                                AuthError::Unavailable => WebRtcSignalingError::Unavailable,
+                                AuthError::Unavailable { .. } => WebRtcSignalingError::Unavailable,
                                 _ => WebRtcSignalingError::Forbidden,
                             })
                     });
@@ -671,23 +701,11 @@ impl WebRtcSession {
         }
     }
 
-    async fn cleanup(mut self, reason_override: Option<&'static str>) {
+    async fn cleanup(mut self, reason_override: Option<&'static str>) -> Result<(), ReleaseError> {
         self.engine.finish(Instant::now(), reason_override);
-
-        // Do not advertise a closed session while the source still owns its subscription.
-        let result = match self.stream_handle {
-            StreamHandle::Publish(publication) => publication.close().await,
-            StreamHandle::Subscribe(subscription) => subscription.close().await,
-        };
-        if let Err(error) = result {
-            log_failure!(
-                WARN,
-                "webrtc.release",
-                &error,
-                error.reason(),
-                "Failed to release WebRTC stream",
-                session_id = self.session_id.as_str()
-            );
+        match self.stream_handle {
+            StreamHandle::Publish(publication) => settle_release(publication.close()).await,
+            StreamHandle::Subscribe(subscription) => settle_release(subscription.close()).await,
         }
     }
 }

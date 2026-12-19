@@ -1,4 +1,5 @@
 use ice_formats::IceServerConfig;
+use server_utils::auth::{AuthError, AuthorizedRequest, Grant, Intent};
 use std::time::Duration;
 use webrtc_signaling::{
     WebRtcDeleteSessionRequest, WebRtcPatchPayload, WebRtcPatchSessionRequest,
@@ -69,6 +70,31 @@ pub(super) async fn read_offer(req: Request) -> HttpServerResult<Option<String>>
     Ok(Some(sdp))
 }
 
+/// ICE hints are optional. A denied grant omits them. An unavailable
+/// authorization service also needs an operator-visible diagnostic.
+pub(super) fn ice_disclosure<T: Intent>(
+    ctx: &HttpServerContext,
+    authorization: &AuthorizedRequest<T>,
+) -> Option<Grant> {
+    if ctx.client_ice_servers.is_empty() {
+        return None;
+    }
+    match ctx.auth.ice_disclosure(authorization) {
+        Ok(grant) => Some(grant),
+        Err(error @ AuthError::Unavailable { .. }) => {
+            yams_diagnostics::log_failure!(
+                WARN,
+                "http.ice_disclosure",
+                &error,
+                error.reason(),
+                "Could not authorize optional ICE server hints"
+            );
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 #[tracing::instrument(target = "yams.span", name = "whip.offer", skip_all)]
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
@@ -77,11 +103,7 @@ pub(crate) async fn serve(
 ) -> HttpServerResult<Response> {
     let offer_sdp = read_offer(req).await?.ok_or(StatusCode::BAD_REQUEST)?;
     let stream_key = authorization.payload().stream.to_string();
-    let disclosure = if ctx.client_ice_servers.is_empty() {
-        None
-    } else {
-        ctx.auth.ice_disclosure(&authorization).ok()
-    };
+    let disclosure = ice_disclosure(&ctx, &authorization);
     let req = WhipPublishRequest {
         authorization,
         offer_sdp,
@@ -92,13 +114,9 @@ pub(crate) async fn serve(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .publish(req)
         .await
-        .map_err(|err| {
-            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
-                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "whip");
-            }
-            let status = signaling_status(&err);
+        .inspect_err(|err| {
+            let status = signaling_status(err);
             WebRtcSignalingObs::on_offer_rejected(&ctx.observability, "whip", &stream_key, status);
-            err
         })?;
     let (response, lease) = handoff.take_reply()?;
     let http = build_sdp_created_response(
@@ -123,17 +141,20 @@ pub(crate) async fn serve(
 
 pub(crate) async fn delete_resource(
     State(ctx): State<HttpServerContext>,
-    Resource(authorization): Resource,
+    Resource(authorization, decision): Resource,
 ) -> HttpServerResult<StatusCode> {
     let session_id = authorization.payload().session_id.clone();
     let response = ctx
         .signaling
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-        .delete(WebRtcDeleteSessionRequest { authorization })
+        .delete(WebRtcDeleteSessionRequest {
+            authorization,
+            decision,
+        })
         .await?;
-    WebRtcSignalingObs::on_deleted(&ctx.observability, &session_id, response.deleted);
     Ok(if response.deleted {
+        WebRtcSignalingObs::on_deleted(&ctx.observability, &session_id);
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
@@ -142,7 +163,7 @@ pub(crate) async fn delete_resource(
 
 pub(crate) async fn patch_resource(
     State(ctx): State<HttpServerContext>,
-    Resource(authorization): Resource,
+    Resource(authorization, decision): Resource,
     req: Request,
 ) -> HttpServerResult<Response> {
     let if_match = single_header(req.headers(), header::IF_MATCH)?.map(str::to_owned);
@@ -164,6 +185,7 @@ pub(crate) async fn patch_resource(
     let session_id = authorization.payload().session_id.clone();
     let req = WebRtcPatchSessionRequest {
         authorization,
+        decision,
         if_match,
         payload,
     };
@@ -173,13 +195,9 @@ pub(crate) async fn patch_resource(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .patch(req)
         .await
-        .map_err(|err| {
-            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
-                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "patch");
-            }
-            let status = signaling_status(&err);
+        .inspect_err(|err| {
+            let status = signaling_status(err);
             WebRtcSignalingObs::on_patched(&ctx.observability, &session_id, status, kind);
-            err
         })?;
     match reply {
         WebRtcPatchSessionResponse::NoContent => {
@@ -209,9 +227,15 @@ pub(crate) async fn patch_resource(
     }
 }
 
+#[track_caller]
+pub(super) fn signaling_header(field: &'static str, raw: &str) -> HttpServerResult<HeaderValue> {
+    HeaderValue::from_str(raw).ctx(HttpServerError::SignalingHeader, |_| {
+        frame!("http.signaling_header", field).with_reason(reason!("signaling.invalid_header"))
+    })
+}
+
 fn set_etag(headers: &mut HeaderMap, tag: &str) -> HttpServerResult<()> {
-    let etag = HeaderValue::from_str(&format!("\"{tag}\""))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let etag = signaling_header("etag", &format!("\"{tag}\""))?;
     headers.insert(header::ETAG, etag);
     Ok(())
 }
@@ -221,8 +245,7 @@ fn apply_ice_server_link_headers(
     ice_servers: &[IceServerConfig],
 ) -> HttpServerResult<()> {
     for server in ice_servers {
-        let mut val = HeaderValue::from_str(&server.to_link_header_value())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut val = signaling_header("link", &server.to_link_header_value())?;
         val.set_sensitive(true);
         headers.append(header::LINK, val);
     }
@@ -241,8 +264,7 @@ pub(super) fn build_sdp_created_response(
         header::CONTENT_TYPE,
         HeaderValue::from_static(MIME_APPLICATION_SDP),
     );
-    let loc = HeaderValue::from_str(&format!("/webrtc/v1/resource/{session_id}"))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let loc = signaling_header("location", &format!("/webrtc/v1/resource/{session_id}"))?;
     headers.insert(header::LOCATION, loc);
     set_etag(headers, etag)?;
     apply_ice_server_link_headers(headers, ice_servers)?;

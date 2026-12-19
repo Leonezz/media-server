@@ -235,6 +235,37 @@ async fn routing_errors_keep_the_queue_state_without_exposing_credentials() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn release_deadline_covers_the_actual_close_while_the_center_is_stalled() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let mut service = Box::pin(center.run());
+    let cert = ServerCertificate::generate().unwrap();
+    let (session, ..) = tokio::select! {
+        ready = build_test_session(&handle, Instant::now(), &cert, None, SetupRole::Passive) => ready,
+        _ = &mut service => panic!("center quit"),
+    };
+    let lifetime = session.lifetime();
+    session.cancel.cancel();
+    // Stop polling the center before the session queues its release.
+    let end = session.run_until(tokio_util::sync::CancellationToken::new(), None);
+    let result = time::timeout(Duration::from_secs(11), end).await;
+    let error = result
+        .expect("session hung in Publication::close")
+        .unwrap_err();
+    assert!(matches!(error, ReleaseError::Deadline(_)));
+    assert!(yams_diagnostics::find_source::<time::error::Elapsed>(&error).is_some());
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "webrtc.release_timeout");
+    assert!(report.to_string().contains("timeout_ms=10000"));
+    // Resuming the owner still applies the queued release exactly once.
+    tokio::select! {
+        ack = lifetime.released() => ack.unwrap(),
+        _ = &mut service => panic!("center quit"),
+        _ = time::sleep(Duration::from_secs(1)) => panic!("release was lost"),
+    }
+}
+
 #[tokio::test]
 async fn closing_whip_releases_only_its_own_publication() {
     let (center, _task) = spawn_center();

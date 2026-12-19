@@ -4,7 +4,7 @@ use super::{
     opening::{self, PendingOpens, SessionFactory},
     routes::SessionRoutes,
 };
-use crate::session::SessionCommand;
+use crate::session::{ReleaseError, SessionCommand, settle_release};
 use futures::{FutureExt, future::BoxFuture, stream::FuturesUnordered};
 use server_utils::auth::ResourceAction;
 use std::collections::HashMap;
@@ -20,15 +20,16 @@ use webrtc_signaling::{
 const MAX_SESSIONS: usize = 2048;
 
 type DeleteReply = Responder<WebRtcDeleteSessionResponse>;
-type SessionExit = Result<(tokio::task::Id, ()), tokio::task::JoinError>;
+type Release = (String, Result<(), ReleaseError>);
+type SessionExit = Result<(tokio::task::Id, Result<(), ReleaseError>), tokio::task::JoinError>;
 
 #[derive(Default)]
 pub(super) struct Sessions {
-    pub(super) tasks: JoinSet<()>,
+    pub(super) tasks: JoinSet<Result<(), ReleaseError>>,
     active: HashMap<tokio::task::Id, (String, ResourceLifetime)>,
     cancel: HashMap<String, CancellationToken>,
     deleting: HashMap<String, Vec<DeleteReply>>,
-    pub(super) cleanup: FuturesUnordered<BoxFuture<'static, (String, bool)>>,
+    pub(super) cleanup: FuturesUnordered<BoxFuture<'static, Release>>,
 }
 
 impl Sessions {
@@ -179,36 +180,44 @@ impl Sessions {
     }
 
     pub(super) fn ended(&mut self, routes: &mut SessionRoutes, result: SessionExit) {
-        let task = match result {
-            Ok((id, ())) => id,
+        let (task, release) = match result {
+            Ok((task, release)) => (task, Some(release)),
             Err(err) => {
                 yams_diagnostics::log_task_exit!("webrtc.session", &err);
-                err.id()
+                (err.id(), None)
             }
         };
         let Some((id, lifetime)) = self.active.remove(&task) else {
             return;
         };
         self.cancel.remove(&id);
-        if self.deleting.contains_key(&id) {
+        if let Some(result) = release {
+            self.released(routes, (id, result));
+        } else if self.deleting.contains_key(&id) {
+            // A panicked or aborted task only had its synchronous Drop path.
             self.cleanup.push(Box::pin(async move {
-                let released = matches!(
-                    tokio::time::timeout(std::time::Duration::from_secs(10), lifetime.released())
-                        .await,
-                    Ok(Ok(()))
-                );
-                (id, released)
+                (id, settle_release(lifetime.released()).await)
             }));
         } else {
             routes.ended(&id);
         }
     }
 
-    pub(super) fn released(&mut self, routes: &mut SessionRoutes, (id, released): (String, bool)) {
+    pub(super) fn released(&mut self, routes: &mut SessionRoutes, (id, released): Release) {
         routes.ended(&id);
+        if let Err(error) = &released {
+            yams_diagnostics::log_failure!(
+                WARN,
+                "webrtc.release",
+                error,
+                yams_diagnostics::reason!("webrtc.release_failed"),
+                "Failed to release WebRTC stream",
+                session_id = id.as_str()
+            );
+        }
         if let Some(waiters) = self.deleting.remove(&id) {
             for reply in waiters {
-                let result = if released {
+                let result = if released.is_ok() {
                     Ok(WebRtcDeleteSessionResponse { deleted: true })
                 } else {
                     Err(WebRtcSignalingError::OutcomeUnknown)
@@ -222,6 +231,52 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_release_is_reported_once_across_cancelled_and_live_delete_waiters() {
+        use stream_center::errors::StreamCenterError;
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut sessions = Sessions::default();
+        let mut routes = SessionRoutes::default();
+        sessions
+            .cancel
+            .insert("session".into(), CancellationToken::new());
+        let (a, first) = webrtc_signaling::server::test_reply();
+        let (b, cancelled) = webrtc_signaling::server::test_reply();
+        let (c, last) = webrtc_signaling::server::test_reply();
+        for reply in [a, b, c] {
+            sessions.delete(&mut routes, "session".into(), reply);
+        }
+        drop(cancelled);
+        let cause = settle_release(async { Err(StreamCenterError::SourceFailed) })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<StreamCenterError>(&cause),
+            Some(StreamCenterError::SourceFailed)
+        ));
+        sessions.released(&mut routes, ("session".into(), Err(cause)));
+        for reply in [first, last] {
+            assert!(matches!(
+                reply.await.unwrap(),
+                Err(WebRtcSignalingError::OutcomeUnknown)
+            ));
+        }
+        let text = logs.contents();
+        assert_eq!(
+            text.matches("operation=\"webrtc.release\"").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("stream.source_failed"), "{text}");
+        assert!(sessions.deleting.is_empty());
+    }
 
     #[tokio::test]
     async fn concurrent_deletes_wait_for_the_same_resource_release() {
@@ -243,7 +298,7 @@ mod tests {
         sessions.delete(&mut routes, "session".into(), b);
         assert!(cancel.is_cancelled());
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
-        sessions.released(&mut routes, ("session".into(), true));
+        sessions.released(&mut routes, ("session".into(), Ok(())));
         assert!(first.await.unwrap().unwrap().deleted);
         assert!(second.await.unwrap().unwrap().deleted);
     }

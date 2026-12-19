@@ -72,7 +72,7 @@ impl Capacity {
 }
 async fn limit_request(
     axum::extract::State(capacity): axum::extract::State<Capacity>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::{
@@ -111,10 +111,35 @@ async fn limit_request(
     // one HTTP result. Use the same listener signal while streaming the body.
     let shutdown = req.extensions().get::<CancellationToken>().cloned();
     let response = if let Some(stop) = &shutdown {
+        // Use the same decision as the responder even if shutdown drops
+        // the request future while a dispatcher is starting a mutation.
+        let decision = (route.starts_with("/webrtc/v1/resource/")
+            && matches!(*req.method(), Method::PATCH | Method::DELETE))
+        .then(webrtc_signaling::MutationDecision::default);
+        if let Some(decision) = &decision {
+            req.extensions_mut().insert(decision.clone());
+        }
+        let response = next.run(req);
+        tokio::pin!(response);
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
-            response = next.run(req) => response,
+            _ = stop.cancelled() => {
+                use axum::response::IntoResponse;
+                if let Some(decision) = decision {
+                    let outcome = decision.abandon();
+                    if matches!(outcome, webrtc_signaling::WebRtcSignalingError::OutcomeUnknown) {
+                        // A reply may already be queued in this poll. Never start
+                        // a new dispatch while draining an existing decision.
+                        use futures::FutureExt;
+                        if let Some(confirmed) = response.now_or_never() {
+                            return Ok(confirmed);
+                        }
+                    }
+                    return Ok(HttpServerError::from(outcome).into_response());
+                }
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            },
+            response = &mut response => response,
         }
     } else {
         next.run(req).await
@@ -245,6 +270,8 @@ impl HttpServer {
         self.with_protocols_watch(watch::channel(protocols_info).1)
     }
 
+    /// Wait for the host to publish HTTP availability before accepting queued
+    /// connections. A static, enabled snapshot is ready immediately.
     pub fn with_protocols_watch(
         mut self,
         protocols_info: watch::Receiver<ServerProtocolsInfo>,
@@ -401,6 +428,17 @@ impl HttpServer {
         }
 
         let packager = self.context.cmaf_packager.clone();
+        let observe_writes = self.context.observability.is_active();
+        let mut discovery = self.context.protocols_info.clone();
+        let app = Self::build_router(self.context);
+        // The first pending poll acknowledges takeover to the host. It can
+        // publish the complete endpoint snapshot only after all drivers agree.
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            published = discovery.wait_for(|info| info.http.enabled) => drop(published?),
+        }
+        drop(discovery);
         let shutdown_bridge = tokio::spawn({
             let shutdown = shutdown.clone();
             let packager = packager.clone();
@@ -413,8 +451,6 @@ impl HttpServer {
             packager: packager.clone(),
             bridge_abort: shutdown_bridge.abort_handle(),
         };
-        let observe_writes = self.context.observability.is_active();
-        let app = Self::build_router(self.context);
         let serve_result =
             server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
                 let app = app.clone();
@@ -449,14 +485,14 @@ impl HttpServer {
                     }
                 }
             })
-            .await
-            .map_err(HttpServerError::from);
+            .await;
         shutdown_bridge.abort();
         if let Err(error) = shutdown_bridge.await {
             yams_diagnostics::log_task_exit!("http.shutdown_bridge", &error);
         }
         packager.shutdown_and_wait().await;
-        serve_result
+        serve_result?;
+        Ok(())
     }
 }
 
@@ -479,13 +515,31 @@ async fn media_response(
     }
 
     let preflight = req.method() == Method::OPTIONS;
+    let signaling = if ctx.observability.is_active() {
+        routes::observability::PendingSignaling::begin(req.method(), route)
+    } else {
+        None
+    };
+    // Extension methods are arbitrary peer input. Keep span names bounded.
+    let method = match *req.method() {
+        Method::GET
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::HEAD
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => req.method().as_str(),
+        _ => "_OTHER",
+    };
     let started = std::time::Instant::now();
     let shutdown = req.extensions().get::<CancellationToken>().cloned();
     let span = tracing::info_span!(
         target: "yams.span",
         "http.request",
-        "otel.name" = %format_args!("{} {}", req.method(), route),
-        "http.method" = %req.method(),
+        "otel.name" = %format_args!("{method} {route}"),
+        "http.method" = %method,
         "http.route" = %route,
         "http.status_code" = tracing::field::Empty,
     );
@@ -500,6 +554,9 @@ async fn media_response(
         });
     let mut resp = next.run(req).instrument(span.clone()).await;
     span.record("http.status_code", resp.status().as_u16() as i64);
+    if let Some(request) = signaling {
+        request.on_status(resp.status());
+    }
     if let Some(request) = pending {
         resp = egress::observe_response(resp, request, started, shutdown);
     }
@@ -631,6 +688,141 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn unknown_http_method_is_not_exported_as_a_span_field() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        use tracing_subscriber::fmt::format::FmtSpan;
+
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_span_events(FmtSpan::NEW)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let center = stream_center::stream_center::StreamCenter::new();
+        let server = HttpServer::try_new(
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            center.handle(),
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap();
+        let app = HttpServer::build_router(server.context);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PRIVATE_METHOD")
+                    .uri("/fmp4/v1/live/PRIVATE_STREAM")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let text = logs.contents();
+        assert!(text.contains("_OTHER /fmp4/v1/{app}/{stream}"), "{text}");
+        assert!(!text.contains("PRIVATE"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signaling_counts_each_final_status_once_and_cancellations_separately() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let center = stream_center::stream_center::StreamCenter::new();
+        let (signaling, mut dispatcher) = webrtc_signaling::server::channel();
+        let ctx = HttpServer::try_new(
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            center.handle(),
+            Some(signaling),
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_observability(ObservabilityHub::with_defaults())
+        .context;
+        let router = HttpServer::router_with_capacity(ctx, Capacity::new(1, 1)).layer(
+            axum::Extension(axum::extract::ConnectInfo(
+                "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+            )),
+        );
+        let send = |method: Method, path: &str, body: &'static str| {
+            let ct = if path.ends_with("/layer") {
+                "application/json"
+            } else {
+                "application/sdp"
+            };
+            router.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", ct)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let whip = "/webrtc/v1/whip/live/PRIVATE";
+        let whep = "/webrtc/v1/whep/live/PRIVATE";
+        let resource = "/webrtc/v1/resource/PRIVATE";
+        let layer = "/webrtc/v1/resource/PRIVATE/layer";
+        let mut pending = Box::pin(send(Method::POST, whep, ""));
+        let cmd = tokio::select! {
+            _ = &mut pending => panic!("early response"),
+            cmd = dispatcher.recv() => cmd.unwrap(),
+        };
+        assert_eq!(send(Method::POST, whip, "v=0").await.unwrap().status(), 503);
+        drop(pending);
+        drop(cmd);
+        drop(dispatcher);
+        for (method, path, data, status) in [
+            (Method::POST, whip, "v=0", 503),
+            (Method::POST, whep, "", 503),
+            (Method::PATCH, resource, "v=0", 503),
+            (Method::DELETE, resource, "", 503),
+            (Method::PATCH, layer, r#"{"layer":"low"}"#, 503),
+            (Method::DELETE, layer, "", 503),
+            (Method::PATCH, layer, "{}", 400),
+            (Method::OPTIONS, whep, "", 204),
+        ] {
+            assert_eq!(send(method, path, data).await.unwrap().status(), status);
+        }
+        let metrics = recorder.handle().render();
+        let records: Vec<_> = metrics
+            .lines()
+            .filter(|line| line.starts_with("yams_webrtc_signaling_requests_total{"))
+            .collect();
+        for (endpoint, status, count) in [
+            ("whip", 503, 2),
+            ("whep", 503, 1),
+            ("patch", 503, 1),
+            ("delete", 503, 1),
+            ("select_layer", 503, 1),
+            ("reset_layer", 503, 1),
+            ("select_layer", 400, 1),
+        ] {
+            assert!(
+                records
+                    .iter()
+                    .any(|line| line.contains(&format!("endpoint=\"{endpoint}\""))
+                        && line.contains(&format!("status=\"{status}\""))
+                        && line.ends_with(&format!(" {count}"))),
+                "{records:?}"
+            );
+        }
+        assert_eq!(records.len(), 7, "{metrics}");
+        assert!(
+            metrics.contains(
+                "yams_webrtc_signaling_cancelled_before_headers_total{endpoint=\"whep\"} 1"
+            ),
+            "{metrics}"
+        );
+        assert!(!metrics.contains("PRIVATE"));
+    }
+
+    #[tokio::test]
     async fn slow_open_shares_capacity_across_routes_and_leaves_deletion_available() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
@@ -693,6 +885,84 @@ mod tests {
         assert_eq!(result.unwrap().status(), 200);
         drop(first);
         assert_eq!(limits.opens.available_permits(), 1);
+    }
+
+    async fn starting_listener() -> (HttpServer, watch::Sender<ServerProtocolsInfo>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut initial =
+            ServerProtocolsInfo::from_http_port(listener.local_addr().unwrap().port());
+        initial.http.enabled = false;
+        let (publish, discovery) = watch::channel(initial);
+        let center = stream_center::stream_center::StreamCenter::new();
+        let server = HttpServer::try_new(
+            listener,
+            center.handle(),
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_protocols_watch(discovery);
+        (server, publish)
+    }
+
+    #[tokio::test]
+    async fn http_startup_keeps_queued_requests_until_discovery_is_published() {
+        let (server, publish) = starting_listener().await;
+        let mut client = TcpStream::connect(server.listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /rest/v1/server-info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(server.run_until(stop.clone()));
+        assert!(
+            timeout(Duration::from_millis(100), client.read_u8())
+                .await
+                .is_err(),
+            "HTTP replied before its owner published discovery"
+        );
+        publish.send_modify(|info| info.http.enabled = true);
+        let mut response = String::new();
+        timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let info: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            info["http_media"]["playback"],
+            serde_json::json!(["httpflv", "httpfmp4", "hls", "dash"])
+        );
+        assert_eq!(info["http_media"]["publish"], serde_json::json!(["cmaf"]));
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_startup_distinguishes_lost_discovery_from_requested_shutdown() {
+        for cancelled in [false, true] {
+            let (server, publish) = starting_listener().await;
+            let addr = server.listener.local_addr().unwrap();
+            let stop = CancellationToken::new();
+            if cancelled {
+                stop.cancel();
+            }
+            drop(publish);
+            let result = timeout(Duration::from_secs(1), server.run_until(stop))
+                .await
+                .unwrap();
+            if cancelled {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.reason().code(), "http.discovery_closed");
+                assert!(yams_diagnostics::find_source::<watch::error::RecvError>(&error).is_some());
+            }
+            TcpListener::bind(addr).await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -998,7 +998,7 @@ fn request_rejections_preserve_the_source_and_hide_credential_data() {
     for (error, code) in [
         (AuthError::unauthorized("PRIVATE"), "auth.unauthorized"),
         (AuthError::forbidden("PRIVATE"), "auth.forbidden"),
-        (AuthError::Unavailable, "auth.unavailable"),
+        (AuthError::unavailable(), "auth.unavailable"),
     ] {
         let wrapped = RtspServerError::from(error.clone());
         assert_eq!(find_source::<AuthError>(&wrapped), Some(&error));
