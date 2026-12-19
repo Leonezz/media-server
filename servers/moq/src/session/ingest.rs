@@ -1,19 +1,25 @@
 //! One publication owns the depackager and the set of announced or requested tracks.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
-use moq_adapter::{egress::MoqStandardTrackKind, ingest::MoqIngestEngine};
+use moq_adapter::{
+    egress::MoqStandardTrackKind,
+    ingest::{DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine},
+};
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::LocProperty,
     primitives::{
-        FullTrackName, GroupId, ObjectId, SubscriberPriority, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, ObjectId, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::messages::PublishRequest,
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
-use stream_center::events::Publication;
+use stream_center::events::{Publication, PublicationId};
 use tokio_util::bytes::Bytes;
 use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
@@ -30,33 +36,152 @@ struct IngestTrackStats {
     dropped_objects: FailureCount,
 }
 
+const MAX_PUBLISHED_TRACKS: usize = DEFAULT_MAX_EXPECTED_TRACKS;
+
+struct IngestDepackager {
+    engine: MoqIngestEngine,
+    publication_id: PublicationId,
+}
+
+impl std::ops::Deref for IngestDepackager {
+    type Target = MoqIngestEngine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl std::ops::DerefMut for IngestDepackager {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.engine
+    }
+}
+
+impl Drop for IngestDepackager {
+    fn drop(&mut self) {
+        let dropped = self.engine.finish();
+        if dropped > 0 {
+            tracing::warn!(
+                operation = "moq.ingest.finish",
+                code = "moq.pending_objects_unfinished",
+                publication_id = %self.publication_id,
+                dropped,
+                "discarded pending MoQ objects for tracks never declared before EOS"
+            );
+        }
+    }
+}
+
 pub(super) struct Ingest {
     pub(super) namespace: TrackNamespace,
     pub(super) grant: Grant,
     pub(super) publication: Publication,
-    depackager: MoqIngestEngine,
+    depackager: IngestDepackager,
+    published_tracks: HashMap<RequestId, String>,
     subscribed_track_names: HashSet<String>,
     failed_subscriptions: FailureCount,
+    expired_objects: FailureCount,
+    discarded_tracks: FailureCount,
     track_stats: HashMap<String, IngestTrackStats>,
 }
 
 impl Ingest {
     pub(super) fn new(namespace: TrackNamespace, publication: Publication, grant: Grant) -> Self {
+        let publication_id = publication.id();
         Self {
             namespace,
             grant,
             publication,
-            depackager: MoqIngestEngine::new(),
+            depackager: IngestDepackager {
+                engine: MoqIngestEngine::new(),
+                publication_id,
+            },
+            published_tracks: HashMap::new(),
             subscribed_track_names: HashSet::new(),
             failed_subscriptions: FailureCount::default(),
+            expired_objects: FailureCount::default(),
+            discarded_tracks: FailureCount::default(),
             track_stats: HashMap::new(),
         }
     }
 
-    pub(super) fn accept_track(&mut self, moqt: &mut MoqtSessionEngine, request: PublishRequest) {
+    pub(super) fn accept_track(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        now: Instant,
+        request: PublishRequest,
+    ) -> bool {
+        if self.published_tracks.len() >= MAX_PUBLISHED_TRACKS
+            || !self.depackager.expect_track_at(&request.track.name, now)
+        {
+            return false;
+        }
+        self.published_tracks
+            .insert(request.request_id, request.track.name.clone());
         self.subscribed_track_names
             .insert(request.track.name.clone());
         moqt.accept_publish(request.request_id, request.track, request.track_alias);
+        true
+    }
+
+    pub(super) fn cancel_track(&mut self, request_id: RequestId) {
+        let Some(track_name) = self.published_tracks.remove(&request_id) else {
+            return;
+        };
+        if self
+            .published_tracks
+            .values()
+            .any(|name| name == &track_name)
+        {
+            return;
+        }
+        let dropped = self.depackager.discard_pending_track(&track_name);
+        // A declared track keeps its statistics and blocks a redundant server
+        // SUBSCRIBE. An undeclared one leaves no per-name state behind, so
+        // repeated PUBLISH/cancel cycles cannot grow these tables.
+        if !self.depackager.is_declared(&track_name) {
+            self.subscribed_track_names.remove(&track_name);
+            self.track_stats.remove(&track_name);
+        }
+        if dropped > 0
+            && let Some(count) = self.discarded_tracks.record()
+        {
+            tracing::warn!(
+                operation = "moq.ingest.discard_pending",
+                code = "moq.pending_track_cancelled",
+                publication_id = %self.publication.id(),
+                request_id = request_id.0,
+                dropped,
+                occurrences = count,
+                "discarded pending MoQ objects for cancelled undeclared track"
+            );
+        }
+    }
+
+    pub(super) fn next_expiry_deadline(&self) -> Option<Instant> {
+        self.depackager.next_expiry_deadline()
+    }
+
+    pub(super) fn expire_pending(&mut self, now: Instant) -> usize {
+        let expired = self.depackager.expire_pending(now);
+        if expired > 0
+            && let Some(count) = self.expired_objects.record()
+        {
+            tracing::warn!(
+                operation = "moq.ingest.expire_pending",
+                code = "moq.pending_track_expired",
+                publication_id = %self.publication.id(),
+                dropped = expired,
+                occurrences = count,
+                "expired buffered MoQ objects for undeclared tracks"
+            );
+        }
+        expired
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_objects(&self) -> usize {
+        self.depackager.pending_objects()
     }
 
     pub(super) fn subscribe_catalog(&mut self, moqt: &mut MoqtSessionEngine) {
@@ -104,6 +229,7 @@ impl Ingest {
     pub(super) fn push_object(
         &mut self,
         moqt: &mut MoqtSessionEngine,
+        now: Instant,
         track: FullTrackName,
         alias: TrackAlias,
         group_id: GroupId,
@@ -120,22 +246,36 @@ impl Ingest {
         stat.objects_rx += 1;
         stat.bytes_rx += payload.len() as u64;
 
-        let frames = match self.depackager.on_media_object(
+        let is_catalog = track.name == FullTrackName::CATALOG_TRACK_NAME;
+        if !is_catalog {
+            self.expire_pending(now);
+        }
+        let result = self.depackager.on_media_object_at(
+            now,
             &track.name,
             group_id,
             object_id,
             properties,
             payload,
-        ) {
+        );
+        if is_catalog {
+            self.expire_pending(now);
+        }
+        let frames = match result {
             Ok(frames) => frames,
             Err(error) => {
-                if let Some(count) = stat.dropped_objects.record() {
+                if let Some(count) = self
+                    .track_stats
+                    .get_mut(&track.name)
+                    .and_then(|stat| stat.dropped_objects.record())
+                {
                     log_failure!(
                         WARN,
                         "moq.ingest",
                         &error,
                         error.reason(),
                         "invalid MoQ object dropped",
+                        publication_id = tracing::field::display(self.publication.id()),
                         alias = alias.0,
                         group_id = group_id.0,
                         object_id = object_id.0,
