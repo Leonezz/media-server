@@ -105,6 +105,7 @@ impl Answer {
         };
         let mut accepted_count = 0usize;
         let mut all_rtcp_rsize = true;
+        let mut any_rtcp_rsize = false;
         let video = if let Some(video) = video
             && let Some((pt, codec, fmtp)) = match_first_video_in_media(&video.payloads)
             // Only a WHEP client offers a list. Senders already have a packetizer
@@ -137,7 +138,9 @@ impl Answer {
             });
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
             accepted_count += 1;
-            all_rtcp_rsize &= has_rtcp_rsize(media);
+            let has_rsize = has_rtcp_rsize(media);
+            all_rtcp_rsize &= has_rsize;
+            any_rtcp_rsize |= has_rsize;
             Some(track)
         } else {
             None
@@ -158,13 +161,20 @@ impl Answer {
             track.fmtp = fmtp;
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
             accepted_count += 1;
-            all_rtcp_rsize &= has_rtcp_rsize(media);
+            let has_rsize = has_rtcp_rsize(media);
+            all_rtcp_rsize &= has_rsize;
+            any_rtcp_rsize |= has_rsize;
             Some(track)
         } else {
             None
         };
 
         super::validate_bundle(video.as_ref(), audio.as_ref())?;
+        if any_rtcp_rsize && !all_rtcp_rsize {
+            return Err(WebRtcProtoError::Negotiation(
+                "bundled answer sections must agree on a=rtcp-rsize".into(),
+            ));
+        }
         if video.is_none() && audio.is_none() {
             return Err(WebRtcProtoError::Negotiation(
                 "peer rejected all offered video and audio media tracks".into(),

@@ -1,9 +1,7 @@
 //! RTCP reporting, retransmission feedback and publisher keyframe requests.
 use std::time::Instant;
 
-use rtp_formats::rtcp::{
-    RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket,
-};
+use rtp_formats::rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket};
 use rtp_session::mux::{RtpFeedbackEvent, RtpMuxedEngine};
 
 use super::{WebRtcPeerEngine, WebRtcPeerEvent};
@@ -27,32 +25,21 @@ impl WebRtcPeerEngine {
         Some(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(remb)))
     }
 
-    pub(super) fn build_feedback_packet(
-        &mut self,
-        now: Instant,
-        sender_ssrc: u32,
-        feedback: RtcpPacket,
-    ) -> WebRtcServerResult<Option<RtcpCompoundPacket>> {
-        if self.negotiated.rtcp_rsize {
-            return Ok(Some(
-                RtcpCompoundPacket::builder()
-                    .packet(feedback)
-                    .build_reduced()?,
-            ));
+    pub(super) fn send_initial_remb(&mut self, now: Instant, local_v_ssrc: u32) -> bool {
+        if !self.transport.can_send_media() {
+            return false;
         }
-        Ok(self
-            .mux_engine
-            .build_rtcp_report(sender_ssrc, now, vec![feedback])?)
-    }
-
-    pub(super) fn send_initial_remb(&mut self, now: Instant, local_v_ssrc: u32) {
         if let Some(feedback) = self.remb_feedback(local_v_ssrc)
-            && let Ok(Some(compound)) = self.build_feedback_packet(now, local_v_ssrc, feedback)
+            && let Ok(Some(compound)) = self
+                .mux_engine
+                .build_feedback_packet(local_v_ssrc, feedback)
+            && matches!(self.send_rtcp_compound(now, &compound), Ok(true))
         {
             self.mux_engine
                 .record_remb_sent(local_v_ssrc, DEFAULT_WHIP_REMB_BITRATE_BPS);
-            let _ = self.send_rtcp_compound(now, &compound);
+            return true;
         }
+        false
     }
 
     /// Send an encrypted RTCP `PLI` compound packet toward the WHIP publisher.
@@ -72,15 +59,14 @@ impl WebRtcPeerEngine {
             .filter_map(|l| l.primary_ssrc.map(|ms| (l.local_rx_ssrc, ms)))
             .collect();
         for (sender_ssrc, media_ssrc) in targets {
-            self.mux_engine.record_pli_sent(sender_ssrc);
-            self.obs.on_pli_tx(media_ssrc);
             let pli = RtpMuxedEngine::build_pli(sender_ssrc, media_ssrc);
-            if let Some(compound) = self.build_feedback_packet(
-                now,
+            if let Some(compound) = self.mux_engine.build_feedback_packet(
                 sender_ssrc,
                 RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)),
-            )? {
-                self.send_rtcp_compound(now, &compound)?;
+            )? && self.send_rtcp_compound(now, &compound)?
+            {
+                self.mux_engine.record_pli_sent(sender_ssrc);
+                self.obs.on_pli_tx(media_ssrc);
             }
         }
         Ok(())
@@ -103,26 +89,26 @@ impl WebRtcPeerEngine {
         else {
             return Ok(());
         };
-        let sender_ssrc = self
+        let Some(sender_ssrc) = self
             .negotiated
             .video
             .as_ref()
             .map(|t| t.ssrc)
             .or_else(|| self.negotiated.audio.as_ref().map(|t| t.ssrc))
-            .unwrap_or(1);
+        else {
+            return Ok(());
+        };
         if let Some(twcc) = self
             .ingress
             .twcc_receiver
             .build_feedback(sender_ssrc, media_ssrc)
-        {
-            self.obs.on_twcc_feedback_tx();
-            if let Some(compound) = self.build_feedback_packet(
-                now,
+            && let Some(compound) = self.mux_engine.build_feedback_packet(
                 sender_ssrc,
                 RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc)),
-            )? {
-                self.send_rtcp_compound(now, &compound)?;
-            }
+            )?
+            && self.send_rtcp_compound(now, &compound)?
+        {
+            self.obs.on_twcc_feedback_tx();
         }
         Ok(())
     }
@@ -159,15 +145,15 @@ impl WebRtcPeerEngine {
             let released = self.ingress.video_layers[layer_idx].abandon(now, &abandoned);
             self.feed_layer_sequencer(now, layer_idx, released);
         }
-        if let Some(nack) = maybe_nack {
-            self.obs.on_nack_tx();
-            if let Some(compound) = self.build_feedback_packet(
-                now,
+        if let Some(nack) = maybe_nack
+            && let Some(compound) = self.mux_engine.build_feedback_packet(
                 local_rx_ssrc,
                 RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)),
-            )? {
-                self.send_rtcp_compound(now, &compound)?;
-            }
+            )?
+            && self.send_rtcp_compound(now, &compound)?
+        {
+            self.mux_engine.record_nack_sent(local_rx_ssrc);
+            self.obs.on_nack_tx();
         }
         Ok(())
     }
@@ -179,7 +165,7 @@ impl WebRtcPeerEngine {
         extra: Vec<RtcpPacket>,
     ) -> WebRtcServerResult<()> {
         if let Some(compound) = self.mux_engine.build_rtcp_report(ssrc, now, extra)? {
-            self.send_rtcp_compound(now, &compound)?;
+            let _ = self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
     }

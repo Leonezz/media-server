@@ -597,33 +597,78 @@ fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtc
             rtp_session::mux::RtpMuxedEngine::build_pli(video_ssrc, 0x9999),
         ));
         let built = peer
-            .build_feedback_packet(now, video_ssrc, feedback)
+            .mux_engine
+            .build_feedback_packet(video_ssrc, feedback)
             .unwrap()
             .unwrap();
         if with_rsize {
             assert_eq!(built.packets().len(), 1);
             assert!(matches!(built.packets()[0], RtcpPacket::PayloadFeedback(_)));
         } else {
-            assert!(built.packets().len() >= 2);
+            assert_eq!(built.packets().len(), 3);
             assert!(matches!(
-                built.packets()[0],
-                RtcpPacket::ReceiverReport(_) | RtcpPacket::SenderReport(_)
+                &built.packets()[0],
+                RtcpPacket::ReceiverReport(rr) if rr.report_blocks().is_empty()
             ));
-            assert!(
-                built
-                    .packets()
-                    .iter()
-                    .any(|p| matches!(p, RtcpPacket::SourceDescription(_)))
+            assert!(matches!(
+                &built.packets()[1],
+                RtcpPacket::SourceDescription(_)
+            ));
+            assert!(matches!(
+                &built.packets()[2],
+                RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(_))
+            ));
+            assert_eq!(
+                peer.mux_engine
+                    .inspect_outbound_track(video_ssrc, now)
+                    .unwrap()
+                    .sr_tx_count,
+                0
+            );
+            assert_eq!(
+                peer.mux_engine
+                    .inspect_inbound_track(video_ssrc, None, now)
+                    .unwrap()
+                    .rr_tx_count,
+                0
             );
         }
 
-        // Feed a decrypted standalone RR (the recurring Chromium WHEP pattern).
-        peer.obs.on_dtls_connected(
-            now,
-            "SRTP_AES128_CM_HMAC_SHA1_80",
-            Some(&client.sha256_fingerprint),
-            Some(&client.sha256_fingerprint),
-        );
+        // Complete an in-memory STUN + DTLS 1.2 + SRTP handshake so real SRTCP packets hit handle_packet.
+        let peer_addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let srv_ufrag = peer.transport.ice().local_ufrag().to_owned();
+        let srv_pwd = peer.transport.ice().local_pwd().to_owned();
+        peer.start(now).unwrap();
+        let stun_req = make_stun_binding_request(&srv_ufrag, "playerUfrag", &srv_pwd);
+        peer.handle_packet(now, TransportId::UdpV4, peer_addr, &stun_req)
+            .unwrap();
+        while peer.pop_transmit().is_some() {}
+
+        let mut cli_dtls = DtlsSession::new_client(client.dtls_cert, now).unwrap();
+        let mut c2s = cli_dtls.handle_timeout(now).unwrap().outgoing_packets;
+        let mut cli_keys = None;
+        let mut dtls_now = now;
+        for _ in 0..16 {
+            dtls_now += Duration::from_millis(2);
+            for pkt in c2s.drain(..) {
+                peer.handle_packet(dtls_now, TransportId::UdpV4, peer_addr, &pkt)
+                    .unwrap();
+            }
+            while let Some(tx) = peer.pop_transmit() {
+                let res = cli_dtls.handle_packet(dtls_now, &tx.bytes).unwrap();
+                if let Some(k) = res.srtp_keys {
+                    cli_keys = Some(k);
+                }
+                c2s.extend(res.outgoing_packets);
+            }
+            if peer.is_srtp_ready() && cli_keys.is_some() {
+                break;
+            }
+        }
+        assert!(peer.is_srtp_ready());
+        let (ckm, cprof) = cli_keys.unwrap();
+        let mut cli_srtp = SrtpContextPair::from_dtls_keying_material(&ckm, cprof, false).unwrap();
+
         let standalone_rr = RtcpCompoundPacket::builder()
             .packet(RtcpPacket::ReceiverReport(
                 RtcpReceiverReport::builder().ssrc(0x5555_6666).build(),
@@ -632,16 +677,8 @@ fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtc
             .unwrap()
             .encode_to_bytes()
             .unwrap();
-        let result = peer.handle_media(
-            now,
-            ReceivedMedia {
-                transport_id: TransportId::UdpV4,
-                src_addr: "127.0.0.1:40000".parse().unwrap(),
-                is_rtcp: true,
-                raw_len: standalone_rr.len() + 10,
-                plaintext: Ok(standalone_rr.to_vec()),
-            },
-        );
+        let protected_rr = cli_srtp.outbound.protect_rtcp(&standalone_rr).unwrap();
+        let result = peer.handle_packet(dtls_now, TransportId::UdpV4, peer_addr, &protected_rr);
         let snap = hub
             .get_node(Some("webrtc_session"), &session_id, false)
             .unwrap()
@@ -655,6 +692,83 @@ fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtc
         } else {
             assert!(result.is_err());
             assert_eq!(snap["srtp"]["rtcp_parse_fail"], 1);
+        }
+
+        // Tampered SRTCP auth tag increments rtcp_auth_fail without touching rtcp_ok or rtcp_parse_fail.
+        let mut tampered = cli_srtp.outbound.protect_rtcp(&standalone_rr).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(
+            peer.handle_packet(dtls_now, TransportId::UdpV4, peer_addr, &tampered)
+                .is_err()
+        );
+        // Replay of packet #1 also increments rtcp_auth_fail only.
+        assert!(
+            peer.handle_packet(dtls_now, TransportId::UdpV4, peer_addr, &protected_rr)
+                .is_err()
+        );
+        let snap = hub
+            .get_node(Some("webrtc_session"), &session_id, false)
+            .unwrap()
+            .snapshot;
+        assert_eq!(snap["srtp"]["rtcp_ok"], 1);
+        assert_eq!(snap["srtp"]["rtcp_auth_fail"], 2);
+        let expected_parse_fail = if with_rsize { 0 } else { 1 };
+        assert_eq!(snap["srtp"]["rtcp_parse_fail"], expected_parse_fail);
+
+        if with_rsize {
+            // Non-4-byte-aligned TWCC(P=0, zero-padded) + RR over real SRTCP succeeds.
+            let mut twcc_plus_rr = vec![
+                0x8f, 205, 0x00, 0x05, 0x55, 0x55, 0x66, 0x66, 0x00, 0x00, 0x00, 0x02, 0x00, 0x10,
+                0x00, 0x01, 0x00, 0x00, 0x01, 0x07, 0x20, 0x01, 0x04, 0x00,
+            ];
+            twcc_plus_rr.extend_from_slice(&standalone_rr);
+            let protected_twcc = cli_srtp.outbound.protect_rtcp(&twcc_plus_rr).unwrap();
+            peer.handle_packet(dtls_now, TransportId::UdpV4, peer_addr, &protected_twcc)
+                .unwrap();
+            let snap = hub
+                .get_node(Some("webrtc_session"), &session_id, false)
+                .unwrap()
+                .snapshot;
+            assert_eq!(snap["srtp"]["rtcp_ok"], 2);
+            assert_eq!(snap["srtp"]["rtcp_parse_fail"], 0);
+        } else {
+            // 4 more parse failures (including empty decrypted RTCP) -> 5 total, 3 power-of-two events [1, 2, 4].
+            for _ in 0..3 {
+                let protected = cli_srtp.outbound.protect_rtcp(&standalone_rr).unwrap();
+                assert!(
+                    peer.handle_packet(dtls_now, TransportId::UdpV4, peer_addr, &protected)
+                        .is_err()
+                );
+            }
+            assert!(
+                peer.handle_media(
+                    dtls_now,
+                    ReceivedMedia {
+                        transport_id: TransportId::UdpV4,
+                        src_addr: peer_addr,
+                        is_rtcp: true,
+                        raw_len: 10,
+                        plaintext: Ok(Vec::new()),
+                    },
+                )
+                .is_err()
+            );
+            let snap = hub
+                .get_node(Some("webrtc_session"), &session_id, false)
+                .unwrap()
+                .snapshot;
+            assert_eq!(snap["srtp"]["rtcp_parse_fail"], 5);
+            let page = hub.read_events(&observability::EventQuery::default());
+            let counts: Vec<u64> = page
+                .events
+                .iter()
+                .filter(|ev| {
+                    ev.kind == "rtcp.parse_failed" && ev.node.as_deref() == Some(&session_id)
+                })
+                .filter_map(|ev| ev.fields.get("count").and_then(|v| v.as_u64()))
+                .collect();
+            assert_eq!(counts, vec![1, 2, 4]);
         }
     }
 }

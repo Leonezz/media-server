@@ -1,7 +1,7 @@
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
-    WireInspectWith, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
+    WireInspect, WireInspectWith, WireSchema,
 };
 
 use crate::errors::{RtpError, RtpResult};
@@ -57,10 +57,20 @@ impl WireInspectWith<RtcpValidationMode> for RtcpCompoundPacket {
                 if result.packets.is_empty() {
                     return Err(RtpError::EmptyRtcpCompoundPacket);
                 }
-                result.validate_packets()?;
             }
         }
         Ok(result)
+    }
+}
+
+impl WireDecodeWith<RtcpValidationMode> for RtcpCompoundPacket {
+    type Error = RtpError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        mode: RtcpValidationMode,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, mode)
     }
 }
 
@@ -148,12 +158,7 @@ impl RtcpCompoundPacket {
         buf: B,
         mode: RtcpValidationMode,
     ) -> RtpResult<Self> {
-        let mut reader = ByteReader::new(buf);
-        let packet = Self::decode_wire_with(&mut reader, mode)?;
-        if reader.has_remaining() {
-            return Err(RtpError::RtcpPacketTooLong);
-        }
-        Ok(packet)
+        Self::decode_with_exact(buf, mode)
     }
 
     /// Bounded, privacy-safe summary of raw RTCP packet type bytes (capped at 8 headers).
@@ -171,18 +176,26 @@ impl RtcpCompoundPacket {
                 out.push_str("trunc");
                 break;
             }
+            let version = data[offset] >> 6;
+            let fmt = data[offset] & 0x1f;
             let pt = data[offset + 1];
             let len_words = usize::from(u16::from_be_bytes([data[offset + 2], data[offset + 3]]));
             let packet_bytes = len_words.saturating_add(1).saturating_mul(4);
             if count > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "{pt}");
-            count += 1;
+            if version != 2 {
+                let _ = write!(out, "v{version}:{pt}");
+            } else if pt == 205 || pt == 206 {
+                let _ = write!(out, "{pt}/{fmt}");
+            } else {
+                let _ = write!(out, "{pt}");
+            }
             if offset.saturating_add(packet_bytes) > data.len() {
                 out.push_str(":trunc");
                 break;
             }
+            count += 1;
             offset += packet_bytes;
         }
         if offset < data.len() && count == MAX_HEADERS {
@@ -360,11 +373,280 @@ mod tests {
         rr_pli.extend_from_slice(&pli().encode_to_bytes().unwrap());
         assert_eq!(
             RtcpCompoundPacket::summarize_raw_packet_types(&rr_pli),
-            "pt=[201,206]"
+            "pt=[201,206/1]"
         );
         assert_eq!(
             RtcpCompoundPacket::summarize_raw_packet_types(&[0x80, 201]),
             "pt=[trunc]"
+        );
+        assert_eq!(RtcpCompoundPacket::summarize_raw_packet_types(&[]), "pt=[]");
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&[0x00, 201, 0, 1, 0, 0, 0, 1]),
+            "pt=[v0:201]"
+        );
+        // Minimal TWCC header: V=2, P=0, FMT=15, PT=205, length=4 (20 bytes)
+        let mut twcc_hdr = vec![0x8f, 205, 0, 4];
+        twcc_hdr.resize(20, 0);
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&twcc_hdr),
+            "pt=[205/15]"
+        );
+
+        // 8-header cap boundary: truncated 8th header must not append ",...".
+        let mut seven_rr = Vec::new();
+        for _ in 0..7 {
+            seven_rr.extend_from_slice(&rr_bytes);
+        }
+        let mut seven_plus_trunc = seven_rr.clone();
+        seven_plus_trunc.extend_from_slice(&[0x80, 201, 0, 1, 0, 0]);
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&seven_plus_trunc),
+            "pt=[201,201,201,201,201,201,201,201:trunc]"
+        );
+        let mut eight_rr = seven_rr;
+        eight_rr.extend_from_slice(&rr_bytes);
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&eight_rr),
+            "pt=[201,201,201,201,201,201,201,201]"
+        );
+        let mut nine_rr = eight_rr;
+        nine_rr.extend_from_slice(&rr_bytes);
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&nine_rr),
+            "pt=[201,201,201,201,201,201,201,201,...]"
+        );
+    }
+
+    #[test]
+    fn reduced_size_decodes_and_inspects_unaligned_twcc_and_bye_followed_by_rr() {
+        use wire_codec::{BitHit, BitPos, NodeId, NodeStatus, SyntaxTree, SyntaxValue};
+
+        let is_descendant_of = |tree: &SyntaxTree, mut id: NodeId, ancestor: NodeId| {
+            loop {
+                if id == ancestor {
+                    return true;
+                }
+                let Some(parent) = tree.get(id).and_then(|n| n.parent) else {
+                    return false;
+                };
+                id = parent;
+            }
+        };
+
+        let assert_contiguous_coverage = |tree: &SyntaxTree, raw_len: usize| {
+            let total_bits = (raw_len as u64) * 8;
+            let expected = [
+                ("common_header[0]", 0u64, 32u64),
+                ("packet[0]", 32, (raw_len as u64 - 8) * 8),
+                (
+                    "common_header[1]",
+                    (raw_len as u64 - 8) * 8,
+                    (raw_len as u64 - 4) * 8,
+                ),
+                ("packet[1]", (raw_len as u64 - 4) * 8, total_bits),
+            ];
+            for (path, start_bit, end_bit) in expected {
+                let node = tree
+                    .find_by_path(path)
+                    .unwrap_or_else(|| panic!("missing node {path}"));
+                assert_eq!(node.status, NodeStatus::Ok, "unexpected status at {path}");
+                let s = (node.span.start.byte as u64) * 8 + node.span.start.bit as u64;
+                let e = (node.span.end.byte as u64) * 8 + node.span.end.bit as u64;
+                assert_eq!((s, e), (start_bit, end_bit), "span mismatch at {path}");
+                assert!(matches!(
+                    tree.node_at_bit(BitPos::new((start_bit / 8) as u32, (start_bit % 8) as u8)),
+                    BitHit::Node(id) if is_descendant_of(tree, id, node.id)
+                ));
+                assert!(matches!(
+                    tree.node_at_bit(BitPos::new(((end_bit - 1) / 8) as u32, ((end_bit - 1) % 8) as u8)),
+                    BitHit::Node(id) if is_descendant_of(tree, id, node.id)
+                ));
+            }
+        };
+
+        let rr_bytes = rr(0x2222_3333).encode_to_bytes().unwrap();
+
+        // Non-4-byte-aligned TWCC (raw 23B -> 1 zero pad byte -> 24B, V=2, P=0, FMT=15, PT=205, length=5) + RR (8B).
+        let mut twcc_plus_rr = vec![
+            0x8f, 205, 0x00, 0x05, // header: V=2, P=0, FMT=15, PT=205, len=5 (24B)
+            0x00, 0x00, 0x00, 0x01, // sender_ssrc
+            0x00, 0x00, 0x00, 0x02, // media_ssrc
+            0x00, 0x10, // base_seq = 16
+            0x00, 0x01, // packet_status_count = 1
+            0x00, 0x00, 0x01, // reference_time = 1
+            0x07, // feedback_packet_count = 7
+            0x20, 0x01, // Run-length chunk: sym=1 (small delta), run=1
+            0x04, // 1-byte small delta
+            0x00, // internal zero padding to 32-bit word boundary (P=0)
+        ];
+        twcc_plus_rr.extend_from_slice(&rr_bytes);
+        let twcc_raw = Bytes::from(twcc_plus_rr);
+
+        let decoded = RtcpCompoundPacket::decode_exact_with_mode(
+            twcc_raw.clone(),
+            RtcpValidationMode::ReducedSize,
+        )
+        .unwrap();
+        assert_eq!(decoded.packets().len(), 2);
+        let report = RtcpCompoundPacket::inspect_bytes_with(
+            twcc_raw.clone(),
+            RtcpValidationMode::ReducedSize,
+        );
+        assert!(report.parsed.is_ok());
+        assert_eq!(report.parsed.unwrap().packets().len(), 2);
+        assert_contiguous_coverage(&report.tree, twcc_raw.len());
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("common_header[0].flags.padding")
+                .unwrap()
+                .value,
+            SyntaxValue::Bool(false)
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("packet[1].body.sender_ssrc")
+                .unwrap()
+                .value,
+            SyntaxValue::UInt(0x2222_3333)
+        );
+
+        // Non-4-byte-aligned BYE with reason="hi" (raw 11B -> 1 zero pad byte -> 12B, P=0) + RR (8B).
+        let mut bye_plus_rr = vec![
+            0x81, 203, 0x00, 0x02, // header: V=2, P=0, SC=1, PT=203, len=2 (12B)
+            0x00, 0x00, 0x00, 0x01, // ssrc
+            0x02, b'h', b'i', 0x00, // reason_len=2, "hi", zero pad byte (P=0)
+        ];
+        bye_plus_rr.extend_from_slice(&rr_bytes);
+        let bye_raw = Bytes::from(bye_plus_rr);
+
+        let decoded = RtcpCompoundPacket::decode_exact_with_mode(
+            bye_raw.clone(),
+            RtcpValidationMode::ReducedSize,
+        )
+        .unwrap();
+        assert_eq!(decoded.packets().len(), 2);
+        let report = RtcpCompoundPacket::inspect_bytes_with(
+            bye_raw.clone(),
+            RtcpValidationMode::ReducedSize,
+        );
+        assert!(report.parsed.is_ok());
+        assert_eq!(report.parsed.unwrap().packets().len(), 2);
+        assert_contiguous_coverage(&report.tree, bye_raw.len());
+        let leave_reason = report
+            .tree
+            .find_by_path("packet[0].body.leave_reason")
+            .unwrap();
+        assert_eq!(
+            leave_reason.value,
+            SyntaxValue::BytesRange { start: 9, len: 2 }
+        );
+        assert_eq!(&bye_raw[9..11], b"hi");
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("packet[1].body.sender_ssrc")
+                .unwrap()
+                .value,
+            SyntaxValue::UInt(0x2222_3333)
+        );
+    }
+
+    #[test]
+    fn compound_and_reduced_inspect_failures_preserve_parsed_prefixes() {
+        use wire_codec::NodeStatus;
+
+        let assert_first_ok = |tree: &wire_codec::SyntaxTree| {
+            for path in ["common_header[0]", "packet[0]"] {
+                let node = tree
+                    .find_by_path(path)
+                    .unwrap_or_else(|| panic!("missing {path}"));
+                assert_eq!(node.status, NodeStatus::Ok, "unexpected status at {path}");
+            }
+        };
+
+        // Compound mode rejects RR(1) + SDES(cname(2)) on decode and inspect, retaining all 4 nodes.
+        let mut mismatched = rr(1).encode_to_bytes().unwrap().to_vec();
+        mismatched.extend_from_slice(&cname(2).encode_to_bytes().unwrap());
+        let mismatched = Bytes::from(mismatched);
+        assert!(matches!(
+            RtcpCompoundPacket::decode_exact(mismatched.clone()),
+            Err(RtpError::MissingCnameInRtcpCompound)
+        ));
+        let report = RtcpCompoundPacket::inspect_bytes(mismatched);
+        assert!(matches!(
+            report.parsed,
+            Err(RtpError::MissingCnameInRtcpCompound)
+        ));
+        assert_first_ok(&report.tree);
+        for path in ["common_header[1]", "packet[1]"] {
+            assert!(report.tree.find_by_path(path).is_some(), "missing {path}");
+        }
+
+        // Standalone RR in Compound mode retains parsed prefix.
+        let standalone_rr = rr(1).encode_to_bytes().unwrap();
+        let report = RtcpCompoundPacket::inspect_bytes(standalone_rr.clone());
+        assert!(matches!(
+            report.parsed,
+            Err(RtpError::MissingCnameInRtcpCompound)
+        ));
+        assert_first_ok(&report.tree);
+
+        // PLI + RR in Compound mode retains both parsed subtrees.
+        let mut pli_rr = pli().encode_to_bytes().unwrap().to_vec();
+        pli_rr.extend_from_slice(&standalone_rr);
+        let report = RtcpCompoundPacket::inspect_bytes(Bytes::from(pli_rr));
+        assert!(matches!(
+            report.parsed,
+            Err(RtpError::BadFirstPacketInRtcpCompound)
+        ));
+        assert_first_ok(&report.tree);
+        assert!(report.tree.find_by_path("packet[1]").is_some());
+
+        // Non-final wire P=1 in ReducedSize mode fails identically and retains first packet subtree.
+        let mut bad_padding = vec![0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
+        bad_padding.extend_from_slice(&rr(2).encode_to_bytes().unwrap());
+        let bad_padding = Bytes::from(bad_padding);
+        let dec_err = RtcpCompoundPacket::decode_exact_with_mode(
+            bad_padding.clone(),
+            RtcpValidationMode::ReducedSize,
+        )
+        .unwrap_err();
+        let report =
+            RtcpCompoundPacket::inspect_bytes_with(bad_padding, RtcpValidationMode::ReducedSize);
+        assert!(matches!(dec_err, RtpError::UnexpectedRtcpPadding));
+        assert!(matches!(
+            report.parsed,
+            Err(RtpError::UnexpectedRtcpPadding)
+        ));
+        assert_first_ok(&report.tree);
+
+        // Truncated second packet in ReducedSize mode retains the first packet subtree and marks truncation.
+        let mut trunc_second = standalone_rr.to_vec();
+        trunc_second.extend_from_slice(&[0x80, 201, 0, 1, 0, 0]);
+        let trunc_second = Bytes::from(trunc_second);
+        let dec_err = RtcpCompoundPacket::decode_exact_with_mode(
+            trunc_second.clone(),
+            RtcpValidationMode::ReducedSize,
+        )
+        .unwrap_err();
+        let report =
+            RtcpCompoundPacket::inspect_bytes_with(trunc_second, RtcpValidationMode::ReducedSize);
+        assert!(matches!(dec_err, RtpError::Wire(_)));
+        assert!(matches!(report.parsed, Err(RtpError::Wire(_))));
+        assert_first_ok(&report.tree);
+        assert!(
+            report
+                .tree
+                .nodes
+                .iter()
+                .any(|n| n.status == NodeStatus::Truncated),
+            "expected a Truncated node in syntax tree"
+        );
+        assert!(
+            !report.tree.diagnostics.is_empty(),
+            "expected diagnostics for truncated second packet"
         );
     }
 

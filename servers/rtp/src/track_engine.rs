@@ -16,7 +16,7 @@ use wire_codec::WireDecode;
 
 use crate::{
     clock::ClockAnchor,
-    errors::RtpSessionResult,
+    errors::{RtpSessionError, RtpSessionResult},
     loss_detector::LossDetector,
     mux::{MuxedPacketOutput, RtpFeedbackEvent},
     packet_history::PacketHistory,
@@ -430,6 +430,23 @@ impl RtpTrackEngine {
     pub fn build_pli(&mut self, remote_media_ssrc: u32) -> RtcpPliPacket {
         self.record_pli();
         RtcpPliPacket::new(self.local_ssrc(), remote_media_ssrc)
+    }
+
+    /// Wrap an outbound feedback packet as reduced-size RTCP when `a=rtcp-rsize` was negotiated,
+    /// or as a minimal RFC 4585 compound (`RR(rc=0) + SDES(CNAME) + feedback`) without perturbing
+    /// periodic report intervals.
+    pub fn build_feedback_packet(
+        &self,
+        feedback: RtcpPacket,
+    ) -> RtpSessionResult<RtcpCompoundPacket> {
+        if self.rtcp_rsize {
+            return RtcpCompoundPacket::builder()
+                .packet(feedback)
+                .build_reduced()
+                .map_err(RtpSessionError::RtpFormatError);
+        }
+        self.rtcp_context
+            .generate_minimal_feedback_compound(feedback)
     }
 
     pub fn build_rtcp_report(

@@ -113,6 +113,15 @@ impl RtpMuxedEngine {
     }
 
     #[inline]
+    fn rtcp_validation_mode(&self) -> RtcpValidationMode {
+        if self.rtcp_rsize {
+            RtcpValidationMode::ReducedSize
+        } else {
+            RtcpValidationMode::Compound
+        }
+    }
+
+    #[inline]
     pub fn clock_anchor(&self) -> ClockAnchor {
         self.anchor
     }
@@ -274,6 +283,12 @@ impl RtpMuxedEngine {
         }
     }
 
+    pub fn record_nack_sent(&mut self, ssrc: u32) {
+        if let Some(track) = self.tracks.get_mut(&ssrc) {
+            track.record_nack();
+        }
+    }
+
     pub fn record_pli_sent(&mut self, ssrc: u32) {
         if let Some(track) = self.tracks.get_mut(&ssrc) {
             track.record_pli();
@@ -292,12 +307,41 @@ impl RtpMuxedEngine {
         data: &[u8],
         now: Instant,
     ) -> RtpSessionResult<MuxedPacketOutput> {
-        let mode = if self.rtcp_rsize {
-            RtcpValidationMode::ReducedSize
-        } else {
-            RtcpValidationMode::Compound
-        };
+        let mode = self.rtcp_validation_mode();
         Tracks::Muxed(&mut self.tracks).receive(now, data, mode)
+    }
+
+    /// Process an already-classified incoming RTCP payload (decrypted SRTCP).
+    pub fn on_incoming_rtcp(
+        &mut self,
+        data: &[u8],
+        now: Instant,
+    ) -> RtpSessionResult<(RtcpCompoundPacket, Vec<RtpFeedbackEvent>)> {
+        let mode = self.rtcp_validation_mode();
+        Tracks::Muxed(&mut self.tracks).receive_rtcp_bytes(now, data, mode)
+    }
+
+    /// Process an already-classified incoming RTP payload (decrypted SRTP).
+    pub fn on_incoming_rtp(
+        &mut self,
+        data: &[u8],
+        now: Instant,
+    ) -> RtpSessionResult<Option<RtpTrivialPacket>> {
+        Tracks::Muxed(&mut self.tracks).receive_rtp_bytes(now, data)
+    }
+
+    /// Build an outbound feedback packet honoring negotiated `a=rtcp-rsize`.
+    /// When `rtcp-rsize` is disabled, emits a minimal RFC 4585 compound (`RR(rc=0) + SDES + FB`)
+    /// without perturbing periodic RTCP report intervals or counters.
+    pub fn build_feedback_packet(
+        &self,
+        sender_ssrc: u32,
+        feedback: RtcpPacket,
+    ) -> RtpSessionResult<Option<RtcpCompoundPacket>> {
+        self.tracks
+            .get(&sender_ssrc)
+            .map(|track| track.build_feedback_packet(feedback))
+            .transpose()
     }
 
     /// Build a rate-limited NACK packet at `now`, scaling per-sequence cooldown with measured RTT.
@@ -327,9 +371,6 @@ impl RtpMuxedEngine {
         let outcome = media_track.poll_loss(now, rtt_ms);
         if outcome.nacks.is_empty() {
             return (None, outcome.abandoned);
-        }
-        if let Some(sender_track) = self.tracks.get_mut(&sender_ssrc) {
-            sender_track.record_nack();
         }
         (
             Some(RtcpNackPacket::new(sender_ssrc, media_ssrc, outcome.nacks)),

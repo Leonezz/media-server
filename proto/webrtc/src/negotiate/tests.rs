@@ -1164,4 +1164,18 @@ fn rtcp_rsize_is_negotiated_only_when_every_accepted_section_supports_it() {
     apply_client_offer_answer(&mut cli2, &ans_with).unwrap();
     apply_whep_answer(&mut srv2, &ans_with).unwrap();
     assert!(cli2.rtcp_rsize && srv2.rtcp_rsize);
+
+    // RFC 8859: bundled answer sections disagreeing on a=rtcp-rsize must be rejected without mutating state.
+    let (mut cli_bad, mut srv_bad) = pending_offers();
+    let ans_mixed = ans_without.replace("a=rtpmap:111", "a=rtcp-rsize\r\na=rtpmap:111");
+    assert!(apply_client_offer_answer(&mut cli_bad, &ans_mixed).is_err());
+    assert!(apply_whep_answer(&mut srv_bad, &ans_mixed).is_err());
+    assert!(cli_bad.remote_ufrag.is_empty() && srv_bad.remote_ufrag.is_empty());
+
+    // Rejected section (port 0) does not prevent enabling a=rtcp-rsize on the sole accepted section.
+    let (mut cli_one, mut srv_one) = pending_offers();
+    let ans_one = recvonly_answer(0, 9, "a=rtcp-rsize\r\n");
+    apply_client_offer_answer(&mut cli_one, &ans_one).unwrap();
+    apply_whep_answer(&mut srv_one, &ans_one).unwrap();
+    assert!(cli_one.rtcp_rsize && srv_one.rtcp_rsize);
 }

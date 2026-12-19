@@ -86,6 +86,15 @@ struct WhepPair<T: WireTap> {
 }
 
 fn connect_whep<T: WireTap>(mtu: usize, enable_trickle: bool, tap: T) -> WhepPair<T> {
+    connect_whep_with_rsize(mtu, enable_trickle, true, tap)
+}
+
+fn connect_whep_with_rsize<T: WireTap>(
+    mtu: usize,
+    enable_trickle: bool,
+    rtcp_rsize: bool,
+    tap: T,
+) -> WhepPair<T> {
     let t0 = Instant::now();
     let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
     let cli_addr: SocketAddr = "127.0.0.1:51000".parse().unwrap();
@@ -120,9 +129,14 @@ fn connect_whep<T: WireTap>(mtu: usize, enable_trickle: bool, tap: T) -> WhepPai
 
     let mut srv_ice = IceAgent::new(t0, IceAgentConfig::default());
     srv_ice.add_local_host_candidates(&ips, srv_addr.port(), None);
+    let offer_sdp = if rtcp_rsize {
+        cli_neg.local_sdp.clone()
+    } else {
+        cli_neg.local_sdp.replace("a=rtcp-rsize\r\n", "")
+    };
     let srv_neg = negotiate_sdp(NegotiateParams {
         role: SessionRole::WhepPlay,
-        offer_sdp: &cli_neg.local_sdp,
+        offer_sdp: &offer_sdp,
         local_ufrag: srv_ice.local_ufrag(),
         local_pwd: srv_ice.local_pwd(),
         cert_fingerprint: &srv_cert.sha256_fingerprint,
@@ -496,4 +510,116 @@ fn whip_track_setup_registers_only_negotiated_repair_streams() {
         assert_eq!(tx.layers[0].rtx_ssrc, enable_video_rtx.then_some(12));
         assert_eq!(tx.layers[1].rtx_ssrc, None);
     }
+}
+
+#[test]
+fn client_without_rtcp_rsize_wraps_feedback_in_minimal_compound_and_drops_standalone_rr() {
+    use client_utils::tap::{TapDir, TapTransportKind};
+    use rtp_formats::rtcp::{
+        RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket,
+        receiver_report::RtcpReceiverReport,
+    };
+    use webrtc_proto::peer::ReceivedMedia;
+    use wire_codec::{WireDecode, WireEncode};
+
+    let WhepPair {
+        mut cli_engine,
+        mut srv_engine,
+        cli_addr,
+        srv_addr,
+        mut now,
+    } = connect_whep_with_rsize(1200, false, false, MemoryTap::new());
+    assert!(!cli_engine.negotiated().rtcp_rsize);
+
+    // Deliver one VP8 keyframe so the client learns the server's remote video SSRC.
+    let mut raw_vp8 = vec![0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];
+    raw_vp8.resize(200, 0x42);
+    let kf = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(100),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from(raw_vp8),
+        },
+    };
+    now += Duration::from_millis(10);
+    srv_engine.push_egress_frame(now, kf).unwrap();
+    while let Some(tx) = srv_engine.pop_transmit() {
+        if tx.is_media {
+            cli_engine
+                .handle_packet(now, TransportId::UdpV4, srv_addr, &tx.bytes)
+                .unwrap();
+        }
+    }
+
+    // Request keyframe -> WireTap records strict RFC 3550 minimal compound [RR(rc=0), SDES, PLI].
+    cli_engine.request_keyframe(now).unwrap();
+    let rtcp_payload = cli_engine
+        .tap()
+        .snapshot()
+        .into_iter()
+        .find_map(|(_, ev)| match ev {
+            TapEvent::TransportUnit {
+                direction: TapDir::Tx,
+                kind: TapTransportKind::Rtcp { .. },
+                payload,
+                ..
+            } => Some(payload),
+            _ => None,
+        })
+        .expect("client must emit Tx RTCP tap for minimal compound PLI");
+    let decoded = RtcpCompoundPacket::decode_exact(rtcp_payload).unwrap();
+    assert_eq!(decoded.packets().len(), 3);
+    assert!(matches!(
+        &decoded.packets()[0],
+        RtcpPacket::ReceiverReport(rr) if rr.report_blocks().is_empty()
+    ));
+    assert!(matches!(
+        &decoded.packets()[1],
+        RtcpPacket::SourceDescription(_)
+    ));
+    assert!(matches!(
+        &decoded.packets()[2],
+        RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(_))
+    ));
+
+    // Deliver the encrypted SRTCP compound PLI to the server and verify it triggers RequestKeyFrame.
+    while let Some(ev) = srv_engine.pop_event() {
+        let _ = ev;
+    }
+    let tx = cli_engine.pop_transmit().expect("encrypted compound PLI");
+    srv_engine
+        .handle_packet(now, TransportId::UdpV4, cli_addr, &tx.bytes)
+        .unwrap();
+    assert!(
+        std::iter::from_fn(|| srv_engine.pop_event())
+            .any(|ev| matches!(ev, WebRtcPeerEvent::RequestKeyFrame)),
+        "server must accept minimal compound PLI and emit RequestKeyFrame"
+    );
+
+    // Decrypted standalone reduced-size RR is dropped cleanly without closing and increments invalid_rtcp.
+    let standalone_rr = RtcpCompoundPacket::builder()
+        .packet(RtcpPacket::ReceiverReport(
+            RtcpReceiverReport::builder().ssrc(0x5555_6666).build(),
+        ))
+        .build_reduced()
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+    cli_engine
+        .handle_media(
+            now,
+            ReceivedMedia {
+                transport_id: TransportId::UdpV4,
+                src_addr: srv_addr,
+                is_rtcp: true,
+                raw_len: standalone_rr.len() + 10,
+                plaintext: Ok(standalone_rr.to_vec()),
+            },
+        )
+        .unwrap();
+    assert!(!cli_engine.is_closed());
+    assert_eq!(cli_engine.invalid_rtcp.total(), 1);
 }

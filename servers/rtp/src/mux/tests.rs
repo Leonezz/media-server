@@ -233,6 +233,15 @@ fn dedicated_and_muxed_receivers_share_nack_cooldown_and_abandonment() {
         let now = start + Duration::from_millis(ms);
         let a = single.poll_nack_at(media, now);
         let b = mux.poll_nack_at(sender, media, now);
+        if b.0.is_some() {
+            assert_eq!(
+                mux.inspect_inbound_track(sender, None, start)
+                    .unwrap()
+                    .nack_tx_count,
+                usize::from(ms == 60) as u64
+            );
+            mux.record_nack_sent(sender);
+        }
         for (packet, abandoned) in [a, b] {
             assert_eq!(packet.is_some(), matches!(ms, 0 | 60));
             if let Some(nack) = packet {
@@ -359,4 +368,132 @@ fn rtcp_rsize_accepts_standalone_rr_and_feedback_while_compound_rejects_them() {
     assert_eq!(snap.pli_rx_count, 1);
     let rtt = snap.rtt_ms.expect("RTT computed from reduced-size RR");
     assert!((rtt - 15.0).abs() < 1.0, "unexpected RTT: {rtt}");
+}
+
+#[test]
+fn minimal_compound_feedback_preserves_periodic_report_interval_and_explicit_rtcp_rejects_empty() {
+    use rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket;
+    use wire_codec::WireDecode;
+
+    let t0 = Instant::now();
+    let local_ssrc = 0x1000_0001;
+    let remote_ssrc = 0x2000_0002;
+    let mut engine = RtpMuxedEngine::new();
+    engine.add_track(local_ssrc, 90_000, 2_000_000, Some("srv".into()), 64);
+
+    // Complete probation at seq 1, drop seq 2, receive seq 3 (expected=3, lost=1 => fraction_lost ~ 1/3).
+    for seq in [0u16, 1u16, 3u16] {
+        let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
+            .ssrc(remote_ssrc)
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 3000)
+            .build();
+        let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[1, 2, 3, 4]));
+        engine.record_remote_rtp_for_receiver(local_ssrc, &pkt, t0);
+    }
+
+    let deadline_before = engine.poll_track_rtcp_timeout(local_ssrc);
+    let pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtpMuxedEngine::build_pli(
+        local_ssrc,
+        remote_ssrc,
+    )));
+    // Unregistered sender returns Ok(None) when rtcp-rsize is disabled.
+    assert!(
+        engine
+            .build_feedback_packet(0xDEAD_BEEF, pli.clone())
+            .unwrap()
+            .is_none()
+    );
+    let minimal = engine
+        .build_feedback_packet(local_ssrc, pli.clone())
+        .unwrap()
+        .unwrap();
+    let wire = minimal.encode_to_bytes().unwrap();
+    let reparsed = RtcpCompoundPacket::decode_exact(wire).unwrap();
+    assert_eq!(reparsed.packets().len(), 3);
+    assert!(matches!(
+        &reparsed.packets()[0],
+        RtcpPacket::ReceiverReport(rr) if rr.report_blocks().is_empty()
+    ));
+    assert!(matches!(
+        &reparsed.packets()[1],
+        RtcpPacket::SourceDescription(sdes)
+            if matches!(sdes, RtcpSourceDescriptionPacket { .. })
+                && sdes.get_cname_of(local_ssrc).as_deref() == Some("srv")
+    ));
+    assert!(matches!(
+        &reparsed.packets()[2],
+        RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(_))
+    ));
+
+    // Minimal feedback must not disturb rr_tx_count, periodic deadline, or loss interval.
+    assert_eq!(
+        engine
+            .inspect_inbound_track(local_ssrc, Some(remote_ssrc), t0)
+            .unwrap()
+            .rr_tx_count,
+        0
+    );
+    assert_eq!(engine.poll_track_rtcp_timeout(local_ssrc), deadline_before);
+
+    // Subsequent periodic report still observes the full loss interval (1/3).
+    let report = engine
+        .build_rtcp_report(local_ssrc, t0 + Duration::from_millis(500), Vec::new())
+        .unwrap()
+        .unwrap();
+    let rr = match &report.packets()[0] {
+        RtcpPacket::ReceiverReport(rr) => rr,
+        other => panic!("expected RR, got {other:?}"),
+    };
+    assert_eq!(rr.report_blocks().len(), 1);
+    assert_eq!((rr.report_blocks()[0].fraction_lost * 256.0) as u8, 85);
+    assert_eq!(
+        engine
+            .inspect_inbound_track(local_ssrc, Some(remote_ssrc), t0)
+            .unwrap()
+            .rr_tx_count,
+        1
+    );
+
+    // Explicit on_incoming_rtcp rejects empty and non-RFC-5761 payloads instead of Incomplete.
+    assert!(engine.on_incoming_rtcp(&[], t0).is_err());
+    assert!(
+        engine
+            .on_incoming_rtcp(&[0x80, 0x00, 0x00, 0x00], t0)
+            .is_err()
+    );
+
+    // With rtcp_rsize enabled, unregistered sender still returns Ok(None),
+    // registered sender produces 1 packet, and unaligned TWCC(P=0) + RR is accepted.
+    engine.set_rtcp_rsize(true);
+    assert!(
+        engine
+            .build_feedback_packet(0xDEAD_BEEF, pli.clone())
+            .unwrap()
+            .is_none()
+    );
+    let reduced = engine
+        .build_feedback_packet(local_ssrc, pli)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reduced.packets().len(), 1);
+
+    let rr_bytes =
+        RtcpPacket::ReceiverReport(RtcpReceiverReport::builder().ssrc(remote_ssrc).build())
+            .encode_to_bytes()
+            .unwrap();
+    let mut twcc_plus_rr = vec![
+        0x8f, 205, 0x00, 0x05, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x10, 0x00,
+        0x01, 0x00, 0x00, 0x01, 0x07, 0x20, 0x01, 0x04, 0x00,
+    ];
+    twcc_plus_rr.extend_from_slice(&rr_bytes);
+    let (decoded, _) = engine.on_incoming_rtcp(&twcc_plus_rr, t0).unwrap();
+    assert_eq!(decoded.packets().len(), 2);
+    assert_eq!(
+        engine
+            .inspect_outbound_track(local_ssrc, t0)
+            .unwrap()
+            .rr_rx_count,
+        1
+    );
 }

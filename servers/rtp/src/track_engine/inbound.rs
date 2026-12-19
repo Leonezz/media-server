@@ -37,21 +37,42 @@ impl Tracks<'_> {
     }
 
     pub(crate) fn receive(
-        mut self,
+        self,
         now: Instant,
         data: &[u8],
         rtcp_mode: RtcpValidationMode,
     ) -> RtpSessionResult<MuxedPacketOutput> {
         if is_rtcp_packet(data) {
-            let compound = RtcpCompoundPacket::decode_exact_with_mode(data, rtcp_mode)?;
-            let feedback_events = self.receive_rtcp(now, &compound);
+            let (compound, feedback_events) = self.receive_rtcp_bytes(now, data, rtcp_mode)?;
             return Ok(MuxedPacketOutput::Rtcp {
                 compound,
                 feedback_events,
             });
         }
+        Ok(match self.receive_rtp_bytes(now, data)? {
+            Some(packet) => MuxedPacketOutput::Rtp(packet),
+            None => MuxedPacketOutput::Incomplete,
+        })
+    }
+
+    pub(crate) fn receive_rtcp_bytes(
+        self,
+        now: Instant,
+        data: &[u8],
+        rtcp_mode: RtcpValidationMode,
+    ) -> RtpSessionResult<(RtcpCompoundPacket, Vec<RtpFeedbackEvent>)> {
+        let compound = RtcpCompoundPacket::decode_exact_with_mode(data, rtcp_mode)?;
+        let feedback_events = self.receive_rtcp(now, &compound);
+        Ok((compound, feedback_events))
+    }
+
+    pub(crate) fn receive_rtp_bytes(
+        mut self,
+        now: Instant,
+        data: &[u8],
+    ) -> RtpSessionResult<Option<RtpTrivialPacket>> {
         if RtpHeader::peek_header_len(data).is_none_or(|len| data.len() < len) {
-            return Ok(MuxedPacketOutput::Incomplete);
+            return Ok(None);
         }
         let packet = RtpTrivialPacket::decode_exact(data)?;
         match &mut self {
@@ -62,7 +83,7 @@ impl Tracks<'_> {
                 }
             }
         }
-        Ok(MuxedPacketOutput::Rtp(packet))
+        Ok(Some(packet))
     }
 
     pub(crate) fn receive_rtcp(

@@ -7,8 +7,10 @@ use std::{
 };
 
 use observability::{NodeGuard, ObservabilityHub, VideoProgress};
+use rtp_formats::rtcp::compound_packet::RtcpCompoundPacket;
 use rtp_session::mux::RtpMuxedEngine;
 use stream_center::gop::CodedVideoTiming;
+use yams_diagnostics::FailureCount;
 
 use crate::{
     demux::DemuxKind,
@@ -86,6 +88,7 @@ pub struct WebRtcSessionObs {
     dtls_started_at: Option<Instant>,
     pending_pli_at: Option<Instant>,
     video_progress: VideoProgress,
+    rtcp_parse_failures: FailureCount,
     pub close_reason: &'static str,
 }
 
@@ -134,6 +137,7 @@ impl WebRtcSessionObs {
             dtls_started_at: None,
             pending_pli_at: None,
             video_progress: VideoProgress::default(),
+            rtcp_parse_failures: FailureCount::default(),
             close_reason: "closed",
         }
     }
@@ -491,7 +495,7 @@ impl WebRtcSessionObs {
         );
     }
 
-    pub fn on_rtcp_parse_err(&self, rtcp_rsize: bool, code: &'static str, packet_types: &str) {
+    pub fn on_rtcp_parse_err(&mut self, rtcp_rsize: bool, code: &'static str, raw_rtcp: &[u8]) {
         if let Some(n) = self.node() {
             n.rtcp_parse_fail.inc();
         }
@@ -502,20 +506,24 @@ impl WebRtcSessionObs {
             "rtcp_rsize" => rsize_label
         )
         .increment(1);
-        observability::obs_event!(
-            self.guard
-                .as_ref()
-                .map(NodeGuard::events)
-                .unwrap_or_default(),
-            Warn,
-            "webrtc",
-            "rtcp.parse_failed",
-            node = (self.session_id).to_string(),
-            stream = (self.stream_key).to_string(),
-            code = code,
-            rtcp_rsize = rtcp_rsize,
-            packet_types = packet_types.to_owned(),
-        );
+        if let Some(count) = self.rtcp_parse_failures.record()
+            && let Some(guard) = self.guard.as_ref()
+            && guard.events().enabled()
+        {
+            let packet_types = RtcpCompoundPacket::summarize_raw_packet_types(raw_rtcp);
+            observability::obs_event!(
+                guard.events(),
+                Warn,
+                "webrtc",
+                "rtcp.parse_failed",
+                node = (self.session_id).to_string(),
+                stream = (self.stream_key).to_string(),
+                code = code,
+                rtcp_rsize = rtcp_rsize,
+                packet_types = packet_types,
+                count = count,
+            );
+        }
     }
 
     #[inline]

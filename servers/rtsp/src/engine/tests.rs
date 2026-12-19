@@ -399,10 +399,33 @@ a=control:control=video\r\n"
 
 #[test]
 fn only_valid_peer_rtcp_renews_udp_playback() {
-    use rtp_formats::rtcp::feedback::{RtcpFeedbackPacket, RtcpPliPacket};
+    use rtp_formats::rtcp::{
+        compound_packet::RtcpCompoundPacket,
+        feedback::{RtcpFeedbackPacket, RtcpPliPacket},
+        receiver_report::RtcpReceiverReport,
+        sdes::RtcpSourceDescriptionPacket,
+    };
     let now = Instant::now();
     let mut engine = udp_player(now);
-    let pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(1, 2)))
+    let bare_pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(1, 2)))
+        .encode_to_bytes()
+        .unwrap();
+    let valid_rtcp = RtcpCompoundPacket::builder()
+        .packet(RtcpPacket::ReceiverReport(
+            RtcpReceiverReport::builder().ssrc(1).build(),
+        ))
+        .packet(RtcpPacket::SourceDescription(
+            RtcpSourceDescriptionPacket::builder()
+                .cname(1, "peer".into())
+                .unwrap()
+                .build()
+                .unwrap(),
+        ))
+        .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
+            RtcpPliPacket::new(1, 2),
+        )))
+        .build()
+        .unwrap()
         .encode_to_bytes()
         .unwrap();
     let late = now + Duration::from_secs(59);
@@ -410,13 +433,23 @@ fn only_valid_peer_rtcp_renews_udp_playback() {
     engine
         .handle_udp_datagram(late, 0, true, b"invalid")
         .unwrap();
-    engine.handle_udp_datagram(late, 5, true, &pli).unwrap();
+    // RTP/AVP requires compound RTCP; a bare PLI does not renew playback.
+    engine
+        .handle_udp_datagram(late, 0, true, &bare_pli)
+        .unwrap();
+    engine
+        .handle_udp_datagram(late, 5, true, &valid_rtcp)
+        .unwrap();
     assert_eq!(engine.poll_timeout(), Some(now + SESSION_TIMEOUT));
-    engine.handle_udp_datagram(late, 0, true, &pli).unwrap();
+    engine
+        .handle_udp_datagram(late, 0, true, &valid_rtcp)
+        .unwrap();
     assert_eq!(engine.poll_timeout(), Some(late + SESSION_TIMEOUT));
     engine.handle_timeout(now + SESSION_TIMEOUT, 1.0).unwrap();
     let due = late + SESSION_TIMEOUT;
-    engine.handle_udp_datagram(due, 0, true, &pli).unwrap();
+    engine
+        .handle_udp_datagram(due, 0, true, &valid_rtcp)
+        .unwrap();
     assert!(matches!(engine.handle_timeout(due, 1.0),
         Err(crate::errors::RtspServerError::IoError(e)) if e.kind() == std::io::ErrorKind::TimedOut));
     engine.reset_presentation();
