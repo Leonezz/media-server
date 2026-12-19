@@ -1081,3 +1081,185 @@ async fn command_and_unread_description_budgets_are_independent_of_cleanup() {
     drop(publisher);
     center.shutdown().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn stalled_center_times_out_control_requests_instead_of_hanging() {
+    let limits = CenterLimits {
+        request_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let center = StreamCenter::with_limits(ObservabilityHub::noop(), limits).unwrap();
+    let handle = center.handle();
+    let id = source_id("stalled-ctrl");
+
+    let pub_fut = handle.publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()));
+    let sub_fut = handle.subscribe(SubscribeRequest::current(
+        PlayProtocol::HTTPFLV,
+        id.clone(),
+        Default::default(),
+    ));
+    let desc_fut = handle.describe(&id);
+
+    let (pub_res, sub_res, desc_res) = tokio::join!(pub_fut, sub_fut, desc_fut);
+    assert!(matches!(pub_res, Err(StreamCenterError::RequestTimeout)));
+    assert!(matches!(sub_res, Err(StreamCenterError::RequestTimeout)));
+    assert!(matches!(desc_res, Err(StreamCenterError::RequestTimeout)));
+    drop(center);
+}
+
+#[test]
+fn center_limits_reject_zero_and_overflow_caps() {
+    assert!(matches!(
+        CenterLimits {
+            request_timeout: Duration::ZERO,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+    assert!(matches!(
+        CenterLimits {
+            gop_max_duration_ms: 0,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+    assert!(matches!(
+        CenterLimits {
+            gop_max_frames: 0,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+    assert!(matches!(
+        CenterLimits {
+            simulcast_gop_max_frames: 0,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+    assert!(matches!(
+        CenterLimits {
+            mix_queue_capacity: 0,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+    assert!(matches!(
+        CenterLimits {
+            mix_queue_pure_av_max_frames: 0,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+    assert!(matches!(
+        CenterLimits {
+            mix_queue_drain_timeout: Duration::ZERO,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+    assert!(matches!(
+        CenterLimits {
+            mix_queue_av_sync_tolerance: Duration::ZERO,
+            ..Default::default()
+        }
+        .validate(),
+        Err(StreamCenterError::InvalidLimits)
+    ));
+}
+
+#[tokio::test]
+async fn slow_subscriber_eviction_emits_observable_event() {
+    use media_core::delivery::{DeliveryPolicy, QueueLimits};
+
+    let hub = ObservabilityHub::with_defaults();
+    let mut center = StreamCenter::with_limits(hub.clone(), CenterLimits::default()).unwrap();
+    let handle = center.handle();
+    let id = source_id("slow-kick");
+    let task = tokio::spawn(async move { center.run().await });
+
+    let publisher = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let policy = DeliveryPolicy::Ordered {
+        limits: QueueLimits::new(2, 1024 * 1024, Duration::from_secs(5)).unwrap(),
+        stall_timeout: Duration::from_secs(5),
+    };
+    let _subscriber = handle
+        .subscribe(
+            SubscribeRequest::current(PlayProtocol::HTTPFLV, id.clone(), Default::default())
+                .with_delivery(policy),
+        )
+        .await
+        .unwrap();
+
+    publisher.send(make_vconfig(0, "low")).await.unwrap();
+    publisher.send(make_vframe(0, true, "low")).await.unwrap();
+    for ts in [40, 80, 120, 160] {
+        publisher.send(make_vframe(ts, false, "low")).await.unwrap();
+    }
+
+    let send_fail = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let page = hub.read_events(&observability::EventQuery {
+                kind: Some("stream.subscriber_kicked".into()),
+                ..Default::default()
+            });
+            if let Some(ev) = page.events.first() {
+                break ev.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected stream.subscriber_kicked event for send_fail");
+    assert_eq!(send_fail.kind, "stream.subscriber_kicked");
+    assert_eq!(
+        send_fail.fields.get("reason").and_then(|v| v.as_str()),
+        Some("send_fail")
+    );
+
+    let expire_policy = DeliveryPolicy::Ordered {
+        limits: QueueLimits::new(8, 1024 * 1024, Duration::from_millis(50)).unwrap(),
+        stall_timeout: Duration::from_millis(50),
+    };
+    let _expiring = handle
+        .subscribe(
+            SubscribeRequest::current(PlayProtocol::HTTPFLV, id.clone(), Default::default())
+                .with_delivery(expire_policy),
+        )
+        .await
+        .unwrap();
+    publisher.send(make_vframe(200, true, "low")).await.unwrap();
+
+    let expired = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let page = hub.read_events(&observability::EventQuery {
+                kind: Some("stream.subscriber_kicked".into()),
+                ..Default::default()
+            });
+            if let Some(ev) = page
+                .events
+                .iter()
+                .find(|ev| ev.fields.get("reason").and_then(|v| v.as_str()) == Some("expired"))
+            {
+                break ev.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected stream.subscriber_kicked event for expired");
+    assert_eq!(expired.kind, "stream.subscriber_kicked");
+
+    drop(publisher);
+    task.abort();
+}

@@ -22,6 +22,8 @@ pub enum StreamCenterError {
     StreamNotFound(StreamIdentifier),
     #[error("subscriber not found: {0}")]
     SubscriberNotFound(crate::events::SubscriptionId),
+    #[error("stream center control request timed out")]
+    RequestTimeout,
     #[error("stream control queue is busy")]
     Busy,
     #[error("stream center or subscription is closed")]
@@ -80,6 +82,7 @@ impl StreamCenterError {
             Self::DuplicateStream(_) => reason!("stream.duplicate"),
             Self::StreamNotFound(_) => reason!("stream.not_found"),
             Self::SubscriberNotFound(_) => reason!("stream.subscriber_not_found"),
+            Self::RequestTimeout => reason!("stream.request_timeout"),
             Self::Busy => reason!("stream.busy"),
             Self::Closed => reason!("stream.closed"),
             Self::SourceFailed => reason!("stream.source_failed"),

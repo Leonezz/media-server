@@ -143,12 +143,23 @@ pub(crate) enum Dispatch {
         replies: Arc<Semaphore>,
         command_bytes: Arc<Semaphore>,
         reply_bytes: Arc<Semaphore>,
+        request_timeout: std::time::Duration,
     },
     #[cfg(feature = "test-support")]
     Proxy(mpsc::Sender<StreamCenterEvent>),
 }
 
 impl Dispatch {
+    fn request_timeout(&self) -> std::time::Duration {
+        match self {
+            Self::Registry {
+                request_timeout, ..
+            } => *request_timeout,
+            #[cfg(feature = "test-support")]
+            Self::Proxy(_) => std::time::Duration::from_secs(5),
+        }
+    }
+
     fn submit(&self, event: StreamCenterEvent) -> StreamCenterResult<()> {
         if !event.bounded() {
             return Err(StreamCenterError::RequestTooLarge);
@@ -219,10 +230,14 @@ pub(crate) fn request<T: Send + 'static, F: FnOnce(Reply<T>) -> StreamCenterEven
         #[cfg(feature = "test-support")]
         Dispatch::Proxy(_) => None,
     };
+    let timeout = tx.request_timeout();
     tx.submit(event)?;
     Ok(async move {
         let _quota = reply_quota;
-        rx.await.map_err(|_| StreamCenterError::Closed)?
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| StreamCenterError::RequestTimeout)?
+            .map_err(|_| StreamCenterError::Closed)?
     })
 }
 

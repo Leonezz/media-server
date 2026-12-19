@@ -43,10 +43,28 @@ impl Layer {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct Layers(HashMap<String, Layer>);
+#[derive(Debug)]
+pub(super) struct Layers {
+    map: HashMap<String, Layer>,
+    gop_max_duration_ms: u64,
+    gop_max_frames: usize,
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self::new(60_000, 4_000)
+    }
+}
 
 impl Layers {
+    pub(super) fn new(gop_max_duration_ms: u64, gop_max_frames: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            gop_max_duration_ms,
+            gop_max_frames,
+        }
+    }
+
     pub(super) fn declare(&mut self, rids: Vec<String>) {
         for rid in rids {
             self.get_or_insert(&rid);
@@ -54,36 +72,37 @@ impl Layers {
     }
 
     fn get_or_insert(&mut self, rid: &str) -> &mut Layer {
-        if !self.0.contains_key(rid) {
-            self.0.insert(
+        if !self.map.contains_key(rid) {
+            let next_order = self.map.len();
+            self.map.insert(
                 rid.to_owned(),
                 Layer {
-                    cache: GopQueue::new(60_000, 4000),
+                    cache: GopQueue::new(self.gop_max_duration_ms, self.gop_max_frames as u64),
                     video: VideoContinuity::default(),
                     pixel_area: 0,
-                    order: self.0.len(),
+                    order: next_order,
                 },
             );
         }
-        self.0.get_mut(rid).unwrap()
+        self.map.get_mut(rid).unwrap()
     }
 
     pub(super) fn caches_mut(&mut self) -> impl Iterator<Item = &mut GopQueue> {
-        self.0.values_mut().map(|layer| &mut layer.cache)
+        self.map.values_mut().map(|layer| &mut layer.cache)
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.0
+        self.map
             .values()
             .map(|layer| layer.cache.retained_bytes())
             .sum()
     }
     pub(super) fn id(&self, rid: &str) -> Option<&str> {
-        self.0.get_key_value(rid).map(|(key, _)| key.as_str())
+        self.map.get_key_value(rid).map(|(key, _)| key.as_str())
     }
 
     pub(super) fn cache(&self, rid: &str) -> Option<&GopQueue> {
-        self.0.get(rid).map(|layer| &layer.cache)
+        self.map.get(rid).map(|layer| &layer.cache)
     }
 
     pub(super) fn record(
@@ -92,12 +111,12 @@ impl Layers {
         frame: &MediaFrame,
         now: Instant,
     ) -> Result<CacheUpdate, FrameDrop> {
-        if !self.0.contains_key(rid) {
+        if !self.map.contains_key(rid) {
             stream_types::LayerId::validate(rid).map_err(|source| FrameDrop::InvalidLayer {
                 bytes: rid.len(),
                 source,
             })?;
-            if self.0.len() >= MAX_LAYERS {
+            if self.map.len() >= MAX_LAYERS {
                 return Err(FrameDrop::LayerLimit { limit: MAX_LAYERS });
             }
         }
@@ -113,13 +132,13 @@ impl Layers {
     }
 
     pub(super) fn ordered(&self) -> Vec<String> {
-        let mut ids: Vec<_> = self.0.keys().cloned().collect();
-        ids.sort_by_key(|rid| self.0[rid].rank());
+        let mut ids: Vec<_> = self.map.keys().cloned().collect();
+        ids.sort_by_key(|rid| self.map[rid].rank());
         ids
     }
 
     pub(super) fn best(&self, now: Instant) -> Option<&str> {
-        self.0
+        self.map
             .iter()
             .min_by_key(|(_, layer)| {
                 let unseen =
@@ -212,7 +231,7 @@ impl SubscribeHandler {
                 if state.preferred_layer.is_none()
                     && !timeline
                         .layers
-                        .0
+                        .map
                         .get(active)
                         .is_some_and(|layer| layer.active(now))
                     && let Some(best) = &update.best

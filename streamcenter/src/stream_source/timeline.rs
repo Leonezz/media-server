@@ -56,11 +56,16 @@ impl VideoContinuity {
 }
 
 impl Timeline {
-    pub(super) fn new(snapshot: TrackSnapshot) -> Self {
+    pub(super) fn new(
+        snapshot: TrackSnapshot,
+        gop_max_duration_ms: u64,
+        gop_max_frames: usize,
+        simulcast_gop_max_frames: usize,
+    ) -> Self {
         Self {
             snapshot,
-            layers: Layers::default(),
-            shared: GopQueue::new(60_000, 8000),
+            layers: Layers::new(gop_max_duration_ms, simulcast_gop_max_frames),
+            shared: GopQueue::new(gop_max_duration_ms, gop_max_frames as u64),
             video: VideoContinuity::default(),
         }
     }
@@ -209,7 +214,7 @@ mod tests {
 
     #[test]
     fn bad_layer_keeps_the_validation_error_and_does_not_consume_a_layer_slot() {
-        let mut timeline = Timeline::new(Default::default());
+        let mut timeline = Timeline::new(Default::default(), 60_000, 8_000, 4_000);
         let now = Instant::now();
         let invalid = frame(FrameType::KeyFrame).with_video_layer(Some("PRIVATE RID".into()));
         let Err(error) = timeline.record(&invalid, now) else {
@@ -236,7 +241,7 @@ mod tests {
         let mut delivery = MediaBudget::new(pools.delivery).account();
         delivery.set(bytes).unwrap();
         let mut cache = MediaBudget::new(pools.cache).account();
-        let mut timeline = Timeline::new(Default::default());
+        let mut timeline = Timeline::new(Default::default(), 60_000, 8_000, 4_000);
         let now = Instant::now();
         timeline.record(&key, now).unwrap();
         timeline.fit_cache(&mut cache);

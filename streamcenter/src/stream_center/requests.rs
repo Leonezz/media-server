@@ -32,6 +32,14 @@ pub struct CenterLimits {
     /// Descriptions include the complete selected decoder configuration.
     pub reply_bytes: usize,
     pub shutdown_timeout: Duration,
+    pub request_timeout: Duration,
+    pub gop_max_duration_ms: u64,
+    pub gop_max_frames: usize,
+    pub simulcast_gop_max_frames: usize,
+    pub mix_queue_capacity: usize,
+    pub mix_queue_pure_av_max_frames: usize,
+    pub mix_queue_drain_timeout: Duration,
+    pub mix_queue_av_sync_tolerance: Duration,
 }
 impl Default for CenterLimits {
     fn default() -> Self {
@@ -45,6 +53,14 @@ impl Default for CenterLimits {
             command_bytes: 64 * 1024 * 1024,
             reply_bytes: 128 * 1024 * 1024,
             shutdown_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(5),
+            gop_max_duration_ms: 60_000,
+            gop_max_frames: 8_000,
+            simulcast_gop_max_frames: 4_000,
+            mix_queue_capacity: 600,
+            mix_queue_pure_av_max_frames: 50,
+            mix_queue_drain_timeout: Duration::from_millis(500),
+            mix_queue_av_sync_tolerance: Duration::from_millis(80),
         }
     }
 }
@@ -59,7 +75,13 @@ impl CenterLimits {
             self.outstanding_replies,
             self.command_bytes,
             self.reply_bytes,
+            self.gop_max_frames,
+            self.simulcast_gop_max_frames,
+            self.mix_queue_capacity,
+            self.mix_queue_pure_av_max_frames,
         ];
+        let valid_duration =
+            |d: Duration| !d.is_zero() && std::time::Instant::now().checked_add(d).is_some();
         let total = self
             .publications
             .checked_mul(
@@ -72,10 +94,11 @@ impl CenterLimits {
             .and_then(|total| total.checked_add(self.subscriptions))
             .and_then(|total| total.checked_add(self.publications));
         if counts.contains(&0)
-            || self.shutdown_timeout.is_zero()
-            || std::time::Instant::now()
-                .checked_add(self.shutdown_timeout)
-                .is_none()
+            || self.gop_max_duration_ms == 0
+            || !valid_duration(self.shutdown_timeout)
+            || !valid_duration(self.request_timeout)
+            || !valid_duration(self.mix_queue_drain_timeout)
+            || !valid_duration(self.mix_queue_av_sync_tolerance)
             || counts.iter().any(|n| *n > Semaphore::MAX_PERMITS)
             || self.command_bytes.checked_add(self.reply_bytes).is_none()
             || total.is_none_or(|n| {

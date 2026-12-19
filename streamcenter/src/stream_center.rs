@@ -98,6 +98,7 @@ impl StreamCenter {
                 replies: Arc::new(Semaphore::new(limits.outstanding_replies)),
                 command_bytes: Arc::new(Semaphore::new(limits.command_bytes)),
                 reply_bytes: reply_bytes.clone(),
+                request_timeout: limits.request_timeout,
             }),
             limits,
             reply_bytes,
@@ -415,6 +416,7 @@ impl StreamCenter {
             source_obs,
             self.media.clone(),
             self.reply_bytes.clone(),
+            self.limits,
         );
         let key = source.key();
         obs.on_published(key.id);

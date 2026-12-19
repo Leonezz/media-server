@@ -151,6 +151,7 @@ mod tests {
             obs,
             crate::delivery::MediaPools::new(1024),
             Arc::new(Semaphore::new(1024)),
+            Default::default(),
         );
         let layer = Some("low".to_owned());
         source.request_keyframe(layer.clone());

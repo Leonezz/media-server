@@ -195,6 +195,34 @@ impl StreamSourceObs {
         );
     }
 
+    pub(crate) fn on_subscriber_kicked(
+        &self,
+        uuid: SubscriptionId,
+        reason: &'static str,
+        protocol: &PlayProtocol,
+        session_id: Option<&str>,
+        subs: &HashMap<SubscriptionId, SubscribeHandler>,
+    ) {
+        observability::counter!(
+            "yams.streamcenter.subscribers_kicked_total",
+            "reason" => reason
+        )
+        .increment(1);
+        self.refresh_topology(subs);
+        observability::obs_event!(
+            self.events,
+            Warn,
+            "streamcenter",
+            "stream.subscriber_kicked",
+            node = (self.stream_key).to_string(),
+            stream = (self.stream_key).to_string(),
+            subscribe_id = (uuid).to_string(),
+            protocol = (play_protocol_label(protocol)).to_string(),
+            reason = reason,
+            session_id = session_id.map(str::to_owned),
+        );
+    }
+
     pub fn new(
         node: Arc<StreamNode>,
         stream_key: String,

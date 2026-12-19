@@ -96,6 +96,7 @@ pub(crate) struct StreamSource {
 }
 
 impl StreamSource {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         request: PublishRequest,
         data_receiver: mpsc::Receiver<IngressFrame>,
@@ -104,9 +105,15 @@ impl StreamSource {
         obs: StreamSourceObs,
         pools: crate::delivery::MediaPools,
         reply_bytes: Arc<Semaphore>,
+        limits: crate::stream_center::CenterLimits,
     ) -> Self {
         let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
-        let mut timeline = Timeline::new(TrackSnapshot::published(&request.track_ids));
+        let mut timeline = Timeline::new(
+            TrackSnapshot::published(&request.track_ids),
+            limits.gop_max_duration_ms,
+            limits.gop_max_frames,
+            limits.simulcast_gop_max_frames,
+        );
         timeline
             .layers
             .declare(request.track_ids.simulcast_rids.clone());
@@ -128,9 +135,12 @@ impl StreamSource {
             subscriber_control_receiver,
             publisher_control_sender,
             feedback: Default::default(),
-            mix_queue: MixQueue::new(600, 50)
-                .with_drain_timeout(Duration::from_millis(500))
-                .with_av_sync_tolerance(Duration::from_millis(80)),
+            mix_queue: MixQueue::new(
+                limits.mix_queue_capacity,
+                limits.mix_queue_pure_av_max_frames,
+            )
+            .with_drain_timeout(limits.mix_queue_drain_timeout)
+            .with_av_sync_tolerance(limits.mix_queue_av_sync_tolerance),
             obs,
         }
     }
@@ -268,11 +278,21 @@ impl StreamSource {
     }
 
     fn on_timer(&mut self, now: Instant) {
-        let prior = self.subscribers.len();
-        self.subscribers
-            .retain(|_, handler| handler.data_sender.expire(now));
-        if self.subscribers.len() != prior {
-            self.obs.refresh_topology(&self.subscribers);
+        let mut evicted = Vec::new();
+        self.subscribers.retain(|&id, handler| {
+            let keep = handler.data_sender.expire(now);
+            if !keep {
+                evicted.push((
+                    id,
+                    handler.play_protocol.clone(),
+                    handler.endpoint.session_id.clone(),
+                ));
+            }
+            keep
+        });
+        for (id, proto, sid) in evicted {
+            self.obs
+                .on_subscriber_kicked(id, "expired", &proto, sid.as_deref(), &self.subscribers);
         }
         self.request_recovery();
         self.retry_feedback(now);
@@ -325,25 +345,40 @@ impl StreamSource {
             return Ok(());
         }
         let mut pending_pli_layers = Vec::new();
-        let prior = self.subscribers.len();
-        self.subscribers.retain(|_, handler| {
+        let mut evicted = Vec::new();
+        self.subscribers.retain(|&id, handler| {
             handler.sequence = self.sequence;
-            handler.forward(
+            let keep = handler.forward(
                 &self.identifier,
                 &frame,
                 &self.timeline,
                 &update,
                 now,
                 &mut pending_pli_layers,
-            )
+            );
+            if !keep {
+                evicted.push((
+                    id,
+                    handler.play_protocol.clone(),
+                    handler.endpoint.session_id.clone(),
+                ));
+            }
+            keep
         });
         for rid in pending_pli_layers {
             self.request_keyframe(Some(rid));
         }
-        if self
-            .obs
-            .should_refresh_topology(now, self.subscribers.len() != prior)
-        {
+        let had_eviction = !evicted.is_empty();
+        for (id, proto, sid) in evicted {
+            self.obs.on_subscriber_kicked(
+                id,
+                "send_fail",
+                &proto,
+                sid.as_deref(),
+                &self.subscribers,
+            );
+        }
+        if self.obs.should_refresh_topology(now, had_eviction) {
             self.obs.refresh_topology(&self.subscribers);
         }
         self.request_recovery();
