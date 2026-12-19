@@ -1,55 +1,48 @@
-use crate::codec::h264::{errors::RtpH264Error, packet::sequencer::RtpH264BufferItem};
-use utils::traits::buffer::GenericFragmentComposer;
+use super::RtpH264BufferItem;
 
-// we must respect the frame boundaries, i.e., nalus at the same timestamp if of the same frame
+/// Access units finish on a marker. Complete NALs of a displaced unit can
+/// still supply parameters, but its slices may never enter the decoder.
 #[derive(Default)]
-pub struct TimestampGrouper {
+pub(super) struct TimestampGrouper {
     buffer: Option<RtpH264BufferItem>,
 }
 
-impl TimestampGrouper {
-    pub fn new() -> Self {
-        Default::default()
-    }
+#[derive(Default)]
+pub(super) struct Grouped {
+    pub incomplete: Option<RtpH264BufferItem>,
+    pub complete: Option<RtpH264BufferItem>,
 }
 
-impl GenericFragmentComposer for TimestampGrouper {
-    type Error = RtpH264Error;
-    type In = RtpH264BufferItem;
-    type Out = RtpH264BufferItem;
-    fn enqueue(&mut self, packet: Self::In) -> Result<Option<Self::Out>, Self::Error> {
+impl TimestampGrouper {
+    pub(super) fn enqueue(&mut self, packet: RtpH264BufferItem) -> Grouped {
+        let mut out = Grouped::default();
         let marker = packet.rtp_header.marker;
-        if let Some(buffer) = self.buffer.as_mut() {
-            if packet.rtp_header.ssrc != buffer.rtp_header.ssrc {
-                self.buffer = None;
-            } else if packet.rtp_header.timestamp == buffer.rtp_header.timestamp
-                && packet.timestamp_offset == buffer.timestamp_offset
-                && packet.decode_order_number == buffer.decode_order_number
+        match self.buffer.take() {
+            Some(mut head)
+                if head.rtp_header.ssrc == packet.rtp_header.ssrc
+                    && head.rtp_header.timestamp == packet.rtp_header.timestamp
+                    && head.timestamp_offset == packet.timestamp_offset
+                    && head.decode_order_number == packet.decode_order_number =>
             {
-                buffer.merge(packet);
-                if marker {
-                    buffer.rtp_header.marker = true;
-                    return Ok(self.buffer.take());
-                }
-                return Ok(None);
-            } else {
-                // Crossing an AU boundary without a marker invalidates the
-                // old prefix. The new packet may already be a complete AU.
-                self.buffer = None;
+                head.merge(packet);
+                head.rtp_header.marker = marker;
+                self.buffer = Some(head);
+            }
+            previous => {
+                out.incomplete = previous.filter(|p| p.rtp_header.ssrc == packet.rtp_header.ssrc);
+                self.buffer = Some(packet);
             }
         }
         if marker {
-            Ok(Some(packet))
-        } else {
-            self.buffer = Some(packet);
-            Ok(None)
+            out.complete = self.buffer.take();
         }
+        out
     }
 }
 
 #[test]
 fn lost_marker_does_not_delay_following_single_packet_frames() {
-    let mut grouper = TimestampGrouper::new();
+    let mut grouper = TimestampGrouper::default();
     let item = |timestamp, marker| {
         RtpH264BufferItem::new(
             vec![],
@@ -59,13 +52,16 @@ fn lost_marker_does_not_delay_following_single_packet_frames() {
                 .build(),
             None,
             None,
-            None,
-            None,
         )
     };
-    assert!(grouper.enqueue(item(10, false)).unwrap().is_none());
+    assert!(grouper.enqueue(item(10, false)).complete.is_none());
     for ts in [20, 30] {
-        let complete = grouper.enqueue(item(ts, true)).unwrap().unwrap();
+        let group = grouper.enqueue(item(ts, true));
+        assert_eq!(
+            group.incomplete.map(|p| p.rtp_header.timestamp),
+            (ts == 20).then_some(10)
+        );
+        let complete = group.complete.unwrap();
         assert_eq!(complete.rtp_header.timestamp, ts);
         assert!(complete.rtp_header.marker);
     }

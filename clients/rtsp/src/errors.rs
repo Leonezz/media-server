@@ -1,12 +1,38 @@
 use std::{io, time::Duration};
 
-use client_utils::errors::ClientUtilsError;
+use client_utils::errors::{AuthChallengeError, ClientUtilsError};
 use rtp_adapter::errors::RtpAdapterError;
 use rtp_formats::errors::RtpError;
 use rtp_session::errors::RtpSessionError;
 use rtsp_formats::{consts::status::RtspStatus, errors::RtspMessageError};
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+
+/// A final response to the current background request. Media may still flow.
+#[derive(Debug, Error, Clone, Copy)]
+#[error("RTSP keepalive {method} (CSeq {cseq}) rejected with {status:?}")]
+pub struct KeepaliveRejection {
+    pub method: &'static str,
+    pub cseq: u32,
+    pub status: RtspStatus,
+    #[source]
+    pub challenge: Option<AuthChallengeError>,
+}
+
+impl Diagnostic for KeepaliveRejection {
+    fn diagnostic(&self) -> Option<Reason> {
+        let mut reason = reason!(
+            "rtsp.keepalive_rejected",
+            method = self.method,
+            cseq = self.cseq,
+            status = u16::from(self.status)
+        );
+        if let Some(cause) = self.challenge.and_then(|error| error.diagnostic()) {
+            reason = reason.field("challenge", cause.code());
+        }
+        Some(reason)
+    }
+}
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -75,6 +101,10 @@ pub enum RtspClientError {
         status: RtspStatus,
     },
 
+    #[context]
+    #[error("RTSP authentication challenge failed")]
+    AuthChallenge,
+
     #[error("rtsp authentication rejected on {method}: {detail}")]
     AuthenticationFailed {
         method: &'static str,
@@ -90,7 +120,7 @@ pub enum RtspClientError {
     #[error("no playable or publishable media tracks in SDP")]
     NoSupportedMediaTracks,
 
-    #[error("unexpected EOF during {0}")]
+    #[error("unexpected EOF during RTSP {0}")]
     UnexpectedEof(&'static str),
 
     #[error("rtsp read idle timeout after {0:?}")]
@@ -133,6 +163,7 @@ impl Diagnostic for RtspClientError {
             Self::UnexpectedStatus { status, method } => {
                 reason!("rtsp.status", status = u16::from(*status), method = *method)
             }
+            Self::AuthChallenge(e) => e.diagnostic_or("rtsp.auth_challenge"),
             Self::AuthenticationFailed { method, .. } => {
                 reason!("rtsp.authentication", method = *method)
             }
@@ -140,7 +171,7 @@ impl Diagnostic for RtspClientError {
                 reason!("rtsp.transport", method = *method)
             }
             Self::NoSupportedMediaTracks => reason!("rtsp.no_tracks"),
-            Self::UnexpectedEof(_) => reason!("rtsp.unexpected_eof"),
+            Self::UnexpectedEof(stage) => reason!("rtsp.unexpected_eof", stage = *stage),
             Self::ReadIdleTimeout(timeout) => {
                 reason!("client.read_timeout", timeout_ms = millis(timeout))
             }

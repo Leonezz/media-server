@@ -222,9 +222,9 @@ impl HttpFmp4Session {
                 self.obs.close("lookahead_failed");
                 return Err(HttpFmp4SessionError::from(e));
             }
-            Err(InitialCodecError::Probe(LookaheadError::RequestTooLarge)) => {
+            Err(InitialCodecError::Probe(LookaheadError::Overflow(limit))) => {
                 self.obs.close("lookahead_overflow");
-                return Err(HttpFmp4SessionError::LookaheadOverflow);
+                return Err(HttpFmp4SessionError::from(limit));
             }
             Err(InitialCodecError::NoCompatibleTracks) => {
                 self.obs.close("no_compatible_tracks");

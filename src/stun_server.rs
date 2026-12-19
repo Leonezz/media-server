@@ -1,9 +1,12 @@
+use logger::LoggerError;
 use std::{net::IpAddr, process::ExitCode};
 use stun_server::config::AppConfig;
 use time::macros::format_description;
 use tracing_subscriber::{
     EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
+
+mod logger;
 mod signal;
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -81,14 +84,21 @@ async fn main() -> ExitCode {
                         "[hour]:[minute]:[second]"
                     )))
                     .compact()
-                    .with_ansi(true),
+                    .with_ansi(true)
+                    .log_internal_errors(false),
             )
-            .with(
-                EnvFilter::try_from_default_env()
-                    .unwrap_or(EnvFilter::new(format!("{}", loglevel))),
-            );
+            .with(observability::env_filter_or(|| {
+                EnvFilter::new(loglevel.to_string())
+            }));
 
-        registry.init();
+        if let Err(error) = registry.try_init() {
+            let error = LoggerError::from(error);
+            crate::logger::stderr(format_args!(
+                "stun_server log initialization failed: {}",
+                error.public_message()
+            ));
+            return ExitCode::FAILURE;
+        }
     }
     signal::run("stun_server", |stop| stun_server::app_run(config, stop)).await
 }

@@ -498,6 +498,108 @@ fn local_describe(
     rx
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_full_cleanup_queues_report_the_aborted_generation() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let id = source_id("PRIVATE");
+
+    for queue in ["registry", "source"] {
+        for cleanup in ["stop", "unsubscribe"] {
+            let mut center = StreamCenter::new();
+            let publisher = local_publish(&mut center, &id);
+            let publication_id = publisher.id();
+            let task_id = center.streams[&id].task_id;
+            let sub = if cleanup == "unsubscribe" {
+                Some(local_subscribe(&mut center, &id).await.unwrap().unwrap())
+            } else {
+                None
+            };
+            let subscribe_id = sub.as_ref().map(Subscription::id);
+
+            // Bypass the ordinary quotas to occupy even the reserved cleanup slots.
+            let registry = match center.event_sender.as_ref() {
+                Dispatch::Registry { tx, .. } => tx.clone(),
+                #[cfg(feature = "test-support")]
+                Dispatch::Proxy(_) => unreachable!(),
+            };
+            let source = center.streams[&id].signal_sender.clone();
+            let _registry_slots = (queue == "registry")
+                .then(|| registry.try_reserve_many(registry.max_capacity()).unwrap());
+            let _source_slots = (queue == "source")
+                .then(|| source.try_reserve_many(source.max_capacity()).unwrap());
+            if let Some(sub) = sub {
+                drop(sub);
+            } else {
+                let mut close = Box::pin(publisher.close());
+                assert!(futures::poll!(&mut close).is_pending());
+            }
+            if queue == "source" {
+                let cleanup = center.event_receiver.try_recv().unwrap();
+                center.process_event(cleanup);
+            }
+            let joined =
+                tokio::time::timeout(Duration::from_secs(1), center.sources.join_next_with_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(matches!(&joined, Err(e) if e.id() == task_id && e.is_cancelled()));
+            let error = center.finish_source(joined, false).unwrap_err();
+            assert_eq!(error.reason().code(), "task.cancelled");
+            let output = logs.contents();
+            let line = output.lines().next_back().unwrap();
+            assert!(
+                line.contains(r#"code="stream.cleanup_queue_full""#),
+                "{line}"
+            );
+            assert!(line.contains(r#"operation="stream.cleanup""#), "{line}");
+            assert!(line.contains(&format!(r#"queue="{queue}""#)), "{line}");
+            assert!(line.contains(&format!(r#"cleanup="{cleanup}""#)), "{line}");
+            assert!(
+                line.contains(&format!("publication_id={publication_id}")),
+                "{line}"
+            );
+            assert!(line.contains(&format!("task_id={task_id}")), "{line}");
+            if let Some(subscribe_id) = subscribe_id {
+                assert!(
+                    line.contains(&format!("subscribe_id={subscribe_id}")),
+                    "{line}"
+                );
+            } else {
+                assert!(!line.contains("subscribe_id="), "{line}");
+            }
+        }
+    }
+
+    // A closed receiver is an expected shutdown race at either handoff.
+    let mut center = StreamCenter::new();
+    let _publisher = local_publish(&mut center, &id);
+    let first = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    let second = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    drop(first);
+    let cleanup = center.event_receiver.try_recv().unwrap();
+    center.event_receiver.close();
+    drop(second);
+    let (closed, receiver) = mpsc::channel(1);
+    drop(receiver);
+    let source = std::mem::replace(
+        &mut center.streams.get_mut(&id).unwrap().signal_sender,
+        closed,
+    );
+    center.process_event(cleanup);
+    center.streams.get_mut(&id).unwrap().signal_sender = source;
+    center.shutdown().await.unwrap();
+    let output = logs.contents();
+    assert_eq!(output.lines().count(), 4, "{output}");
+    assert!(!output.contains("PRIVATE"));
+}
+
 #[tokio::test]
 async fn minimum_mailboxes_preserve_cleanup_fifo_and_other_publications() {
     for close in [false, true] {
@@ -674,6 +776,7 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     let publisher = local_publish(&mut center, &id);
     let rx = local_subscribe(&mut center, &id);
     let mut sub = rx.await.unwrap().unwrap();
+    let mut polling = local_subscribe(&mut center, &id).await.unwrap().unwrap();
     center.sources.abort_all();
     let joined = center.sources.join_next_with_id().await.unwrap();
     assert!(joined.is_err());
@@ -692,6 +795,19 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     ));
     assert!(sub.recv().await.unwrap().is_none());
     assert!(sub.try_recv().unwrap().is_none());
+    let error = polling.try_recv().unwrap_err();
+    assert_eq!(
+        yams_diagnostics::Diagnostic::diagnostic(&error)
+            .unwrap()
+            .code(),
+        "stream.source_failed"
+    );
+    assert!(matches!(
+        yams_diagnostics::find_source::<StreamCenterError>(&error),
+        Some(StreamCenterError::SourceFailed)
+    ));
+    assert!(polling.try_recv().unwrap().is_none());
+    drop(polling);
     let b = local_publish(&mut center, &id);
     assert!(matches!(
         publisher.close().await,

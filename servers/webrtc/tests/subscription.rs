@@ -83,6 +83,7 @@ fn resource(id: &str, action: ResourceAction) -> AuthorizedRequest<ResourceInten
 
 fn delete(id: &str) -> WebRtcDeleteSessionRequest {
     WebRtcDeleteSessionRequest {
+        decision: Default::default(),
         authorization: resource(id, ResourceAction::Delete),
     }
 }
@@ -131,6 +132,7 @@ fn answer_request(offer: &WhepPlayResponse, want_video: bool) -> WebRtcPatchSess
     })
     .unwrap();
     WebRtcPatchSessionRequest {
+        decision: Default::default(),
         authorization: resource(&offer.session_id, ResourceAction::Patch),
         if_match: Some(offer.etag.clone()),
         payload: WebRtcPatchPayload::AnswerSdp(answer.local_sdp),
@@ -267,6 +269,7 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
         let session = opened.unwrap();
         assert!(matches!(
             bus.patch(WebRtcPatchSessionRequest {
+                decision: Default::default(),
                 authorization: resource(&session.session_id, ResourceAction::Patch),
                 if_match: Some(session.etag),
                 payload: WebRtcPatchPayload::TrickleIceSdpFrag("a=end-of-candidates\r\n".into()),
@@ -494,6 +497,136 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn conflicting_payloads_reject_whep_post_and_leave_patch_retryable() {
+    fn assert_conflict(error: &WebRtcSignalingError, operation: &str) {
+        use sdp_formats::errors::SDPError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        assert!(matches!(error, WebRtcSignalingError::InvalidDescription(_)));
+        assert!(matches!(
+            find_source::<SDPError>(error),
+            Some(SDPError::ConflictingPayload {
+                attribute: "rtpmap",
+                payload_type: 111,
+            })
+        ));
+        let report = DiagnosticReport::capture(error);
+        assert_eq!(report.code(), "sdp.payload_conflict");
+        assert_eq!(report.frames()[0].operation(), operation);
+        assert_eq!(report.frames()[1].operation(), "webrtc.rtp_payloads");
+        let text = format!("{report} {error} {error:?}");
+        assert!(!text.contains("PRIVATE"));
+        assert!(!text.contains("Password"));
+    }
+
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let _publisher = publish_declared(
+            &tx,
+            Some(VideoCodecCommon::VP8),
+            Some(AudioCodecCommon::OPUS),
+            true,
+        )
+        .await;
+        let (bus, _server) = start_server(tx.clone()).await;
+        // The final section is audio. Video alone would otherwise be usable.
+        let conflict = "a=rtpmap:111 PRIVATE/48000/2\r\n";
+        let offer = client_offer(true, true) + conflict;
+        let Err(error) = open_play(&bus, request(Some(offer))).await else {
+            panic!("conflicting offer accepted");
+        };
+        assert_conflict(&error, "webrtc.negotiate");
+        assert!(
+            tx.describe(&stream_id())
+                .await
+                .unwrap()
+                .subscribers
+                .is_empty()
+        );
+
+        let offer = open_play(&bus, request(None)).await.unwrap();
+        let before = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(before.len(), 1);
+        let mut bad = answer_request(&offer, true);
+        let WebRtcPatchPayload::AnswerSdp(answer) = &mut bad.payload else {
+            unreachable!()
+        };
+        answer.push_str(conflict);
+        let Err(error) = bus.patch(bad).await else {
+            panic!("conflicting answer accepted");
+        };
+        assert_conflict(&error, "whep.answer");
+        assert!(matches!(
+            bus.patch(answer_request(&offer, true)).await,
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+        let after = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(after.len(), 1);
+        assert_eq!(before.keys().next(), after.keys().next());
+        assert!(bus.delete(delete(&offer.session_id)).await.unwrap().deleted);
+        wait_for_subscribers(&tx, 0).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn incompatible_whep_answer_direction_rejects_patch_and_keeps_the_same_offer() {
+    use sdp_formats::attributes::media_direction::MediaDirection;
+    use webrtc_proto::errors::WebRtcProtoError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let _publisher = publish_declared(&tx, None, Some(AudioCodecCommon::OPUS), true).await;
+        let (bus, _server) = start_server(tx.clone()).await;
+        let offer = open_play(&bus, request(None)).await.unwrap();
+        let before = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(before.len(), 1);
+        let mut bad = answer_request(&offer, false);
+        let WebRtcPatchPayload::AnswerSdp(answer) = &mut bad.payload else {
+            unreachable!()
+        };
+        *answer = answer.replace("a=recvonly", "a=sendonly");
+        let Err(error) = bus.patch(bad).await else {
+            panic!("sendonly answer accepted for a sendonly offer");
+        };
+        assert!(matches!(error, WebRtcSignalingError::InvalidDescription(_)));
+        assert!(matches!(
+            find_source::<WebRtcProtoError>(&error),
+            Some(WebRtcProtoError::AnswerDirection {
+                media_index: 0,
+                expected: MediaDirection::RecvOnly,
+                actual: MediaDirection::SendOnly,
+                ..
+            })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "webrtc.answer_direction");
+        assert_eq!(report.frames()[0].operation(), "whep.answer");
+        let origin = report.reason().unwrap().origin().unwrap();
+        assert!(origin.file().ends_with("answer.rs"));
+        let text = format!("{report} {error} {error:?}");
+        assert!(text.contains("media_index=0"));
+        assert!(text.contains("expected=recvonly"));
+        assert!(text.contains("actual=sendonly"));
+        assert!(!text.contains("playerPassword"));
+        assert!(!text.contains("playerUfrag"));
+        assert!(matches!(
+            bus.patch(answer_request(&offer, false)).await,
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+        let after = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(after.len(), 1);
+        assert_eq!(before.keys().next(), after.keys().next());
+        assert!(bus.delete(delete(&offer.session_id)).await.unwrap().deleted);
+        wait_for_subscribers(&tx, 0).await;
+    })
+    .await
+    .expect("corrected WHEP answer was not accepted");
 }
 
 #[tokio::test]
@@ -744,6 +877,7 @@ async fn pinned_layer_uses_its_own_codec_and_cannot_switch_to_another_codec() {
         assert!(response.sdp.contains("VP8/90000"));
         assert!(!response.sdp.contains("VP9/90000"));
         let select = |rid: &str| WebRtcSelectLayerRequest {
+            decision: Default::default(),
             authorization: resource(&response.session_id, ResourceAction::SelectLayer),
             layer: LayerSelection::Fixed(LayerId::new(rid.into()).unwrap()),
         };
@@ -822,12 +956,16 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                 .unwrap();
                 for authorization in [anonymous, resource(id, ResourceAction::Patch)] {
                     let err = bus
-                        .delete(WebRtcDeleteSessionRequest { authorization })
+                        .delete(WebRtcDeleteSessionRequest {
+                            decision: Default::default(),
+                            authorization,
+                        })
                         .await
                         .unwrap_err();
                     assert!(matches!(err, WebRtcSignalingError::Forbidden));
                 }
                 let wrong_action = WebRtcSelectLayerRequest {
+                    decision: Default::default(),
                     authorization: resource(id, ResourceAction::SelectLayer),
                     layer: LayerSelection::Auto,
                 };

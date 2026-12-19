@@ -10,13 +10,15 @@ export function applyPage(
   previous: FeedState, generation: number, expected: string | null, page: EventPage,
 ): FeedState {
   if (generation !== previous.generation || previous.eventCursor !== expected) return previous;
-  if (!page.cursor || !['ok', 'gap', 'reset'].includes(page.status) || !Array.isArray(page.events)) {
+  if (typeof page?.cursor !== 'string' || !page.cursor ||
+      !['ok', 'gap', 'reset'].includes(page.status) || !Array.isArray(page.events)) {
     throw new Error('Invalid event batch');
   }
   const events = page.status === 'ok' ? [...previous.events] : [];
   const seen = new Set(events.map((e) => e.runtime_id + '.' + e.seq));
   for (const event of page.events) {
-    if (!event.runtime_id || typeof event.seq !== 'string' || !/^\d+$/.test(event.seq)) {
+    if (typeof event?.runtime_id !== 'string' || !event.runtime_id ||
+        typeof event.seq !== 'string' || !/^\d+$/.test(event.seq)) {
       throw new Error('Invalid event identity');
     }
     const key = event.runtime_id + '.' + event.seq;
@@ -46,6 +48,8 @@ export async function readEventPages(
       }
     }
   } finally {
-    await reader.cancel();
+    // A failing cancel must not replace a parse or delivery failure.
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }

@@ -321,7 +321,7 @@ mod tests {
     fn dash_pull_report_debug_redacts_signed_and_credentialed_url() {
         let report = DashPullReport {
             final_url: Url::parse(
-                "https://user:s3cr3t@cdn.example.com/dash/v1/live/s/manifest.mpd?sig=top_secret_sig&token=abc#frag",
+                "https://user:s3cr3t@cdn.example.com/PRIVATE_PATH/dash/v1/live/s/manifest.mpd?sig=top_secret_sig&token=abc#frag",
             )
             .unwrap(),
             manifests_fetched: 2,
@@ -333,12 +333,18 @@ mod tests {
             frames_emitted: 120,
             bytes_received: 65_536,
         };
-        let formatted = format!("{report:?}");
-        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag"] {
+        assert!(report.final_url.path().contains("PRIVATE_PATH"));
+        let formatted = format!("{report:?} {report:#?}");
+        for secret in [
+            "user",
+            "s3cr3t",
+            "top_secret_sig",
+            "PRIVATE_PATH",
+            "abc",
+            "frag",
+        ] {
             assert!(!formatted.contains(secret), "leaked {secret}: {formatted}");
         }
-        assert!(
-            formatted.contains("https://cdn.example.com/dash/v1/live/s/manifest.mpd?[REDACTED]")
-        );
+        assert!(formatted.contains("https://cdn.example.com"));
     }
 }

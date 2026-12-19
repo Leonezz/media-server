@@ -201,12 +201,13 @@ mod tests {
                 pps_id: HevcPpsId::try_new(id).unwrap(),
                 ..Default::default()
             };
-            HevcDecoderConfigurationRecord::from_parameter_sets(
+            HevcDecoderConfigurationRecord::try_from_parameter_sets(
                 vec![],
                 vec![sps.to_nalu().encode_to_bytes().unwrap()],
                 vec![pps.to_nalu().encode_to_bytes().unwrap()],
                 &sps,
             )
+            .unwrap()
             .encode_to_bytes()
             .unwrap()
         };

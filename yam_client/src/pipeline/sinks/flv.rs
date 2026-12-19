@@ -6,10 +6,11 @@ use flv_formats::header::FLVHeader;
 use media_core::MediaFrame;
 use tokio_util::sync::CancellationToken;
 use wire_codec::WireEncode;
-use yams_diagnostics::{DiagnosticReport, reason};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use crate::{
     cli::FlvOutputMode,
+    errors::{ClientError, ClientResult},
     pipeline::{MediaSinkHandle, SinkReport},
 };
 
@@ -23,103 +24,146 @@ pub fn spawn_flv_file_sink(
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
     spawn_recording(path, cancel, move |writer, mut rx, stop| {
-        let mut header_flushed = false;
-        let mut pre_media_buf = Vec::new();
-        let mut mux_state = FlvMuxState::default();
-        let mut frames_consumed = 0u64;
-        let mut bytes_written = 0u64;
-        let mut skipped = 0u64;
-        let mut first_skip = None;
-        let emit_mod_ex = matches!(mode, FlvOutputMode::EnhancedModex);
+        write_flv(
+            writer,
+            std::iter::from_fn(|| rx.blocking_recv()),
+            mode,
+            &stop,
+        )
+    })
+}
 
-        while let Some(frame) = rx.blocking_recv() {
-            if matches!(mode, FlvOutputMode::Standard) && !is_standard_flv_compatible(&frame) {
-                continue;
-            }
-            let tag = match mux_state.mux(&frame, emit_mod_ex) {
-                Ok(tag) => tag,
-                Err(err @ (FlvAdapterError::RemuxFailed(_) | FlvAdapterError::EncodeVideo(_))) => {
-                    skipped += 1;
-                    if first_skip.is_none() && tracing::enabled!(tracing::Level::WARN) {
-                        first_skip = Some(
-                            DiagnosticReport::capture(&err)
-                                .with_fallback(reason!("flv.incompatible_frame")),
-                        );
-                    }
-                    continue;
-                }
-                Err(err) => return Err(err.into()),
-            };
-            let tag_bytes = tag.encode_to_bytes()?;
-            let prev_tag_size = (tag_bytes.len() as u32).to_be_bytes();
-            let is_media = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
+fn write_flv(
+    writer: &mut impl Write,
+    frames: impl IntoIterator<Item = MediaFrame>,
+    mode: FlvOutputMode,
+    stop: &CancellationToken,
+) -> ClientResult<SinkReport> {
+    let mut header_flushed = false;
+    let mut pre_media_buf = Vec::new();
+    let mut mux_state = FlvMuxState::default();
+    let mut frames_consumed = 0u64;
+    let mut bytes_written = 0u64;
+    let mut skipped = 0u64;
+    let mut filtered = 0u64;
+    let mut first_skip = None;
+    let emit_mod_ex = matches!(mode, FlvOutputMode::EnhancedModex);
 
-            if !is_media && !header_flushed {
-                if pre_media_buf
-                    .len()
-                    .saturating_add(tag_bytes.len())
-                    .saturating_add(4)
-                    > MAX_PRE_MEDIA_FLV_BYTES
-                {
-                    return Err(FlvAdapterError::RemuxFailed(
-                        "FLV pre-media metadata/config exceeded buffer limit".into(),
-                    )
-                    .into());
-                }
-                pre_media_buf.extend_from_slice(&tag_bytes);
-                pre_media_buf.extend_from_slice(&prev_tag_size);
-                continue;
-            }
-
-            if !header_flushed {
-                let header = FLVHeader::new(true, true);
-                let hdr_bytes = header.encode_to_bytes()?;
-                writer.write_all(&hdr_bytes)?;
-                writer.write_all(&0u32.to_be_bytes())?;
-                bytes_written += (FLVHeader::LEN + 4) as u64;
-                if !pre_media_buf.is_empty() {
-                    writer.write_all(&pre_media_buf)?;
-                    bytes_written += pre_media_buf.len() as u64;
-                    pre_media_buf.clear();
-                    pre_media_buf.shrink_to_fit();
-                }
-                header_flushed = true;
-            }
-
-            writer.write_all(&tag_bytes)?;
-            writer.write_all(&prev_tag_size)?;
-            bytes_written += (tag_bytes.len() + 4) as u64;
-            if is_media {
-                frames_consumed += 1;
-            }
+    for frame in frames {
+        if matches!(mode, FlvOutputMode::Standard) && !is_standard_flv_compatible(&frame) {
+            filtered += 1;
+            continue;
         }
+        let tag = match mux_state.mux(&frame, emit_mod_ex) {
+            Err(err @ FlvAdapterError::NaluTooLarge(_)) => {
+                skipped += 1;
+                first_skip.get_or_insert(err);
+                continue;
+            }
+            result => result.ctx(ClientError::FlvAdapter, |err| {
+                frame!(
+                    "recording.flv_mux",
+                    dts_ns = frame.get_decode_timestamp_ns(),
+                    frames_consumed,
+                    bytes_written,
+                    skipped,
+                    filtered
+                )
+                .with_reason(err.diagnostic())
+            })?,
+        };
+        let tag_bytes = tag.encode_to_bytes().ctx(ClientError::FlvFormat, |err| {
+            frame!(
+                "recording.flv_tag",
+                tag_type = u8::from(tag.tag_header.tag_type),
+                timestamp_ms = tag.tag_header.timestamp,
+                frames_consumed,
+                bytes_written
+            )
+            .with_reason(err.diagnostic())
+        })?;
+        let prev_tag_size = (tag_bytes.len() as u32).to_be_bytes();
+        let is_media = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
 
-        if frames_consumed == 0 {
-            if stop.is_cancelled() {
-                return Ok(SinkReport {
-                    kind: "flv-file".into(),
-                    frames_consumed: 0,
-                    bytes_sent: 0,
-                    ..Default::default()
+        if !is_media && !header_flushed {
+            let required_bytes = pre_media_buf
+                .len()
+                .saturating_add(tag_bytes.len())
+                .saturating_add(4);
+            if required_bytes > MAX_PRE_MEDIA_FLV_BYTES {
+                return Err(ClientError::FlvPreMediaLimit {
+                    required_bytes,
+                    limit_bytes: MAX_PRE_MEDIA_FLV_BYTES,
                 });
             }
-            return Err(
-                FlvAdapterError::RemuxFailed("no compatible FLV media frames".into()).into(),
-            );
+            pre_media_buf.extend_from_slice(&tag_bytes);
+            pre_media_buf.extend_from_slice(&prev_tag_size);
+            continue;
         }
 
-        // Report degradation once. A zero-media recording already fails above.
-        if let Some(report) = first_skip {
-            tracing::warn!(operation = "recording.flv", skipped, frames_consumed, code = report.code(),
-                truncated = report.truncated(), error = %report, "skipped incompatible FLV frames");
+        if !header_flushed {
+            let header = FLVHeader::new(true, true);
+            let hdr_bytes = header.encode_to_bytes()?;
+            writer.write_all(&hdr_bytes)?;
+            writer.write_all(&0u32.to_be_bytes())?;
+            bytes_written += (FLVHeader::LEN + 4) as u64;
+            if !pre_media_buf.is_empty() {
+                writer.write_all(&pre_media_buf)?;
+                bytes_written += pre_media_buf.len() as u64;
+                pre_media_buf.clear();
+                pre_media_buf.shrink_to_fit();
+            }
+            header_flushed = true;
         }
-        Ok(SinkReport {
-            kind: "flv-file".into(),
-            detail: (skipped > 0).then(|| serde_json::json!({ "skipped_frames": skipped })),
-            frames_consumed,
-            bytes_sent: bytes_written,
-            ..Default::default()
-        })
+
+        writer.write_all(&tag_bytes)?;
+        writer.write_all(&prev_tag_size)?;
+        bytes_written += (tag_bytes.len() + 4) as u64;
+        if is_media {
+            frames_consumed += 1;
+        }
+    }
+
+    if frames_consumed == 0 {
+        if stop.is_cancelled() {
+            return Ok(SinkReport {
+                kind: "flv-file".into(),
+                frames_consumed: 0,
+                bytes_sent: 0,
+                ..Default::default()
+            });
+        }
+        if let Some(error) = first_skip {
+            return Err(error).ctx(ClientError::FlvAdapter, |err| {
+                frame!("recording.flv_no_media", skipped, filtered).with_reason(err.diagnostic())
+            });
+        }
+        return Err(ClientError::NoFlvMedia { filtered });
+    }
+
+    // Report degradation once. A zero-media recording already fails above.
+    if let Some(error) = first_skip {
+        log_failure!(
+            WARN,
+            "recording.flv",
+            &error,
+            error.diagnostic_or("flv.nalu_too_large"),
+            "Skipped FLV samples with oversized NAL units",
+            skipped = skipped,
+            frames_consumed = frames_consumed,
+            bytes_written = bytes_written
+        );
+    }
+    Ok(SinkReport {
+        kind: "flv-file".into(),
+        detail: (skipped > 0 || filtered > 0).then(|| {
+            serde_json::json!({
+                "skipped_frames": skipped, "filtered_frames": filtered
+            })
+        }),
+        frames_consumed,
+        bytes_sent: bytes_written,
+        ..Default::default()
     })
 }
 
@@ -198,9 +242,7 @@ mod tests {
         assert!(snap.audio_frames > 0);
     }
 
-    #[tokio::test]
-    async fn recording_skips_oversize_nalus_and_keeps_compatible_media() {
-        use crate::pipeline::SinkCompletion;
+    fn avc_recording_frames() -> [MediaFrame; 3] {
         use flv_adapter::FlvDemuxState;
         use flv_formats::tag::flv_tag_header::FLVTagType;
 
@@ -233,8 +275,121 @@ mod tests {
         decode(config(2));
         let mut oversize = vec![0x17, 1, 0, 0, 0, 1, 0, 0x65];
         oversize.resize(7 + 256, 0x88);
+        oversize[8..15].copy_from_slice(b"PRIVATE");
         let oversize = decode(oversize);
         let valid = decode(vec![0x17, 1, 0, 0, 0, 0, 2, 0x65, 0x88]);
+        [narrow, oversize, valid]
+    }
+
+    #[test]
+    fn only_recovered_nal_overflows_produce_a_single_warning() {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let [narrow, oversize, valid] = avc_recording_frames();
+        let write = |frames: Vec<MediaFrame>| {
+            write_flv(
+                &mut Vec::new(),
+                frames,
+                FlvOutputMode::Enhanced,
+                &CancellationToken::new(),
+            )
+        };
+
+        let mut later = oversize.clone();
+        later.set_decode_timestamp_ns(200_000_000);
+        let error = write(vec![narrow.clone(), oversize.clone(), later.clone()]).unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<wire_codec::WireCodecError>(&error),
+            Some(wire_codec::WireCodecError::LengthOverflow {
+                value: 256,
+                max: 255
+            })
+        ));
+        let report = error.public_message();
+        for fact in [
+            "recording.flv_no_media",
+            "skipped=2",
+            "wire.length_overflow",
+            "len_bytes=1",
+            "dts_ns=100000000",
+        ] {
+            assert!(report.contains(fact), "{report}");
+        }
+        let mut invalid = valid.clone();
+        invalid.set_decode_timestamp_ns((u64::from(u32::MAX) + 1) * 1_000_000);
+        let error = write(vec![
+            narrow.clone(),
+            oversize.clone(),
+            valid.clone(),
+            invalid,
+        ])
+        .unwrap_err();
+        assert!(matches!(error, ClientError::FlvAdapter(_)));
+        assert!(matches!(
+            yams_diagnostics::find_source::<FlvAdapterError>(&error),
+            Some(FlvAdapterError::TimestampOutOfRange { .. })
+        ));
+        assert_eq!(error.reason().code(), "flv.timestamp");
+        assert!(error.public_message().contains("frames_consumed=1"));
+        assert!(logs.contents().is_empty());
+
+        let report = write(vec![narrow, oversize, later, valid]).unwrap();
+        assert_eq!(report.frames_consumed, 1);
+        assert_eq!(report.detail.unwrap()["skipped_frames"], 2);
+        let output = logs.contents();
+        assert_eq!(output.lines().count(), 1);
+        assert!(!output.contains("PRIVATE"));
+        for fact in [
+            "recording.flv",
+            "wire.length_overflow",
+            "skipped=2",
+            "value=256",
+            "max=255",
+            "dts_ns=100000000",
+        ] {
+            assert!(output.contains(fact), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_flv_recordings_discard_staged_bytes_and_preserve_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_TARGET.flv");
+        std::fs::write(&path, b"original").unwrap();
+        let [narrow, oversize, valid] = avc_recording_frames();
+        let mut invalid = valid.clone();
+        invalid.set_decode_timestamp_ns((u64::from(u32::MAX) + 1) * 1_000_000);
+        for frames in [vec![narrow.clone(), oversize], vec![narrow, valid, invalid]] {
+            let sink = spawn_flv_file_sink(
+                path.clone(),
+                FlvOutputMode::Enhanced,
+                CancellationToken::new(),
+            );
+            for frame in frames {
+                sink.tx.send(frame).await.unwrap();
+            }
+            drop(sink.tx);
+            let Err(error) = sink.task.await.unwrap() else {
+                panic!("failed recording must not be prepared");
+            };
+            assert!(matches!(error, ClientError::FlvAdapter(_)));
+            assert!(!error.public_message().contains("PRIVATE_TARGET"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_skips_oversize_nalus_and_keeps_compatible_media() {
+        use crate::pipeline::SinkCompletion;
+
+        let [narrow, oversize, valid] = avc_recording_frames();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recover.flv");
         let sink = spawn_flv_file_sink(
@@ -296,7 +451,10 @@ mod tests {
                 .await
                 .unwrap();
             drop(sink.tx);
-            assert!(sink.task.await.unwrap().is_err());
+            assert!(matches!(
+                sink.task.await.unwrap(),
+                Err(ClientError::NoFlvMedia { filtered: 0 })
+            ));
             assert_eq!(fs::read(&existing_flv).unwrap(), sentinel);
         }
 
@@ -330,7 +488,10 @@ mod tests {
                 .await
                 .unwrap();
             drop(sink.tx);
-            assert!(sink.task.await.unwrap().is_err());
+            assert!(matches!(
+                sink.task.await.unwrap(),
+                Err(ClientError::NoFlvMedia { filtered: 1 })
+            ));
             assert!(!fresh_flv.exists());
         }
 

@@ -9,6 +9,7 @@ import type {
   StreamSnapshot,
 } from '@/types/observability';
 import { resolveMoqEndpoint, streamPath } from './media/media-request.ts';
+import { HttpError, RequestError } from './request-error.ts';
 
 export interface ServerTarget {
   id: string;
@@ -77,12 +78,45 @@ export function resolveEndpoints(
   };
 }
 
-export class AccessError extends Error {
-  readonly status: 401 | 403;
-  constructor(status: 401 | 403) {
-    super('HTTP ' + status);
-    this.status = status;
+export class AccessError extends HttpError<401 | 403> {}
+
+async function fetchChecked(url: string, init?: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch (cause) {
+    init?.signal?.throwIfAborted();
+    throw new RequestError('network', cause);
   }
+  if (response.status === 401 || response.status === 403) throw new AccessError(response.status);
+  if (!response.ok) throw new HttpError(response.status);
+  return response;
+}
+
+async function readBody<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await read();
+  } catch (cause) {
+    signal?.throwIfAborted();
+    throw new RequestError(cause instanceof SyntaxError ? 'invalidJson' : 'body', cause);
+  }
+}
+
+// External monitoring queries never receive the management client's credentials.
+export async function fetchPrometheusRange(url: string) {
+  const response = await fetchChecked(url);
+  const json = await readBody(() => response.json());
+  if (json?.status === 'error') throw new RequestError('queryRejected');
+  if (json?.status !== 'success' || !Array.isArray(json.data?.result)) throw new RequestError('invalidResponse');
+  return json.data.result;
+}
+
+export async function fetchJaegerTraces(url: string) {
+  const response = await fetchChecked(url);
+  const json = await readBody(() => response.json());
+  if (json?.data === null && !json.errors?.length) return [];
+  if (!Array.isArray(json?.data)) throw new RequestError('invalidResponse');
+  return json.data;
 }
 
 export class YamsApiClient {
@@ -94,16 +128,16 @@ export class YamsApiClient {
     this.token = token;
   }
 
-  private async request(url: string, signal?: AbortSignal): Promise<Response> {
+  private request(url: string, signal?: AbortSignal): Promise<Response> {
     const headers = this.token ? { Authorization: 'Bearer ' + this.token } : undefined;
-    const res = await fetch(url, { signal, headers, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
-    if (res.status === 401 || res.status === 403) throw new AccessError(res.status);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res;
+    return fetchChecked(url, {
+      signal, headers, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+    });
   }
 
   private async getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-    return (await this.request(url, signal)).json() as Promise<T>;
+    const response = await this.request(url, signal);
+    return readBody<T>(() => response.json(), signal);
   }
 
   fetchMoqEndpoint(signal?: AbortSignal): Promise<MoqEndpointInfo> {
@@ -186,16 +220,14 @@ export class YamsApiClient {
     const params = new URLSearchParams();
     if (cursor) params.set('cursor', cursor);
     const res = await this.request(this.baseUrl + '/rest/v1/events/stream?' + params, signal);
-    if (!res.body) throw new Error('No event stream');
-    await readEventPages(res.body, apply);
+    const { body } = res;
+    if (!body) throw new RequestError('eventStreamMissing');
+    await readBody(() => readEventPages(body, apply), signal);
   }
 
   async fetchPrometheusText(signal?: AbortSignal): Promise<string> {
-    const res = await this.request(this.baseUrl + "/metrics", signal);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
-    }
-    return res.text();
+    const response = await this.request(this.baseUrl + '/metrics', signal);
+    return readBody(() => response.text(), signal);
   }
 
   captureCpuProfile(
@@ -218,7 +250,7 @@ export class YamsApiClient {
 /** Bind management credentials to the exact active base path, never the WebTransport host. */
 export function moqDiscovery(httpBaseUrl: string, target: ServerTarget, token: string) {
   const base = httpBaseUrl.replace(/\/+$/, '');
-  if (base !== target.httpBaseUrl.replace(/\/+$/, '')) throw new Error('服务器目标已变更');
+  if (base !== target.httpBaseUrl.replace(/\/+$/, '')) throw new RequestError('targetChanged');
   return {
     api: new YamsApiClient(base, token),
     host: target.hostOverride?.trim() || new URL(base).hostname,

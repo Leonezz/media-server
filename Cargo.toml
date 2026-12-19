@@ -239,7 +239,8 @@ turn_server = { path = "turn_server" }
 
 [dependencies]
 tokio-util = { workspace = true, features = ["rt"] }
-yams-diagnostics = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+thiserror = { workspace = true }
 tracing-subscriber = { workspace = true, features = [
     "time",
     "local-time",
@@ -255,10 +256,13 @@ tracing-appender = { workspace = true }
 
 yam_server = { workspace = true }
 yam_client = { workspace = true }
-observability = { workspace = true }
+observability = { workspace = true, features = ["host-logging"] }
 stun_client = { workspace = true }
 stun_server = { workspace = true }
 turn_server = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [features]
 default = []

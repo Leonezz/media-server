@@ -1,6 +1,8 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum HevcCodecError {
     #[error("wire codec error: {0}")]
@@ -33,6 +35,15 @@ pub enum HevcCodecError {
         reason: String,
     },
 
+    #[error("HEVC {field} of {bits} bits cannot be represented in hvcC")]
+    HvccBitDepth {
+        field: &'static str,
+        bits: u8,
+        origin: yams_diagnostics::SourceLocation,
+    },
+    #[context]
+    #[error("HEVC decoder record exceeds its wire length field")]
+    HvccLength,
     #[error("unsupported HEVCDecoderConfigurationRecord configurationVersion: {0} (expected 1)")]
     UnsupportedHvccVersion(u8),
 
@@ -40,7 +51,49 @@ pub enum HevcCodecError {
     InvalidNaluLengthSizeMinusOne(u8),
 
     #[error("invalid HEVC RFC 6381 codec string: {0}")]
-    InvalidCodecString(String),
+    InvalidCodecString(#[from] wire_codec::TextFieldError),
+}
+
+impl Diagnostic for HevcCodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::InvalidCodecString(ref e) => {
+                return e.diagnostic().map(|r| r.field("codec", "hevc"));
+            }
+            Self::TruncatedNalHeader => reason!("hevc.truncated_nal_header"),
+            Self::NonZeroForbiddenBit => reason!("hevc.forbidden_bit"),
+            Self::InvalidNaluType(value) => reason!("hevc.nalu_type", value),
+            Self::InvalidLayerId(layer_id) => reason!("hevc.layer_id", layer_id),
+            Self::InvalidTemporalIdPlus1(temporal_id_plus_one) => {
+                reason!("hevc.temporal_id", temporal_id_plus_one)
+            }
+            Self::UnexpectedNaluType { expected, actual } => reason!(
+                "hevc.unexpected_nalu_type",
+                expected = u8::from(expected),
+                actual = u8::from(actual)
+            ),
+            Self::InvalidParameterSet { context, .. } => {
+                let field = match context {
+                    "SPS chroma_format_idc" => "sps.chroma_format_idc",
+                    "SPS pic_width_in_luma_samples" => "sps.pic_width_in_luma_samples",
+                    "SPS pic_height_in_luma_samples" => "sps.pic_height_in_luma_samples",
+                    other => other,
+                };
+                reason!("hevc.parameter_set", field)
+            }
+            Self::HvccBitDepth {
+                field,
+                bits,
+                origin,
+            } => reason!("hevc.hvcc_bit_depth", field, bits, max = 15u8).with_origin(origin),
+            Self::HvccLength(ref e) => e.diagnostic_or("hevc.hvcc_length"),
+            Self::UnsupportedHvccVersion(version) => reason!("hevc.config_version", version),
+            Self::InvalidNaluLengthSizeMinusOne(length_minus_one) => {
+                reason!("hevc.length_size", length_minus_one)
+            }
+        })
+    }
 }
 
 pub type HevcCodecResult<T> = Result<T, HevcCodecError>;

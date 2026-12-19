@@ -470,6 +470,47 @@ impl ByteCursor for InspectByteReader {
             .push_mapped(field, span, BitCoding::Blob, raw, result)
     }
 
+    fn text<T: crate::TextInspect>(&mut self, field: FieldSpec, len: usize) -> Result<T, T::Error>
+    where
+        T::Error: From<WireCodecError>,
+    {
+        let start = self.slice_raw(field.descriptor(), None, BitCoding::Text, len)?;
+        self.logical_bits += (len * 8) as u32;
+        let span = BitSpan::from_byte_range(start, self.pos);
+        let raw = SyntaxValue::BytesRange {
+            start: start as u32,
+            len: len as u32,
+        };
+        let (parsed, tree) = match std::str::from_utf8(&self.root[start..self.pos]) {
+            Ok(text) => {
+                let report = T::inspect_text(text);
+                (report.parsed, Some(report.tree))
+            }
+            Err(error) => (Err(WireCodecError::InvalidUtf8(error).into()), None),
+        };
+        let status = if parsed.is_ok() {
+            NodeStatus::Ok
+        } else {
+            NodeStatus::Invalid
+        };
+        let id = self.builder.push_node(
+            field.descriptor(),
+            None,
+            span,
+            BitCoding::Text,
+            raw,
+            None,
+            status,
+        );
+        if let Some(tree) = tree {
+            self.builder
+                .mount_at_node(id, start as u32, self.pos as u32, tree);
+        } else if let Err(error) = &parsed {
+            self.builder.push_diagnostic(id, span, error.to_string());
+        }
+        parsed
+    }
+
     fn scope<Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
     where
         Sc: ScopeTarget,

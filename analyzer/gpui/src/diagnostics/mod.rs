@@ -7,7 +7,7 @@ mod tests;
 mod trace;
 
 use std::{
-    io,
+    io::{self, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -21,6 +21,8 @@ use std::{
 use gpui::{App, Global, profiler::journal::ForegroundJournalCollector};
 use tracing::{Metadata, Subscriber, subscriber::Interest};
 use tracing_subscriber::{Layer, filter::dynamic_filter_fn, registry::LookupSpan};
+
+use yams_diagnostics::{Reason, ResultExt, log_failure, with_context};
 
 use events::{Fields, Mark, Track};
 use profile::Capture;
@@ -66,11 +68,90 @@ pub(crate) fn publish(
     .entered()
 }
 
+type ProfileResult<T> = Result<T, ProfileError>;
+
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProfileError {
+    #[context(from = std::num::ParseIntError)]
+    #[error("YAMS_ANALYZER_PROFILE_SECONDS must be an integer between 1 and 120")]
+    InvalidSeconds,
+    #[error("Profile duration must be between 1 and 120 seconds")]
+    DurationRange,
+    #[context]
+    #[error("Could not start the profiling worker")]
+    Spawn,
+    #[error("The profiling worker stopped unexpectedly")]
+    Panicked,
+    #[context]
+    #[error("Could not create the profile directory")]
+    Directory,
+    #[context]
+    #[error("Could not create a temporary profile file")]
+    Create,
+    #[context]
+    #[error("Could not write the profile JSON")]
+    Encode,
+    #[context]
+    #[error("Could not flush the profile file")]
+    Flush,
+    #[context]
+    #[error("Could not publish the profile file")]
+    Publish,
+}
+
+impl ProfileError {
+    pub(crate) fn user_message(&self) -> &'static str {
+        use analyzer_app::messages::TEXT;
+
+        match self {
+            Self::InvalidSeconds(_) => TEXT.profile_duration_parse,
+            Self::DurationRange => TEXT.profile_duration_range,
+            Self::Spawn(_) => TEXT.profile_spawn,
+            Self::Panicked => TEXT.profile_panic,
+            Self::Directory(_) => TEXT.profile_directory,
+            Self::Create(_) => TEXT.profile_create,
+            Self::Encode(_) => TEXT.profile_encode,
+            Self::Flush(_) => TEXT.profile_flush,
+            Self::Publish(_) => TEXT.profile_publish,
+        }
+    }
+
+    fn report(&self) {
+        let stage = match self {
+            Self::InvalidSeconds(_) | Self::DurationRange => "profile.duration",
+            Self::Spawn(_) => "profile.spawn",
+            Self::Panicked => "profile.worker_panicked",
+            Self::Directory(_) => "profile.directory",
+            Self::Create(_) => "profile.create",
+            Self::Encode(_) => "profile.encode",
+            Self::Flush(_) => "profile.flush",
+            Self::Publish(_) => "profile.publish",
+        };
+        log_failure!(
+            ERROR,
+            "analyzer.profile",
+            self,
+            Reason::new(stage),
+            "Analyzer performance recording failed",
+            stage = stage
+        );
+    }
+}
+
+fn profile_seconds(value: &str) -> ProfileResult<u64> {
+    let seconds = value.parse()?;
+    if !(1..=120).contains(&seconds) {
+        return Err(ProfileError::DurationRange);
+    }
+    Ok(seconds)
+}
+
 #[derive(Default)]
 pub(crate) struct Recorder {
     layer: TraceLayer,
     recording: Option<Recording>,
-    pub last: Option<Result<Report, String>>,
+    pub last: Option<ProfileResult<Report>>,
 }
 
 pub(crate) struct Report {
@@ -99,10 +180,10 @@ impl Recorder {
     }
 
     pub fn install(mut self, cx: &mut App) {
-        if let Ok(value) = std::env::var("YAMS_ANALYZER_PROFILE_SECONDS") {
-            match value.parse::<u64>() {
-                Ok(seconds @ 1..=120) => self.start(cx.foreground_journal().collector(), seconds),
-                _ => eprintln!("YAMS_ANALYZER_PROFILE_SECONDS must be between 1 and 120"),
+        if let Some(value) = std::env::var_os("YAMS_ANALYZER_PROFILE_SECONDS") {
+            match profile_seconds(&value.to_string_lossy()) {
+                Ok(seconds) => self.start(cx.foreground_journal().collector(), seconds),
+                Err(error) => self.failed(error),
             }
         }
         cx.set_global(self);
@@ -121,7 +202,8 @@ impl Recorder {
                 if let Some(recording) = pending {
                     executor
                         .spawn(async move {
-                            let _ = recording.finish();
+                            // No UI remains. finish reports a failed join or save once.
+                            drop(recording.finish());
                         })
                         .await;
                 }
@@ -152,11 +234,13 @@ impl Recorder {
             dir,
         ) {
             Ok(recording) => self.recording = Some(recording),
-            Err(e) => {
-                eprintln!("Could not start Analyzer profile: {e}");
-                self.last = Some(Err(e.to_string()));
-            }
+            Err(error) => self.failed(error),
         }
+    }
+
+    fn failed(&mut self, error: ProfileError) {
+        error.report();
+        self.last = Some(Err(error));
     }
 
     fn stop(&mut self) {
@@ -194,9 +278,21 @@ impl Recorder {
     }
 }
 
+// Recorder allows a single in-flight worker. Unregister its sink on a failed
+// spawn or unwind too, so subsequent spans do no work between recordings.
+struct ActiveCapture {
+    layer: TraceLayer,
+}
+
+impl Drop for ActiveCapture {
+    fn drop(&mut self) {
+        self.layer.0.store(None);
+    }
+}
+
 struct Recording {
     stop: Option<SyncSender<Instant>>,
-    worker: JoinHandle<io::Result<Report>>,
+    worker: JoinHandle<ProfileResult<Report>>,
     deadline: Instant,
 }
 
@@ -206,7 +302,7 @@ impl Recording {
         journal: ForegroundJournalCollector,
         duration: Duration,
         dir: PathBuf,
-    ) -> io::Result<Self> {
+    ) -> ProfileResult<Self> {
         let capture = Capture::new();
         let deadline = capture.origin + duration;
         let (stop, stopped) = mpsc::sync_channel(1);
@@ -216,7 +312,7 @@ impl Recording {
             lost: Default::default(),
         });
         layer.0.store(Some(sink.clone()));
-        let active = layer.clone();
+        let active = ActiveCapture { layer };
         let worker = thread::Builder::new()
             .name("analyzer-profile".into())
             .spawn(move || {
@@ -227,11 +323,11 @@ impl Recording {
                     lost: 0,
                 };
                 let end = collect.run(deadline, stopped);
-                active.0.store(None);
+                drop(active);
                 collect.drain();
                 collect.save(end, sink.lost.load(Ordering::Relaxed), dir)
             })
-            .inspect_err(|_| layer.0.store(None))?;
+            .diagnose(ProfileError::Spawn)?;
         Ok(Self {
             stop: Some(stop),
             worker,
@@ -239,12 +335,11 @@ impl Recording {
         })
     }
 
-    fn finish(self) -> Result<Report, String> {
+    fn finish(self) -> ProfileResult<Report> {
         self.worker
             .join()
-            .unwrap_or_else(|_| Err(io::Error::other("性能记录线程意外退出")))
-            .inspect_err(|e| eprintln!("Could not save Analyzer profile: {e}"))
-            .map_err(|e| e.to_string())
+            .unwrap_or(Err(ProfileError::Panicked))
+            .inspect_err(ProfileError::report)
     }
 }
 
@@ -287,7 +382,7 @@ impl Collector {
         }
     }
 
-    fn save(mut self, end: Instant, lost_spans: u64, dir: PathBuf) -> io::Result<Report> {
+    fn save(mut self, end: Instant, lost_spans: u64, dir: PathBuf) -> ProfileResult<Report> {
         self.capture
             .marks
             .retain(|m| m.end.unwrap_or(m.start) <= end);
@@ -299,10 +394,15 @@ impl Collector {
         }
         let count = self.capture.marks.len();
         let path = profile::save(&self.capture.encode(end), &dir)?;
-        eprintln!(
-            "Firefox Profiler: {} ({count} markers, {lost} lost)",
-            path.display()
-        );
+        // The UI retains the full path. The terminal only needs the generated
+        // filename, and a closed stderr must not turn a saved file into a failure.
+        if let Some(name) = path.file_name() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Firefox Profiler: {} ({count} markers, {lost} lost)",
+                name.to_string_lossy()
+            );
+        }
         Ok(Report { path, count, lost })
     }
 }

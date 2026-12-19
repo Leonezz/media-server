@@ -182,8 +182,17 @@ impl Publication {
 pub enum TryRecvError {
     #[error("no frame available yet")]
     Empty,
-    #[error(transparent)]
+    #[error("media subscription failed")]
     Failed(#[from] StreamCenterError),
+}
+
+impl yams_diagnostics::Diagnostic for TryRecvError {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
+        match self {
+            Self::Empty => None,
+            Self::Failed(error) => Some(error.reason()),
+        }
+    }
 }
 
 /// One responsibility shared by explicit close, cancelled replies and Drop.

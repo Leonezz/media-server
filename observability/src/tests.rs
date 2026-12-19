@@ -99,7 +99,7 @@ fn test_disabled_zero_sized_erasure() {
         "disabled ThrottledCell must never invoke closure"
     );
     assert!(hub.list_nodes(None, true).is_empty());
-    assert!(hub.render_prometheus().is_none());
+    assert!(hub.render_prometheus().unwrap().is_none());
     guard.close_with("done");
 }
 
@@ -242,6 +242,34 @@ fn guards_are_isolated_and_drop_settles_once() {
 
 #[cfg(feature = "enabled")]
 #[test]
+fn transport_filter_preserves_application_events_and_higher_levels() {
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt};
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(logs.writer())
+        .finish()
+        .with(filter_fn(crate::allow_transport_log));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug!(target: "quinn_proto", "PRIVATE_ROOT");
+        tracing::trace!(target: "quinn_proto::connection", "PRIVATE_FRAME");
+        tracing::debug!(target: "quinn_proto::endpoint", "PRIVATE_REASON");
+        tracing::info!(target: "quinn_proto::connection", "state change");
+        tracing::warn!(target: "quinn_proto", "transport warning");
+        tracing::trace!(target: "quinn_proto_metrics", "application count");
+    });
+    let output = logs.contents();
+    assert!(!output.contains("PRIVATE_"), "{output}");
+    for expected in ["state change", "transport warning", "application count"] {
+        assert!(output.contains(expected), "{output}");
+    }
+}
+
+#[cfg(feature = "enabled")]
+#[test]
 fn immutable_summaries_and_separate_hubs() {
     let mut cfg = ObservabilityConfig::default();
     cfg.events.coalesce_window_ms = 50;
@@ -361,10 +389,27 @@ fn test_prometheus_exposition() {
         .build()
         .unwrap();
     let _entered = runtime.enter();
+    assert!(matches!(
+        hub.render_prometheus().unwrap_err().as_ref(),
+        crate::ObservabilityError::RecorderNotStarted
+    ));
     let _telemetry = crate::TelemetryRuntime::start(&hub);
-    assert!(ObservabilityHub::noop().render_prometheus().is_none());
+    let unstarted = ObservabilityHub::with_defaults();
+    assert!(matches!(
+        unstarted.render_prometheus().unwrap_err().as_ref(),
+        crate::ObservabilityError::RecorderNotStarted
+    ));
+    assert!(
+        ObservabilityHub::noop()
+            .render_prometheus()
+            .unwrap()
+            .is_none()
+    );
     crate::counter!("yams_test_prom_counter", "suite" => "unit").increment(3);
-    let rendered = hub.render_prometheus().expect("renders prometheus text");
+    let rendered = hub
+        .render_prometheus()
+        .unwrap()
+        .expect("renders prometheus text");
     assert!(rendered.contains("yams_test_prom_counter"));
 }
 

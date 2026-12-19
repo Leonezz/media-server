@@ -40,6 +40,90 @@ mod tests {
     }
 
     #[test]
+    fn rtp_attributes_preserve_wire_text_and_only_expose_safe_debug_fields() {
+        use crate::attributes::{fmtp::FormatParameters, rtpmap::RtpMap};
+        use wire_codec::{BitHit, BitPos, TextInspect};
+
+        let params = "97 profile=PRIVATE_PARAM";
+        let fmtp = FormatParameters::inspect_text(params);
+        let value = fmtp.parsed.unwrap();
+        assert_eq!(value.to_string(), params);
+        assert!(!format!("{value:?}").contains("PRIVATE_"));
+        let node = fmtp.tree.find_by_path("params").unwrap();
+        assert_eq!(&params[node.span.byte_range()], "profile=PRIVATE_PARAM");
+        assert_eq!(
+            fmtp.tree.node_at_bit(BitPos::from_byte(3)),
+            BitHit::Node(node.id)
+        );
+
+        let raw = "97 PRIVATE_CODEC/48000/2";
+        let map = RtpMap::inspect_text(raw);
+        let value = map.parsed.unwrap();
+        assert_eq!(value.to_string(), raw);
+        assert!(!format!("{value:?}").contains("PRIVATE_"));
+        for (tree, input) in [(&fmtp.tree, params), (&map.tree, raw)] {
+            let mut end = 0;
+            for field in tree.nodes.iter().skip(1) {
+                let range = field.span.byte_range();
+                assert_eq!(range.start, end);
+                end = range.end;
+            }
+            assert_eq!(end, input.len());
+        }
+    }
+
+    #[test]
+    fn rejected_rtp_numbers_point_to_the_exact_media_section() {
+        use crate::errors::SDPError;
+        use wire_codec::{BitHit, BitPos, NodeStatus, TextInspect};
+        use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
+
+        let head = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=\u{2603}\u{2606} PRIVATE_BAD\r\nt=0 0\r\nm=video 5000 RTP/AVP 97\r\na=fmtp:97 PRIVATE_BAD\r\nm=audio 5002 RTP/AVP 97\r\n";
+        for (line, path) in [
+            ("a=rtpmap:97 opus/PRIVATE_BAD/2", "rtpmap.clock_rate"),
+            ("a=fmtp:PRIVATE_BAD stereo=1", "fmtp.fmt"),
+        ] {
+            let text = format!("{head}{line}\r\n");
+            let start = text.rfind("PRIVATE_BAD").unwrap();
+            let range = start..start + "PRIVATE_BAD".len();
+            let inspected = Sdp::inspect_text(&text);
+            let node = inspected
+                .tree
+                .find_by_path(&format!("media_description[1].attributes[0].{path}"))
+                .unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(
+                inspected.tree.node_at_bit(BitPos::from_byte(start)),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(inspected.tree.diagnostics[0].node_id, node.id);
+            for err in [
+                inspected.parsed.unwrap_err(),
+                Sdp::parse(&text).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&err, SDPError::InvalidInteger { range: Some(r), .. } if *r == range)
+                );
+                assert!(find_source::<std::num::ParseIntError>(&err).is_some());
+                let report =
+                    DiagnosticReport::capture(&err).with_fallback(err.diagnostic().unwrap());
+                let rendered = format!("{err:?} {err} {report}");
+                assert!(
+                    rendered.contains(&format!("byte_offset={start}")),
+                    "{rendered}"
+                );
+                let reader = path.split_once('.').unwrap().0;
+                assert!(
+                    rendered.contains(&format!("attributes/{reader}.rs:")),
+                    "{rendered}"
+                );
+                assert!(!rendered.contains("PRIVATE_"));
+            }
+        }
+    }
+
+    #[test]
     fn blank_name_roundtrips_and_inspection_resolves_late_rtpmap() {
         use crate::{attributes::extension::SdpExtensionInspector, builder::SdpBuilder};
         use wire_codec::{InspectTextReader, TextInspectWith};
@@ -51,9 +135,10 @@ mod tests {
                 name: Option<&str>,
                 _: &'a str,
                 _: &mut InspectTextReader<'a>,
-            ) {
+            ) -> bool {
                 assert_eq!((pt, name), (97, Some("H264")));
                 self.0.set(true);
+                false
             }
         }
         let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns= \r\nt=0 0\r\nm=video 5000 RTP/AVP 97\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n";

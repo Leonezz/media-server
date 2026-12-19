@@ -1,4 +1,5 @@
 import { createFile, MP4BoxBuffer } from 'mp4box';
+import { MediaFailure } from './media-error.ts';
 import { readLiveBody } from './live-body.ts';
 import type { PlayerContext, PlayerHandle } from './playback';
 
@@ -11,21 +12,23 @@ function initialization() {
   let mime: string | undefined;
   let offset = 0;
   const prefix: Uint8Array<ArrayBuffer>[] = [];
-  file.onError = () => { throw new Error('无法读取 MP4 初始化段'); };
+  file.onError = (module, message) => {
+    throw new MediaFailure('mp4Init', { cause: { module, message } });
+  };
   file.onReady = (info) => {
     const tracks = [...info.videoTracks, ...info.audioTracks];
-    if (!info.isFragmented || !tracks.length) throw new Error('缺少分片 MP4 轨道');
+    if (!info.isFragmented || !tracks.length) throw new MediaFailure('mp4Tracks');
     const codecs = tracks.map(({ codec }) => codec.toLowerCase() === 'opus' ? 'opus' : codec);
     mime = `${info.videoTracks.length ? 'video' : 'audio'}/mp4; codecs="${codecs.join(',')}"`;
   };
   return (data: Uint8Array<ArrayBuffer>) => {
     const length = Math.min(data.byteLength, MAX_INIT_BYTES - offset);
-    if (length <= 0 || prefix.length >= 1024) throw new Error('MP4 初始化段超过限制');
+    if (length <= 0 || prefix.length >= 1024) throw new MediaFailure('mp4InitLimit');
     prefix.push(data);
     file.appendBuffer(MP4BoxBuffer.fromArrayBuffer(data.slice(0, length).buffer, offset));
     offset += length;
     if (!mime) return null;
-    if (!MediaSource.isTypeSupported(mime)) throw new Error('浏览器不支持该 MP4 轨道的编码组合');
+    if (!MediaSource.isTypeSupported(mime)) throw new MediaFailure('mp4Codecs');
     return { mime, prefix };
   };
 }
@@ -34,7 +37,7 @@ function waitFor(target: EventTarget, success: string, signal: AbortSignal, init
   return new Promise<void>((resolve, reject) => {
     signal.throwIfAborted();
     const done = () => { cleanup(); resolve(); };
-    const fail = () => { cleanup(); reject(new Error('MP4 媒体缓冲写入失败')); };
+    const fail = () => { cleanup(); reject(new MediaFailure('mp4Buffer')); };
     const cleanup = () => {
       target.removeEventListener(success, done);
       target.removeEventListener('error', fail);
@@ -65,7 +68,7 @@ async function pump(url: string, ctx: PlayerContext, source: MediaSource, object
   let buffer: SourceBuffer | undefined;
   const append = async (data: Uint8Array<ArrayBuffer>) => {
     const sink = buffer;
-    if (!sink) throw new Error('MP4 初始化段不完整');
+    if (!sink) throw new MediaFailure('mp4Incomplete');
     await waitFor(sink, 'updateend', signal, () => sink.appendBuffer(data));
     const ranges = sink.buffered;
     if (!ranges.length) return;
@@ -92,17 +95,16 @@ async function pump(url: string, ctx: PlayerContext, source: MediaSource, object
     buffer = source.addSourceBuffer(init.mime);
     for (const chunk of init.prefix) await append(chunk);
   });
-  if (!buffer) throw new Error('MP4 初始化段不完整');
+  if (!buffer) throw new MediaFailure('mp4Incomplete');
   if (source.readyState === 'open') source.endOfStream();
 }
 
 export function startFmp4(url: string, ctx: PlayerContext): PlayerHandle {
-  if (typeof MediaSource === 'undefined') throw new Error('当前浏览器不支持 MediaSource');
+  if (typeof MediaSource === 'undefined') throw new MediaFailure('mseUnsupported');
   const source = new MediaSource();
   const objectUrl = URL.createObjectURL(source);
   void pump(url, ctx, source, objectUrl).catch((error) => {
-    if (!ctx.signal.aborted) ctx.onError(error instanceof Error && error.name === 'Error'
-      ? error.message : 'HTTP-fMP4 网络或媒体缓冲错误');
+    if (!ctx.signal.aborted) ctx.onError(MediaFailure.from('mp4Playback', error));
   });
   return { stop() { URL.revokeObjectURL(objectUrl); } };
 }

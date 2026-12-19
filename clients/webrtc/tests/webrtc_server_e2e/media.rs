@@ -154,7 +154,7 @@ pub(super) fn build_video_opus_generator(
                 color_config: Av1ColorConfig::default(),
                 film_grain_params_present: false,
             };
-            let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
+            let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None).unwrap());
             let mut keyframe = vec![0x33; 1600];
             // show_existing_frame = 0, frame_type = KEY_FRAME, show_frame = 1.
             keyframe[0] = 0x10;

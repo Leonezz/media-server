@@ -1,16 +1,27 @@
-use std::{net::IpAddr, process::ExitCode};
+use std::{
+    io::{self, Write},
+    net::IpAddr,
+    process::ExitCode,
+};
 use stun_client::{
     config::AppConfig,
     errors::{AppError, AppResult},
 };
 use time::macros::format_description;
-use tracing_subscriber::{EnvFilter, fmt::time::LocalTime};
+use tracing_subscriber::{EnvFilter, fmt::time::LocalTime, util::SubscriberInitExt};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("stun_client failed: {}", error.public_message());
+            // No remaining sink if stderr itself is closed. Preserve failure status.
+            let _ = writeln!(
+                io::stderr().lock(),
+                "stun_client failed: {}",
+                error.public_message()
+            );
             ExitCode::FAILURE
         }
     }
@@ -73,11 +84,7 @@ async fn run() -> AppResult<()> {
                 .long("loglevel"),
         );
     let matches = app.get_matches();
-    let protocol = matches
-        .get_one::<String>("protocol")
-        .unwrap()
-        .parse()
-        .map_err(|_| AppError::UnknownProtocol)?;
+    let protocol = matches.get_one::<String>("protocol").unwrap().parse()?;
     let config = AppConfig {
         protocol,
         server: matches.get_one::<String>("server").unwrap().to_owned(),
@@ -100,20 +107,31 @@ async fn run() -> AppResult<()> {
             .with_timer(LocalTime::new(format_description!(
                 "[hour]:[minute]:[second]"
             )))
-            .with_env_filter(
-                EnvFilter::try_from_default_env()
-                    .unwrap_or(EnvFilter::new(format!("{}", loglevel))),
-            )
+            .with_env_filter(observability::env_filter_or(|| {
+                EnvFilter::new(loglevel.to_string())
+            }))
             .compact()
             .with_ansi(true)
-            .init();
+            .with_writer(io::stderr)
+            .log_internal_errors(false)
+            .finish()
+            .try_init()
+            .at(AppError::Logger)?;
     }
     if let Some(addr) = stun_client::app_run(config, tokio::signal::ctrl_c()).await? {
-        println!(
+        let mut output = io::stdout().lock();
+        writeln!(
+            output,
             "bind test success, mapped address: [{}]:{}",
             addr.ip(),
             addr.port()
-        );
+        )
+        .ctx(AppError::Report, |e| {
+            frame!("stun.write_report").with_reason(e.diagnostic())
+        })?;
+        output.flush().ctx(AppError::Report, |e| {
+            frame!("stun.flush_report").with_reason(e.diagnostic())
+        })?;
     }
     Ok(())
 }

@@ -2,7 +2,10 @@
 //! and protocol shutdown while the sink's in-flight write stays pinned.
 use super::session::{Media, MediaAction};
 use crate::{engine::WebRtcClientEvent, errors::WebRtcClientResult};
-use client_utils::sink::{DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions};
+use client_utils::{
+    errors::ClientUtilsResult,
+    sink::{DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions},
+};
 
 pub(super) fn new<'a, S: FrameSink>(
     sink: &'a mut S,
@@ -30,7 +33,7 @@ impl<S: FrameSink> Media for DeliveryDriver<S> {
             DeliveryProgress::RequestKeyframe => MediaAction::RequestKeyFrame,
         })
     }
-    async fn finish(&mut self) -> WebRtcClientResult<()> {
-        Ok(self.drain(false).await?)
+    async fn finish(&mut self) -> ClientUtilsResult<()> {
+        self.drain(false).await
     }
 }

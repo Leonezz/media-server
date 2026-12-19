@@ -115,6 +115,7 @@ struct Session<S = TransportStream> {
     play_started: Option<Instant>,
     setup_deadline: Instant,
     tcp_unclean: bool,
+    keepalive_failures: yams_diagnostics::FailureCount,
 }
 
 impl<T: WireTap> RtspClient<T> {
@@ -226,6 +227,7 @@ impl Session<TransportStream> {
             play_started: None,
             setup_deadline,
             tcp_unclean: false,
+            keepalive_failures: Default::default(),
         })
     }
 }
@@ -233,6 +235,7 @@ impl Session<TransportStream> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn report(self, mut target: RtspTargetUrl, forced_tcp: bool) -> RtspSessionReport {
         target.url_credentials = None;
+        target.request_uri.set_path("");
         target.request_uri.set_query(None);
         target.request_uri.set_fragment(None);
         let engine = self.engine;
@@ -240,7 +243,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             target,
             local_addr: self.local_addr,
             peer_addr: self.peer_addr,
-            session_id: engine.session_id().map(str::to_owned),
+            session_established: engine.session_established(),
             negotiated_transports: self.negotiated,
             udp_fell_back_to_tcp: self.fell_back || forced_tcp,
             frames_received: engine.frames_received(),
@@ -429,8 +432,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         self.tcp_unclean = true;
                         if publishing {
                             return Err(RtspClientError::UnexpectedEof(if self.engine.is_recording() {
-                                "active rtsp publish stream"
-                            } else { "rtsp publish negotiation" }));
+                                "publishing"
+                            } else { "publish_negotiation" }));
                         }
                         self.engine.finish_play_input()?;
                         tcp_eof = true;
@@ -497,6 +500,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     media.set_video_track(self.video_setup);
                 }
                 RtspClientEvent::PublishStarted { .. } => {}
+                RtspClientEvent::KeepaliveRejected(error) => {
+                    if let Some(count) = self.keepalive_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "rtsp.keepalive",
+                            &error,
+                            error.diagnostic_or("rtsp.keepalive_rejected"),
+                            "RTSP peer rejected a keepalive",
+                            count = count
+                        );
+                    }
+                }
                 RtspClientEvent::MediaFrame(item) => {
                     if !media.can_accept(&item) {
                         self.engine.pause_read_idle();
@@ -514,7 +529,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn can_teardown_cleanly(&self) -> bool {
         !self.tcp_unclean
             && !self.engine.has_pending_outbound()
-            && self.engine.session_id().is_some()
+            && self.engine.session_established()
     }
 
     fn can_teardown_on_error(&self, error: &RtspClientError) -> bool {

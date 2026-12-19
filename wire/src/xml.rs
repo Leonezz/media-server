@@ -497,7 +497,7 @@ mod tests {
             ("<child a='&PRIVATE;'/>", "xml.escape"),
             ("<child a=PRIVATE/>", "xml.attribute"),
         ] {
-            let prefix = "\u{feff}<root><!-- 中文 -->";
+            let prefix = "\u{feff}<root><!-- \u{2603}\u{2606} -->";
             let input = format!("{prefix}{token}");
             let mut xml = XmlReader::new(&input, 3, field, field);
             let mut cursor = PlainTextReader::new(&input);

@@ -6,6 +6,7 @@ import { CpuProfilerPanel } from '@/components/shared/CpuProfilerPanel';
 import { downloadBlob } from '@/components/shared/profiler/firefox-bridge';
 import { resolveEndpoints } from '@/core/api-client';
 import { hosted } from '@/core/hosted';
+import { requestErrorText } from '@/core/request-error';
 import { useStudioStore } from '@/core/store';
 import { useActiveApiClient } from '@/core/telemetry-poller';
 import { ClosedArchiveTab } from './history/ClosedArchiveTab';
@@ -122,7 +123,7 @@ function HistoryView() {
     void client.fetchPrometheusText(signal)
       .then(txt => { if (!signal.aborted) setPromText(txt); })
       .catch(err => {
-        if (!signal.aborted) setPromText(`# 无法拉取 /metrics: ${err instanceof Error ? err.message : String(err)}`);
+        if (!signal.aborted) setPromText(`# ${requestErrorText('metrics', err)}`);
       })
       .finally(() => { if (!signal.aborted) setPromLoading(false); });
     return () => controller.abort();

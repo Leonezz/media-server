@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyPage, readEventPages } from '../src/core/event-feed.ts';
+import { YamsApiClient } from '../src/core/api-client.ts';
+import { RequestError } from '../src/core/request-error.ts';
 import { RingSeriesRegistry } from '../src/core/ring-series.ts';
 
 const initial = { generation: 3, eventCursor: null, events: [] };
@@ -16,6 +18,8 @@ test('commit only a contiguous page in the current view, preserving 64-bit ident
   assert.equal(applyPage(replay, 2, 'next', bootstrap), replay);
   assert.equal(applyPage(replay, 3, null, bootstrap), replay);
   assert.throws(() => applyPage(replay, 3, 'next', { ...bootstrap, events: [first, { seq: 1 }] }));
+  assert.throws(() => applyPage(replay, 3, 'next', { ...bootstrap, cursor: 1 }), /Invalid event batch/);
+  assert.throws(() => applyPage(replay, 3, 'next', { ...bootstrap, events: [null] }), /Invalid event identity/);
   assert.equal(replay.eventCursor, 'next');
 });
 
@@ -40,6 +44,30 @@ test('SSE applies complete UTF-8 frames across arbitrary chunks, ignoring interr
     },
   }), (batch) => applied.push(batch));
   assert.deepEqual(applied, [page]);
+});
+
+test('stream cleanup preserves the original failure even when cancelling the reader fails', async () => {
+  const primary = new Error('apply failed');
+  const decoded = new ReadableStream({
+    start(controller) { controller.enqueue('data: {}\n\n'); },
+    cancel() { throw new Error('cancel failed'); },
+  });
+  const body = { pipeThrough: () => decoded };
+  await assert.rejects(readEventPages(body, () => { throw primary; }), e => e === primary);
+  assert.equal(decoded.locked, false);
+});
+
+test('event subscriptions retain invalid JSON causes and classify missing bodies', async t => {
+  const client = new YamsApiClient('https://server.example');
+  const next = [new Response('data: PRIVATE\n\n'), new Response(null)];
+  t.mock.method(globalThis, 'fetch', async () => next.shift());
+  const subscribe = () => client.subscribeEvents(null, new AbortController().signal, () => assert.fail('invalid page'));
+  await assert.rejects(subscribe(), e => {
+    assert.ok(e instanceof RequestError && e.cause instanceof SyntaxError);
+    assert.doesNotMatch(String(e), /PRIVATE/);
+    return e.kind === 'invalidJson';
+  });
+  await assert.rejects(subscribe(), { kind: 'eventStreamMissing' });
 });
 
 test('recreated stream never inherits the time series of a previous instance', () => {

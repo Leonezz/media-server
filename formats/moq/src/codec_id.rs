@@ -124,7 +124,7 @@ impl fmt::Display for WebCodecsCodec {
 }
 
 fn parse_avc_hex_suffix(hex6: &str) -> Option<(u8, u8, u8)> {
-    if hex6.len() != 6 {
+    if hex6.len() != 6 || !hex6.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let profile = u8::from_str_radix(&hex6[0..2], 16).ok()?;

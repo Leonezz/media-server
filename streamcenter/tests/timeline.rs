@@ -1240,6 +1240,72 @@ async fn announced_video_without_a_frame_has_a_deadline_and_audio_cannot_request
 }
 
 #[tokio::test]
+async fn rejected_layer_frames_do_not_count_as_missing_keyframes_or_flood_events() {
+    let hub = observability::ObservabilityHub::with_defaults();
+    let mut center = StreamCenter::with_observability(hub.clone());
+    let handle = center.handle();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let shutdown = stop.clone();
+    let worker = tokio::spawn(async move { center.run_until(shutdown.cancelled()).await });
+    let id = StreamIdentifier::new("live".into(), "drops".into()).unwrap();
+    let mut request = PublishRequest::new(PublishProtocol::WebRTC, id);
+    request.track_ids.simulcast_rids = (0..32).map(|i| format!("rid{i}")).collect();
+    let publisher = handle.publish(request).await.unwrap();
+
+    // Both configuration and keyframes can be rejected, even at capacity.
+    // A valid, already declared RID still accepts its first keyframe.
+    for rid in ["PRIVATE RID", "PRIVATE_EXCESS"] {
+        for frame in [config(320), video(0, 320, true), video(1, 320, true)] {
+            publisher
+                .send(frame.with_video_layer(Some(rid.into())))
+                .await
+                .unwrap();
+        }
+    }
+    for ms in 2..=5 {
+        publisher
+            .send(video(ms, 320, ms == 5).with_video_layer(Some("rid0".into())))
+            .await
+            .unwrap();
+    }
+    publisher.close().await.unwrap();
+    stop.cancel();
+    worker.await.unwrap().unwrap();
+
+    let snapshot = hub
+        .get_node(Some("stream"), "live/drops", true)
+        .unwrap()
+        .snapshot;
+    assert_eq!(snapshot["gop_and_sync"]["non_keyframe_drops"], 3);
+    assert_eq!(snapshot["video_frames_total"], 1);
+    let events = hub
+        .read_events(&observability::EventQuery::default())
+        .events;
+    for kind in [
+        "stream.invalid_layer_dropped",
+        "stream.layer_limit_dropped",
+        "stream.non_keyframe_dropped",
+    ] {
+        let counts: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == kind)
+            .map(|event| {
+                assert_eq!(event.level, observability::EventLevel::Warn);
+                assert!(event.fields["sequence"].as_u64().unwrap() > 0);
+                if kind == "stream.invalid_layer_dropped" {
+                    assert_eq!(event.fields["rid_bytes"], 11);
+                } else if kind == "stream.layer_limit_dropped" {
+                    assert_eq!(event.fields["limit"], 32);
+                }
+                event.fields["dropped_total"].as_u64().unwrap()
+            })
+            .collect();
+        assert_eq!(counts, [1, 2], "{kind}");
+    }
+    assert!(!format!("{events:?} {snapshot}").contains("PRIVATE"));
+}
+
+#[tokio::test]
 async fn frames_with_invalid_layer_ids_are_not_recorded_into_describe_or_available_layers() {
     let (tx, id) = center();
     let publisher = tx

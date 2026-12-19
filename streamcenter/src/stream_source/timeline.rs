@@ -9,7 +9,7 @@ use crate::{
     metadata::StreamMetadata,
 };
 
-use super::simulcast::Layers;
+use super::{FrameDrop, simulcast::Layers};
 
 #[derive(Debug)]
 pub(super) struct Timeline {
@@ -38,20 +38,20 @@ impl VideoContinuity {
         frame: &MediaFrame,
         update: CacheUpdate,
         now: Instant,
-    ) -> bool {
+    ) -> Result<(), FrameDrop> {
         match frame {
             MediaFrame::VideoConfig { .. } if update == CacheUpdate::NewConfig => {
                 self.last_frame_at = None
             }
             MediaFrame::Video { .. } => {
                 if self.last_frame_at.is_none() && !frame.is_video_key_frame() {
-                    return false;
+                    return Err(FrameDrop::BeforeKeyframe);
                 }
                 self.last_frame_at = Some(now);
             }
             _ => {}
         }
-        true
+        Ok(())
     }
 }
 
@@ -99,8 +99,11 @@ impl Timeline {
         }
     }
 
-    /// Returns `None` only for a delta before the track's first decodable keyframe.
-    pub(super) fn record(&mut self, frame: &MediaFrame, now: Instant) -> Option<FrameUpdate> {
+    pub(super) fn record(
+        &mut self,
+        frame: &MediaFrame,
+        now: Instant,
+    ) -> Result<FrameUpdate, FrameDrop> {
         let rid = frame.video_layer();
         let (cache_update, best) = if let Some(rid) = rid {
             let update = self.layers.record(rid, frame, now)?;
@@ -111,9 +114,7 @@ impl Timeline {
             (update, best.map(str::to_owned))
         } else {
             let update = self.shared.append_frame(frame.clone());
-            if !self.video.observe(frame, update, now) {
-                return None;
-            }
+            self.video.observe(frame, update, now)?;
             (update, None)
         };
         let primary = rid == best.as_deref();
@@ -133,7 +134,7 @@ impl Timeline {
             }
             MediaFrame::Metadata { .. } => {}
         }
-        Some(FrameUpdate { primary, best })
+        Ok(FrameUpdate { primary, best })
     }
 
     fn observe_video(
@@ -193,9 +194,8 @@ mod tests {
     };
     use tokio_util::bytes::Bytes;
 
-    #[test]
-    fn delivery_and_cache_pressure_cannot_break_decoder_continuity() {
-        let frame = |kind| MediaFrame::Video {
+    fn frame(kind: FrameType) -> MediaFrame {
+        MediaFrame::Video {
             frame_info: VideoFrameInfo::new(
                 VideoCodecCommon::VP8,
                 kind,
@@ -204,7 +204,32 @@ mod tests {
             payload: VideoFrameUnit::Vp8 {
                 frame: Bytes::from_static(b"frame"),
             },
+        }
+    }
+
+    #[test]
+    fn bad_layer_keeps_the_validation_error_and_does_not_consume_a_layer_slot() {
+        let mut timeline = Timeline::new(Default::default());
+        let now = Instant::now();
+        let invalid = frame(FrameType::KeyFrame).with_video_layer(Some("PRIVATE RID".into()));
+        let Err(error) = timeline.record(&invalid, now) else {
+            panic!("expected to reject the invalid layer")
         };
+        assert!(matches!(error, FrameDrop::InvalidLayer { bytes: 11, .. }));
+        assert_eq!(
+            yams_diagnostics::find_source::<stream_types::InvalidStreamValue>(&error),
+            Some(&stream_types::InvalidStreamValue::Layer)
+        );
+        assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        assert!(timeline.layers.ordered().is_empty());
+        assert!(matches!(
+            timeline.record(&frame(FrameType::CodedFrames), now),
+            Err(FrameDrop::BeforeKeyframe)
+        ));
+    }
+
+    #[test]
+    fn delivery_and_cache_pressure_cannot_break_decoder_continuity() {
         let key = frame(FrameType::KeyFrame);
         let bytes = key.retained_bytes();
         let pools = MediaPools::new(bytes);
@@ -213,13 +238,13 @@ mod tests {
         let mut cache = MediaBudget::new(pools.cache).account();
         let mut timeline = Timeline::new(Default::default());
         let now = Instant::now();
-        assert!(timeline.record(&key, now).is_some());
+        timeline.record(&key, now).unwrap();
         timeline.fit_cache(&mut cache);
         assert_eq!(timeline.shared.get_video_frame_cnt(), 1);
         let delta = frame(FrameType::CodedFrames);
-        assert!(timeline.record(&delta, now).is_some());
+        timeline.record(&delta, now).unwrap();
         timeline.fit_cache(&mut cache);
         assert_eq!(timeline.shared.get_video_frame_cnt(), 0);
-        assert!(timeline.record(&delta, now).is_some());
+        timeline.record(&delta, now).unwrap();
     }
 }

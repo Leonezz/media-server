@@ -145,9 +145,9 @@ impl HttpFlvSession {
                     self.obs.close("lookahead_failed");
                     return Err(HttpFlvSessionError::from(e));
                 }
-                Err(LookaheadError::RequestTooLarge) => {
+                Err(LookaheadError::Overflow(limit)) => {
                     self.obs.close("lookahead_overflow");
-                    return Err(stream_center::errors::StreamCenterError::Busy.into());
+                    return Err(HttpFlvSessionError::from(limit));
                 }
             }
         }

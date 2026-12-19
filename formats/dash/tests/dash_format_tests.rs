@@ -1015,12 +1015,12 @@ fn signed_templates_report_the_token_byte_offset_without_rendering_the_url() {
     use std::num::ParseIntError;
     use yams_diagnostics::{DiagnosticReport, find_source};
 
-    let prefix = "目录/$$/$RepresentationID$/$Number$?sig=PRIVATE&part=";
+    let prefix = "\u{2603}\u{2606}/$$/$RepresentationID$/$Number$?sig=PRIVATE&part=";
     for (bad, code) in [
         ("$PRIVATE", "dash.template_unclosed"),
         ("$PRIVATE$", "dash.template_identifier"),
         ("$Time$", "dash.template_missing_value"),
-        ("$Number%0中$", "dash.template_format"),
+        ("$Number%0\u{2603}$", "dash.template_format"),
         ("$Number%0PRIVATEd$", "dash.template_width"),
         ("$Number%065d$", "dash.template_width_limit"),
         (
@@ -1087,7 +1087,7 @@ fn numeric_diagnostics_point_at_raw_xml_before_entity_expansion() {
 
     let token = "&#57;999999999999999999999999";
     let xml = format!(
-        "<MPD profiles='中' minBufferTime='PT1S'><Period><AdaptationSet><Representation id='v' bandwidth='{token}'/></AdaptationSet></Period></MPD>"
+        "<MPD profiles='\u{2603}' minBufferTime='PT1S'><Period><AdaptationSet><Representation id='v' bandwidth='{token}'/></AdaptationSet></Period></MPD>"
     );
     let inspected = Mpd::inspect_text(&xml);
     let offset = xml.find(token).unwrap();

@@ -1,5 +1,6 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum Vp8CodecError {
@@ -52,6 +53,31 @@ pub enum Vp8CodecError {
 
     #[error("non-zero codecInitializationDataSize {0} in vpcC (MUST be 0 for VP8/VP9)")]
     NonEmptyVpccCodecInitData(u16),
+}
+
+impl Diagnostic for Vp8CodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::EmptyFrame => reason!("vp8.empty_frame"),
+            Self::InvalidVersion(version) => reason!("vp8.version", version),
+            Self::Partition0SizeOutOfRange(bytes) => reason!("vp8.partition_size", bytes),
+            Self::TruncatedPartition0 {
+                header_len,
+                declared,
+                actual,
+            } => reason!("vp8.truncated_partition", header_len, declared, actual),
+            Self::InvalidStartCode(..) => reason!("vp8.start_code"),
+            Self::InvalidDimension { axis, value } => reason!("vp8.dimension", axis, value),
+            Self::UnsupportedVpccBoxVersion(version) => reason!("vpcc.version", version),
+            Self::InvalidVpccProfile(profile) => reason!("vpcc.profile", profile),
+            Self::InvalidVpccLevel(level) => reason!("vpcc.level", level),
+            Self::InvalidVpccFlags(flags) => reason!("vpcc.flags", flags),
+            Self::InvalidBitDepth(depth) => reason!("vpcc.bit_depth", depth),
+            Self::InvalidChromaSubsampling(value) => reason!("vpcc.chroma_subsampling", value),
+            Self::NonEmptyVpccCodecInitData(bytes) => reason!("vpcc.init_data", bytes),
+        })
+    }
 }
 
 pub type Vp8CodecResult<T> = Result<T, Vp8CodecError>;

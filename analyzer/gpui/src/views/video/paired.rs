@@ -112,10 +112,19 @@ pub(super) fn render(
         Some((x, y)) => format!("当前 #{} · ({x}, {y})", frame_id.0),
         None => format!("当前 #{} · 单击锁定像素", frame_id.0),
     };
+    let message;
     let available = match state {
         Some(DecodeState::Ready(frame)) => Ok(frame),
-        Some(DecodeState::CorruptedBestEffort { reason, .. }) => Err(reason.as_str()),
-        Some(DecodeState::Undecodable { missing_prereq, .. }) => Err(missing_prereq.as_str()),
+        Some(
+            DecodeState::CorruptedBestEffort { reason, .. }
+            | DecodeState::Undecodable {
+                missing_prereq: reason,
+                ..
+            },
+        ) => {
+            message = reason.to_string();
+            Err(message.as_str())
+        }
         None => Err("正在解码…"),
     };
     let svc = services.clone();

@@ -76,6 +76,8 @@ jobs:
           check_deps observability 'tokio|arc-swap|metrics|tracing|pprof' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features enabled
+          cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features host-logging
+          cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features otlp-config
           check_deps stream-types 'media-core|stream-center|server-utils|codec-[a-z0-9-]+|http|hyper|tower|tokio'
           check_deps stun-server 'webrtc-proto|turn-client|stream-center|codec-common'
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof'
@@ -115,8 +117,8 @@ jobs:
         uses: taiki-e/install-action@nextest
       - name: Run workspace tests
         run: cargo nextest run --workspace --profile ci
-      - name: Test CPU profile attribution
-        run: cargo nextest run -p observability --features cpu-profiling --profile ci
+      - name: Test CPU profiling, OTLP export and server logging
+        run: cargo nextest run -p observability -p yams --features yams/full-observability --profile ci
       - name: Test Analyzer diagnostics
         run: cargo nextest run -p analyzer-gpui -p analyzer-runtime --features analyzer-gpui/diagnostics --profile ci
       - name: Run doc tests

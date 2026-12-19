@@ -6,7 +6,7 @@
 //! dependencies or internal clock syscalls.
 
 use std::time::Instant;
-use yams_diagnostics::{ResultExt, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use flv_formats::{
@@ -197,23 +197,28 @@ impl FlvStreamMuxEngine {
         let tag = self
             .flv_mux
             .mux(frame, self.config.mode == FlvMode::EnhancedModex)
-            .ctx(super::errors::HttpFlvSessionError::FlvAdapterError, |_| {
-                frame!(
-                    "http.flv_mux",
-                    dts_ns = frame.get_decode_timestamp_ns(),
-                    payload_bytes = frame.payload_bytes_len()
-                )
-            })?;
+            .ctx(
+                super::errors::HttpFlvSessionError::FlvAdapterError,
+                |error| {
+                    frame!(
+                        "http.flv_mux",
+                        dts_ns = frame.get_decode_timestamp_ns(),
+                        payload_bytes = frame.payload_bytes_len()
+                    )
+                    .with_reason(error.diagnostic())
+                },
+            )?;
         let mut writer = ByteWriter::new(&mut self.buf);
         let tag_start = writer.len();
         tag.encode(&mut writer)
-            .ctx(super::errors::HttpFlvSessionError::FlvError, |_| {
+            .ctx(super::errors::HttpFlvSessionError::FlvError, |error| {
                 frame!(
                     "http.flv_tag",
                     tag_type = u8::from(tag.tag_header.tag_type),
                     timestamp_ms = tag.tag_header.timestamp,
                     buffered_bytes = tag_start
                 )
+                .with_reason(error.diagnostic())
             })?;
         let prev_tag_size = (writer.len() - tag_start) as u32;
         writer.write_u32_be(prev_tag_size);
@@ -264,6 +269,31 @@ mod tests {
                 ]),
             },
         }
+    }
+
+    #[test]
+    fn failed_tag_retains_its_adapter_reason_timestamp_and_pending_prefix() {
+        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
+        let prefix = engine.buf.clone();
+        let timestamp = u64::from(u32::MAX) + 1;
+        let error = engine
+            .write_flv_tag(&make_vp8_video_frame(timestamp, true))
+            .unwrap_err();
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "flv.timestamp");
+        assert!(matches!(
+            yams_diagnostics::find_source::<flv_adapter::errors::FlvAdapterError>(&error),
+            Some(flv_adapter::errors::FlvAdapterError::TimestampOutOfRange { dts_ns, .. })
+                if *dts_ns == timestamp * 1_000_000
+        ));
+        assert!(yams_diagnostics::find_source::<std::num::TryFromIntError>(&error).is_some());
+        assert_eq!(report.frames()[0].operation(), "http.flv_mux");
+        assert!(
+            report
+                .to_string()
+                .contains(&format!("dts_ns={}", timestamp * 1_000_000))
+        );
+        assert_eq!(engine.buf, prefix);
     }
 
     #[test]

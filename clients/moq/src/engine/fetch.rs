@@ -15,10 +15,11 @@ use moq_formats::{
     },
 };
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{ResultExt, frame};
 
 use super::{
     FetchedMoqObject, MoqClientEngine, MoqClientEngineEvent, MoqFetchBatch, MoqSessionMode,
-    encode_loc_header_bytes,
+    ObjectFailure, encode_loc_header_bytes,
 };
 
 /// FETCH_OK, data FIN and the catalog can race on different streams.
@@ -124,7 +125,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.queue_fetch(now, mode, group_order, needs_catalog)?;
         self.fetches.batch = Some(MoqFetchBatch {
             objects: Vec::new(),
-            frames: Vec::new(),
+            frame_prefix: Vec::new(),
+            decode_result: Ok(()),
         });
         Ok(())
     }
@@ -247,8 +249,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 self.fail_protocol(reason);
             }
         } else {
-            let live_id = self.fetches.batch.is_none().then_some(request_id);
-            self.decode_fetched_object(now, live_id, fetched);
+            self.decode_fetched_object(now, request_id, fetched);
         }
     }
 
@@ -303,9 +304,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
         let finished = request.finished;
         request.bytes = 0;
-        let live_id = self.fetches.batch.is_none().then_some(id);
         for object in std::mem::take(&mut request.early) {
-            self.decode_fetched_object(now, live_id, object);
+            self.decode_fetched_object(now, id, object);
         }
         if finished {
             self.fetches.requests.remove(&id);
@@ -322,11 +322,12 @@ impl<T: WireTap> MoqClientEngine<T> {
     fn decode_fetched_object(
         &mut self,
         now: Instant,
-        live_id: Option<RequestId>,
+        request_id: RequestId,
         fetched: FetchedMoqObject,
     ) {
+        let standalone = self.fetches.batch.is_some();
         let unit_id = if T::ENABLED {
-            if live_id.is_none()
+            if standalone
                 && fetched.track_name == FullTrackName::CATALOG_TRACK_NAME
                 && !fetched.payload.is_empty()
             {
@@ -345,7 +346,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     id,
                     direction: TapDir::Rx,
                     kind: TapTransportKind::MoqObject {
-                        track_alias: live_id.map_or(0, |id| id.0),
+                        track_alias: if standalone { 0 } else { request_id.0 },
                         group_id: fetched.group_id.0,
                         subgroup_id: Some(fetched.subgroup_id.0),
                         object_id: fetched.object_id.0,
@@ -359,25 +360,48 @@ impl<T: WireTap> MoqClientEngine<T> {
         } else {
             None
         };
-        if let Ok(frames) = self.ingest.on_media_object(
-            &fetched.track_name,
-            fetched.group_id,
-            fetched.object_id,
-            &fetched.properties,
-            fetched.payload.clone(),
-        ) {
-            for frame in frames {
-                let seq = self.emit_sequenced_frame_item(now, frame.frame, unit_id);
-                if live_id.is_some() {
-                    self.pending_events.push(MoqClientEngineEvent::Frame(seq));
-                } else if let Some(batch) = &mut self.fetches.batch {
-                    batch.frames.push(seq);
+        if let Some(batch) = &mut self.fetches.batch
+            && batch.decode_result.is_err()
+        {
+            batch.objects.push(fetched);
+            return;
+        }
+        let result = self
+            .ingest
+            .on_media_object(
+                &fetched.track_name,
+                fetched.group_id,
+                fetched.object_id,
+                &fetched.properties,
+                fetched.payload.clone(),
+            )
+            .ctx(ObjectFailure::Fetch, |e| {
+                frame!(
+                    "moq.fetch_object",
+                    request = request_id.0,
+                    group = fetched.group_id.0,
+                    subgroup = fetched.subgroup_id.0,
+                    object = fetched.object_id.0,
+                    bytes = fetched.payload.len(),
+                    standalone
+                )
+                .with_reason(e.reason())
+            });
+        match result {
+            Ok(frames) => {
+                for frame in frames {
+                    self.emit_pull_frame(now, frame.frame, unit_id);
+                }
+            }
+            Err(error) => {
+                if let Some(batch) = &mut self.fetches.batch {
+                    batch.decode_result = Err(error.into());
+                } else {
+                    self.reject_object(error, &fetched.track_name, fetched.group_id);
                 }
             }
         }
-        if live_id.is_none()
-            && let Some(batch) = &mut self.fetches.batch
-        {
+        if let Some(batch) = &mut self.fetches.batch {
             batch.objects.push(fetched);
         }
     }

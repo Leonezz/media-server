@@ -83,7 +83,7 @@ fn hvcc_bytes() -> Bytes {
         NonZeroU32::new(360).unwrap(),
         Default::default(),
     );
-    let mut rec = HevcDecoderConfigurationRecord::from_parameter_sets(
+    let mut rec = HevcDecoderConfigurationRecord::try_from_parameter_sets(
         vec![
             HevcNalUnit::from(&HevcVps::default())
                 .encode_to_bytes()
@@ -96,7 +96,8 @@ fn hvcc_bytes() -> Bytes {
                 .unwrap(),
         ],
         &sps,
-    );
+    )
+    .unwrap();
     rec.length_size = HevcNaluLengthSize::FourBytes;
     rec.encode_to_bytes().unwrap()
 }

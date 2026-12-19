@@ -220,12 +220,12 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
             }
             idx => idx.try_into()?,
         };
-        let channels = if value.channel_configuration == 0 {
-            tracing::warn!("channel configuration is 0, treat as stereo");
-            ChannelLayout::Stereo
-        } else {
-            ChannelLayout::from_count(value.channel_configuration)
-        };
+        let count = value
+            .core_channels()
+            .ok_or(CodecCommonError::UnknownAacChannels {
+                configuration: value.channel_configuration,
+            })?;
+        let channels = ChannelLayout::from_count(count);
         Ok(Self {
             sample_rate,
             sample_format: SampleFormat::S16,
@@ -462,6 +462,27 @@ mod tests {
             SampleRate::try_from(AACSamplingFrequencyIndex::F8000).unwrap(),
             SampleRate::Hz8000
         );
+    }
+
+    #[test]
+    fn aac_requires_an_established_core_channel_count() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use yams_diagnostics::Diagnostic;
+
+        let mono = AudioSpecificConfig::parse(&[0x11, 0x80, 4, 0xc4, 0, 0, 0, 0]).unwrap();
+        assert_eq!(
+            AudioFormat::try_from(&mono).unwrap().channels,
+            ChannelLayout::Mono
+        );
+        for raw in [&[0x11, 0x80, 4, 0xc0, 0, 0, 0, 0][..], &[0x11, 0xc0]] {
+            let config = AudioSpecificConfig::parse(raw).unwrap();
+            let error = AudioConfig::from(config).audio_format().unwrap_err();
+            assert!(matches!(error, CodecCommonError::UnknownAacChannels { .. }));
+            assert_eq!(
+                error.diagnostic().unwrap().code(),
+                "aac.channel_configuration"
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use tokio_util::bytes::Bytes;
 use url::{Origin, Url};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     auth::WwwAuthenticateChallenge,
@@ -143,7 +144,7 @@ impl<'a> RequestPolicy<'a> {
             && let Some(location) = head.location()?
         {
             self.redirect(head.status, location)?;
-        } else if head.status != 401 || !self.answer_challenge(head) {
+        } else if head.status != 401 || !self.answer_challenge(head)? {
             return Ok(Next::Finish);
         }
 
@@ -153,9 +154,9 @@ impl<'a> RequestPolicy<'a> {
         Ok(Next::Retry { reuse: !close })
     }
 
-    fn answer_challenge(&mut self, head: &HttpResponseHead) -> bool {
+    fn answer_challenge(&mut self, head: &HttpResponseHead) -> ClientUtilsResult<bool> {
         if self.auth_retried {
-            return false;
+            return Ok(false);
         }
         let Some((user, pass)) = self
             .config
@@ -163,13 +164,21 @@ impl<'a> RequestPolicy<'a> {
             .as_ref()
             .and_then(|auth| auth.credentials())
         else {
-            return false;
+            return Ok(false);
         };
-        let Some(challenge) = head
-            .header("WWW-Authenticate")
-            .and_then(|value| WwwAuthenticateChallenge::parse(value).ok())
+        // Keep the HTTP policy of answering only the first field.
+        let Some(challenge) = WwwAuthenticateChallenge::select(head.header("WWW-Authenticate"))
+            .ctx(ClientUtilsError::AuthChallenge, |error| {
+                frame!(
+                    "http.challenge",
+                    method = self.method.as_str(),
+                    status = head.status,
+                    redirects = self.redirects
+                )
+                .with_reason(error.diagnostic())
+            })?
         else {
-            return false;
+            return Ok(false);
         };
 
         let header = challenge.respond(
@@ -185,7 +194,7 @@ impl<'a> RequestPolicy<'a> {
             WwwAuthenticateChallenge::Digest { .. } => self.digest = Some(header),
         }
         self.auth_retried = true;
-        true
+        Ok(true)
     }
 
     fn redirect(&mut self, status: u16, location: &str) -> ClientUtilsResult<()> {

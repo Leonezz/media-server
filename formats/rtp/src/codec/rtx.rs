@@ -3,9 +3,13 @@
 use std::{fmt, str::FromStr};
 
 use tokio_util::bytes::BytesMut;
-use wire_codec::{ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, WireSchema};
+use wire_codec::{
+    ByteReader, ByteWriter, StructSchema, TextCursor, TextFieldError, TextInspect, WireSchema,
+};
 
-use crate::{header::PayloadType, packet::RtpTrivialPacket};
+use crate::{errors::RtpError, header::PayloadType, packet::RtpTrivialPacket};
+
+use super::fmtp_syntax::pairs;
 
 /// Parsed RFC 4588 §8.1 `a=fmtp:<rtx-pt> apt=<associated-pt>[;rtx-time=<ms>]` parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -32,7 +36,7 @@ impl RtxFmtp {
 }
 
 impl TextInspect for RtxFmtp {
-    type Error = String;
+    type Error = RtpError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
@@ -40,40 +44,36 @@ impl TextInspect for RtxFmtp {
         let mut apt: Option<u8> = None;
         let mut rtx_time: Option<u32> = None;
 
-        for token in cursor.remaining_str().split(';') {
-            let trimmed = token.trim();
-            if trimmed.is_empty() {
-                continue;
+        let root = cursor.root_str();
+        pairs(cursor, |cursor, pair| {
+            if !pair.has_equals {
+                return Ok(());
             }
-            let Some((k, v)) = trimmed.split_once('=') else {
-                continue;
+            let invalid = |field, cause| RtpError::RtxFmtp {
+                parameter: pair.index,
+                source: TextFieldError::invalid(field, root, pair.value).with_integer(cause),
             };
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("apt") {
-                apt =
-                    Some(cursor.parse_uint_str(f.apt, val, |e| {
-                        format!("invalid rtx apt '{}': {}", val, e)
-                    })?);
-            } else if key.eq_ignore_ascii_case("rtx-time") {
-                rtx_time = Some(cursor.parse_uint_str(f.rtx_time, val, |e| {
-                    format!("invalid rtx-time '{}': {}", val, e)
-                })?);
+            if pair.key.eq_ignore_ascii_case("apt") {
+                apt = Some(cursor.parse_uint_str(f.apt, pair.value, |e| invalid(f.apt, e))?);
+            } else if pair.key.eq_ignore_ascii_case("rtx-time") {
+                rtx_time = Some(
+                    cursor.parse_uint_str(f.rtx_time, pair.value, |e| invalid(f.rtx_time, e))?,
+                );
+            } else {
+                pair.unknown(cursor);
             }
-        }
+            Ok::<_, RtpError>(())
+        })?;
 
-        let apt = apt.ok_or_else(|| {
-            format!(
-                "missing mandatory apt= in rtx fmtp: {}",
-                cursor.remaining_str()
-            )
+        let apt = apt.ok_or_else(|| RtpError::RtxMissingApt {
+            origin: yams_diagnostics::SourceLocation::caller(),
         })?;
         Ok(Self { apt, rtx_time })
     }
 }
 
 impl FromStr for RtxFmtp {
-    type Err = String;
+    type Err = RtpError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse_text(s)
@@ -176,7 +176,98 @@ mod tests {
         assert_eq!(f2, RtxFmtp::new(102).with_rtx_time(3000));
         assert_eq!(f2.to_string(), "apt=102;rtx-time=3000");
 
-        assert!("rtx-time=2000".parse::<RtxFmtp>().is_err());
+        let raw = "rtx-time=2000;private_extension=PRIVATE_VALUE";
+        for error in [
+            raw.parse::<RtxFmtp>().unwrap_err(),
+            RtxFmtp::inspect_text(raw).parsed.unwrap_err(),
+        ] {
+            assert!(matches!(error, RtpError::RtxMissingApt { .. }));
+            assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
+        }
+    }
+
+    #[test]
+    fn rtx_fmtp_locates_the_failed_value_without_repeating_peer_text() {
+        use std::num::ParseIntError;
+        use wire_codec::{BitHit, BitPos, NodeStatus};
+        use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
+
+        for (name, field, value) in [
+            ("apt", "apt", "PRIVATE_NUMBER"),
+            ("apt", "apt", "256"),
+            ("rtx-time", "rtx_time", "4294967296"),
+        ] {
+            let prefix = format!("\u{2603}\u{2606}={value}; {name} = ");
+            let input = format!("{prefix}{value} ; apt=96");
+            let report = RtxFmtp::inspect_text(&input);
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(
+                node.span.byte_range(),
+                prefix.len()..prefix.len() + value.len()
+            );
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(prefix.len())),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert!(!format!("{:?}", report.tree.diagnostics).contains("PRIVATE_"));
+            for error in [
+                report.parsed.unwrap_err(),
+                input.parse::<RtxFmtp>().unwrap_err(),
+            ] {
+                assert!(matches!(error, RtpError::RtxFmtp { parameter: 1, .. }));
+                let source = find_source::<TextFieldError>(&error).unwrap();
+                assert_eq!(
+                    (source.field, source.byte_offset, source.bytes),
+                    (field, Some(prefix.len()), value.len())
+                );
+                assert!(find_source::<ParseIntError>(&error).is_some());
+                let diagnostic =
+                    DiagnosticReport::capture(&error).with_fallback(error.diagnostic().unwrap());
+                assert_eq!(diagnostic.code(), "wire.invalid_integer");
+                assert!(diagnostic.to_string().contains("parameter=1"));
+                assert!(
+                    diagnostic
+                        .reason()
+                        .unwrap()
+                        .origin()
+                        .unwrap()
+                        .file()
+                        .ends_with("rtx.rs")
+                );
+                assert!(!format!("{error} {error:?} {diagnostic}").contains("PRIVATE_"));
+            }
+        }
+    }
+
+    #[test]
+    fn rtx_fmtp_keeps_extension_and_duplicate_policy_and_covers_the_input() {
+        use wire_codec::{NodeStatus, SyntaxValue};
+
+        let input = " x=\u{2603}\u{2606}; apt = 96 ; bare; APT=102; rtx-TIME = 3000 ";
+        let report = RtxFmtp::inspect_text(input);
+        let expected = RtxFmtp::new(102).with_rtx_time(3000);
+        assert_eq!(input.parse::<RtxFmtp>().unwrap(), expected);
+        assert_eq!(report.parsed.unwrap(), expected);
+        assert!(report.tree.diagnostics.is_empty());
+        let root = report.tree.root().unwrap();
+        let mut next = 0;
+        for node in report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(root.id))
+        {
+            let range = node.span.byte_range();
+            assert_eq!(node.status, NodeStatus::Ok);
+            assert_eq!(range.start, next);
+            next = range.end;
+        }
+        assert_eq!(next, input.len());
+        let time = report.tree.find_by_path("rtx_time").unwrap();
+        assert_eq!(&input[time.span.byte_range()], "3000");
+        assert_eq!(time.value, SyntaxValue::UInt(3000));
     }
 
     #[test]

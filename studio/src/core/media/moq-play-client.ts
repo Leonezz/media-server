@@ -1,3 +1,4 @@
+import { MediaFailure, type MoqTrackRole } from './media-error.ts';
 import { moqNamespace, type StreamTarget, type TrackSelection } from './media-request.ts';
 import {
   MSG_REQUEST_ERROR,
@@ -23,7 +24,7 @@ interface MoqPlayOptions extends StreamTarget {
   tracks?: TrackSelection;
   signal?: AbortSignal;
   onDecoded?: (kind: 'video' | 'audio') => void;
-  onError?: (message: string) => void;
+  onError?: (error: MediaFailure) => void;
 }
 
 export function startMoqPlay(opts: MoqPlayOptions): Promise<MoqPlayerHandle> {
@@ -37,9 +38,9 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   let receiveVideo = wantVideo;
   const receiveAudio = opts.tracks !== 'video' && typeof AudioDecoder !== 'undefined';
   if (receiveVideo && typeof VideoDecoder === 'undefined') {
-    throw new Error('当前浏览器不支持 WebCodecs VideoDecoder API');
+    throw new MediaFailure('videoDecoderUnsupported');
   }
-  if (!receiveVideo && !receiveAudio) throw new Error('当前浏览器不支持 WebCodecs AudioDecoder API');
+  if (!receiveVideo && !receiveAudio) throw new MediaFailure('audioDecoderUnsupported');
 
   const namespace = moqNamespace(opts);
   const wt = await session.connect();
@@ -74,17 +75,16 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       for (const at of audioDest.stream.getAudioTracks()) {
         outStream.addTrack(at);
       }
-    } catch {
-      if (!receiveVideo) throw new Error('无法创建 MoQ 音频输出');
+    } catch (cause) {
+      if (!receiveVideo) throw new MediaFailure('moqAudioOutput', { cause });
     }
   }
 
-  type TrackRole = 'catalog' | 'video' | 'audio';
-  const aliasToRole = new Map<number, TrackRole>();
-  const aliasWaiters = new Map<number, Array<(role: TrackRole | undefined) => void>>();
+  const aliasToRole = new Map<number, MoqTrackRole>();
+  const aliasWaiters = new Map<number, Array<(role: MoqTrackRole | undefined) => void>>();
   let subscriptionsSettled = false;
 
-  const registerAliasRole = (alias: number, role: TrackRole) => {
+  const registerAliasRole = (alias: number, role: MoqTrackRole) => {
     aliasToRole.set(alias, role);
     const waiters = aliasWaiters.get(alias);
     if (waiters) {
@@ -106,7 +106,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   };
   signal.addEventListener('abort', finishSubscriptions, { once: true });
 
-  const resolveRole = (alias: number): Promise<TrackRole | undefined> => {
+  const resolveRole = (alias: number): Promise<MoqTrackRole | undefined> => {
     const existing = aliasToRole.get(alias);
     if (existing !== undefined) return Promise.resolve(existing);
     if (subscriptionsSettled || signal.aborted) return Promise.resolve(undefined);
@@ -119,16 +119,16 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
 
   // YAMS can accept a standard track name before it has any samples. A complete
   // catalog and individual SUBSCRIBE responses both constrain the selection.
-  const available = new Set<TrackRole>();
+  const available = new Set<MoqTrackRole>();
   if (wantVideo) available.add('video');
   if (audioDest) available.add('audio');
-  const declared = new Set<TrackRole>(available);
+  const declared = new Set<MoqTrackRole>(available);
   let catalogGroup = -1;
   let decoded = false;
   const selectTracks = () => {
     const video = available.has('video') && declared.has('video');
     if (!video && !(available.has('audio') && declared.has('audio'))) {
-      session.fail('MoQ 没有可播放的轨道');
+      session.fail('moqNoTracks');
       return;
     }
     if (video === receiveVideo) return;
@@ -170,15 +170,15 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
               canvas.height = frame.displayHeight || 720;
             }
             ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
-          } catch {
-            session.fail('MoQ 视频帧输出失败');
+          } catch (cause) {
+            session.fail('moqVideoOutput', cause);
             return;
           } finally {
             frame.close();
           }
           onOutput('video');
         },
-        error: () => { if (receiveVideo) session.fail('MoQ 视频解码失败'); },
+        error: (cause) => { if (receiveVideo) session.fail('moqVideoDecode', cause); },
       });
     }
 
@@ -193,8 +193,8 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       decoders.video.configure(cfg);
       activeVideoSig = sig;
       waitingForVideoKey = true;
-    } catch {
-      session.fail('无法配置 MoQ 视频解码器');
+    } catch (cause) {
+      session.fail('moqVideoConfig', cause);
     }
   };
 
@@ -229,15 +229,15 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
             }
             src.start(nextAudioPlayTime);
             nextAudioPlayTime += audioBuf.duration;
-          } catch {
-            if (!receiveVideo) session.fail('MoQ 音频样本输出失败');
+          } catch (cause) {
+            if (!receiveVideo) session.fail('moqAudioSample', cause);
             return;
           } finally {
             audioData.close();
           }
           onOutput('audio');
         },
-        error: () => { if (!receiveVideo) session.fail('MoQ 音频解码失败'); },
+        error: (cause) => { if (!receiveVideo) session.fail('moqAudioDecode', cause); },
       });
     }
 
@@ -252,22 +252,21 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     try {
       decoders.audio.configure(acfg);
       activeAudioSig = sig;
-    } catch {
-      if (!receiveVideo) session.fail('无法配置 MoQ 音频解码器');
+    } catch (cause) {
+      if (!receiveVideo) session.fail('moqAudioConfig', cause);
     }
   };
 
   const subscribeTrack = async (
     reqId: number,
-    trackName: string,
-    role: TrackRole,
+    role: MoqTrackRole,
     priority: number,
   ) => {
     const resp = await requestMoqTrack(wt, signal, reqId, encodeSubscribeRequest({
-      requestId: reqId, namespace, trackName, priority,
+      requestId: reqId, namespace, trackName: role, priority,
     }));
     if (!resp) {
-      throw new Error(`SUBSCRIBE '${trackName}' 未收到服务端响应`);
+      throw MediaFailure.track('SUBSCRIBE', role, 'trackUnanswered');
     }
     if (resp.msgType === MSG_REQUEST_ERROR) {
       const codeVi = tryDecodeVarInt(resp.payload);
@@ -277,13 +276,13 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
         selectTracks();
         return;
       }
-      throw new Error(`SUBSCRIBE '${role}' 被拒绝 (code=${codeVi?.value ?? -1})`);
+      throw MediaFailure.track('SUBSCRIBE', role, 'trackRefused', codeVi?.value);
     }
     if (resp.msgType !== MSG_SUBSCRIBE_OK) {
-      throw new Error(`SUBSCRIBE '${trackName}' 非预期响应 (${resp.msgType})`);
+      throw MediaFailure.track('SUBSCRIBE', role, 'trackUnexpected', resp.msgType);
     }
     const aliasVi = tryDecodeVarInt(resp.payload);
-    if (!aliasVi) throw new Error(`SUBSCRIBE '${trackName}' 响应缺少轨道别名`);
+    if (!aliasVi) throw MediaFailure.track('SUBSCRIBE', role, 'trackMissingAlias');
     registerAliasRole(Number(aliasVi.value), role);
   };
 
@@ -373,14 +372,14 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
           }
         })();
       }
-    } catch {
-      session.fail('MoQ 接收流已关闭');
+    } catch (cause) {
+      session.fail('moqRead', cause);
     }
   })();
 
-  await subscribeTrack(0, 'catalog', 'catalog', 0);
-  if (wantVideo) await subscribeTrack(2, 'video', 'video', 64);
-  if (receiveAudio && audioDest) await subscribeTrack(4, 'audio', 'audio', 32);
+  await subscribeTrack(0, 'catalog', 0);
+  if (wantVideo) await subscribeTrack(2, 'video', 64);
+  if (receiveAudio && audioDest) await subscribeTrack(4, 'audio', 32);
   signal.throwIfAborted();
   finishSubscriptions();
   if (decoded) opts.onDecoded?.(receiveVideo ? 'video' : 'audio');

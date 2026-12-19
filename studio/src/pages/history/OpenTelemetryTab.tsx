@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
+import { fetchJaegerTraces } from '@/core/api-client';
+import { noJaegerTraces, requestErrorText } from '@/core/request-error';
 import { cn, formatTimeClock } from '@/lib/utils';
 import type { JaegerSpanView, JaegerTraceView } from './prom-utils';
 
@@ -36,10 +38,7 @@ export function OpenTelemetryTab({
       const url = isLocalDefault
         ? `/ext-proxy/jaeger/api/traces?${qs}`
         : `${base}/api/traces?${qs}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      const rawTraces: any[] = json.data ?? [];
+      const rawTraces: any[] = await fetchJaegerTraces(url);
       const parsed: JaegerTraceView[] = rawTraces.map((tr) => {
         const procs: Record<string, any> = tr.processes ?? {};
         const spans: JaegerSpanView[] = (tr.spans ?? [])
@@ -66,11 +65,9 @@ export function OpenTelemetryTab({
       });
       setTraces(parsed);
       if (parsed.length > 0) setSelectedTraceId(parsed[0].traceID);
-      else setTracesErr(`已连接 Jaeger (${base})，当前暂无 service="${otelService}" 的 Trace 数据`);
+      else setTracesErr(noJaegerTraces);
     } catch (err) {
-      setTracesErr(
-        `无法请求 OpenTelemetry / Jaeger API (${extJaegerUrl}): ${err instanceof Error ? err.message : String(err)}`,
-      );
+      setTracesErr(requestErrorText('jaeger', err));
     } finally {
       setTracesBusy(false);
     }

@@ -41,6 +41,166 @@ mod tests {
     };
 
     #[test]
+    fn tags_retain_comment_index_offsets_and_typed_causes_without_comment_text() {
+        use crate::errors::CommentIssue;
+        use wire_codec::{BitHit, BitPos, NodeStatus};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        // Vendor "v", then two three-byte comments. The last value contains another '='.
+        let good = Bytes::from_static(b"OpusTags\x01\0\0\0v\x02\0\0\0\x03\0\0\0A=1\x03\0\0\0B==");
+        let report = OpusTags::inspect_bytes(good.clone());
+        let tags = report.parsed.unwrap();
+        assert_eq!(tags.get("b"), Some("="));
+        assert_eq!(tags.encode_to_bytes().unwrap(), good);
+        for split in 0..=good.len() {
+            let mut buf = std::collections::VecDeque::<u8>::with_capacity(good.len());
+            buf.resize(good.len() - split, 0);
+            buf.extend(&good[..split]);
+            buf.drain(..good.len() - split);
+            buf.extend(&good[split..]);
+            assert_eq!(OpusTags::decode_exact(buf).unwrap(), tags);
+        }
+        for (part, range) in [("field", 28..29), ("delimiter", 29..30), ("value", 30..31)] {
+            let node = report
+                .tree
+                .find_by_path(&format!("comments[1].comment_data.comment.{part}"))
+                .unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+        for (data, path, span, code) in [
+            (
+                &b"\x07\0\0\0PRIVATE"[..],
+                "comment_data.comment.delimiter",
+                35..35,
+                "opus.missing_delimiter",
+            ),
+            (
+                b"\x08\0\0\0=PRIVATE",
+                "comment_data.comment.field",
+                28..28,
+                "opus.empty_field",
+            ),
+            (
+                b"\x09\0\0\0\n=PRIVATE",
+                "comment_data.comment.field",
+                28..29,
+                "opus.invalid_field",
+            ),
+            (
+                b"\x09\0\0\0A=PRIVAT\xff",
+                "comment_data",
+                28..37,
+                "wire.invalid_utf8",
+            ),
+            (
+                b"\x08\0\0\0PRIVATE",
+                "comment_data",
+                28..35,
+                "wire.unexpected_eof",
+            ),
+        ] {
+            let input = Bytes::from([&good[..24], data].concat());
+            let report = OpusTags::inspect_bytes(input.clone());
+            let bad = report
+                .tree
+                .find_by_path(&format!("comments[1].{path}"))
+                .unwrap();
+            assert_eq!(bad.span.byte_range(), span, "{path}");
+            assert_eq!(
+                bad.status,
+                if code == "wire.unexpected_eof" {
+                    NodeStatus::Truncated
+                } else {
+                    NodeStatus::Invalid
+                }
+            );
+            assert_eq!(report.tree.diagnostics[0].node_id, bad.id);
+            assert_eq!(report.tree.diagnostics[0].span.byte_range(), span);
+            assert!(
+                report
+                    .tree
+                    .diagnostics
+                    .iter()
+                    .all(|d| !d.message.contains("PRIVATE"))
+            );
+            let prefix = report
+                .tree
+                .find_by_path("comments[0].comment_data.comment.field")
+                .unwrap();
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::new(21, 0)),
+                BitHit::Node(prefix.id)
+            );
+            for error in [
+                report.parsed.unwrap_err(),
+                OpusTags::decode_exact(input).unwrap_err(),
+            ] {
+                assert!(matches!(error, OpusCodecError::ReadComment(_)));
+                let report = DiagnosticReport::capture(&error);
+                assert_eq!(report.code(), code);
+                assert!(report.to_string().contains("index=1 length_offset=24"));
+                assert!(report.frames()[0].location().file().ends_with("tags.rs"));
+                assert!(!format!("{report} {error} {error:?}").contains("PRIVATE"));
+                if code == "wire.invalid_utf8" {
+                    assert_eq!(
+                        find_source::<std::str::Utf8Error>(&error)
+                            .unwrap()
+                            .valid_up_to(),
+                        8
+                    );
+                } else if code.starts_with("opus.") {
+                    assert!(find_source::<CommentIssue>(&error).is_some());
+                }
+            }
+        }
+        let mut invalid_vendor = good.to_vec();
+        invalid_vendor[12] = 0xff;
+        let result = OpusTags::inspect_bytes(invalid_vendor.into());
+        assert!(matches!(result.parsed, Err(OpusCodecError::ReadVendor(_))));
+        assert_eq!(
+            result.tree.find_by_path("vendor").unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+
+    #[test]
+    fn gain_errors_preserve_integer_causes_and_tag_writes_are_atomic() {
+        use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
+
+        let mut tags = OpusTags::new("vendor").try_with_comment("A", "B").unwrap();
+        assert_eq!(tags.r128_track_gain().unwrap(), None);
+        for raw in ["+32768", "-32769", " 50", "+", "PRIVATE"] {
+            tags.set_single("r128_track_gain", raw).unwrap();
+            let error = tags.r128_track_gain().unwrap_err();
+            assert!(matches!(
+                error,
+                OpusCodecError::InvalidR128GainTag { index: 1, .. }
+            ));
+            assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+            assert_eq!(error.diagnostic().unwrap().code(), "opus.r128_gain");
+            assert!(!format!("{error} {error:?}").contains("PRIVATE"));
+        }
+        tags.set_single("r128_track_gain", "+32767").unwrap();
+        assert_eq!(
+            tags.r128_track_gain().unwrap(),
+            Some(Q7_8Db::from_raw(i16::MAX))
+        );
+        tags.comments[1].field = "PRIVATE=".into();
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        let error = tags.encode(&mut ByteWriter::new(&mut output)).unwrap_err();
+        assert!(matches!(error, OpusCodecError::WriteComment(_)));
+        assert_eq!(output.as_ref(), b"prefix");
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "opus.invalid_field");
+        assert!(report.to_string().contains("index=1"));
+        assert!(!format!("{report} {error:?}").contains("PRIVATE"));
+    }
+
+    #[test]
     fn test_toc_all_32_configs_and_256_bytes_roundtrip() {
         for raw in 0u8..=255 {
             let toc = OpusToc::from(raw);

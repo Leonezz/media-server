@@ -11,14 +11,17 @@ use std::{
 
 use analyzer_app::{SessionId, StageDataKind};
 use analyzer_core::{AnalysisSession, FrameId, SourceId, TrackId};
-use analyzer_decode::{AudioContext, analyze_audio_context};
+use analyzer_decode::{AudioContext, AudioContextError, DecodeError, analyze_audio_context};
 use gpui::{App, Context, Entity, FocusHandle, RenderImage, Task};
+use yams_diagnostics::{Diagnostic, find_source, log_failure};
 
 use super::{
     engine_store::{EngineStore, render_image},
-    playback::{ListenChannel, Playback, PlaybackStatus},
+    playback::{ListenChannel, Playback, PlaybackError, PlaybackStatus},
 };
 use crate::views::audio::context::spectrogram_image;
+
+type PlotResult = Result<(AudioContext, image::RgbaImage), AudioContextError>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
@@ -48,6 +51,42 @@ impl Target {
             seconds: tab.audio_focus.seconds,
         })
     }
+
+    fn analyze(self, session: &AnalysisSession, cancel: &AtomicBool) -> PlotResult {
+        let data = analyze_audio_context(session, self.anchor, self.seconds, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AudioContextError::Cancelled);
+        }
+        let pixels = spectrogram_image(&data);
+        Ok((data, pixels))
+    }
+
+    // The worker can finish after selection, refresh or tab closure. Report
+    // only a decoder failure that actually reaches the active negative cache.
+    fn accept(self, result: PlotResult, cancel: &AtomicBool) -> Option<PlotResult> {
+        if cancel.load(Ordering::Relaxed) || matches!(result, Err(AudioContextError::Cancelled)) {
+            return None;
+        }
+        if let Err(error) = &result
+            && matches!(
+                find_source::<DecodeError>(error),
+                Some(DecodeError::DecoderFailed(_))
+            )
+        {
+            log_failure!(
+                WARN,
+                "analyzer.audio_context",
+                error,
+                error.diagnostic_or("audio.context.decode"),
+                "Could not decode the audio window",
+                tab_id = self.tab.0,
+                track_id = self.track.0,
+                frame_id = self.anchor.0,
+                seconds = self.seconds
+            );
+        }
+        Some(result)
+    }
 }
 
 struct Request {
@@ -58,6 +97,32 @@ struct Request {
 }
 
 impl Request {
+    fn finish_playback(
+        &self,
+        active: Target,
+        output: Playback,
+        samples: &Range<usize>,
+    ) -> Option<Arc<PlaybackError>> {
+        // Adjacent frames may reuse the same plot but supersede the audition.
+        if active != self.target || self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let error = output.into_failure()?;
+        log_failure!(
+            WARN,
+            "analyzer.audio_playback",
+            error.as_ref(),
+            error.diagnostic_or("audio.playback"),
+            "Audio preview failed",
+            tab_id = self.target.tab.0,
+            track_id = self.target.track.0,
+            frame_id = self.target.anchor.0,
+            start_sample = samples.start,
+            end_sample = samples.end
+        );
+        Some(error)
+    }
+
     fn matches(
         &self,
         target: Target,
@@ -154,10 +219,10 @@ pub struct AudioContextStore {
     pub(crate) focus: FocusHandle,
     request: Option<Request>,
     pub(crate) plot: Option<ContextPlot>,
-    pub(crate) error: Option<String>,
+    pub(crate) error: Option<AudioContextError>,
     pub(crate) appended: bool,
     preview: Option<Preview>,
-    pub(crate) playback_error: Option<String>,
+    pub(crate) playback_error: Option<Arc<PlaybackError>>,
     pub(crate) repeat: bool,
     pub(crate) channel: ListenChannel,
 }
@@ -263,20 +328,13 @@ impl AudioContextStore {
             let flag = cancel.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let data =
-                        analyze_audio_context(&session, target.anchor, target.seconds, &flag)?;
-                    if flag.load(Ordering::Relaxed) {
-                        return Err("Cancelled".to_owned());
-                    }
-                    let pixels = spectrogram_image(&data);
-                    Ok((data, pixels))
-                })
+                .spawn(async move { target.analyze(&session, &flag) })
                 .await;
+            // A dropped entity also owns no cache or image to update.
             let _ = this.update(cx, |store, cx| {
-                if cancel.load(Ordering::Relaxed) {
+                let Some(result) = target.accept(result, &cancel) else {
                     return;
-                }
+                };
                 match result {
                     Ok((data, pixels)) => {
                         if data.pcm.channels == 1 {
@@ -290,7 +348,7 @@ impl AudioContextStore {
                             probe: None,
                         });
                     }
-                    Err(message) => store.error = Some(message),
+                    Err(error) => store.error = Some(error),
                 }
                 cx.notify();
             });
@@ -345,6 +403,15 @@ impl AudioContextStore {
         }
     }
 
+    fn finish_preview(&mut self, cx: &App) {
+        if let Some(preview) = self.preview.take()
+            && let Some(request) = &self.request
+            && let Some((active, plot)) = self.current_plot(cx)
+        {
+            self.playback_error = request.finish_playback(active, preview.output, plot.range());
+        }
+    }
+
     fn stop_preview(&mut self) {
         self.preview = None;
         self.playback_error = None;
@@ -372,7 +439,7 @@ impl AudioContextStore {
     }
 
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(plot) = self.current_plot(cx) else {
+        let Some((_, plot)) = self.current_plot(cx) else {
             return false;
         };
         if let Some(preview) = &self.preview {
@@ -385,15 +452,15 @@ impl AudioContextStore {
                     cx.notify();
                     return true;
                 }
-                PlaybackStatus::Ended | PlaybackStatus::Failed(_) => {}
+                PlaybackStatus::Ended | PlaybackStatus::Failed => {}
             }
         }
-        let output = Playback::start(
-            plot.data.clone(),
-            plot.range().clone(),
-            self.channel,
-            self.repeat,
-        );
+        let data = plot.data.clone();
+        let samples = plot.range().clone();
+        // A retry can arrive before the next 33 ms poll. Retire that attempt
+        // here so a completed failure is still observed exactly once.
+        self.finish_preview(cx);
+        let output = Playback::start(data, samples, self.channel, self.repeat);
         self.playback_error = None;
         // Read the output cursor. The UI clock never advances the PCM position
         // or changes the frame being inspected.
@@ -412,11 +479,7 @@ impl AudioContextStore {
                         PlaybackStatus::Playing(_) => paused = false,
                         PlaybackStatus::Paused(_) if paused => return true,
                         PlaybackStatus::Paused(_) => paused = true,
-                        PlaybackStatus::Ended => store.preview = None,
-                        PlaybackStatus::Failed(message) => {
-                            store.preview = None;
-                            store.playback_error = Some(message);
-                        }
+                        PlaybackStatus::Ended | PlaybackStatus::Failed => store.finish_preview(cx),
                     }
                     cx.notify();
                     store.preview.is_some()
@@ -435,14 +498,14 @@ impl AudioContextStore {
 
     pub(crate) fn playback_time_us(&self, cx: &App) -> Option<i64> {
         let sample = self.playhead()?;
-        let plot = self.current_plot(cx)?;
+        let (_, plot) = self.current_plot(cx)?;
         let us = (sample as i128)
             .saturating_mul(1_000_000)
             .checked_div(i128::from(plot.data.pcm.sample_rate))?;
         Some(plot.data.start_us.saturating_add(i64::try_from(us).ok()?))
     }
 
-    fn current_plot(&self, cx: &App) -> Option<&ContextPlot> {
+    fn current_plot(&self, cx: &App) -> Option<(Target, &ContextPlot)> {
         let plot = self.plot.as_ref()?;
         let engine = self.engine.read(cx);
         let target = Target::active(engine)?;
@@ -454,11 +517,11 @@ impl AudioContextStore {
                 &engine.active_tab().session,
                 Some(&plot.data),
             ))
-        .then_some(plot)
+        .then_some((target, plot))
     }
 
     pub(crate) fn save_wave(&self, cx: &mut Context<Self>) {
-        let Some(plot) = self.current_plot(cx) else {
+        let Some((_, plot)) = self.current_plot(cx) else {
             return;
         };
         self.engine.update(cx, |store, cx| {
@@ -471,6 +534,154 @@ impl AudioContextStore {
 mod tests {
     use super::*;
     use analyzer_core::demo::DEMO_AAC_ADTS;
+
+    fn capture_logs() -> (yams_diagnostics::testing::LogBuffer, impl Drop) {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.writer())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[test]
+    fn a_failed_audition_is_reported_once_by_its_active_window() {
+        let session =
+            AnalysisSession::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+        let request = Request {
+            target: Target {
+                tab: SessionId(19),
+                source: session.source_id,
+                track: session.frames[0].track_id,
+                anchor: FrameId(3),
+                seconds: 1,
+            },
+            revision: session.revision,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let data = Arc::new(analyze_audio_context(&session, FrameId(3), 1, &false.into()).unwrap());
+        let (logs, _guard) = capture_logs();
+        let samples = 17..17;
+        // An empty range fails synchronously before the device worker starts.
+        let attempt = || Playback::start(data.clone(), samples.clone(), ListenChannel::Both, false);
+        let output = attempt();
+        for _ in 0..3 {
+            assert_eq!(output.status(), PlaybackStatus::Failed);
+        }
+        let adjacent = Target {
+            anchor: FrameId(2),
+            ..request.target
+        };
+        assert!(
+            request
+                .finish_playback(adjacent, attempt(), &samples)
+                .is_none()
+        );
+        assert!(logs.contents().is_empty());
+        let error = request
+            .finish_playback(request.target, output, &samples)
+            .unwrap();
+        assert!(matches!(error.as_ref(), PlaybackError::InvalidRange { .. }));
+        request.cancel.store(true, Ordering::Relaxed);
+        assert!(
+            request
+                .finish_playback(request.target, attempt(), &samples)
+                .is_none()
+        );
+        let text = logs.contents();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        for field in [
+            "analyzer.audio_playback",
+            "audio.playback.range",
+            "tab_id=19",
+            "frame_id=3",
+            "start_sample=17",
+            "end_sample=17",
+        ] {
+            assert!(text.contains(field), "{text}");
+        }
+        assert!(!text.contains("PRIVATE"));
+        assert_eq!(Arc::strong_count(&data), 1);
+    }
+
+    #[test]
+    fn failed_plot_keeps_the_decoder_cause_and_reports_only_the_active_job() {
+        let (logs, _guard) = capture_logs();
+        let mut session =
+            AnalysisSession::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+        let target = Target {
+            tab: SessionId(19),
+            source: session.source_id,
+            track: session.frames[0].track_id,
+            anchor: FrameId(3),
+            seconds: 1,
+        };
+        let cancel = AtomicBool::new(false);
+        let cancelled = target.analyze(&session, &true.into());
+        assert!(matches!(cancelled, Err(AudioContextError::Cancelled)));
+        assert!(target.accept(cancelled, &cancel).is_none());
+        assert!(matches!(
+            target.accept(Err(AudioContextError::NoSamples(target.anchor)), &cancel),
+            Some(Err(AudioContextError::NoSamples(_)))
+        ));
+        for frame in &mut session.frames {
+            if frame.id == target.anchor {
+                frame.byte_range.end = frame.byte_range.start + 1;
+            } else {
+                frame.is_corrupted = true;
+            }
+        }
+        let stale = target.analyze(&session, &cancel);
+        assert!(target.accept(stale, &true.into()).is_none());
+        let failed = target.analyze(&session, &cancel);
+        let error = target.accept(failed, &cancel).unwrap().unwrap_err();
+        assert!(matches!(
+            find_source::<DecodeError>(&error),
+            Some(DecodeError::DecoderFailed(_))
+        ));
+        assert!(matches!(
+            find_source::<wire_codec::WireCodecError>(&error),
+            Some(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
+        assert!(error.to_string().contains("Frame #3"));
+        let request = Request {
+            target,
+            revision: session.revision,
+            cancel: Arc::new(cancel),
+        };
+        assert!(request.matches(target, &session, None));
+        assert!(!request.matches(
+            Target {
+                anchor: FrameId(4),
+                ..target
+            },
+            &session,
+            None
+        ));
+        session.frames[3].codec = analyzer_core::CodecKind::Unknown("PRIVATE_CODEC".into());
+        let unsupported = target.analyze(&session, &request.cancel);
+        let unsupported = target
+            .accept(unsupported, &request.cancel)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            unsupported,
+            AudioContextError::UnsupportedCodec(_)
+        ));
+        let text = logs.contents();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        for field in [
+            "analyzer.audio_context",
+            "wire.unexpected_eof",
+            "tab_id=19",
+            "selected=3",
+            "skipped=8",
+        ] {
+            assert!(text.contains(field), "{text}");
+        }
+        assert!(!format!("{error} {unsupported} {text}").contains("PRIVATE"));
+    }
 
     #[test]
     fn preview_and_export_prefer_the_selection_and_reject_gap_only_ranges() {

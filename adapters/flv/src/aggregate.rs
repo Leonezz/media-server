@@ -6,27 +6,43 @@ use flv_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::errors::{FlvAdapterError, FlvAdapterResult};
 
 /// Yield the type, rebased timestamp in milliseconds and body of each tag.
-/// A malformed tag terminates the iterator after returning the first error.
+/// A malformed or filtered tag terminates the iterator after the complete prefix.
+/// The output body has no filter header, so a filtered tag cannot be forwarded.
 /// The caller retains its normal per-stream decoder and any packet lineage.
 pub fn aggregate_tags(
     timestamp_ms: u32,
     payload: Bytes,
-) -> impl Iterator<Item = FLVResult<(FLVTagType, u32, Bytes)>> {
+) -> impl Iterator<Item = FlvAdapterResult<(FLVTagType, u32, Bytes)>> {
+    let payload_bytes = payload.len();
     let mut reader = ByteReader::from_bytes(payload);
-    let mut offset = None;
+    let mut time_offset = None;
     let mut failed = false;
     std::iter::from_fn(move || {
         if failed || !reader.has_remaining() {
             return None;
         }
-        let tag = read_tag(&mut reader).map(|(header, body)| {
-            let delta = *offset
-                .get_or_insert_with(|| i64::from(timestamp_ms) - i64::from(header.timestamp));
-            let timestamp = (i64::from(header.timestamp) + delta).clamp(0, i64::from(u32::MAX));
-            (header.tag_type, timestamp as u32, body)
-        });
+        let offset = payload_bytes - reader.remaining();
+        let tag = read_tag(&mut reader)
+            .ctx(FlvAdapterError::DecodeAggregateTag, |error| {
+                frame!("flv.aggregate_tag", offset).with_reason(error.diagnostic())
+            })
+            .and_then(|(header, body)| {
+                if header.filter_enabled {
+                    return Err(FlvAdapterError::FilteredAggregateTag {
+                        tag_type: header.tag_type,
+                        offset,
+                    });
+                }
+                let delta = *time_offset
+                    .get_or_insert_with(|| i64::from(timestamp_ms) - i64::from(header.timestamp));
+                let timestamp = (i64::from(header.timestamp) + delta).clamp(0, i64::from(u32::MAX));
+                Ok((header.tag_type, timestamp as u32, body))
+            });
         failed = tag.is_err();
         Some(tag)
     })
@@ -83,12 +99,40 @@ mod tests {
     }
 
     #[test]
+    fn filtered_sub_tag_stops_before_exposing_its_body_or_any_following_tag() {
+        let mut bytes = aggregate().to_vec();
+        bytes[16] |= 0x20;
+        let mut tags = aggregate_tags(100, bytes.into());
+        assert_eq!(tags.next().unwrap().unwrap().1, 100);
+        let error = tags.next().unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            FlvAdapterError::FilteredAggregateTag {
+                tag_type: FLVTagType::Audio,
+                offset: 16,
+            }
+        ));
+        assert_eq!(
+            error.diagnostic().unwrap().code(),
+            "flv.filtered_aggregate_tag"
+        );
+        assert!(tags.next().is_none());
+    }
+
+    #[test]
     fn truncated_aggregate_preserves_complete_tags_then_stops_on_error() {
         let bytes = aggregate();
         for len in 1..16 {
             let mut tags = aggregate_tags(0, bytes.slice(..16 + len));
             assert!(tags.next().unwrap().is_ok());
-            assert!(tags.next().unwrap().is_err());
+            let error = tags.next().unwrap().unwrap_err();
+            assert!(matches!(
+                yams_diagnostics::find_source::<wire_codec::WireCodecError>(&error),
+                Some(wire_codec::WireCodecError::UnexpectedEof { .. })
+            ));
+            let report = yams_diagnostics::DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "wire.unexpected_eof");
+            assert!(report.to_string().contains("offset=16"));
             assert!(tags.next().is_none());
         }
     }

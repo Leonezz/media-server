@@ -2,7 +2,7 @@
 //! (`NativeHttp1Backend`).
 
 use std::{
-    fmt::Write as _,
+    fmt::{self, Write as _},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -50,7 +50,7 @@ enum ChunkedPhase {
 }
 
 /// Output produced by a single synchronous step of [`Http1ClientCodec`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Http1DecodeOutput {
     NeedMoreData,
     /// `1xx` interim response header block (raw wire bytes included).
@@ -68,6 +68,34 @@ pub enum Http1DecodeOutput {
     BodyChunk(Bytes),
     /// Response body finished cleanly; connection may be reused for Keep-Alive if not EOF-delimited.
     MessageComplete,
+}
+
+impl fmt::Debug for Http1DecodeOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeedMoreData => f.write_str("NeedMoreData"),
+            Self::Informational { head, raw_head } => f
+                .debug_struct("Informational")
+                .field("status", &head.status)
+                .field("head_bytes", &raw_head.len())
+                .finish_non_exhaustive(),
+            Self::ResponseHead {
+                head,
+                raw_head,
+                body_complete,
+            } => f
+                .debug_struct("ResponseHead")
+                .field("status", &head.status)
+                .field("head_bytes", &raw_head.len())
+                .field("body_complete", body_complete)
+                .finish_non_exhaustive(),
+            Self::BodyChunk(body) => f
+                .debug_struct("BodyChunk")
+                .field("bytes", &body.len())
+                .finish(),
+            Self::MessageComplete => f.write_str("MessageComplete"),
+        }
+    }
 }
 
 /// Pure synchronous Sans-I/O HTTP/1.1 client protocol state machine.
@@ -1507,6 +1535,32 @@ mod tests {
             recorded.parts.last(),
             Some(&(HttpBodyKind::Trailers, Bytes::from_static(b"\r\n")))
         );
+    }
+
+    #[test]
+    fn debug_cannot_reveal_interim_or_final_response_bytes() {
+        let mut codec = Http1ClientCodec::new();
+        let req = HttpRequest::new(HttpMethod::Get, "/").with_header("Host", "example.test");
+        let _ = codec.encode_request(&req, &mut BytesMut::new());
+        let mut rx = BytesMut::from(
+            &b"HTTP/1.1 100 Continue\r\nSet-Cookie: PRIVATE_COOKIE\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /PRIVATE_PATH\r\nContent-Length: 12\r\n\r\nPRIVATE_BODY"[..],
+        );
+        for kind in ["Informational", "ResponseHead", "BodyChunk"] {
+            let step = codec.decode_step(&mut rx).unwrap();
+            let debug = format!("{step:?} {step:#?}");
+            assert!(debug.contains(kind));
+            assert!(!debug.contains("PRIVATE_"));
+            match step {
+                Http1DecodeOutput::Informational { head, .. } => {
+                    assert_eq!(head.header("Set-Cookie"), Some("PRIVATE_COOKIE"))
+                }
+                Http1DecodeOutput::ResponseHead { head, .. } => {
+                    assert_eq!(head.header("Location"), Some("/PRIVATE_PATH"))
+                }
+                Http1DecodeOutput::BodyChunk(bytes) => assert_eq!(&bytes[..], b"PRIVATE_BODY"),
+                _ => panic!("unexpected decode step"),
+            }
+        }
     }
 
     #[test]

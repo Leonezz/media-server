@@ -57,6 +57,7 @@ pub fn sanitize_msid_token(raw: &str, fallback: &str) -> String {
 /// RFC 8830 §2 media-level `a=msid:<msid-id> [<msid-appdata>]` attribute.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::WireSchema)]
 #[wire(name = "sdp_msid")]
+#[wire_transient(extra)]
 pub struct Msid {
     pub id: String,
     pub appdata: Option<String>,
@@ -142,21 +143,16 @@ impl SdpAttributeExtension for Msid {
 }
 
 impl wire_codec::TextInspect for Msid {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let s = cursor.remaining_str();
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Err("empty msid attribute".to_owned());
-        }
-        let mut parts = trimmed.split(' ');
-        let id_tok = parts.next().unwrap();
+        let mut parts = cursor.remaining_str().trim().split(' ');
+        let id_tok = super::required_token(cursor, f.id, parts.next(), "msid.id")?;
         let id = cursor.try_map_str(f.id, id_tok, |tok| {
             if !is_valid_msid_token(tok) {
-                return Err(format!("invalid msid-id token: '{}'", tok));
+                return Err(SDPError::InvalidAttributeExtension("msid.id"));
             }
             Ok(tok.to_owned())
         })?;
@@ -164,12 +160,14 @@ impl wire_codec::TextInspect for Msid {
             Some(app) => {
                 let app_str = cursor.try_map_str(f.appdata, app, |tok| {
                     if !is_valid_msid_token(tok) {
-                        return Err(format!("invalid msid-appdata token: '{}'", tok));
+                        return Err(SDPError::InvalidAttributeExtension("msid.appdata"));
                     }
                     Ok(tok.to_owned())
                 })?;
-                if parts.next().is_some() {
-                    return Err(format!("unexpected trailing tokens in msid: '{}'", s));
+                if let Some(extra) = parts.next() {
+                    cursor.try_map_str::<(), _, _>(f.extra, extra, |_| {
+                        Err(SDPError::InvalidAttributeExtension("msid.extra"))
+                    })?;
                 }
                 Some(app_str)
             }
@@ -180,7 +178,7 @@ impl wire_codec::TextInspect for Msid {
 }
 
 impl FromStr for Msid {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
@@ -195,9 +193,7 @@ impl TryFrom<&SDPTrivialAttribute> for Msid {
             return Err(SDPError::UnexpectedAttribute(Self::attr_name()));
         }
         if let Some(v) = &value.value {
-            return v
-                .parse()
-                .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()));
+            return v.parse();
         }
         Err(SDPError::MissingAttributeValue(Self::attr_name()))
     }
@@ -290,30 +286,22 @@ impl SdpAttributeExtension for MsidSemantic {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl FromStr for MsidSemantic {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut parts = s.split_whitespace();
         let semantic = parts
             .next()
-            .ok_or_else(|| "empty msid-semantic value".to_owned())?;
+            .ok_or(SDPError::MissingAttributeValue("msid-semantic.semantic"))?;
         if !is_valid_msid_token(semantic) {
-            return Err(format!("invalid msid-semantic token: '{}'", semantic));
+            return Err(SDPError::InvalidAttributeExtension(
+                "msid-semantic.semantic",
+            ));
         }
         let rest: Vec<&str> = parts.collect();
         let targets = if rest.len() == 1 && rest[0] == "*" {
@@ -322,10 +310,7 @@ impl FromStr for MsidSemantic {
             let mut streams = Vec::with_capacity(rest.len());
             for tok in rest {
                 if tok == "-" || !is_valid_msid_token(tok) {
-                    return Err(format!(
-                        "invalid stream identifier '{}' in msid-semantic",
-                        tok
-                    ));
+                    return Err(SDPError::InvalidAttributeExtension("msid-semantic.stream"));
                 }
                 if !streams.iter().any(|existing| existing == tok) {
                     streams.push(tok.to_owned());

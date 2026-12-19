@@ -625,6 +625,46 @@ async fn exercise_dual_underlay(delay_setup: bool) {
         assert_eq!(drv.underlay_kind(), Some(expected_kind));
         assert_eq!(client_driver.underlay_kind(), Some(expected_kind));
         assert_eq!(H3UniStreamType::WebTransport.to_wire(), 0x54);
+
+        use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt};
+
+        // A peer controls the application close text. Even a transport-specific
+        // TRACE directive must not forward it to a host's diagnostic log.
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_env_filter("trace,quinn_proto::connection=trace")
+            .with_writer(logs.writer())
+            .finish()
+            .with(filter_fn(observability::allow_transport_log));
+        tracing::subscriber::with_default(subscriber, || {
+            use crate::engine::connection_driver::ConnectionClose;
+            let mut drv = drv;
+            drv.close(t, 77, "PRIVATE_CLOSE_REASON");
+            while let Some(tx) = drv.poll_transmit(t, 1, &mut scratch) {
+                resp_buf.clear();
+                if let Some(DatagramEvent::ConnectionEvent(_, event)) = client_ep.handle(
+                    t,
+                    server_addr,
+                    Some(client_addr.ip()),
+                    None,
+                    BytesMut::from(&scratch[..tx.size]),
+                    &mut resp_buf,
+                ) {
+                    client_driver.handle_connection_event(t, event);
+                }
+            }
+            let close = client_driver.drive(t).close_reason.unwrap();
+            assert_eq!(close, ConnectionClose::PeerApplication(77));
+            tracing::trace!(code = close.label(), "peer closed");
+        });
+        let output = logs.contents();
+        assert!(output.contains("moq.peer_application"));
+        assert!(
+            !output.contains("PRIVATE_CLOSE_REASON"),
+            "raw QUIC reason reached tracing"
+        );
     }
 }
 

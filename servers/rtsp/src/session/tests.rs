@@ -561,6 +561,76 @@ async fn bad_announce_is_sampled_and_cannot_commit_a_presentation() {
 }
 
 #[tokio::test]
+async fn setup_reports_one_sampled_cause_without_committing_or_echoing_parameters() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let center = spawn_stream_center();
+    for (extra, expected, reason) in [
+        (
+            ";max-fs=PRIVATE_VALUE",
+            RtspStatus::UnsupportedMediaType,
+            "wire.invalid_integer",
+        ),
+        (
+            "\r\na=rtpmap:96 PRIVATE_CODEC/90000",
+            RtspStatus::BadRequest,
+            "sdp.payload_conflict",
+        ),
+    ] {
+        let mut client = spawn_rtsp_session(center.clone());
+        let sdp = TEST_SDP.replace("aM48gA==", &format!("aM48gA=={extra}"));
+        let announce = control(RtspMethod::Announce, "source")
+            .body(rtsp_formats::header::ContentType::Sdp, sdp)
+            .build()
+            .unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut client, announce).await.status(),
+            RtspStatus::OK
+        );
+        let start = logs.contents().len();
+        for _ in 0..7 {
+            let setup = control(RtspMethod::Setup, "source/streamid=0")
+                .header(RtspHeader::Transport, RECORD_TRANSPORT)
+                .unwrap()
+                .build()
+                .unwrap();
+            let response = send_and_recv_response(&mut client, setup).await;
+            assert_eq!(response.status(), expected);
+            assert!(response.body().is_none());
+            assert!(response.headers().get_unique(RtspHeader::Session).is_none());
+        }
+        assert!(matches!(
+            center.describe(&test_id()).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+        let output = logs.contents();
+        let events = &output[start..];
+        assert_eq!(events.matches("rtsp.control").count(), 3, "{events}");
+        for fact in ["rtsp.setup_track", "media_index=0", "count=4", reason] {
+            assert!(events.contains(fact), "{events}");
+        }
+        if expected == RtspStatus::UnsupportedMediaType {
+            for fact in [
+                "field=max_fs",
+                "rtp.validate_payload",
+                "pt=96",
+                "status=415",
+            ] {
+                assert!(events.contains(fact), "{events}");
+            }
+        }
+        assert!(!output.contains("PRIVATE_"));
+        assert!(!output.contains("Z0IAKeNQ"));
+    }
+}
+
+#[tokio::test]
 async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     let center = spawn_stream_center();
     let mut client = spawn_rtsp_session(center.clone());
@@ -769,6 +839,25 @@ fn play(sid: &str) -> RtspRequest {
         .unwrap()
 }
 
+async fn start_player<IO: AsyncRead + AsyncWrite + Unpin + Send>(
+    session: &mut RtspSession<IO>,
+    transport: &str,
+) {
+    let setup = control(RtspMethod::Setup, "source/control=video")
+        .header(RtspHeader::Transport, transport)
+        .unwrap()
+        .build()
+        .unwrap();
+    session
+        .respond(control(RtspMethod::Describe, "source").build().unwrap())
+        .await
+        .unwrap();
+    session.respond(setup).await.unwrap();
+    let request = play(session.engine.session_id().unwrap());
+    session.respond(request).await.unwrap();
+    assert!(session.engine.is_playing());
+}
+
 #[tokio::test]
 async fn udp_play_flushes_the_control_response_before_returning_to_media_polling() {
     let center = spawn_stream_center();
@@ -782,22 +871,7 @@ async fn udp_play_flushes_the_control_response_before_returning_to_media_polling
         AdmissionService::local_development(),
     );
     let mut peer = Framed::new(peer, RtspMessageFramed::default());
-    let setup = control(RtspMethod::Setup, "source/control=video")
-        .header(
-            RtspHeader::Transport,
-            "RTP/AVP;unicast;client_port=52000-52001",
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-    session
-        .respond(control(RtspMethod::Describe, "source").build().unwrap())
-        .await
-        .unwrap();
-    session.respond(setup).await.unwrap();
-    let request = play(session.engine.session_id().unwrap());
-    session.respond(request).await.unwrap();
-    assert!(session.engine.is_playing());
+    start_player(&mut session, "RTP/AVP;unicast;client_port=52000-52001").await;
     assert!(!session.engine.has_pending_outbound());
     for _ in 0..3 {
         let Some(Ok(RtspMessage::Response(res))) =
@@ -918,6 +992,29 @@ async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
             .status(),
         RtspStatus::OK
     );
+}
+
+#[test]
+fn request_rejections_preserve_the_source_and_hide_credential_data() {
+    use server_utils::{auth::AuthError, params::ParamError};
+    use yams_diagnostics::find_source;
+
+    for (error, code) in [
+        (AuthError::unauthorized("PRIVATE"), "auth.unauthorized"),
+        (AuthError::forbidden("PRIVATE"), "auth.forbidden"),
+        (AuthError::unavailable(), "auth.unavailable"),
+    ] {
+        let wrapped = RtspServerError::from(error.clone());
+        assert_eq!(find_source::<AuthError>(&wrapped), Some(&error));
+        assert_eq!(wrapped.reason().code(), code);
+        assert!(!format!("{wrapped:?} {wrapped}").contains("PRIVATE"));
+    }
+    let error = RtspServerError::from(ParamError::Duplicate("layer"));
+    assert_eq!(
+        find_source::<ParamError>(&error),
+        Some(&ParamError::Duplicate("layer"))
+    );
+    assert_eq!(error.reason().code(), "request.duplicate_parameter");
 }
 
 #[tokio::test]
@@ -1141,6 +1238,125 @@ async fn idle_recording_releases_publication_after_last_valid_keepalive() {
         center.describe(&test_id()).await,
         Err(StreamCenterError::StreamNotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn shutdown_during_teardown_waits_for_the_submitted_role_release() {
+    use tokio_util::sync::CancellationToken;
+
+    let center = spawn_stream_center();
+    let source = video_source(&center).await;
+    let (server, client) = tokio::io::duplex(64 * 1024);
+    let mut session = RtspSession::new(
+        center.clone(),
+        server,
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    );
+    start_player(&mut session, PLAY_TRANSPORT).await;
+    let ActiveRtspRole::Playing(subscription) = &session.role else {
+        panic!("PLAY must own a subscription");
+    };
+    let lifetime = subscription.lifetime();
+    let teardown = control(RtspMethod::TearDown, "source")
+        .header(RtspHeader::Session, session.engine.session_id().unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut client = Framed::new(client, RtspMessageFramed::default());
+    client.send(RtspMessage::Request(teardown)).await.unwrap();
+
+    let stop = CancellationToken::new();
+    let mut serving = Box::pin(crate::server::serve_session(session, stop.clone()));
+    tokio::task::yield_now().await;
+    assert!(lifetime.is_active());
+    assert!(futures::poll!(&mut serving).is_pending());
+    assert!(
+        !lifetime.is_active(),
+        "TEARDOWN must have submitted the release"
+    );
+    stop.cancel();
+    assert!(
+        futures::poll!(&mut serving).is_pending(),
+        "shutdown lost the in-flight release"
+    );
+    tokio::time::timeout(Duration::from_secs(1), serving)
+        .await
+        .unwrap();
+    assert!(matches!(
+        futures::poll!(Box::pin(lifetime.released())),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert!(
+        center
+            .describe(&test_id())
+            .await
+            .unwrap()
+            .subscribers
+            .is_empty()
+    );
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_role_cleanup_keeps_the_session_failure_and_waits_for_release() {
+    use tokio_util::sync::CancellationToken;
+
+    let center = spawn_stream_center();
+    let source = video_source(&center).await;
+    let (server, mut client) = tokio::io::duplex(64 * 1024);
+    let mut session = RtspSession::new(
+        center.clone(),
+        server,
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    );
+    start_player(&mut session, PLAY_TRANSPORT).await;
+    let ActiveRtspRole::Playing(subscription) = &session.role else {
+        panic!("PLAY must own a subscription");
+    };
+    let lifetime = subscription.lifetime();
+    client
+        .write_all(b"OPTIONS * RTSP/1.0\r\nAuthorization: PRIVATE\r\n")
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let stop = CancellationToken::new();
+    let mut serving = Box::pin(crate::server::serve_session(session, stop.clone()));
+    tokio::task::yield_now().await;
+    assert!(lifetime.is_active());
+
+    // On the current-thread runtime the center cannot acknowledge the close
+    // until this test yields. Poll both sides of cancellation in that gap.
+    assert!(futures::poll!(&mut serving).is_pending());
+    assert!(!lifetime.is_active());
+    assert!(logs.contents().contains("rtsp.truncated"));
+    stop.cancel();
+    assert!(futures::poll!(&mut serving).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), serving)
+        .await
+        .unwrap();
+    assert!(
+        center
+            .describe(&test_id())
+            .await
+            .unwrap()
+            .subscribers
+            .is_empty()
+    );
+    let output = logs.contents();
+    assert_eq!(output.matches("rtsp.session").count(), 1, "{output}");
+    assert!(!output.contains("PRIVATE"));
+    source.close().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

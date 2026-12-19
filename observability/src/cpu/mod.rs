@@ -27,7 +27,37 @@ mod tests {
         assert_eq!(caps.cpu_profiling, cfg!(feature = "cpu-profiling"));
     }
 
-    #[cfg(feature = "cpu-stats")]
+    #[cfg(feature = "cpu-profiling")]
+    #[test]
+    fn noop_hub_does_not_start_a_process_profiler() {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::ObservabilityHub::noop().capture_cpu_profile(1, 99));
+        assert!(matches!(
+            result,
+            Err(crate::ObservabilityError::ProfilingDisabled)
+        ));
+    }
+
+    #[test]
+    fn inactive_sampling_is_absent() {
+        assert!(
+            crate::ObservabilityHub::noop()
+                .sample_cpu()
+                .unwrap()
+                .is_none()
+        );
+        #[cfg(not(feature = "cpu-stats"))]
+        assert!(
+            crate::ObservabilityHub::with_defaults()
+                .sample_cpu()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(all(feature = "cpu-stats", unix))]
     #[test]
     fn cpu_sampler_returns_valid_snapshot() {
         let sampler = CpuSampler::new();

@@ -20,12 +20,12 @@ pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
 pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
 pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
 pub use byte_writer::ByteWriter;
-pub use errors::{WireCodecError, WireCodecResult};
+pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::{
     BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos, BitReadCursor,
-    BitSpan, ByteCursor, ComputedSpec, DisplayHint, FieldDescriptor, FieldRole, FieldSpec,
-    InspectBitReader, InspectByteReader, InspectLabel, InspectReport, InspectTextReader, NodeId,
-    NodeStatus, PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema,
+    BitSpan, ByteCursor, ComputedSpec, DelimitedFields, DisplayHint, FieldDescriptor, FieldRole,
+    FieldSpec, InspectBitReader, InspectByteReader, InspectLabel, InspectReport, InspectTextReader,
+    NodeId, NodeStatus, PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema,
     SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, TextCursor,
     TextInspect, TextInspectWith, WireInspect, WireInspectWith, inspect_rbsp, subslice_byte_range,
 };
@@ -253,6 +253,33 @@ mod tests {
         }
         assert!(rx.is_empty());
         assert_eq!(decoded, vec![p1, p2]);
+    }
+
+    #[test]
+    fn failed_bit_record_restores_all_starting_alignments() {
+        struct Record(u32);
+        impl BitEncode for Record {
+            type Error = WireCodecError;
+            fn encode_bits<W: BitWrite + ?Sized>(&self, w: &mut W) -> WireCodecResult<()> {
+                w.write_bits(8, 0xa5)?;
+                w.write_bits(self.0, 1)
+            }
+        }
+
+        for bits in 0..8 {
+            let mut writer = MsbBitWriter::new();
+            writer.write_bits(8, 0xab).unwrap();
+            writer.write_bits(bits, (1 << bits) - 1).unwrap();
+            assert!(matches!(
+                writer.encode_record(&Record(65)),
+                Err(WireCodecError::InvalidBitCount { count: 65, .. })
+            ));
+            assert_eq!(writer.bits_written(), 8 + bits as usize);
+            writer.write_bits(8 - bits, 0).unwrap();
+            writer.encode_record(&Record(1)).unwrap();
+            let prefix = (0xff00u16 >> bits) as u8;
+            assert_eq!(writer.into_vec(), [0xab, prefix, 0xa5, 0x80]);
+        }
     }
 
     #[test]

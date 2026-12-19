@@ -7,6 +7,178 @@ use crate::{
     },
 };
 
+#[tokio::test(start_paused = true)]
+async fn scheduled_controls_stay_with_the_session_on_error_backpressure_and_drop() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let start = tokio::time::Instant::now();
+    let delay = Duration::from_millis;
+    let failure = async {
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(start.elapsed(), delay(10));
+        assert_eq!(rx.recv().await, Some(2));
+        assert_eq!(start.elapsed(), delay(20));
+        Err::<(), _>(ClientError::Timeout("protocol"))
+    };
+    let controls = vec![(delay(60_000), 3), (delay(20), 2), (delay(10), 1)];
+    let result = with_controls(failure, tx, controls).await;
+    assert!(matches!(result, Err(ClientError::Timeout("protocol"))));
+    assert!(rx.is_closed());
+    assert_eq!(rx.recv().await, None);
+    assert_eq!(start.elapsed(), delay(20));
+
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(1).unwrap();
+    let run = with_controls(std::future::pending::<()>(), tx, vec![(Duration::ZERO, 2)]);
+    assert!(tokio::time::timeout(delay(10), run).await.is_err());
+    assert!(rx.is_closed());
+    assert_eq!(rx.recv().await, Some(1));
+    assert_eq!(rx.recv().await, None);
+
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let finish = async {
+        tokio::time::sleep(delay(100)).await;
+        42
+    };
+    assert_eq!(with_controls(finish, tx, vec![(delay(10), 1)]).await, 42);
+}
+
+fn capture_gap(tap: &mut ClientTap) {
+    use client_utils::tap::{TapEvent, TapQosEvent, WireTap};
+
+    tap.on_event(
+        std::time::Instant::now(),
+        TapEvent::Qos(TapQosEvent::SequenceGap {
+            track_key: 8,
+            expected_seq: 1,
+            actual_seq: 2,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn capture_write_failure_stops_a_live_source_and_keeps_the_original_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("PRIVATE.jsonl");
+    std::fs::write(&path, b"old").unwrap();
+    let mut tap = ClientTap::read_only(&path, 1);
+    let supervisor = tap.clone();
+    let cancel = CancellationToken::new();
+    let stop = cancel.child_token();
+    let worker_stop = stop.clone();
+    let (tx, rx) = mpsc::channel(1);
+    let source = MediaSourceHandle {
+        stop,
+        rx,
+        keyframe_tx: None,
+        task: tokio::spawn(async move {
+            capture_gap(&mut tap);
+            capture_gap(&mut tap);
+            worker_stop.cancelled().await;
+            capture_gap(&mut tap);
+            drop(tx);
+            Ok(SourceReport::default())
+        }),
+    };
+    let task = source.task.abort_handle();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_with_tap(
+            source,
+            vec![spawn_stats_sink("stats")],
+            None,
+            None,
+            cancel,
+            supervisor,
+        ),
+    )
+    .await
+    .expect("write failure must wake an idle pipeline");
+    let error = result.unwrap_err();
+    assert!(matches!(error, ClientError::TapWrite(_)));
+    let io = yams_diagnostics::find_source::<std::io::Error>(&error).unwrap();
+    assert!(io.raw_os_error().is_some(), "{io}");
+    let message = error.public_message();
+    assert!(
+        message.contains("tap.write") && message.contains("records_completed=0"),
+        "{message}"
+    );
+    assert!(!message.contains("PRIVATE"));
+    assert!(task.is_finished());
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn capture_flush_failure_is_reported_once_and_never_masks_the_source_error() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("PRIVATE.jsonl");
+    std::fs::write(&path, b"old").unwrap();
+    for fail_source in [false, true] {
+        let mut tap = ClientTap::read_only(&path, 4096);
+        capture_gap(&mut tap);
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let source = MediaSourceHandle {
+            stop: cancel.child_token(),
+            rx,
+            keyframe_tx: None,
+            task: tokio::spawn(async move {
+                if fail_source {
+                    Err(ClientError::Timeout("input"))
+                } else {
+                    Ok(SourceReport::default())
+                }
+            }),
+        };
+        let error = run_with_tap(
+            source,
+            vec![spawn_stats_sink("stats")],
+            None,
+            None,
+            cancel,
+            tap,
+        )
+        .await
+        .unwrap_err();
+        let message = if fail_source {
+            assert!(matches!(error, ClientError::Timeout("input")));
+            let message = logs.contents();
+            assert_eq!(
+                message.matches("client.tap_cleanup").count(),
+                1,
+                "{message}"
+            );
+            message
+        } else {
+            assert!(matches!(error, ClientError::TapFinish(_)));
+            assert!(
+                yams_diagnostics::find_source::<std::io::Error>(&error)
+                    .unwrap()
+                    .raw_os_error()
+                    .is_some()
+            );
+            assert!(logs.contents().is_empty());
+            error.public_message()
+        };
+        for field in ["tap.finish", "records=1", "recording.flush"] {
+            assert!(message.contains(field), "{message}");
+        }
+        assert!(!message.contains("PRIVATE"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn join_failure_keeps_the_typed_cause_but_not_the_panic_text() {
     let task = tokio::spawn(async {
@@ -29,6 +201,67 @@ async fn close_sink(
     let (tx, done) = sink.split(cancel);
     drop(tx);
     done.await
+}
+
+#[test]
+fn queued_recordings_and_capture_require_a_live_commit_owner() {
+    use std::{fs, io::Write};
+
+    use tokio::sync::oneshot;
+
+    use super::sinks::recording::StagedRecording;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("out.mp4");
+        let capture = dir.path().join("events.jsonl");
+        fs::write(&media, b"old media").unwrap();
+        fs::write(&capture, b"old capture").unwrap();
+        let caller = CancellationToken::new();
+
+        for abandon in [true, false] {
+            let mut staged = StagedRecording::open(media.clone()).unwrap();
+            staged.writer.write_all(b"new media").unwrap();
+            let recording =
+                SinkCompletion::Prepared(staged.finish().unwrap(), SinkReport::default());
+            let mut tap = ClientTap::stage(Some(&capture)).unwrap();
+            capture_gap(&mut tap);
+
+            // Occupy the only blocking thread so the commit is definitely
+            // queued when we drop the future or choose to keep waiting.
+            let (entered, ready) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+            });
+            ready.await.unwrap();
+            let mut pending = Box::pin(finish_sinks(vec![recording], true, caller.clone(), tap));
+            assert!(futures::poll!(&mut pending).is_pending());
+            if abandon {
+                drop(pending);
+                release.send(()).unwrap();
+                // This barrier runs behind the detached commit on the same thread.
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                assert_eq!(fs::read(&media).unwrap(), b"old media");
+                assert_eq!(fs::read(&capture).unwrap(), b"old capture");
+            } else {
+                release.send(()).unwrap();
+                assert_eq!(pending.await.unwrap().len(), 1);
+                assert_eq!(fs::read(&media).unwrap(), b"new media");
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
+                assert!(record["event"].as_str().unwrap().contains("SequenceGap"));
+            }
+            blocker.await.unwrap();
+            assert!(!caller.is_cancelled());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    });
 }
 
 #[tokio::test]

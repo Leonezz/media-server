@@ -4,7 +4,7 @@ use wire_codec::InspectLabel;
 
 use crate::errors::SDPError;
 
-#[derive(Debug, Default, Clone, Copy, InspectLabel)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum MediaDirection {
     #[default]
     SendRecv,
@@ -14,7 +14,7 @@ pub enum MediaDirection {
 }
 
 impl MediaDirection {
-    pub fn to_str(&self) -> &str {
+    pub fn to_str(&self) -> &'static str {
         match self {
             Self::SendRecv => "sendrecv",
             Self::RecvOnly => "recvonly",

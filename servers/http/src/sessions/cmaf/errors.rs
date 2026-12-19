@@ -30,7 +30,7 @@ pub enum CmafIngestSessionError {
     Io(#[from] io::Error),
     #[error("stream center error: {0}")]
     StreamCenterError(#[from] StreamCenterError),
-    #[context(from = Mp4AdapterError)]
+    #[context(from = Mp4AdapterError, diagnostic)]
     #[error("invalid CMAF media input")]
     Mp4AdapterError,
 }

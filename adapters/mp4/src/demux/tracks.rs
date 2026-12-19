@@ -5,6 +5,7 @@ use bytes::Bytes;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo},
+    errors::CodecCommonError,
     video::{InbandParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use media_core::{
@@ -148,13 +149,26 @@ impl SelectedTrack {
                 let pts_ns = u64::try_from(sample.pts_ns.max(0)).map_err(|_| {
                     Mp4AdapterError::InvalidSampleTable("sample PTS exceeds u64 nanoseconds".into())
                 })?;
+                let sample_context = |error: &CodecCommonError| {
+                    frame!(
+                        "mp4.decode_sample",
+                        track_id = self.frag.track_id,
+                        description_index = sample.sample_description_index,
+                        codec = codec.get_codec_name(),
+                        file_offset = sample.file_offset,
+                        bytes = sample.size,
+                        dts_ns
+                    )
+                    .with_reason(error.diagnostic())
+                };
                 let unit = codec_common::video::reader::parse_nal_units_zero_copy(
                     raw,
                     *codec,
                     NaluPackaging::LengthPrefixed {
                         len_bytes: nalu_len_size.unwrap_or(4),
                     },
-                )?;
+                )
+                .ctx(Mp4AdapterError::DecodeVideoSample, sample_context)?;
                 if changed {
                     self.inband_config = None;
                     self.parameters = None;
@@ -164,7 +178,9 @@ impl SelectedTrack {
                         self.parameters = InbandParameterSets::from_config(config);
                     }
                     if let Some(sets) = &mut self.parameters
-                        && let Some(updated) = sets.observe(config, &unit)?
+                        && let Some(updated) = sets
+                            .observe(config, &unit)
+                            .ctx(Mp4AdapterError::DecodeVideoSample, sample_context)?
                         && !self
                             .inband_config
                             .as_deref()

@@ -6,23 +6,26 @@ use std::{fmt, str::FromStr};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use codec_common::video::HevcVideoConfig;
 use codec_hevc::{
-    hvcc::HevcDecoderConfigurationRecord,
-    nalu::{HevcNalUnit, HevcNaluType},
+    nalu::HevcNaluType,
     params::{HevcPps, HevcSps, HevcVps},
     ptl::{HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcTier},
 };
-use sdp_formats::attributes::extension::SdpExtensionInspector;
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    InspectTextReader, StructSchema, TextCursor, TextInspect, WireDecode, WireInspect, WireSchema,
+    DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireInspect, WireSchema,
 };
 
-use crate::errors::RtpError;
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
+
+use crate::{codec::fmtp, errors::RtpError};
 
 /// Normative RFC 7798 §7.1 HEVC SDP `a=fmtp` parameter set.
-#[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hevc_fmtp")]
-#[wire_transient(unknown_param)]
+#[wire_transient(vps_separator)]
+#[wire_transient(sps_separator)]
+#[wire_transient(pps_separator)]
+#[wire_transient(list_padding)]
 pub struct RtpHevcFmtp {
     #[wire(rename = "profile-space")]
     pub profile_space: Option<HevcProfileSpace>,
@@ -40,6 +43,20 @@ pub struct RtpHevcFmtp {
     pub sprop_pps: Vec<Bytes>,
 }
 
+impl fmt::Debug for RtpHevcFmtp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtpHevcFmtp")
+            .field("profile_space", &self.profile_space)
+            .field("profile_id", &self.profile_id)
+            .field("tier_flag", &self.tier_flag)
+            .field("level_id", &self.level_id)
+            .field("vps_count", &self.sprop_vps.len())
+            .field("sps_count", &self.sprop_sps.len())
+            .field("pps_count", &self.sprop_pps.len())
+            .finish()
+    }
+}
+
 impl RtpHevcFmtp {
     pub const fn new() -> Self {
         Self {
@@ -55,43 +72,29 @@ impl RtpHevcFmtp {
 
     /// Synthesize an [`HevcVideoConfig`] (with parsed `VPS`/`SPS`/`PPS` and `hvcC`) when `sprop-sps` is present.
     pub fn to_video_config(&self) -> Result<Option<HevcVideoConfig>, RtpError> {
-        let Some(first_sps_raw) = self.sprop_sps.first() else {
-            return Ok(None);
-        };
-        let sps_nalu = HevcNalUnit::decode_exact(first_sps_raw.clone())
-            .map_err(|e| RtpError::HevcFmtpError(format!("invalid sprop-sps nalu: {e}")))?;
-        let sps = HevcSps::try_from(&sps_nalu)
-            .map_err(|e| RtpError::HevcFmtpError(format!("invalid sprop-sps rbsp: {e}")))?;
-
-        let vps = self
-            .sprop_vps
-            .first()
-            .and_then(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
-            .and_then(|n| HevcVps::try_from(n).ok());
-        let pps = self
-            .sprop_pps
-            .first()
-            .and_then(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
-            .and_then(|n| HevcPps::try_from(n).ok());
-
-        let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
-            self.sprop_vps.clone(),
-            self.sprop_sps.clone(),
-            self.sprop_pps.clone(),
-            &sps,
-        );
-        Ok(Some(HevcVideoConfig {
-            vps,
-            sps: Some(sps),
-            pps,
-            hvcc: Some(hvcc),
-        }))
+        HevcVideoConfig::from_parameter_sets(&self.sprop_vps, &self.sprop_sps, &self.sprop_pps).ctx(
+            RtpError::HevcFmtpError,
+            |e| {
+                frame!(
+                    "rtp.hevc_config",
+                    vps_count = self.sprop_vps.len(),
+                    sps_count = self.sprop_sps.len(),
+                    pps_count = self.sprop_pps.len()
+                )
+                .with_reason(e.diagnostic())
+            },
+        )
     }
 }
 
-impl From<&HevcVideoConfig> for RtpHevcFmtp {
-    fn from(cfg: &HevcVideoConfig) -> Self {
-        if let Some(hvcc) = cfg.to_or_get_hvcc() {
+impl TryFrom<&HevcVideoConfig> for RtpHevcFmtp {
+    type Error = RtpError;
+
+    fn try_from(cfg: &HevcVideoConfig) -> Result<Self, Self::Error> {
+        let record = cfg.to_or_get_hvcc().ctx(RtpError::HevcFmtpError, |e| {
+            frame!("rtp.hevc_sprop", has_record = cfg.hvcc.is_some()).with_reason(e.diagnostic())
+        })?;
+        Ok(if let Some(hvcc) = record {
             let ptl = &hvcc.profile_tier_level;
             let collect_type = |t: HevcNaluType| -> Vec<Bytes> {
                 hvcc.arrays
@@ -112,47 +115,73 @@ impl From<&HevcVideoConfig> for RtpHevcFmtp {
             }
         } else {
             Self::new()
-        }
+        })
     }
 }
 
-impl From<HevcVideoConfig> for RtpHevcFmtp {
-    #[inline]
-    fn from(cfg: HevcVideoConfig) -> Self {
-        Self::from(&cfg)
-    }
-}
-
-fn decode_b64_nalus_traced<'a, C: TextCursor<'a>>(
+fn parameter_list<
+    'a,
+    C: TextCursor<'a>,
+    T: WireInspect<Error = codec_hevc::errors::HevcCodecError>,
+>(
     c: &mut C,
-    val: &'a str,
-    field_spec: wire_codec::FieldSpec,
-    field_name: &'static str,
-    is_sps: bool,
+    value: &'a str,
+    field: wire_codec::FieldSpec,
+    separator: wire_codec::FieldSpec,
+    attachment: &'static str,
 ) -> Result<Vec<Bytes>, RtpError> {
+    let mut entries = DelimitedFields::new(value, ',', separator);
     let mut out = Vec::new();
-    let mut idx = 0u32;
-    for raw_part in val.split(',') {
-        let part = raw_part.trim();
-        if part.is_empty() {
-            continue;
+    let root = c.root_str();
+    while let Some(entry) = entries.next(c) {
+        let index = out.len();
+        let body = entry.trim_start();
+        if entry.len() != body.len() {
+            c.record_str(
+                RtpHevcFmtp::F.list_padding,
+                &entry[..entry.len() - body.len()],
+            );
         }
-        let raw = c.try_map_str_indexed(field_spec, idx, part, |b64_str| {
-            BASE64.decode(b64_str).map(Bytes::from).map_err(|e| {
-                RtpError::HevcFmtpError(format!("invalid base64 in {field_name}: {e}"))
-            })
-        })?;
-        if C::TRACING {
-            if is_sps {
-                let sps_rep = HevcSps::inspect_bytes(raw.clone());
-                c.attach_decoded_to_last("base64_hevc_sps", raw.clone(), sps_rep.tree);
-            } else {
-                let nalu_rep = HevcNalUnit::inspect_bytes(raw.clone());
-                c.attach_decoded_to_last("base64_hevc_nalu", raw.clone(), nalu_rep.tree);
+        let token = body.trim_end();
+        let raw = c.try_map_str_indexed(field, index as u32, token, |s| {
+            let context = || {
+                let mut frame = frame!(
+                    "rtp.hevc_parameter",
+                    field = field.descriptor().name,
+                    index,
+                    encoded_bytes = s.len()
+                );
+                if let Some(range) = wire_codec::subslice_byte_range(root.as_bytes(), s.as_bytes())
+                {
+                    frame = frame.field("byte_offset", range.start);
+                }
+                frame
+            };
+            super::check_nalu_count(index + 1).ctx(RtpError::HevcFmtpError, |e| {
+                context().with_reason(e.diagnostic())
+            })?;
+            if s.is_empty() {
+                return Err(TextFieldError::invalid(field, root, s))
+                    .ctx(RtpError::HevcFmtpError, |e| {
+                        context().with_reason(e.diagnostic())
+                    });
             }
+            BASE64
+                .decode(s)
+                .map(Bytes::from)
+                .ctx(RtpError::HevcFmtpError, |_| {
+                    context().with_reason(reason!("rtp.invalid_base64"))
+                })
+        })?;
+        // The SDP envelope owns the base64 syntax. The decoded RBSP remains
+        // available for inspection even when decoder setup would reject it.
+        if C::TRACING {
+            c.attach_decoded_to_last(attachment, raw.clone(), T::inspect_bytes(raw.clone()).tree);
         }
         out.push(raw);
-        idx += 1;
+        if token.len() != body.len() {
+            c.record_str(RtpHevcFmtp::F.list_padding, &body[token.len()..]);
+        }
     }
     Ok(out)
 }
@@ -171,99 +200,50 @@ impl TextInspect for RtpHevcFmtp {
 
     fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let s = c.remaining_str();
         let mut out = Self::new();
-        for raw_pair in s.split(';') {
-            let pair = raw_pair.trim();
-            if pair.is_empty() {
-                continue;
+        fmtp::decode(c, RtpError::HevcFmtpError, |c, p| {
+            if p.is("profile-space") {
+                out.profile_space =
+                    Some(p.number(c, f.profile_space, HevcProfileSpace::try_from_u8)?);
+            } else if p.is("profile-id") {
+                out.profile_id = Some(p.number(c, f.profile_id, HevcProfileIdc::try_from_u8)?);
+            } else if p.is("tier-flag") {
+                out.tier_flag = Some(p.flag(c, f.tier_flag, |b| {
+                    Ok::<_, RtpError>(HevcTier::from_bool(b))
+                })?);
+            } else if p.is("level-id") {
+                out.level_id =
+                    Some(p.number(c, f.level_id, |n| Ok::<_, RtpError>(HevcLevel::new(n)))?);
+            } else if p.is("sprop-vps") {
+                out.sprop_vps = parameter_list::<_, HevcVps>(
+                    c,
+                    p.value(),
+                    f.sprop_vps,
+                    f.vps_separator,
+                    "base64_hevc_vps",
+                )?;
+            } else if p.is("sprop-sps") {
+                out.sprop_sps = parameter_list::<_, HevcSps>(
+                    c,
+                    p.value(),
+                    f.sprop_sps,
+                    f.sps_separator,
+                    "base64_hevc_sps",
+                )?;
+            } else if p.is("sprop-pps") {
+                out.sprop_pps = parameter_list::<_, HevcPps>(
+                    c,
+                    p.value(),
+                    f.sprop_pps,
+                    f.pps_separator,
+                    "base64_hevc_pps",
+                )?;
+            } else {
+                p.unknown(c);
             }
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            match key.as_str() {
-                "profile-space" => {
-                    let space = c.try_map_uint_str(f.profile_space, val, |tok| {
-                        let ps: u8 = tok.parse().map_err(|_| {
-                            RtpError::HevcFmtpError(format!("invalid profile-space: {tok}"))
-                        })?;
-                        let sp = HevcProfileSpace::try_from_u8(ps)
-                            .map_err(|e| RtpError::HevcFmtpError(e.to_string()))?;
-                        Ok::<_, RtpError>((u64::from(ps), sp))
-                    })?;
-                    out.profile_space = Some(space);
-                }
-                "profile-id" => {
-                    let prof = c.try_map_uint_str(f.profile_id, val, |tok| {
-                        let pid: u8 = tok.parse().map_err(|_| {
-                            RtpError::HevcFmtpError(format!("invalid profile-id: {tok}"))
-                        })?;
-                        let pr = HevcProfileIdc::try_from_u8(pid)
-                            .map_err(|e| RtpError::HevcFmtpError(e.to_string()))?;
-                        Ok::<_, RtpError>((u64::from(pid), pr))
-                    })?;
-                    out.profile_id = Some(prof);
-                }
-                "tier-flag" => {
-                    let tier = c.try_map_uint_str(f.tier_flag, val, |tok| match tok {
-                        "0" => Ok::<_, RtpError>((0, HevcTier::Main)),
-                        "1" => Ok::<_, RtpError>((1, HevcTier::High)),
-                        _ => Err(RtpError::HevcFmtpError(format!(
-                            "invalid tier-flag: {tok} (expected 0 or 1)"
-                        ))),
-                    })?;
-                    out.tier_flag = Some(tier);
-                }
-                "level-id" => {
-                    let lvl = c.try_map_uint_str(f.level_id, val, |tok| {
-                        let lid: u8 = tok.parse().map_err(|_| {
-                            RtpError::HevcFmtpError(format!("invalid level-id: {tok}"))
-                        })?;
-                        Ok::<_, RtpError>((u64::from(lid), HevcLevel::new(lid)))
-                    })?;
-                    out.level_id = Some(lvl);
-                }
-                "sprop-vps" => {
-                    out.sprop_vps =
-                        decode_b64_nalus_traced(c, val, f.sprop_vps, "sprop-vps", false)?;
-                }
-                "sprop-sps" => {
-                    out.sprop_sps =
-                        decode_b64_nalus_traced(c, val, f.sprop_sps, "sprop-sps", true)?;
-                }
-                "sprop-pps" => {
-                    out.sprop_pps =
-                        decode_b64_nalus_traced(c, val, f.sprop_pps, "sprop-pps", false)?;
-                }
-                _ => {
-                    let _ = c.record_str(f.unknown_param, pair);
-                }
-            }
-        }
+            Ok(())
+        })?;
         Ok(out)
-    }
-}
-
-/// Pluggable [`SdpExtensionInspector`] expanding `a=fmtp:<pt> ...` lines for `H265` / `HEVC` tracks
-/// and attaching Base64-decoded [`HevcSps`] / [`HevcNalUnit`] bit-level syntax trees.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HevcFmtpSdpInspector;
-
-impl SdpExtensionInspector for HevcFmtpSdpInspector {
-    fn inspect_fmtp_params<'a>(
-        &self,
-        _fmt: u8,
-        encoding_name: Option<&str>,
-        params: &'a str,
-        c: &mut InspectTextReader<'a>,
-    ) {
-        if encoding_name
-            .is_some_and(|enc| enc.eq_ignore_ascii_case("H265") || enc.eq_ignore_ascii_case("HEVC"))
-        {
-            let _ = c.scope_str(RtpHevcFmtp::SCHEMA.root, params, RtpHevcFmtp::decode_text);
-        }
     }
 }
 

@@ -13,12 +13,13 @@ use webrtc_signaling::WebRtcSignalingError;
 use crate::sessions::{
     cmaf::errors::CmafIngestSessionError, cmaf_packager::errors::CmafPackagerError,
     httpflv::errors::HttpFlvSessionError, httpfmp4::errors::HttpFmp4SessionError,
+    lookahead::LookaheadLimit,
 };
 
 #[with_context]
 #[derive(Error)]
 pub enum HttpServerError {
-    #[context(from = std::io::Error)]
+    #[context(from = std::io::Error, diagnostic)]
     #[error("HTTP listener failed")]
     Serve,
     #[error("HTTP-FLV session failed")]
@@ -27,17 +28,28 @@ pub enum HttpServerError {
     Fmp4(#[from] HttpFmp4SessionError),
     #[error("CMAF ingest failed")]
     Ingest(#[from] CmafIngestSessionError),
+    #[context(from = tokio::sync::watch::error::RecvError)]
+    #[error("HTTP discovery closed before publication")]
+    DiscoveryClosed,
+    #[context]
+    #[error("DASH manifest encoding failed")]
+    DashManifest,
     #[error("CMAF packaging failed")]
     Packager(#[from] CmafPackagerError),
     #[context]
     #[error("WebRTC signaling request body failed")]
     SignalingBody,
+    #[context]
+    #[error("invalid WebRTC signaling response header")]
+    SignalingHeader,
     #[error("WebRTC signaling failed")]
     Signaling(#[from] WebRtcSignalingError),
     #[error("HTTP request failed ({0})")]
     Request(StatusCode),
-    #[error("authentication required")]
-    Unauthorized(HeaderValue),
+    #[error("HTTP authorization failed")]
+    Authorization(#[from] AuthError),
+    #[error("invalid HTTP request parameters")]
+    Parameters(#[from] ParamError),
 }
 
 // Header values, signaling messages and origin errors are not public output.
@@ -55,27 +67,6 @@ impl From<StatusCode> for HttpServerError {
     }
 }
 
-impl From<AuthError> for HttpServerError {
-    fn from(value: AuthError) -> Self {
-        match value {
-            AuthError::Unauthorized { challenge, .. } => {
-                let mut challenge = HeaderValue::from_str(&challenge.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("Bearer"));
-                challenge.set_sensitive(true);
-                Self::Unauthorized(challenge)
-            }
-            AuthError::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into(),
-            AuthError::Forbidden { .. } => StatusCode::FORBIDDEN.into(),
-        }
-    }
-}
-
-impl From<ParamError> for HttpServerError {
-    fn from(_: ParamError) -> Self {
-        StatusCode::BAD_REQUEST.into()
-    }
-}
-
 fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
     use HttpFlvSessionError::{NoCompatibleTracks, StreamCenterError as Center};
     match value {
@@ -83,7 +74,8 @@ fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
         Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
         Center(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
-        ) => StatusCode::SERVICE_UNAVAILABLE,
+        )
+        | HttpFlvSessionError::LookaheadOverflow(_) => StatusCode::SERVICE_UNAVAILABLE,
         Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
         NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
             StatusCode::NOT_ACCEPTABLE
@@ -100,7 +92,7 @@ fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
         E::StreamCenterError(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
-        | E::LookaheadOverflow
+        | E::LookaheadOverflow(_)
         | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
         E::NoCompatibleTracks
@@ -145,7 +137,7 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
         E::StreamCenterError(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
-        | E::LookaheadOverflow
+        | E::LookaheadOverflow(_)
         | E::InitTimeout
         | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -180,8 +172,14 @@ pub(crate) fn signaling_status(error: &WebRtcSignalingError) -> StatusCode {
 impl HttpServerError {
     pub(crate) fn status(&self) -> StatusCode {
         match self {
-            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Serve(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Authorization(AuthError::Unauthorized { .. }) => StatusCode::UNAUTHORIZED,
+            Self::Authorization(AuthError::Forbidden { .. }) => StatusCode::FORBIDDEN,
+            Self::Authorization(AuthError::Unavailable { .. }) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Parameters(_) => StatusCode::BAD_REQUEST,
+            Self::DiscoveryClosed(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Serve(_) | Self::SignalingHeader(_) | Self::DashManifest(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::Request(status) => *status,
             Self::Flv(error) => flv_status(error),
             Self::Fmp4(error) => fmp4_status(error),
@@ -204,11 +202,15 @@ impl HttpServerError {
         if let Some(error) = find_source::<StreamCenterError>(self) {
             return error.reason();
         }
+        if let Some(limit) = find_source::<LookaheadLimit>(self) {
+            return limit.diagnostic_or("http.lookahead");
+        }
         if let Some(reason) = find_source::<Mp4AdapterError>(self).and_then(Diagnostic::diagnostic)
         {
             return reason;
         }
         match self {
+            Self::DiscoveryClosed(_) => reason!("http.discovery_closed"),
             Self::Flv(_) => reason!("http.flv"),
             Self::Fmp4(_) => reason!("http.fmp4"),
             Self::Ingest(CmafIngestSessionError::BodyRead(_)) => reason!("cmaf.read_body"),
@@ -218,6 +220,7 @@ impl HttpServerError {
                 reason!("publication.frame_too_large", bytes = *bytes)
             }
             Self::Ingest(_) => reason!("cmaf.ingest"),
+            Self::DashManifest(error) => error.diagnostic_or("dash.manifest"),
             Self::Packager(_) => reason!("cmaf.package"),
             Self::SignalingBody(_) => match self.status() {
                 StatusCode::PAYLOAD_TOO_LARGE => reason!("http.body_limit"),
@@ -226,23 +229,18 @@ impl HttpServerError {
                     .and_then(Diagnostic::diagnostic)
                     .unwrap_or_else(|| reason!("http.signaling_body")),
             },
-            Self::Signaling(WebRtcSignalingError::OutcomeUnknown) => {
-                reason!("signaling.outcome_unknown")
-            }
-            Self::Signaling(WebRtcSignalingError::InvalidDescription(_)) => reason!("webrtc.sdp"),
-            Self::Signaling(_) => reason!("signaling.failure"),
-            Self::Serve(_) => reason!("http.serve"),
+            Self::SignalingHeader(_) => reason!("signaling.invalid_header"),
+            Self::Signaling(error) => error.diagnostic_or("signaling.failure"),
+            Self::Serve(e) => e.diagnostic_or("http.serve"),
             Self::Request(status) => reason!("http.request", status = status.as_u16()),
-            Self::Unauthorized(_) => reason!("http.unauthorized"),
+            Self::Authorization(error) => error.reason(),
+            Self::Parameters(error) => error.diagnostic_or("http.invalid_parameters"),
         }
     }
 }
 
 impl Diagnostic for HttpServerError {
     fn diagnostic(&self) -> Option<Reason> {
-        if let Self::Serve(source) = self {
-            return find_source::<std::io::Error>(source).and_then(Diagnostic::diagnostic);
-        }
         Some(self.reason())
     }
 }
@@ -251,7 +249,21 @@ impl IntoResponse for HttpServerError {
     fn into_response(self) -> Response {
         let status = self.status();
         match self {
-            Self::Unauthorized(challenge) => {
+            Self::Authorization(AuthError::Unavailable { .. }) => {
+                log_failure!(
+                    WARN,
+                    "http.authorize",
+                    &self,
+                    self.reason(),
+                    "HTTP authorization unavailable",
+                    status = status.as_u16()
+                );
+                status.into_response()
+            }
+            Self::Authorization(AuthError::Unauthorized { challenge, .. }) => {
+                let mut challenge = HeaderValue::from_str(&challenge.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("Bearer"));
+                challenge.set_sensitive(true);
                 (status, [(header::WWW_AUTHENTICATE, challenge)]).into_response()
             }
             Self::Signaling(WebRtcSignalingError::OutcomeUnknown) => {
@@ -270,7 +282,9 @@ impl IntoResponse for HttpServerError {
                     .into_response()
             }
             // The worker already reported this instance. All its waiting readers wake together.
-            Self::Packager(CmafPackagerError::Worker(_)) => status.into_response(),
+            Self::Packager(
+                CmafPackagerError::Worker(_) | CmafPackagerError::LookaheadOverflow(_),
+            ) => status.into_response(),
             _ => {
                 if status == StatusCode::INTERNAL_SERVER_ERROR {
                     log_failure!(
@@ -300,6 +314,56 @@ impl IntoResponse for HttpServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_preserves_the_typed_policy_and_parameter_sources_only_in_process() {
+        use server_utils::auth::Challenge;
+        for (error, status, code) in [
+            (
+                AuthError::Unauthorized {
+                    reason: "PRIVATE_REASON".into(),
+                    challenge: Challenge::DigestSha256 {
+                        realm: "test".into(),
+                        nonce: "PRIVATE_NONCE".into(),
+                    },
+                },
+                StatusCode::UNAUTHORIZED,
+                "auth.unauthorized",
+            ),
+            (
+                AuthError::forbidden("PRIVATE_REASON"),
+                StatusCode::FORBIDDEN,
+                "auth.forbidden",
+            ),
+            (
+                AuthError::unavailable(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth.unavailable",
+            ),
+        ] {
+            let http = HttpServerError::from(error.clone());
+            assert_eq!(find_source::<AuthError>(&http), Some(&error));
+            assert_eq!(http.reason().code(), code);
+            assert!(!format!("{http:?} {http}").contains("PRIVATE"));
+            let response = http.into_response();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::UNAUTHORIZED {
+                let challenge = &response.headers()[header::WWW_AUTHENTICATE];
+                assert!(challenge.is_sensitive());
+                assert!(challenge.to_str().unwrap().contains("PRIVATE_NONCE"));
+                assert!(!format!("{response:?}").contains("PRIVATE"));
+            } else {
+                assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+            }
+        }
+        let error = HttpServerError::from(ParamError::Duplicate("layer"));
+        assert!(matches!(
+            find_source::<ParamError>(&error),
+            Some(ParamError::Duplicate("layer"))
+        ));
+        assert_eq!(error.reason().code(), "request.duplicate_parameter");
+        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+    }
 
     #[tokio::test]
     async fn unknown_mutation_outcome_has_a_distinct_retry_signal() {
@@ -368,12 +432,6 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(
-            HttpServerError::from(HttpFmp4SessionError::LookaheadOverflow)
-                .into_response()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
             HttpServerError::from(CmafPackagerError::Mp4AdapterError(
                 Mp4AdapterError::UnsupportedCodec("pcm".into())
             ))
@@ -388,12 +446,6 @@ mod tests {
             .into_response()
             .status(),
             StatusCode::INTERNAL_SERVER_ERROR
-        );
-        assert_eq!(
-            HttpServerError::from(CmafPackagerError::LookaheadOverflow)
-                .into_response()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             HttpServerError::from(CmafIngestSessionError::FrameTooLarge(1_000_000))

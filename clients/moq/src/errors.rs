@@ -53,7 +53,32 @@ pub enum PublishFailure {
 
 #[with_context]
 #[derive(Debug, Error)]
+pub enum ObjectFailure {
+    #[context]
+    #[error("invalid MSF catalog object")]
+    Catalog,
+    #[context]
+    #[error("invalid subscribed media object")]
+    Subscription,
+    #[context]
+    #[error("invalid fetched media object")]
+    Fetch,
+}
+
+impl Diagnostic for ObjectFailure {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::Catalog(e) | Self::Subscription(e) | Self::Fetch(e) => e.diagnostic(),
+        }
+    }
+}
+
+#[with_context]
+#[derive(Debug, Error)]
 pub enum MoqClientError {
+    #[error("MoQ object delivery failed")]
+    Object(#[from] Arc<ObjectFailure>),
+
     #[error("expected a non-empty native MOQT USE_VALUE credential")]
     InvalidCredential,
 
@@ -113,6 +138,7 @@ impl From<moq_proto::errors::MoqProtoError> for MoqClientError {
 impl Diagnostic for MoqClientError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
+            Self::Object(e) => e.diagnostic_or("moq.invalid_object"),
             Self::InvalidCredential => reason!("moq.invalid_credential"),
             Self::InvalidUrl(_) | Self::ParseTarget(_) => reason!("moq.invalid_url"),
             Self::DnsResolution(_) => reason!("moq.dns"),

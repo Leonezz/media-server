@@ -320,7 +320,8 @@ fn render_video_stage(
             &vp.video,
             size.width < crate::design::metrics().small * 69.,
         ));
-    } else if let Some(reason) = decoded.and_then(|f| f.block_error.clone()) {
+    } else if let Some(reason) = decoded.and_then(|f| f.block_error.as_ref()) {
+        let reason = reason.to_string();
         stage = stage.header_left(
             crate::components::readout("video-blocks-unavailable", reason.clone())
                 .text_xs()

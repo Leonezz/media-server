@@ -77,10 +77,10 @@ impl RtpMpeg4GenericPacketPacketizer {
         if self.access_units.is_empty() {
             return Ok(Vec::new());
         }
-        let (Some(first), Some(last)) = (self.first_frame_timestamp, self.last_frame_timestamp)
-        else {
+        let Some(last) = self.last_frame_timestamp else {
             return Err(RtpError::MissingTimestamp { codec: "aac" }.into());
         };
+        let first = self.first_frame_timestamp.unwrap_or(last);
         let layout = AuHeaderLayout::try_from(&self.params)?;
         let mut header = self.rtp_header.clone();
         header.timestamp =
@@ -168,6 +168,7 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
             }
         })?;
         if let Some(last) = packets.last() {
+            self.first_frame_timestamp = self.first_frame_timestamp.or(self.last_frame_timestamp);
             self.rtp_header.sequence_number = last.header.sequence_number.wrapping_add(1);
         }
         self.access_units.clear();
@@ -195,12 +196,13 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
         // A retry can call build() again. Starting a new timestamp explicitly
         // cancels the old, uncommitted batch rather than retiming its samples.
         if self.last_frame_timestamp != Some(timestamp) {
-            self.access_units.clear();
+            self.discard_unbuilt();
         }
         self.last_frame_timestamp = Some(timestamp);
-        if self.first_frame_timestamp.is_none() {
-            self.first_frame_timestamp = Some(timestamp);
-        }
+    }
+
+    fn discard_unbuilt(&mut self) {
+        self.access_units.clear();
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -298,6 +300,21 @@ mod tests {
             sequence.enqueue(pkt).unwrap();
         }
         assert_eq!(sequence.try_dump().len(), 1);
+    }
+
+    #[test]
+    fn abandoned_aac_batch_does_not_start_the_clock() {
+        let mut p = RtpMpeg4GenericPacketPacketizer::new(16, Default::default(), 42);
+        p.set_frame_timestamp_ns(0);
+        p.access_units.push(Bytes::from_static(b"old"));
+        assert!(p.build().is_err());
+        p.set_frame_timestamp_ns(1_000_000_000);
+        p.mtu(1200);
+        p.access_units.push(Bytes::from_static(b"new"));
+        let output = p.build().unwrap();
+        assert_eq!(output.len(), 1);
+        assert!(output[0].payload.ends_with(b"new"));
+        assert_eq!(output[0].header.timestamp, p.rtp_timestamp_base as u32);
     }
 
     #[test]

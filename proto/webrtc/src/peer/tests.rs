@@ -114,6 +114,37 @@ fn receive_turn(
 }
 
 #[test]
+fn ice_samples_local_rejection_failures_without_closing_the_transport() {
+    use stun_formats::errors::StunMessageError;
+    use stun_proto::validation::encode_stun_error;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let now = Instant::now();
+    let mut engine = active(now);
+    let request = StunMessage::decode(&nomination_request(&engine)).unwrap();
+    let realm = "PRIVATE_REALM".repeat(6000);
+    let error =
+        encode_stun_error(&request, 401, None, Some((&realm, "PRIVATE_NONCE")), None).unwrap_err();
+    let poll = IcePoll {
+        failures: (0..5).map(|_| error.clone().into()).collect(),
+        ..IcePoll::default()
+    };
+    engine.apply_ice(now, poll, &mut |_| {}).unwrap();
+    let (count, failure) = engine.pop_ice_failure().unwrap();
+    assert_eq!(count, 4);
+    assert!(matches!(failure, IceFailure::StunRejection(_)));
+    assert!(matches!(
+        find_source::<StunMessageError>(&failure),
+        Some(StunMessageError::MessageTooLong)
+    ));
+    let report = DiagnosticReport::capture(&failure);
+    assert_eq!(report.code(), "stun.message_too_long");
+    assert!(!format!("{failure:?} {report}").contains("PRIVATE"));
+    assert!(engine.pop_ice_failure().is_none());
+    assert!(!engine.is_closed());
+}
+
+#[test]
 fn turn_rejection_keeps_the_transaction_and_never_falls_back_to_direct() {
     use stun_formats::attributes::rfc8489::ErrorCode;
     use turn_client::errors::{TurnClientError, TurnOperation};

@@ -1,20 +1,16 @@
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
 use codec_common::{
-    audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
-    video::{Av1VideoConfig, H264VideoConfig, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
+    audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleRate},
+    video::{
+        Av1VideoConfig, H264VideoConfig, InbandAvcParameterSets, VideoConfig, Vp8VideoConfig,
+        Vp9VideoConfig,
+    },
 };
-use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    nalu::NalUnit,
-    nalu_type::NALUType,
-    pps::Pps,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
-};
+use codec_h264::{avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit};
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
     nalu::{HevcNalUnit, HevcNaluType},
-    params::HevcSps,
 };
 use codec_opus::head::OpusHead;
 use codec_vp8::vpcc::VpCodecConfigurationRecord;
@@ -26,17 +22,15 @@ use moq_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::errors::{MoqAdapterError, MoqAdapterResult};
 
 /// `(codec_id, avcc_raw_bytes, width, height)` extracted from [`H264VideoConfig`].
 pub type EncodedH264CatalogConfig = (WebCodecsCodec, Vec<u8>, Option<u32>, Option<u32>);
 
-/// `(nal_units, optional_inband_sps_pps_and_video_config)` parsed from an H.264 object payload.
-pub type ParsedH264ObjectPayload = (Vec<NalUnit>, Option<(Vec<u8>, Vec<u8>, VideoConfig)>);
-
-/// `(nal_units, optional_inband_signature_and_video_config)` parsed from an HEVC object payload.
-pub type ParsedHevcObjectPayload = (Vec<HevcNalUnit>, Option<(Vec<u8>, VideoConfig)>);
+/// A parsed object and any newly discovered in-band configuration.
+type ParsedVideoPayload<N> = (Vec<N>, Option<(Vec<u8>, VideoConfig)>);
 
 /// Serialize an [`AvcDecoderConfigurationRecord`] into raw bytes and compute its `avc1.PPCCLL` codec identifier.
 pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264CatalogConfig> {
@@ -46,15 +40,11 @@ pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264
     } else if let (Some(sps), Some(pps)) = (&cfg.sps, &cfg.pps) {
         AvcDecoderConfigurationRecord::try_from((sps, pps))?
     } else {
-        return Err(MoqAdapterError::UnsupportedCodec(
-            "H264VideoConfig lacks both AvcDecoderConfigurationRecord and SPS/PPS".to_owned(),
-        ));
+        return Err(MoqAdapterError::UnsupportedCodec("missing_avcc"));
     };
 
     if !matches!(record.length_size_minus_one, 0 | 1 | 3) {
-        return Err(MoqAdapterError::UnsupportedCodec(
-            "invalid source AVC NAL width".into(),
-        ));
+        return Err(MoqAdapterError::UnsupportedCodec("avc_nal_width"));
     }
     record.length_size_minus_one = MOQ_NAL_WIDTH - 1;
     let raw = record.encode_to_vec()?;
@@ -118,19 +108,15 @@ pub fn build_video_msf_track(
             Ok((track, Some(Bytes::from(raw_avcc))))
         }
         VideoConfig::Hevc(hevc) => {
-            hevc.validate_parameter_sets()?;
-            let mut hvcc = hevc.to_or_get_hvcc().ok_or_else(|| {
-                MoqAdapterError::UnsupportedCodec(
-                    "HevcVideoConfig lacks both HevcDecoderConfigurationRecord and SPS".to_owned(),
-                )
-            })?;
+            let mut hvcc = hevc
+                .to_or_get_hvcc()?
+                .ok_or(MoqAdapterError::UnsupportedCodec("missing_hvcc"))?;
             hvcc.length_size = codec_hevc::hvcc::HevcNaluLengthSize::FourBytes;
             let raw_hvcc = hvcc.encode_to_bytes()?;
-            let sps_dims = hevc
-                .sps
-                .as_ref()
-                .map(|s| (s.cropped_width(), s.cropped_height()))
-                .or_else(|| VideoConfig::from(hvcc.clone()).dimensions());
+            let sps_dims = match &hevc.sps {
+                Some(s) => Some((s.cropped_width(), s.cropped_height())),
+                None => VideoConfig::try_from(hvcc.clone())?.dimensions(),
+            };
             let track = MsfTrack {
                 namespace: None,
                 name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
@@ -155,7 +141,7 @@ pub fn build_video_msf_track(
             Ok((track, Some(raw_hvcc)))
         }
         VideoConfig::Av1(av1) => {
-            let codec_params = Av01CodecStringParams::from(&av1.av1c);
+            let codec_params = Av01CodecStringParams::try_from(&av1.av1c)?;
             let raw_av1c = av1.av1c.encode_to_bytes()?;
             let dims = cfg.dimensions();
             let track = MsfTrack {
@@ -276,6 +262,7 @@ pub fn build_audio_msf_track(
             Ok((track, Some(raw)))
         }
         AudioConfig::Opus(opus) => {
+            let head = opus.to_opus_head()?;
             let mut track = MsfTrack {
                 namespace: None,
                 name: FullTrackName::AUDIO_TRACK_NAME.to_owned(),
@@ -297,7 +284,7 @@ pub fn build_audio_msf_track(
                 depends: Vec::new(),
             };
             if opus.requires_extradata() {
-                let raw = opus.to_opus_head()?.encode_to_bytes()?;
+                let raw = head.encode_to_bytes()?;
                 track = track.with_init_data_bytes(&raw);
                 Ok((track, Some(raw)))
             } else {
@@ -315,15 +302,15 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
                 return Ok(None);
             };
             let hvcc = HevcDecoderConfigurationRecord::decode_exact(&raw[..])?;
-            validated_config(VideoConfig::from(hvcc)).map(Some)
+            Ok(Some(VideoConfig::try_from(hvcc)?))
         }
         Some(WebCodecsCodec::Av01(params)) => {
             let mut av1_cfg = match track.decoded_init_data()? {
                 Some(raw) => {
                     let av1c = Av1CodecConfigurationRecord::decode_exact(&raw[..])?;
-                    Av1VideoConfig::from_av1c(av1c)
+                    Av1VideoConfig::from_av1c(av1c)?
                 }
-                None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params)),
+                None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params))?,
             };
             if av1_cfg.width.is_none() {
                 av1_cfg.width = track.width;
@@ -371,11 +358,11 @@ pub fn decode_inline_loc_video_config(
     match codec {
         WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => {
             let hvcc = HevcDecoderConfigurationRecord::decode_exact(raw)?;
-            validated_config(VideoConfig::from(hvcc))
+            Ok(VideoConfig::try_from(hvcc)?)
         }
         WebCodecsCodec::Av01(_) => {
             let av1c = Av1CodecConfigurationRecord::decode_exact(raw)?;
-            Ok(VideoConfig::from(av1c))
+            Ok(VideoConfig::try_from(av1c)?)
         }
         WebCodecsCodec::Vp8 => {
             let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(raw)?;
@@ -406,50 +393,54 @@ pub fn decode_audio_config_from_track(
     let Some(codec) = &track.codec else {
         return Ok(None);
     };
-    match codec {
+    let config = match codec {
         WebCodecsCodec::Opus => {
+            let declared = channel_count(track)?;
             if let Some(raw) = track.decoded_init_data()? {
                 let head = OpusHead::decode_exact(&raw[..])?;
-                let cfg = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
-                let fmt = cfg.audio_format()?;
-                return Ok(Some((fmt, cfg)));
+                let actual = head.output_channel_count.get();
+                if let Some(declared) = declared
+                    && declared != actual
+                {
+                    return Err(MoqAdapterError::ChannelMismatch { declared, actual });
+                }
+                AudioConfig::Opus(OpusConfig::from_opus_head(&head))
+            } else {
+                AudioConfig::Opus(OpusConfig {
+                    sample_rate: track
+                        .samplerate
+                        .map_or(SampleRate::Hz48000, SampleRate::from_hz),
+                    channels: declared.map_or(ChannelLayout::Stereo, ChannelLayout::from_count),
+                    ..Default::default()
+                })
             }
-            let sample_rate = track
-                .samplerate
-                .map_or(SampleRate::Hz48000, SampleRate::from_hz);
-            let channels = track
-                .channel_config
-                .as_deref()
-                .and_then(|s| s.parse::<u8>().ok())
-                .map_or(ChannelLayout::Stereo, ChannelLayout::from_count);
-            let cfg = AudioConfig::Opus(OpusConfig {
-                sample_rate,
-                channels,
-                ..Default::default()
-            });
-            let fmt = AudioFormat {
-                sample_rate,
-                sample_format: SampleFormat::S16,
-                channels,
-            };
-            Ok(Some((fmt, cfg)))
         }
         WebCodecsCodec::Mp4a { .. } => {
-            let Some(raw) = track.decoded_init_data()? else {
-                return Err(MoqAdapterError::UnsupportedCodec(
-                    "AAC (mp4a) MSF track requires Base64 initData (AudioSpecificConfig)"
-                        .to_owned(),
-                ));
-            };
-            let asc = AudioSpecificConfig::parse(&raw)?;
-            let cfg = AudioConfig::from(asc);
-            let fmt = cfg.audio_format()?;
-            Ok(Some((fmt, cfg)))
+            let raw = track
+                .decoded_init_data()?
+                .ok_or(MoqAdapterError::UnsupportedCodec("missing_asc"))?;
+            AudioConfig::from(AudioSpecificConfig::parse(&raw)?)
         }
-        other => Err(MoqAdapterError::UnsupportedCodec(format!(
-            "unsupported audio codec '{other}' in MSF catalog"
-        ))),
-    }
+        _ => return Err(MoqAdapterError::UnsupportedCodec("audio_codec")),
+    };
+    let format = config.audio_format()?;
+    Ok(Some((format, config)))
+}
+
+fn channel_count(track: &MsfTrack) -> MoqAdapterResult<Option<u8>> {
+    track
+        .channel_config
+        .as_deref()
+        .map(|value| {
+            value
+                .parse::<std::num::NonZeroU8>()
+                .map(std::num::NonZeroU8::get)
+                .ctx(MoqAdapterError::ParseChannelCount, |_| {
+                    frame!("moq.channel_config", bytes = value.len())
+                        .with_reason(reason!("moq.channel_count"))
+                })
+        })
+        .transpose()
 }
 
 pub(crate) const MOQ_NAL_WIDTH: u8 = 4;
@@ -463,21 +454,17 @@ fn split_nalus(payload: Bytes, length: Option<u8>) -> MoqAdapterResult<Vec<Bytes
             wire_codec::nalu::split_length_prefixed_nalus(&mut reader, len)?
         }
         Some(_) => {
-            return Err(MoqAdapterError::UnsupportedCodec(
-                "invalid NAL width".into(),
-            ));
+            return Err(MoqAdapterError::UnsupportedCodec("nal_width"));
         }
         None if payload.starts_with(&[0, 0, 1]) || payload.starts_with(&[0, 0, 0, 1]) => {
             wire_codec::nalu::split_annexb_nalus(payload)
         }
         None => {
-            return Err(MoqAdapterError::UnsupportedCodec(
-                "expected Annex B without a decoder record".into(),
-            ));
+            return Err(MoqAdapterError::UnsupportedCodec("expected_annex_b"));
         }
     };
     if nalus.is_empty() || nalus.iter().any(Bytes::is_empty) {
-        return Err(MoqAdapterError::UnsupportedCodec("empty NAL unit".into()));
+        return Err(MoqAdapterError::UnsupportedCodec("empty_nalu"));
     }
     Ok(nalus)
 }
@@ -485,89 +472,47 @@ fn split_nalus(payload: Bytes, length: Option<u8>) -> MoqAdapterResult<Vec<Bytes
 pub(crate) fn parse_h264_payload(
     payload: Bytes,
     length: Option<u8>,
-) -> MoqAdapterResult<ParsedH264ObjectPayload> {
+    sets: &mut InbandAvcParameterSets,
+) -> MoqAdapterResult<ParsedVideoPayload<NalUnit>> {
     let raw_nalus = split_nalus(payload, length)?;
     let mut nal_units = Vec::with_capacity(raw_nalus.len());
-    let mut found_sps: Option<(NalUnit, Vec<u8>)> = None;
-    let mut found_pps: Option<(NalUnit, Vec<u8>)> = None;
-
-    for raw in raw_nalus {
-        let nalu = NalUnit::decode_exact(raw.clone())?;
-        match nalu.header.nal_unit_type {
-            NALUType::SPS => found_sps = Some((nalu.clone(), raw.to_vec())),
-            NALUType::PPS => found_pps = Some((nalu.clone(), raw.to_vec())),
-            _ => {}
-        }
+    for (index, raw) in raw_nalus.into_iter().enumerate() {
+        let bytes = raw.len();
+        let nalu = NalUnit::decode_exact(raw).ctx(MoqAdapterError::DecodeNalu, |e| {
+            frame!("moq.decode_nalu", index, bytes).with_reason(e.diagnostic())
+        })?;
         nal_units.push(nalu);
     }
-
-    let extracted_cfg =
-        if let (Some((sps_nalu, sps_raw)), Some((pps_nalu, pps_raw))) = (found_sps, found_pps) {
-            if let Ok(sps) = Sps::try_from(&sps_nalu) {
-                let chroma = sps
-                    .get_chroma_format_idc()
-                    .unwrap_or(ChromaFormatIdc::Chroma420);
-                if let Ok(pps) = Pps::try_from((chroma, &pps_nalu)) {
-                    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps))?;
-                    Some((sps_raw, pps_raw, VideoConfig::from(avcc)))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-    Ok((nal_units, extracted_cfg))
+    let config = if let Some(record) = sets.observe(None, &nal_units)? {
+        Some((
+            record.encode_to_vec()?,
+            validated_config(VideoConfig::from(record))?,
+        ))
+    } else {
+        None
+    };
+    Ok((nal_units, config))
 }
 
 pub(crate) fn parse_hevc_payload(
     payload: Bytes,
     length: Option<u8>,
-) -> MoqAdapterResult<ParsedHevcObjectPayload> {
+) -> MoqAdapterResult<ParsedVideoPayload<HevcNalUnit>> {
     let raw_nalus = split_nalus(payload, length)?;
     let mut nal_units = Vec::with_capacity(raw_nalus.len());
-    let mut found_vps: Option<Bytes> = None;
-    let mut found_sps: Option<(HevcNalUnit, Bytes)> = None;
-    let mut found_pps: Option<Bytes> = None;
-
-    for raw in raw_nalus {
-        let nalu = HevcNalUnit::decode_exact(raw.clone())?;
+    let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, raw) in raw_nalus.into_iter().enumerate() {
+        let nalu = HevcNalUnit::decode_exact(raw.clone())
+            .ctx(MoqAdapterError::DecodeNalu, |e| {
+                frame!("moq.decode_nalu", index, bytes = raw.len()).with_reason(e.diagnostic())
+            })?;
         match nalu.header.nal_unit_type {
-            HevcNaluType::VpsNut => found_vps = Some(raw),
-            HevcNaluType::SpsNut => found_sps = Some((nalu.clone(), raw)),
-            HevcNaluType::PpsNut => found_pps = Some(raw),
+            HevcNaluType::VpsNut => vps.push(raw),
+            HevcNaluType::SpsNut => sps.push(raw),
+            HevcNaluType::PpsNut => pps.push(raw),
             _ => {}
         }
         nal_units.push(nalu);
     }
-
-    let extracted_cfg = if let (Some((sps_nalu, sps_raw)), Some(pps_raw)) = (found_sps, found_pps) {
-        if let Ok(sps) = HevcSps::try_from(&sps_nalu) {
-            let mut sig = Vec::with_capacity(12 + sps_raw.len() + pps_raw.len());
-            if let Some(ref vps_raw) = found_vps {
-                sig.extend_from_slice(&(vps_raw.len() as u32).to_be_bytes());
-                sig.extend_from_slice(vps_raw);
-            }
-            sig.extend_from_slice(&(sps_raw.len() as u32).to_be_bytes());
-            sig.extend_from_slice(&sps_raw);
-            sig.extend_from_slice(&pps_raw);
-
-            let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
-                found_vps.into_iter().collect(),
-                vec![sps_raw],
-                vec![pps_raw],
-                &sps,
-            );
-            Some((sig, VideoConfig::from(hvcc)))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok((nal_units, extracted_cfg))
+    Ok((nal_units, VideoConfig::from_inband_hevc(&vps, &sps, &pps)?))
 }

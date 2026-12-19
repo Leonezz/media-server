@@ -1,15 +1,78 @@
 pub mod packetizer;
 pub mod sequencer;
 
+use std::sync::Arc;
+
+use codec_common::{
+    errors::{CodecCommonError, CodecCommonResult},
+    video::{InbandAvcParameterSets, VideoConfig},
+};
+use codec_h264::nalu::NalUnit;
 use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
     WireInspect, WireInspectWith, WireSchema,
 };
 
+use yams_diagnostics::ResultExt;
+
 use crate::{header::RtpHeader, packet::RtpTrivialPacket};
 
 use super::{RtpH264NalUnit, errors::RtpH264Error};
+
+/// A complete, checked configuration shared by all access units that use it.
+#[derive(Debug)]
+struct AvcSnapshot {
+    prefix: Vec<NalUnit>,
+    config: (Vec<u8>, VideoConfig),
+}
+
+#[derive(Clone, Debug, Default)]
+struct AvcParameters {
+    sets: InbandAvcParameterSets,
+    active: Option<Arc<AvcSnapshot>>,
+}
+
+impl AvcParameters {
+    /// Install only fully checked updates. An SPS may precede its PPS, and
+    /// parameter sets after a slice apply to the following picture.
+    fn update(&mut self, units: &[NalUnit]) -> CodecCommonResult<()> {
+        if !self.sets.needs_update(units) {
+            return Ok(());
+        }
+        let mut staged = self.sets.clone();
+        if let Some(record) = staged.observe(None, units)? {
+            let mut prefix = Vec::with_capacity(
+                record.sequence_parameter_sets.len() + record.picture_parameter_sets.len(),
+            );
+            for sps in &record.sequence_parameter_sets {
+                prefix.push(
+                    sps.parameter_set
+                        .try_to_nalu()
+                        .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
+                );
+            }
+            for pps in &record.picture_parameter_sets {
+                prefix.push(
+                    pps.parameter_set
+                        .try_to_nalu()
+                        .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
+                );
+            }
+            let signature = record
+                .encode_to_vec()
+                .diagnose(CodecCommonError::EncodeH264ParameterSet)?;
+            let config = VideoConfig::from(record);
+            config.validate_parameter_sets()?;
+            self.active = Some(Arc::new(AvcSnapshot {
+                prefix,
+                config: (signature, config),
+            }));
+        }
+        self.sets = staged;
+        Ok(())
+    }
+}
 
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_packet")]

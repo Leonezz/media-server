@@ -283,6 +283,27 @@ impl<T: WireTap> RtmpClient<T> {
         if matches!(input, Ok(PlayEnd::Stopped)) {
             stop(session, &mut engine, &mut transport, &mut self.tap).await?;
         } else {
+            // An aggregate can fail before the driver sees its first frame.
+            // Preserve that failure if delivery or I/O prevents the next step.
+            let input = input.map_err(|error| {
+                if !matches!(
+                    error,
+                    RtmpClientError::ClientUtils(ClientUtilsError::Cancelled)
+                ) && let Some(primary) = engine.take_deferred_error()
+                {
+                    log_failure!(
+                        WARN,
+                        "rtmp.aggregate_prefix",
+                        &error,
+                        error.diagnostic_or("rtmp.pull"),
+                        "RTMP pull failed while delivering the aggregate prefix",
+                        frames_received = engine.frames_received(),
+                        frames_submitted = delivery.submitted()
+                    );
+                    return primary;
+                }
+                error
+            });
             let drained = session
                 .until_stopped(&mut control_rx, delivery.drain(false))
                 .await;
@@ -408,9 +429,9 @@ impl<T: WireTap> RtmpClient<T> {
                     let n = read_res?;
                     if n == 0 {
                         if !engine.is_publishing() {
-                            return Err(RtmpClientError::UnexpectedEof("publish negotiation"));
+                            return Err(RtmpClientError::UnexpectedEof("publish_negotiation"));
                         }
-                        return Err(RtmpClientError::UnexpectedEof("active publish stream"));
+                        return Err(RtmpClientError::UnexpectedEof("publishing"));
                     }
                     let now = Instant::now();
                     engine.feed_inbound(now, &rx_scratch[..n]);
@@ -580,71 +601,118 @@ async fn recv_control(
 }
 
 #[cfg(test)]
+#[path = "../../utils/tests/support/blocked.rs"]
+mod blocked;
+
+#[cfg(test)]
 mod tests {
+    use client_utils::sink::{SequencedMediaFrame, TokioMpscMediaSink};
+    use media_core::delivery::{DeliveryError, DeliveryPolicy, QueueLimits};
+    use yams_diagnostics::{DiagnosticReport, find_source, testing::LogBuffer};
+
     use super::*;
-    #[tokio::test]
-    async fn accepted_audio_survives_tcp_truncation_and_a_malformed_sibling_tag() {
+
+    fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    // Zero tags uses an ordinary audio message and a truncated next chunk.
+    // Otherwise all complete audio tags and the truncation share one Aggregate.
+    async fn pull_truncated(
+        aggregate_tags: u8,
+        session: SessionOptions,
+        sink: &mut impl FrameSink,
+        controls: Option<&mut mpsc::Receiver<ClientControl>>,
+    ) -> RtmpClientResult<RtmpSessionReport> {
         use amf_formats::Version;
-        use client_utils::sink::SequencedMediaFrame;
         use rtmp_formats::chunk::writer::Writer;
         use tokio_util::bytes::Bytes;
 
-        for aggregate in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("rtmp://{}/live/test", listener.local_addr().unwrap());
-            let peer = async {
-                let (mut tcp, _) = listener.accept().await.unwrap();
-                let mut intro = [0; crate::handshake::RTMP_C0C1_LEN];
-                tcp.read_exact(&mut intro).await.unwrap();
-                let mut response = vec![0; crate::handshake::RTMP_S0S1S2_LEN];
-                response[0] = 3;
-                let mut writer = Writer::new();
-                writer
-                    .write_connect_response(
-                        true,
-                        1.0,
-                        "test",
-                        31.0,
-                        "NetConnection.Connect.Success",
-                        "status",
-                        "ok",
-                        Version::Amf0,
-                    )
-                    .unwrap();
-                writer
-                    .write_create_stream_response(true, 2.0, None, 1.0)
-                    .unwrap();
-                writer
-                    .write_on_status_response(
-                        "status",
-                        "NetStream.Play.Start",
-                        "ok",
-                        Version::Amf0,
-                        None,
-                    )
-                    .unwrap();
-                if aggregate {
-                    response.extend_from_slice(writer.buffer());
-                    // Type 22: an AAC config followed by a one-byte FLV tag header.
-                    response.extend_from_slice(&[4, 0, 0, 0, 0, 0, 20, 22, 1, 0, 0, 0]);
-                    response.extend_from_slice(&[
-                        8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0xaf, 0, 0x12, 8, 0, 0, 0, 15, 9,
-                    ]);
-                } else {
-                    writer
-                        .write_audio_on_stream(1, Bytes::from_static(&[0xaf, 0, 0x12, 8]), 0)
-                        .unwrap();
-                    response.extend_from_slice(writer.buffer());
-                    response.extend_from_slice(&[3, 0]); // incomplete next chunk
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "rtmp://{}/live/test?token=PRIVATE_TOKEN",
+            listener.local_addr().unwrap()
+        );
+        let peer = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut intro = [0; crate::handshake::RTMP_C0C1_LEN];
+            tcp.read_exact(&mut intro).await.unwrap();
+            let mut response = vec![0; crate::handshake::RTMP_S0S1S2_LEN];
+            response[0] = 3;
+            let mut writer = Writer::new();
+            writer
+                .write_connect_response(
+                    true,
+                    1.0,
+                    "test",
+                    31.0,
+                    "NetConnection.Connect.Success",
+                    "status",
+                    "ok",
+                    Version::Amf0,
+                )
+                .unwrap();
+            writer
+                .write_create_stream_response(true, 2.0, None, 1.0)
+                .unwrap();
+            writer
+                .write_on_status_response(
+                    "status",
+                    "NetStream.Play.Start",
+                    "ok",
+                    Version::Amf0,
+                    None,
+                )
+                .unwrap();
+            if aggregate_tags > 0 {
+                response.extend_from_slice(writer.buffer());
+                // AAC config, optional samples, then one byte of the next tag header.
+                let len = 19 * aggregate_tags + 1;
+                response.extend_from_slice(&[4, 0, 0, 0, 0, 0, len, 22, 1, 0, 0, 0]);
+                for i in 0..aggregate_tags {
+                    response.extend_from_slice(&[8, 0, 0, 4, 0, 0, i, 0, 0, 0, 0]);
+                    if i == 0 {
+                        response.extend_from_slice(&[0xaf, 0, 0x12, 8]);
+                    } else {
+                        response.extend_from_slice(&[0xaf, 1, 1, 2]);
+                    }
+                    response.extend_from_slice(&15u32.to_be_bytes());
                 }
-                tcp.write_all(&response).await.unwrap();
-                tcp.shutdown().await.unwrap();
-                let _ = tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await;
-            };
-            let client = RtmpClient::new(RtmpClientConfig {
-                session: SessionOptions::ordered(),
-                ..Default::default()
-            });
+                response.push(9);
+            } else {
+                writer
+                    .write_audio_on_stream(1, Bytes::from_static(&[0xaf, 0, 0x12, 8]), 0)
+                    .unwrap();
+                response.extend_from_slice(writer.buffer());
+                response.extend_from_slice(&[3, 0]); // incomplete next chunk
+            }
+            tcp.write_all(&response).await.unwrap();
+            tcp.shutdown().await.unwrap();
+            let _ = tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await;
+        };
+        let client = RtmpClient::new(RtmpClientConfig {
+            session,
+            ..Default::default()
+        });
+        let ((), result) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(peer, client.pull(&url, sink, controls))
+        })
+        .await
+        .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn accepted_audio_survives_tcp_truncation_and_a_malformed_sibling_tag() {
+        let (logs, _guard) = capture_logs();
+        for aggregate in [false, true] {
             let (tx, mut rx) = mpsc::channel(4);
             let mut sink = Box::pin(futures::sink::unfold(
                 tx,
@@ -654,24 +722,26 @@ mod tests {
                     Ok::<_, ClientUtilsError>(tx)
                 },
             ));
-            let ((), result) = tokio::time::timeout(Duration::from_secs(4), async {
-                tokio::join!(peer, client.pull_into_sink(&url, &mut sink))
-            })
-            .await
-            .unwrap();
+            let result = pull_truncated(
+                u8::from(aggregate),
+                SessionOptions::ordered(),
+                &mut sink,
+                None,
+            )
+            .await;
             if aggregate {
                 assert!(
                     matches!(result, Err(RtmpClientError::FlvFormat(_))),
                     "{result:?}"
                 );
-                let report =
-                    yams_diagnostics::DiagnosticReport::capture(result.as_ref().unwrap_err());
+                let report = DiagnosticReport::capture(result.as_ref().unwrap_err());
+                assert_eq!(report.code(), "wire.unexpected_eof", "{report}");
                 assert!(report.to_string().contains("index=1"), "{report}");
             } else {
                 assert!(
                     matches!(
                         result,
-                        Err(RtmpClientError::UnexpectedEof("partial chunk or message"))
+                        Err(RtmpClientError::UnexpectedEof("partial_message"))
                     ),
                     "{result:?}"
                 );
@@ -679,18 +749,104 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap(), 0);
             assert!(rx.try_recv().is_err());
         }
+        assert!(!logs.contents().contains("rtmp.aggregate_prefix"));
+    }
+
+    fn single_frame_session(bytes: usize) -> SessionOptions {
+        let stall_timeout = Duration::from_secs(2);
+        SessionOptions {
+            delivery: DeliveryPolicy::Ordered {
+                limits: QueueLimits::new(1, bytes, stall_timeout).unwrap(),
+                stall_timeout,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_aggregate_precedes_a_rejected_prefix_and_logs_only_the_secondary_failure() {
+        let (logs, _guard) = capture_logs();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sink = TokioMpscMediaSink::new(tx);
+
+        // The following incomplete chunk hasn't been parsed yet. Don't look
+        // ahead after an ordinary delivery failure.
+        let error = pull_truncated(0, single_frame_session(1), &mut sink, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RtmpClientError::ClientUtils(ClientUtilsError::Delivery(DeliveryError::FrameTooLarge))
+        ));
+        assert!(!logs.contents().contains("client.frame_too_large"));
+
+        let error = pull_truncated(1, single_frame_session(1), &mut sink, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RtmpClientError::FlvFormat(_)));
+        assert!(matches!(
+            find_source::<wire_codec::WireCodecError>(&error),
+            Some(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.unexpected_eof");
+        assert!(report.to_string().contains("index=1"), "{report}");
+        assert!(rx.try_recv().is_err());
+        let output = logs.contents();
+        assert_eq!(
+            output.matches("rtmp.aggregate_prefix").count(),
+            1,
+            "{output}"
+        );
+        assert!(output.contains("client.frame_too_large"), "{output}");
+        assert!(
+            output.contains("frames_received=1") && output.contains("frames_submitted=0"),
+            "{output}"
+        );
+        assert!(!output.contains("PRIVATE") && !output.contains("wire.unexpected_eof"));
+    }
+
+    #[tokio::test]
+    async fn stop_and_cancel_interrupt_a_blocked_aggregate_prefix() {
+        let (logs, _guard) = capture_logs();
+        for cancel in [false, true] {
+            let session = single_frame_session(64 * 1024);
+            let cancellation = session.cancellation.clone();
+            let (tx, mut controls) = mpsc::channel(1);
+            let (mut sink, started) = blocked::blocked_sink();
+            // One frame is flushing, one queued and one pending. The next
+            // step cannot run until the sink makes progress.
+            let interrupt = async {
+                let first = tokio::time::timeout(Duration::from_secs(4), started)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(first, 0);
+                if cancel {
+                    cancellation.cancel();
+                } else {
+                    tx.send(ClientControl::Stop).await.unwrap();
+                }
+            };
+            let ((), result) = tokio::join!(
+                interrupt,
+                pull_truncated(3, session, &mut sink, Some(&mut controls))
+            );
+            if cancel {
+                assert!(matches!(
+                    result,
+                    Err(RtmpClientError::ClientUtils(ClientUtilsError::Cancelled))
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+        assert!(!logs.contents().contains("rtmp.aggregate_prefix"));
     }
 
     #[tokio::test]
     async fn stop_reports_a_failed_close_once_without_changing_the_stop_result() {
-        let logs = yams_diagnostics::testing::LogBuffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(logs.writer())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let (logs, _guard) = capture_logs();
         let mut engine = RtmpClientEngine::new(
             RtmpTargetUrl::parse("rtmp://localhost/live/PRIVATE").unwrap(),
             RtmpClientMode::publish_live(),

@@ -209,16 +209,15 @@ mod imp {
             for summary in ready {
                 store.commit(&mut log, summary);
             }
-            if let Some((domain, kind, fields)) = terminal
-                && let Some(record) = self.record(&store, EventLevel::Info, domain, kind, fields)
-            {
+            let committed = terminal.and_then(|(domain, kind, fields)| {
+                let record = self.record(&store, EventLevel::Info, domain, kind, fields)?;
                 log.stats.observed += 1;
-                store.commit(&mut log, record);
-                log.instance_sequences.remove(&instance.id);
-                drop(log);
-                tracing::event!(target: super::EVENT_TARGET,tracing::Level::INFO,domain,kind);
-            } else {
-                log.instance_sequences.remove(&instance.id);
+                store.commit(&mut log, record).then_some((domain, kind))
+            });
+            log.instance_sequences.remove(&instance.id);
+            drop(log);
+            if let Some((domain, kind)) = committed {
+                tracing::event!(target: super::EVENT_TARGET, tracing::Level::INFO, domain, kind);
             }
         }
 
@@ -241,7 +240,11 @@ mod imp {
             if !self.enabled() {
                 return;
             }
-            store.record(&mut log, rec, now_ms());
+            // Mirror only the input that was committed. Flushing a prior
+            // summary is independent of accepting this event.
+            if !store.record(&mut log, rec, now_ms()) {
+                return;
+            }
             drop(log);
             tracing::event!(target: super::EVENT_TARGET,tracing::Level::INFO,domain,kind,?level);
         }
@@ -343,7 +346,7 @@ mod imp {
             records.into_iter().map(|r| r.as_ref().clone()).collect()
         }
 
-        fn commit(&self, log: &mut Log, mut rec: EventRecord) {
+        fn commit(&self, log: &mut Log, mut rec: EventRecord) -> bool {
             rec.seq = log.next + 1;
             let size = serde_json::to_vec(&rec).map_or(usize::MAX, |bytes| bytes.len());
             if size > self.config.max_event_bytes
@@ -351,7 +354,7 @@ mod imp {
                 || self.config.global_capacity == 0
             {
                 log.stats.rejected += 1;
-                return;
+                return false;
             }
             while log.ring.len() >= self.config.global_capacity
                 || log.bytes > self.config.byte_capacity - size
@@ -370,6 +373,7 @@ mod imp {
             }
             log.ring.push_back((Arc::new(rec), size));
             self.changed.send_replace(log.next);
+            true
         }
 
         fn flush_due(&self, log: &mut Log, now: u64) {
@@ -392,7 +396,7 @@ mod imp {
             }
         }
 
-        fn record(&self, log: &mut Log, rec: EventRecord, now: u64) {
+        fn record(&self, log: &mut Log, rec: EventRecord, now: u64) -> bool {
             self.flush_due(log, now);
             log.stats.observed += 1;
             let can_group = rec.level != EventLevel::Info
@@ -412,7 +416,7 @@ mod imp {
                 pending.occurrences += 1;
                 pending.last_seen_unix_ms = rec.timestamp_unix_ms;
                 log.stats.suppressed += 1;
-                return;
+                return false;
             }
             if log.rate_second != now / 1000 {
                 log.rate_second = now / 1000;
@@ -427,18 +431,18 @@ mod imp {
                 .unwrap_or_default();
             if key.len() > 512 || (log.rates.len() >= MAX_KEYS && !log.rates.contains_key(key)) {
                 log.stats.rejected += 1;
-                return;
+                return false;
             }
             let count = log.rates.entry(key.to_owned()).or_default();
             if *count >= self.config.max_events_per_node_per_sec {
                 log.stats.rejected += 1;
-                return;
+                return false;
             }
             *count += 1;
-            let seq = log.next;
-            self.commit(log, rec);
+            if !self.commit(log, rec) {
+                return false;
+            }
             if can_group
-                && log.next != seq
                 && log.windows.len() == MAX_GROUPS
                 && let Some(index) = log.windows.iter().position(|(_, r)| r.occurrences == 0)
             {
@@ -446,7 +450,6 @@ mod imp {
                 log.windows.remove(index);
             }
             if can_group
-                && log.next != seq
                 && log.windows.len() < MAX_GROUPS
                 && let Some((r, _)) = log.ring.back()
             {
@@ -455,6 +458,7 @@ mod imp {
                 log.windows
                     .push_back((now.saturating_add(self.config.coalesce_window_ms), summary));
             }
+            true
         }
 
         pub(crate) fn read(&self, q: &EventQuery) -> EventPage {

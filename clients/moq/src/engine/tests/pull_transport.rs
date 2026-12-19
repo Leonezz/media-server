@@ -13,13 +13,20 @@ use super::{transport::QuicLink, *};
 
 impl QuicLink {
     async fn with_video_catalog(credit: RequestId) -> Self {
-        let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullSubscribe {
-            want_video: true,
-            want_audio: false,
-            filter: SubscriptionFilter::LatestObject,
-            group_order: GroupOrder::Ascending,
-        })
-        .await;
+        Self::with_video_catalog_mode(
+            credit,
+            MoqSessionMode::PullSubscribe {
+                want_video: true,
+                want_audio: false,
+                filter: SubscriptionFilter::LatestObject,
+                group_order: GroupOrder::Ascending,
+            },
+        )
+        .await
+    }
+
+    async fn with_video_catalog_mode(credit: RequestId, mode: MoqSessionMode) -> Self {
+        let mut link = QuicLink::before_setup_mode(mode).await;
         link.complete_setup(credit);
         assert!(!link.client.is_subscribe_setup_completed());
         assert!(!link.client.can_accept_clean_upstream_eof());
@@ -571,6 +578,92 @@ async fn reset_of_partial_video_is_not_clean_eof() {
 }
 
 #[tokio::test]
+async fn damaged_video_is_an_explicit_gap_until_independent_recovery() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    link.send_keyframe(0);
+    let _ = link.client.poll_events();
+    let stream = link.open_video(1);
+    link.write(
+        stream,
+        SubgroupObjectRecord {
+            object_id_delta: 0,
+            properties: vec![LocProperty::Timestamp(33_000)],
+            status: ObjectStatus::Normal,
+            payload: Bytes::from_static(&[0x51, 0, 0, 0x55]),
+        }
+        .encode_with_to_bytes(true)
+        .unwrap(),
+    );
+    link.peer.send_stream(stream).finish().unwrap();
+    link.exchange();
+    let events = link.client.poll_events();
+    let [
+        MoqClientEngineEvent::ObjectRejected {
+            error,
+            needs_video_keyframe: true,
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert!(matches!(error.as_ref(), ObjectFailure::Subscription(_)));
+    let report = yams_diagnostics::DiagnosticReport::capture(error.as_ref());
+    assert_eq!(report.code(), "vp8.truncated_partition");
+    for part in ["moq.receive", "alias=2", "group=1", "object=0"] {
+        assert!(report.to_string().contains(part), "{report}");
+    }
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    link.send_keyframe(2);
+    assert!(link.client.can_accept_clean_upstream_eof());
+    let _ = link.client.poll_events();
+
+    // A late historical error is still reported to ordered consumers.
+    // It cannot invalidate a keyframe already received in group 2.
+    let (request, request_id) = link.start_video_fetch();
+    link.accept_fetch(request, request_id);
+    let stream = link.peer.streams().open(Dir::Uni).unwrap();
+    link.write(
+        stream,
+        UniStreamHeader::Fetch(FetchHeader { request_id })
+            .encode_to_bytes()
+            .unwrap(),
+    );
+    link.write(
+        stream,
+        FetchObjectRecord {
+            group_id: GroupId(0),
+            subgroup_id: SubgroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: Default::default(),
+            properties: vec![LocProperty::Timestamp(0)],
+            status: ObjectStatus::Normal,
+            payload: Bytes::from_static(&[0x51, 0, 0, 0x55]),
+        }
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    link.peer.send_stream(stream).finish().unwrap();
+    link.exchange();
+    let events = link.client.poll_events();
+    let [
+        MoqClientEngineEvent::ObjectRejected {
+            error,
+            needs_video_keyframe: false,
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert!(matches!(error.as_ref(), ObjectFailure::Fetch(_)));
+    assert!(
+        yams_diagnostics::DiagnosticReport::capture(error.as_ref())
+            .to_string()
+            .contains("standalone=false")
+    );
+    assert!(link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
 async fn late_reset_of_an_older_group_preserves_a_newer_recovery_boundary() {
     let mut link = QuicLink::subscribed_video(RequestId(64)).await;
     let stale = link.open_video(2);
@@ -628,6 +721,105 @@ async fn fetch_data_fin_waits_for_fetch_ok() {
         matches!(events.as_slice(), [MoqClientEngineEvent::FetchCompleted(batch)] if batch.objects.is_empty()),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn standalone_fetch_keeps_raw_objects_and_stops_decoding_at_the_first_gap() {
+    for early in [false, true] {
+        let mut link = QuicLink::with_video_catalog_mode(
+            RequestId(64),
+            MoqSessionMode::PullFetch {
+                track_name: "video".to_owned(),
+                start: Location::ZERO,
+                end: Location {
+                    group: GroupId(0),
+                    object: ObjectId(2),
+                },
+                group_order: GroupOrder::Ascending,
+            },
+        )
+        .await;
+        let request = link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Fetch(req) =
+            RequestStreamMessage::decode_exact(link.received(request)).unwrap()
+        else {
+            panic!("expected FETCH")
+        };
+        let id = req.request_id;
+        let _ = link.client.poll_events();
+        if !early {
+            link.accept_fetch(request, id);
+        }
+        let stream = link.peer.streams().open(Dir::Uni).unwrap();
+        link.write(
+            stream,
+            UniStreamHeader::Fetch(FetchHeader { request_id: id })
+                .encode_to_bytes()
+                .unwrap(),
+        );
+        let corrupt = Bytes::from_static(&[0x51, 0, 0, 0x55]);
+        for (i, payload) in [
+            make_synthetic_vp8_keyframe(),
+            corrupt.clone(),
+            make_synthetic_vp8_keyframe(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            link.write(
+                stream,
+                FetchObjectRecord {
+                    group_id: GroupId(0),
+                    subgroup_id: SubgroupId(0),
+                    object_id: ObjectId(i as u64),
+                    publisher_priority: Default::default(),
+                    properties: vec![LocProperty::Timestamp(i as u64 * 33_000)],
+                    status: ObjectStatus::Normal,
+                    payload,
+                }
+                .encode_to_bytes()
+                .unwrap(),
+            );
+        }
+        link.peer.send_stream(stream).finish().unwrap();
+        link.exchange();
+        if early {
+            assert!(link.client.poll_events().is_empty());
+            link.accept_fetch(request, id);
+        }
+        let events = link.client.poll_events();
+        let [MoqClientEngineEvent::FetchCompleted(batch)] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(batch.objects.len(), 3);
+        assert_eq!(batch.objects[1].payload, corrupt);
+        assert_eq!(
+            batch
+                .frame_prefix
+                .iter()
+                .filter(|item| item.frame.is_video_key_frame())
+                .count(),
+            1
+        );
+        let error = batch.decode_result.as_ref().unwrap_err();
+        assert!(matches!(error.as_ref(), ObjectFailure::Fetch(_)));
+        let client = MoqClientError::from(error.clone());
+        let report = yams_diagnostics::DiagnosticReport::capture(&client);
+        assert!(
+            yams_diagnostics::find_source::<codec_vp8::errors::Vp8CodecError>(&client).is_some()
+        );
+        assert_eq!(report.code(), "vp8.truncated_partition");
+        for part in [
+            "moq.fetch_object",
+            "request=2",
+            "standalone=true",
+            "object=1",
+            "moq.decode_video",
+            "codec=vp8",
+        ] {
+            assert!(report.to_string().contains(part), "{report}");
+        }
+    }
 }
 
 #[tokio::test]

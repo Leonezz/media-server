@@ -8,10 +8,7 @@ use codec_common::{
     video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
-use codec_hevc::{
-    hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize},
-    nalu::HevcNalUnit,
-};
+use codec_hevc::hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize};
 use codec_opus::{dops::OpusSpecificBox, head::OpusHead};
 use codec_vp8::vpcc::VpCodecConfigurationRecord;
 use media_core::StreamMetadata;
@@ -82,8 +79,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             ..
         } => {
             let rec = HevcDecoderConfigurationRecord::decode_exact(hvcc.clone())?;
-            let config = VideoConfig::from(rec);
-            config.validate_parameter_sets()?;
+            let config = VideoConfig::try_from(rec)?;
             let nalu_len_size = config.nalu_length_size();
             let dims = config
                 .dimensions()
@@ -102,7 +98,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             visual, av1c, btrt, ..
         } => {
             let rec = Av1CodecConfigurationRecord::decode_exact(av1c.clone())?;
-            let mut config = VideoConfig::from(rec);
+            let mut config = VideoConfig::try_from(rec)?;
             let w = (visual.width > 0).then(|| u32::from(visual.width));
             let h = (visual.height > 0).then(|| u32::from(visual.height));
             if let VideoConfig::Av1(ref mut av1_cfg) = config {
@@ -343,30 +339,16 @@ pub fn encode_video_sample_entry(
             ))
         }
         VideoConfig::Hevc(cfg) => {
-            let mut hvcc = match cfg.hvcc.as_ref() {
-                Some(rec) => rec.clone(),
-                None => {
-                    let sps = cfg.sps.as_ref().ok_or_else(|| {
-                        Mp4AdapterError::UnsupportedCodec(
-                            "HEVC VideoConfig missing both hvcC and SPS".to_owned(),
-                        )
-                    })?;
-                    let pps = cfg.pps.as_ref().ok_or_else(|| {
-                        Mp4AdapterError::UnsupportedCodec(
-                            "HEVC VideoConfig missing both hvcC and PPS".to_owned(),
-                        )
-                    })?;
-                    let vps_bytes = match cfg.vps.as_ref() {
-                        Some(vps) => vec![HevcNalUnit::from(vps).encode_to_bytes()?],
-                        None => Vec::new(),
-                    };
-                    let sps_bytes = vec![HevcNalUnit::from(sps).encode_to_bytes()?];
-                    let pps_bytes = vec![HevcNalUnit::from(pps).encode_to_bytes()?];
-                    HevcDecoderConfigurationRecord::from_parameter_sets(
-                        vps_bytes, sps_bytes, pps_bytes, sps,
-                    )
-                }
-            };
+            let mut hvcc = cfg.to_or_get_hvcc()?.ok_or_else(|| {
+                Mp4AdapterError::UnsupportedCodec(
+                    "HEVC VideoConfig missing both hvcC and SPS".to_owned(),
+                )
+            })?;
+            if cfg.hvcc.is_none() && cfg.pps.is_none() {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "HEVC VideoConfig missing both hvcC and PPS".to_owned(),
+                ));
+            }
             // Always normalize emitted MP4/fMP4/CMAF `hvcC` to 4-byte NALU length prefixes.
             hvcc.length_size = HevcNaluLengthSize::FourBytes;
             let hvcc_bytes = hvcc.encode_to_bytes()?;

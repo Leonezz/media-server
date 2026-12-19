@@ -169,7 +169,7 @@ impl WireInspect for AvcDecoderConfigurationRecord {
                     });
                 } else {
                     let chroma_for = |body: &[u8]| {
-                        let id = pps_sps_id(body)?;
+                        let id = pps_sps_id(body).ok()?;
                         let sps = sequence_parameter_sets
                             .iter()
                             .rev()

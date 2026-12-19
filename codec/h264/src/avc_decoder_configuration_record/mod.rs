@@ -159,16 +159,45 @@ impl AvcDecoderConfigurationRecord {
             })
     }
 
+    pub(crate) fn counts(sequences: usize, pictures: usize) -> H264CodecResult<(u8, u8)> {
+        let sps = u8::try_from(sequences).ok().filter(|n| *n <= 31).ok_or(
+            H264CodecError::ParameterField {
+                field: "num_of_sequence_parameter_sets",
+            },
+        )?;
+        let pps = u8::try_from(pictures).map_err(|_| H264CodecError::ParameterField {
+            field: "num_of_picture_parameter_sets",
+        })?;
+        Ok((sps, pps))
+    }
+
     /// Construct avcC from the advertised profile, compatibility and level bytes.
     /// The parameter sets can be absent when signalled out of band.
     pub fn try_from_parameter_sets(
         [profile, compatibility, level]: [u8; 3],
-        sps: Option<&Sps>,
-        pps: Option<&Pps>,
+        sps: &[Sps],
+        pps: &[Pps],
     ) -> H264CodecResult<Self> {
+        let (num_of_sequence_parameter_sets, num_of_picture_parameter_sets) =
+            Self::counts(sps.len(), pps.len())?;
+        if !sps.is_empty()
+            && let Some(missing) = pps.iter().find(|p| {
+                !sps.iter()
+                    .any(|s| s.seq_parameter_set_id == p.seq_parameter_set_id)
+            })
+        {
+            return Err(H264CodecError::MissingSps {
+                id: missing.seq_parameter_set_id,
+            });
+        }
         let sps_ext_related = match profile {
             100 | 110 | 122 | 144 | 244 => {
                 let fields = sps
+                    .iter()
+                    .find(|s| {
+                        pps.first()
+                            .is_none_or(|p| p.seq_parameter_set_id == s.seq_parameter_set_id)
+                    })
                     .and_then(|s| s.profile_idc_related.as_ref())
                     .ok_or_else(|| {
                         H264CodecError::SyntaxError("missing high-profile SPS fields".into())
@@ -191,18 +220,16 @@ impl AvcDecoderConfigurationRecord {
             length_size_minus_one: 3,
             reserved_3_bits_1: 0b111,
             reserved_6_bits_1: 0b111_111,
-            num_of_sequence_parameter_sets: u8::from(sps.is_some()),
+            num_of_sequence_parameter_sets,
             sequence_parameter_sets: sps
+                .iter()
                 .map(ParameterSetInAvcDecoderConfigurationRecord::<Sps>::try_new)
-                .transpose()?
-                .into_iter()
-                .collect(),
-            num_of_picture_parameter_sets: u8::from(pps.is_some()),
+                .collect::<H264CodecResult<_>>()?,
+            num_of_picture_parameter_sets,
             picture_parameter_sets: pps
+                .iter()
                 .map(ParameterSetInAvcDecoderConfigurationRecord::<Pps>::try_new)
-                .transpose()?
-                .into_iter()
-                .collect(),
+                .collect::<H264CodecResult<_>>()?,
             sps_ext_related,
         })
     }
@@ -221,8 +248,8 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
 
         Self::try_from_parameter_sets(
             [sps.profile_idc, compat, sps.level_idc],
-            Some(sps),
-            Some(pps),
+            std::slice::from_ref(sps),
+            std::slice::from_ref(pps),
         )
     }
 }

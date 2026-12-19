@@ -1,6 +1,18 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum CommentIssue {
+    #[error("empty field name")]
+    EmptyField,
+    #[error("field name must be printable ASCII excluding '='")]
+    InvalidField,
+    #[error("missing '=' delimiter")]
+    MissingDelimiter,
+}
+
+#[with_context]
 #[derive(Debug, Error)]
 pub enum OpusCodecError {
     #[error("wire codec error: {0}")]
@@ -63,14 +75,74 @@ pub enum OpusCodecError {
     #[error("invalid channel mapping (family {family}): {reason}")]
     InvalidChannelMapping { family: u8, reason: String },
 
-    #[error("invalid RFC 7845 OpusTags comment '{comment}': {reason}")]
+    #[context]
+    #[error("failed to decode OpusTags vendor")]
+    ReadVendor,
+
+    #[context]
+    #[error("failed to decode OpusTags comment")]
+    ReadComment,
+
+    #[context]
+    #[error("failed to encode OpusTags comment")]
+    WriteComment,
+
+    #[error("invalid OpusTags comment ({bytes} bytes): {issue}")]
     InvalidCommentTag {
-        comment: String,
-        reason: &'static str,
+        bytes: usize,
+        #[source]
+        issue: CommentIssue,
     },
 
-    #[error("invalid RFC 7845 R128 Q7.8 gain tag '{tag}={value}'")]
-    InvalidR128GainTag { tag: &'static str, value: String },
+    #[error("invalid R128 gain in comment {index} ({tag}, {bytes} bytes)")]
+    InvalidR128GainTag {
+        tag: &'static str,
+        index: usize,
+        bytes: usize,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+}
+
+impl Diagnostic for OpusCodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::ReadVendor(ref e) | Self::ReadComment(ref e) | Self::WriteComment(ref e) => {
+                return e.diagnostic();
+            }
+            Self::EmptyPacket => reason!("opus.empty_packet"),
+            Self::InvalidTocConfigIndex(index) => reason!("opus.toc_index", index),
+            Self::InvalidFrameCountCode(code) => reason!("opus.frame_count_code", code),
+            Self::OddCode1PayloadLength(bytes) => reason!("opus.code1_length", bytes),
+            Self::FrameLengthTooLarge(bytes) => reason!("opus.frame_length", bytes),
+            Self::InconsistentFramePacking { frame_count, .. } => {
+                reason!("opus.packing", frame_count)
+            }
+            Self::InvalidCode3Packet(_) => reason!("opus.code3_packet"),
+            Self::InvalidFrameCount(count) => reason!("opus.frame_count", count),
+            Self::PacketDurationExceeds120Ms { total_samples_48k } => {
+                reason!("opus.packet_duration", total_samples_48k)
+            }
+            Self::UnsupportedTocConfiguration { .. } => reason!("opus.toc_configuration"),
+            Self::InvalidMagicSignature { expected } => reason!("opus.magic", expected),
+            Self::UnsupportedVersion(version) => reason!("opus.version", version),
+            Self::InvalidChannelCount(channels) => reason!("opus.channel_count", channels),
+            Self::OutputGainOutOfRange(_) => reason!("opus.output_gain"),
+            Self::InvalidChannelMapping { family, .. } => reason!("opus.channel_mapping", family),
+            Self::InvalidCommentTag { issue, bytes } => {
+                let code = match issue {
+                    CommentIssue::EmptyField => "opus.empty_field",
+                    CommentIssue::InvalidField => "opus.invalid_field",
+                    CommentIssue::MissingDelimiter => "opus.missing_delimiter",
+                };
+                reason!(code, bytes)
+            }
+            Self::InvalidR128GainTag {
+                tag, index, bytes, ..
+            } => reason!("opus.r128_gain", tag, index, bytes),
+        })
+    }
 }
 
 pub type OpusCodecResult<T> = Result<T, OpusCodecError>;

@@ -174,7 +174,7 @@ impl RtmpClientEngine {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: "connect",
-                        code: "NetConnection.Connect.Rejected".into(),
+                        code: "NetConnection.Connect.Rejected",
                     });
                 }
 
@@ -215,7 +215,7 @@ impl RtmpClientEngine {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: "createStream",
-                        code: "NetStream.Create.Failed".to_owned(),
+                        code: "NetStream.Create.Failed",
                     });
                 }
 
@@ -261,7 +261,7 @@ impl RtmpClientEngine {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: "rpc_call",
-                        code: "NetStream.Publish.Rejected".to_owned(),
+                        code: "NetStream.Publish.Rejected",
                     });
                 }
             }
@@ -291,71 +291,60 @@ impl RtmpClientEngine {
             return Ok(());
         }
 
+        let failed_playback = matches!(
+            code.as_str(),
+            "NetStream.Play.StreamNotFound" | "NetStream.Play.Failed" | "NetStream.Play.Rejected"
+        );
+        let rejection_stage = match self.phase {
+            RtmpClientPhase::WaitingPlayStart { .. } if level == "error" || failed_playback => {
+                Some("play")
+            }
+            RtmpClientPhase::Playing { .. } if level == "error" || failed_playback => {
+                Some("playing")
+            }
+            RtmpClientPhase::WaitingPublishStart { .. }
+                if level == "error"
+                    || (code.starts_with("NetStream.Publish.")
+                        && code != "NetStream.Publish.Start") =>
+            {
+                Some("publish")
+            }
+            RtmpClientPhase::Publishing { .. } if level == "error" => Some("publishing"),
+            _ => None,
+        };
+        if let Some(stage) = rejection_stage {
+            self.phase = RtmpClientPhase::Closed;
+            return Err(RtmpClientError::CommandRejected {
+                stage,
+                code: public_status_code(&code),
+            });
+        }
         match self.phase {
-            RtmpClientPhase::WaitingPlayStart { stream_id } => {
-                if level == "error"
-                    || matches!(
-                        code.as_str(),
-                        "NetStream.Play.StreamNotFound"
-                            | "NetStream.Play.Failed"
-                            | "NetStream.Play.Rejected"
-                    )
-                {
-                    self.phase = RtmpClientPhase::Closed;
-                    return Err(RtmpClientError::CommandRejected {
-                        stage: "play",
-                        code: public_status_code(&code).to_owned(),
-                    });
-                }
-                if code == "NetStream.Play.Start" {
-                    self.phase = RtmpClientPhase::Playing { stream_id };
-                    self.events
-                        .push_back(RtmpClientEvent::PlayStarted { stream_id });
-                }
+            RtmpClientPhase::WaitingPlayStart { stream_id } if code == "NetStream.Play.Start" => {
+                self.phase = RtmpClientPhase::Playing { stream_id };
+                self.events
+                    .push_back(RtmpClientEvent::PlayStarted { stream_id });
             }
-            RtmpClientPhase::WaitingPublishStart { stream_id } => {
-                if level == "error"
-                    || (code.starts_with("NetStream.Publish.") && code != "NetStream.Publish.Start")
-                {
-                    self.phase = RtmpClientPhase::Closed;
-                    return Err(RtmpClientError::CommandRejected {
-                        stage: "publish",
-                        code: public_status_code(&code).to_owned(),
-                    });
-                }
-                if code == "NetStream.Publish.Start" {
-                    self.phase = RtmpClientPhase::Publishing { stream_id };
-                    self.events
-                        .push_back(RtmpClientEvent::PublishStarted { stream_id });
-                }
+            RtmpClientPhase::WaitingPublishStart { stream_id }
+                if code == "NetStream.Publish.Start" =>
+            {
+                self.phase = RtmpClientPhase::Publishing { stream_id };
+                self.events
+                    .push_back(RtmpClientEvent::PublishStarted { stream_id });
             }
-            RtmpClientPhase::Playing { .. } => {
+            RtmpClientPhase::Playing { .. }
                 if matches!(
                     code.as_str(),
                     "NetStream.Play.Stop"
                         | "NetStream.Play.Complete"
                         | "NetStream.Play.UnpublishNotify"
-                ) {
-                    self.events
-                        .push_back(RtmpClientEvent::StreamEnded { reason: code });
-                } else if level == "error" {
-                    self.phase = RtmpClientPhase::Closed;
-                    return Err(RtmpClientError::CommandRejected {
-                        stage: "playing",
-                        code: public_status_code(&code).to_owned(),
-                    });
-                }
-            }
-            RtmpClientPhase::Publishing { .. } if level == "error" => {
-                self.phase = RtmpClientPhase::Closed;
-                return Err(RtmpClientError::CommandRejected {
-                    stage: "publishing",
-                    code: public_status_code(&code).to_owned(),
-                });
+                ) =>
+            {
+                self.events
+                    .push_back(RtmpClientEvent::StreamEnded { reason: code });
             }
             _ => {}
         }
-
         Ok(())
     }
 }
@@ -363,6 +352,9 @@ impl RtmpClientEngine {
 // A remote description or arbitrary status code may echo the request URL.
 fn public_status_code(code: &str) -> &'static str {
     match code {
+        "NetStream.Play.Stop" => "NetStream.Play.Stop",
+        "NetStream.Play.Complete" => "NetStream.Play.Complete",
+        "NetStream.Play.UnpublishNotify" => "NetStream.Play.UnpublishNotify",
         "NetStream.Play.StreamNotFound" => "NetStream.Play.StreamNotFound",
         "NetStream.Play.Failed" => "NetStream.Play.Failed",
         "NetStream.Play.Rejected" => "NetStream.Play.Rejected",

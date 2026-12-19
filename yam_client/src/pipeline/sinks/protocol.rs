@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    http::{DefaultHttpBackend, redact_url_for_debug},
+    http::{DefaultHttpBackend, redact_url, redact_url_for_debug},
     sink::{ClientControl, SessionOptions},
 };
 use cmaf_client::client::{CmafClient, CmafClientConfig};
@@ -25,12 +25,14 @@ use crate::{
         SimulcastSpec,
     },
     errors::ClientError,
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge},
+    pipeline::{
+        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge, with_controls,
+    },
     tap::ClientTap,
     target::{
         ProtocolKind, build_client_auth, build_http_config, build_moq_cert_verification,
         build_tls_config, discover_moq_hashes, map_ice_policy, map_moq_underlay,
-        map_rtsp_transport, parse_headers, parse_ice_servers, redact_url_str,
+        map_rtsp_transport, parse_headers, parse_ice_servers,
     },
 };
 
@@ -93,7 +95,7 @@ pub fn spawn_protocol_push_sink(
                     .await?;
                 Ok(SinkReport {
                     kind: "rtmp-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.total_tx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -124,14 +126,14 @@ pub fn spawn_protocol_push_sink(
                     .await?;
                 Ok(SinkReport {
                     kind: "rtsp-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.total_tx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     stats: None,
                     detail: Some(serde_json::json!({
                         "peer_addr": report.peer_addr.to_string(),
-                        "session_id": report.session_id,
+                        "session_established": report.session_established,
                         "rtp_packets_sent": report.rtp_packets_sent,
                     })),
                 })
@@ -149,28 +151,24 @@ pub fn spawn_protocol_push_sink(
                     ..Default::default()
                 };
                 let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
-                let (ctrl_tx, ctrl_rx) = mpsc::channel::<WebRtcControl>(8);
-                let _stopper = spawn_cancel_bridge(
-                    cancel.clone(),
-                    hard_cancel,
-                    ctrl_tx.clone(),
-                    WebRtcControl::Client(ClientControl::Stop),
-                );
-                let restart_task = cfg.ice_restart_after.map(|after| {
-                    let tx = ctrl_tx.clone();
-                    let rebind = cfg.ice_restart_rebind;
-                    tokio::spawn(async move {
-                        tokio::time::sleep(after).await;
-                        let cmd = if rebind {
+                if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
+                    let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+                    let _stopper = spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
+                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?;
+                } else {
+                    let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+                    let _stopper = spawn_cancel_bridge(
+                        cancel, hard_cancel, ctrl_tx.clone(),
+                        WebRtcControl::Client(ClientControl::Stop),
+                    );
+                    let controls = cfg.ice_restart_after.into_iter().map(|after| {
+                        let cmd = if cfg.ice_restart_rebind {
                             WebRtcControl::RebindUdpAndRestart
                         } else {
                             WebRtcControl::IceRestart
                         };
-                        let _ = tx.send(cmd).await;
-                    })
-                });
-
-                if !cfg.simulcast.is_empty() {
+                        (after, cmd)
+                    }).collect();
                     let layers = cfg
                         .simulcast
                         .iter()
@@ -196,52 +194,14 @@ pub fn spawn_protocol_push_sink(
                         keyframe_request_tx: cfg.keyframe_tx.clone(),
                         ..Default::default()
                     };
-                    let res = client
-                        .push_with_spec(&cfg.url, spec, frame_rx, Some(ctrl_rx))
-                        .await;
-                    if let Some(t) = restart_task {
-                        t.abort();
-                    }
-                    res?;
-                } else {
-                    // Bridge WebRtcControl to ClientControl for single-layer push, or use push_with_spec
-                    // if ICE restart is requested so WebRtcControl is preserved.
-                    if cfg.ice_restart_after.is_some() {
-                        // Probe first frames to auto-detect codecs cleanly via push_with_spec or forward
-                        // Wait for first config frames, or run push when no ice restart is requested.
-                        let spec = WhipPublishSpec {
-                            video_codec: Some(RtpVideoCodec::H264),
-                            audio_codec: Some(RtpAudioCodec::Opus),
-                            keyframe_request_tx: cfg.keyframe_tx.clone(),
-                            ..Default::default()
-                        };
-                        let res = client
-                            .push_with_spec(&cfg.url, spec, frame_rx, Some(ctrl_rx))
-                            .await;
-                        if let Some(t) = restart_task {
-                            t.abort();
-                        }
-                        res?;
-                    } else {
-                        let (c_tx, c_rx) = mpsc::channel::<ClientControl>(4);
-                        let forwarder = tokio::spawn(async move {
-                            let mut ctrl_rx = ctrl_rx;
-                            while let Some(cmd) = ctrl_rx.recv().await {
-                                if let WebRtcControl::Client(c) = cmd
-                                    && c_tx.send(c).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        });
-                        let res = client.push(&cfg.url, frame_rx, Some(c_rx)).await;
-                        forwarder.abort();
-                        res?;
-                    }
+                    with_controls(
+                        client.push_with_spec(&cfg.url, spec, frame_rx, Some(ctrl_rx)),
+                        ctrl_tx, controls,
+                    ).await?;
                 }
                 Ok(SinkReport {
                     kind: "whip-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: 0,
                     bytes_sent: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -252,8 +212,7 @@ pub fn spawn_protocol_push_sink(
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
                 let discovered = tokio::select! {
                     _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
-                    result = tokio::time::timeout(cfg.global.connect_timeout, discover_moq_hashes(&cfg.global)) =>
-                        result.map_err(|_| ClientError::Timeout("discovering MoQ certificate"))??,
+                    result = discover_moq_hashes(&cfg.global) => result?,
                 };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
                 let publish_mode = match cfg.moq_publish_mode {
@@ -278,33 +237,32 @@ pub fn spawn_protocol_push_sink(
                 let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
-                let (kf_notify_tx, mut kf_notify_rx) = mpsc::unbounded_channel();
-                let kf_bridge = cfg.keyframe_tx.clone().map(|upstream| {
-                    tokio::spawn(async move {
-                        while kf_notify_rx.recv().await.is_some() {
-                            let _ = upstream.send(None);
+                let client = MoqClient::new(client_cfg).with_tap(tap);
+                if let Some(upstream) = cfg.keyframe_tx {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let forward = async move {
+                        while rx.recv().await.is_some() {
+                            // The source can reach EOF before the final publisher drain.
+                            if upstream.send(None).is_err() {
+                                break;
+                            }
                         }
-                    })
-                });
-                let res = MoqClient::new(client_cfg)
-                    .with_tap(tap)
-                    .push_with_keyframe_notify(
-                        &cfg.url,
-                        frame_rx,
-                        Some(ctrl_rx),
-                        Some(kf_notify_tx),
-                    )
-                    .await;
-                if let Some(t) = kf_bridge {
-                    t.abort();
+                    };
+                    let push = client.push_with_keyframe_notify(&cfg.url, frame_rx, Some(ctrl_rx), Some(tx));
+                    tokio::pin!(push);
+                    tokio::select! {
+                        result = &mut push => result,
+                        () = forward => push.await,
+                    }?;
+                } else {
+                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?;
                 }
-                res?;
                 Ok(SinkReport {
                     kind: match cfg.protocol {
                         ProtocolKind::MoqWebTransport => "moq-wt-push".into(),
                         _ => "moq-quic-push".into(),
                     },
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: 0,
                     bytes_sent: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -332,7 +290,7 @@ pub fn spawn_protocol_push_sink(
                     .await?;
                 Ok(SinkReport {
                     kind: "cmaf-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,

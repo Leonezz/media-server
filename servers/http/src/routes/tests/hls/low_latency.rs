@@ -96,9 +96,7 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
                 MediaFrameTimestamp::with_timestamp_nano(ts_ns),
             ),
             payload: VideoFrameUnit::Vp8 {
-                frame: Bytes::from_static(&[
-                    0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                ]),
+                frame: vp8_sample(key, (320, 180)),
             },
         };
         let af = MediaFrame::Audio {
@@ -458,9 +456,7 @@ async fn get_part_blocking_returns_part_arriving_right_before_cursor_check_witho
                     MediaFrameTimestamp::with_timestamp_nano(ts),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                    ]),
+                    frame: vp8_sample(key, (320, 180)),
                 },
             })
             .await
@@ -515,7 +511,7 @@ async fn get_part_blocking_returns_part_arriving_right_before_cursor_check_witho
                     MediaFrameTimestamp::with_timestamp_nano(ts),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[0x31, 0x02, 0x00, 0x01, 0x02]),
+                    frame: vp8_sample(false, (320, 180)),
                 },
             })
             .await

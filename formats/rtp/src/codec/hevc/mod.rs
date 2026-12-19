@@ -5,15 +5,28 @@
 
 pub mod parameters;
 
+use std::sync::Arc;
+
+use codec_common::{
+    errors::{CodecCommonError, CodecCommonResult},
+    video::VideoConfig,
+};
+
 use codec_hevc::nalu::{
     HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType, HevcTemporalIdPlus1,
+};
+use codec_hevc::{
+    errors::HevcCodecResult,
+    params::{HevcPps, HevcSps, HevcVps},
 };
 use tokio_util::bytes::{Bytes, BytesMut};
 use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
 use crate::{
-    errors::RtpError,
+    errors::{ReassemblyError, RtpError},
     header::{PayloadType, RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
@@ -51,16 +64,10 @@ impl HevcFuHeader {
         let start = (b & 0x80) != 0;
         let end = (b & 0x40) != 0;
         if start && end {
-            return Err(RtpError::HevcSequenceFailed(
-                "RFC 7798 §4.4.3 FU header MUST NOT set both S and E bits".to_owned(),
-            ));
+            return Err(RtpError::payload_field("hevc.fu_flags", b >> 6, 0, 2));
         }
         let raw_type = b & 0x3F;
-        if raw_type >= HEVC_RTP_AP_TYPE {
-            return Err(RtpError::HevcSequenceFailed(format!(
-                "invalid RFC 7798 FU inner NALU type {raw_type} (must be 0..=47)"
-            )));
-        }
+        check_media_type(raw_type)?;
         Ok(Self {
             start,
             end,
@@ -110,14 +117,12 @@ pub enum HevcRtpPacket {
 
 impl HevcRtpPacket {
     pub fn decode_payload(payload: Bytes) -> Result<Self, RtpError> {
-        if payload.len() < HevcNaluHeader::LEN {
-            return Err(RtpError::HevcSequenceFailed(
-                "truncated HEVC RTP payload (< 2 bytes)".to_owned(),
-            ));
-        }
+        let bytes = payload.len();
         let mut reader = ByteReader::from_bytes(payload);
         let payload_hdr = HevcNaluHeader::decode(&mut reader)
-            .map_err(|e| RtpError::HevcSequenceFailed(format!("invalid HEVC PayloadHdr: {e}")))?;
+            .ctx(RtpError::HevcSequenceFailed, |error| {
+                frame!("rtp.hevc_header", bytes).with_reason(error.diagnostic())
+            })?;
         match payload_hdr.nal_unit_type.as_u8() {
             0..=47 => Ok(Self::SingleNalu(HevcNalUnit::new(
                 payload_hdr,
@@ -126,43 +131,47 @@ impl HevcRtpPacket {
             HEVC_RTP_AP_TYPE => {
                 let mut units = Vec::new();
                 while !reader.is_empty() {
-                    if reader.remaining() < 2 {
-                        return Err(RtpError::HevcSequenceFailed(
-                            "truncated HEVC AP NALU size field".to_owned(),
-                        ));
-                    }
-                    let unit_len = reader.read_u16_be()? as usize;
-                    if unit_len < HevcNaluHeader::LEN || reader.remaining() < unit_len {
-                        return Err(RtpError::HevcSequenceFailed(format!(
-                            "invalid HEVC AP unit length {unit_len} (remaining {})",
-                            reader.remaining()
-                        )));
-                    }
-                    let unit_bytes = reader.read_bytes(unit_len)?;
-                    let nalu = HevcNalUnit::decode_exact(unit_bytes).map_err(|e| {
-                        RtpError::HevcSequenceFailed(format!("invalid NALU inside HEVC AP: {e}"))
-                    })?;
+                    let index = units.len();
+                    check_nalu_count(index + 1)?;
+                    let offset = bytes - reader.remaining();
+                    let size = reader
+                        .read_u16_be()
+                        .ctx(RtpError::HevcSequenceFailed, |error| {
+                            frame!("rtp.hevc_ap_length", index, offset)
+                                .with_reason(error.diagnostic())
+                        })? as usize;
+                    let unit =
+                        reader
+                            .read_bytes(size)
+                            .ctx(RtpError::HevcSequenceFailed, |error| {
+                                frame!("rtp.hevc_ap_data", index, offset, size)
+                                    .with_reason(error.diagnostic())
+                            })?;
+                    let nalu = HevcNalUnit::decode_exact(unit).ctx(
+                        RtpError::HevcSequenceFailed,
+                        |error| {
+                            frame!("rtp.hevc_ap_unit", index, offset, size)
+                                .with_reason(error.diagnostic())
+                        },
+                    )?;
+                    check_media_type(nalu.header.nal_unit_type.as_u8())?;
                     units.push(nalu);
                 }
                 if units.is_empty() {
-                    return Err(RtpError::HevcSequenceFailed(
-                        "empty RFC 7798 AP packet".to_owned(),
-                    ));
+                    return Err(RtpError::EmptyPayload);
                 }
                 Ok(Self::Aggregation(units))
             }
             HEVC_RTP_FU_TYPE => {
-                if reader.is_empty() {
-                    return Err(RtpError::HevcSequenceFailed(
-                        "truncated RFC 7798 FU packet missing FU header".to_owned(),
-                    ));
-                }
-                let fu_header = HevcFuHeader::try_from(reader.read_u8()?)?;
+                let raw = reader
+                    .read_u8()
+                    .ctx(RtpError::HevcSequenceFailed, |error| {
+                        frame!("rtp.hevc_fu_header", bytes).with_reason(error.diagnostic())
+                    })?;
+                let fu_header = HevcFuHeader::try_from(raw)?;
                 let fragment = reader.read_remaining_bytes();
                 if fragment.is_empty() {
-                    return Err(RtpError::HevcSequenceFailed(
-                        "empty RFC 7798 FU fragment payload".to_owned(),
-                    ));
+                    return Err(RtpError::EmptyPayload);
                 }
                 Ok(Self::Fragmentation {
                     layer_id: payload_hdr.layer_id,
@@ -172,10 +181,99 @@ impl HevcRtpPacket {
                 })
             }
             HEVC_RTP_PACI_TYPE => Ok(Self::Paci(reader.read_remaining_bytes())),
-            other => Err(RtpError::HevcSequenceFailed(format!(
-                "unsupported RFC 7798 payload header type {other}"
-            ))),
+            kind => Err(RtpError::UnsupportedHevcPayload { kind }),
         }
+    }
+}
+
+// Independently limit small NAL units expanded out of aggregation packets.
+fn check_nalu_count(count: usize) -> Result<(), RtpError> {
+    const MAX_NALUS: usize = 16_384;
+    if count > MAX_NALUS {
+        return Err(RtpError::payload_field(
+            "hevc.nalu_count",
+            count,
+            1,
+            MAX_NALUS,
+        ));
+    }
+    Ok(())
+}
+
+fn check_media_type(kind: u8) -> Result<(), RtpError> {
+    if kind >= HEVC_RTP_AP_TYPE {
+        return Err(RtpError::payload_field("hevc.nalu_type", kind, 0, 47));
+    }
+    Ok(())
+}
+
+fn validate_parameter_set(nalu: &HevcNalUnit) -> HevcCodecResult<()> {
+    match nalu.header.nal_unit_type {
+        HevcNaluType::VpsNut => HevcVps::try_from(nalu).map(|_| ()),
+        HevcNaluType::SpsNut => HevcSps::try_from(nalu).map(|_| ()),
+        HevcNaluType::PpsNut => HevcPps::try_from(nalu).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// Preserve every entry of the last complete batch of each kind. Inbound
+/// and outbound updates check references before changing the IRAP prefix.
+#[derive(Debug, Default, Clone)]
+struct ParameterSets {
+    prefix: Vec<HevcNalUnit>,
+    pending: Option<Vec<HevcNalUnit>>,
+    config: Option<Arc<(Vec<u8>, VideoConfig)>>,
+}
+
+impl ParameterSets {
+    fn update(&mut self, units: &mut Vec<HevcNalUnit>) -> CodecCommonResult<()> {
+        let Some(first) = units
+            .iter()
+            .find(|n| n.header.nal_unit_type.is_parameter_set())
+        else {
+            return Ok(());
+        };
+        let first_kind = first.header.nal_unit_type;
+        let previous = self.pending.as_ref().unwrap_or(&self.prefix);
+        let mut prefix = Vec::new();
+        let mut collect = |kind| -> HevcCodecResult<Vec<Bytes>> {
+            let source = if units.iter().any(|n| n.header.nal_unit_type == kind) {
+                &*units
+            } else {
+                previous
+            };
+            source
+                .iter()
+                .filter(|n| n.header.nal_unit_type == kind)
+                .map(|n| {
+                    prefix.push(n.clone());
+                    n.encode_to_bytes()
+                })
+                .collect()
+        };
+        let config = match VideoConfig::from_inband_hevc(
+            &collect(HevcNaluType::VpsNut)?,
+            &collect(HevcNaluType::SpsNut)?,
+            &collect(HevcNaluType::PpsNut)?,
+        ) {
+            // A parameter-only update of a single kind may precede its
+            // dependency. Keep it out of the active prefix until it resolves.
+            Err(CodecCommonError::MissingHevcReference { .. })
+                if units.iter().all(|n| n.header.nal_unit_type == first_kind) =>
+            {
+                self.pending = Some(prefix);
+                units.clear();
+                return Ok(());
+            }
+            result => result?,
+        };
+        *self = Self {
+            prefix,
+            pending: None,
+            config: config.map(Arc::new),
+        };
+        units.retain(|n| !n.header.nal_unit_type.is_parameter_set());
+        Ok(())
     }
 }
 
@@ -183,11 +281,17 @@ impl HevcRtpPacket {
 #[derive(Debug, Clone)]
 pub struct RtpHevcBufferItem {
     pub rtp_header: RtpHeader,
+    /// Random-access units include the complete, validated parameter prefix.
     pub nal_units: Vec<HevcNalUnit>,
-    pub vps: Option<HevcNalUnit>,
-    pub sps: Option<HevcNalUnit>,
-    pub pps: Option<HevcNalUnit>,
     pub is_irap: bool,
+    config: Option<Arc<(Vec<u8>, VideoConfig)>>,
+}
+
+impl RtpHevcBufferItem {
+    /// Snapshot at this unit. A later update in the same drain cannot change it.
+    pub fn inband_config(&self) -> Option<&(Vec<u8>, VideoConfig)> {
+        self.config.as_deref()
+    }
 }
 
 /// RFC 7798 HEVC RTP packetizer supporting Single NALU (`0..=47`), `AP` (`48`), and `FU` (`49`).
@@ -196,9 +300,7 @@ pub struct RtpHevcPacketizer {
     header: RtpHeader,
     mtu: usize,
     nal_units: Vec<HevcNalUnit>,
-    vps_nalus: Vec<HevcNalUnit>,
-    sps_nalus: Vec<HevcNalUnit>,
-    pps_nalus: Vec<HevcNalUnit>,
+    parameters: ParameterSets,
     origin_ns: Option<u64>,
     base_rtp_ts: u32,
     frame_timestamp_ns: u64,
@@ -216,9 +318,7 @@ impl RtpHevcPacketizer {
             header,
             mtu,
             nal_units: Vec::new(),
-            vps_nalus: Vec::new(),
-            sps_nalus: Vec::new(),
-            pps_nalus: Vec::new(),
+            parameters: ParameterSets::default(),
             origin_ns: None,
             base_rtp_ts,
             frame_timestamp_ns: 0,
@@ -256,14 +356,25 @@ impl RtpHevcPacketizer {
             let mut w = ByteWriter::new(&mut buf);
             ap_hdr
                 .encode(&mut w)
-                .map_err(|e| RtpError::HevcPacketizationFailed(e.to_string()))?;
-            for nalu in batch {
+                .ctx(RtpError::HevcPacketizationFailed, |error| {
+                    frame!("rtp.hevc_ap_header", count = batch.len())
+                        .with_reason(error.diagnostic())
+                })?;
+            for (index, nalu) in batch.iter().enumerate() {
                 let len = u16::try_from(nalu.encoded_len()).map_err(|_| {
-                    RtpError::HevcPacketizationFailed("AP NALU exceeds u16".to_owned())
+                    RtpError::payload_field(
+                        "hevc.ap_bytes",
+                        nalu.encoded_len(),
+                        HevcNaluHeader::LEN,
+                        u16::MAX as usize,
+                    )
                 })?;
                 w.write_u16_be(len);
                 nalu.encode(&mut w)
-                    .map_err(|e| RtpError::HevcPacketizationFailed(e.to_string()))?;
+                    .ctx(RtpError::HevcPacketizationFailed, |error| {
+                        frame!("rtp.hevc_ap_unit", index, bytes = len)
+                            .with_reason(error.diagnostic())
+                    })?;
             }
         }
         Ok(buf.freeze())
@@ -300,9 +411,13 @@ impl RtpPayloadizer for RtpHevcPacketizer {
             }
             if batch.len() == 1 {
                 let single = batch.pop().unwrap();
-                let bytes = single
-                    .encode_to_bytes()
-                    .map_err(|e| RtpError::HevcPacketizationFailed(e.to_string()))?;
+                let bytes =
+                    single
+                        .encode_to_bytes()
+                        .ctx(RtpError::HevcPacketizationFailed, |error| {
+                            frame!("rtp.hevc_single", max_payload_len)
+                                .with_reason(error.diagnostic())
+                        })?;
                 dst.push((false, bytes));
             } else {
                 let bytes = Self::encode_ap(batch)?;
@@ -333,9 +448,12 @@ impl RtpPayloadizer for RtpHevcPacketizer {
                     ap_bytes = HevcNaluHeader::LEN + 2 + nalu_len;
                     ap_batch.push(nalu);
                 } else {
-                    let bytes = nalu
-                        .encode_to_bytes()
-                        .map_err(|e| RtpError::HevcPacketizationFailed(e.to_string()))?;
+                    let bytes =
+                        nalu.encode_to_bytes()
+                            .ctx(RtpError::HevcPacketizationFailed, |error| {
+                                frame!("rtp.hevc_single", max_payload_len)
+                                    .with_reason(error.diagnostic())
+                            })?;
                     out.push((false, bytes));
                 }
             } else {
@@ -400,10 +518,14 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
     }
 
     fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
-        if self.origin_ns.is_none() {
-            self.origin_ns = Some(timestamp);
+        if self.frame_timestamp_ns != timestamp {
+            self.discard_unbuilt();
         }
         self.frame_timestamp_ns = timestamp;
+    }
+
+    fn discard_unbuilt(&mut self) {
+        self.nal_units.clear();
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -415,33 +537,29 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
     }
 
     fn packetize(&mut self, item: RtpPacketizerItem) -> Result<(), RtpError> {
-        let nalus = match item {
+        let mut nalus = match item {
             RtpPacketizerItem::Video(RtpPacketizerVideoItem::Hevc(hevc_item)) => hevc_item.nalus,
-            other => {
-                return Err(RtpError::HevcPacketizationFailed(format!(
-                    "expected hevc video item, got {:?}",
-                    other
-                )));
-            }
+            _ => return Err(RtpError::WrongPacketizer { expected: "hevc" }),
         };
-        let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
-        for nalu in nalus {
-            match nalu.header.nal_unit_type {
-                HevcNaluType::VpsNut => vps.push(nalu),
-                HevcNaluType::SpsNut => sps.push(nalu),
-                HevcNaluType::PpsNut => pps.push(nalu),
-                _ => self.nal_units.push(nalu),
-            }
+        check_nalu_count(self.nal_units.len() + nalus.len())?;
+        for (index, nalu) in nalus.iter().enumerate() {
+            check_media_type(nalu.header.nal_unit_type.as_u8())?;
+            validate_parameter_set(nalu).ctx(RtpError::HevcPacketizationFailed, |error| {
+                frame!(
+                    "rtp.hevc_parameter_set",
+                    index,
+                    kind = nalu.header.nal_unit_type.as_u8()
+                )
+                .with_reason(error.diagnostic())
+            })?;
         }
-        if !vps.is_empty() {
-            self.vps_nalus = vps;
-        }
-        if !sps.is_empty() {
-            self.sps_nalus = sps;
-        }
-        if !pps.is_empty() {
-            self.pps_nalus = pps;
-        }
+        let count = nalus.len();
+        self.parameters
+            .update(&mut nalus)
+            .ctx(RtpError::HevcPacketizationFailed, |e| {
+                frame!("rtp.hevc_configuration", count).with_reason(e.diagnostic())
+            })?;
+        self.nal_units.extend(nalus);
         Ok(())
     }
 
@@ -458,22 +576,17 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
             .nal_units
             .iter()
             .any(|n| n.header.nal_unit_type.is_random_access());
-        let mut frame_nalus = Vec::with_capacity(self.nal_units.len() + 3);
-        if has_irap {
-            frame_nalus.extend(
-                self.vps_nalus
-                    .iter()
-                    .chain(&self.sps_nalus)
-                    .chain(&self.pps_nalus)
-                    .cloned(),
-            );
-        }
+        let mut frame_nalus = if has_irap {
+            self.parameters.prefix.clone()
+        } else {
+            Vec::new()
+        };
         frame_nalus.append(&mut self.nal_units);
 
         let mut payloads = Vec::new();
         self.payloadize(frame_nalus, capacity, &mut payloads)?;
 
-        let base_wc = self.origin_ns.unwrap_or(self.frame_timestamp_ns);
+        let base_wc = *self.origin_ns.get_or_insert(self.frame_timestamp_ns);
         let rtp_ts = rtp_timestamp_from_pts_ns(
             self.frame_timestamp_ns,
             base_wc,
@@ -494,32 +607,87 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
 }
 
 #[derive(Debug)]
-struct InProgressHevcFu {
-    ssrc: u32,
-    header: HevcNaluHeader,
-    rtp_timestamp: u32,
-    last_seq: u16,
-    buf: BytesMut,
-}
-
-#[derive(Debug)]
 struct InProgressHevcAccessUnit {
     first_header: RtpHeader,
     nal_units: Vec<HevcNalUnit>,
-    is_irap: bool,
+    fragment: Option<(HevcNaluHeader, BytesMut)>,
+}
+
+impl InProgressHevcAccessUnit {
+    fn push(&mut self, nalu: HevcNalUnit, sequence: u16) -> Result<(), RtpError> {
+        check_nalu_count(self.nal_units.len() + 1)?;
+        validate_parameter_set(&nalu).ctx(RtpError::HevcSequenceFailed, |error| {
+            frame!(
+                "rtp.hevc_parameter_set",
+                sequence,
+                index = self.nal_units.len(),
+                kind = nalu.header.nal_unit_type.as_u8()
+            )
+            .with_reason(error.diagnostic())
+        })?;
+        self.nal_units.push(nalu);
+        Ok(())
+    }
+
+    fn receive(&mut self, packet: HevcRtpPacket, sequence: u16) -> Result<(), RtpError> {
+        let mismatch = ReassemblyError::FragmentMismatch {
+            codec: "hevc",
+            sequence,
+        };
+        let continuation =
+            matches!(&packet, HevcRtpPacket::Fragmentation { fu_header, .. } if !fu_header.start);
+        if continuation != self.fragment.is_some() {
+            return Err(mismatch.into());
+        }
+        match packet {
+            HevcRtpPacket::SingleNalu(nalu) => self.push(nalu, sequence)?,
+            HevcRtpPacket::Aggregation(nalus) => {
+                for nalu in nalus {
+                    self.push(nalu, sequence)?;
+                }
+            }
+            HevcRtpPacket::Fragmentation {
+                layer_id,
+                temporal_id_plus1,
+                fu_header,
+                fragment,
+            } => {
+                let header = HevcNaluHeader {
+                    nal_unit_type: fu_header.fu_type,
+                    layer_id,
+                    temporal_id_plus1,
+                };
+                if let Some((first, mut buf)) = self.fragment.take() {
+                    if first != header {
+                        return Err(mismatch.into());
+                    }
+                    buf.extend_from_slice(&fragment);
+                    if fu_header.end {
+                        self.push(HevcNalUnit::new(first, buf.freeze()), sequence)?;
+                    } else {
+                        self.fragment = Some((first, buf));
+                    }
+                } else {
+                    self.fragment = Some((header, BytesMut::from(fragment.as_ref())));
+                }
+            }
+            HevcRtpPacket::Paci(_) => {
+                return Err(RtpError::UnsupportedHevcPayload {
+                    kind: HEVC_RTP_PACI_TYPE,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// RFC 7798 HEVC RTP jitter-buffer sequencer & access-unit reassembler (`Single NALU` + `AP` + `FU`).
 #[derive(Debug)]
 pub struct RtpHevcSequencer {
     seq: RtpTrivialSequencer,
-    current_fu: Option<InProgressHevcFu>,
     current_au: Option<InProgressHevcAccessUnit>,
-    vps: Option<HevcNalUnit>,
-    sps: Option<HevcNalUnit>,
-    pps: Option<HevcNalUnit>,
+    parameters: ParameterSets,
     budget: crate::packet::sequencer::ReassemblyBudget,
-    fragment_gaps: yams_diagnostics::FailureCount,
     ready: Vec<RtpBufferItem>,
 }
 
@@ -527,13 +695,9 @@ impl RtpHevcSequencer {
     pub fn new(capacity: usize, initial_buffer_packets: usize) -> Self {
         Self {
             seq: RtpTrivialSequencer::new(capacity, initial_buffer_packets),
-            current_fu: None,
             current_au: None,
-            vps: None,
-            sps: None,
-            pps: None,
+            parameters: ParameterSets::default(),
             budget: Default::default(),
-            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -541,13 +705,9 @@ impl RtpHevcSequencer {
     pub fn new_realtime(capacity: usize) -> Self {
         Self {
             seq: RtpTrivialSequencer::new_realtime(capacity),
-            current_fu: None,
             current_au: None,
-            vps: None,
-            sps: None,
-            pps: None,
+            parameters: ParameterSets::default(),
             budget: Default::default(),
-            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -555,65 +715,48 @@ impl RtpHevcSequencer {
     pub fn new_passthru() -> Self {
         Self {
             seq: RtpTrivialSequencer::new_passthru(),
-            current_fu: None,
             current_au: None,
-            vps: None,
-            sps: None,
-            pps: None,
+            parameters: ParameterSets::default(),
             budget: Default::default(),
-            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
 
-    fn flush_current_au(&mut self) {
-        let Some(au) = self.current_au.take() else {
-            return;
+    fn flush_current_au(&mut self) -> Result<(), RtpError> {
+        let Some(mut au) = self.current_au.take() else {
+            return Ok(());
         };
-        if au.nal_units.is_empty()
-            && !(self.vps.is_some() && self.sps.is_some() && self.pps.is_some())
-        {
-            return;
+        self.parameters
+            .update(&mut au.nal_units)
+            .ctx(RtpError::HevcSequenceFailed, |e| {
+                frame!(
+                    "rtp.hevc_configuration",
+                    sequence = au.first_header.sequence_number,
+                    timestamp = au.first_header.timestamp
+                )
+                .with_reason(e.diagnostic())
+            })?;
+        if au.nal_units.is_empty() {
+            return Ok(());
+        }
+        let is_irap = au
+            .nal_units
+            .iter()
+            .any(|n| n.header.nal_unit_type.is_random_access());
+        if is_irap {
+            au.nal_units
+                .splice(..0, self.parameters.prefix.iter().cloned());
         }
         self.ready
             .push(RtpBufferItem::Video(RtpBufferVideoItem::Hevc(
                 RtpHevcBufferItem {
                     rtp_header: au.first_header,
                     nal_units: au.nal_units,
-                    vps: self.vps.clone(),
-                    sps: self.sps.clone(),
-                    pps: self.pps.clone(),
-                    is_irap: au.is_irap,
+                    is_irap,
+                    config: self.parameters.config.clone(),
                 },
             )));
-    }
-
-    fn ingest_nalu(&mut self, rtp_hdr: &RtpHeader, nalu: HevcNalUnit) {
-        match nalu.header.nal_unit_type {
-            HevcNaluType::VpsNut => {
-                self.vps = Some(nalu);
-                return;
-            }
-            HevcNaluType::SpsNut => {
-                self.sps = Some(nalu);
-                return;
-            }
-            HevcNaluType::PpsNut => {
-                self.pps = Some(nalu);
-                return;
-            }
-            _ => {}
-        }
-        let is_irap = nalu.header.nal_unit_type.is_random_access();
-        let au = self
-            .current_au
-            .get_or_insert_with(|| InProgressHevcAccessUnit {
-                first_header: rtp_hdr.clone(),
-                nal_units: Vec::new(),
-                is_irap: false,
-            });
-        au.is_irap |= is_irap;
-        au.nal_units.push(nalu);
+        Ok(())
     }
 
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
@@ -623,84 +766,30 @@ impl RtpHevcSequencer {
                 || unit.first_header.timestamp != pkt.header.timestamp
         }) {
             self.current_au = None;
-            self.current_fu = None;
         }
-
-        match HevcRtpPacket::decode_payload(pkt.payload)? {
-            HevcRtpPacket::SingleNalu(nalu) => {
-                self.current_fu = None;
-                self.ingest_nalu(&pkt.header, nalu);
-            }
-            HevcRtpPacket::Aggregation(nalus) => {
-                self.current_fu = None;
-                for nalu in nalus {
-                    self.ingest_nalu(&pkt.header, nalu);
-                }
-            }
-            HevcRtpPacket::Fragmentation {
-                layer_id,
-                temporal_id_plus1,
-                fu_header,
-                fragment,
-            } => {
-                if fu_header.start {
-                    let mut buf = BytesMut::with_capacity(fragment.len() * 2);
-                    buf.extend_from_slice(&fragment);
-                    self.current_fu = Some(InProgressHevcFu {
-                        ssrc: pkt.header.ssrc,
-                        header: HevcNaluHeader {
-                            nal_unit_type: fu_header.fu_type,
-                            layer_id,
-                            temporal_id_plus1,
-                        },
-                        rtp_timestamp: pkt.header.timestamp,
-                        last_seq: pkt.header.sequence_number,
-                        buf,
-                    });
-                } else if let Some(mut fu) = self.current_fu.take() {
-                    let contiguous = pkt.header.sequence_number == fu.last_seq.wrapping_add(1)
-                        && pkt.header.timestamp == fu.rtp_timestamp
-                        && pkt.header.ssrc == fu.ssrc
-                        && fu.header.nal_unit_type == fu_header.fu_type;
-                    if contiguous {
-                        fu.buf.extend_from_slice(&fragment);
-                        fu.last_seq = pkt.header.sequence_number;
-                        if fu_header.end {
-                            let nalu = HevcNalUnit::new(fu.header, fu.buf.freeze());
-                            self.ingest_nalu(&pkt.header, nalu);
-                        } else {
-                            self.current_fu = Some(fu);
-                        }
-                    } else if let Some(count) = self.fragment_gaps.record() {
-                        tracing::debug!(
-                            operation = "rtp.hevc_sequence",
-                            code = "rtp.fragment_gap",
-                            count,
-                            expected_seq = fu.last_seq.wrapping_add(1),
-                            got_seq = pkt.header.sequence_number,
-                            "dropping incomplete HEVC FU due to missing RTP sequence"
-                        );
-                    }
-                }
-            }
-            HevcRtpPacket::Paci(_) => {}
-        }
-
+        let sequence = pkt.header.sequence_number;
+        let bytes = pkt.payload.len();
+        let packet = HevcRtpPacket::decode_payload(pkt.payload)
+            .ctx(RtpError::HevcSequenceFailed, |error| {
+                frame!("rtp.hevc_payload", sequence, bytes).with_reason(error.diagnostic())
+            })?;
+        let au = self
+            .current_au
+            .get_or_insert_with(|| InProgressHevcAccessUnit {
+                first_header: pkt.header.clone(),
+                nal_units: Vec::new(),
+                fragment: None,
+            });
+        au.receive(packet, sequence)?;
         if pkt.header.marker {
-            self.current_fu = None;
-            // Ensure pure parameter-set packets with M=1 or VCL access units flush cleanly
-            if self.current_au.is_none()
-                && self.vps.is_some()
-                && self.sps.is_some()
-                && self.pps.is_some()
-            {
-                self.current_au = Some(InProgressHevcAccessUnit {
-                    first_header: pkt.header,
-                    nal_units: Vec::new(),
-                    is_irap: false,
-                });
+            if au.fragment.is_some() {
+                return Err(ReassemblyError::UnfinishedFragment {
+                    codec: "hevc",
+                    sequence,
+                }
+                .into());
             }
-            self.flush_current_au();
+            self.flush_current_au()?;
         }
         Ok(())
     }
@@ -710,9 +799,10 @@ impl RtpBufferedSequencer for RtpHevcSequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         let queued = self.seq.enqueue(packet);
         let drained = drain_ordered(self.seq.try_dump(), |pkt| {
+            let sequence = pkt.header.sequence_number;
             self.process_ordered_packet(pkt).inspect_err(|_| {
+                self.budget.reject(sequence);
                 self.current_au = None;
-                self.current_fu = None;
             })
         });
         queued.and(drained)
@@ -758,6 +848,241 @@ mod tests {
     }
 
     #[test]
+    fn failed_build_keeps_the_batch_retryable_until_a_new_timestamp() {
+        let mut p = RtpHevcPacketizer::with_mtu_and_ssrc(16, 42);
+        let header = p.rtp_header().clone();
+        let frame = || {
+            RtpPacketizerItem::Video(RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem {
+                nalus: vec![HevcNalUnit::new(
+                    HevcNaluHeader::new(HevcNaluType::IdrWRadl),
+                    Bytes::from_static(&[0x80]),
+                )],
+            }))
+        };
+        p.set_frame_timestamp_ns(0);
+        p.packetize(frame()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(p.build(), Err(RtpError::MTUTooSmall(16))));
+            assert_eq!(p.rtp_header().sequence_number, header.sequence_number);
+        }
+        p.set_frame_timestamp_ns(1_000_000_000);
+        p.mtu = 1200;
+        p.packetize(frame()).unwrap();
+        let output = p.build().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].header.sequence_number, header.sequence_number);
+        assert_eq!(output[0].header.timestamp, header.timestamp);
+        assert!(matches!(
+            HevcRtpPacket::decode_payload(output[0].payload.clone()).unwrap(),
+            HevcRtpPacket::SingleNalu(_)
+        ));
+    }
+
+    fn packet(sequence: u16, timestamp: u32, marker: bool, payload: Bytes) -> RtpTrivialPacket {
+        let header = RtpHeaderBuilder::new(Default::default())
+            .sequence_number(sequence)
+            .timestamp(timestamp)
+            .marker(marker)
+            .build();
+        RtpTrivialPacket::new(header, payload)
+    }
+
+    #[test]
+    fn bad_aggregation_identifies_the_inner_unit_and_the_actual_decode_error() {
+        use codec_hevc::errors::HevcCodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        for (suffix, operation) in [
+            (&[0][..], "rtp.hevc_ap_length"),
+            (&[0, 3, 0x26, 1][..], "rtp.hevc_ap_data"),
+            (&[0, 2, 0x26, 0][..], "rtp.hevc_ap_unit"),
+        ] {
+            let mut bytes = vec![0x60, 1, 0, 3, 0x26, 1, 0xaa];
+            bytes.extend_from_slice(suffix);
+            let mut seq = RtpHevcSequencer::new_passthru();
+            let error = seq.enqueue(packet(7, 10, true, bytes.into())).unwrap_err();
+            let report = DiagnosticReport::capture(&error).to_string();
+            for field in [operation, "index=1", "offset=7", "sequence=7"] {
+                assert!(report.contains(field), "{report}");
+            }
+            if operation == "rtp.hevc_ap_unit" {
+                assert!(matches!(
+                    find_source::<HevcCodecError>(&error),
+                    Some(HevcCodecError::InvalidTemporalIdPlus1(0))
+                ));
+            } else {
+                assert!(find_source::<wire_codec::WireCodecError>(&error).is_some());
+            }
+            assert!(seq.try_dump().is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_fu_continuation_or_paci_drops_the_suffix_not_the_next_unit() {
+        for (payload, code) in [
+            (&[0x62, 9, 0x53, 0xbb][..], "rtp.fragment_mismatch"), // layer
+            (&[0x62, 2, 0x53, 0xbb][..], "rtp.fragment_mismatch"), // temporal id
+            (&[0x62, 1, 0x54, 0xbb][..], "rtp.fragment_mismatch"), // type
+            (&[0x62, 1, 0x93, 0xbb][..], "rtp.fragment_mismatch"), // restart
+            (&[0x64, 1, 0, 0][..], "rtp.hevc_unsupported_payload"),
+        ] {
+            let mut seq = RtpHevcSequencer::new_passthru();
+            let good = Bytes::from_static(&[0x26, 1, 0xaa]);
+            let first = if code == "rtp.fragment_mismatch" {
+                Bytes::from_static(&[0x62, 1, 0x93, 0xaa])
+            } else {
+                good.clone()
+            };
+            seq.enqueue(packet(1, 10, false, first)).unwrap();
+            let error = seq
+                .enqueue(packet(2, 10, false, Bytes::from_static(payload)))
+                .unwrap_err();
+            assert_eq!(error.diagnostic().unwrap().code(), code);
+            let suffix = seq.enqueue(packet(3, 10, true, good.clone())).unwrap_err();
+            assert_eq!(suffix.diagnostic().unwrap().code(), "rtp.rejected_prefix");
+            assert!(seq.try_dump().is_empty());
+            seq.enqueue(packet(4, 11, true, good)).unwrap();
+            assert_eq!(seq.try_dump()[0].get_sequence_number(), 4);
+        }
+    }
+
+    #[test]
+    fn rejected_unit_cannot_install_a_parameter_set_or_replay_a_previous_frame() {
+        let (_, sps, _, _) = sample_hevc_config();
+        let mut seq = RtpHevcSequencer::new_passthru();
+        let header = HevcNalUnit::from(&sps).encode_to_bytes().unwrap();
+        seq.enqueue(packet(1, 10, false, header)).unwrap();
+        let error = seq
+            .enqueue(packet(2, 10, true, Bytes::from_static(&[0x44, 1])))
+            .unwrap_err();
+        assert!(
+            yams_diagnostics::find_source::<codec_hevc::errors::HevcCodecError>(&error).is_some()
+        );
+        assert!(seq.try_dump().is_empty());
+        seq.enqueue(packet(3, 20, true, Bytes::from_static(&[0x26, 1, 0xaa])))
+            .unwrap();
+        let ready = seq.try_dump();
+        let RtpBufferItem::Video(RtpBufferVideoItem::Hevc(item)) = &ready[0] else {
+            panic!("missing HEVC frame")
+        };
+        assert!(item.inband_config().is_none());
+        assert_eq!(item.nal_units.len(), 1);
+    }
+
+    #[test]
+    fn invalid_references_do_not_poison_the_next_irap() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let (vps, sps, mut pps, _) = sample_hevc_config();
+        let good = [vps.to_nalu(), sps.to_nalu(), pps.to_nalu()];
+        let idr = Bytes::from_static(&[0x26, 1, 0xaa]);
+        let mut seq = RtpHevcSequencer::new_passthru();
+        for (i, nalu) in good.iter().enumerate() {
+            seq.enqueue(packet(i as u16, 10, false, nalu.encode_to_bytes().unwrap()))
+                .unwrap();
+        }
+        seq.enqueue(packet(3, 10, true, idr.clone())).unwrap();
+        assert_eq!(seq.try_dump().len(), 1);
+
+        pps.sps_id = codec_hevc::params::HevcSpsId::try_new(1).unwrap();
+        let invalid = pps.to_nalu();
+        seq.enqueue(packet(4, 20, false, invalid.encode_to_bytes().unwrap()))
+            .unwrap();
+        let error = seq.enqueue(packet(5, 20, true, idr.clone())).unwrap_err();
+        assert!(matches!(
+            find_source::<CodecCommonError>(&error),
+            Some(CodecCommonError::MissingHevcReference { target_id: 1, .. })
+        ));
+        let report = DiagnosticReport::capture(&error).to_string();
+        for part in [
+            "rtp.hevc_configuration",
+            "sequence=4",
+            "timestamp=20",
+            "codec.hevc_reference",
+        ] {
+            assert!(report.contains(part), "{report}");
+        }
+        assert!(seq.try_dump().is_empty());
+        seq.enqueue(packet(6, 30, true, idr.clone())).unwrap();
+        let ready = seq.try_dump();
+        let RtpBufferItem::Video(RtpBufferVideoItem::Hevc(item)) = &ready[0] else {
+            panic!()
+        };
+        assert_eq!(item.nal_units[..3], good);
+        assert!(item.inband_config().is_some());
+
+        let mut tx = RtpHevcPacketizer::with_mtu_and_ssrc(1200, 42);
+        let video = |nalus| {
+            RtpPacketizerItem::Video(RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem {
+                nalus,
+            }))
+        };
+        tx.packetize(video(good.to_vec())).unwrap();
+        let err = tx
+            .packetize(video(vec![sps.to_nalu(), invalid]))
+            .unwrap_err();
+        assert_eq!(err.diagnostic().unwrap().code(), "codec.hevc_reference");
+        tx.packetize(video(vec![HevcNalUnit::decode_exact(idr).unwrap()]))
+            .unwrap();
+        let packets = tx.build().unwrap();
+        let HevcRtpPacket::Aggregation(units) =
+            HevcRtpPacket::decode_payload(packets[0].payload.clone()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(units[..3], good);
+    }
+
+    #[test]
+    fn split_configuration_updates_do_not_replace_an_active_chain_early() {
+        let (vps, mut sps, mut pps, _) = sample_hevc_config();
+        let mut seq = RtpHevcSequencer::new_passthru();
+        let original = [vps.to_nalu(), sps.to_nalu(), pps.to_nalu()];
+        for (i, nalu) in original.iter().enumerate() {
+            seq.enqueue(packet(
+                i as u16,
+                10,
+                i == 2,
+                nalu.encode_to_bytes().unwrap(),
+            ))
+            .unwrap();
+        }
+        assert!(seq.try_dump().is_empty());
+        sps.sps_id = codec_hevc::params::HevcSpsId::try_new(1).unwrap();
+        pps.sps_id = sps.sps_id;
+        let idr = Bytes::from_static(&[0x26, 1, 0xaa]);
+        seq.enqueue(packet(
+            3,
+            20,
+            true,
+            sps.to_nalu().encode_to_bytes().unwrap(),
+        ))
+        .unwrap();
+        seq.enqueue(packet(4, 30, true, idr.clone())).unwrap();
+        seq.enqueue(packet(
+            5,
+            40,
+            false,
+            pps.to_nalu().encode_to_bytes().unwrap(),
+        ))
+        .unwrap();
+        seq.enqueue(packet(6, 40, true, idr)).unwrap();
+
+        let frames = seq.try_dump();
+        assert_eq!(frames.len(), 2);
+        let expected = [original, [vps.to_nalu(), sps.to_nalu(), pps.to_nalu()]];
+        for (frame, prefix) in frames.iter().zip(expected) {
+            let RtpBufferItem::Video(RtpBufferVideoItem::Hevc(item)) = frame else {
+                panic!()
+            };
+            assert_eq!(item.nal_units[..3], prefix);
+            let (_, VideoConfig::Hevc(cfg)) = item.inband_config().unwrap() else {
+                panic!()
+            };
+            assert_eq!(cfg.sps.unwrap().to_nalu(), prefix[1]);
+        }
+    }
+
+    #[test]
     fn irap_includes_each_cached_pps_in_order() {
         let (vps, sps, mut pps, _) = sample_hevc_config();
         let first = HevcNalUnit::from(&pps);
@@ -789,6 +1114,19 @@ mod tests {
             panic!()
         };
         assert_eq!(&units[2..4], &[first, second]);
+        let mut seq = RtpHevcSequencer::new_passthru();
+        for packet in packets {
+            seq.enqueue(packet).unwrap();
+        }
+        let frames = seq.try_dump();
+        let RtpBufferItem::Video(RtpBufferVideoItem::Hevc(item)) = &frames[0] else {
+            panic!()
+        };
+        assert_eq!(item.nal_units, units);
+        let (_, VideoConfig::Hevc(cfg)) = item.inband_config().unwrap() else {
+            panic!()
+        };
+        assert_eq!(cfg.hvcc.as_ref().unwrap().arrays[2].nalus.len(), 2);
     }
 
     #[test]
@@ -866,16 +1204,51 @@ mod tests {
             panic!("expected HEVC buffer item");
         };
         assert!(item.is_irap);
-        assert_eq!(item.vps.as_ref(), Some(&vps_nalu));
-        assert_eq!(item.sps.as_ref(), Some(&sps_nalu));
-        assert_eq!(item.pps.as_ref(), Some(&pps_nalu));
-        assert_eq!(item.nal_units, vec![sei_nalu, idr_nalu]);
+        assert_eq!(
+            item.nal_units,
+            vec![vps_nalu, sps_nalu, pps_nalu, sei_nalu, idr_nalu]
+        );
+        assert_eq!(
+            item.inband_config().unwrap().1.dimensions(),
+            Some((1280, 720))
+        );
+    }
+
+    #[test]
+    fn hevc_sdp_synthesis_preserves_unrepresentable_depth_and_missing_data() {
+        use codec_hevc::{errors::HevcCodecError, params::HevcBitDepth};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let (_, _, _, mut cfg) = sample_hevc_config();
+        cfg.sps.as_mut().unwrap().bit_depth_chroma = HevcBitDepth::try_new(16).unwrap();
+        let error = RtpHevcFmtp::try_from(&cfg).unwrap_err();
+        assert!(matches!(
+            find_source::<HevcCodecError>(&error),
+            Some(HevcCodecError::HvccBitDepth {
+                field: "bit_depth_chroma",
+                bits: 16,
+                ..
+            })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "hevc.hvcc_bit_depth");
+        for part in [
+            "rtp.hevc_sprop",
+            "codec.build_hvcc",
+            "width=1280",
+            "bits=16",
+            "hvcc.rs",
+        ] {
+            assert!(report.to_string().contains(part), "{report}");
+        }
+        cfg.sps = None;
+        assert_eq!(RtpHevcFmtp::try_from(&cfg).unwrap(), RtpHevcFmtp::default());
     }
 
     #[test]
     fn test_hevc_fmtp_sprop_parameter_sets_roundtrip() {
         let (_, _, _, cfg) = sample_hevc_config();
-        let fmtp = RtpHevcFmtp::from(&cfg);
+        let fmtp = RtpHevcFmtp::try_from(&cfg).unwrap();
         let rendered = fmtp.to_string();
         assert!(rendered.contains("profile-id=1"));
         assert!(rendered.contains("level-id=120"));
@@ -891,16 +1264,139 @@ mod tests {
     }
 
     #[test]
+    fn hevc_sdp_rejects_corrupt_entries_even_after_a_valid_set_or_without_an_sps() {
+        use codec_hevc::errors::HevcCodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let (_, _, _, cfg) = sample_hevc_config();
+        let mut params = RtpHevcFmtp::try_from(&cfg).unwrap();
+        params.sprop_pps.push(Bytes::from_static(&[0x44, 1]));
+        let error = params
+            .to_string()
+            .parse::<RtpHevcFmtp>()
+            .unwrap()
+            .to_video_config()
+            .unwrap_err();
+        assert!(matches!(error, RtpError::HevcFmtpError(_)));
+        assert!(find_source::<HevcCodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error).to_string();
+        for expected in [
+            "rtp.hevc_config",
+            "codec.hevc_parameter",
+            "kind=pps",
+            "index=1",
+            "bytes=2",
+        ] {
+            assert!(report.contains(expected), "{report}");
+        }
+
+        let absent = RtpHevcFmtp::default();
+        assert!(absent.to_video_config().unwrap().is_none());
+        let mut partial = RtpHevcFmtp::try_from(&cfg).unwrap();
+        partial.sprop_sps.clear();
+        assert!(partial.to_video_config().unwrap().is_none());
+        partial.sprop_vps[0] = partial.sprop_pps[0].clone();
+        let error = partial.to_video_config().unwrap_err();
+        assert!(matches!(
+            find_source::<HevcCodecError>(&error),
+            Some(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::VpsNut,
+                actual: HevcNaluType::PpsNut
+            })
+        ));
+        let error = "sprop-pps=RAE="
+            .parse::<RtpHevcFmtp>()
+            .unwrap()
+            .to_video_config()
+            .unwrap_err();
+        assert!(find_source::<HevcCodecError>(&error).is_some());
+    }
+
+    #[test]
+    fn hevc_sdp_resolves_the_pps_chain_without_reordering_raw_parameters() {
+        use codec_hevc::params::{HevcSpsId, HevcVpsId};
+
+        let (mut vps, mut sps, mut pps, cfg) = sample_hevc_config();
+        let mut params = RtpHevcFmtp::try_from(&cfg).unwrap();
+        sps.sps_id = HevcSpsId::try_new(1).unwrap();
+        vps.vps_id = HevcVpsId::try_new(1).unwrap();
+        sps.vps_id = vps.vps_id;
+        pps.sps_id = sps.sps_id;
+        params.sprop_pps[0] = HevcNalUnit::from(pps).encode_to_bytes().unwrap();
+        assert!(params.to_video_config().is_err());
+        params
+            .sprop_sps
+            .push(HevcNalUnit::from(sps).encode_to_bytes().unwrap());
+        assert!(params.to_video_config().is_err());
+        params
+            .sprop_vps
+            .push(HevcNalUnit::from(vps).encode_to_bytes().unwrap());
+        let config = params.to_video_config().unwrap().unwrap();
+        assert_eq!(
+            (config.vps, config.sps, config.pps),
+            (Some(vps), Some(sps), Some(pps))
+        );
+        config.validate_parameter_sets().unwrap();
+        assert_eq!(RtpHevcFmtp::try_from(&config).unwrap(), params);
+    }
+
+    #[test]
+    fn hevc_parameter_lists_keep_base64_coordinates_and_the_decoded_prefix() {
+        use wire_codec::{BitHit, BitPos, NodeStatus, TextInspect};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let (_, _, _, cfg) = sample_hevc_config();
+        let mut params = RtpHevcFmtp::try_from(&cfg).unwrap();
+        params.sprop_vps.clear();
+        params.sprop_sps.clear();
+        let prefix = format!("\u{2603}\u{2606}=PRIVATE_VALUE;{params}, ");
+        let raw = format!("{prefix}PRIVATE_VALUE");
+        let inspected = RtpHevcFmtp::inspect_text(&raw);
+        let first = inspected.tree.find_by_path("sprop-pps[0]").unwrap();
+        let attached: Vec<_> = inspected.tree.attachments_for(first.id).collect();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].bytes, params.sprop_pps[0]);
+        let last = inspected.tree.find_by_path("sprop-pps[1]").unwrap();
+        assert_eq!(last.status, NodeStatus::Invalid);
+        assert_eq!(last.span.byte_range(), prefix.len()..raw.len());
+        assert_eq!(
+            inspected.tree.node_at_bit(BitPos::from_byte(prefix.len())),
+            BitHit::Node(last.id)
+        );
+        for error in [
+            inspected.parsed.unwrap_err(),
+            raw.parse::<RtpHevcFmtp>().unwrap_err(),
+        ] {
+            assert!(find_source::<base64::DecodeError>(&error).is_some());
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "rtp.invalid_base64");
+            let rendered = format!("{error} {error:?} {report}");
+            assert!(
+                rendered.contains("index=1")
+                    && rendered.contains(&format!("byte_offset={}", prefix.len())),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("PRIVATE_"));
+        }
+        let empty = RtpHevcFmtp::inspect_text(&prefix);
+        assert!(empty.parsed.is_err());
+        assert_eq!(
+            empty.tree.find_by_path("sprop-pps[1]").unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+
+    #[test]
     fn test_rtsp_describe_sdp_hevc_fmtp_to_base64_sps_end_to_end_inspect() {
         use std::borrow::Cow;
 
         use rtsp_formats::response::RtspResponse;
         use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, TextInspectWith};
 
-        use super::parameters::HevcFmtpSdpInspector;
+        use crate::codec::RtpFmtpSdpInspector;
 
         let (_, _, _, cfg) = sample_hevc_config();
-        let fmtp = RtpHevcFmtp::from(&cfg);
+        let fmtp = RtpHevcFmtp::try_from(&cfg).unwrap();
         let sdp_body = format!(
             "v=0\r\n\
              o=- 1001 1 IN IP4 127.0.0.1\r\n\
@@ -920,7 +1416,7 @@ mod tests {
             sdp_body.len()
         );
 
-        let report = RtspResponse::inspect_text_with(&raw_rtsp, &HevcFmtpSdpInspector);
+        let report = RtspResponse::inspect_text_with(&raw_rtsp, &RtpFmtpSdpInspector);
         assert!(report.is_ok(), "tree:\n{}", report.tree);
 
         // 1. RTSP status line token span
@@ -944,7 +1440,7 @@ mod tests {
             BitHit::Node(clock_node.id)
         );
 
-        // 3. Decoupled `HevcFmtpSdpInspector` expansion of `a=fmtp:96 ...`
+        // 3. Decoupled `RtpFmtpSdpInspector` expansion of `a=fmtp:96 ...`
         let prof_node = report
             .tree
             .find_by_path("body.media_description[0].attributes[1].fmtp.hevc_fmtp.profile-id")
@@ -989,7 +1485,7 @@ mod tests {
             &format!("Content-Length: {}", sdp_body.len()),
             &format!("Content-Length: {bad_len}"),
         );
-        let bad_rep = RtspResponse::inspect_text_with(&bad_rtsp, &HevcFmtpSdpInspector);
+        let bad_rep = RtspResponse::inspect_text_with(&bad_rtsp, &RtpFmtpSdpInspector);
         let bad_prof = bad_rep
             .tree
             .find_by_path("body.media_description[0].attributes[1].fmtp.hevc_fmtp.profile-id")

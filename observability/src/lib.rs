@@ -15,17 +15,36 @@ pub mod errors;
 pub mod event_layer;
 pub mod hub;
 pub mod introspect;
+#[cfg(feature = "host-logging")]
+mod log_filter;
 mod macros;
 #[cfg(feature = "otlp-config")]
 pub mod otlp;
 pub mod window;
 
+/// Apply as a global metadata filter on host subscribers, in addition to
+/// their configured verbosity. Quinn's DEBUG and TRACE call sites can dump
+/// transport errors and whole frames, including arbitrary peer close text.
+/// Application events with the reviewed connection code remain available.
+#[cfg(feature = "enabled")]
+pub fn allow_transport_log(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    *metadata.level() <= tracing::Level::INFO
+        || (target != "quinn_proto" && !target.starts_with("quinn_proto::"))
+}
+
 /// An immutable causal link to the span that registered a publication.
 /// Does not keep the request or its span alive for the duration of the stream.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default)]
 pub struct PublicationTrace {
     #[cfg(feature = "otlp")]
-    context: Option<opentelemetry::trace::SpanContext>,
+    context: Option<std::sync::Arc<opentelemetry::trace::SpanContext>>,
+}
+
+impl std::fmt::Debug for PublicationTrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicationTrace").finish_non_exhaustive()
+    }
 }
 
 impl PublicationTrace {
@@ -38,7 +57,9 @@ impl PublicationTrace {
             let span = cx.span();
             let context = span.span_context();
             Self {
-                context: context.is_valid().then(|| context.clone()),
+                context: context
+                    .is_valid()
+                    .then(|| std::sync::Arc::new(context.clone())),
             }
         }
         #[cfg(not(feature = "otlp"))]
@@ -47,7 +68,7 @@ impl PublicationTrace {
 
     pub fn link_current(&self) {
         #[cfg(feature = "otlp")]
-        if let Some(context) = &self.context {
+        if let Some(context) = self.context.as_deref() {
             use tracing_opentelemetry::OpenTelemetrySpanExt;
             tracing::Span::current().add_link(context.clone());
         }
@@ -71,6 +92,8 @@ pub use event_layer::{
 pub use hub::snapshot_json_schema;
 pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport, TelemetryRuntime};
 pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeReport};
+#[cfg(feature = "host-logging")]
+pub use log_filter::env_filter_or;
 #[cfg(feature = "otlp-config")]
 pub use otlp::{OtlpConfig, OtlpEndpoint, OtlpRuntime};
 pub use window::{

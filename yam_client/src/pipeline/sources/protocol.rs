@@ -1,15 +1,19 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    http::{DefaultHttpBackend, redact_url_for_debug},
+    http::{DefaultHttpBackend, redact_url, redact_url_for_debug},
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
 };
 use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
 use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
-use media_core::delivery::DeliveryPolicy;
-use moq_client::client::{MoqClient, MoqClientConfig, MoqControl};
+use media_core::{MediaFrame, delivery::DeliveryPolicy};
+use moq_client::{
+    client::{MoqClient, MoqClientConfig, MoqControl},
+    engine::MoqFetchBatch,
+    errors::MoqClientError,
+};
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
     transport::params::SubscriptionFilter,
@@ -20,6 +24,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WebRtcControl};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     cli::{
@@ -27,12 +32,12 @@ use crate::{
         TimedLayerSwitch, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSourceHandle, SourceReport, spawn_cancel_bridge},
+    pipeline::{MediaSourceHandle, SourceReport, spawn_cancel_bridge, with_controls},
     tap::ClientTap,
     target::{
         ProtocolKind, build_http_config, build_moq_cert_verification, build_tls_config,
         discover_moq_hashes, map_ice_policy, map_moq_underlay, map_rtsp_transport, map_whep_mode,
-        parse_headers, parse_ice_servers, redact_url_str,
+        parse_headers, parse_ice_servers,
     },
 };
 
@@ -119,7 +124,7 @@ pub fn spawn_protocol_pull_source(
                     .await?;
                 Ok(SourceReport {
                     kind: "httpflv".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -155,7 +160,7 @@ pub fn spawn_protocol_pull_source(
                     .await?;
                 Ok(SourceReport {
                     kind: "httpfmp4".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -187,18 +192,16 @@ pub fn spawn_protocol_pull_source(
                     ctrl_tx.clone(),
                     ClientControl::Stop,
                 );
-                let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
-                let report_res = HlsClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap)
-                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
-                    .await;
-                for t in sched {
-                    t.abort();
-                }
-                let report = report_res?;
+                let client = HlsClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
+                let report = with_controls(
+                    client.pull(&url, &mut sink, Some(&mut ctrl_rx)),
+                    ctrl_tx,
+                    adaptive_http_controls(&cfg),
+                )
+                .await?;
                 Ok(SourceReport {
                     kind: "hls".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -232,18 +235,16 @@ pub fn spawn_protocol_pull_source(
                     ctrl_tx.clone(),
                     ClientControl::Stop,
                 );
-                let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
-                let report_res = DashClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap)
-                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
-                    .await;
-                for t in sched {
-                    t.abort();
-                }
-                let report = report_res?;
+                let client = DashClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
+                let report = with_controls(
+                    client.pull(&url, &mut sink, Some(&mut ctrl_rx)),
+                    ctrl_tx,
+                    adaptive_http_controls(&cfg),
+                )
+                .await?;
                 Ok(SourceReport {
                     kind: "dash".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -278,7 +279,7 @@ pub fn spawn_protocol_pull_source(
                     .await?;
                 Ok(SourceReport {
                     kind: "rtmp".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -307,29 +308,27 @@ pub fn spawn_protocol_pull_source(
                     ctrl_tx.clone(),
                     ClientControl::Stop,
                 );
-                let kf_task = cfg.request_keyframe_after.map(|after| {
-                    let tx = ctrl_tx.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(after).await;
-                        let _ = tx.send(ClientControl::RequestKeyFrame).await;
-                    })
-                });
-                let report = RtspClient::new(client_cfg)
-                    .with_tap(tap)
-                    .pull(&cfg.url, &mut sink, Some(&mut ctrl_rx))
-                    .await?;
-                if let Some(t) = kf_task {
-                    t.abort();
-                }
+                let controls = cfg
+                    .request_keyframe_after
+                    .into_iter()
+                    .map(|after| (after, ClientControl::RequestKeyFrame))
+                    .collect();
+                let client = RtspClient::new(client_cfg).with_tap(tap);
+                let report = with_controls(
+                    client.pull(&cfg.url, &mut sink, Some(&mut ctrl_rx)),
+                    ctrl_tx,
+                    controls,
+                )
+                .await?;
                 Ok(SourceReport {
                     kind: "rtsp".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "peer_addr": report.peer_addr.to_string(),
-                        "session_id": report.session_id,
+                        "session_established": report.session_established,
                         "rtp_packets_received": report.rtp_packets_received,
                         "udp_fell_back_to_tcp": report.udp_fell_back_to_tcp,
                     })),
@@ -355,18 +354,16 @@ pub fn spawn_protocol_pull_source(
                     ctrl_tx.clone(),
                     WebRtcControl::Client(ClientControl::Stop),
                 );
-                let sched = spawn_whep_controls(&cfg, ctrl_tx);
-                let res = WebRtcClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap)
-                    .pull_with_webrtc_control(&cfg.url, &mut sink, Some(ctrl_rx))
-                    .await;
-                for t in sched {
-                    t.abort();
-                }
-                res?;
+                let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
+                with_controls(
+                    client.pull_with_webrtc_control(&cfg.url, &mut sink, Some(ctrl_rx)),
+                    ctrl_tx,
+                    whep_controls(&cfg),
+                )
+                .await?;
                 Ok(SourceReport {
                     kind: "whep".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -376,8 +373,7 @@ pub fn spawn_protocol_pull_source(
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
                 let discovered = tokio::select! {
                     _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
-                    result = tokio::time::timeout(cfg.global.connect_timeout, discover_moq_hashes(&cfg.global)) =>
-                        result.map_err(|_| ClientError::Timeout("discovering MoQ certificate"))??,
+                    result = discover_moq_hashes(&cfg.global) => result?,
                 };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
                 let subscription_filter = match cfg.moq_fetch {
@@ -410,33 +406,27 @@ pub fn spawn_protocol_pull_source(
                             cancel_fetch.cancelled().await;
                             hard_cancel_fetch.cancel();
                         }));
+                    let end = Location {
+                        group: GroupId(10),
+                        object: ObjectId(1000),
+                    };
                     let batch = client
-                        .fetch(
-                            &cfg.url,
-                            "video",
-                            Location::ZERO,
-                            Location {
-                                group: GroupId(10),
-                                object: ObjectId(1000),
-                            },
-                        )
-                        .await?;
+                        .fetch(&cfg.url, "video", Location::ZERO, end)
+                        .await
+                        .ctx(ClientError::MoqFetch, |e| {
+                            frame!(
+                                "client.moq_fetch",
+                                end_group = end.group.0,
+                                end_object = end.object.0
+                            )
+                            .with_reason(e.diagnostic())
+                        })?;
                     drop(stopper);
                     let objects_len = batch.objects.len();
-                    let frames_len = batch.frames.len() as u64;
-                    for seq_frame in batch.frames {
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            res = frame_tx.send(seq_frame.frame) => {
-                                if res.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let frames_len = deliver_fetch(batch, &frame_tx, &cancel).await?;
                     return Ok(SourceReport {
                         kind: "moq-fetch".into(),
-                        target: Some(redact_url_str(&cfg.url)),
+                        target: Some(redact_url(&cfg.url)),
                         frames_emitted: frames_len,
                         bytes_received: 0,
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -452,20 +442,18 @@ pub fn spawn_protocol_pull_source(
                     ctrl_tx.clone(),
                     MoqControl::Client(ClientControl::Stop),
                 );
-                let sched = spawn_moq_controls(&cfg, ctrl_tx);
-                let res = client
-                    .pull_with_moq_control(&cfg.url, sink, Some(ctrl_rx))
-                    .await;
-                for t in sched {
-                    t.abort();
-                }
-                res?;
+                with_controls(
+                    client.pull_with_moq_control(&cfg.url, sink, Some(ctrl_rx)),
+                    ctrl_tx,
+                    moq_controls(&cfg),
+                )
+                .await?;
                 Ok(SourceReport {
                     kind: match cfg.protocol {
                         ProtocolKind::MoqWebTransport => "moq-wt".into(),
                         _ => "moq-quic".into(),
                     },
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -487,122 +475,147 @@ pub fn spawn_protocol_pull_source(
     })
 }
 
-fn spawn_adaptive_http_controls(
-    cfg: &ProtocolPullConfig,
-    tx: mpsc::Sender<ClientControl>,
-) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut handles = Vec::new();
-    for sw in &cfg.switch_layer_after {
-        let tx = tx.clone();
-        let after = sw.after;
-        let rid = sw.rid.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = tx.send(ClientControl::SelectLayer(rid)).await;
-        }));
+async fn deliver_fetch(
+    batch: MoqFetchBatch,
+    tx: &mpsc::Sender<MediaFrame>,
+    cancel: &CancellationToken,
+) -> ClientResult<u64> {
+    let objects = batch.objects.len();
+    drop(batch.objects);
+    let mut delivered = 0;
+    for item in batch.frame_prefix {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = tx.send(item.frame) => {
+                if result.is_err() {
+                    break;
+                }
+                delivered += 1;
+            }
+        }
     }
-    if let Some(after) = cfg.auto_layer_after {
-        let tx = tx.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = tx.send(ClientControl::SelectLayer(String::new())).await;
-        }));
-    }
-    handles
+    batch
+        .decode_result
+        .map_err(MoqClientError::from)
+        .ctx(ClientError::MoqFetch, |e| {
+            frame!("client.deliver_moq_fetch", objects, delivered).with_reason(e.diagnostic())
+        })?;
+    Ok(delivered)
 }
 
-fn spawn_whep_controls(
+fn layer_switches(
     cfg: &ProtocolPullConfig,
-    tx: mpsc::Sender<WebRtcControl>,
-) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut handles = Vec::new();
-    if let Some(initial) = &cfg.layer {
-        let tx = tx.clone();
-        let rid = initial.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = tx
-                .send(WebRtcControl::Client(ClientControl::SelectLayer(rid)))
-                .await;
-        }));
-    }
-    for sw in &cfg.switch_layer_after {
-        let tx = tx.clone();
-        let after = sw.after;
-        let rid = sw.rid.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = tx
-                .send(WebRtcControl::Client(ClientControl::SelectLayer(rid)))
-                .await;
-        }));
-    }
+) -> impl Iterator<Item = (Duration, ClientControl)> + '_ {
+    cfg.switch_layer_after
+        .iter()
+        .map(|sw| (sw.after, ClientControl::SelectLayer(sw.rid.clone())))
+}
+
+fn adaptive_http_controls(cfg: &ProtocolPullConfig) -> Vec<(Duration, ClientControl)> {
+    let mut controls: Vec<_> = layer_switches(cfg).collect();
     if let Some(after) = cfg.auto_layer_after {
-        let tx = tx.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = tx.send(WebRtcControl::AutoLayer).await;
-        }));
+        controls.push((after, ClientControl::SelectLayer(String::new())));
     }
-    if let Some(after) = cfg.request_keyframe_after {
-        let tx = tx.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = tx
-                .send(WebRtcControl::Client(ClientControl::RequestKeyFrame))
-                .await;
-        }));
+    controls
+}
+
+fn live_controls(cfg: &ProtocolPullConfig) -> impl Iterator<Item = (Duration, ClientControl)> + '_ {
+    let initial = cfg.layer.iter().map(|rid| {
+        (
+            Duration::from_millis(200),
+            ClientControl::SelectLayer(rid.clone()),
+        )
+    });
+    let keyframe = cfg
+        .request_keyframe_after
+        .map(|after| (after, ClientControl::RequestKeyFrame));
+    initial.chain(layer_switches(cfg)).chain(keyframe)
+}
+
+fn whep_controls(cfg: &ProtocolPullConfig) -> Vec<(Duration, WebRtcControl)> {
+    let mut controls: Vec<_> = live_controls(cfg)
+        .map(|(after, cmd)| (after, WebRtcControl::Client(cmd)))
+        .collect();
+    if let Some(after) = cfg.auto_layer_after {
+        controls.push((after, WebRtcControl::AutoLayer));
     }
     if let Some(after) = cfg.ice_restart_after {
-        let tx = tx.clone();
-        let rebind = cfg.ice_restart_rebind;
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let cmd = if rebind {
-                WebRtcControl::RebindUdpAndRestart
-            } else {
-                WebRtcControl::IceRestart
-            };
-            let _ = tx.send(cmd).await;
-        }));
+        let cmd = if cfg.ice_restart_rebind {
+            WebRtcControl::RebindUdpAndRestart
+        } else {
+            WebRtcControl::IceRestart
+        };
+        controls.push((after, cmd));
     }
-    handles
+    controls
 }
 
-fn spawn_moq_controls(
-    cfg: &ProtocolPullConfig,
-    tx: mpsc::Sender<MoqControl>,
-) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut handles = Vec::new();
-    if let Some(initial) = &cfg.layer {
-        let tx = tx.clone();
-        let rid = initial.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = tx
-                .send(MoqControl::Client(ClientControl::SelectLayer(rid)))
-                .await;
-        }));
+fn moq_controls(cfg: &ProtocolPullConfig) -> Vec<(Duration, MoqControl)> {
+    live_controls(cfg)
+        .map(|(after, cmd)| (after, MoqControl::Client(cmd)))
+        .collect()
+}
+
+#[tokio::test]
+async fn standalone_fetch_delivers_the_prefix_and_reports_failed_media() {
+    use client_utils::sink::SequencedMediaFrame;
+    use moq_client::errors::ObjectFailure;
+    use yams_diagnostics::{ContextError, find_source, reason};
+
+    let prefix = || {
+        vec![SequencedMediaFrame {
+            frame_seq: 1,
+            received_at: Instant::now(),
+            frame: MediaFrame::Metadata {
+                timestamp_nano: 7,
+                metadata: Default::default(),
+            },
+        }]
+    };
+    let (tx, mut rx) = mpsc::channel(1);
+    let error = ContextError::with_frame(
+        std::io::Error::other("PRIVATE_CONTENT"),
+        frame!("moq.fetch_object", object = 2u64).with_reason(reason!("moq.test_corrupt")),
+    )
+    .into_variant(ObjectFailure::Fetch);
+    let cancel = CancellationToken::new();
+    let err = deliver_fetch(
+        MoqFetchBatch {
+            objects: vec![],
+            frame_prefix: prefix(),
+            decode_result: Err(error.into()),
+        },
+        &tx,
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rx.try_recv().unwrap().get_presentation_timestamp_ns(), 7);
+    assert!(matches!(err, ClientError::MoqFetch(_)));
+    assert!(find_source::<std::io::Error>(&err).is_some());
+    let report = err.public_message();
+    for part in [
+        "client.deliver_moq_fetch",
+        "delivered=1",
+        "object=2",
+        "moq.test_corrupt",
+    ] {
+        assert!(report.contains(part), "{report}");
     }
-    for sw in &cfg.switch_layer_after {
-        let tx = tx.clone();
-        let after = sw.after;
-        let rid = sw.rid.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = tx
-                .send(MoqControl::Client(ClientControl::SelectLayer(rid)))
-                .await;
-        }));
-    }
-    if let Some(after) = cfg.request_keyframe_after {
-        let tx = tx.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = tx
-                .send(MoqControl::Client(ClientControl::RequestKeyFrame))
-                .await;
-        }));
-    }
-    handles
+    assert!(!report.contains("PRIVATE_CONTENT"));
+    drop(rx);
+    assert_eq!(
+        deliver_fetch(
+            MoqFetchBatch {
+                objects: vec![],
+                frame_prefix: prefix(),
+                decode_result: Ok(()),
+            },
+            &tx,
+            &cancel
+        )
+        .await
+        .unwrap(),
+        0
+    );
 }

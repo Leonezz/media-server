@@ -81,6 +81,15 @@ impl ReassemblyBudget {
     pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
     const MAX_PACKETS: usize = 8192;
 
+    /// An invalid packet before the marker also invalidates later packets
+    /// belonging to this unit. The caller returns the original typed error.
+    pub(crate) fn reject(&mut self, sequence: u16) {
+        if self.sample.is_some() {
+            self.failure
+                .get_or_insert(ReassemblyError::RejectedPrefix { sequence });
+        }
+    }
+
     pub(crate) fn admit(&mut self, pkt: &RtpTrivialPacket) -> Result<(), RtpError> {
         let key = (pkt.header.ssrc, pkt.header.timestamp);
         if self.sample != Some(key) {
@@ -226,7 +235,7 @@ mod media {
         let header = crate::header::RtpHeaderBuilder::new(Default::default())
             .timestamp(u32::MAX - 1)
             .build();
-        let frame = RtpH264BufferItem::new(Vec::new(), header, None, Some(3), None, None);
+        let frame = RtpH264BufferItem::new(Vec::new(), header, None, Some(3));
         let item = RtpBufferItem::Video(RtpBufferVideoItem::H264(frame));
         assert_eq!(item.rtp_timestamp(), 1);
     }

@@ -121,10 +121,10 @@ fn shutdown_flushes_real_spans_with_parentage_and_links_using_distinct_trace_ids
                 let _offer = tracing::info_span!(target:"yams.span","whep.offer").entered();
                 let _subscribe =
                     tracing::info_span!(target:"yams.span","stream.subscribe").entered();
-                publication.link_current();
+                publication.clone().link_current();
             }
         });
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
     });
     let spans = worker.join().unwrap();
     assert_eq!(spans.len(), 6);
@@ -153,7 +153,7 @@ fn shutdown_flushes_real_spans_with_parentage_and_links_using_distinct_trace_ids
 
 #[test]
 fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subsequent_batches() {
-    let (config, worker) = collector(3, |i, stream| match i {
+    let (config, worker) = collector(5, |i, stream| match i {
         0 => reply(stream, "403 Forbidden", b"denied"),
         1 => reply(
             stream,
@@ -166,6 +166,18 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
             }
             .encode_to_vec(),
         ),
+        2 => reply(stream, "200 OK", b"\xffPRIVATE"),
+        3 => reply(
+            stream,
+            "200 OK",
+            &ExportTraceServiceResponse {
+                partial_success: Some(ExportTracePartialSuccess {
+                    rejected_spans: -1,
+                    error_message: "PRIVATE".into(),
+                }),
+            }
+            .encode_to_vec(),
+        ),
         _ => reply(stream, "200 OK", &[]),
     });
     let stats = runtime().block_on(async {
@@ -173,9 +185,9 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
             .await
             .unwrap();
         let counts = telemetry.0.as_ref().unwrap().1.clone();
-        // Avoid assuming that six concurrent submissions form three batches.
+        // Flush between attempts so each reply applies to exactly two spans.
         // The SDK snapshots each drain target before taking the next two.
-        for _ in 0..3 {
+        for _ in 0..5 {
             with_layer(&telemetry, || {
                 emit();
                 emit();
@@ -185,18 +197,88 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
                 .await
                 .unwrap();
         }
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
         counts.snapshot()
     });
-    assert_eq!(worker.join().unwrap().len(), 6);
+    assert_eq!(worker.join().unwrap().len(), 10);
     assert_eq!(
         stats,
         TraceExportStats {
             accepted: 3,
-            failed: 3,
+            failed: 7,
             rejected_requests: 1,
             ..Default::default()
         }
+    );
+}
+
+#[test]
+fn export_failure_logs_are_owned_by_the_batch_sampled_and_redacted() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let counts = Counts::default();
+    let sdk_error = Err(OTelSdkError::InternalFailure("PRIVATE".into()));
+    counts.observe_failure(CollectorFailure::Rejected(403));
+    counts.finish_export(3, &sdk_error);
+    counts.observe_failure(CollectorFailure::Partial(1));
+    counts.finish_export(3, &Ok(()));
+    for _ in 0..5 {
+        let error = CollectorFailure::Transport(std::io::Error::other("PRIVATE").into());
+        assert!(yams_diagnostics::find_source::<std::io::Error>(&error).is_some());
+        counts.observe_failure(error);
+        counts.finish_export(3, &sdk_error);
+    }
+    counts.finish_export(3, &sdk_error);
+    counts.finish_export(3, &Ok(()));
+
+    assert_eq!(counts.snapshot().accepted, 5);
+    assert_eq!(counts.snapshot().failed, 22);
+    let lines = logs.contents();
+    assert_eq!(
+        lines.matches("Trace batch export lost spans").count(),
+        4,
+        "{lines}"
+    );
+    for field in [
+        "otlp.rejected",
+        "status=403",
+        "otlp.partial",
+        "failed=1",
+        "otlp.transport",
+        "otlp.sdk",
+        "count=8",
+    ] {
+        assert!(lines.contains(field), "{lines}");
+    }
+    assert!(!lines.contains("PRIVATE"));
+}
+
+#[test]
+fn impossible_rejected_count_cannot_be_reported_as_a_valid_partial_success() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let counts = Counts::default();
+    counts.observe_failure(CollectorFailure::Partial(9));
+    counts.finish_export(2, &Ok(()));
+    counts.finish_export(1, &Ok(()));
+    assert_eq!(counts.snapshot().failed, 2);
+    assert_eq!(counts.snapshot().accepted, 1);
+    let lines = logs.contents();
+    assert!(
+        lines.contains("otlp.invalid_count") && lines.contains("rejected=9"),
+        "{lines}"
     );
 }
 
@@ -218,6 +300,41 @@ fn dropping_runtime_releases_the_caller_before_collectors_finish() {
 }
 
 #[test]
+fn already_stopped_provider_preserves_the_typed_sdk_error_without_endpoint_text() {
+    runtime().block_on(async {
+        let config = OtlpConfig {
+            endpoint: crate::OtlpEndpoint::from_traces("http://127.0.0.1:1/PRIVATE?auth=PRIVATE")
+                .unwrap(),
+            ..Default::default()
+        };
+        let telemetry = OtlpRuntime::start(config).await.unwrap();
+        let provider = telemetry.0.as_ref().unwrap().0.clone();
+        tokio::task::spawn_blocking(move || provider.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        let error = telemetry.shutdown().await.unwrap_err();
+        assert!(matches!(error, ObservabilityError::OtlpShutdown(_)));
+        assert!(matches!(
+            yams_diagnostics::find_source::<OTelSdkError>(&error),
+            Some(OTelSdkError::AlreadyShutdown)
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "otlp.already_shutdown");
+        assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+
+        let disabled = OtlpRuntime::start(OtlpConfig {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(disabled.stats().is_none());
+        disabled.shutdown().await.unwrap();
+    });
+}
+
+#[test]
 fn unresponsive_collector_is_bounded_by_http_timeout() {
     let (config, worker) = collector(1, |_, stream| {
         thread::sleep(Duration::from_millis(500));
@@ -229,7 +346,7 @@ fn unresponsive_collector_is_bounded_by_http_timeout() {
             .unwrap();
         let counts = telemetry.0.as_ref().unwrap().1.clone();
         with_layer(&telemetry, emit);
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
         counts.snapshot()
     });
     assert_eq!(worker.join().unwrap().len(), 1);
@@ -276,7 +393,7 @@ fn blocked_exporter_drops_overflow_without_waiting_or_losing_the_admitted_tail()
             );
             release.send(()).unwrap();
         });
-        telemetry.shutdown().await;
+        telemetry.shutdown().await.unwrap();
         counts.snapshot()
     });
     assert_eq!(worker.join().unwrap().len(), 3);

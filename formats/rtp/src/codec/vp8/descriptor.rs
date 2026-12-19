@@ -34,9 +34,7 @@ impl Vp8PartitionIndex {
 
     pub fn try_new(pid: u8) -> Result<Self, RtpError> {
         if pid > 7 {
-            return Err(RtpError::Vp8SequenceFailed(format!(
-                "VP8 partition index {pid} out of 3-bit range 0..=7"
-            )));
+            return Err(RtpError::payload_field("vp8.partition_id", pid, 0, 7));
         }
         Ok(Self(pid))
     }
@@ -70,9 +68,7 @@ pub struct PictureId7(u8);
 impl PictureId7 {
     pub fn try_new(id: u8) -> Result<Self, RtpError> {
         if id > 0x7F {
-            return Err(RtpError::Vp8SequenceFailed(format!(
-                "7-bit PictureID {id} exceeds 127"
-            )));
+            return Err(RtpError::payload_field("vp8.picture_id_7", id, 0, 127));
         }
         Ok(Self(id))
     }
@@ -118,9 +114,7 @@ pub struct PictureId15(u16);
 impl PictureId15 {
     pub fn try_new(id: u16) -> Result<Self, RtpError> {
         if id > 0x7FFF {
-            return Err(RtpError::Vp8SequenceFailed(format!(
-                "15-bit PictureID {id} exceeds 32767"
-            )));
+            return Err(RtpError::payload_field("vp8.picture_id_15", id, 0, 32767));
         }
         Ok(Self(id))
     }
@@ -230,9 +224,7 @@ pub struct Vp8TemporalLayerIndex {
 impl Vp8TemporalLayerIndex {
     pub fn try_new(tid: u8, layer_sync: bool) -> Result<Self, RtpError> {
         if tid > 3 {
-            return Err(RtpError::Vp8SequenceFailed(format!(
-                "VP8 temporal layer TID {tid} exceeds 2-bit range 0..=3"
-            )));
+            return Err(RtpError::payload_field("vp8.temporal_id", tid, 0, 3));
         }
         Ok(Self { tid, layer_sync })
     }
@@ -250,9 +242,7 @@ pub struct Vp8KeyIndex(u8);
 impl Vp8KeyIndex {
     pub fn try_new(idx: u8) -> Result<Self, RtpError> {
         if idx > 0x1F {
-            return Err(RtpError::Vp8SequenceFailed(format!(
-                "VP8 KEYIDX {idx} exceeds 5-bit range 0..=31"
-            )));
+            return Err(RtpError::payload_field("vp8.key_index", idx, 0, 31));
         }
         Ok(Self(idx))
     }

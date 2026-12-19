@@ -422,7 +422,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     .unwrap()
     .unwrap();
     assert!(
-        !fetch_batch.objects.is_empty(),
+        !fetch_batch.objects.is_empty() && fetch_batch.decode_result.is_ok(),
         "expected standalone WebTransport FETCH to retrieve cached video objects"
     );
 

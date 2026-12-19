@@ -9,6 +9,8 @@ mod imp {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
+    use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason};
+
     use super::{CpuProfileReport, CpuSampler};
     use crate::{
         cpu::{
@@ -16,7 +18,7 @@ mod imp {
             firefox::{PerThreadStacks, build_firefox_profile_json},
             models::{CpuFunctionHotspot, CpuModuleShare, CpuOverheadSnapshot, CpuThreadShare},
         },
-        errors::{ObservabilityError, ObservabilityResult},
+        errors::{ObservabilityError, ObservabilityResult, worker_reason},
     };
 
     static PROFILING_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -38,12 +40,65 @@ mod imp {
         }
     }
 
+    fn sampler_reason(error: &pprof::Error) -> Reason {
+        match error {
+            pprof::Error::IoError(error) => error.diagnostic_or("profile.io"),
+            pprof::Error::NixError(errno) => reason!("profile.os", os_code = *errno as i32),
+            pprof::Error::CreatingError => reason!("profile.create"),
+            pprof::Error::Running => reason!("profile.already_running"),
+            pprof::Error::NotRunning => reason!("profile.not_running"),
+        }
+    }
+
+    async fn run_worker<T: Send + 'static>(
+        active: ActiveProfileGuard,
+        work: impl FnOnce() -> ObservabilityResult<T> + Send + 'static,
+    ) -> ObservabilityResult<T> {
+        tokio::task::spawn_blocking(move || {
+            // Dropping the request future detaches a running blocking job.
+            // Only that job can release the process-wide slot after handoff.
+            let _active = active;
+            work()
+        })
+        .await
+        .ctx(ObservabilityError::ProfileWorker, |error| {
+            frame!("profile.worker").with_reason(worker_reason(error))
+        })?
+    }
+
+    fn render_svg(
+        lines: &[String],
+        secs: u64,
+        hz: u32,
+        total_samples: u64,
+    ) -> ObservabilityResult<String> {
+        let mut fg_opts = pprof::flamegraph::Options::default();
+        fg_opts.title = format!("YAMS CPU Flamegraph ({secs}s @ {hz}Hz, {total_samples} samples)");
+        fg_opts.count_name = "samples".to_owned();
+        fg_opts.image_width = None;
+        fg_opts.min_width = 0.05;
+        fg_opts.frame_height = 18;
+        fg_opts.font_size = 12;
+        let mut bytes = Vec::new();
+        pprof::flamegraph::from_lines(&mut fg_opts, lines.iter().map(String::as_str), &mut bytes)
+            .ctx(ObservabilityError::ProfileSvg, |_| {
+            frame!("profile.render_svg", total_samples, stacks = lines.len())
+                .with_reason(reason!("profile.svg"))
+        })?;
+        String::from_utf8(bytes).ctx(ObservabilityError::ProfileSvg, |error| {
+            frame!("profile.encode_svg", total_samples).with_reason(reason!(
+                "profile.svg_encoding",
+                byte_offset = error.utf8_error().valid_up_to()
+            ))
+        })
+    }
+
     pub async fn capture_cpu_profile(
         sampler: Option<&CpuSampler>,
         duration_secs: u64,
         frequency_hz: u32,
     ) -> ObservabilityResult<CpuProfileReport> {
-        let _active_guard = ActiveProfileGuard::try_acquire()?;
+        let active = ActiveProfileGuard::try_acquire()?;
 
         let secs = duration_secs.clamp(1, 60);
         let hz = frequency_hz.clamp(19, 999);
@@ -52,7 +107,6 @@ mod imp {
         let cpu_before: Option<CpuOverheadSnapshot> = sampler
             .and_then(|s| s.sample())
             .or_else(|| local_sampler.sample());
-        let _ = local_sampler.sample();
 
         let started = Instant::now();
         let guard = pprof::ProfilerGuardBuilder::default()
@@ -67,7 +121,9 @@ mod imp {
                 "libsystem_c.dylib",
             ])
             .build()
-            .map_err(|e| ObservabilityError::ProfilingFailed(e.to_string()))?;
+            .ctx(ObservabilityError::ProfileStart, |error| {
+                frame!("profile.start", seconds = secs, hz).with_reason(sampler_reason(error))
+            })?;
 
         tokio::time::sleep(Duration::from_secs(secs)).await;
 
@@ -80,11 +136,14 @@ mod imp {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        tokio::task::spawn_blocking(move || {
-            let report = guard
-                .report()
-                .build()
-                .map_err(|e| ObservabilityError::ProfilingFailed(e.to_string()))?;
+        run_worker(active, move || {
+            let report =
+                guard
+                    .report()
+                    .build()
+                    .ctx(ObservabilityError::ProfileReport, |error| {
+                        frame!("profile.report", duration_ms, hz).with_reason(sampler_reason(error))
+                    })?;
             drop(guard);
 
             let mut total_samples: u64 = 0;
@@ -270,32 +329,22 @@ mod imp {
                 .collect();
             thread_breakdown.sort_by_key(|a| std::cmp::Reverse(a.samples));
 
-            let mut fg_opts = pprof::flamegraph::Options::default();
-            fg_opts.title =
-                format!("YAMS CPU Flamegraph ({secs}s @ {hz}Hz, {total_samples} samples)");
-            fg_opts.count_name = "samples".to_owned();
-            fg_opts.image_width = None;
-            fg_opts.min_width = 0.05;
-            fg_opts.frame_height = 18;
-            fg_opts.font_size = 12;
-
             let mut svg_lines: Vec<String> = merged_svg_counts
                 .into_iter()
                 .map(|(stack, cnt)| format!("{stack} {cnt}"))
                 .collect();
             svg_lines.sort();
 
-            let mut svg_buf = Vec::new();
-            let flamegraph_svg = match pprof::flamegraph::from_lines(
-                &mut fg_opts,
-                svg_lines.iter().map(|s| s.as_str()),
-                &mut svg_buf,
-            ) {
-                Ok(()) => String::from_utf8_lossy(&svg_buf).into_owned(),
-                Err(_) => String::new(),
-            };
-
-            let firefox_profile = build_firefox_profile_json(duration_ms, hz, &per_thread_stacks);
+            let flamegraph_svg = render_svg(&svg_lines, secs, hz, total_samples)?;
+            let firefox_profile = build_firefox_profile_json(duration_ms, hz, &per_thread_stacks)
+                .ctx(ObservabilityError::ProfileFirefox, |_| {
+                frame!(
+                    "profile.firefox",
+                    total_samples,
+                    threads = per_thread_stacks.len()
+                )
+                .with_reason(reason!("profile.firefox"))
+            })?;
 
             Ok(CpuProfileReport {
                 captured_at_unix_ms,
@@ -310,11 +359,90 @@ mod imp {
                 thread_breakdown,
                 flamegraph_svg,
                 folded_stacks: folded_lines.join("\n"),
-                firefox_profile,
+                firefox_profile: Some(firefox_profile),
             })
         })
         .await
-        .map_err(|e| ObservabilityError::ProfilingFailed(format!("join error: {e}")))?
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        #[test]
+        fn blocking_worker_keeps_the_slot_after_request_cancellation_and_releases_on_panic() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            rt.block_on(async {
+                let task = tokio::spawn(run_worker(
+                    ActiveProfileGuard::try_acquire().unwrap(),
+                    move || {
+                        entered.send(()).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    },
+                ));
+                running.await.unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                assert!(matches!(
+                    ActiveProfileGuard::try_acquire(),
+                    Err(ObservabilityError::ProfilingBusy)
+                ));
+                release.send(()).unwrap();
+            });
+            // Runtime shutdown joins the detached blocking job.
+            drop(rt);
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let error = rt
+                .block_on(run_worker::<()>(
+                    ActiveProfileGuard::try_acquire().unwrap(),
+                    || panic!("PRIVATE stack content"),
+                ))
+                .unwrap_err();
+            assert!(matches!(error, ObservabilityError::ProfileWorker(_)));
+            assert!(
+                find_source::<tokio::task::JoinError>(&error)
+                    .unwrap()
+                    .is_panic()
+            );
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "task.panicked");
+            assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+            rt.block_on(run_worker(
+                ActiveProfileGuard::try_acquire().unwrap(),
+                || Ok(()),
+            ))
+            .unwrap();
+            assert!(ActiveProfileGuard::try_acquire().is_ok());
+        }
+
+        #[test]
+        fn rendering_a_non_idle_report_cannot_turn_failure_into_an_idle_profile() {
+            let error = render_svg(&[], 1, 99, 3).unwrap_err();
+            assert!(matches!(error, ObservabilityError::ProfileSvg(_)));
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "profile.svg");
+            assert!(report.to_string().contains("total_samples=3 stacks=0"));
+            assert!(
+                render_svg(&["main;decode 3".into()], 1, 99, 3)
+                    .unwrap()
+                    .contains("<svg")
+            );
+            let stacks = PerThreadStacks::from([(
+                (1, "worker".into()),
+                vec![(vec!["main".into(), "decode".into()], 3)],
+            )]);
+            let firefox = build_firefox_profile_json(1000, 99, &stacks).unwrap();
+            assert_eq!(firefox["threads"][0]["samples"]["length"], 3);
+        }
     }
 }
 

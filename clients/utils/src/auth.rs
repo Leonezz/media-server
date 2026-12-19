@@ -5,7 +5,7 @@ use md5::{Digest as _, Md5};
 use rand::Rng;
 use sha2::Sha256;
 
-use crate::errors::{ClientUtilsError, ClientUtilsResult};
+use crate::errors::AuthChallengeError;
 
 /// Client credentials applicable to HTTP (`HTTP-FLV`, `WHIP`/`WHEP`) and `RTSP` sessions.
 #[derive(Clone, PartialEq, Eq)]
@@ -92,7 +92,7 @@ impl DigestAlgorithm {
 }
 
 /// Parsed `WWW-Authenticate` challenge from a `401 Unauthorized` HTTP or RTSP response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum WwwAuthenticateChallenge {
     Basic {
         realm: Option<String>,
@@ -106,9 +106,26 @@ pub enum WwwAuthenticateChallenge {
     },
 }
 
+impl std::fmt::Debug for WwwAuthenticateChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic { .. } => f.debug_struct("Basic").finish_non_exhaustive(),
+            Self::Digest {
+                algorithm,
+                qop_auth,
+                ..
+            } => f
+                .debug_struct("Digest")
+                .field("algorithm", algorithm)
+                .field("qop_auth", qop_auth)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 impl WwwAuthenticateChallenge {
     /// Parse a single `WWW-Authenticate` header value.
-    pub fn parse(header_value: &str) -> ClientUtilsResult<Self> {
+    pub fn parse(header_value: &str) -> Result<Self, AuthChallengeError> {
         let trimmed = header_value.trim();
         let (scheme, rest) = match trimmed.split_once(char::is_whitespace) {
             Some((s, r)) => (s, r.trim()),
@@ -149,9 +166,7 @@ impl WwwAuthenticateChallenge {
                     } else if v.eq_ignore_ascii_case("SHA-256-sess") {
                         DigestAlgorithm::Sha256Sess
                     } else {
-                        return Err(ClientUtilsError::AuthChallenge(
-                            "unsupported Digest algorithm".into(),
-                        ));
+                        return Err(AuthChallengeError::UnsupportedAlgorithm);
                     };
                 } else if k.eq_ignore_ascii_case("qop") {
                     qop_auth = v
@@ -160,12 +175,8 @@ impl WwwAuthenticateChallenge {
                 }
             }
 
-            let realm = realm.ok_or_else(|| {
-                ClientUtilsError::AuthChallenge("Digest challenge missing realm".into())
-            })?;
-            let nonce = nonce.ok_or_else(|| {
-                ClientUtilsError::AuthChallenge("Digest challenge missing nonce".into())
-            })?;
+            let realm = realm.ok_or(AuthChallengeError::MissingRealm)?;
+            let nonce = nonce.ok_or(AuthChallengeError::MissingNonce)?;
 
             return Ok(Self::Digest {
                 realm,
@@ -176,9 +187,33 @@ impl WwwAuthenticateChallenge {
             });
         }
 
-        Err(ClientUtilsError::AuthChallenge(
-            "unsupported WWW-Authenticate scheme".into(),
-        ))
+        Err(AuthChallengeError::UnsupportedScheme)
+    }
+
+    /// Among the fields allowed by the caller, prefer Digest to Basic.
+    /// Unknown schemes are ordinary negotiation. If no usable alternative
+    /// exists, preserve the first failure in a recognized scheme.
+    pub fn select<'a>(
+        headers: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<Self>, AuthChallengeError> {
+        let mut basic = None;
+        let mut failure = None;
+        for value in headers {
+            match Self::parse(value) {
+                Ok(challenge @ Self::Digest { .. }) => return Ok(Some(challenge)),
+                Ok(challenge) => {
+                    basic.get_or_insert(challenge);
+                }
+                Err(AuthChallengeError::UnsupportedScheme) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        match (basic, failure) {
+            (None, Some(error)) => Err(error),
+            (challenge, _) => Ok(challenge),
+        }
     }
 
     /// Build an `Authorization` header value responding to this challenge.
@@ -340,6 +375,38 @@ mod tests {
         ] {
             assert!(!format!("{auth:?}").contains("unique-"));
         }
+    }
+
+    #[test]
+    fn challenge_debug_omits_peer_parameters() {
+        for header in [
+            r#"Basic realm="PRIVATE_REALM""#,
+            r#"Digest realm="PRIVATE_REALM", nonce="PRIVATE_NONCE", opaque="PRIVATE_OPAQUE", qop="auth""#,
+        ] {
+            let challenge = WwwAuthenticateChallenge::parse(header).unwrap();
+            let debug = format!("{challenge:?} {challenge:#?}");
+            assert!(debug.starts_with(header.split_once(' ').unwrap().0));
+            assert!(!debug.contains("PRIVATE_"));
+        }
+    }
+
+    #[test]
+    fn selection_preserves_usable_alternatives_and_the_first_applicable_error() {
+        let broken = r#"Digest realm="r""#;
+        let valid = r#"Digest realm="r", nonce="n""#;
+        assert!(matches!(
+            WwwAuthenticateChallenge::select(["Other", broken, "Basic", valid]),
+            Ok(Some(WwwAuthenticateChallenge::Digest { .. }))
+        ));
+        assert!(matches!(
+            WwwAuthenticateChallenge::select([broken, "Basic"]),
+            Ok(Some(WwwAuthenticateChallenge::Basic { .. }))
+        ));
+        assert_eq!(
+            WwwAuthenticateChallenge::select(["Other", broken, "Digest"]),
+            Err(AuthChallengeError::MissingNonce)
+        );
+        assert_eq!(WwwAuthenticateChallenge::select(["Other"]), Ok(None));
     }
 
     #[test]

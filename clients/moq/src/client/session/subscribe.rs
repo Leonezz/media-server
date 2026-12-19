@@ -1,5 +1,7 @@
 //! Subscription EOF is valid only after negotiation. Drain the accepted
 //! prefix after transport shutdown and preserve the first protocol failure.
+use std::sync::Arc;
+
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, settle_delivery},
@@ -8,6 +10,7 @@ use client_utils::{
 use media_core::delivery::DeliveryPolicy;
 use moq_proto::connection_driver::ConnectionClose;
 use tokio::sync::mpsc;
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use super::{Session, clock_now, sleep_until_optional};
 use crate::{
@@ -16,8 +19,30 @@ use crate::{
         control::{self, PendingControls},
     },
     engine::MoqClientEngineEvent,
-    errors::{MoqClientError, MoqClientResult},
+    errors::{MoqClientError, MoqClientResult, ObjectFailure},
 };
+
+fn handle_rejected_object(
+    policy: &DeliveryPolicy,
+    error: Arc<ObjectFailure>,
+    dropped: &mut FailureCount,
+) -> MoqClientResult<()> {
+    if !matches!(policy, DeliveryPolicy::Live { .. }) || matches!(*error, ObjectFailure::Catalog(_))
+    {
+        return Err(error.into());
+    }
+    if let Some(count) = dropped.record() {
+        log_failure!(
+            WARN,
+            "moq.live_drop",
+            error.as_ref(),
+            error.diagnostic_or("moq.invalid_object"),
+            "invalid MoQ media object dropped",
+            dropped = count
+        );
+    }
+    Ok(())
+}
 
 enum PullEnd {
     Stopped,
@@ -54,6 +79,7 @@ impl<T: WireTap> Session<'_, T> {
         controls: &mut PendingControls,
     ) -> MoqClientResult<PullEnd> {
         let cancel = &self.config.session.cancellation;
+        let mut dropped = FailureCount::default();
         loop {
             controls.dispatch(clock_now(), &mut self.engine);
             self.flush().await?;
@@ -75,6 +101,16 @@ impl<T: WireTap> Session<'_, T> {
                             continue;
                         }
                         MoqClientError::MediaInterrupted(code)
+                    }
+                    MoqClientEngineEvent::ObjectRejected {
+                        error,
+                        needs_video_keyframe,
+                    } => {
+                        handle_rejected_object(&self.config.session.delivery, error, &mut dropped)?;
+                        if needs_video_keyframe {
+                            delivery.require_video_keyframe();
+                        }
+                        continue;
                     }
                     MoqClientEngineEvent::Frame(item) => {
                         let Err(error) = delivery.offer(item) else {
@@ -159,4 +195,58 @@ async fn drain_delivery_before_exit<S: FrameSink, C: Into<MoqControl> + Send>(
             result = &mut finish_media => return result,
         }
     }
+}
+
+#[test]
+fn only_live_media_recovery_logs_sampled_rejections() {
+    use yams_diagnostics::{ContextError, DiagnosticReport, frame, reason, testing::LogBuffer};
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut dropped = FailureCount::default();
+    let make = |wrap: fn(ContextError) -> ObjectFailure| {
+        Arc::new(
+            ContextError::with_frame(
+                std::io::Error::other("PRIVATE_PAYLOAD"),
+                frame!("moq.fetch_object", request = 2u64, object = 9u64)
+                    .with_reason(reason!("moq.test_invalid")),
+            )
+            .into_variant(wrap),
+        )
+    };
+    for (policy, error) in [
+        (DeliveryPolicy::ordered(), make(ObjectFailure::Fetch)),
+        (DeliveryPolicy::ordered(), make(ObjectFailure::Subscription)),
+        (DeliveryPolicy::live(), make(ObjectFailure::Catalog)),
+    ] {
+        let err = handle_rejected_object(&policy, error, &mut dropped).unwrap_err();
+        assert!(matches!(err, MoqClientError::Object(_)));
+        assert!(
+            DiagnosticReport::capture(&err)
+                .to_string()
+                .contains("object=9")
+        );
+    }
+    assert_eq!(dropped.total(), 0);
+    assert!(logs.contents().is_empty());
+    for _ in 0..7 {
+        handle_rejected_object(
+            &DeliveryPolicy::live(),
+            make(ObjectFailure::Fetch),
+            &mut dropped,
+        )
+        .unwrap();
+    }
+    let text = logs.contents();
+    assert_eq!(dropped.total(), 7);
+    assert_eq!(text.matches("moq.live_drop").count(), 3, "{text}");
+    assert!(
+        text.contains("request=2") && text.contains("object=9"),
+        "{text}"
+    );
+    assert!(!text.contains("PRIVATE_PAYLOAD"));
 }

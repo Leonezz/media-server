@@ -1,6 +1,11 @@
 #[cfg(feature = "codecs")]
 pub mod av1;
 #[cfg(feature = "codecs")]
+mod fmtp;
+#[cfg(feature = "codecs")]
+pub use fmtp::RtpFmtpSdpInspector;
+mod fmtp_syntax;
+#[cfg(feature = "codecs")]
 pub mod h264;
 #[cfg(feature = "codecs")]
 pub mod hevc;

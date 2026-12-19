@@ -112,7 +112,7 @@ export function buildMediaCommand({
 
   switch (cliKind) {
     case 'cmaf_pub':
-      if (cliVideoCodec === 'vp8') throw new Error('FFmpeg 的 MP4 输出不支持 VP8');
+      if (cliVideoCodec === 'vp8') throw new RangeError('FFmpeg MP4 output does not support VP8');
       return [
         `ffmpeg ${inputClause} \\`,
         `  ${videoEnc} \\`,
@@ -161,7 +161,7 @@ export function buildMediaCommand({
       return `ffplay ${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}?${playbackQuery(playback)}"`;
     default: {
       const protocol = httpPlaybackCommands.find(entry => entry.id === cliKind)?.protocol;
-      if (!protocol) throw new Error('无效的拉流命令');
+      if (!protocol) throw new RangeError('Unknown playback command');
       return `ffplay ${playFlags}${shellQuote(mediaUrl(protocol, target, playback))}`;
     }
   }

@@ -14,16 +14,16 @@ pub enum RtmpClientError {
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
     #[error("rtmp handshake error: {0}")]
     Handshake(#[from] rtmp_formats::handshake::errors::HandshakeError),
-    #[context(from = rtmp_formats::chunk::errors::ChunkMessageError)]
+    #[context(from = rtmp_formats::chunk::errors::ChunkMessageError, diagnostic)]
     #[error("RTMP chunk processing failed")]
     ChunkMessage,
-    #[context(from = flv_formats::errors::FLVError)]
+    #[context(from = flv_formats::errors::FLVError, diagnostic)]
     #[error("RTMP FLV tag encoding failed")]
     FlvFormat,
-    #[context(from = flv_adapter::errors::FlvAdapterError)]
+    #[context(from = flv_adapter::errors::FlvAdapterError, diagnostic)]
     #[error("RTMP FLV media conversion failed")]
     FlvAdapter,
-    #[context(from = amf_formats::errors::AmfError)]
+    #[context(from = amf_formats::errors::AmfError, diagnostic)]
     #[error("AMF processing failed")]
     Amf,
     #[error("wire codec error: {0}")]
@@ -31,7 +31,10 @@ pub enum RtmpClientError {
     #[error("invalid RTMP URL: {0}")]
     InvalidUrl(&'static str),
     #[error("RTMP server rejected command ({stage}): code={code}")]
-    CommandRejected { stage: &'static str, code: String },
+    CommandRejected {
+        stage: &'static str,
+        code: &'static str,
+    },
     #[error("RTMP protocol violation: {0}")]
     Protocol(String),
     #[error("RTMP read idle timeout after {0:?}")]
@@ -50,13 +53,15 @@ impl Diagnostic for RtmpClientError {
             Self::Io(e) => return e.diagnostic(),
             Self::ClientUtils(e) => e.reason(),
             Self::Handshake(e) => return e.diagnostic(),
-            Self::ChunkMessage(_) => reason!("rtmp.chunk"),
-            Self::FlvFormat(_) => reason!("rtmp.flv_tag"),
-            Self::FlvAdapter(_) => reason!("rtmp.flv_adapter"),
-            Self::Amf(_) => reason!("rtmp.amf"),
+            Self::ChunkMessage(e) => e.diagnostic_or("rtmp.chunk"),
+            Self::FlvFormat(e) => e.diagnostic_or("rtmp.flv_tag"),
+            Self::FlvAdapter(e) => e.diagnostic_or("rtmp.flv_adapter"),
+            Self::Amf(e) => e.diagnostic_or("rtmp.amf"),
             Self::WireCodec(e) => return e.diagnostic(),
             Self::InvalidUrl(_) => reason!("rtmp.url"),
-            Self::CommandRejected { .. } => reason!("rtmp.command_rejected"),
+            Self::CommandRejected { stage, code } => {
+                reason!("rtmp.command_rejected", stage = *stage, status = *code)
+            }
             Self::Protocol(_) => reason!("rtmp.protocol"),
             Self::ReadIdleTimeout(timeout) => {
                 reason!("rtmp.read_idle", timeout_ms = millis(*timeout))
@@ -64,7 +69,7 @@ impl Diagnostic for RtmpClientError {
             Self::WriteStallTimeout(timeout) => {
                 reason!("rtmp.write_stall", timeout_ms = millis(*timeout))
             }
-            Self::UnexpectedEof(_) => reason!("rtmp.unexpected_eof"),
+            Self::UnexpectedEof(stage) => reason!("rtmp.unexpected_eof", stage = *stage),
         })
     }
 }

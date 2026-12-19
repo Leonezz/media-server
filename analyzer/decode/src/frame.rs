@@ -47,7 +47,7 @@ pub struct DecodedVideoFrame {
     /// Captured with the selected picture only. Coordinates match the cropped preview.
     pub blocks: Option<std::sync::Arc<crate::VideoBlockMap>>,
     /// A failed optional inspection does not invalidate a decoded preview.
-    pub block_error: Option<String>,
+    pub block_error: Option<crate::BlockError>,
     /// Precision before the conversion to 8-bit preview planes, including probes.
     pub source_bit_depth: u8,
     pub width: u32,

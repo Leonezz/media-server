@@ -3,7 +3,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{GlobalOpts, OutputFormat, PushArgs, PushSourceKind},
+    cli::{GlobalOpts, PushArgs, PushSourceKind},
     commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -80,21 +80,17 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
 pub async fn run(global: GlobalOpts, args: PushArgs) -> ClientResult<()> {
     let format = global.format;
     let report = execute(global, args).await?;
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        OutputFormat::Text => {
-            let sink = &report.sinks[0];
-            println!(
-                "push complete: target={} source={} frames_forwarded={} elapsed_ms={} tx_bytes={}",
-                sink.target.as_deref().unwrap_or("-"),
-                report.source.kind,
-                report.frames_forwarded,
-                report.elapsed_ms,
-                sink.bytes_sent,
-            );
-        }
-    }
-    Ok(())
+    super::emit_report("push", false, format, &report, |out| {
+        let sink = &report.sinks[0];
+        writeln!(
+            out,
+            "push complete: target={} source={} frames_forwarded={} elapsed_ms={} tx_bytes={}",
+            sink.target.as_deref().unwrap_or("-"),
+            report.source.kind,
+            report.frames_forwarded,
+            report.elapsed_ms,
+            sink.bytes_sent,
+        )?;
+        Ok(())
+    })
 }

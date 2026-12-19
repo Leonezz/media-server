@@ -137,6 +137,48 @@ async fn join_stoppable<T>(
     }
 }
 
+// Delayed requests belong to the session future. A protocol failure, a
+// dropped caller or an early EOF must drop even a blocked control send.
+fn with_controls<T, C>(
+    session: impl Future<Output = T>,
+    tx: mpsc::Sender<C>,
+    mut controls: Vec<(Duration, C)>,
+) -> impl Future<Output = T> {
+    // Pin once per session, before building the scheduler future. Keeping
+    // a large protocol future inline in each select branch can exhaust a
+    // worker's stack during nested SDP and codec parsing in debug builds.
+    let mut session = Box::pin(session);
+    async move {
+        if controls.is_empty() {
+            drop(tx);
+            return session.await;
+        }
+        controls.sort_by_key(|(after, _)| *after);
+        let start = tokio::time::Instant::now();
+        let schedule = async move {
+            for (after, control) in controls {
+                if let Some(delay) = after.checked_sub(start.elapsed()) {
+                    tokio::time::sleep(delay).await;
+                }
+                // The receiver may stop accepting control before returning its report.
+                if tx.send(control).await.is_err() {
+                    tracing::debug!(
+                        operation = "client.schedule",
+                        code = "client.control_closed",
+                        "Session ended before all scheduled controls could be sent"
+                    );
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut session => result,
+            () = schedule => session.await,
+        }
+    }
+}
+
 fn spawn_cancel_bridge<C: Send + 'static>(
     cancel: CancellationToken,
     hard_cancel: CancellationToken,
@@ -185,10 +227,14 @@ async fn finish_sinks(
         })
         .collect();
     if !files.is_empty() || matches!(tap, ClientTap::Jsonl(_)) {
+        // Dropping a blocking task's join handle only detaches it. Revoke this
+        // batch until publish_recordings passes its final pre-install check.
+        let commit = cancel.child_token();
+        let _cancel_on_drop = commit.clone().drop_guard();
         join_result(
             tokio::task::spawn_blocking(move || {
                 files.extend(tap.finish()?);
-                publish_recordings(files, &cancel)
+                publish_recordings(files, &commit)
             })
             .await,
         )?;

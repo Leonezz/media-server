@@ -376,7 +376,7 @@ impl Application {
             .join(", ")
         };
         tracing::info!(%endpoints, "enabled services ready");
-        println!("YAMS ready ({endpoints})");
+        announce_ready(io::stdout().lock(), &endpoints);
         Ok(app)
     }
 
@@ -429,6 +429,21 @@ impl Application {
             }
         }
         result
+    }
+}
+
+// Discovery is already published. A closed status pipe must not tear down
+// live services or bypass the normal shutdown path.
+fn announce_ready(mut output: impl io::Write, endpoints: &str) {
+    if let Err(error) = writeln!(output, "YAMS ready ({endpoints})") {
+        log_failure!(
+            WARN,
+            "server.write_ready",
+            &error,
+            error.diagnostic_or("server.ready_output"),
+            "Could not write the readiness message",
+            stream = "stdout"
+        );
     }
 }
 
@@ -521,10 +536,10 @@ mod tests {
     fn local_config() -> AppConfig {
         AppConfig::load_with_env(Default::default(), |key| match key {
             "YAM_ACCESS_MODE" => Some("local-development".into()),
-            "YAM_MOQ_ENABLE" | "YAM_WEBRTC_ENABLE" => Some("true".to_owned()),
-            "YAM_WEBRTC_CANDIDATE_IPS" => Some(LOCAL.to_owned()),
-            _ if key.ends_with("_ADDRESS") => Some(LOCAL.to_owned()),
-            _ if key.ends_with("_PORT") => Some("0".to_owned()),
+            "YAM_MOQ_ENABLE" | "YAM_WEBRTC_ENABLE" => Some("true".into()),
+            "YAM_WEBRTC_CANDIDATE_IPS" => Some(LOCAL.into()),
+            _ if key.ends_with("_ADDRESS") => Some(LOCAL.into()),
+            _ if key.ends_with("_PORT") => Some("0".into()),
             _ => None,
         })
         .unwrap()
@@ -736,6 +751,23 @@ mod tests {
             .with_writer(logs.writer())
             .finish();
         (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[test]
+    fn readiness_is_best_effort_after_discovery_is_published() {
+        let (logs, _guard) = capture_shutdown_logs();
+        let mut bytes = Vec::new();
+        announce_ready(&mut bytes, "HTTP 1234");
+        assert_eq!(bytes, b"YAMS ready (HTTP 1234)\n");
+        assert!(logs.contents().is_empty());
+
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        announce_ready(writer, "HTTP 1234");
+        let output = logs.contents();
+        assert_eq!(output.matches("server.write_ready").count(), 1, "{output}");
+        assert!(output.contains("io.broken_pipe"), "{output}");
+        assert!(output.contains("stream=\"stdout\""), "{output}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -6,7 +6,10 @@ use rtp_formats::{
     codec::rtx::RtxFmtp,
     payload_types::{RtpAudioCodec, RtpVideoCodec},
 };
-use sdp_formats::session::{RtpPayload, SDPMediaDescription};
+use sdp_formats::session::{RtpPayload, SDPMediaDescription, SDPMediaType};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 
 pub(super) const VIDEO_CODECS: [RtpVideoCodec; 5] = [
     RtpVideoCodec::H264,
@@ -28,7 +31,24 @@ pub(super) fn default_video_fmtp(codec: RtpVideoCodec) -> Option<String> {
     }
 }
 
-fn video_candidate(candidate: RtpPayload<'_>) -> Option<(u8, RtpVideoCodec, Option<String>)> {
+/// Validate each active m= section once before selecting primary and RTX
+/// payloads. Ambiguous declarations are distinct from unsupported codecs.
+#[track_caller]
+pub(super) fn rtp_payloads(
+    media: &SDPMediaDescription,
+    media_index: usize,
+) -> WebRtcProtoResult<Vec<RtpPayload<'_>>> {
+    media.rtp_payloads().ctx(WebRtcProtoError::Payloads, |e| {
+        let kind = match media.media_line.media_type {
+            SDPMediaType::Video => "video",
+            SDPMediaType::Audio => "audio",
+            _ => "other",
+        };
+        frame!("webrtc.rtp_payloads", media_index, kind).with_reason(e.diagnostic())
+    })
+}
+
+fn video_candidate(candidate: &RtpPayload<'_>) -> Option<(u8, RtpVideoCodec, Option<String>)> {
     let map = candidate.map;
     let codec = map.encoding_name.parse::<RtpVideoCodec>().ok()?;
     if map.clock_rate != u64::from(codec.clock_rate()) || map.encoding_params.is_some() {
@@ -52,26 +72,20 @@ fn video_candidate(candidate: RtpPayload<'_>) -> Option<(u8, RtpVideoCodec, Opti
 }
 
 pub(super) fn match_first_video_in_media(
-    media: &SDPMediaDescription,
+    payloads: &[RtpPayload<'_>],
 ) -> Option<(u8, RtpVideoCodec, Option<String>)> {
-    media
-        .rtp_payloads()
-        .ok()?
-        .into_iter()
-        .find_map(video_candidate)
+    payloads.iter().find_map(video_candidate)
 }
 
 /// When sending a known source use that codec. Otherwise prefer supported
 /// codecs in server order and retain the first equally ranked payload.
 pub(super) fn match_video_codec(
-    media: &SDPMediaDescription,
+    payloads: &[RtpPayload<'_>],
     preferred: Option<VideoCodecCommon>,
 ) -> Option<(u8, RtpVideoCodec, Option<String>)> {
     let preferred = preferred.map(RtpVideoCodec::try_from).transpose().ok()?;
-    media
-        .rtp_payloads()
-        .ok()?
-        .into_iter()
+    payloads
+        .iter()
         .filter_map(video_candidate)
         .filter(|(_, codec, _)| preferred.is_none_or(|wanted| wanted == *codec))
         .min_by_key(|(_, codec, fmtp)| {
@@ -90,26 +104,21 @@ pub(super) fn match_video_codec(
         })
 }
 
-pub(super) fn match_opus(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
-    media
-        .rtp_payloads()
-        .ok()?
-        .into_iter()
-        .find_map(|candidate| {
-            let map = candidate.map;
-            (RtpAudioCodec::Opus.matches_encoding_name(&map.encoding_name)
-                && map.clock_rate == 48_000
-                && map.encoding_params == Some(2))
-            .then(|| (map.payload_type, candidate.fmtp.map(|f| f.params.clone())))
-        })
+pub(super) fn match_opus(payloads: &[RtpPayload<'_>]) -> Option<(u8, Option<String>)> {
+    payloads.iter().find_map(|candidate| {
+        let map = candidate.map;
+        (RtpAudioCodec::Opus.matches_encoding_name(&map.encoding_name)
+            && map.clock_rate == 48_000
+            && map.encoding_params == Some(2))
+        .then(|| (map.payload_type, candidate.fmtp.map(|f| f.params.clone())))
+    })
 }
 
 pub(super) fn match_rtx_for_pt(
-    media: &SDPMediaDescription,
+    payloads: &[RtpPayload<'_>],
     primary_pt: u8,
     clock_rate: u64,
 ) -> Option<(u8, Option<u32>)> {
-    let payloads = media.rtp_payloads().ok()?;
     if !payloads.iter().any(|p| {
         p.map.payload_type == primary_pt
             && p.map.clock_rate == clock_rate
@@ -117,12 +126,16 @@ pub(super) fn match_rtx_for_pt(
     }) {
         return None;
     }
-    payloads.into_iter().find_map(|candidate| {
+    payloads.iter().find_map(|candidate| {
         let map = candidate.map;
         if !map.encoding_name.eq_ignore_ascii_case(SUBTYPE_RTX) || map.clock_rate != clock_rate {
             return None;
         }
-        let params = candidate.fmtp?.params.parse::<RtxFmtp>().ok()?;
+        // RTX is optional. An invalid association only removes this candidate;
+        // a later RTX entry may still describe the selected primary payload.
+        let Ok(params) = candidate.fmtp?.params.parse::<RtxFmtp>() else {
+            return None;
+        };
         (params.apt == primary_pt).then_some((map.payload_type, params.rtx_time))
     })
 }

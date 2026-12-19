@@ -1,7 +1,7 @@
 use std::fmt;
 
 use tokio_util::bytes::Bytes;
-use url::Url;
+use url::{Position, Url};
 
 use crate::errors::{ClientUtilsError, ClientUtilsResult, HttpProtocolError};
 
@@ -275,23 +275,26 @@ impl HttpResponseHead {
     }
 }
 
-/// Format a [`Url`] safely for `Debug` / diagnostic output by stripping userinfo (`user:pass@`),
-/// query parameters (replacing non-empty queries with `?[REDACTED]`), and fragments (`#...`).
+/// Format a stream target for diagnostics without copying a stream key.
+/// The path, query, fragment and user info may all carry credentials.
 pub fn redact_url_for_debug(url: &Url) -> String {
-    let had_query = url.query().is_some();
-    let mut sanitized = url.clone();
-    if !sanitized.username().is_empty() {
-        let _ = sanitized.set_username("");
+    if !url.has_host() {
+        return INVALID_STREAM_URL.to_owned();
     }
-    if sanitized.password().is_some() {
-        let _ = sanitized.set_password(None);
-    }
-    sanitized.set_fragment(None);
-    sanitized.set_query(None);
-    if had_query {
-        format!("{sanitized}?[REDACTED]")
-    } else {
-        sanitized.into()
+    format!(
+        "{}://{}",
+        url.scheme(),
+        &url[Position::BeforeHost..Position::AfterPort]
+    )
+}
+
+const INVALID_STREAM_URL: &str = "[invalid stream URL]";
+
+/// Never reconstruct an authority by splitting malformed input on delimiters.
+pub fn redact_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(url) => redact_url_for_debug(&url),
+        Err(_) => INVALID_STREAM_URL.to_owned(),
     }
 }
 
@@ -345,25 +348,28 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_for_debug_strips_userinfo_query_and_fragment() {
-        let signed = Url::parse(
-            "https://user:s3cr3t@cdn.example.com:8443/hls/v1/live/s/index.m3u8?sig=top_secret_sig&token=abc#frag",
-        )
-        .unwrap();
-        let redacted = redact_url_for_debug(&signed);
-        assert_eq!(
-            redacted,
-            "https://cdn.example.com:8443/hls/v1/live/s/index.m3u8?[REDACTED]"
-        );
-        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag"] {
-            assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+    fn diagnostics_keep_only_the_stream_endpoint() {
+        for (raw, expected) in [
+            (
+                "https://user:s3cr3t@cdn.example.com:8443/PRIVATE_KEY/index.m3u8?sig=secret#frag",
+                "https://cdn.example.com:8443",
+            ),
+            ("http://127.0.0.1:8000/PRIVATE_KEY", "http://127.0.0.1:8000"),
+            (
+                "rtsp://user:pass@[::1]:8554/private%2Ftoken",
+                "rtsp://[::1]:8554",
+            ),
+            ("rtmp://example.test/live/PRIVATE", "rtmp://example.test"),
+            ("moq://[::1]/PRIVATE_KEY", "moq://[::1]"),
+            ("rtsp:PRIVATE", INVALID_STREAM_URL),
+            ("https://user:password@[/stream", INVALID_STREAM_URL),
+            ("PRIVATE", INVALID_STREAM_URL),
+        ] {
+            assert_eq!(redact_url(raw), expected);
+            if let Ok(url) = Url::parse(raw) {
+                assert_eq!(redact_url_for_debug(&url), expected);
+            }
         }
-
-        let plain = Url::parse("http://127.0.0.1:8000/live/index.m3u8").unwrap();
-        assert_eq!(
-            redact_url_for_debug(&plain),
-            "http://127.0.0.1:8000/live/index.m3u8"
-        );
     }
 
     #[test]

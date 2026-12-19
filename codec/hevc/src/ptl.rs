@@ -3,7 +3,10 @@
 
 use std::{borrow::Cow, fmt, str::FromStr};
 
-use wire_codec::{BitCursor, BitWrite, InspectLabel, MsbBitReader, MsbBitWriter, WireSchema};
+use wire_codec::{
+    BitCursor, BitWrite, DelimitedFields, InspectLabel, MsbBitReader, MsbBitWriter, StructSchema,
+    TextCursor, TextFieldError, TextInspect, WireSchema,
+};
 
 use crate::errors::{HevcCodecError, HevcCodecResult};
 
@@ -426,6 +429,10 @@ impl InspectLabel for HevcSubLayerCountMinus1 {}
 /// ISO/IEC 14496-15 Annex E.3 RFC 6381 `hvc1.<params>` / `hev1.<params>` representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "profile_tier_level")]
+#[wire_transient(prefix)]
+#[wire_transient(separator)]
+#[wire_transient(extra)]
+#[wire_transient(padding)]
 #[wire_scope(sub_layer_flags)]
 #[wire_scope(sub_layer_ptl)]
 #[wire_transient(sub_layer_profile_present_flag)]
@@ -609,67 +616,79 @@ impl fmt::Display for HevcProfileTierLevel {
 impl FromStr for HevcProfileTierLevel {
     type Err = HevcCodecError;
 
-    /// Parse an ISO/IEC 14496-15 Annex E.3 RFC 6381 parameter string (with or without leading `"hvc1."`/`"hev1."`).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-        let body = trimmed
-            .strip_prefix("hvc1.")
-            .or_else(|| trimmed.strip_prefix("hev1."))
-            .unwrap_or(trimmed);
-        let parts: Vec<&str> = body.split('.').collect();
-        if parts.len() < 3 || parts.len() > 9 {
-            return Err(HevcCodecError::InvalidCodecString(s.to_owned()));
-        }
+        Self::parse_text(s)
+    }
+}
 
-        let p0 = parts[0];
-        let (space, idc_str) = if let Some(rest) = p0.strip_prefix('A') {
-            (HevcProfileSpace::A, rest)
-        } else if let Some(rest) = p0.strip_prefix('B') {
-            (HevcProfileSpace::B, rest)
-        } else if let Some(rest) = p0.strip_prefix('C') {
-            (HevcProfileSpace::C, rest)
-        } else {
-            (HevcProfileSpace::General, p0)
-        };
-        let idc_u8: u8 = idc_str
-            .parse()
-            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
-        let general_profile_idc = HevcProfileIdc::try_from_u8(idc_u8)
-            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
+impl TextInspect for HevcProfileTierLevel {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-        let reversed_compat = u32::from_str_radix(parts[1], 16)
-            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
-        let general_profile_compatibility_flags = reversed_compat.reverse_bits();
-
-        let tl = parts[2];
-        let (general_tier_flag, lvl_str) = if let Some(rest) = tl.strip_prefix('L') {
-            (HevcTier::Main, rest)
-        } else if let Some(rest) = tl.strip_prefix('H') {
-            (HevcTier::High, rest)
-        } else {
-            return Err(HevcCodecError::InvalidCodecString(s.to_owned()));
-        };
-        let lvl_u8: u8 = lvl_str
-            .parse()
-            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
-        let general_level_idc = HevcLevel::new(lvl_u8);
-
-        let mut c_bytes = [0u8; 6];
-        for (i, hex_b) in parts[3..].iter().enumerate() {
-            if i >= 6 {
-                return Err(HevcCodecError::InvalidCodecString(s.to_owned()));
+    fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let root = c.root_str();
+        c.with_trimmed_str(f.padding, |c, input| {
+            let mut parts = DelimitedFields::new(input, '.', f.separator);
+            if input.starts_with("hvc1.") || input.starts_with("hev1.") {
+                let prefix = parts.required(c);
+                c.record_str(f.prefix, prefix);
             }
-            c_bytes[i] = u8::from_str_radix(hex_b, 16)
-                .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
-        }
-
-        Ok(Self {
-            general_profile_space: space,
-            general_tier_flag,
-            general_profile_idc,
-            general_profile_compatibility_flags,
-            general_constraint_indicator_flags: HevcConstraintFlags::from_bytes(c_bytes),
-            general_level_idc,
+            let profile = parts.required(c);
+            let (space, idc) = match profile.as_bytes().first() {
+                Some(b'A') => (HevcProfileSpace::A, &profile[1..]),
+                Some(b'B') => (HevcProfileSpace::B, &profile[1..]),
+                Some(b'C') => (HevcProfileSpace::C, &profile[1..]),
+                _ => (HevcProfileSpace::General, profile),
+            };
+            if space != HevcProfileSpace::General {
+                c.record_str(f.general_profile_space, &profile[..1]);
+            }
+            let general_profile_idc =
+                c.map_decimal_byte(f.general_profile_idc, idc, HevcProfileIdc::try_from_u8)?;
+            let compat = parts.required(c);
+            let field = f.general_profile_compatibility_flags;
+            let general_profile_compatibility_flags = c.try_map_uint_str(field, compat, |s| {
+                let invalid = || TextFieldError::invalid(field, root, s);
+                let value = u32::from_str_radix(s, 16).map_err(|e| invalid().with_integer(e))?;
+                if s.starts_with('+') || s.len() > 8 {
+                    return Err(invalid());
+                }
+                Ok((u64::from(value), value.reverse_bits()))
+            })?;
+            let tl = parts.required(c);
+            let end = tl.chars().next().map_or(0, char::len_utf8);
+            let (tier, level) = tl.split_at(end);
+            let general_tier_flag = c.try_map_str(f.general_tier_flag, tier, |s| match s {
+                "L" => Ok(HevcTier::Main),
+                "H" => Ok(HevcTier::High),
+                _ => Err(TextFieldError::invalid(f.general_tier_flag, root, s)),
+            })?;
+            let general_level_idc = c.map_decimal_byte(f.general_level_idc, level, |v| {
+                Ok::<_, TextFieldError>(HevcLevel::new(v))
+            })?;
+            let mut constraints = [0u8; 6];
+            let field = f.general_constraint_indicator_flags;
+            for (i, byte) in constraints.iter_mut().enumerate() {
+                let Some(token) = parts.next(c) else { break };
+                *byte = c.try_map_uint_str_indexed(field, i as u32, token, |s| {
+                    let invalid = || TextFieldError::invalid(field, root, s);
+                    let value = u8::from_str_radix(s, 16).map_err(|e| invalid().with_integer(e))?;
+                    if s.starts_with('+') || s.len() > 2 {
+                        return Err(invalid());
+                    }
+                    Ok((u64::from(value), value))
+                })?;
+            }
+            parts.finish(c, f.extra)?;
+            Ok(Self {
+                general_profile_space: space,
+                general_tier_flag,
+                general_profile_idc,
+                general_profile_compatibility_flags,
+                general_constraint_indicator_flags: HevcConstraintFlags::from_bytes(constraints),
+                general_level_idc,
+            })
         })
     }
 }

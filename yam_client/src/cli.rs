@@ -1,6 +1,43 @@
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    ffi::OsStr,
+    net::SocketAddr,
+    num::{ParseFloatError, ParseIntError},
+    path::PathBuf,
+    time::{Duration, TryFromFloatSecsError},
+};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    Args, Parser, Subcommand, ValueEnum,
+    builder::TypedValueParser,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
+use thiserror::Error;
+
+// Clap stores the rejected input separately from the parser's typed source.
+// Replace only that value so the argument label, exit status and source survive.
+#[derive(Clone)]
+struct RedactedValue<P>(P);
+
+impl<P: TypedValueParser> TypedValueParser for RedactedValue<P> {
+    type Value = P::Value;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        self.0.parse_ref(cmd, arg, value).map_err(|mut error| {
+            if error.kind() == ErrorKind::ValueValidation {
+                error.insert(
+                    ContextKind::InvalidValue,
+                    ContextValue::String("<redacted>".into()),
+                );
+            }
+            error
+        })
+    }
+}
 
 // New CLI fields are private by default in Debug. In particular a URL can
 // carry secrets in its authority, path, query or fragment, and even parsing
@@ -84,11 +121,11 @@ pub struct GlobalOpts {
     pub insecure: bool,
 
     /// Connection timeout (e.g. `10s`, `2500ms`)
-    #[arg(long, global = true, value_parser = parse_duration, default_value = "10s")]
+    #[arg(long, global = true, value_parser = RedactedValue(parse_duration), default_value = "10s")]
     pub connect_timeout: Duration,
 
     /// Idle / read timeout (e.g. `15s`)
-    #[arg(long, global = true, value_parser = parse_duration, default_value = "15s")]
+    #[arg(long, global = true, value_parser = RedactedValue(parse_duration), default_value = "15s")]
     pub idle_timeout: Duration,
 
     /// Disable Low-Latency HLS (LL-HLS parts/blocking reload) and LL-DASH CTE mode, pulling standard full segments
@@ -281,7 +318,7 @@ pub struct SyntheticArgs {
     pub audio: SyntheticAudioChoice,
 
     /// Video dimensions (`WxH`)
-    #[arg(long, value_parser = parse_size, default_value = "640x360")]
+    #[arg(long, value_parser = RedactedValue(parse_size), default_value = "640x360")]
     pub size: (u32, u32),
 
     /// Target video frame rate
@@ -293,11 +330,11 @@ pub struct SyntheticArgs {
     pub gop: u32,
 
     /// Target video bitrate (e.g. `800k`, `2m`)
-    #[arg(long, value_parser = parse_bitrate, default_value = "800k")]
+    #[arg(long, value_parser = RedactedValue(parse_bitrate), default_value = "800k")]
     pub bitrate: u64,
 
     /// WHIP simulcast layers (`rid:WxH:bitrate,...`, e.g. `l:320x180:300k,m:640x360:800k,h:1280x720:2m`)
-    #[arg(long, value_delimiter = ',', value_parser = parse_simulcast_spec)]
+    #[arg(long, value_delimiter = ',', value_parser = RedactedValue(parse_simulcast_spec))]
     pub simulcast: Vec<SimulcastSpec>,
 }
 
@@ -353,7 +390,7 @@ pub struct PushArgs {
     pub audio_track: Option<u32>,
 
     /// Stop pushing after this duration (e.g. `10s`)
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub duration: Option<Duration>,
 
     #[command(flatten)]
@@ -372,7 +409,7 @@ pub struct PushArgs {
     pub ice_servers: Vec<String>,
 
     /// Trigger a live WebRTC ICE restart after this delay
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub ice_restart_after: Option<Duration>,
 
     /// Rebind local UDP socket when performing ICE restart
@@ -445,7 +482,7 @@ pub struct PullArgs {
     pub discard: bool,
 
     /// Stop pulling after this duration (e.g. `8s`)
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub duration: Option<Duration>,
 
     /// Stop pulling after receiving N media frames
@@ -453,7 +490,7 @@ pub struct PullArgs {
     pub max_frames: Option<u64>,
 
     /// Overall pull timeout
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub timeout: Option<Duration>,
 
     #[command(flatten)]
@@ -480,19 +517,19 @@ pub struct PullArgs {
     pub layer: Option<String>,
 
     /// Switch layer after delay (`<dur>:<rid>`, repeatable)
-    #[arg(long = "switch-layer-after", value_parser = parse_timed_layer, value_name = "DUR:RID")]
+    #[arg(long = "switch-layer-after", value_parser = RedactedValue(parse_timed_layer), value_name = "DUR:RID")]
     pub switch_layer_after: Vec<TimedLayerSwitch>,
 
     /// Reset to automatic layer selection after delay (WHEP)
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub auto_layer_after: Option<Duration>,
 
     /// Request a keyframe after delay
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub request_keyframe_after: Option<Duration>,
 
     /// Trigger a live WebRTC ICE restart after delay
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub ice_restart_after: Option<Duration>,
 
     /// Rebind local UDP socket when performing ICE restart
@@ -559,7 +596,7 @@ pub struct PipeArgs {
     pub flv_mode: FlvOutputMode,
 
     /// Stop pipeline after this duration
-    #[arg(long, value_parser = parse_duration)]
+    #[arg(long, value_parser = RedactedValue(parse_duration))]
     pub duration: Option<Duration>,
 
     /// Stop pipeline after N frames
@@ -685,13 +722,13 @@ pub struct MatrixArgs {
     pub stream_prefix: String,
 
     /// Duration of each matrix case
-    #[arg(long, value_parser = parse_duration, default_value = "2500ms")]
+    #[arg(long, value_parser = RedactedValue(parse_duration), default_value = "2500ms")]
     pub case_duration: Duration,
 }
 
 #[derive(Clone, Args)]
 pub struct TurnArgs {
-    /// TURN server address (`host:port` or `turn://host:port`)
+    /// TURN server IP address (`ip:port` or `turn://ip:port`)
     pub server: String,
 
     /// TURN long-term credential username
@@ -710,16 +747,16 @@ pub struct TurnArgs {
     #[arg(long, default_value = "127.0.0.1:0")]
     pub bind: SocketAddr,
 
-    /// Number of UDP relay probe packets to send
+    /// Number of UDP relay probe packets to send (at least 1)
     #[arg(long, default_value_t = 5)]
     pub count: usize,
 
-    /// Payload size in bytes per probe packet
+    /// Payload size in bytes per probe packet (8..=65535, including the sequence number)
     #[arg(long, default_value_t = 64)]
     pub payload_bytes: usize,
 
     /// Timeout for allocation, each probe and final deallocation
-    #[arg(long, value_parser = parse_duration, default_value = "10s")]
+    #[arg(long, value_parser = RedactedValue(parse_duration), default_value = "10s")]
     pub timeout: Duration,
 }
 
@@ -734,105 +771,133 @@ impl std::fmt::Debug for TurnArgs {
     }
 }
 
-pub fn parse_duration(s: &str) -> Result<Duration, String> {
+#[derive(Debug, Error)]
+pub enum DurationParseError {
+    #[error("duration cannot be empty")]
+    Empty,
+    #[error("invalid milliseconds: {0}")]
+    Milliseconds(#[from] ParseIntError),
+    #[error("invalid seconds: {0}")]
+    Seconds(#[source] ParseFloatError),
+    #[error("invalid minutes: {0}")]
+    Minutes(#[source] ParseFloatError),
+    #[error("invalid duration: {0}")]
+    Number(#[source] ParseFloatError),
+    #[error("invalid duration: {0}")]
+    OutOfRange(#[from] TryFromFloatSecsError),
+    #[error("duration must be greater than 0")]
+    Zero,
+}
+
+pub fn parse_duration(s: &str) -> Result<Duration, DurationParseError> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Err("duration cannot be empty".into());
+        return Err(DurationParseError::Empty);
     }
     let dur = if let Some(ms) = trimmed.strip_suffix("ms") {
-        let v: u64 = ms
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid milliseconds '{trimmed}': {e}"))?;
-        Duration::from_millis(v)
-    } else if let Some(sec) = trimmed.strip_suffix('s') {
-        let v: f64 = sec
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid seconds '{trimmed}': {e}"))?;
-        if !v.is_finite() || v < 0.0 {
-            return Err(format!("invalid duration '{trimmed}'"));
-        }
-        Duration::try_from_secs_f64(v).map_err(|_| format!("invalid duration '{trimmed}'"))?
-    } else if let Some(min) = trimmed.strip_suffix('m') {
-        let v: f64 = min
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid minutes '{trimmed}': {e}"))?;
-        if !v.is_finite() || v < 0.0 {
-            return Err(format!("invalid duration '{trimmed}'"));
-        }
-        Duration::try_from_secs_f64(v * 60.0)
-            .map_err(|_| format!("invalid duration '{trimmed}'"))?
+        Duration::from_millis(ms.trim().parse()?)
     } else {
-        let v: f64 = trimmed
-            .parse()
-            .map_err(|e| format!("invalid duration '{trimmed}': {e}"))?;
-        if !v.is_finite() || v < 0.0 {
-            return Err(format!("invalid duration '{trimmed}'"));
-        }
-        Duration::try_from_secs_f64(v).map_err(|_| format!("invalid duration '{trimmed}'"))?
+        let seconds = if let Some(sec) = trimmed.strip_suffix('s') {
+            sec.trim().parse().map_err(DurationParseError::Seconds)?
+        } else if let Some(min) = trimmed.strip_suffix('m') {
+            min.trim()
+                .parse::<f64>()
+                .map_err(DurationParseError::Minutes)?
+                * 60.0
+        } else {
+            trimmed.parse().map_err(DurationParseError::Number)?
+        };
+        Duration::try_from_secs_f64(seconds)?
     };
     if dur.is_zero() {
-        return Err("duration must be greater than 0".into());
+        return Err(DurationParseError::Zero);
     }
     Ok(dur)
 }
 
-pub fn parse_bitrate(s: &str) -> Result<u64, String> {
-    let trimmed = s.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return Err("bitrate cannot be empty".into());
-    }
-    let (num, mult) = if let Some(n) = trimmed.strip_suffix('m') {
-        (n, 1_000_000u64)
-    } else if let Some(n) = trimmed.strip_suffix('k') {
-        (n, 1_000u64)
-    } else {
-        (trimmed.as_str(), 1u64)
-    };
-    let val: u64 = num
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid bitrate '{s}': {e}"))?;
-    val.checked_mul(mult)
-        .filter(|v| *v > 0)
-        .ok_or_else(|| format!("bitrate out of range: '{s}'"))
+#[derive(Debug, Error)]
+pub enum BitrateParseError {
+    #[error("bitrate cannot be empty")]
+    Empty,
+    #[error("invalid bitrate: {0}")]
+    Number(#[from] ParseIntError),
+    #[error("bitrate out of range: must be greater than 0")]
+    Zero,
+    #[error("bitrate out of range after scaling by {multiplier}")]
+    Overflow { multiplier: u64 },
 }
 
-pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
+pub fn parse_bitrate(s: &str) -> Result<u64, BitrateParseError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(BitrateParseError::Empty);
+    }
+    let (num, multiplier) = if let Some(n) = trimmed.strip_suffix(['m', 'M']) {
+        (n, 1_000_000)
+    } else if let Some(n) = trimmed.strip_suffix(['k', 'K']) {
+        (n, 1_000)
+    } else {
+        (trimmed, 1)
+    };
+    let val: u64 = num.trim().parse()?;
+    if val == 0 {
+        return Err(BitrateParseError::Zero);
+    }
+    val.checked_mul(multiplier)
+        .ok_or(BitrateParseError::Overflow { multiplier })
+}
+
+#[derive(Debug, Error)]
+pub enum SizeParseError {
+    #[error("expected WxH size")]
+    Syntax,
+    #[error("invalid width: {0}")]
+    Width(#[source] ParseIntError),
+    #[error("invalid height: {0}")]
+    Height(#[source] ParseIntError),
+    #[error("width and height must be positive even integers")]
+    Dimensions,
+}
+
+pub fn parse_size(s: &str) -> Result<(u32, u32), SizeParseError> {
     let (w, h) = s
         .trim()
         .split_once('x')
         .or_else(|| s.trim().split_once('X'))
-        .ok_or_else(|| format!("expected WxH size, got '{s}'"))?;
-    let width: u32 = w
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid width: {e}"))?;
-    let height: u32 = h
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid height: {e}"))?;
+        .ok_or(SizeParseError::Syntax)?;
+    let width: u32 = w.trim().parse().map_err(SizeParseError::Width)?;
+    let height: u32 = h.trim().parse().map_err(SizeParseError::Height)?;
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return Err(format!(
-            "width and height must be positive even integers, got {width}x{height}"
-        ));
+        return Err(SizeParseError::Dimensions);
     }
     Ok((width, height))
 }
 
-pub fn parse_simulcast_spec(s: &str) -> Result<SimulcastSpec, String> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
-        return Err(format!("expected 'rid:WxH:bitrate', got '{s}'"));
-    }
-    let rid = parts[0].trim();
+#[derive(Debug, Error)]
+pub enum SimulcastParseError {
+    #[error("expected 'rid:WxH:bitrate'")]
+    Syntax,
+    #[error("simulcast rid cannot be empty")]
+    EmptyRid,
+    #[error("simulcast size: {0}")]
+    Size(#[from] SizeParseError),
+    #[error("simulcast bitrate: {0}")]
+    Bitrate(#[from] BitrateParseError),
+}
+
+pub fn parse_simulcast_spec(s: &str) -> Result<SimulcastSpec, SimulcastParseError> {
+    let mut parts = s.split(':');
+    let (Some(rid), Some(size), Some(bitrate), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(SimulcastParseError::Syntax);
+    };
+    let rid = rid.trim();
     if rid.is_empty() {
-        return Err("simulcast rid cannot be empty".into());
+        return Err(SimulcastParseError::EmptyRid);
     }
-    let (width, height) = parse_size(parts[1])?;
-    let bitrate_bps = parse_bitrate(parts[2])?;
+    let (width, height) = parse_size(size)?;
+    let bitrate_bps = parse_bitrate(bitrate)?;
     Ok(SimulcastSpec {
         rid: rid.to_owned(),
         width,
@@ -841,14 +906,22 @@ pub fn parse_simulcast_spec(s: &str) -> Result<SimulcastSpec, String> {
     })
 }
 
-pub fn parse_timed_layer(s: &str) -> Result<TimedLayerSwitch, String> {
-    let (dur, rid) = s
-        .split_once(':')
-        .ok_or_else(|| format!("expected '<duration>:<rid>', got '{s}'"))?;
+#[derive(Debug, Error)]
+pub enum TimedLayerParseError {
+    #[error("expected '<duration>:<rid>'")]
+    Syntax,
+    #[error("layer delay: {0}")]
+    Duration(#[from] DurationParseError),
+    #[error("layer rid cannot be empty")]
+    EmptyRid,
+}
+
+pub fn parse_timed_layer(s: &str) -> Result<TimedLayerSwitch, TimedLayerParseError> {
+    let (dur, rid) = s.split_once(':').ok_or(TimedLayerParseError::Syntax)?;
     let after = parse_duration(dur)?;
     let rid = rid.trim();
     if rid.is_empty() {
-        return Err("layer rid cannot be empty".into());
+        return Err(TimedLayerParseError::EmptyRid);
     }
     Ok(TimedLayerSwitch {
         after,
@@ -858,6 +931,10 @@ pub fn parse_timed_layer(s: &str) -> Result<TimedLayerSwitch, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
+    use yams_diagnostics::find_source;
+
     use super::*;
 
     #[test]
@@ -1090,9 +1167,10 @@ mod tests {
 
     #[test]
     fn parse_duration_rejects_zero_negative_and_overflow_values() {
-        for zero in ["0", "0s", "0.0s", "0ms", "0m"] {
+        for zero in ["0", "0s", "0.0s", "0ms", "0m", "1e-10s"] {
             let err = parse_duration(zero).unwrap_err();
-            assert_eq!(err, "duration must be greater than 0", "input={zero}");
+            assert!(matches!(err, DurationParseError::Zero), "input={zero}");
+            assert_eq!(err.to_string(), "duration must be greater than 0");
         }
         for flag in ["--connect-timeout", "--idle-timeout", "--duration"] {
             assert!(
@@ -1107,11 +1185,150 @@ mod tests {
                 "CLI must reject {flag} 0s"
             );
         }
-        for invalid in ["", "-1s", "NaNs", "infs", "1e100s"] {
-            assert!(parse_duration(invalid).is_err(), "input={invalid}");
+        assert!(matches!(parse_duration(""), Err(DurationParseError::Empty)));
+        for invalid in ["-1s", "NaNs", "infs", "1e100s", "1e308m"] {
+            let error = parse_duration(invalid).unwrap_err();
+            assert!(matches!(error, DurationParseError::OutOfRange(_)));
+            assert!(error.source().unwrap().is::<TryFromFloatSecsError>());
         }
         assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
         assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn compound_values_preserve_the_failing_component_and_numeric_source() {
+        let size = parse_simulcast_spec("h:2x4294967296:2m").unwrap_err();
+        assert!(matches!(
+            size,
+            SimulcastParseError::Size(SizeParseError::Height(_))
+        ));
+        assert!(size.source().unwrap().is::<SizeParseError>());
+        assert_eq!(
+            find_source::<ParseIntError>(&size).unwrap().kind(),
+            &std::num::IntErrorKind::PosOverflow
+        );
+        let rate = parse_simulcast_spec("h:2x2:PRIVATE_RATE").unwrap_err();
+        assert!(matches!(
+            rate,
+            SimulcastParseError::Bitrate(BitrateParseError::Number(_))
+        ));
+        assert_eq!(
+            find_source::<ParseIntError>(&rate).unwrap().kind(),
+            &std::num::IntErrorKind::InvalidDigit
+        );
+        let delay = parse_timed_layer("PRIVATE_TIMEm:PRIVATE_RID").unwrap_err();
+        assert!(matches!(
+            delay,
+            TimedLayerParseError::Duration(DurationParseError::Minutes(_))
+        ));
+        assert!(find_source::<ParseFloatError>(&delay).is_some());
+        assert!(matches!(
+            parse_simulcast_spec("rid:2x2:1:extra"),
+            Err(SimulcastParseError::Syntax)
+        ));
+        assert!(matches!(
+            parse_simulcast_spec(" :2x2:1"),
+            Err(SimulcastParseError::EmptyRid)
+        ));
+        assert!(matches!(
+            parse_timed_layer("1s: "),
+            Err(TimedLayerParseError::EmptyRid)
+        ));
+    }
+
+    #[test]
+    fn value_parsers_keep_legal_limits_units_and_delimiters() {
+        assert_eq!(parse_duration("1e-9").unwrap(), Duration::from_nanos(1));
+        assert_eq!(
+            parse_duration("18446744073709551615ms").unwrap(),
+            Duration::from_millis(u64::MAX)
+        );
+        assert_eq!(parse_bitrate("18446744073709551615").unwrap(), u64::MAX);
+        assert_eq!(
+            parse_bitrate("18446744073709551 K").unwrap(),
+            18_446_744_073_709_551_000
+        );
+        assert!(matches!(
+            parse_bitrate("18446744073709552k"),
+            Err(BitrateParseError::Overflow { .. })
+        ));
+        assert!(matches!(parse_bitrate("0m"), Err(BitrateParseError::Zero)));
+        assert_eq!(parse_size(" 4294967294 X 2 ").unwrap(), (u32::MAX - 1, 2));
+        for size in ["1x2", "2x0"] {
+            assert!(matches!(parse_size(size), Err(SizeParseError::Dimensions)));
+        }
+        let layer = parse_simulcast_spec(" h : 2 X 2 : 1 M ").unwrap();
+        assert_eq!(layer.rid, "h");
+        assert_eq!(layer.bitrate_bps, 1_000_000);
+        let switch = parse_timed_layer(" 0.5m : video:high ").unwrap();
+        assert_eq!(switch.after, Duration::from_secs(30));
+        assert_eq!(switch.rid, "video:high");
+    }
+
+    #[test]
+    fn clap_value_errors_keep_labels_exit_status_and_sources_without_echoing_input() {
+        for (command, flag, value, reason) in [
+            (
+                "push",
+                "--connect-timeout",
+                "PRIVATE_TIMEms",
+                "invalid milliseconds",
+            ),
+            ("push", "--duration", "PRIVATE_TIMEs", "invalid seconds"),
+            ("push", "--size", "PRIVATE_DIM", "expected WxH"),
+            ("push", "--size", "PRIVATE_WIDTHx2", "invalid width"),
+            ("push", "--bitrate", "PRIVATE_RATE", "invalid bitrate"),
+            (
+                "push",
+                "--simulcast",
+                "l:2x2:1,PRIVATE_RID:2x2:PRIVATE_RATE",
+                "invalid bitrate",
+            ),
+            ("push", "--simulcast", "PRIVATE_LAYER", "rid:WxH:bitrate"),
+            (
+                "pull",
+                "--switch-layer-after",
+                "PRIVATE_TIME:PRIVATE_RID",
+                "invalid duration",
+            ),
+            (
+                "pull",
+                "--switch-layer-after",
+                "PRIVATE_LAYER",
+                "<duration>:<rid>",
+            ),
+        ] {
+            let error = ClientCli::try_parse_from([
+                "yam_client",
+                command,
+                "https://host/PRIVATE_STREAM",
+                flag,
+                value,
+            ])
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.use_stderr());
+            let message = error.to_string();
+            assert!(
+                message.contains(flag) && message.contains(reason),
+                "{message}"
+            );
+            if flag == "--switch-layer-after" {
+                assert!(message.contains("DUR:RID"));
+            }
+            for cause in yams_diagnostics::causes(&error) {
+                assert!(!format!("{cause} {cause:?} {cause:#?}").contains("PRIVATE_"));
+            }
+            assert!(matches!(
+                error.get(ContextKind::InvalidValue),
+                Some(ContextValue::String(value)) if value == "<redacted>"
+            ));
+            if value.contains("PRIVATE_RATE") {
+                assert!(find_source::<BitrateParseError>(&error).is_some());
+                assert!(find_source::<ParseIntError>(&error).is_some());
+            }
+        }
     }
 }

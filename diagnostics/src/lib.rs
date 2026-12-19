@@ -49,6 +49,12 @@
 //! forwards a location, annotate it with `#[track_caller]` and call it directly.
 //! A function pointer such as `map_err(Error::from)` loses the caller.
 //!
+//! To also carry the source's reviewed [`Diagnostic`] through `?`, use
+//! `#[context(from = E, diagnostic)]`. For multiple operations with the same
+//! source, use [`ResultExt::diagnose`] to choose a variant at the call site.
+//! Both use the variant as the operation. Keep [`ResultExt::ctx`] for extra
+//! facts such as the actual track or packet number.
+//!
 //! A leaf constructor can also store [`SourceLocation::caller`] and expose it
 //! through [`Reason::with_origin`]. A conversion cannot infer a previous site.
 //!
@@ -105,6 +111,32 @@ pub mod testing {
 }
 
 #[cfg(feature = "macros")]
+/// One source type can have one automatic conversion. Projection is opt-in.
+///
+/// ```
+/// #[yams_diagnostics::with_context]
+/// #[derive(Debug, thiserror::Error)]
+/// enum Failure {
+///     #[context(from = std::io::Error, diagnostic)]
+///     #[error("write failed")]
+///     Write,
+/// }
+/// let err = Failure::from(std::io::Error::from(std::io::ErrorKind::WriteZero));
+/// assert_eq!(yams_diagnostics::DiagnosticReport::capture(&err).code(), "io.write_zero");
+/// ```
+///
+/// A foreign source without `Diagnostic` requires the location-only form.
+///
+/// ```compile_fail
+/// #[yams_diagnostics::with_context]
+/// #[derive(Debug, thiserror::Error)]
+/// enum Failure {
+///     #[context(from = std::fmt::Error, diagnostic)]
+///     #[error("format failed")]
+///     Format,
+/// }
+/// ```
+///
 /// A transparent wrapper would skip the context in `Error::source`.
 ///
 /// ```compile_fail

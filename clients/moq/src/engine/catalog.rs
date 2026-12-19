@@ -135,6 +135,14 @@ impl CatalogSelection {
             .is_some_and(|track| track.id == id && track.alias == Some(alias))
     }
 
+    /// The engine has already checked the active subscription or FETCH.
+    /// Late damage in an older group cannot revoke a newer recovery boundary.
+    pub(super) fn interrupt_object(&mut self, name: &str, group: GroupId) -> bool {
+        self.subscriptions
+            .get_mut(name)
+            .is_some_and(|track| track.interrupt(Some(group)))
+    }
+
     pub(super) fn interrupt(
         &mut self,
         subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,

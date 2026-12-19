@@ -25,6 +25,68 @@ mod tests {
     };
 
     #[test]
+    fn vp09_fields_keep_zero_level_on_wire_and_distinguish_invalid_values() {
+        use wire_codec::{BitHit, NodeStatus, SyntaxValue, TextInspect};
+        use yams_diagnostics::{Diagnostic, find_source};
+        let valid = "vp09.00.00.08.00.01.01.01.00";
+        let report = Vp09CodecStringParams::inspect_text(valid);
+        let params = report.parsed.unwrap();
+        assert_eq!(params, valid.parse().unwrap());
+        assert_eq!(params.level, crate::config::DEFAULT_VP9_LEVEL);
+        let mut end = 0;
+        for node in &report.tree.nodes[1..] {
+            assert_eq!(node.span.byte_range().start, end);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            end = node.span.byte_range().end;
+        }
+        assert_eq!(end, valid.len());
+        let level = report.tree.find_by_path("level").unwrap();
+        assert_eq!(level.value, SyntaxValue::UInt(0));
+        assert_eq!(level.span.byte_range(), 8..10);
+        for (input, field, range, code) in [
+            (
+                "vp09.00.31.PRIVATE",
+                "bit_depth",
+                11..18,
+                "wire.invalid_integer",
+            ),
+            ("00.31", "bit_depth", 5..5, "wire.invalid_integer"),
+            ("00.31.09", "bit_depth", 6..8, "vpcc.bit_depth"),
+            (
+                "00.31.08.04",
+                "chroma_subsampling",
+                9..11,
+                "vpcc.chroma_subsampling",
+            ),
+            (
+                "00.31.08.00.01.01.01.02",
+                "video_full_range_flag",
+                21..23,
+                "wire.invalid_text",
+            ),
+        ] {
+            let report = Vp09CodecStringParams::inspect_text(input);
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            for err in [
+                report.parsed.unwrap_err(),
+                input.parse::<Vp09CodecStringParams>().unwrap_err(),
+            ] {
+                assert_eq!(err.diagnostic().unwrap().code(), code);
+                assert_eq!(
+                    find_source::<std::num::ParseIntError>(&err).is_some(),
+                    code == "wire.invalid_integer"
+                );
+                assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+            }
+        }
+    }
+
+    #[test]
     fn test_vp9_keyframe_profile0_and_profile2_10bit_and_interframe_roundtrip() {
         // Profile 0 1920x1080 BT.709 keyframe
         let kf0 = Vp9FrameHeader {
@@ -142,6 +204,48 @@ mod tests {
             1
         );
         assert!(broken.find_by_path("superframe_index").is_some());
+    }
+
+    #[test]
+    fn sample_validation_matches_inspection_for_late_and_indexed_errors() {
+        use crate::config::inspect_vp9_sample;
+        use wire_codec::NodeStatus;
+        let late = Bytes::from_static(&[0x8b, 0, 0xc1, 1, 1, 0xc1]);
+        let report = Vp9Superframe::inspect_sample(late.clone());
+        for error in [
+            report.parsed.unwrap_err(),
+            inspect_vp9_sample(&late).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Vp9CodecError::FrameHeader { index: 1, source } if matches!(*source, Vp9CodecError::InvalidFrameMarker(0)))
+            );
+        }
+        let marker = report
+            .tree
+            .find_by_path("frames[1].vp9_uncompressed_header.header_bits.frame_marker")
+            .unwrap();
+        assert_eq!(marker.status, NodeStatus::Invalid);
+        assert_eq!(marker.span.byte_range(), 1..2);
+        assert_eq!(report.tree.diagnostics[0].node_id, marker.id);
+        let valid = Bytes::from_static(&[0x8b, 0x88, 0xc1, 1, 1, 0xc1]);
+        assert_eq!(
+            inspect_vp9_sample(&valid).unwrap(),
+            Vp9FrameHeader::inspect(&[0x8b]).unwrap()
+        );
+        let empty = Bytes::from_static(&[0x8b, 0xc1, 1, 0, 0xc1]);
+        assert!(matches!(
+            inspect_vp9_sample(&empty),
+            Err(Vp9CodecError::EmptySubframe { index: 1 })
+        ));
+        let bad_size = Bytes::from_static(&[0x8b, 0xc1, 1, 1, 0xc1]);
+        assert!(matches!(
+            inspect_vp9_sample(&bad_size),
+            Err(Vp9CodecError::SuperframeSize {
+                count: 2,
+                declared: 2,
+                actual: 1
+            })
+        ));
     }
 
     #[test]

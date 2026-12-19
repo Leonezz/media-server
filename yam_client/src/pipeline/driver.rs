@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     MediaSinkHandle, MediaSourceHandle, PipelineReport, SinkCompletion, SinkKind, SourceReport,
-    finish_sinks, join_stoppable,
+    finish_sinks, join_result, join_stoppable,
 };
 
 type Output = mpsc::Sender<MediaFrame>;
@@ -224,6 +224,11 @@ pub(crate) async fn run_with_tap(
                     }
                     ForwardEnd::OutputClosed
                 }
+                error = tap.write_failure() => {
+                    outcomes.error = Some(error);
+                    abort();
+                    break;
+                }
                 _ = &mut closed => ForwardEnd::OutputClosed,
                 end = &mut pump, if !eof => end,
             };
@@ -255,7 +260,16 @@ pub(crate) async fn run_with_tap(
     // signalling a hard abort. Always reap every worker before publishing.
     source.rx.close();
     drop(outputs);
-    while let Some(done) = workers.next().await {
+    while !workers.is_empty() {
+        let done = tokio::select! {
+            biased;
+            Some(done) = workers.next() => done,
+            error = tap.write_failure(), if outcomes.error.is_none() => {
+                outcomes.error = Some(error);
+                abort();
+                continue;
+            }
+        };
         if outcomes.record(done, limit_stopped && !cancel.is_cancelled(), started)
             && (!cancel.is_cancelled() || outcomes.error.is_some())
         {
@@ -263,7 +277,29 @@ pub(crate) async fn run_with_tap(
         }
     }
     drop(workers);
-    let (source, completed) = outcomes.finish()?;
+    let (source, completed) = match outcomes.finish() {
+        Ok(result) => result,
+        Err(primary) => {
+            // A tap can fail during drain, after another worker has failed.
+            // Close its staging file without ever publishing a partial batch.
+            if matches!(tap, ClientTap::Jsonl(_))
+                && let Err(error) =
+                    join_result(tokio::task::spawn_blocking(move || tap.finish()).await)
+            {
+                if primary.is_cancelled() {
+                    return Err(error);
+                }
+                log_failure!(
+                    WARN,
+                    "client.tap_cleanup",
+                    &error,
+                    error.reason(),
+                    "Packet capture also failed during pipeline shutdown"
+                );
+            }
+            return Err(primary);
+        }
+    };
     let sinks = finish_sinks(completed, has_recording, cancel, tap).await?;
     Ok(PipelineReport {
         source,

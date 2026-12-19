@@ -231,3 +231,135 @@ fn firefox_preserves_original_intervals_units_and_tracks_with_no_fake_samples() 
             .any(|t| t["name"] == "Decode waits" && t["showMarkersInTimeline"] == true)
     );
 }
+
+#[test]
+fn invalid_profile_duration_keeps_the_parse_error_without_the_input() {
+    use yams_diagnostics::find_source;
+    for seconds in [1, 120] {
+        assert_eq!(profile_seconds(&seconds.to_string()).unwrap(), seconds);
+    }
+    for raw in ["0", "121"] {
+        assert!(matches!(
+            profile_seconds(raw),
+            Err(ProfileError::DurationRange)
+        ));
+    }
+    let error = profile_seconds("PRIVATE_SECONDS").unwrap_err();
+    assert!(matches!(error, ProfileError::InvalidSeconds(_)));
+    assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+    assert!(!format!("{error} {error:?}").contains("PRIVATE_SECONDS"));
+}
+
+#[test]
+fn failed_profile_output_preserves_the_stage_and_logs_once_when_joined() {
+    use yams_diagnostics::{DiagnosticReport, find_source, testing::LogBuffer};
+    struct FailOutput {
+        on_flush: bool,
+    }
+    impl io::Write for FailOutput {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.on_flush {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "PRIVATE_WRITER"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::StorageFull, "PRIVATE_FLUSH"))
+        }
+    }
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.writer())
+        .without_time()
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("PRIVATE_PATH");
+    fs::write(&path, b"existing").unwrap();
+    let profile = Capture::new().encode(Instant::now());
+    let directory = profile::save(&profile, &path).unwrap_err();
+    assert!(matches!(directory, ProfileError::Directory(_)));
+    assert!(find_source::<io::Error>(&directory).is_some());
+    assert_eq!(fs::read(&path).unwrap(), b"existing");
+    let encode = profile::write(&profile, &mut FailOutput { on_flush: false }).unwrap_err();
+    assert!(matches!(encode, ProfileError::Encode(_)));
+    assert!(find_source::<serde_json::Error>(&encode).is_some());
+    assert_eq!(DiagnosticReport::capture(&encode).code(), "io.broken_pipe");
+    let flush = profile::write(&profile, &mut FailOutput { on_flush: true }).unwrap_err();
+    assert!(matches!(flush, ProfileError::Flush(_)));
+    assert_eq!(
+        find_source::<io::Error>(&flush).unwrap().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert!(logs.contents().is_empty());
+    for error in [directory, encode, flush] {
+        let recording = Recording {
+            stop: None,
+            worker: thread::spawn(move || Err(error)),
+            deadline: Instant::now(),
+        };
+        let Err(failure) = recording.finish() else {
+            panic!("expected save failure")
+        };
+        assert!(!format!("{failure} {failure:?}").contains("PRIVATE_"));
+    }
+    let text = logs.contents();
+    assert_eq!(
+        text.matches("operation=\"analyzer.profile\"").count(),
+        3,
+        "{text}"
+    );
+    for stage in ["profile.directory", "profile.encode", "profile.flush"] {
+        assert_eq!(
+            text.matches(&format!("stage=\"{stage}\"")).count(),
+            1,
+            "{text}"
+        );
+    }
+    assert!(!text.contains("PRIVATE_"), "{text}");
+}
+
+#[test]
+fn a_panicked_profile_worker_drops_its_sink_and_reports_once_without_the_payload() {
+    let mut recorder = Recorder::default();
+    let (_, _rx) = listen(&recorder, 1);
+    let active = ActiveCapture {
+        layer: recorder.layer.clone(),
+    };
+    let worker = thread::spawn(move || {
+        let _active = active;
+        std::panic::resume_unwind(Box::new("PRIVATE_PANIC"))
+    });
+    while !worker.is_finished() {
+        thread::yield_now();
+    }
+    recorder.recording = Some(Recording {
+        stop: None,
+        worker,
+        deadline: Instant::now(),
+    });
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.writer())
+        .without_time()
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        recorder.poll();
+        recorder.poll();
+    });
+    assert!(recorder.layer.0.load().is_none());
+    assert!(recorder.recording.is_none());
+    assert!(matches!(recorder.last, Some(Err(ProfileError::Panicked))));
+    let text = logs.contents();
+    assert_eq!(
+        text.matches("operation=\"analyzer.profile\"").count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("profile.worker_panicked"), "{text}");
+    assert!(!text.contains("PRIVATE_PANIC"), "{text}");
+}

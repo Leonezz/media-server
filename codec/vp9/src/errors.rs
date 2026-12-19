@@ -1,5 +1,6 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum Vp9CodecError {
@@ -38,14 +39,52 @@ pub enum Vp9CodecError {
     #[error("invalid VP9 3-bit color_space value: {0} (must be 0..=7)")]
     InvalidColorSpace(u8),
 
-    #[error("invalid VP9 Annex B superframe index: {0}")]
-    InvalidSuperframe(String),
+    #[error(
+        "VP9 superframe index declares {declared} bytes across {count} frames, payload has {actual} bytes"
+    )]
+    SuperframeSize {
+        declared: u64,
+        actual: usize,
+        count: usize,
+    },
+
+    #[error("empty indexed VP9 frame {index}")]
+    EmptySubframe { index: usize },
 
     #[error("cannot pack {0} frames into a VP9 superframe (must be 1..=8)")]
     InvalidSuperframeCount(usize),
 
-    #[error("invalid WebCodecs VP9 parameter string '{0}'")]
-    InvalidCodecString(String),
+    #[error("invalid WebCodecs VP9 parameter string: {0}")]
+    InvalidCodecString(#[from] wire_codec::TextFieldError),
+}
+
+impl Diagnostic for Vp9CodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::InvalidCodecString(ref e) => {
+                return e.diagnostic().map(|r| r.field("codec", "vp9"));
+            }
+            Self::Vpcc(ref e) => return e.diagnostic(),
+            Self::FrameHeader { index, ref source } => source
+                .diagnostic_or("vp9.frame_header")
+                .field("frame_index", index),
+            Self::EmptyFrame => reason!("vp9.empty_frame"),
+            Self::InvalidFrameMarker(marker) => reason!("vp9.frame_marker", marker),
+            Self::NonZeroReservedBit { .. } => reason!("vp9.reserved_bit"),
+            Self::InvalidSyncCode(..) => reason!("vp9.sync_code"),
+            Self::InvalidSrgbProfile(profile) => reason!("vp9.srgb_profile", profile),
+            Self::InvalidProfile(profile) => reason!("vp9.profile", profile),
+            Self::InvalidColorSpace(value) => reason!("vp9.color_space", value),
+            Self::SuperframeSize {
+                declared,
+                actual,
+                count,
+            } => reason!("vp9.superframe_size", declared, actual, count),
+            Self::EmptySubframe { index } => reason!("vp9.empty_subframe", index),
+            Self::InvalidSuperframeCount(count) => reason!("vp9.superframe_count", count),
+        })
+    }
 }
 
 pub type Vp9CodecResult<T> = Result<T, Vp9CodecError>;

@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
@@ -12,7 +12,7 @@ use opentelemetry_otlp::{RetryPolicy, SpanExporter, WithExportConfig, WithHttpCo
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use opentelemetry_sdk::{
     Resource,
-    error::OTelSdkResult,
+    error::{OTelSdkError, OTelSdkResult},
     trace::{
         BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider, Span, SpanData,
         SpanExporter as Export, SpanProcessor,
@@ -21,9 +21,58 @@ use opentelemetry_sdk::{
 use prost::Message;
 use tracing_subscriber::{Layer, Registry, filter::filter_fn};
 
+use yams_diagnostics::{Diagnostic, FailureCount, Reason, ResultExt, frame, log_failure, reason};
+
 use super::{OtlpConfig, TraceExportStats};
+use crate::errors::{ObservabilityError, ObservabilityResult, worker_reason};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+
+// The SDK reduces a transport failure to a generic string. Keep the concrete
+// cause until the owning exporter knows how many spans were affected.
+#[derive(thiserror::Error)]
+enum CollectorFailure {
+    #[error("collector rejected the batch")]
+    Rejected(u16),
+    #[error("collector rejected some spans")]
+    Partial(u64),
+    #[error("invalid collector response")]
+    Decode(#[source] prost::DecodeError),
+    #[error("invalid rejected span count")]
+    InvalidCount(i64),
+    #[error("collector request timed out")]
+    Timeout(#[source] HttpError),
+    #[error("collector request failed")]
+    Transport(#[source] HttpError),
+}
+
+impl std::fmt::Debug for CollectorFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl CollectorFailure {
+    fn reason(&self) -> Reason {
+        match self {
+            Self::Rejected(status) => reason!("otlp.rejected", status = *status),
+            Self::Partial(count) => reason!("otlp.partial", rejected = *count),
+            Self::Decode(_) => reason!("otlp.invalid_reply"),
+            Self::InvalidCount(count) => reason!("otlp.invalid_count", rejected = *count),
+            Self::Timeout(_) => reason!("otlp.timeout"),
+            Self::Transport(error) if error.is::<opentelemetry_http::ResponseBodyTooLarge>() => {
+                reason!("otlp.reply_too_large")
+            }
+            Self::Transport(_) => reason!("otlp.transport"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BatchFailures {
+    cause: Option<CollectorFailure>,
+    count: FailureCount,
+}
 
 #[derive(Debug, Default)]
 struct Counts {
@@ -33,11 +82,65 @@ struct Counts {
     failed: AtomicU64,
     timeouts: AtomicU64,
     rejections: AtomicU64,
-    // The SDK issues at most one export at a time per processor.
-    partial_rejections: AtomicU64,
+    // Only the export worker uses this lock. One attempt per serialized SDK
+    // batch, no overlapping requests or retries.
+    batch: Mutex<BatchFailures>,
 }
 
 impl Counts {
+    fn observe_failure(&self, cause: CollectorFailure) {
+        self.batch.lock().unwrap_or_else(|e| e.into_inner()).cause = Some(cause);
+    }
+
+    fn finish_export(&self, size: u64, result: &OTelSdkResult) {
+        let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+        let cause = match batch.cause.take() {
+            Some(CollectorFailure::Partial(n)) if n > size => {
+                Some(CollectorFailure::InvalidCount(n as i64))
+            }
+            cause => cause,
+        };
+        let failed = match (&cause, result) {
+            (Some(CollectorFailure::Partial(n)), Ok(())) => *n,
+            (None, Ok(())) => 0,
+            _ => size,
+        };
+        let sample = if failed > 0 {
+            batch.count.record()
+        } else {
+            None
+        };
+        drop(batch);
+
+        self.failed.fetch_add(failed, Relaxed);
+        self.accepted.fetch_add(size - failed, Relaxed);
+        if failed > 0 {
+            crate::counter!("yams_trace_spans_exported_total","outcome"=>"failed")
+                .increment(failed);
+        }
+        if size > failed {
+            crate::counter!("yams_trace_spans_exported_total","outcome"=>"ok")
+                .increment(size - failed);
+        }
+        if let Some(count) = sample {
+            let (error, reason): (&(dyn std::error::Error + 'static), _) = match (&cause, result) {
+                (Some(cause), _) => (cause, cause.reason()),
+                (None, Err(error)) => (error, reason!("otlp.sdk")),
+                (None, Ok(())) => return,
+            };
+            log_failure!(
+                WARN,
+                "otlp.export",
+                error,
+                reason,
+                "Trace batch export lost spans",
+                count = count,
+                spans = size,
+                failed = failed
+            );
+        }
+    }
+
     fn snapshot(&self) -> TraceExportStats {
         TraceExportStats {
             queued: self.queued.load(Relaxed),
@@ -97,44 +200,60 @@ struct MonitoredHttp {
 #[async_trait::async_trait]
 impl HttpClient for MonitoredHttp {
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
-        let result = self.client.send_bytes(request).await;
-        let outcome = match &result {
-            Ok(response) if !response.status().is_success() => {
-                self.counts.rejections.fetch_add(1, Relaxed);
-                "rejected"
-            }
-            Ok(response) => {
-                let Ok(reply) = ExportTraceServiceResponse::decode(response.body().clone()) else {
-                    crate::counter!("yams_trace_http_requests_total","outcome"=>"invalid_response")
-                        .increment(1);
-                    return Err("invalid collector reply".into());
-                };
-                if let Some(partial) = reply.partial_success
-                    && partial.rejected_spans > 0
-                {
-                    self.counts
-                        .partial_rejections
-                        .store(partial.rejected_spans as u64, Relaxed);
-                    "partial"
-                } else {
-                    "ok"
-                }
-            }
-            Err(error)
-                if error
+        let mut response = match self.client.send_bytes(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                let timeout = error
                     .downcast_ref::<reqwest::Error>()
                     .is_some_and(reqwest::Error::is_timeout)
                     || error
                         .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
-            {
-                self.counts.timeouts.fetch_add(1, Relaxed);
-                "timeout"
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+                let outcome = if timeout {
+                    self.counts.timeouts.fetch_add(1, Relaxed);
+                    self.counts
+                        .observe_failure(CollectorFailure::Timeout(error));
+                    "timeout"
+                } else {
+                    self.counts
+                        .observe_failure(CollectorFailure::Transport(error));
+                    "transport_error"
+                };
+                crate::counter!("yams_trace_http_requests_total","outcome"=>outcome).increment(1);
+                return Err("collector transport failed".into());
             }
-            Err(_) => "transport_error",
+        };
+        // The collector may echo credentials in an error body or partial-success
+        // message. Consume the body here, before the SDK formats its own errors.
+        let body = std::mem::take(response.body_mut());
+        let outcome = if !response.status().is_success() {
+            self.counts.rejections.fetch_add(1, Relaxed);
+            self.counts
+                .observe_failure(CollectorFailure::Rejected(response.status().as_u16()));
+            "rejected"
+        } else {
+            let rejected = ExportTraceServiceResponse::decode(body)
+                .map_err(CollectorFailure::Decode)
+                .and_then(|reply| {
+                    let n = reply.partial_success.map_or(0, |p| p.rejected_spans);
+                    u64::try_from(n).map_err(|_| CollectorFailure::InvalidCount(n))
+                });
+            match rejected {
+                Ok(0) => "ok",
+                Ok(n) => {
+                    self.counts.observe_failure(CollectorFailure::Partial(n));
+                    "partial"
+                }
+                Err(error) => {
+                    self.counts.observe_failure(error);
+                    crate::counter!("yams_trace_http_requests_total","outcome"=>"invalid_response")
+                        .increment(1);
+                    return Err("invalid collector reply".into());
+                }
+            }
         };
         crate::counter!("yams_trace_http_requests_total","outcome"=>outcome).increment(1);
-        result
+        Ok(response)
     }
 }
 
@@ -149,18 +268,7 @@ impl Export for MonitoredExporter {
         let size = batch.len() as u64;
         self.counts.queued.fetch_sub(batch.len(), Relaxed);
         let result = self.inner.export(batch).await;
-        let rejected = self.counts.partial_rejections.swap(0, Relaxed).min(size);
-        let failed = if result.is_err() { size } else { rejected };
-        self.counts.failed.fetch_add(failed, Relaxed);
-        self.counts.accepted.fetch_add(size - failed, Relaxed);
-        if failed > 0 {
-            crate::counter!("yams_trace_spans_exported_total","outcome"=>"failed")
-                .increment(failed);
-        }
-        if size > failed {
-            crate::counter!("yams_trace_spans_exported_total","outcome"=>"ok")
-                .increment(size - failed);
-        }
+        self.counts.finish_export(size, &result);
         result
     }
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
@@ -178,7 +286,7 @@ impl Export for MonitoredExporter {
 pub struct OtlpRuntime(Option<(SdkTracerProvider, Arc<Counts>)>);
 
 impl OtlpRuntime {
-    pub async fn start(config: OtlpConfig) -> Result<Self, &'static str> {
+    pub async fn start(config: OtlpConfig) -> ObservabilityResult<Self> {
         Self::start_with_limits(config, 2048, 128, Duration::from_secs(3)).await
     }
 
@@ -187,7 +295,7 @@ impl OtlpRuntime {
         capacity: usize,
         batch_size: usize,
         timeout: Duration,
-    ) -> Result<Self, &'static str> {
+    ) -> ObservabilityResult<Self> {
         if !config.enabled {
             return Ok(Self(None));
         }
@@ -197,7 +305,10 @@ impl OtlpRuntime {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
                 .build()
-                .map_err(|_| "OTLP HTTP client initialization failed")?;
+                .ctx(ObservabilityError::OtlpClient, |_| {
+                    frame!("otlp.http_client", timeout_ms = timeout.as_millis() as u64)
+                        .with_reason(reason!("otlp.http_client"))
+                })?;
             let exporter = SpanExporter::builder()
                 .with_http()
                 .with_http_client(MonitoredHttp {
@@ -210,7 +321,17 @@ impl OtlpRuntime {
                 // the local collector, never on the media service's queue.
                 .with_retry_policy(RetryPolicy::disabled())
                 .build()
-                .map_err(|_| "OTLP exporter initialization failed")?;
+                .ctx(ObservabilityError::OtlpExporter, |error| {
+                    let reason = match error {
+                        opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(_) => {
+                            reason!("otlp.config")
+                        }
+                        opentelemetry_otlp::ExporterBuildError::InternalFailure(_) => {
+                            reason!("otlp.exporter")
+                        }
+                    };
+                    frame!("otlp.exporter", capacity, batch_size).with_reason(reason)
+                })?;
             let batch = BatchConfigBuilder::default()
                 .with_max_queue_size(capacity)
                 .with_max_export_batch_size(batch_size)
@@ -237,7 +358,9 @@ impl OtlpRuntime {
             Ok(Self(Some((provider, counts))))
         })
         .await
-        .map_err(|_| "OTLP startup worker failed")?
+        .ctx(ObservabilityError::OtlpStartupWorker, |error| {
+            frame!("otlp.start_worker").with_reason(worker_reason(error))
+        })?
     }
 
     pub fn stats(&self) -> Option<TraceExportStats> {
@@ -255,32 +378,74 @@ impl OtlpRuntime {
         })
     }
 
-    pub async fn shutdown(mut self) {
-        if let Some((provider, _)) = self.0.take() {
-            let result = tokio::task::spawn_blocking(move || {
-                provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
+    /// Drain off the async runtime. The host decides how to report a secondary
+    /// telemetry failure without replacing its application exit status.
+    pub async fn shutdown(mut self) -> ObservabilityResult<()> {
+        let Some((provider, counts)) = self.0.take() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || shutdown_provider(provider, &counts))
+            .await
+            .ctx(ObservabilityError::OtlpShutdownWorker, |error| {
+                frame!("otlp.shutdown_worker").with_reason(worker_reason(error))
             })
-            .await;
-            if !matches!(result, Ok(Ok(()))) {
-                crate::counter!("yams_trace_shutdown_failures_total").increment(1);
-                tracing::warn!("OTLP shutdown did not complete cleanly");
-            }
-        }
+            .and_then(|result| result)
+            .inspect_err(|_| record_shutdown_failure())
     }
+}
+
+fn record_shutdown_failure() {
+    crate::counter!("yams_trace_shutdown_failures_total").increment(1);
+}
+
+fn shutdown_provider(provider: SdkTracerProvider, counts: &Counts) -> ObservabilityResult<()> {
+    provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT).ctx(
+        ObservabilityError::OtlpShutdown,
+        |error| {
+            let reason = match error {
+                OTelSdkError::AlreadyShutdown => reason!("otlp.already_shutdown"),
+                OTelSdkError::Timeout(_) => reason!("otlp.shutdown_timeout"),
+                OTelSdkError::InternalFailure(_) => reason!("otlp.shutdown"),
+            };
+            frame!(
+                "otlp.shutdown",
+                timeout_ms = SHUTDOWN_TIMEOUT.as_millis() as u64,
+                queued = counts.queued.load(Relaxed),
+                failed = counts.failed.load(Relaxed)
+            )
+            .with_reason(reason)
+        },
+    )
 }
 
 impl Drop for OtlpRuntime {
     fn drop(&mut self) {
-        if let Some((provider, _)) = self.0.take() {
+        if let Some((provider, counts)) = self.0.take() {
             // SDK shutdown is synchronous, including the provider's Drop.
             // Cancellation can drop this object on a Tokio worker or outside a runtime.
             if let Err(error) = std::thread::Builder::new()
                 .name("yams-otlp-shutdown".into())
                 .spawn(move || {
-                    let _ = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
+                    if let Err(error) = shutdown_provider(provider, &counts) {
+                        record_shutdown_failure();
+                        log_failure!(
+                            WARN,
+                            "otlp.drop",
+                            &error,
+                            error.diagnostic_or("otlp.shutdown"),
+                            "OTLP shutdown failed after owner drop"
+                        );
+                    }
                 })
             {
-                tracing::warn!(%error, "could not start OTLP shutdown worker");
+                record_shutdown_failure();
+                log_failure!(
+                    WARN,
+                    "otlp.drop_worker",
+                    &error,
+                    error.diagnostic_or("otlp.shutdown_worker"),
+                    "Could not start OTLP shutdown worker"
+                );
             }
         }
     }

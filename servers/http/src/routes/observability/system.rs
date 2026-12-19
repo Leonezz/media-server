@@ -5,6 +5,7 @@ use axum::{
 };
 use observability::{ObservabilityCapabilities, ObservabilityError};
 use serde::{Deserialize, Serialize};
+use yams_diagnostics::{Diagnostic, log_failure};
 
 use crate::server::{
     HttpServerContext,
@@ -16,7 +17,7 @@ use super::json_response;
 /// `GET /metrics`
 pub(crate) async fn serve_prometheus(State(ctx): State<HttpServerContext>) -> Response {
     match ctx.observability.render_prometheus() {
-        Some(text) => {
+        Ok(Some(text)) => {
             let mut resp = (StatusCode::OK, text).into_response();
             resp.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -24,9 +25,10 @@ pub(crate) async fn serve_prometheus(State(ctx): State<HttpServerContext>) -> Re
             );
             resp
         }
-        None => (
-            StatusCode::NOT_FOUND,
-            "prometheus exporter is not enabled in this build",
+        Ok(None) => (StatusCode::NOT_FOUND, "prometheus exporter is disabled").into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "process metrics unavailable",
         )
             .into_response(),
     }
@@ -93,9 +95,25 @@ pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> R
 
 /// `GET /rest/v1/system/cpu`
 pub(crate) async fn serve_system_cpu(State(ctx): State<HttpServerContext>) -> Response {
-    match ctx.observability.sample_cpu() {
-        Some(snap) => json_response(StatusCode::OK, snap),
-        None => json_response(
+    if !ctx.observability.is_active() {
+        return json_response(
+            StatusCode::NOT_IMPLEMENTED,
+            serde_json::json!({ "enabled": false, "error": "CPU sampling is disabled for this instance" }),
+        );
+    }
+    cpu_response(ctx.observability.sample_cpu())
+}
+
+fn cpu_response(
+    sample: Result<Option<observability::CpuOverheadSnapshot>, std::sync::Arc<ObservabilityError>>,
+) -> Response {
+    match sample {
+        Ok(Some(snap)) => json_response(StatusCode::OK, snap),
+        Err(_) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "enabled": true, "error": "CPU sample unavailable" }),
+        ),
+        Ok(None) => json_response(
             StatusCode::NOT_IMPLEMENTED,
             serde_json::json!({
                 "enabled": false,
@@ -129,7 +147,7 @@ pub(crate) async fn serve_cpu_profile(
     match ctx.observability.capture_cpu_profile(seconds, hz).await {
         Ok(report) => match fmt.as_str() {
             "svg" | "flamegraph" => {
-                let body = if report.flamegraph_svg.is_empty() {
+                let body = if report.idle {
                     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"80\"><rect width=\"100%\" height=\"100%\" fill=\"#09090b\"/><text x=\"20\" y=\"45\" fill=\"#a1a1aa\" font-family=\"monospace\" font-size=\"13\">0 active CPU samples captured (server idle during window)</text></svg>".to_owned()
                 } else {
                     report.flamegraph_svg
@@ -158,6 +176,12 @@ pub(crate) async fn serve_cpu_profile(
             },
             _ => json_response(StatusCode::OK, report),
         },
+        Err(ObservabilityError::ProfilingDisabled) if !ctx.observability.is_active() => {
+            json_response(
+                StatusCode::NOT_IMPLEMENTED,
+                serde_json::json!({ "enabled": false, "error": "CPU profiling is disabled for this instance" }),
+            )
+        }
         Err(ObservabilityError::ProfilingDisabled) => json_response(
             StatusCode::NOT_IMPLEMENTED,
             serde_json::json!({
@@ -174,12 +198,14 @@ pub(crate) async fn serve_cpu_profile(
             }),
         ),
         Err(err) => {
-            yams_diagnostics::log_failure!(
+            log_failure!(
                 ERROR,
                 "http.cpu_profile",
                 &err,
-                yams_diagnostics::reason!("profile.capture_failed"),
-                "CPU profile capture failed"
+                err.diagnostic_or("profile.capture_failed"),
+                "CPU profile capture failed",
+                seconds = seconds,
+                hz = hz
             );
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -208,4 +234,30 @@ pub(crate) async fn serve_overview(
             http_delivery: delivery.snapshot(),
         },
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cpu_read_failure_is_distinct_from_disabled_and_keeps_details_private() {
+        assert_eq!(cpu_response(Ok(None)).status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            cpu_response(Ok(Some(Default::default()))).status(),
+            StatusCode::OK
+        );
+        let error = std::io::Error::other("PRIVATE");
+        let response = cpu_response(Err(std::sync::Arc::new(ObservabilityError::CpuUsage(
+            yams_diagnostics::ContextError::new(error),
+        ))));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"enabled": true, "error": "CPU sample unavailable"})
+        );
+    }
 }

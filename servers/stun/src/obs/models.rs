@@ -17,4 +17,7 @@ pub struct StunServerSnapshot {
     pub dropped_bad_fingerprint: u64,
     pub dropped_malformed: u64,
     pub dropped_non_request: u64,
+    pub lookup_timeout: u64,
+    pub lookup_unavailable: u64,
+    pub rejection_failed: u64,
 }

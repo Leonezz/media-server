@@ -85,9 +85,9 @@ impl Export {
             ),
             Self::Dependencies(graph) => {
                 if !graph.belongs_to(session) {
-                    return Err(analyzer_core::AnalyzerError::InspectionUnavailable(
-                        "Dependency snapshot no longer belongs to this recording".into(),
-                    ));
+                    return Err(
+                        analyzer_core::dependencies::DependencyError::RevisionMismatch.into(),
+                    );
                 }
                 write_export(path, &graph.json()?, open_recordings)
             }

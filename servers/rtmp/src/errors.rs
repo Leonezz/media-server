@@ -1,6 +1,5 @@
 use std::io;
 
-use flv_adapter::errors::FlvAdapterError;
 use rtmp_formats::{chunk::errors::ChunkMessageError, handshake::errors::HandshakeError};
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
@@ -31,20 +30,28 @@ pub enum RtmpServerError {
     Wire(#[from] WireCodecError),
     #[error("RTMP handshake failed")]
     HandshakeFailed(#[from] HandshakeError),
-    #[context(from = ChunkMessageError)]
+    #[context(from = ChunkMessageError, diagnostic)]
     #[error("RTMP chunk processing failed")]
     ChunkMessage,
-    #[error("flv tag demux error: {0}")]
-    FlvDemuxError(#[from] flv_formats::errors::FLVError),
-    #[error("flv adapter error: {0}")]
-    FlvAdapterError(#[from] FlvAdapterError),
+    #[context]
+    #[error("RTMP aggregate sub-tag failed")]
+    Aggregate,
+    #[context]
+    #[error("RTMP media demultiplexing failed")]
+    FlvDemux,
+    #[context]
+    #[error("RTMP media multiplexing failed")]
+    FlvMux,
+    #[context]
+    #[error("RTMP media tag encoding failed")]
+    EncodeFlvTag,
     #[error("stream center operation error: {0}")]
     StreamCenterError(#[from] StreamCenterError),
     #[error("media publication failed: {0}")]
     Publish(#[from] stream_center::events::PublishError),
     #[error("invalid stream param: {0}")]
     InvalidStreamParam(#[from] server_utils::params::ParamError),
-    #[error(transparent)]
+    #[error("RTMP authorization failed")]
     AuthDenied(#[from] server_utils::auth::AuthError),
 }
 
@@ -75,13 +82,15 @@ impl RtmpServerError {
             Self::Flush(_) => reason!("rtmp.flush"),
             Self::Wire(error) => error.diagnostic().unwrap_or_else(|| reason!("rtmp.wire")),
             Self::HandshakeFailed(error) => error.diagnostic_or("rtmp.handshake"),
-            Self::ChunkMessage(_) => reason!("rtmp.chunk"),
-            Self::FlvDemuxError(_) => reason!("rtmp.flv_tag"),
-            Self::FlvAdapterError(_) => reason!("rtmp.flv_adapter"),
+            Self::ChunkMessage(e) => e.diagnostic_or("rtmp.chunk"),
+            Self::Aggregate(e) => e.diagnostic_or("rtmp.invalid_aggregate"),
+            Self::FlvDemux(e) => e.diagnostic_or("rtmp.flv_demux"),
+            Self::FlvMux(e) => e.diagnostic_or("rtmp.flv_mux"),
+            Self::EncodeFlvTag(e) => e.diagnostic_or("rtmp.flv_tag"),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),
-            Self::InvalidStreamParam(_) => reason!("rtmp.invalid_parameter"),
-            Self::AuthDenied(_) => reason!("rtmp.authorization"),
+            Self::InvalidStreamParam(e) => e.diagnostic_or("rtmp.invalid_parameter"),
+            Self::AuthDenied(e) => e.reason(),
         }
     }
 }

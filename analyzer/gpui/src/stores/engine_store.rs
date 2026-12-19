@@ -4,7 +4,7 @@ mod files;
 mod prediction;
 mod scan;
 
-use analyzer_app::VideoComparison;
+use analyzer_app::{VideoComparison, messages::TEXT};
 use comparison::FramePair;
 pub(crate) use comparison::ReferenceWindow;
 pub(crate) use prediction::{PredictionView, TracePage};
@@ -16,7 +16,9 @@ use analyzer_app::{
     SessionState, StageDataKind, TaskId, WorkspaceEngine,
 };
 use analyzer_core::{FrameId, SourceId};
-use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, HybridVideoDecoder, YuvHistogram};
+use analyzer_decode::{
+    AudioAnalysis, ChannelView, DecodeError, DecodeState, HybridVideoDecoder, YuvHistogram,
+};
 use analyzer_live::{
     CaptureFailure, LiveCaptureError, LiveCaptureHandle, LiveProtocol, LiveStatus,
 };
@@ -157,13 +159,16 @@ impl EngineStore {
             .map(|frame| &*frame.picture.state)
     }
 
-    pub fn active_audio_analysis(&self) -> Option<Result<&AudioAnalysis, &str>> {
+    pub fn active_audio_analysis(&self) -> Option<Result<&AudioAnalysis, &DecodeError>> {
         self.audio_for(self.active_tab())
     }
 
-    pub(crate) fn audio_for(&self, tab: &SessionState) -> Option<Result<&AudioAnalysis, &str>> {
+    pub(crate) fn audio_for(
+        &self,
+        tab: &SessionState,
+    ) -> Option<Result<&AudioAnalysis, &DecodeError>> {
         let audio = self.caches.get(&tab.id)?.audio.as_ref()?;
-        matches_target(tab, audio.key).then(|| audio.analysis.as_ref().map_err(String::as_str))
+        matches_target(tab, audio.key).then_some(audio.analysis.as_ref())
     }
 
     pub fn active_histogram(&self) -> Option<&YuvHistogram> {
@@ -361,11 +366,11 @@ impl EngineStore {
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
             match handle.request_keyframe() {
-                Ok(()) => self.engine.set_status("关键帧请求已入队", false),
+                Ok(()) => self.engine.set_status(TEXT.keyframe_queued, false),
                 Err(error) => {
                     let message = match error {
-                        LiveCaptureError::ControlFull(_) => "控制队列已满，关键帧请求未发送",
-                        _ => "采集已结束，关键帧请求未发送",
+                        LiveCaptureError::ControlFull(_) => TEXT.keyframe_full,
+                        _ => TEXT.keyframe_stopped,
                     };
                     self.engine.set_status(message, true);
                 }
@@ -448,7 +453,7 @@ impl EngineStore {
                                         reason!("dialog.open"),
                                         "Could not show the file chooser"
                                     );
-                                    store.engine.set_status("无法打开文件选择对话框", true);
+                                    store.engine.set_status(TEXT.open_failed, true);
                                 }
                                 Err(_) => {
                                     tracing::warn!(
@@ -456,7 +461,7 @@ impl EngineStore {
                                         code = "dialog.closed",
                                         "File chooser closed without a result"
                                     );
-                                    store.engine.set_status("文件选择对话框未返回结果", true);
+                                    store.engine.set_status(TEXT.open_closed, true);
                                 }
                             }
                             cx.notify();
@@ -943,11 +948,14 @@ mod tests {
         };
         let error = || AnalyzedAudio {
             key,
-            analysis: Err("AAC error".into()),
+            analysis: Err(DecodeError::FrameNotFound(audio.0)),
         };
         assert!(store.active_audio_analysis().is_none());
         assert!(store.publish_audio(error()));
-        assert_eq!(store.active_audio_analysis(), Some(Err("AAC error")));
+        assert!(matches!(
+            store.active_audio_analysis(),
+            Some(Err(DecodeError::FrameNotFound(id))) if *id == audio.0
+        ));
         assert!(store.active_decode_state().is_none());
         assert!(store.active_tab().decode_summary.is_none());
         store
@@ -956,7 +964,10 @@ mod tests {
         store.engine.reduce(select(audio));
         assert!(store.active_audio_analysis().is_none());
         store.engine.reduce(AppCommand::SwitchTab(key.session_id));
-        assert_eq!(store.active_audio_analysis(), Some(Err("AAC error")));
+        assert!(matches!(
+            store.active_audio_analysis(),
+            Some(Err(DecodeError::FrameNotFound(id))) if *id == audio.0
+        ));
         store.engine.reduce(select(video));
         assert!(store.active_audio_analysis().is_none());
         store.engine.reduce(select(audio));

@@ -1,3 +1,4 @@
+import type { MediaFailure } from './media-error.ts';
 import { mediaUrl, type PlayProto, type PlayRequest } from './media-request';
 import { startWhepPlay, type WhepPlayerHandle } from './whep-client';
 import { startMoqPlay } from './moq-play-client';
@@ -6,7 +7,7 @@ export interface PlayerContext {
   video: HTMLVideoElement;
   signal: AbortSignal;
   preferredVideoCodec?: string;
-  onError: (message: string) => void;
+  onError: (error: MediaFailure) => void;
   onSession: (id: string) => void;
   onDecoded: (kind: 'video' | 'audio') => void;
 }

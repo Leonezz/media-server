@@ -104,9 +104,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         let status = match error {
             E::Authorization(AuthError::Unauthorized { .. }) => RtspStatus::Unauthorized,
             E::Authorization(AuthError::Forbidden { .. }) => RtspStatus::Forbidden,
-            E::Authorization(AuthError::Unavailable)
+            E::Authorization(AuthError::Unavailable { .. })
             | E::StreamCenterError(StreamCenterError::Busy) => RtspStatus::ServiceUnavailable,
-            E::Parameters(_)
+            E::SetupRejected(status) => *status,
+            E::SelectTrack(_) => RtspStatus::UnsupportedMediaType,
+            E::ConflictingPayloads(_)
+            | E::Parameters(_)
             | E::InvalidAnnouncement(_)
             | E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => RtspStatus::BadRequest,
             E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => RtspStatus::NotFound,
@@ -339,10 +342,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     }
 
     async fn handle_setup(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
-        let plan = match self.engine.prepare_setup(request) {
-            Ok(p) => p,
-            Err(resp) => return Ok(resp),
-        };
+        let plan = self.engine.prepare_setup(request)?;
         let pair = match plan.client_ports() {
             Some(ports) => Some(UdpPair::bind(self.peer_addr.ip(), ports).await?),
             None => None,
@@ -368,7 +368,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 EndpointInfo::new(Some(self.obs.session_id().to_owned()), Some(self.peer_addr));
             let publication = self.center.publish(publish).await?;
             if publisher.grant().is_expired() {
-                publication.close().await?;
+                self.release
+                    .close(publication.lifetime(), publication.close())
+                    .await?;
                 return Err(AuthError::forbidden("expired grant").into());
             }
             self.obs.on_stream_bound(id);
@@ -459,7 +461,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             }
         };
         if grant.is_expired() || description.grant().is_expired() {
-            subscription.close().await?;
+            self.release
+                .close(subscription.lifetime(), subscription.close())
+                .await?;
             return Err(AuthError::forbidden("expired grant").into());
         }
         self.expires_at = grant.expires_at;

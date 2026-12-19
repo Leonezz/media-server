@@ -4,14 +4,28 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::SDPError;
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Clone, WireSchema)]
 #[wire(name = "rtpmap")]
+#[wire_transient(space)]
+#[wire_transient(slash)]
+#[wire_transient(extra)]
 pub struct RtpMap {
     pub payload_type: u8,
     pub encoding_name: String,
     #[wire(unit = "Hz")]
     pub clock_rate: u64,
     pub encoding_params: Option<u64>,
+}
+
+impl fmt::Debug for RtpMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtpMap")
+            .field("payload_type", &self.payload_type)
+            .field("encoding_name_bytes", &self.encoding_name.len())
+            .field("clock_rate", &self.clock_rate)
+            .field("encoding_params", &self.encoding_params)
+            .finish()
+    }
 }
 
 impl TextInspect for RtpMap {
@@ -24,34 +38,24 @@ impl TextInspect for RtpMap {
         let (first, second) = s
             .split_once(' ')
             .ok_or(SDPError::InvalidAttributeLine("rtpmap"))?;
-        let payload_type = c.parse_uint_str::<u8, _, _>(f.payload_type, first, |err| {
-            SDPError::integer("rtpmap_payload_type", err)
-        })?;
-        let mut slash_it = second.split('/');
-        let Some(enc_tok) = slash_it.next() else {
-            return Err(SDPError::InvalidAttributeLine("rtpmap"));
-        };
-        let Some(clock_tok) = slash_it.next() else {
-            return Err(SDPError::InvalidAttributeLine("rtpmap"));
-        };
-        let params_tok = slash_it.next();
-        if slash_it.next().is_some() {
-            return Err(SDPError::InvalidAttributeLine("rtpmap"));
+        let payload_type = super::parse_uint(c, f.payload_type, first, "rtpmap_payload_type")?;
+        c.record_str(f.space, &s[first.len()..first.len() + 1]);
+        let mut fields = wire_codec::DelimitedFields::new(second, '/', f.slash);
+        let enc = fields.required(c);
+        let encoding_name = c.record_str(f.encoding_name, enc).to_owned();
+        let clock = fields
+            .next(c)
+            .ok_or(SDPError::InvalidAttributeLine("rtpmap"))?;
+        let clock_rate = super::parse_uint(c, f.clock_rate, clock, "rtpmap_clock_rate")?;
+        let encoding_params = fields
+            .next(c)
+            .map(|token| super::parse_uint(c, f.encoding_params, token, "rtpmap_encoding_params"))
+            .transpose()?;
+        if let Some(extra) = fields.next(c) {
+            c.try_map_str::<(), _, _>(f.extra, extra, |_| {
+                Err(SDPError::InvalidAttributeLine("rtpmap"))
+            })?;
         }
-
-        let encoding_name = c.record_str(f.encoding_name, enc_tok).to_owned();
-        let clock_rate = c.parse_uint_str::<u64, _, _>(f.clock_rate, clock_tok, |err| {
-            SDPError::integer("rtpmap_clock_rate", err)
-        })?;
-        let encoding_params = match params_tok {
-            Some(ptok) => Some(
-                c.parse_uint_str::<u64, _, _>(f.encoding_params, ptok, |err| {
-                    SDPError::integer("rtpmap_encoding_params", err)
-                })?,
-            ),
-            None => None,
-        };
-
         Ok(Self {
             payload_type,
             encoding_name,

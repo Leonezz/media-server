@@ -176,6 +176,210 @@ async fn idle_session() -> (RtmpSession, TcpStream) {
     (session, peer.unwrap())
 }
 
+fn capture_failures() -> (
+    yams_diagnostics::testing::LogBuffer,
+    tracing::subscriber::DefaultGuard,
+) {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
+fn stage_filtered_aggregate(session: &mut RtmpSession, at: Instant, preceding: u32) {
+    let mut handshake = vec![0; 1 + 2 * RTMP_HANDSHAKE_SIZE];
+    handshake[0] = 3;
+    session.engine.feed_inbound(at, &handshake);
+    assert!(matches!(
+        session.engine.step(at, 0, &[0; 1528], &[0; 1528]).unwrap(),
+        Some(crate::engine::RtmpEngineEvent::HandshakeCompleted { .. })
+    ));
+    session
+        .engine
+        .accept_publish(at, &crate::engine::RtmpPublishReply::PublishCommand)
+        .unwrap();
+
+    let mut sender = Writer::new();
+    let video = Bytes::from_static(b"\x91vp08\x31\x00\x00\x01");
+    for timestamp in 0..preceding {
+        sender
+            .write_video_on_stream(1, video.clone(), timestamp)
+            .unwrap();
+    }
+    let mut input = sender.take_bytes();
+    // The first sub-tag is a complete VP8 frame. The second is filtered.
+    // RTMP fmt=0, csid=6, message type=22, message stream id=1.
+    input.extend_from_slice(&[6, 0, 0, 31, 0, 0, 46, 22, 1, 0, 0, 0]);
+    input.extend_from_slice(&[9, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+    input.extend_from_slice(&video);
+    input.extend_from_slice(&20u32.to_be_bytes());
+    input.extend_from_slice(&[0x29, 0, 0, 7, 0, 0, 1, 0, 0, 0, 0]);
+    input.extend_from_slice(b"PRIVATE");
+    input.extend_from_slice(&18u32.to_be_bytes());
+    session.engine.feed_inbound(at, &input);
+}
+
+#[tokio::test]
+async fn aggregate_failure_at_batch_end_precedes_eof_and_an_expired_write_deadline() {
+    let (mut session, mut peer) = idle_session().await;
+    stage_filtered_aggregate(&mut session, Instant::now() - Duration::from_secs(2), 31);
+    peer.shutdown().await.unwrap();
+    assert!(session.engine.poll_timeout().unwrap() < Instant::now());
+
+    let (logs, _guard) = capture_failures();
+    let result = session.run().await;
+    assert!(matches!(result, Err(RtmpServerError::Aggregate(_))));
+    assert!(!session.engine.has_pending_aggregate_error());
+    assert!(logs.contents().is_empty());
+    assert_eq!(
+        crate::server::record_session_result("aggregate", result),
+        "error"
+    );
+    let output = logs.contents();
+    assert_eq!(output.lines().count(), 1);
+    for fact in [
+        "rtmp.session",
+        "flv.filtered_aggregate_tag",
+        "index=1",
+        "prefix_frames=1",
+    ] {
+        assert!(output.contains(fact), "{output}");
+    }
+    assert!(!output.contains("PRIVATE"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn aggregate_failure_precedes_backpressured_prefix_eof_and_write_stall() {
+    use flv_adapter::errors::FlvAdapterError;
+    use stream_center::{
+        events::{PublishError, PublishRequest},
+        stream_source::PublishProtocol,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    enum Interrupt {
+        HalfClose,
+        WriteStall,
+        Shutdown,
+    }
+
+    let mut center = StreamCenter::default();
+    let handle = center.handle();
+    let stop = CancellationToken::new();
+    let shutdown = stop.clone();
+    let task = tokio::spawn(async move { center.run_until(shutdown.cancelled()).await });
+    for interrupt in [
+        Interrupt::HalfClose,
+        Interrupt::WriteStall,
+        Interrupt::Shutdown,
+    ] {
+        let (mut session, mut peer) = idle_session().await;
+        session.center = handle.clone();
+        let publication = session
+            .center
+            .publish(PublishRequest::new(
+                PublishProtocol::RTMP,
+                StreamIdentifier::new("live".into(), "aggregate".into()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        stage_filtered_aggregate(&mut session, Instant::now() - Duration::from_secs(2), 0);
+        let session_stop = stop.child_token();
+        let expected = match interrupt {
+            Interrupt::HalfClose => {
+                session.engine.discard_outbound();
+                peer.shutdown().await.unwrap();
+                // Wait for the FIN before filling the real publication queue.
+                assert_eq!(session.io.peek(&mut [0]).await.unwrap(), 0);
+                Some("io.unexpected_eof")
+            }
+            Interrupt::WriteStall => {
+                assert!(session.engine.has_pending_outbound());
+                assert!(session.engine.poll_timeout().unwrap() < Instant::now());
+                Some("rtmp.write_stall")
+            }
+            Interrupt::Shutdown => {
+                session.engine.discard_outbound();
+                session_stop.cancel();
+                None
+            }
+        };
+        let pending = session.engine.pending_outbound_len();
+
+        // The source runs on this same thread. It cannot release a slot
+        // before the first poll of the session's backpressured send.
+        let filler = MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::default(),
+        };
+        loop {
+            match publication.try_send(filler.clone()) {
+                Ok(()) => {}
+                Err(PublishError::Full(_)) => break,
+                Err(other) => panic!("unexpected publication failure: {other}"),
+            }
+        }
+        session.role = ActiveStreamRole::Publishing(publication);
+        let (logs, guard) = capture_failures();
+        let result = tokio::select! {
+            biased;
+            result = tokio::task::unconstrained(session.run()) => Some(result),
+            _ = session_stop.cancelled() => None,
+        };
+        let reason = if let Some(secondary) = expected {
+            let result = result.expect("the FIN or expired writer must interrupt the blocked send");
+            let Err(error @ RtmpServerError::Aggregate(_)) = &result else {
+                panic!("the aggregate parse error must remain primary")
+            };
+            assert!(matches!(
+                yams_diagnostics::find_source::<FlvAdapterError>(error),
+                Some(FlvAdapterError::FilteredAggregateTag { offset: 24, .. })
+            ));
+            assert!(!session.engine.has_pending_aggregate_error());
+            assert_eq!(session.engine.pending_outbound_len(), pending);
+            let reason = crate::server::record_session_result(session.session_id(), result);
+            assert_eq!(reason, "error");
+            let output = logs.contents();
+            assert_eq!(output.lines().count(), 2, "{output}");
+            let mut lines = output.lines();
+            let delivery = lines.next().unwrap();
+            assert!(
+                delivery.contains("WARN")
+                    && delivery.contains("rtmp.aggregate_prefix")
+                    && delivery.contains(secondary),
+                "{output}"
+            );
+            let primary = lines.next().unwrap();
+            assert!(
+                primary.contains("ERROR")
+                    && primary.contains("flv.filtered_aggregate_tag")
+                    && primary.contains("prefix_frames=1"),
+                "{output}"
+            );
+            assert!(
+                output
+                    .lines()
+                    .all(|line| line.contains(session.session_id()))
+            );
+            assert!(!output.contains("PRIVATE"));
+            reason
+        } else {
+            assert!(result.is_none());
+            assert!(session.engine.has_pending_aggregate_error());
+            assert!(logs.contents().is_empty());
+            "server_shutdown"
+        };
+        drop(guard);
+        session.clean_up_with_reason(reason).await.unwrap();
+    }
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn partial_write_stall_is_logged_once_and_never_archived_as_graceful() {
     let (mut session, _peer) = idle_session().await;
@@ -191,14 +395,7 @@ async fn partial_write_stall_is_logged_once_and_never_archived_as_graceful() {
     assert!(queued > 42);
     session.engine.on_outbound_written(past, 42);
 
-    let logs = yams_diagnostics::testing::LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(logs.writer())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (logs, _guard) = capture_failures();
     let result = session.run().await;
     assert!(
         matches!(result, Err(RtmpServerError::Timeout(RtmpTimeoutKind::WriteStall {
@@ -255,6 +452,11 @@ async fn grant_expiry_and_command_deadline_are_distinct_while_waiting_on_the_cen
         error,
         RtmpServerError::AuthDenied(server_utils::auth::AuthError::Forbidden { .. })
     ));
+    assert!(matches!(
+        yams_diagnostics::find_source::<server_utils::auth::AuthError>(&error),
+        Some(server_utils::auth::AuthError::Forbidden { .. })
+    ));
+    assert_eq!(error.reason().code(), "auth.forbidden");
 }
 
 #[tokio::test]

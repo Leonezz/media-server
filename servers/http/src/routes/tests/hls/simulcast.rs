@@ -64,9 +64,7 @@ async fn hls_simulcast_master_routes_layer_variants() {
                 .send(MediaFrame::Video {
                     frame_info: info,
                     payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(&[
-                            0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                        ]),
+                        frame: vp8_sample(is_key, if rid == "h" { (640, 360) } else { (320, 180) }),
                     },
                 })
                 .await
@@ -257,9 +255,7 @@ async fn simulcast_audio_only_query_propagation_encoded_rid_eos_grace_and_error_
             .send(MediaFrame::Video {
                 frame_info: vinfo,
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                    ]),
+                    frame: vp8_sample(key, (640, 360)),
                 },
             })
             .await

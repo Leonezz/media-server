@@ -30,10 +30,21 @@ pub struct AvcParameterSets {
     pub(super) pictures: Arc<BTreeMap<u8, (Bytes, Arc<Pps>)>>,
 }
 
-pub(crate) fn pps_sps_id(body: &[u8]) -> Option<u8> {
+/// Read the SPS ID used to decode this PPS, excluding the NAL header.
+pub fn pps_sps_id(body: &[u8]) -> H264CodecResult<u8> {
     let mut c = OwnedRbspBitReader::new(body);
-    u8::try_from(c.read_ue().ok()?).ok()?;
-    u8::try_from(c.read_ue().ok()?).ok().filter(|id| *id <= 31)
+    if c.read_ue()? > 255 {
+        return Err(H264CodecError::ParameterField {
+            field: "pic_parameter_set_id",
+        });
+    }
+    let id = c.read_ue()?;
+    if id > 31 {
+        return Err(H264CodecError::ParameterField {
+            field: "seq_parameter_set_id",
+        });
+    }
+    Ok(id as u8)
 }
 
 fn encoded<T: BitEncode>(value: &T) -> Option<Bytes> {
@@ -71,16 +82,20 @@ fn valid_pps(p: &Pps, s: &Sps) -> bool {
         && (-12..=12).contains(&p.chroma_qp_index_offset)
 }
 
-fn complete(c: &mut impl BitRead) -> bool {
-    if !matches!(c.read_bit(), Ok(true)) || c.has_bits(8) {
-        return false;
+fn check_trailing_bits(c: &mut impl BitRead) -> H264CodecResult<()> {
+    if !c.read_bit()? || c.has_bits(8) {
+        return Err(H264CodecError::ParameterField {
+            field: "rbsp_stop_one_bit",
+        });
     }
     while c.has_bits(1) {
-        if !matches!(c.read_bit(), Ok(false)) {
-            return false;
+        if c.read_bit()? {
+            return Err(H264CodecError::ParameterField {
+                field: "rbsp_alignment_zero_bit",
+            });
         }
     }
-    true
+    Ok(())
 }
 
 impl AvcParameterSets {
@@ -167,7 +182,7 @@ impl AvcParameterSets {
 
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
     pub(crate) fn pps_chroma(&self, body: &[u8]) -> Option<ChromaFormatIdc> {
-        let (_, s) = self.sequences.get(&pps_sps_id(body)?)?;
+        let (_, s) = self.sequences.get(&pps_sps_id(body).ok()?)?;
         Some(
             s.get_chroma_format_idc()
                 .unwrap_or(ChromaFormatIdc::Chroma420),
@@ -187,25 +202,28 @@ impl AvcParameterSets {
     }
 
     /// Export every effective ID while preserving the original primary PPS and
-    /// NAL framing. An SPS-only update may leave its PPS pending until a later AU.
+    /// NAL framing. With no base, use stable ID order and four-byte lengths.
+    /// An SPS-only update may leave its PPS pending until a later AU.
     pub fn decoder_record(
         &self,
-        base: &AvcDecoderConfigurationRecord,
+        base: Option<&AvcDecoderConfigurationRecord>,
     ) -> H264CodecResult<Option<AvcDecoderConfigurationRecord>> {
         let mut pictures: Vec<_> = self.pictures.values().map(|(_, p)| p.as_ref()).collect();
         let mut sequences: Vec<_> = self.sequences().collect();
-        pictures.sort_by_key(|p| {
-            base.picture_parameter_sets
-                .iter()
-                .position(|v| v.parameter_set.pic_parameter_set_id == p.pic_parameter_set_id)
-                .unwrap_or(usize::MAX)
-        });
-        sequences.sort_by_key(|s| {
-            base.sequence_parameter_sets
-                .iter()
-                .position(|v| v.parameter_set.seq_parameter_set_id == s.seq_parameter_set_id)
-                .unwrap_or(usize::MAX)
-        });
+        if let Some(base) = base {
+            pictures.sort_by_key(|p| {
+                base.picture_parameter_sets
+                    .iter()
+                    .position(|v| v.parameter_set.pic_parameter_set_id == p.pic_parameter_set_id)
+                    .unwrap_or(usize::MAX)
+            });
+            sequences.sort_by_key(|s| {
+                base.sequence_parameter_sets
+                    .iter()
+                    .position(|v| v.parameter_set.seq_parameter_set_id == s.seq_parameter_set_id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
         let Some(&pps) = pictures.first() else {
             return Ok(None);
         };
@@ -213,13 +231,13 @@ impl AvcParameterSets {
             return Ok(None);
         };
         let mut record = AvcDecoderConfigurationRecord::try_from((sps.as_ref(), pps))?;
-        record.length_size_minus_one = base.length_size_minus_one;
-        record.num_of_sequence_parameter_sets = u8::try_from(sequences.len())
-            .ok()
-            .filter(|n| *n <= 31)
-            .ok_or_else(|| H264CodecError::SyntaxError("too many SPS in avcC".into()))?;
-        record.num_of_picture_parameter_sets = u8::try_from(pictures.len())
-            .map_err(|_| H264CodecError::SyntaxError("too many PPS in avcC".into()))?;
+        if let Some(base) = base {
+            record.length_size_minus_one = base.length_size_minus_one;
+        }
+        (
+            record.num_of_sequence_parameter_sets,
+            record.num_of_picture_parameter_sets,
+        ) = AvcDecoderConfigurationRecord::counts(sequences.len(), pictures.len())?;
         record.sequence_parameter_sets = sequences
             .into_iter()
             .map(Entry::<Sps>::try_new)
@@ -228,7 +246,10 @@ impl AvcParameterSets {
             .into_iter()
             .map(Entry::<Pps>::try_new)
             .collect::<H264CodecResult<_>>()?;
-        if let (Some(fields), Some(ext)) = (&mut record.sps_ext_related, &base.sps_ext_related) {
+        if let (Some(fields), Some(ext)) = (
+            &mut record.sps_ext_related,
+            base.and_then(|b| b.sps_ext_related.as_ref()),
+        ) {
             *fields = SpsExtRelated::try_new(
                 fields.chroma_format_idc,
                 fields.bit_depth_luma_minus8().into(),
@@ -246,49 +267,62 @@ impl AvcParameterSets {
         Ok(Some(record))
     }
 
+    /// Best-effort inspection may keep indexing pictures after a broken set.
     pub fn observe(&mut self, n: &NalUnit) -> bool {
-        if n.header.nal_ref_idc == 0
-            || n.body.len() >= usize::from(u16::MAX)
-            || invalid_escape(&n.body).is_some()
-        {
-            return false;
+        self.try_observe(n).unwrap_or(false)
+    }
+
+    /// Check a complete SPS or PPS before replacing its ID. Unrelated units
+    /// and exact repeats leave the snapshot unchanged.
+    pub fn try_observe(&mut self, n: &NalUnit) -> H264CodecResult<bool> {
+        if !matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS) {
+            return Ok(false);
+        }
+        if n.header.nal_ref_idc == 0 {
+            return Err(H264CodecError::ParameterField {
+                field: "nal_ref_idc",
+            });
+        }
+        if n.body.len() >= usize::from(u16::MAX) {
+            return Err(H264CodecError::ParameterField {
+                field: "parameter_set_length",
+            });
+        }
+        if let Some(offset) = invalid_escape(&n.body) {
+            return Err(H264CodecError::ParameterEscape { offset });
         }
         let mut c = OwnedRbspBitReader::new(n.body.as_ref());
-        match n.header.nal_unit_type {
-            NALUType::SPS => {
-                let Ok(s) = Sps::decode_bits_cursor(&mut c) else {
-                    return false;
-                };
-                if !valid_sps(&s) || !complete(&mut c) {
-                    return false;
-                }
-                return self.store_sps(s, &n.body);
+        if n.header.nal_unit_type == NALUType::SPS {
+            let s = Sps::decode_bits_cursor(&mut c)?;
+            check_trailing_bits(&mut c)?;
+            if !valid_sps(&s) {
+                return Err(H264CodecError::ParameterField { field: "sps" });
             }
-            NALUType::PPS => {
-                let Some(chroma) = self.pps_chroma(&n.body) else {
-                    return false;
-                };
-                let Ok(p) = Pps::decode_bits_with_cursor(chroma, &mut c) else {
-                    return false;
-                };
-                let id = p.pic_parameter_set_id;
-                if !complete(&mut c)
-                    || !self
-                        .sequences
-                        .get(&p.seq_parameter_set_id)
-                        .is_some_and(|(_, s)| valid_pps(&p, s))
-                    || self
-                        .pictures
-                        .get(&id)
-                        .is_some_and(|(body, _)| body == &n.body)
-                {
-                    return false;
-                }
-                Arc::make_mut(&mut self.pictures)
-                    .insert(id, (Bytes::copy_from_slice(&n.body), Arc::new(p)));
-            }
-            _ => return false,
+            return Ok(self.store_sps(s, &n.body));
         }
-        true
+        let sps_id = pps_sps_id(&n.body)?;
+        let (_, sps) = self
+            .sequences
+            .get(&sps_id)
+            .ok_or(H264CodecError::MissingSps { id: sps_id })?;
+        let chroma = sps
+            .get_chroma_format_idc()
+            .unwrap_or(ChromaFormatIdc::Chroma420);
+        let p = Pps::decode_bits_with_cursor(chroma, &mut c)?;
+        check_trailing_bits(&mut c)?;
+        if !valid_pps(&p, sps) {
+            return Err(H264CodecError::ParameterField { field: "pps" });
+        }
+        let id = p.pic_parameter_set_id;
+        if self
+            .pictures
+            .get(&id)
+            .is_some_and(|(body, _)| body == &n.body)
+        {
+            return Ok(false);
+        }
+        Arc::make_mut(&mut self.pictures)
+            .insert(id, (Bytes::copy_from_slice(&n.body), Arc::new(p)));
+        Ok(true)
     }
 }

@@ -23,9 +23,11 @@ pub use analyzer_core::model::{
 };
 pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::{BlockDetails, VideoBlock, VideoBlockMap};
-pub use context::{AudioChannelPlot, AudioContext, AudioSpan, analyze_audio_context};
+pub use context::{
+    AudioChannelPlot, AudioContext, AudioContextError, AudioSpan, analyze_audio_context,
+};
 pub use demo::build_decodable_demo_flv_bytes;
-pub use errors::{DecodeError, DecodeResult};
+pub use errors::{AudioError, BlockError, DecodeError, DecodeResult, PredictionError, VideoError};
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,
@@ -54,10 +56,10 @@ impl AudioDecoder for SessionAudioDecoder {
         match &frame.codec {
             analyzer_core::CodecKind::Aac => self.aac.decode_audio(session, id),
             analyzer_core::CodecKind::Opus => self.opus.decode_audio(session, id),
-            other => Err(DecodeError::UnsupportedTrack(format!(
-                "No audio decoder for {}",
-                other.short_name()
-            ))),
+            _ => Err(
+                errors::AudioIssue::Unsupported("No audio decoder for this codec")
+                    .at(frame, "audio.select"),
+            ),
         }
     }
 }
@@ -117,7 +119,7 @@ mod tests {
             .unwrap();
         match decoder.decode_frame(&session, prop_frame.id) {
             DecodeState::CorruptedBestEffort { reason, .. } => {
-                assert!(reason.contains("propagated"));
+                assert!(reason.to_string().contains("propagated"));
             }
             other => panic!("expected CorruptedBestEffort, got {other:?}"),
         }
@@ -473,7 +475,7 @@ mod tests {
                     } else {
                         assert!(
                             matches!(result, DecodeState::Undecodable { missing_prereq, .. }
-                            if missing_prereq.contains("multiple AVC pictures"))
+                            if missing_prereq.to_string().contains("multiple AVC pictures"))
                         );
                     }
                 }
@@ -507,7 +509,7 @@ mod tests {
             if merged {
                 assert!(
                     matches!(result, DecodeState::Undecodable { missing_prereq, .. }
-                    if missing_prereq.contains("multiple AVC pictures"))
+                    if missing_prereq.to_string().contains("multiple AVC pictures"))
                 );
             } else {
                 assert!(result.frame().is_some());
@@ -532,7 +534,18 @@ mod tests {
         else {
             panic!("unsupported video must have no pixels");
         };
-        assert!(missing_prereq.contains("VP9"));
+        assert!(missing_prereq.to_string().contains("VP9"));
+        session.frames[id.0 as usize].codec =
+            analyzer_core::CodecKind::Unknown("private-codec".into());
+        let DecodeState::Undecodable { missing_prereq, .. } = decoder.decode_frame(&session, id)
+        else {
+            panic!("unrecognized video must have no pixels");
+        };
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
+            "video.unsupported"
+        );
+        assert!(!format!("{missing_prereq} {missing_prereq:?}").contains("private-codec"));
         let audio = session
             .frames
             .iter_mut()
@@ -544,6 +557,26 @@ mod tests {
             AacDecoder::default().decode_audio(&session, id),
             Err(DecodeError::UnsupportedTrack(_))
         ));
+    }
+
+    #[test]
+    fn unsupported_audio_does_not_render_an_untrusted_codec_name() {
+        let mut session =
+            AnalysisSession::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let frame = session
+            .frames
+            .iter_mut()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap();
+        frame.codec = analyzer_core::CodecKind::Unknown("private-codec".into());
+        let id = frame.id;
+        let error = SessionAudioDecoder::default()
+            .decode_audio(&session, id)
+            .unwrap_err();
+        assert!(matches!(error, DecodeError::UnsupportedTrack(_)));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "audio.unsupported");
+        assert!(!format!("{error} {error:?} {report}").contains("private-codec"));
     }
 
     #[test]

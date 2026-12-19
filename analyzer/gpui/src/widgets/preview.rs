@@ -67,7 +67,7 @@ pub(super) fn render(
             match store.comparison_picture(tab) {
                 Some((_, DecodeState::Undecodable { missing_prereq, .. }, _)) => {
                     warning = true;
-                    missing_prereq.clone()
+                    missing_prereq.to_string()
                 }
                 Some((channel, state, picture)) => {
                     warning |= matches!(state, DecodeState::CorruptedBestEffort { .. });

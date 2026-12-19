@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use analyzer_core::{
     AnalysisSession, FrameId,
     dependencies::{
-        Address, DependencyGraph, InputIndex, Limits, Link, Observation, Stage, visible_luma,
+        Address, DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits, Link,
+        Observation, Stage, visible_luma,
     },
     model::PictureGeometry,
     prediction::PredictionTrace,
@@ -35,7 +36,7 @@ pub fn trace_dependencies(
     component: Component,
     limits: Limits,
     cancelled: impl Fn() -> bool,
-) -> Result<DependencyGraph, String> {
+) -> DependencyResult<DependencyGraph> {
     let graph = DependencyGraph::start(session, lock, component, limits)?;
     let root = graph.nodes[0].address;
     let geometry = graph.nodes[0].geometry;
@@ -75,9 +76,9 @@ pub fn trace_input(
     base: &DependencyGraph,
     input: InputIndex,
     cancelled: impl Fn() -> bool,
-) -> Result<DependencyGraph, String> {
+) -> DependencyResult<DependencyGraph> {
     if !base.belongs_to(session) {
-        return Err("Dependency graph belongs to a different source revision".into());
+        return Err(DependencyError::RevisionMismatch);
     }
     let graph = base.branch(input)?;
     let input = InputIndex {
@@ -89,11 +90,11 @@ pub fn trace_input(
     job.check_cancelled()?;
     // Unlike a full traversal's frontier, "deferred" may be shorter than
     // the final stop reason. Even "byte_limit" costs two more bytes.
-    if job.graph.json().is_err() {
+    if !job.graph.fits_budget()? {
         job.set_link(input, Link::ByteLimit);
-        if job.graph.json().is_err() {
+        if !job.graph.fits_budget()? {
             job.set_link(input, Link::Deferred);
-            job.graph.json().map_err(|e| e.to_string())?;
+            job.graph.json()?;
         }
     }
     Ok(job.graph)
@@ -118,7 +119,7 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         }
     }
 
-    fn batches(&self, nodes: std::ops::Range<usize>) -> Result<Vec<Vec<InputIndex>>, String> {
+    fn batches(&self, nodes: std::ops::Range<usize>) -> DependencyResult<Vec<Vec<InputIndex>>> {
         let mut slots = HashMap::new();
         let mut batches = Vec::new();
         for i in nodes {
@@ -152,7 +153,7 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         self.graph.nodes[input.node].operations[input.operation].edges[input.edge].link = link;
     }
 
-    fn follow(&mut self, input: InputIndex) -> Result<(), String> {
+    fn follow(&mut self, input: InputIndex) -> DependencyResult<()> {
         let node = &self.graph.nodes[input.node];
         let depth = node.depth + 1;
         let op = &node.operations[input.operation];
@@ -168,9 +169,9 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         Ok(())
     }
 
-    fn check_cancelled(&self) -> Result<(), String> {
+    fn check_cancelled(&self) -> DependencyResult<()> {
         if (self.cancelled)() {
-            Err("Dependency replay cancelled".into())
+            Err(DependencyError::Cancelled)
         } else {
             Ok(())
         }
@@ -182,7 +183,7 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         geometry: PictureGeometry,
         depth: u8,
         expected: Option<u16>,
-    ) -> Result<Link, String> {
+    ) -> DependencyResult<Link> {
         self.check_cancelled()?;
         let link = if let Some(&link) = self.visited.get(&address) {
             link
@@ -199,7 +200,7 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
                 Ok(node) => {
                     let id = self.graph.nodes.len();
                     self.graph.nodes.push(node);
-                    if self.graph.json().is_ok() {
+                    if self.graph.fits_budget()? {
                         Link::Node(id)
                     } else {
                         self.graph.nodes.pop();
@@ -675,6 +676,47 @@ mod tests {
     }
 
     #[test]
+    fn locked_sample_and_export_retain_the_exact_budget_failure() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        let (session, trace) = fixture(4, (32, 32));
+        let mut graph =
+            DependencyGraph::start(&session, &trace, Component::Y, Limits::default()).unwrap();
+        let missing = InputIndex {
+            node: 1,
+            operation: 0,
+            edge: 0,
+        };
+        assert!(matches!(trace_input(&session, &graph, missing, || false),
+            Err(DependencyError::InvalidInput(input)) if input == missing));
+        graph.limits.bytes = 1024;
+        let failure =
+            DependencyGraph::start(&session, &trace, Component::Y, graph.limits).unwrap_err();
+        let DependencyError::ByteLimit { bytes, limit } = failure else {
+            panic!("{failure:?}")
+        };
+        assert!(bytes > limit);
+        assert_eq!(limit, graph.limits.bytes);
+        assert!(!graph.fits_budget().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_GRAPH.json");
+        let error = crate::Export::Dependencies(Arc::new(graph))
+            .write(&session, &path, &[])
+            .unwrap_err();
+        assert!(matches!(error, analyzer_core::AnalyzerError::Dependency(_)));
+        assert!(matches!(find_source::<DependencyError>(&error),
+            Some(DependencyError::ByteLimit {bytes: actual, limit: budget}) if *actual == bytes && *budget == limit));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "dependency.byte_limit");
+        let text = report.to_string();
+        assert!(
+            text.contains("limit=1024") && text.contains(&format!("bytes={bytes}")),
+            "{text}"
+        );
+        assert!(!error.public_message().contains("PRIVATE_GRAPH"));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn byte_and_depth_limits_leave_an_exportable_frontier() {
         let (session, trace) = fixture(4, (32, 32));
         let direct =
@@ -719,8 +761,15 @@ mod tests {
                 .is_err()
         );
         let other = fixture(4, (32, 32)).0;
-        assert!(export.write(&other, &path, &[]).is_err());
-        assert!(trace_dependencies(&other, &trace, Component::Y, limits, || false).is_err());
+        let failure = export.write(&other, &path, &[]).unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<DependencyError>(&failure),
+            Some(DependencyError::RevisionMismatch)
+        ));
+        assert!(matches!(
+            trace_dependencies(&other, &trace, Component::Y, limits, || false),
+            Err(DependencyError::RevisionMismatch)
+        ));
     }
 
     #[test]
@@ -763,7 +812,7 @@ mod tests {
             polls.set(polls.get() + 1);
             polls.get() >= 3
         });
-        assert!(result.unwrap_err().contains("cancelled"));
+        assert!(matches!(result, Err(DependencyError::Cancelled)));
         for cfg in [
             Limits { side: 0, ..limits },
             Limits { depth: 5, ..limits },
@@ -773,7 +822,10 @@ mod tests {
                 ..limits
             },
         ] {
-            assert!(trace_dependencies(&session, &trace, Component::Y, cfg, || false).is_err());
+            assert!(matches!(
+                trace_dependencies(&session, &trace, Component::Y, cfg, || false),
+                Err(DependencyError::InvalidLimits(actual)) if actual == cfg
+            ));
         }
     }
 }

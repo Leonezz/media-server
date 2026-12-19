@@ -104,6 +104,7 @@ fn build_duplex_session<S: AsyncRead + AsyncWrite + Unpin>(
         play_started: None,
         setup_deadline: now + config.connect_timeout,
         tcp_unclean: false,
+        keepalive_failures: Default::default(),
     }
 }
 
@@ -616,6 +617,86 @@ async fn teardown_exits_immediately_on_non_200_response_without_waiting_for_slee
 }
 
 #[tokio::test(start_paused = true)]
+async fn keepalive_rejections_are_sampled_without_ending_the_stream_or_logging_peer_fields() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let config = RtspClientConfig {
+        engine: RtspClientEngineConfig {
+            send_options: false,
+            transport: RtspTransportPreference::TcpInterleaved,
+            read_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (client, mut peer) = duplex(16384);
+    let mut session = build_duplex_session(client, &config, None);
+    let server = async {
+        let mut buf = BytesMut::new();
+        complete_play_handshake(&mut peer, &mut buf).await;
+        for seq in 4..=11 {
+            assert_eq!(
+                read_next_rtsp_request(&mut peer, &mut buf).await,
+                "GET_PARAMETER"
+            );
+            let status = match seq {
+                4 => "454 Session Not Found",
+                5 => "401 Unauthorized",
+                11 => "200 OK",
+                _ => "500 Internal Server Error",
+            };
+            let reply = format!("RTSP/1.0 {status}\r\nCSeq: {seq}\r\nSession: PRIVATE\r\n\r\n");
+            peer.write_all(reply.as_bytes()).await.unwrap();
+            if seq == 4 {
+                peer.write_all(reply.as_bytes()).await.unwrap(); // stale duplicate
+            }
+        }
+        assert_eq!(
+            read_next_rtsp_request(&mut peer, &mut buf).await,
+            "GET_PARAMETER"
+        );
+        config.session.cancellation.cancel();
+    };
+    let mut tap = NoopTap;
+    let mut controls = None;
+    let mut media = IdlePullMedia;
+    let (result, ()) = tokio::join!(
+        session.drive(&config, &mut tap, &mut media, &mut controls),
+        server
+    );
+    assert!(matches!(
+        result,
+        Err(RtspClientError::ClientUtils(ClientUtilsError::Cancelled))
+    ));
+    let text = logs.contents();
+    assert_eq!(
+        text.matches("operation=\"rtsp.keepalive\"").count(),
+        3,
+        "{text}"
+    );
+    for part in [
+        "method=GET_PARAMETER",
+        "status=454",
+        "cseq=4",
+        "status=401",
+        "cseq=5",
+        "status=500",
+        "cseq=7",
+        "count=4",
+        "rtsp.unmatched_response",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("PRIVATE"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_backpressured_player_still_maintains_the_rtsp_session() {
     let config = RtspClientConfig {
         engine: RtspClientEngineConfig {
@@ -768,7 +849,7 @@ async fn post_tcp_eof_slow_sink_drain_suppresses_read_idle_timeout_and_honors_st
         assert!(matches!(
             res,
             Err(RtspClientError::UnexpectedEof(
-                "partial RTSP message or interleaved frame"
+                "partial_message_or_interleaved_frame"
             ))
         ));
         assert_eq!(media.buffered, 0);

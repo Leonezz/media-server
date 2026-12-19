@@ -1,8 +1,10 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 use crate::obu::Av1ObuType;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum Av1CodecError {
     #[error("wire codec error: {0}")]
@@ -40,14 +42,60 @@ pub enum Av1CodecError {
         context: &'static str,
         reason: String,
     },
-    #[error(transparent)]
-    InvalidConfigObus(WireCodecError),
+    #[context]
+    #[error("invalid OBU in AV1 stream")]
+    StreamObu,
+    #[error("AV1 stream exceeds the limit of {max} OBUs")]
+    ObuLimit { max: u32 },
     #[error("invalid av1C marker bit (expected 1, got {0})")]
     InvalidAv1cMarker(u8),
     #[error("unsupported av1C version {0} (expected 1)")]
     UnsupportedAv1cVersion(u8),
     #[error("invalid AV1 RFC 6381 codec string: {0}")]
-    InvalidCodecString(String),
+    InvalidCodecString(#[from] wire_codec::TextFieldError),
+}
+
+impl Diagnostic for Av1CodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::InvalidCodecString(ref e) => {
+                return e.diagnostic().map(|r| r.field("codec", "av1"));
+            }
+            Self::NonZeroObuForbiddenBit => reason!("av1.obu_forbidden_bit"),
+            Self::InvalidObuType(value) => reason!("av1.obu_type", value),
+            Self::InvalidObuSizeOverflow(bytes) => reason!("av1.obu_size", bytes),
+            Self::TruncatedObu {
+                declared_len,
+                remaining,
+            } => reason!("av1.truncated_obu", declared_len, remaining),
+            Self::UnexpectedObuType { expected, actual } => reason!(
+                "av1.unexpected_obu_type",
+                expected = u8::from(expected),
+                actual = u8::from(actual)
+            ),
+            Self::InvalidProfile(profile) => reason!("av1.profile", profile),
+            Self::InvalidLevel(level) => reason!("av1.level", level),
+            Self::InvalidTemporalId(temporal_id) => reason!("av1.temporal_id", temporal_id),
+            Self::InvalidSpatialId(spatial_id) => reason!("av1.spatial_id", spatial_id),
+            Self::InvalidInitialDisplayDelay(delay_minus_one) => {
+                reason!("av1.display_delay", delay_minus_one)
+            }
+            Self::InvalidHighTierForLowLevel(level) => reason!("av1.high_tier", level),
+            Self::InvalidSequenceHeader { context, .. } => {
+                let field = if context == "av1C bit_depth" {
+                    "av1C.bit_depth"
+                } else {
+                    context
+                };
+                reason!("av1.sequence_header", field)
+            }
+            Self::StreamObu(ref e) => return e.diagnostic(),
+            Self::ObuLimit { max } => reason!("av1.obu_limit", max),
+            Self::InvalidAv1cMarker(marker) => reason!("av1.config_marker", marker),
+            Self::UnsupportedAv1cVersion(version) => reason!("av1.config_version", version),
+        })
+    }
 }
 
 pub type Av1CodecResult<T> = Result<T, Av1CodecError>;

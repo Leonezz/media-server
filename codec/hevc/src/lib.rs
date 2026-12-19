@@ -31,6 +31,81 @@ mod tests {
     };
 
     #[test]
+    fn hevc_suffix_tracks_repeated_constraint_bytes_and_preserves_parse_errors() {
+        use wire_codec::{BitHit, SyntaxValue, TextInspect};
+        use yams_diagnostics::{Diagnostic, find_source};
+        let valid = " hev1.A1.6.L120.B0.B0 ";
+        let report = HevcProfileTierLevel::inspect_text(valid);
+        let ptl = report.parsed.unwrap();
+        assert_eq!(ptl, valid.parse().unwrap());
+        assert_eq!(ptl.general_profile_compatibility_flags, 6u32.reverse_bits());
+        let mut end = 0;
+        for node in &report.tree.nodes[1..] {
+            assert_eq!(node.span.byte_range().start, end);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            end = node.span.byte_range().end;
+        }
+        assert_eq!(end, valid.len());
+        let first = report
+            .tree
+            .find_by_path("general_constraint_indicator_flags[0]")
+            .unwrap();
+        let second = report
+            .tree
+            .find_by_path("general_constraint_indicator_flags[1]")
+            .unwrap();
+        assert_eq!(first.span.byte_range(), 16..18);
+        assert_eq!(second.span.byte_range(), 19..21);
+        assert_eq!(second.value, SyntaxValue::UInt(0xB0));
+        for (text, path, range, code) in [
+            (
+                "hvc1.1.6.L120.B0.PRIVATE",
+                "general_constraint_indicator_flags[1]",
+                17..24,
+                "wire.invalid_integer",
+            ),
+            (
+                "1.6.\u{2603}120",
+                "general_tier_flag",
+                4..7,
+                "wire.invalid_text",
+            ),
+            ("1.6.L", "general_level_idc", 5..5, "wire.invalid_integer"),
+            (
+                "1.6.L120.0.0.0.0.0.0.0",
+                "extra",
+                21..22,
+                "wire.invalid_text",
+            ),
+            (
+                "32.6.H120",
+                "general_profile_idc",
+                0..2,
+                "hevc.parameter_set",
+            ),
+        ] {
+            let report = HevcProfileTierLevel::inspect_text(text);
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            for err in [
+                report.parsed.unwrap_err(),
+                text.parse::<HevcProfileTierLevel>().unwrap_err(),
+            ] {
+                assert_eq!(err.diagnostic().unwrap().code(), code);
+                assert_eq!(
+                    find_source::<std::num::ParseIntError>(&err).is_some(),
+                    code == "wire.invalid_integer"
+                );
+                assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+            }
+        }
+    }
+
+    #[test]
     fn test_hevc_nalu_header_and_forbidden_zero_and_temporal_id_validation() {
         let hdr = HevcNaluHeader::try_from([0x40, 0x01]).unwrap();
         assert_eq!(hdr.nal_unit_type, HevcNaluType::VpsNut);
@@ -105,12 +180,13 @@ mod tests {
         assert_eq!(parsed_sps.cropped_width(), 1920);
         assert_eq!(parsed_sps.cropped_height(), 1080);
 
-        let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let hvcc = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![vps_nalu.encode_to_bytes().unwrap()],
             vec![sps_nalu.encode_to_bytes().unwrap()],
             vec![pps_nalu.encode_to_bytes().unwrap()],
             &parsed_sps,
-        );
+        )
+        .unwrap();
         assert_eq!(hvcc.length_size, HevcNaluLengthSize::FourBytes);
         let hvcc_bytes = hvcc.encode_to_bytes().unwrap();
         assert_eq!(hvcc_bytes.len(), hvcc.encoded_len());
@@ -121,11 +197,129 @@ mod tests {
                 decoded_hvcc
                     .first_nalu_of_type(HevcNaluType::SpsNut)
                     .unwrap()
+                    .unwrap()
             )
             .unwrap()
             .cropped_height(),
             1080
         );
+    }
+
+    #[test]
+    fn hvcc_rejects_unrepresentable_depth_without_truncating_the_sps() {
+        use crate::params::HevcBitDepth;
+        use yams_diagnostics::Diagnostic;
+
+        let dim = NonZeroU32::new(64).unwrap();
+        let sps = HevcSps::minimal_main(dim, dim, Default::default());
+        let mut record =
+            HevcDecoderConfigurationRecord::try_from_parameter_sets(vec![], vec![], vec![], &sps)
+                .unwrap();
+        let max = HevcBitDepth::try_new(15).unwrap();
+        record.bit_depth_luma = max;
+        record.bit_depth_chroma = max;
+        let raw = record.encode_to_bytes().unwrap();
+        assert_eq!(
+            HevcDecoderConfigurationRecord::decode_exact(raw.clone()).unwrap(),
+            record
+        );
+        let report = HevcDecoderConfigurationRecord::inspect_bytes(raw);
+        assert_eq!(report.parsed.unwrap(), record);
+        for field in ["bit_depth_luma", "bit_depth_chroma"] {
+            let path = format!("{field}_byte.{field}");
+            let node = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(node.value, wire_codec::SyntaxValue::UInt(7));
+            assert_eq!(node.span.wire_bits(), 3);
+            let sixteen = HevcBitDepth::try_new(16).unwrap();
+            let mut sps = sps;
+            let mut bad = record.clone();
+            if field == "bit_depth_luma" {
+                bad.bit_depth_luma = sixteen;
+                sps.bit_depth_luma = sixteen;
+            } else {
+                bad.bit_depth_chroma = sixteen;
+                sps.bit_depth_chroma = sixteen;
+            }
+            let decoded = HevcSps::try_from(sps.to_nalu()).unwrap();
+            assert_eq!(decoded, sps);
+            let error = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+                vec![],
+                vec![],
+                vec![],
+                &decoded,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, HevcCodecError::HvccBitDepth {field: failed, bits:16,..} if failed == field)
+            );
+            let mut out = tokio_util::bytes::BytesMut::from(&b"keep"[..]);
+            let error = bad
+                .encode(&mut wire_codec::ByteWriter::new(&mut out))
+                .unwrap_err();
+            assert_eq!(error.diagnostic().unwrap().code(), "hevc.hvcc_bit_depth");
+            assert!(
+                matches!(error, HevcCodecError::HvccBitDepth {field: failed, bits:16,..} if failed == field)
+            );
+            assert_eq!(&out[..], b"keep");
+        }
+    }
+
+    #[test]
+    fn hvcc_late_length_overflow_keeps_the_callers_prefix() {
+        use tokio_util::bytes::{Bytes, BytesMut};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let dim = NonZeroU32::new(64).unwrap();
+        let sps = HevcSps::minimal_main(dim, dim, Default::default());
+        let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+            vec![],
+            vec![sps.to_nalu().encode_to_bytes().unwrap()],
+            vec![],
+            &sps,
+        )
+        .unwrap();
+        record.arrays[0].nalus.push(Bytes::from(vec![0; 65536]));
+        let mut out = BytesMut::from(&b"keep"[..]);
+        let error = record
+            .encode(&mut wire_codec::ByteWriter::new(&mut out))
+            .unwrap_err();
+        assert_eq!(&out[..], b"keep");
+        assert!(matches!(
+            find_source::<wire_codec::WireCodecError>(&error),
+            Some(wire_codec::WireCodecError::LengthOverflow {
+                value: 65536,
+                max: 65535
+            })
+        ));
+        let text = DiagnosticReport::capture(&error).to_string();
+        for part in [
+            "wire.length_overflow",
+            "field=nal_unit_length",
+            "array=0",
+            "index=1",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        record.arrays[0].nalus = vec![Bytes::new(); 65536];
+        let error = record
+            .encode(&mut wire_codec::ByteWriter::new(&mut out))
+            .unwrap_err();
+        assert!(
+            DiagnosticReport::capture(&error)
+                .to_string()
+                .contains("field=num_nalus")
+        );
+        record.arrays[0].nalus.clear();
+        record.arrays.resize(256, record.arrays[0].clone());
+        let error = record
+            .encode(&mut wire_codec::ByteWriter::new(&mut out))
+            .unwrap_err();
+        assert!(
+            DiagnosticReport::capture(&error)
+                .to_string()
+                .contains("field=num_arrays")
+        );
+        assert_eq!(&out[..], b"keep");
     }
 
     #[test]
@@ -138,12 +332,13 @@ mod tests {
         let vps = HevcVps::default().to_nalu().encode_to_bytes().unwrap();
         let sps_bytes = sps.to_nalu().encode_to_bytes().unwrap();
         let pps = HevcPps::default().to_nalu().encode_to_bytes().unwrap();
-        let record = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![vps],
             vec![sps_bytes.clone()],
             vec![pps.clone()],
             &sps,
-        );
+        )
+        .unwrap();
         let report =
             HevcDecoderConfigurationRecord::inspect_bytes(record.encode_to_bytes().unwrap());
         assert_eq!(report.parsed.unwrap(), record);
@@ -346,12 +541,13 @@ mod tests {
         assert_eq!(bad_report.tree.diagnostics[0].node_id, bad_sps_id.id);
 
         // A bad inner field must keep its diagnostic without blocking later NALs.
-        let record = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![],
             vec![bad_nalu, sps.to_nalu().encode_to_bytes().unwrap()],
             vec![],
             &sps,
-        );
+        )
+        .unwrap();
         let raw = record.encode_to_bytes().unwrap();
         assert_eq!(
             HevcDecoderConfigurationRecord::decode_exact(raw.clone()).unwrap(),

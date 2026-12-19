@@ -16,7 +16,7 @@ pub(crate) fn build_firefox_profile_json(
     duration_ms: u64,
     hz: u32,
     per_thread_stacks: &PerThreadStacks,
-) -> Option<serde_json::Value> {
+) -> serde_json::Result<serde_json::Value> {
     let mut profile = Profile::new(
         "yam_server",
         SystemTime::now().into(),
@@ -155,5 +155,5 @@ pub(crate) fn build_firefox_profile_json(
         }
     }
 
-    serde_json::to_value(&profile).ok()
+    serde_json::to_value(&profile)
 }

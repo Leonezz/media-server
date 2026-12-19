@@ -3,11 +3,16 @@
 
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
-use crate::errors::{Av1CodecError, Av1CodecResult};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::{
+    errors::{Av1CodecError, Av1CodecResult},
+    seq::{Av1SequenceHeader, Av1TemporalUnitInfo},
+};
 
 /// Read an AV1 §4.10.5 `leb128()` unsigned integer, enforcing the normative `<= u32::MAX` conformance limit.
 #[inline]
@@ -454,9 +459,21 @@ impl WireInspect for Av1Obu {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let obu = Self::decode_framing(c)?;
+        // The raw OBU contract preserves opaque bytes. Attach any diagnostics
+        // for the payload, leaving the decision to reject it to the stream.
+        if C::TRACING && obu.header.obu_type == Av1ObuType::SequenceHeader {
+            let _ = obu.decode_sequence(c);
+        }
+        Ok(obu)
+    }
+}
+
+impl Av1Obu {
+    fn decode_framing<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
         let f = &Self::F;
         let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
-        let (payload_start, payload) = if header.has_size_field {
+        let payload = if header.has_size_field {
             let raw = c.uleb128_bounded(f.obu_size, 8)?;
             let size = u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))?
                 as usize;
@@ -466,17 +483,22 @@ impl WireInspect for Av1Obu {
                     remaining: c.remaining(),
                 });
             }
-            let ps = c.current_byte_offset();
-            (ps, c.bytes(f.payload, size)?)
+            c.bytes(f.payload, size)?
         } else {
-            let ps = c.current_byte_offset();
-            (ps, c.remaining_bytes(f.payload))
+            c.remaining_bytes(f.payload)
         };
-        if C::TRACING && header.obu_type == Av1ObuType::SequenceHeader && !payload.is_empty() {
-            let rep = crate::seq::Av1SequenceHeader::inspect_bytes(payload.clone());
-            c.mount_subtree_here(payload_start as u32, rep.tree);
-        }
         Ok(Self { header, payload })
+    }
+
+    fn decode_sequence<C: ByteCursor>(&self, c: &mut C) -> Av1CodecResult<Av1SequenceHeader> {
+        if C::TRACING {
+            let start = c.current_byte_offset() - self.payload.len();
+            let report = Av1SequenceHeader::inspect_bytes(self.payload.clone());
+            c.mount_subtree_here(start as u32, report.tree);
+            report.parsed
+        } else {
+            Av1SequenceHeader::from_obu(self)
+        }
     }
 }
 
@@ -508,42 +530,77 @@ impl WireEncode for Av1Obu {
 #[wire(name = "av1_obu_stream")]
 #[wire_scope(obu)]
 #[wire_transient(unparsed)]
-pub struct Av1ObuStream;
+pub struct Av1ObuStream {
+    #[wire(skip)]
+    pub info: Av1TemporalUnitInfo,
+}
 
 impl WireInspect for Av1ObuStream {
-    type Error = WireCodecError;
+    type Error = Av1CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        // Empty and padding OBUs can produce many more nodes than their size suggests.
-        for index in 0..16_384 {
-            if !c.has_remaining() {
-                return Ok(Self);
-            }
-            if let Err(err) = c.scope_indexed(Self::F.obu, index, Av1Obu::decode_wire) {
-                if c.has_remaining() {
-                    c.remaining_bytes(Self::F.unparsed);
-                }
-                return Err(WireCodecError::Malformed(err.to_string()));
-            }
-        }
-        if c.has_remaining() {
-            c.remaining_bytes(Self::F.unparsed);
-            return Err(WireCodecError::InvalidData(
-                "AV1 OBU inspection limit exceeded",
-            ));
-        }
-        Ok(Self)
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
+        Self::scan(c, |_| {})
     }
 }
 
-/// Zero-copy split of a contiguous AV1 low-overhead OBU stream (`Bytes`) into individual [`Av1Obu`]s.
+impl Av1ObuStream {
+    pub const MAX_OBUS: u32 = 16_384;
+
+    pub fn check_count(count: usize) -> Av1CodecResult<()> {
+        if count > Self::MAX_OBUS as usize {
+            return Err(Av1CodecError::ObuLimit {
+                max: Self::MAX_OBUS,
+            });
+        }
+        Ok(())
+    }
+
+    fn scan<C: ByteCursor>(c: &mut C, mut visit: impl FnMut(Av1Obu)) -> Av1CodecResult<Self> {
+        // Keep scanning after a valid sequence header: a bad tail is not absence.
+        let total = c.remaining();
+        let mut info = Av1TemporalUnitInfo::default();
+        for index in 0..Self::MAX_OBUS {
+            if !c.has_remaining() {
+                return Ok(Self { info });
+            }
+            let offset = total - c.remaining();
+            let result = c.scope_indexed(Self::F.obu, index, |oc| {
+                let obu = Av1Obu::decode_framing(oc)?;
+                info.observe(&obu, || obu.decode_sequence(oc))?;
+                visit(obu);
+                Ok::<_, Av1CodecError>(())
+            });
+            if result.is_err() && c.has_remaining() {
+                c.remaining_bytes(Self::F.unparsed);
+            }
+            result.ctx(Av1CodecError::StreamObu, |e| {
+                frame!("av1.decode_obu", index, offset).with_reason(e.diagnostic())
+            })?;
+        }
+        if c.has_remaining() {
+            c.remaining_bytes(Self::F.unparsed);
+            return Err(Av1CodecError::ObuLimit {
+                max: Self::MAX_OBUS,
+            });
+        }
+        Ok(Self { info })
+    }
+}
+
+impl WireDecode for Av1ObuStream {
+    type Error = Av1CodecError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Av1CodecResult<Self> {
+        Self::decode_wire(reader)
+    }
+}
+
+/// Collect a bounded low-overhead stream, validating the same sequence headers as inspection.
 pub fn split_av1_obus(bytes: Bytes) -> Av1CodecResult<Vec<Av1Obu>> {
     let mut reader = ByteReader::from_bytes(bytes);
     let mut out = Vec::new();
-    while !reader.is_empty() {
-        out.push(Av1Obu::decode(&mut reader)?);
-    }
+    Av1ObuStream::scan(&mut reader, |obu| out.push(obu))?;
     Ok(out)
 }
 

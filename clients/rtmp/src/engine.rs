@@ -256,12 +256,20 @@ impl RtmpClientEngine {
 
     pub(crate) fn finish_play_input(&self) -> RtmpClientResult<()> {
         if !self.is_playing() {
-            return Err(RtmpClientError::UnexpectedEof("play negotiation"));
+            return Err(RtmpClientError::UnexpectedEof("play_negotiation"));
         }
         if !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() != 0 {
-            return Err(RtmpClientError::UnexpectedEof("partial chunk or message"));
+            return Err(RtmpClientError::UnexpectedEof("partial_message"));
         }
         Ok(())
+    }
+
+    /// Normally consumed by the next step after all prefix events. A driver
+    /// that fails while delivering that prefix will not step again.
+    pub(crate) fn take_deferred_error(&mut self) -> Option<RtmpClientError> {
+        let error = self.after_events.take()?;
+        self.phase = RtmpClientPhase::Closed;
+        Some(*error)
     }
 
     pub fn feed_inbound(&mut self, now: Instant, bytes: &[u8]) {
@@ -358,9 +366,8 @@ impl RtmpClientEngine {
         if let Some(ev) = self.events.pop_front() {
             return Ok(Some(ev));
         }
-        if let Some(error) = self.after_events.take() {
-            self.phase = RtmpClientPhase::Closed;
-            return Err(*error);
+        if let Some(error) = self.take_deferred_error() {
+            return Err(error);
         }
         if self.phase == RtmpClientPhase::Closed {
             return Ok(None);

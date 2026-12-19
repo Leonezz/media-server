@@ -67,7 +67,7 @@ async fn retention_master_and_mpd_never_mix_layers_from_previous_publication() {
                 .send(MediaFrame::Video {
                     frame_info: info,
                     payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(&[0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a]),
+                        frame: vp8_sample(idx == 0, (320, 180)),
                     },
                 })
                 .await
@@ -163,7 +163,7 @@ async fn retention_master_and_mpd_never_mix_layers_from_previous_publication() {
                 .send(MediaFrame::Video {
                     frame_info: info,
                     payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(&[0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a]),
+                        frame: vp8_sample(idx == 0, (640, 360)),
                     },
                 })
                 .await
@@ -355,14 +355,7 @@ async fn simulcast_retained_manifests_keep_fixed_layers_after_unlayered_auto_pla
                 .send(MediaFrame::Video {
                     frame_info: vinfo,
                     payload: VideoFrameUnit::Vp8 {
-                        frame: if is_key {
-                            Bytes::from_static(&[
-                                0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01, 0x00,
-                                0x00,
-                            ])
-                        } else {
-                            Bytes::from_static(&[0x51, 0x00, 0x00, 0x55, 0x66])
-                        },
+                        frame: vp8_sample(is_key, (w, h)),
                     },
                 })
                 .await

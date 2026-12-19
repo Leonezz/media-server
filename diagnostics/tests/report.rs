@@ -10,6 +10,26 @@ use yams_diagnostics::{
 };
 
 #[test]
+fn standard_io_failures_are_classified_without_exposing_custom_messages() {
+    use std::io::ErrorKind;
+
+    for (kind, code) in [
+        (ErrorKind::NotADirectory, "io.not_a_directory"),
+        (ErrorKind::IsADirectory, "io.is_a_directory"),
+        (ErrorKind::ReadOnlyFilesystem, "io.read_only_filesystem"),
+        (ErrorKind::QuotaExceeded, "io.quota_exceeded"),
+        (ErrorKind::HostUnreachable, "io.host_unreachable"),
+        (ErrorKind::WouldBlock, "io.would_block"),
+        (ErrorKind::Unsupported, "io.unsupported"),
+        (ErrorKind::Other, "io.failure"),
+    ] {
+        let error = io::Error::new(kind, "PRIVATE_PATH");
+        let report = DiagnosticReport::capture(&error).with_fallback(error.diagnostic().unwrap());
+        assert_eq!(report.to_string(), code);
+    }
+}
+
+#[test]
 fn standard_wrappers_preserve_each_context_once() {
     fn inner() -> ContextError {
         ContextError::with_frame(
@@ -54,6 +74,24 @@ impl fmt::Debug for Private {
 }
 
 impl Error for Private {}
+
+impl Diagnostic for Private {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
+        None
+    }
+}
+
+#[test]
+fn a_missing_projection_preserves_the_source_and_allows_an_outer_fallback() {
+    let error = Err::<(), _>(Private("PRIVATE"))
+        .diagnose(|e| e)
+        .unwrap_err();
+    assert_eq!(find_source::<Private>(&error).unwrap().0, "PRIVATE");
+    let report = DiagnosticReport::capture(&error).with_fallback(reason!("unknown.failure"));
+    assert_eq!(report.frames().len(), 1);
+    assert_eq!(report.code(), "unknown.failure");
+    assert!(!format!("{error:?} {report}").contains("PRIVATE"));
+}
 
 #[test]
 fn recurring_failures_are_counted_per_owner_and_sampled() {

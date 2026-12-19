@@ -1,16 +1,13 @@
 use std::io;
 
 use thiserror::Error;
-use yams_diagnostics::with_context;
+use yams_diagnostics::{ContextError, Diagnostic, Reason, find_source, reason, with_context};
 
 #[derive(Debug, Error)]
-pub enum FmtpNumberError {
-    #[error("invalid integer")]
-    Integer(#[from] std::num::ParseIntError),
-    #[error("expected {expected} ASCII hex digits, received {actual} bytes")]
-    HexLength { expected: usize, actual: usize },
-    #[error("{value} exceeds {max}")]
-    OutOfRange { value: u64, max: u64 },
+#[error("H.264 parameter {value} exceeds {max}")]
+pub struct FmtpRangeError {
+    pub value: u64,
+    pub max: u64,
 }
 
 #[with_context]
@@ -20,49 +17,72 @@ pub enum H264SDPError {
     Io(#[from] io::Error),
     #[error("missing H.264 fmtp key/value separator")]
     InvalidFormat,
-    #[error("invalid profile_level_id: {0}")]
-    InvalidProfileLevelId(#[source] FmtpNumberError),
-    #[error("invalid max_recv_level: {0}")]
-    InvalidMaxRecvLevel(#[source] FmtpNumberError),
+    #[context]
+    #[error("invalid profile_level_id")]
+    InvalidProfileLevelId,
+    #[context]
+    #[error("invalid max_recv_level")]
+    InvalidMaxRecvLevel,
     #[context]
     #[error("invalid packetization mode")]
     InvalidPacketizationMode,
-    #[error("invalid sprop-deint-buf-req: {0}")]
-    InvalidSpropDeintBufReq(#[source] FmtpNumberError),
-    #[error("invalid sprop-interleaving-depth: {0}")]
-    InvalidSpropInterleavingDepth(#[source] FmtpNumberError),
-    #[error("invalid sprop-max-don-diff: {0}")]
-    InvalidSpropMaxDonDiff(#[source] FmtpNumberError),
-    #[error("invalid sprop-init-buf-time: {0}")]
-    InvalidSpropInitBufTime(#[source] FmtpNumberError),
-    #[error("invalid max-mbps: {0}")]
-    InvalidMaxMbps(#[source] FmtpNumberError),
-    #[error("invalid max-smbps: {0}")]
-    InvalidMaxSmbps(#[source] FmtpNumberError),
-    #[error("invalid max-fs: {0}")]
-    InvalidMaxFs(#[source] FmtpNumberError),
-    #[error("invalid max-cpb: {0}")]
-    InvalidMaxCpb(#[source] FmtpNumberError),
-    #[error("invalid max-dpb: {0}")]
-    InvalidMaxDpb(#[source] FmtpNumberError),
-    #[error("invalid max-br: {0}")]
-    InvalidMaxBr(#[source] FmtpNumberError),
-    #[error("invalid redundant-pic-cap: {0}")]
-    InvalidRedundantPicCap(#[source] FmtpNumberError),
-    #[error("invalid deint-buf-cap: {0}")]
-    InvalidDeintBufCap(#[source] FmtpNumberError),
-    #[error("invalid max-rcmd-nalu-size: {0}")]
-    InvalidMaxRcmdNaluSize(#[source] FmtpNumberError),
-    #[error("invalid sar-understood: {0}")]
-    InvalidSarUnderstood(#[source] FmtpNumberError),
-    #[error("invalid sar-supported: {0}")]
-    InvalidSarSupported(#[source] FmtpNumberError),
-    #[error("invalid in-band-parameter-sets: {0}")]
-    InvalidInBandParameterSets(#[source] FmtpNumberError),
-    #[error("invalid use-level-src-parameter-sets: {0}")]
-    InvalidUseLevelSrcParameterSets(#[source] FmtpNumberError),
-    #[error("invalid level-asymmetry-allowed: {0}")]
-    InvalidLevelAsymmetryAllowed(#[source] FmtpNumberError),
+    #[context]
+    #[error("invalid sprop-deint-buf-req")]
+    InvalidSpropDeintBufReq,
+    #[context]
+    #[error("invalid sprop-interleaving-depth")]
+    InvalidSpropInterleavingDepth,
+    #[context]
+    #[error("invalid sprop-max-don-diff")]
+    InvalidSpropMaxDonDiff,
+    #[context]
+    #[error("invalid sprop-init-buf-time")]
+    InvalidSpropInitBufTime,
+    #[context]
+    #[error("invalid max-mbps")]
+    InvalidMaxMbps,
+    #[context]
+    #[error("invalid max-smbps")]
+    InvalidMaxSmbps,
+    #[context]
+    #[error("invalid max-fs")]
+    InvalidMaxFs,
+    #[context]
+    #[error("invalid max-cpb")]
+    InvalidMaxCpb,
+    #[context]
+    #[error("invalid max-dpb")]
+    InvalidMaxDpb,
+    #[context]
+    #[error("invalid max-br")]
+    InvalidMaxBr,
+    #[context]
+    #[error("invalid redundant-pic-cap")]
+    InvalidRedundantPicCap,
+    #[context]
+    #[error("invalid deint-buf-cap")]
+    InvalidDeintBufCap,
+    #[context]
+    #[error("invalid max-rcmd-nalu-size")]
+    InvalidMaxRcmdNaluSize,
+    #[context]
+    #[error("invalid sar-understood")]
+    InvalidSarUnderstood,
+    #[context]
+    #[error("invalid sar-supported")]
+    InvalidSarSupported,
+    #[context]
+    #[error("invalid in-band-parameter-sets")]
+    InvalidInBandParameterSets,
+    #[context]
+    #[error("invalid use-level-src-parameter-sets")]
+    InvalidUseLevelSrcParameterSets,
+    #[context]
+    #[error("invalid level-asymmetry-allowed")]
+    InvalidLevelAsymmetryAllowed,
+    #[context]
+    #[error("could not encode H.264 parameter set")]
+    EncodeParameterSet,
     #[context]
     #[error("invalid base64 in H.264 parameter set")]
     DecodeBase64,
@@ -84,6 +104,23 @@ pub enum H264SDPError {
     #[context]
     #[error("invalid AVC decoder configuration")]
     BuildDecoderConfig,
+}
+
+impl Diagnostic for H264SDPError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Io(e) => return e.diagnostic(),
+            Self::InvalidFormat => reason!("h264.fmtp_separator"),
+            Self::UnexpectedParameterSet { index, kind } => {
+                reason!("h264.parameter_kind", index = *index, kind = *kind)
+            }
+            Self::InvalidSpropLevelParameterSets => reason!("h264.unpaired_parameter_sets"),
+            Self::MissingDecoderField(field) => reason!("h264.decoder_field", field = *field),
+            _ => find_source::<ContextError>(self)
+                .and_then(Diagnostic::diagnostic)
+                .unwrap_or_else(|| reason!("rtp.fmtp", codec = "h264")),
+        })
+    }
 }
 
 pub type H264SDPResult<T> = Result<T, H264SDPError>;

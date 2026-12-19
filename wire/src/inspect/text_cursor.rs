@@ -10,13 +10,70 @@ use std::{borrow::Cow, fmt};
 use bytes::Bytes;
 
 use crate::{
-    errors::{WireCodecError, WireCodecResult},
+    errors::{TextFieldError, WireCodecError, WireCodecResult},
     inspect::tree::{
         BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldSpec, InspectLabel, InspectReport,
         NodeStatus, ScopeSpec, ScopeTarget, SyntaxTree, SyntaxTreeBuilder, SyntaxValue,
         subslice_byte_range,
     },
 };
+
+/// Split a borrowed field list lazily, recording each intervening separator
+/// in wire order. No collection proportional to the input is built. A final
+/// separator produces an empty field, distinct from an absent optional one.
+pub struct DelimitedFields<'a> {
+    rest: &'a str,
+    delimiter: char,
+    separator: FieldSpec,
+    count: u32,
+}
+
+impl<'a> DelimitedFields<'a> {
+    pub fn new(input: &'a str, delimiter: char, separator: FieldSpec) -> Self {
+        Self {
+            rest: input,
+            delimiter,
+            separator,
+            count: 0,
+        }
+    }
+
+    pub fn next(&mut self, c: &mut impl TextCursor<'a>) -> Option<&'a str> {
+        if self.count != 0 {
+            if self.rest.is_empty() {
+                return None;
+            }
+            let (delimiter, rest) = self.rest.split_at(self.delimiter.len_utf8());
+            c.record_str_indexed(self.separator, self.count - 1, delimiter);
+            self.rest = rest;
+        }
+        self.count = self.count.saturating_add(1);
+        let end = self.rest.find(self.delimiter).unwrap_or(self.rest.len());
+        let (token, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        Some(token)
+    }
+
+    /// Required tokens are validated by the caller. An absent token is an
+    /// empty slice at the end of the actual input, including for inspection.
+    pub fn required(&mut self, c: &mut impl TextCursor<'a>) -> &'a str {
+        self.next(c).unwrap_or(self.rest)
+    }
+
+    pub fn finish(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        extra: FieldSpec,
+    ) -> Result<(), TextFieldError> {
+        if let Some(token) = self.next(c) {
+            let root = c.root_str();
+            return c.try_map_str(extra, token, |s| {
+                Err(TextFieldError::invalid(extra, root, s))
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Monomorphized UTF-8 text cursor unifying zero-allocation `FromStr` / hot-path parsing
 /// ([`PlainTextReader`], `TRACING = false`) with byte-accurate [`SyntaxTree`] introspection
@@ -161,6 +218,19 @@ pub trait TextCursor<'a>: Sized {
         E: fmt::Display,
         F: FnOnce(&'a str) -> Result<(u64, T), E>;
 
+    /// Indexed variant of [`Self::try_map_uint_str`].
+    fn try_map_uint_str_indexed<T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(u64, T), E>;
+
     /// Parse/validate a signed integer text token `sub`, storing `SyntaxValue::Int(raw)` on `Ok`.
     fn try_map_int_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
     where
@@ -193,6 +263,61 @@ pub trait TextCursor<'a>: Sized {
             let v = s.parse::<N>().map_err(map_err)?;
             Ok((v.into(), v))
         })
+    }
+
+    /// Record optional surrounding whitespace while keeping token offsets
+    /// relative to the original input. A failed parse retains only its prefix.
+    fn with_trimmed_str<T, E>(
+        &mut self,
+        padding: FieldSpec,
+        parse: impl FnOnce(&mut Self, &'a str) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let raw = self.remaining_str();
+        let body = raw.trim_start();
+        if body.len() != raw.len() {
+            self.record_str_indexed(padding, 0, &raw[..raw.len() - body.len()]);
+        }
+        let input = body.trim_end();
+        let result = parse(self, input)?;
+        if input.len() != body.len() {
+            self.record_str_indexed(padding, 1, &body[input.len()..]);
+        }
+        Ok(result)
+    }
+
+    /// Parse a decimal byte and validate its domain in the same field.
+    /// The inspector records the raw number and the converted value's label.
+    #[track_caller]
+    fn map_decimal_byte<T, E>(
+        &mut self,
+        field: FieldSpec,
+        token: &'a str,
+        convert: impl FnOnce(u8) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display + From<TextFieldError>,
+    {
+        let root = self.root_str();
+        let origin = yams_diagnostics::SourceLocation::caller();
+        self.try_map_uint_str(field, token, |s| {
+            let invalid = || TextFieldError::invalid_at(field, root, s, origin);
+            let raw = s.parse::<u8>().map_err(|e| invalid().with_integer(e))?;
+            if s.starts_with('+') {
+                return Err(invalid().into());
+            }
+            Ok((u64::from(raw), convert(raw)?))
+        })
+    }
+
+    /// Convert a decimal byte with the field type's checked constructor.
+    #[track_caller]
+    fn decimal_byte<T, E>(&mut self, field: FieldSpec, token: &'a str) -> Result<T, E>
+    where
+        T: TryFrom<u8> + InspectLabel,
+        E: fmt::Display + From<TextFieldError> + From<T::Error>,
+    {
+        self.map_decimal_byte(field, token, |v| T::try_from(v).map_err(E::from))
     }
 
     /// Parse a signed integer `N` (`i8`, `i16`, `i32`, `i64`) directly via [`std::str::FromStr`],
@@ -434,6 +559,22 @@ impl<'a> TextCursor<'a> for PlainTextReader<'a> {
 
     #[inline(always)]
     fn try_map_uint_str<T, E, F>(&mut self, _field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(u64, T), E>,
+    {
+        f(sub).map(|(_, v)| v)
+    }
+
+    #[inline(always)]
+    fn try_map_uint_str_indexed<T, E, F>(
+        &mut self,
+        _field: FieldSpec,
+        _index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
@@ -757,6 +898,21 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
         F: FnOnce(&'a str) -> Result<(u64, T), E>,
     {
         self.map_typed_str(field, None, sub, f, SyntaxValue::UInt)
+    }
+
+    fn try_map_uint_str_indexed<T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(u64, T), E>,
+    {
+        self.map_typed_str(field, Some(index), sub, f, SyntaxValue::UInt)
     }
 
     fn try_map_int_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>

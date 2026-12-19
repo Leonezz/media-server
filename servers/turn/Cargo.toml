@@ -28,3 +28,9 @@ utils = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true }
+
+[dev-dependencies]
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+tracing-subscriber = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["test-support"] }

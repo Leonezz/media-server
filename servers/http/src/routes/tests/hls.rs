@@ -39,7 +39,7 @@ use crate::sessions::cmaf_packager::{CmafPackagerConfig, CmafPackagerManager};
 
 use super::{
     Policy, cmaf_app, cmaf_router, extract_hls_instance_prefix, inspect_fmp4_fragments, request,
-    spawn_center,
+    spawn_center, vp8_sample,
 };
 
 mod access;

@@ -121,6 +121,11 @@ fn track(stream: &str, name: &str) -> FullTrackName {
     FullTrackName::new(TrackNamespace::from_yams_stream("live", stream), name)
 }
 
+fn vp8_sample(payload: &[u8]) -> Bytes {
+    // 64x64 keyframe with a one-byte first partition. The tail distinguishes publications.
+    Bytes::from([&[0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0][..], payload].concat())
+}
+
 fn vp8(ms: u64, payload: &'static [u8]) -> MediaFrame {
     MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
@@ -129,7 +134,7 @@ fn vp8(ms: u64, payload: &'static [u8]) -> MediaFrame {
             MediaFrameTimestamp::with_timestamp_ms(ms),
         ),
         payload: VideoFrameUnit::Vp8 {
-            frame: Bytes::from_static(payload),
+            frame: vp8_sample(payload),
         },
     }
 }
@@ -371,7 +376,7 @@ async fn retired_subscriber_cannot_publish_into_its_own_cached_generation() {
         })
     );
     let record = FetchObjectRecord::decode(&mut reader).unwrap();
-    assert_eq!(&record.payload[..], b"original");
+    assert_eq!(record.payload, vp8_sample(b"original"));
     assert_eq!(reader.remaining(), 0);
     assert_eq!(
         session
