@@ -492,16 +492,20 @@ impl InbandAvcParameterSets {
         }
     }
 
+    /// A packetizer can skip staging for ordinary pictures with no delayed changes.
+    pub fn needs_update(&self, nal_units: &[NalUnit]) -> bool {
+        self.pending
+            || nal_units
+                .iter()
+                .any(|n| matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS))
+    }
+
     pub fn observe(
         &mut self,
         base: Option<&AvcDecoderConfigurationRecord>,
         nal_units: &[NalUnit],
     ) -> CodecCommonResult<Option<AvcDecoderConfigurationRecord>> {
-        if !self.pending
-            && !nal_units
-                .iter()
-                .any(|n| matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS))
-        {
+        if !self.needs_update(nal_units) {
             return Ok(None);
         }
         let first_slice = nal_units

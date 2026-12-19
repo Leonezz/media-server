@@ -256,16 +256,7 @@ fn frame_from_rtp(
         RtpBufferItem::Video(video) => match video {
             RtpBufferVideoItem::H264(h264) => {
                 let is_idr = h264.is_idr;
-                let mut nal_units = vec![];
-                if is_idr {
-                    if let Some(sps) = h264.sps {
-                        nal_units.push(sps);
-                    }
-                    if let Some(pps) = h264.pps {
-                        nal_units.push(pps);
-                    }
-                }
-                nal_units.extend(h264.nal_units);
+                let nal_units = h264.nal_units;
                 MediaFrame::Video {
                     frame_info: VideoFrameInfo::new(
                         VideoCodecCommon::AVC,
@@ -344,22 +335,13 @@ pub fn extract_inband_video_config(
 ) -> CodecCommonResult<Option<(Vec<u8>, MediaFrame)>> {
     let (sig, config) = match item {
         RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) => {
-            let (Some(sps_nalu), Some(pps_nalu)) = (&h264.sps, &h264.pps) else {
+            let Some(config) = h264.inband_config() else {
                 return Ok(None);
             };
-            let sps = codec_h264::sps::Sps::try_from(sps_nalu)?;
-            let chroma = sps
-                .get_chroma_format_idc()
-                .unwrap_or(codec_h264::sps::chroma_format_idc::ChromaFormatIdc::Chroma420);
-            let pps = codec_h264::pps::Pps::try_from((chroma, pps_nalu))?;
-            let record = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::try_from((&sps, &pps))?;
-            let sps_bytes = sps_nalu.encode_to_vec()?;
-            let pps_bytes = pps_nalu.encode_to_vec()?;
-            let mut sig = Vec::with_capacity(4 + sps_bytes.len() + pps_bytes.len());
-            sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
-            sig.extend_from_slice(&sps_bytes);
-            sig.extend_from_slice(&pps_bytes);
-            (sig, VideoConfig::from(record))
+            if previous == Some(config.0.as_slice()) {
+                return Ok(None);
+            }
+            config.clone()
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Hevc(hevc)) => {
             let Some(config) = hevc.inband_config() else {
@@ -401,9 +383,6 @@ pub fn extract_inband_video_config(
         }
         RtpBufferItem::Audio(_) => return Ok(None),
     };
-    if let VideoConfig::H264(avc) = &config {
-        avc.validate_parameter_sets()?;
-    }
     if previous == Some(sig.as_slice()) {
         return Ok(None);
     }

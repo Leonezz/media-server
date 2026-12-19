@@ -317,7 +317,7 @@ impl PreparedPayload {
                 let config = if params
                     .sprop_parameter_sets
                     .as_ref()
-                    .is_some_and(|sets| sets.sps.is_some() && sets.pps.is_some())
+                    .is_some_and(|sets| !sets.sps.is_empty() && !sets.pps.is_empty())
                 {
                     let config =
                         VideoConfig::from(AvcDecoderConfigurationRecord::try_from(&params)?);

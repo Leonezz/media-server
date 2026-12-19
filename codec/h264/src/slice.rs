@@ -10,7 +10,7 @@ mod tests;
 pub use parameters::AvcParameterSets;
 /// Compatibility name for existing AVC callers.
 pub use parameters::AvcParameterSets as ParameterSets;
-pub(crate) use parameters::pps_sps_id;
+pub use parameters::pps_sps_id;
 use references::RefLimits;
 pub use references::{Mmco, RefMarking, RefModification};
 use wire_codec::{

@@ -1,7 +1,7 @@
 use crate::codec::h264::aggregation::{AggregatedHeader, AggregatedPayload};
 use crate::codec::h264::errors::{RtpH264Error, RtpH264Result};
 use crate::codec::h264::fragmented::FuIndicator;
-use crate::codec::h264::packet::RtpH264Packet;
+use crate::codec::h264::packet::{AvcParameters, RtpH264Packet};
 use crate::codec::h264::paramters::packetization_mode::PacketizationMode;
 use crate::errors::RtpError;
 use crate::header::RtpHeaderBuilder;
@@ -33,8 +33,8 @@ pub struct RtpH264PacketPacketizer {
     header: RtpHeader,
     mtu: usize,
     nal_units: Vec<NalUnit>,
-    sps_nalus: Vec<NalUnit>,
-    pps_nalus: Vec<NalUnit>,
+    parameters: AvcParameters,
+    staged_parameters: Option<AvcParameters>,
     first_frame_timestamp: Option<u64>,
     last_frame_timestamp: Option<u64>,
     rtp_timestamp_base: u64,
@@ -55,8 +55,8 @@ impl Default for RtpH264PacketPacketizer {
             .build(),
             mtu: DEFAULT_MTU,
             nal_units: Default::default(),
-            sps_nalus: Default::default(),
-            pps_nalus: Default::default(),
+            parameters: AvcParameters::default(),
+            staged_parameters: None,
             first_frame_timestamp: None,
             last_frame_timestamp: None,
             rtp_clockrate: video_get_rtp_clockrate(VideoCodecCommon::AVC).unwrap(),
@@ -90,16 +90,48 @@ impl RtpH264PacketPacketizer {
         self
     }
 
-    pub fn nalu(&mut self, nalu: NalUnit) -> &mut Self {
-        self.nal_units.push(nalu);
-        self
+    fn add_units(&mut self, mut units: Vec<NalUnit>) -> Result<(), RtpError> {
+        let current = self.staged_parameters.as_ref().unwrap_or(&self.parameters);
+        if !current.sets.needs_update(&units) {
+            self.nal_units.extend(units);
+            return Ok(());
+        }
+        let is_parameter =
+            |n: &NalUnit| matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS);
+        let mut staged = if units.iter().all(is_parameter)
+            && units
+                .iter()
+                .any(|n| n.header.nal_unit_type == NALUType::SPS)
+            && units
+                .iter()
+                .any(|n| n.header.nal_unit_type == NALUType::PPS)
+        {
+            // An explicit complete configuration replaces the previous declaration.
+            AvcParameters::default()
+        } else {
+            current.clone()
+        };
+        staged
+            .update(&units)
+            .ctx(RtpError::H264PacketizationFailed, |e| {
+                frame!("rtp.h264_parameters", nalus = units.len()).with_reason(e.diagnostic())
+            })?;
+        units.retain(|n| !is_parameter(n));
+        if self.nal_units.is_empty() && units.is_empty() {
+            self.parameters = staged;
+        } else {
+            self.staged_parameters = Some(staged);
+            self.nal_units.extend(units);
+        }
+        Ok(())
     }
 
     fn packetize_sps_pps(&self) -> RtpH264Result<Vec<RtpH264NalUnit>> {
-        if self.sps_nalus.is_empty() || self.pps_nalus.is_empty() {
+        let parameters = self.staged_parameters.as_ref().unwrap_or(&self.parameters);
+        let Some(active) = &parameters.active else {
             return Ok(Vec::new());
-        }
-        let sets = self.sps_nalus.iter().chain(&self.pps_nalus);
+        };
+        let sets = active.prefix.iter();
         if !matches!(self.packetization_mode, PacketizationMode::SingleNalu)
             && let Ok(res) = self.packetize_aggregated_nalu(sets.clone().cloned().collect())
         {
@@ -328,6 +360,9 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
         if !result.is_empty() {
             self.first_frame_timestamp.get_or_insert(last);
         }
+        if let Some(staged) = self.staged_parameters.take() {
+            self.parameters = staged;
+        }
         self.nal_units.clear();
         self.header.sequence_number = header.sequence_number;
         Ok(result)
@@ -340,27 +375,7 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
         match item {
             crate::packet::packetizer::RtpPacketizerItem::Video(
                 crate::packet::packetizer::RtpPacketizerVideoItem::H264(h264_item),
-            ) => {
-                // A configuration update replaces each supplied kind as a set.
-                let mut sps = Vec::new();
-                let mut pps = Vec::new();
-                for nalu in h264_item.nalus {
-                    if matches!(nalu.header.nal_unit_type, NALUType::SPS) {
-                        sps.push(nalu);
-                    } else if matches!(nalu.header.nal_unit_type, NALUType::PPS) {
-                        pps.push(nalu);
-                    } else {
-                        self.nal_units.push(nalu);
-                    }
-                }
-                if !sps.is_empty() {
-                    self.sps_nalus = sps;
-                }
-                if !pps.is_empty() {
-                    self.pps_nalus = pps;
-                }
-                Ok(())
-            }
+            ) => self.add_units(h264_item.nalus),
             _ => Err(RtpError::WrongPacketizer { expected: "h264" }),
         }
     }
@@ -371,6 +386,7 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
     }
 
     fn discard_unbuilt(&mut self) {
+        self.staged_parameters = None;
         self.nal_units.clear();
     }
 
@@ -404,7 +420,9 @@ fn invalid_mode_and_missing_timestamp_leave_packetizer_ready_to_retry() {
         ))
     ));
     assert_eq!(packetizer.packetization_mode, PacketizationMode::SingleNalu);
-    packetizer.nalu(NalUnit::decode_exact(&[0x61_u8, 0x80][..]).unwrap());
+    packetizer
+        .add_units(vec![NalUnit::decode_exact(&[0x61_u8, 0x80][..]).unwrap()])
+        .unwrap();
     let seq = packetizer.rtp_header().sequence_number;
     assert!(matches!(
         packetizer.build(),
@@ -427,7 +445,7 @@ fn failed_h264_build_keeps_the_batch_retryable_and_does_not_start_the_clock() {
         let unit = NalUnit::decode_exact(&[0x61_u8, 0x80][..]).unwrap();
         let sequence = p.header.sequence_number;
         p.set_frame_timestamp_ns(0);
-        p.nalu(unit.clone());
+        p.add_units(vec![unit.clone()]).unwrap();
         for _ in 0..2 {
             let error = p.build().unwrap_err();
             assert!(matches!(
@@ -437,7 +455,7 @@ fn failed_h264_build_keeps_the_batch_retryable_and_does_not_start_the_clock() {
             assert_eq!(p.header.sequence_number, sequence);
         }
         p.set_frame_timestamp_ns(1_000_000_000);
-        p.mtu(1200).nalu(unit);
+        p.mtu(1200).add_units(vec![unit]).unwrap();
         let output = p.build().unwrap();
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].header.timestamp, p.rtp_timestamp_base as u32);

@@ -730,7 +730,15 @@ mod tests {
         video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
     };
     use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
+    use codec_h264::{
+        errors::H264CodecError,
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
     use tokio_util::bytes::Bytes;
+    use wire_codec::{WireDecode, WireEncode};
+    use yams_diagnostics::{DiagnosticReport, find_source};
 
     use super::*;
 
@@ -942,17 +950,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn malformed_sps_rejects_only_its_access_unit_without_starting_the_clock() {
-        let map = RtpMap {
+    fn avc_map() -> RtpMap {
+        RtpMap {
             payload_type: 96,
             encoding_name: "H264".into(),
             clock_rate: 90_000,
             encoding_params: None,
+        }
+    }
+
+    fn avc_receiver(fmtp: Option<&FormatParameters>) -> RtpAdapterResult<RtpIngestTrackEngine> {
+        RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &avc_map(), fmtp, 64, Duration::ZERO)
+    }
+
+    fn avc_pps() -> Pps {
+        Pps::try_from((
+            ChromaFormatIdc::Chroma420,
+            &NalUnit::decode_exact(PPS).unwrap(),
+        ))
+        .unwrap()
+    }
+
+    const SPS: &[u8] = &[
+        0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 3,
+        0xc0, 0xf1, 0x42, 0x99, 0x60,
+    ];
+    const PPS: &[u8] = &[0x68, 0xcb, 0x83, 0xcb, 0x20];
+    const IDR: &[u8] = &[0x65, 0x88, 0x84, 0, 0x10];
+
+    #[test]
+    fn bad_avc_update_cannot_poison_the_following_idr() {
+        let mut foreign = avc_pps();
+        foreign.seq_parameter_set_id = 1;
+        let wrong_ref = foreign.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let parameter = |seq, ts, bytes| {
+            let mut packet = rtp_packet(5, seq, ts, 96, &[]);
+            packet.header.marker = false;
+            packet.payload = bytes;
+            packet
         };
-        let mut ingest =
-            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, None, 64, Duration::ZERO)
-                .unwrap();
+        for batch in [true, false] {
+            for (invalid, kind) in [
+                (Bytes::from_static(&[0x67, 0x42]), "sps"),
+                (wrong_ref.clone(), "pps"),
+            ] {
+                let mut ingest = avc_receiver(None).unwrap();
+                let packets = vec![
+                    parameter(1, 100, Bytes::from_static(SPS)),
+                    parameter(2, 100, Bytes::from_static(PPS)),
+                    rtp_packet(5, 3, 100, 96, IDR),
+                    parameter(4, 200, invalid),
+                    rtp_packet(5, 5, 200, 96, IDR),
+                    rtp_packet(5, 6, 300, 96, IDR),
+                ];
+                let mut out = RtpIngestOutput::default();
+                if batch {
+                    out = ingest.feed_ordered_packets(packets);
+                } else {
+                    for packet in packets {
+                        let next = ingest.push_rtp(Instant::now(), packet).unwrap();
+                        out.frames.extend(next.frames);
+                        out.rejected_packets.extend(next.rejected_packets);
+                        out.rejected_units.extend(next.rejected_units);
+                    }
+                }
+                assert_eq!(out.frames.len(), 3, "batch={batch} bad={kind}");
+                assert_eq!(out.rejected_packets.len(), 1);
+                assert!(out.rejected_units.is_empty());
+                let (_, error) = &out.rejected_packets[0];
+                let source = find_source::<H264CodecError>(error).unwrap();
+                if kind == "pps" {
+                    assert!(matches!(source, H264CodecError::MissingSps { id: 1 }));
+                }
+                let report = DiagnosticReport::capture(error).to_string();
+                for part in [
+                    "rtp.h264_sequence",
+                    "codec.avc_parameter",
+                    "timestamp=200",
+                    &format!("kind={kind}"),
+                ] {
+                    assert!(report.contains(part), "{report}");
+                }
+                assert!(out.frames[0].frame.is_sequence_header());
+                for (item, ts) in out.frames[1..].iter().zip([100, 300]) {
+                    assert_eq!(item.rtp_timestamp, Some(ts));
+                    let MediaFrame::Video {
+                        payload: VideoFrameUnit::H264 { nal_units },
+                        ..
+                    } = &item.frame
+                    else {
+                        panic!("expected video")
+                    };
+                    assert_eq!(nal_units.len(), 3);
+                    for (unit, bytes) in nal_units.iter().zip([SPS, PPS, IDR]) {
+                        assert_eq!(unit.body.as_ref(), &bytes[1..]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_sps_rejects_only_its_access_unit_without_starting_the_clock() {
+        let mut ingest = avc_receiver(None).unwrap();
         let mut sps = rtp_packet(5, 10, 9000, 96, &[0x67, 0x42]);
         let mut pps = rtp_packet(5, 11, 9000, 96, &[0x68, 0xcb, 0x83, 0xcb, 0x20]);
         sps.header.marker = false;
@@ -962,36 +1062,110 @@ mod tests {
         let out = ingest.feed_ordered_packets(vec![sps, pps, bad, good]);
         assert!(!out.inband_config_updated);
         assert_eq!(ingest.last_dimensions(), None);
-        assert!(out.rejected_packets.is_empty());
-        assert_eq!(out.rejected_units.len(), 1);
-        let (ts, error) = &out.rejected_units[0];
-        assert_eq!(*ts, 9000);
+        assert_eq!(out.rejected_packets.len(), 1);
+        assert!(out.rejected_units.is_empty());
+        let (seq, error) = &out.rejected_packets[0];
+        assert_eq!(*seq, 12);
+        let report = yams_diagnostics::DiagnosticReport::capture(error).to_string();
+        assert!(report.contains("timestamp=9000"), "{report}");
         assert!(
             yams_diagnostics::find_source::<codec_h264::errors::H264CodecError>(error).is_some()
         );
-        assert_eq!(ingest.rejected_config.total(), 1);
+        assert_eq!(ingest.rejected.total(), 1);
         assert_eq!(out.frames.len(), 1);
         assert_eq!(out.frames[0].rtp_timestamp, Some(12000));
         assert_eq!(out.frames[0].frame.get_presentation_timestamp_ns(), 0);
     }
 
     #[test]
+    fn earlier_invalid_announced_pps_cannot_be_hidden_by_a_valid_last_pps() {
+        use rtp_formats::codec::h264::paramters::builder::RtpH264FmtpBuilder;
+
+        let valid = avc_pps();
+        let mut broken = valid.clone();
+        broken.pic_parameter_set_id = 2;
+        broken.seq_parameter_set_id = 1;
+        let params = RtpH264FmtpBuilder::new()
+            .sps(Sps::try_from(&NalUnit::decode_exact(SPS).unwrap()).unwrap())
+            .unwrap()
+            .pps(broken)
+            .unwrap()
+            .pps(valid)
+            .unwrap()
+            .build()
+            .to_string();
+        let fmtp = FormatParameters { fmt: 96, params };
+        for error in [
+            avc_receiver(Some(&fmtp)).err().unwrap(),
+            RtpEgressTrackEngine::from_sdp(5, &avc_map(), Some(&fmtp), 1200)
+                .err()
+                .unwrap(),
+        ] {
+            assert!(matches!(
+                find_source::<H264CodecError>(&error),
+                Some(H264CodecError::MissingSps { id: 1 })
+            ));
+            let report = DiagnosticReport::capture(&error).to_string();
+            for part in [
+                "rtp.validate_payload",
+                "pt=96",
+                "h264.build_avcc",
+                "h264.missing_sps",
+                "id=1",
+            ] {
+                assert!(report.contains(part), "{report}");
+            }
+            assert!(!report.contains("Z0LAHtkB"));
+        }
+    }
+
+    #[test]
+    fn a_partial_avc_announcement_waits_for_the_missing_inband_set() {
+        for (declared, missing) in [("Z0LAHtkBAfsBEAAAAwAQAAADA8DxQplg", PPS), ("aMuDyyA=", SPS)] {
+            let fmtp = FormatParameters {
+                fmt: 96,
+                params: format!("sprop-parameter-sets={declared}"),
+            };
+            let mut receiver = avc_receiver(Some(&fmtp)).unwrap();
+            let out = receiver.feed_ordered_packets(vec![
+                rtp_packet(5, 1, 100, 96, missing),
+                rtp_packet(5, 2, 200, 96, IDR),
+            ]);
+            assert!(
+                out.rejected_packets.is_empty(),
+                "{:?}",
+                out.rejected_packets
+            );
+            assert_eq!(out.frames.len(), 2);
+            assert!(out.frames[0].frame.is_sequence_header());
+            assert_eq!(out.frames[1].rtp_timestamp, Some(200));
+            assert_eq!(out.frames[1].frame.get_presentation_timestamp_ns(), 0);
+        }
+    }
+
+    #[test]
+    fn damaged_incomplete_group_reports_its_own_timestamp_but_keeps_the_triggering_idr() {
+        let mut receiver = avc_receiver(None).unwrap();
+        let mut broken = rtp_packet(5, 1, 100, 96, &[0x67, 0x42]);
+        broken.header.marker = false;
+        let out = receiver.feed_ordered_packets(vec![broken, rtp_packet(5, 2, 200, 96, IDR)]);
+        assert_eq!(out.rejected_packets.len(), 1);
+        let report = DiagnosticReport::capture(&out.rejected_packets[0].1).to_string();
+        for part in [
+            "timestamp=100",
+            "first_sequence=1",
+            "complete=false",
+            "kind=sps",
+        ] {
+            assert!(report.contains(part), "{report}");
+        }
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.frames[0].rtp_timestamp, Some(200));
+    }
+
+    #[test]
     fn h264_incomplete_access_unit_keeps_only_complete_parameter_sets_for_next_idr() {
-        const SPS: &[u8] = &[
-            0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3,
-            3, 0xc0, 0xf1, 0x42, 0x99, 0x60,
-        ];
-        const PPS: &[u8] = &[0x68, 0xcb, 0x83, 0xcb, 0x20];
-        const IDR: &[u8] = &[0x65, 0x88, 0x84, 0, 0x10];
-        let map = RtpMap {
-            payload_type: 96,
-            encoding_name: "H264".into(),
-            clock_rate: 90_000,
-            encoding_params: None,
-        };
-        let mut ingest =
-            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, None, 64, Duration::ZERO)
-                .unwrap();
+        let mut ingest = avc_receiver(None).unwrap();
         let now = Instant::now();
         // SPS arrives on its own timestamp. The following AU has a complete
         // PPS but loses its final slice. Neither should produce a frame.
@@ -1020,28 +1194,66 @@ mod tests {
     }
 
     #[test]
+    fn failed_avc_packetization_keeps_prefix_and_sequence_for_retry() {
+        let mut sender = RtpEgressTrackEngine::from_sdp(5, &avc_map(), None, 1200).unwrap();
+        let frame = |pts, units: &[&'static [u8]]| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(pts),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: units
+                    .iter()
+                    .map(|b| NalUnit::decode_exact(*b).unwrap())
+                    .collect(),
+            },
+        };
+        let first = sender.packetize_frame(frame(0, &[SPS, PPS, IDR])).unwrap();
+        assert_eq!(first.len(), 3);
+        let error = sender
+            .packetize_frame(frame(10, &[&[0x67, 0x42], SPS, IDR]))
+            .unwrap_err();
+        assert!(matches!(error, RtpAdapterError::PacketizeSample(_)));
+        assert!(find_source::<H264CodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error).to_string();
+        for part in [
+            "rtp.packetize_sample",
+            "ssrc=5",
+            "pt=96",
+            "pts_ns=10000000",
+            "codec.avc_parameter",
+            "kind=sps index=0",
+        ] {
+            assert!(report.contains(part), "{report}");
+        }
+        let next = sender.packetize_frame(frame(20, &[IDR])).unwrap();
+        assert_eq!(next.len(), first.len());
+        for (before, after) in first.iter().zip(&next) {
+            assert_eq!(before.payload, after.payload);
+            assert_eq!(
+                before.header.sequence_number.wrapping_add(3),
+                after.header.sequence_number
+            );
+            assert_eq!(
+                before.header.timestamp.wrapping_add(1800),
+                after.header.timestamp
+            );
+        }
+    }
+
+    #[test]
     fn avcc_all_parameter_sets_reach_sdp_and_idr_even_without_convenience_fields() {
         use codec_common::video::{H264VideoConfig, VideoConfig};
-        use codec_h264::{
-            nalu::NalUnit,
-            pps::Pps,
-            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
-        };
-        use wire_codec::WireDecode;
-        let sps = NalUnit::decode_exact(Bytes::from_static(&[
-            0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3,
-            3, 0xc0, 0xf1, 0x42, 0x99, 0x60,
-        ]))
-        .unwrap();
-        let pps =
-            NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xcb, 0x83, 0xcb, 0x20])).unwrap();
-        let sps = Sps::try_from(&sps).unwrap();
-        let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
-        let mut avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
+        let sps = Sps::try_from(&NalUnit::decode_exact(SPS).unwrap()).unwrap();
+        let mut pps = avc_pps();
         pps.pic_parameter_set_id = 1;
-        let second = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
-        avcc.picture_parameter_sets
-            .extend(second.picture_parameter_sets);
+        let avcc = AvcDecoderConfigurationRecord::try_from_parameter_sets(
+            [0x42, 0xc0, 0x1e],
+            std::slice::from_ref(&sps),
+            &[avc_pps(), pps.clone()],
+        )
+        .unwrap();
         let config = VideoConfig::from(H264VideoConfig {
             sps: None,
             pps: None,
@@ -1049,7 +1261,48 @@ mod tests {
             avc_decoder_configuration_record: Some(avcc),
         });
         let params = crate::sdp::RtpMediaParameters::from_video_config(&config).unwrap();
-        assert_eq!(params.fmtp.unwrap().params.matches(',').count(), 2);
+        let fmtp = params.fmtp.as_ref().unwrap();
+        assert_eq!(fmtp.params.matches(',').count(), 2);
+        let mut receiver = RtpIngestTrackEngine::from_sdp(
+            SDPMediaType::Video,
+            &params.rtpmap,
+            Some(fmtp),
+            64,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let inbound = receiver
+            .push_rtp(
+                Instant::now(),
+                rtp_packet(5, 1, 1, params.rtpmap.payload_type, IDR),
+            )
+            .unwrap();
+        let MediaFrame::VideoConfig {
+            config: initial, ..
+        } = &inbound.frames[0].frame
+        else {
+            panic!("missing SDP configuration")
+        };
+        let VideoConfig::H264(initial) = initial.as_ref() else {
+            panic!("wrong codec")
+        };
+        assert_eq!(
+            initial
+                .avc_decoder_configuration_record
+                .as_ref()
+                .unwrap()
+                .picture_parameter_sets
+                .len(),
+            2
+        );
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::H264 { nal_units },
+            ..
+        } = &inbound.frames.last().unwrap().frame
+        else {
+            panic!("missing IDR")
+        };
+        assert_eq!(nal_units.len(), 4);
         let mut packetizer = RtpEgressTrackEngine::from_sdp(5, &params.rtpmap, None, 1200).unwrap();
         packetizer
             .cache_config(MediaFrame::VideoConfig {
@@ -1066,10 +1319,7 @@ mod tests {
                     MediaFrameTimestamp::with_timestamp_ms(0),
                 ),
                 payload: VideoFrameUnit::H264 {
-                    nal_units: vec![
-                        NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88, 0x84, 0, 0x10]))
-                            .unwrap(),
-                    ],
+                    nal_units: vec![NalUnit::decode_exact(IDR).unwrap()],
                 },
             })
             .unwrap();

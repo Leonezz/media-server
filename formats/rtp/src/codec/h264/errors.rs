@@ -3,11 +3,12 @@ use std::io;
 use codec_h264::errors::H264CodecError;
 use thiserror::Error;
 use wire_codec::WireCodecError;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 use crate::errors::RtpError;
 
 use super::paramters::packetization_mode::PacketizationMode;
+#[with_context]
 #[derive(Debug, Error)]
 pub enum RtpH264Error {
     #[error("io error: {0}")]
@@ -18,6 +19,9 @@ pub enum RtpH264Error {
     H264CodecError(#[from] H264CodecError),
     #[error("RTP framing error")]
     RtpError(#[from] RtpError),
+    #[context]
+    #[error("invalid H.264 parameter update")]
+    ParameterUpdate,
     #[error("invalid mtu: {0}")]
     InvalidMTU(usize),
     #[error("unknown H.264 packetization mode")]
@@ -46,6 +50,7 @@ impl Diagnostic for RtpH264Error {
             Self::Wire(ref e) => return e.diagnostic(),
             Self::RtpError(ref e) => return e.diagnostic(),
             Self::H264CodecError(ref e) => return e.diagnostic(),
+            Self::ParameterUpdate(ref e) => return e.diagnostic(),
             Self::InvalidMTU(mtu) => reason!("rtp.mtu", mtu),
             Self::UnknownPacketizationMode => reason!("rtp.h264_unknown_mode"),
             Self::ParameterSetTooLarge { bytes, mtu } => {

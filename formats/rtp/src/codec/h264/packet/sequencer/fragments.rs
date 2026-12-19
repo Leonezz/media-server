@@ -90,8 +90,6 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
                 header,
                 state.don,
                 None,
-                None,
-                None,
             )));
         }
         self.current = Some(state);

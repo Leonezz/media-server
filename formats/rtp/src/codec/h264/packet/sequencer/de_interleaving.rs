@@ -231,8 +231,6 @@ mod tests {
                 Default::default(),
                 don,
                 None,
-                None,
-                None,
             )
         };
         assert!(buffer.enqueue(item(None)).is_err());

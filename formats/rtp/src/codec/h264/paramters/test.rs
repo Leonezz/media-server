@@ -157,7 +157,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .pps
-            .as_mut()
+            .first_mut()
             .unwrap()
             .weighted_bipred_idc = 4;
         let Err(seed_error) =
@@ -172,8 +172,10 @@ mod tests {
                 .contains("h264.seed_sequencer")
         );
         let sets = field.sprop_parameter_sets.unwrap();
-        let pps = sets.pps.unwrap();
-        let builder = RtpH264FmtpBuilder::new().sps(sets.sps.unwrap()).unwrap();
+        let pps = sets.pps.into_iter().next().unwrap();
+        let builder = RtpH264FmtpBuilder::new()
+            .sps(sets.sps.into_iter().next().unwrap())
+            .unwrap();
         let Err(error) = builder.pps(pps) else {
             panic!("invalid PPS accepted");
         };
@@ -197,7 +199,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .sps
-            .as_mut()
+            .first_mut()
             .unwrap();
         sps.profile_idc_related
             .as_mut()

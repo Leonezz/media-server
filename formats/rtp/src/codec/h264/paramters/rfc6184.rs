@@ -12,16 +12,29 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 #[derive(Default, Clone)]
 pub struct SpropParameterSets {
     pub raw: Vec<String>,
-    pub sps: Option<Sps>,
-    pub pps: Option<Pps>,
+    pub sps: Vec<Sps>,
+    pub pps: Vec<Pps>,
+}
+
+impl SpropParameterSets {
+    fn primary_sps(&self) -> Option<&Sps> {
+        self.sps
+            .iter()
+            .find(|s| {
+                self.pps
+                    .first()
+                    .is_none_or(|p| p.seq_parameter_set_id == s.seq_parameter_set_id)
+            })
+            .or_else(|| self.sps.first())
+    }
 }
 
 impl std::fmt::Debug for SpropParameterSets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpropParameterSets")
             .field("count", &self.raw.len())
-            .field("has_sps", &self.sps.is_some())
-            .field("has_pps", &self.pps.is_some())
+            .field("sps", &self.sps.len())
+            .field("pps", &self.pps.len())
             .finish()
     }
 }
@@ -85,8 +98,8 @@ impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
                 required("profile_compatibility", value.get_profile_compatibility())?,
                 required("level_idc", value.get_level_idc())?,
             ],
-            params.and_then(|p| p.sps.as_ref()),
-            params.and_then(|p| p.pps.as_ref()),
+            params.map_or(&[], |p| p.sps.as_slice()),
+            params.map_or(&[], |p| p.pps.as_slice()),
         )
         .ctx(H264SDPError::BuildDecoderConfig, |e| {
             frame!("h264.build_avcc", payload_type = value.fmt).with_reason(e.diagnostic())
@@ -99,67 +112,26 @@ impl RtpH264Fmtp {
         Self::default()
     }
 
-    pub fn get_profile_idc(&self) -> Option<u8> {
-        if let Some(profile_level_id) = self.profile_level_id {
-            return Some(profile_level_id.profile_idc);
-        }
-
-        if let Some(parameter_sets) = self.sprop_parameter_sets.as_ref()
-            && let Some(sps) = parameter_sets.sps.as_ref()
-        {
-            return Some(sps.profile_idc);
-        }
-
-        None
+    fn effective_profile(&self) -> Option<RtpH264FmtpProfileLevelId> {
+        self.profile_level_id.or_else(|| {
+            self.sprop_parameter_sets
+                .as_ref()?
+                .primary_sps()
+                .map(Into::into)
+        })
     }
 
-    /// profile_compatibility is a byte defined exactly the same as the byte
-    /// which occurs between the profile_IDC and level_IDC in a sequence parameter set (SPS),
-    /// as defined in ISO/IEC 14496-10.
-    pub fn get_profile_compatibility(&self) -> Option<u8> {
-        if let Some(profile_level_id) = self.profile_level_id {
-            let bytes: [u8; 3] = profile_level_id.into();
-            return Some(bytes[1]);
-        }
+    pub fn get_profile_idc(&self) -> Option<u8> {
+        Some(self.effective_profile()?.profile_idc)
+    }
 
-        if let Some(parameter_sets) = self.sprop_parameter_sets.as_ref()
-            && let Some(sps) = parameter_sets.sps.as_ref()
-        {
-            let mut b2 = 0u8;
-            if sps.constraint_set0_flag {
-                b2 |= 1 << 7;
-            }
-            if sps.constraint_set1_flag {
-                b2 |= 1 << 6;
-            }
-            if sps.constraint_set2_flag {
-                b2 |= 1 << 5;
-            }
-            if sps.constraint_set3_flag {
-                b2 |= 1 << 4;
-            }
-            if sps.constraint_set4_flag {
-                b2 |= 1 << 3;
-            }
-            if sps.constraint_set5_flag {
-                b2 |= 1 << 2;
-            }
-            b2 |= sps.reserved_zero_2bits & 0b11;
-            return Some(b2);
-        }
-        None
+    pub fn get_profile_compatibility(&self) -> Option<u8> {
+        let bytes: [u8; 3] = self.effective_profile()?.into();
+        Some(bytes[1])
     }
 
     pub fn get_level_idc(&self) -> Option<u8> {
-        if let Some(profile_level_id) = self.profile_level_id {
-            return Some(profile_level_id.level_idc);
-        }
-        if let Some(parameters) = self.sprop_parameter_sets.as_ref()
-            && let Some(sps) = parameters.sps.as_ref()
-        {
-            return Some(sps.level_idc);
-        }
-        None
+        Some(self.effective_profile()?.level_idc)
     }
 }
 

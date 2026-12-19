@@ -39,14 +39,14 @@ impl RtpH264FmtpBuilder {
     pub fn sps(mut self, sps: Sps) -> H264SDPResult<Self> {
         let profile = RtpH264FmtpProfileLevelId::from(&sps);
         let sets = self.add_set("sps", sps.try_to_nalu())?;
-        sets.sps = Some(sps);
+        sets.sps.push(sps);
         self.0.profile_level_id = Some(profile);
         Ok(self)
     }
 
     pub fn pps(mut self, pps: Pps) -> H264SDPResult<Self> {
         let sets = self.add_set("pps", pps.try_to_nalu())?;
-        sets.pps = Some(pps);
+        sets.pps.push(pps);
         Ok(self)
     }
 

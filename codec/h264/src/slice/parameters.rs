@@ -30,7 +30,8 @@ pub struct AvcParameterSets {
     pub(super) pictures: Arc<BTreeMap<u8, (Bytes, Arc<Pps>)>>,
 }
 
-pub(crate) fn pps_sps_id(body: &[u8]) -> H264CodecResult<u8> {
+/// Read the SPS ID used to decode this PPS, excluding the NAL header.
+pub fn pps_sps_id(body: &[u8]) -> H264CodecResult<u8> {
     let mut c = OwnedRbspBitReader::new(body);
     if c.read_ue()? > 255 {
         return Err(H264CodecError::ParameterField {
@@ -233,16 +234,10 @@ impl AvcParameterSets {
         if let Some(base) = base {
             record.length_size_minus_one = base.length_size_minus_one;
         }
-        record.num_of_sequence_parameter_sets = u8::try_from(sequences.len())
-            .ok()
-            .filter(|n| *n <= 31)
-            .ok_or(H264CodecError::ParameterField {
-                field: "num_of_sequence_parameter_sets",
-            })?;
-        record.num_of_picture_parameter_sets =
-            u8::try_from(pictures.len()).map_err(|_| H264CodecError::ParameterField {
-                field: "num_of_picture_parameter_sets",
-            })?;
+        (
+            record.num_of_sequence_parameter_sets,
+            record.num_of_picture_parameter_sets,
+        ) = AvcDecoderConfigurationRecord::counts(sequences.len(), pictures.len())?;
         record.sequence_parameter_sets = sequences
             .into_iter()
             .map(Entry::<Sps>::try_new)
