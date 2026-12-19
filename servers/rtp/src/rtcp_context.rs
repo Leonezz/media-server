@@ -558,4 +558,20 @@ impl RtcpContext {
         }
         builder.build().map_err(RtpSessionError::RtpFormatError)
     }
+
+    /// Build a minimal RFC 4585 §3.1 compound feedback packet (`RR(rc=0) + SDES(CNAME) + feedback`)
+    /// without disturbing periodic report timers, counters, or remote loss intervals.
+    pub fn generate_minimal_feedback_compound(
+        &self,
+        feedback: RtcpPacket,
+    ) -> RtpSessionResult<RtcpCompoundPacket> {
+        RtcpCompoundPacket::builder()
+            .packet(RtcpPacket::ReceiverReport(
+                RtcpReceiverReport::builder().ssrc(self.ssrc).build(),
+            ))
+            .packet(RtcpPacket::SourceDescription(self.generate_sdes()?))
+            .packet(feedback)
+            .build()
+            .map_err(RtpSessionError::RtpFormatError)
+    }
 }

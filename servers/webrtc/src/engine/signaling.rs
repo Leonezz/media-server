@@ -186,6 +186,7 @@ impl WebRtcPeerEngine {
                 frame!("whep.commit_answer").with_reason(e.diagnostic())
             })?;
         self.negotiated = accepted;
+        self.mux_engine.set_rtcp_rsize(self.negotiated.rtcp_rsize);
         tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated, outbound_rtx);
         self.egress.retain_accepted(&self.negotiated, &self.obs);
         self.obs.on_signaling_updated(&self.negotiated);

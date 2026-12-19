@@ -52,6 +52,13 @@ pub(super) fn is_inactive(sdp: &Sdp, media: &SDPMediaDescription) -> bool {
     matches!(direction(sdp, media), MediaDirection::Inactive)
 }
 
+pub(super) fn has_rtcp_rsize(media: &SDPMediaDescription) -> bool {
+    media
+        .attributes
+        .iter()
+        .any(|attr| RtcpRsize::try_from_attr(attr).is_ok())
+}
+
 pub(super) struct LocalDescription<'a> {
     pub ufrag: &'a str,
     pub pwd: &'a str,
@@ -61,6 +68,7 @@ pub(super) struct LocalDescription<'a> {
     pub setup: SetupRole,
     pub trickle: bool,
     pub ice_lite: bool,
+    pub rtcp_rsize: bool,
 }
 
 impl LocalDescription<'_> {
@@ -104,13 +112,12 @@ impl LocalDescription<'_> {
         direction: MediaDirection,
         include_rids: bool,
     ) -> Vec<SDPAttribute> {
-        let mut attrs = vec![
-            Mid(mid.to_owned()).into_attr(),
-            RtcpMux.into_attr(),
-            RtcpRsize.into_attr(),
-            IceUfrag(self.ufrag.to_owned()).into_attr(),
-            IcePwd(self.pwd.to_owned()).into_attr(),
-        ];
+        let mut attrs = vec![Mid(mid.to_owned()).into_attr(), RtcpMux.into_attr()];
+        if self.rtcp_rsize {
+            attrs.push(RtcpRsize.into_attr());
+        }
+        attrs.push(IceUfrag(self.ufrag.to_owned()).into_attr());
+        attrs.push(IcePwd(self.pwd.to_owned()).into_attr());
         if self.trickle {
             attrs.push(IceOptions::trickle().into_attr());
         }

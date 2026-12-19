@@ -1108,3 +1108,74 @@ fn bundle_rejects_audio_collisions_with_video_and_rtx() {
         assert!(super::validate_bundle(Some(&video), Some(&audio)).is_err());
     }
 }
+
+#[test]
+fn rtcp_rsize_is_negotiated_only_when_every_accepted_section_supports_it() {
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let base_offer = recvonly_answer(9, 9, "").replace("a=recvonly", "a=sendonly");
+    let both_offer = base_offer.replace("a=rtpmap:", "a=rtcp-rsize\r\na=rtpmap:");
+    let audio_only_offer = base_offer.replace("a=rtpmap:111", "a=rtcp-rsize\r\na=rtpmap:111");
+    let negotiate = |offer: &str, has_video: bool, has_audio: bool| {
+        negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: offer,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video,
+            has_audio,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap()
+    };
+
+    let none = negotiate(&base_offer, true, true);
+    assert!(!none.rtcp_rsize);
+    assert!(!none.answer_sdp.contains("a=rtcp-rsize"));
+
+    let mixed = negotiate(&audio_only_offer, true, true);
+    assert!(!mixed.rtcp_rsize);
+    assert!(!mixed.answer_sdp.contains("a=rtcp-rsize"));
+
+    let audio_only = negotiate(&audio_only_offer, false, true);
+    assert!(audio_only.rtcp_rsize);
+    assert!(audio_only.answer_sdp.contains("a=rtcp-rsize"));
+
+    let both = negotiate(&both_offer, true, true);
+    assert!(both.rtcp_rsize);
+    assert_eq!(both.answer_sdp.matches("a=rtcp-rsize").count(), 2);
+
+    // Client-offer advertises a=rtcp-rsize, and only enables it when answered.
+    let (mut cli, mut srv) = pending_offers();
+    assert!(!cli.rtcp_rsize && !srv.rtcp_rsize);
+    assert!(cli.local_sdp.contains("a=rtcp-rsize"));
+    assert!(srv.answer_sdp.contains("a=rtcp-rsize"));
+    let ans_without = recvonly_answer(9, 9, "");
+    apply_client_offer_answer(&mut cli, &ans_without).unwrap();
+    apply_whep_answer(&mut srv, &ans_without).unwrap();
+    assert!(!cli.rtcp_rsize && !srv.rtcp_rsize);
+
+    let (mut cli2, mut srv2) = pending_offers();
+    let ans_with = ans_without.replace("a=rtpmap:", "a=rtcp-rsize\r\na=rtpmap:");
+    apply_client_offer_answer(&mut cli2, &ans_with).unwrap();
+    apply_whep_answer(&mut srv2, &ans_with).unwrap();
+    assert!(cli2.rtcp_rsize && srv2.rtcp_rsize);
+
+    // RFC 8859: bundled answer sections disagreeing on a=rtcp-rsize must be rejected without mutating state.
+    let (mut cli_bad, mut srv_bad) = pending_offers();
+    let ans_mixed = ans_without.replace("a=rtpmap:111", "a=rtcp-rsize\r\na=rtpmap:111");
+    assert!(apply_client_offer_answer(&mut cli_bad, &ans_mixed).is_err());
+    assert!(apply_whep_answer(&mut srv_bad, &ans_mixed).is_err());
+    assert!(cli_bad.remote_ufrag.is_empty() && srv_bad.remote_ufrag.is_empty());
+
+    // Rejected section (port 0) does not prevent enabling a=rtcp-rsize on the sole accepted section.
+    let (mut cli_one, mut srv_one) = pending_offers();
+    let ans_one = recvonly_answer(0, 9, "a=rtcp-rsize\r\n");
+    apply_client_offer_answer(&mut cli_one, &ans_one).unwrap();
+    apply_whep_answer(&mut srv_one, &ans_one).unwrap();
+    assert!(cli_one.rtcp_rsize && srv_one.rtcp_rsize);
+}
