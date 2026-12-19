@@ -115,6 +115,7 @@ struct Session<S = TransportStream> {
     play_started: Option<Instant>,
     setup_deadline: Instant,
     tcp_unclean: bool,
+    keepalive_failures: yams_diagnostics::FailureCount,
 }
 
 impl<T: WireTap> RtspClient<T> {
@@ -226,6 +227,7 @@ impl Session<TransportStream> {
             play_started: None,
             setup_deadline,
             tcp_unclean: false,
+            keepalive_failures: Default::default(),
         })
     }
 }
@@ -429,8 +431,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         self.tcp_unclean = true;
                         if publishing {
                             return Err(RtspClientError::UnexpectedEof(if self.engine.is_recording() {
-                                "active rtsp publish stream"
-                            } else { "rtsp publish negotiation" }));
+                                "publishing"
+                            } else { "publish_negotiation" }));
                         }
                         self.engine.finish_play_input()?;
                         tcp_eof = true;
@@ -497,6 +499,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     media.set_video_track(self.video_setup);
                 }
                 RtspClientEvent::PublishStarted { .. } => {}
+                RtspClientEvent::KeepaliveRejected(error) => {
+                    if let Some(count) = self.keepalive_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "rtsp.keepalive",
+                            &error,
+                            error.diagnostic_or("rtsp.keepalive_rejected"),
+                            "RTSP peer rejected a keepalive",
+                            count = count
+                        );
+                    }
+                }
                 RtspClientEvent::MediaFrame(item) => {
                     if !media.can_accept(&item) {
                         self.engine.pause_read_idle();

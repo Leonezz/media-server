@@ -256,10 +256,10 @@ impl RtmpClientEngine {
 
     pub(crate) fn finish_play_input(&self) -> RtmpClientResult<()> {
         if !self.is_playing() {
-            return Err(RtmpClientError::UnexpectedEof("play negotiation"));
+            return Err(RtmpClientError::UnexpectedEof("play_negotiation"));
         }
         if !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() != 0 {
-            return Err(RtmpClientError::UnexpectedEof("partial chunk or message"));
+            return Err(RtmpClientError::UnexpectedEof("partial_message"));
         }
         Ok(())
     }

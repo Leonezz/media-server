@@ -31,7 +31,10 @@ pub enum RtmpClientError {
     #[error("invalid RTMP URL: {0}")]
     InvalidUrl(&'static str),
     #[error("RTMP server rejected command ({stage}): code={code}")]
-    CommandRejected { stage: &'static str, code: String },
+    CommandRejected {
+        stage: &'static str,
+        code: &'static str,
+    },
     #[error("RTMP protocol violation: {0}")]
     Protocol(String),
     #[error("RTMP read idle timeout after {0:?}")]
@@ -56,7 +59,9 @@ impl Diagnostic for RtmpClientError {
             Self::Amf(_) => reason!("rtmp.amf"),
             Self::WireCodec(e) => return e.diagnostic(),
             Self::InvalidUrl(_) => reason!("rtmp.url"),
-            Self::CommandRejected { .. } => reason!("rtmp.command_rejected"),
+            Self::CommandRejected { stage, code } => {
+                reason!("rtmp.command_rejected", stage = *stage, status = *code)
+            }
             Self::Protocol(_) => reason!("rtmp.protocol"),
             Self::ReadIdleTimeout(timeout) => {
                 reason!("rtmp.read_idle", timeout_ms = millis(*timeout))
@@ -64,7 +69,7 @@ impl Diagnostic for RtmpClientError {
             Self::WriteStallTimeout(timeout) => {
                 reason!("rtmp.write_stall", timeout_ms = millis(*timeout))
             }
-            Self::UnexpectedEof(_) => reason!("rtmp.unexpected_eof"),
+            Self::UnexpectedEof(stage) => reason!("rtmp.unexpected_eof", stage = *stage),
         })
     }
 }

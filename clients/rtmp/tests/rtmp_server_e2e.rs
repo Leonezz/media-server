@@ -427,9 +427,8 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
             err,
             RtmpClientError::CommandRejected {
                 stage: "play",
-                ref code,
-                ..
-            } if code == "NetStream.Play.StreamNotFound"
+                code: "NetStream.Play.StreamNotFound",
+            }
         ));
     }
 

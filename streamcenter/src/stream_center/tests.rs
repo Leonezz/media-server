@@ -674,6 +674,7 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     let publisher = local_publish(&mut center, &id);
     let rx = local_subscribe(&mut center, &id);
     let mut sub = rx.await.unwrap().unwrap();
+    let mut polling = local_subscribe(&mut center, &id).await.unwrap().unwrap();
     center.sources.abort_all();
     let joined = center.sources.join_next_with_id().await.unwrap();
     assert!(joined.is_err());
@@ -692,6 +693,19 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     ));
     assert!(sub.recv().await.unwrap().is_none());
     assert!(sub.try_recv().unwrap().is_none());
+    let error = polling.try_recv().unwrap_err();
+    assert_eq!(
+        yams_diagnostics::Diagnostic::diagnostic(&error)
+            .unwrap()
+            .code(),
+        "stream.source_failed"
+    );
+    assert!(matches!(
+        yams_diagnostics::find_source::<StreamCenterError>(&error),
+        Some(StreamCenterError::SourceFailed)
+    ));
+    assert!(polling.try_recv().unwrap().is_none());
+    drop(polling);
     let b = local_publish(&mut center, &id);
     assert!(matches!(
         publisher.close().await,

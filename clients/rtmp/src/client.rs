@@ -408,9 +408,9 @@ impl<T: WireTap> RtmpClient<T> {
                     let n = read_res?;
                     if n == 0 {
                         if !engine.is_publishing() {
-                            return Err(RtmpClientError::UnexpectedEof("publish negotiation"));
+                            return Err(RtmpClientError::UnexpectedEof("publish_negotiation"));
                         }
-                        return Err(RtmpClientError::UnexpectedEof("active publish stream"));
+                        return Err(RtmpClientError::UnexpectedEof("publishing"));
                     }
                     let now = Instant::now();
                     engine.feed_inbound(now, &rx_scratch[..n]);
@@ -671,7 +671,7 @@ mod tests {
                 assert!(
                     matches!(
                         result,
-                        Err(RtmpClientError::UnexpectedEof("partial chunk or message"))
+                        Err(RtmpClientError::UnexpectedEof("partial_message"))
                     ),
                     "{result:?}"
                 );

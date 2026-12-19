@@ -12,9 +12,9 @@ pub enum RtspServerError {
     IoError(#[from] std::io::Error),
     #[error("rtsp message error: {0}")]
     RtspMessageError(#[from] rtsp_formats::errors::RtspMessageError),
-    #[error(transparent)]
+    #[error("invalid RTSP request parameters")]
     Parameters(#[from] server_utils::params::ParamError),
-    #[error(transparent)]
+    #[error("RTSP authorization failed")]
     Authorization(#[from] server_utils::auth::AuthError),
     #[error("stream center error: {0}")]
     StreamCenterError(#[from] stream_center::errors::StreamCenterError),
@@ -86,8 +86,8 @@ impl RtspServerError {
             Self::ConflictingPayloads(e) => e.diagnostic_or("rtsp.payload_conflict"),
             Self::SelectTrack(e) => e.diagnostic_or("rtsp.select_track"),
             Self::BuildDescription(e) => e.diagnostic_or("rtsp.build_description"),
-            Self::Parameters(_) => reason!("rtsp.invalid_parameters"),
-            Self::Authorization(_) => reason!("rtsp.authorization"),
+            Self::Parameters(e) => e.diagnostic_or("rtsp.invalid_parameters"),
+            Self::Authorization(e) => e.reason(),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),
             Self::SdpError(e) => e.diagnostic_or("rtsp.invalid_sdp"),

@@ -16,8 +16,8 @@ use rtsp_formats::{
 use tokio_util::{bytes::Bytes, codec::Encoder};
 use url::Url;
 
-use super::RtspClientEngine;
-use crate::errors::{RtspClientError, RtspClientResult};
+use super::{RtspClientEngine, RtspClientEvent};
+use crate::errors::{KeepaliveRejection, RtspClientError, RtspClientResult};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -73,7 +73,7 @@ impl Transactions {
         }
     }
 
-    fn take_final(&mut self, response: &RtspResponse) -> Option<(Slot, Request)> {
+    fn take_final(&mut self, response: &RtspResponse) -> Option<(Slot, Pending)> {
         if response.status() == RtspStatus::Continue {
             return None;
         }
@@ -88,7 +88,7 @@ impl Transactions {
         }
         for slot in [Slot::Dialog, Slot::Keepalive] {
             if let Some(pending) = self.slot(slot).take_if(|p| p.cseq == cseq) {
-                return Some((slot, pending.request));
+                return Some((slot, pending));
             }
         }
         None
@@ -205,7 +205,8 @@ impl RtspClientEngine {
         response: &RtspResponse,
         tap: &mut T,
     ) -> RtspClientResult<Option<(RtspMethod, Url)>> {
-        let Some((slot, mut request)) = self.transactions.take_final(response) else {
+        let Some((slot, Pending { cseq, mut request })) = self.transactions.take_final(response)
+        else {
             if response.status() != RtspStatus::Continue
                 && let Some(count) = self.transactions.unmatched.record()
             {
@@ -234,7 +235,18 @@ impl RtspClientEngine {
                 });
             }
         }
-        Ok((slot == Slot::Dialog).then_some((request.method, request.uri)))
+        if slot == Slot::Keepalive {
+            if !(200..300).contains(&u16::from(response.status())) {
+                self.events
+                    .push_back(RtspClientEvent::KeepaliveRejected(KeepaliveRejection {
+                        method: (&request.method).into(),
+                        cseq,
+                        status: response.status(),
+                    }));
+            }
+            return Ok(None);
+        }
+        Ok(Some((request.method, request.uri)))
     }
 
     fn queue<T: WireTap>(

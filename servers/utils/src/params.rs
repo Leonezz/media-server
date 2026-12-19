@@ -30,6 +30,19 @@ pub enum ParamError {
     Invalid(&'static str),
 }
 
+impl yams_diagnostics::Diagnostic for ParamError {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
+        use yams_diagnostics::reason;
+        Some(match *self {
+            Self::Target => reason!("request.invalid_target"),
+            Self::Encoding => reason!("request.invalid_parameter_encoding"),
+            Self::Unexpected => reason!("request.unexpected_parameter"),
+            Self::Duplicate(field) => reason!("request.duplicate_parameter", field),
+            Self::Invalid(field) => reason!("request.invalid_parameter", field),
+        })
+    }
+}
+
 pub fn decode_segment(raw: &str) -> Result<String, ParamError> {
     if raw
         .as_bytes()
