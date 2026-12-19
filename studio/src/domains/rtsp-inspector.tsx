@@ -18,7 +18,9 @@ function RtspUdpDropPanel({ drops }: { drops: RtspUdpDropStats }) {
         <div className="text-amber-300/80 flex flex-wrap gap-x-3 gap-y-0.5">
           <span>最近: {last.reason} ({last.is_rtcp ? 'RTCP' : 'RTP'})</span>
           {last.sequence_number !== undefined && <span>seq={last.sequence_number}</span>}
-          {last.ssrc !== undefined && <span>ssrc=0x{last.ssrc.toString(16)}</span>}
+          {last.ssrc !== undefined && (
+            <span>ssrc=0x{(last.ssrc >>> 0).toString(16).padStart(8, '0')}</span>
+          )}
           {last.rtp_timestamp !== undefined && <span>ts={last.rtp_timestamp}</span>}
           <span>age={last.queue_age_ms}ms</span>
           <span>depth={last.queue_depth} (入队:{last.enqueued_depth})</span>

@@ -80,7 +80,7 @@ impl RtspTrackObs {
         rtsp_session_id: Option<&str>,
         media_label: &'static str,
         sample: RtspUdpDropSample,
-        emit_event: bool,
+        sampled_count: Option<u64>,
     ) {
         match sample.reason {
             RtspUdpDropReason::QueueExpired => self.udp_queue_expired.inc(),
@@ -89,7 +89,9 @@ impl RtspTrackObs {
             RtspUdpDropReason::Failed => self.udp_io_drops.inc(),
         }
         self.last_udp_drop.set(sample.clone());
-        if emit_event && let Some(events) = self.events.get_cloned() {
+        if let Some(count) = sampled_count
+            && let Some(events) = self.events.get_cloned()
+        {
             observability::obs_event!(
                 events,
                 Warn,
@@ -107,6 +109,7 @@ impl RtspTrackObs {
                 queue_age_ms = sample.queue_age_ms,
                 queue_depth = sample.queue_depth,
                 enqueued_depth = sample.enqueued_depth,
+                count = count,
             );
         }
     }

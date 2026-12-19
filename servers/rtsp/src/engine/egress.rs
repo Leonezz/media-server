@@ -214,7 +214,7 @@ impl RtspServerEngine {
                 rtsp_session_id,
                 media_label,
                 sample,
-                sampled.is_some(),
+                sampled,
             );
             if let Some(count) = sampled {
                 let session_id = effective_session_id.unwrap_or("-");

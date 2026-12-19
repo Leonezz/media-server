@@ -814,6 +814,7 @@ fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_deli
         .expect("RTCP drop event emitted");
     assert_eq!(rtcp_ev.fields["media_type"], "video");
     assert_eq!(rtcp_ev.fields["enqueued_depth"], 1);
+    assert_eq!(rtcp_ev.fields["count"], 1);
     assert!(rtcp_ev.fields["seq"].is_null(), "{rtcp_ev:?}");
     assert!(rtcp_ev.fields["ssrc"].is_null(), "{rtcp_ev:?}");
     assert!(rtcp_ev.fields["rtp_ts"].is_null(), "{rtcp_ev:?}");
