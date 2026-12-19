@@ -22,7 +22,7 @@ pub use bit_cursor::{
     OwnedRbspBitReader, RbspBitCursor, TracedBitSource, inspect_rbsp,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader};
-pub use text_cursor::{InspectTextReader, PlainTextReader, TextCursor};
+pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
     BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, DisplayHint, FieldDescriptor,
     FieldRole, FieldSpec, InspectLabel, InspectReport, NodeId, NodeStatus, ScopeSpec, ScopeTarget,
@@ -345,6 +345,86 @@ mod tests {
         assert_eq!(mounted_fb.span.start, BitPos::new(7, 0));
         assert_eq!(mounted_fb.span.end, BitPos::new(11, 0));
         assert_eq!(parent_rep.tree.ebsp_escapes, vec![6, 9]);
+    }
+
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire_transient(separator)]
+    #[wire_transient(extra)]
+    struct BytePair {
+        first: u8,
+        second: u8,
+    }
+
+    impl TextInspect for BytePair {
+        type Error = crate::TextFieldError;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+        fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+            let f = &Self::F;
+            let mut parts = DelimitedFields::new(c.remaining_str(), '·', f.separator);
+            let first = parts.required(c);
+            let first = c.map_decimal_byte(f.first, first, Ok)?;
+            let second = parts.required(c);
+            let second = c.map_decimal_byte(f.second, second, Ok)?;
+            parts.finish(c, f.extra)?;
+            Ok(Self { first, second })
+        }
+    }
+
+    #[test]
+    fn delimited_fields_retain_offsets_and_integer_causes_without_copying_input_into_errors() {
+        use yams_diagnostics::{Diagnostic, find_source};
+
+        let good = BytePair::inspect_text("02·02");
+        assert_eq!(
+            good.parsed.unwrap(),
+            BytePair {
+                first: 2,
+                second: 2
+            }
+        );
+        for (field, range) in [("first", 0..2), ("separator[0]", 2..4), ("second", 4..6)] {
+            let node = good.tree.find_by_path(field).unwrap();
+            assert_eq!(node.span.byte_range(), range.clone());
+            assert_eq!(
+                good.tree.node_at_bit(BitPos::new(range.start as u32, 0)),
+                BitHit::Node(node.id)
+            );
+        }
+        for (text, field, range, number) in [
+            ("02·PRIVATE", "second", 4..11, true),
+            ("02·", "second", 4..4, true),
+            ("02", "second", 2..2, true),
+            ("02·+2", "second", 4..6, false),
+            ("02·02·", "extra", 8..8, false),
+            ("02·02·02", "extra", 8..10, false),
+        ] {
+            let report = BytePair::inspect_text(text);
+            for err in [
+                BytePair::parse_text(text).unwrap_err(),
+                report.parsed.unwrap_err(),
+            ] {
+                assert_eq!(err.field, field);
+                assert_eq!(err.byte_offset, Some(range.start));
+                assert_eq!(err.bytes, range.end - range.start);
+                assert_eq!(
+                    find_source::<std::num::ParseIntError>(&err).is_some(),
+                    number
+                );
+                assert_eq!(
+                    err.diagnostic().unwrap().code(),
+                    if number {
+                        "wire.invalid_integer"
+                    } else {
+                        "wire.invalid_text"
+                    }
+                );
+                assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+            }
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        }
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
