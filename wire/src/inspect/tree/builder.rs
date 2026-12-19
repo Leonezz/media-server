@@ -346,11 +346,22 @@ impl SyntaxTreeBuilder {
         before_byte: u32,
         subtree: SyntaxTree,
     ) -> u32 {
+        let Some(parent) = self.current_parent() else {
+            return 0;
+        };
+        self.mount_at_node(parent, base_byte_offset, before_byte, subtree)
+    }
+
+    pub(in crate::inspect) fn mount_at_node(
+        &mut self,
+        parent: NodeId,
+        base_byte_offset: u32,
+        before_byte: u32,
+        subtree: SyntaxTree,
+    ) -> u32 {
         let mut usage = Usage::default();
         usage.include_tree(&subtree);
-        if let Some(parent) = self.current_parent()
-            && self.reserve(usage)
-        {
+        if parent != OMITTED && self.reserve(usage) {
             self.tree
                 .mount_subtree_counting_escapes_before(
                     parent,

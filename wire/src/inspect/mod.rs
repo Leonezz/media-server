@@ -370,6 +370,86 @@ mod tests {
         }
     }
 
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(name = "number")]
+    struct Number {
+        value: u8,
+    }
+
+    impl TextInspect for Number {
+        type Error = WireCodecError;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+        fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+            c.parse_uint_str(Self::F.value, c.remaining_str(), |_| {
+                WireCodecError::InvalidData("bad number")
+            })
+            .map(|value| Self { value })
+        }
+    }
+
+    #[test]
+    fn bounded_text_keeps_raw_bytes_and_nested_coordinates_on_errors() {
+        let f = &BytePair::F;
+        for (slice, end, status) in [
+            (&b"_42!"[..], 3, NodeStatus::Ok),
+            (b"_4x!", 3, NodeStatus::Invalid),
+            (b"_4\xff!", 3, NodeStatus::Invalid),
+            (b"_4", 1, NodeStatus::Truncated),
+        ] {
+            let raw = Bytes::copy_from_slice(slice);
+            let mut plain = ByteReader::from_bytes(raw.clone());
+            let mut trace = InspectByteReader::new_root(BytePair::SCHEMA.root, raw);
+            plain.u8(f.first).unwrap();
+            trace.u8(f.first).unwrap();
+            let value = plain.text::<Number>(f.second, 2);
+            let parsed = trace.text::<Number>(f.second, 2);
+            assert_eq!(plain.remaining(), slice.len() - end);
+            assert_eq!(trace.position(), end);
+            let report = trace.finish(parsed);
+            let field = report.tree.find_by_path("second").unwrap();
+            assert_eq!(field.status, status);
+            assert_eq!(field.span.byte_range(), 1..slice.len().min(3));
+            if slice.len() < 3 {
+                for result in [value, report.parsed] {
+                    assert!(matches!(
+                        result,
+                        Err(WireCodecError::UnexpectedEof {
+                            needed: 2,
+                            remaining: 1,
+                            ..
+                        })
+                    ));
+                }
+            } else if slice[2] == 0xff {
+                for result in [value, report.parsed] {
+                    assert!(
+                        matches!(result, Err(WireCodecError::InvalidUtf8(e)) if e.valid_up_to() == 1)
+                    );
+                }
+                assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+            } else {
+                let leaf = report.tree.find_by_path("second.number.value").unwrap();
+                assert_eq!(leaf.span.byte_range(), 1..3);
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::new(2, 0)),
+                    BitHit::Node(leaf.id)
+                );
+                for result in [value, report.parsed] {
+                    if status == NodeStatus::Ok {
+                        assert_eq!(result.unwrap(), Number { value: 42 });
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(WireCodecError::InvalidData("bad number"))
+                        ));
+                        assert_eq!(report.tree.diagnostics[0].span.byte_range(), 1..3);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn delimited_fields_retain_offsets_and_integer_causes_without_copying_input_into_errors() {
         use yams_diagnostics::{Diagnostic, find_source};
