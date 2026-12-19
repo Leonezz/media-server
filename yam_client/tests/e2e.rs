@@ -2105,19 +2105,27 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         ..Default::default()
     };
 
-    // 1. Empty-input MoQ push over both Raw QUIC and WebTransport: 0 frames published, >0 wire bytes.
+    // 1. Empty-input push over WHIP (via explicit spec) and MoQ (Raw QUIC + WebTransport): 0 frames published, >0 wire bytes.
     let dir = tempfile::tempdir().unwrap();
     let empty_flv = dir.path().join("empty.flv");
     std::fs::write(&empty_flv, b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00").unwrap();
-    for (target, protocol, expected_kind) in [
+    for (target, protocol, ice_restart_after, expected_kind) in [
+        (
+            format!("{}/webrtc/v1/whip/live/empty_whip", srv.http_base()),
+            Some(ProtocolChoice::Whip),
+            Some(Duration::from_secs(60)),
+            "whip-push",
+        ),
         (
             format!("moqt://127.0.0.1:{}/moq/live/empty_q", srv.moq_port),
+            None,
             None,
             "moq-quic-push",
         ),
         (
             format!("https://127.0.0.1:{}/moq/live/empty_wt", srv.moq_port),
             Some(ProtocolChoice::MoqWt),
+            None,
             "moq-wt-push",
         ),
     ] {
@@ -2139,7 +2147,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     rtsp_transport: RtspTransportMode::Tcp,
                     ice_policy: IcePolicyChoice::UdpAndTcp,
                     ice_servers: Vec::new(),
-                    ice_restart_after: None,
+                    ice_restart_after,
                     ice_restart_rebind: false,
                     moq_underlay: MoqUnderlayChoice::Auto,
                     moq_publish_mode: MoqPublishModeChoice::Publish,
@@ -2157,8 +2165,66 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         assert_eq!(rep.sinks[0].frames_consumed, 0);
         assert!(
             rep.sinks[0].bytes_sent > 0,
-            "expected measured QUIC handshake/close bytes for {expected_kind}"
+            "expected measured handshake/close wire bytes for {expected_kind}"
         );
+    }
+
+    // 1b. Bounded `--duration` push across WHIP, MoQ Raw QUIC, and MoQ WebTransport (graceful EOF drain).
+    for (target, protocol, expected_kind) in [
+        (
+            format!("{}/webrtc/v1/whip/live/dur_whip", srv.http_base()),
+            Some(ProtocolChoice::Whip),
+            "whip-push",
+        ),
+        (
+            format!("moqt://127.0.0.1:{}/moq/live/dur_moq_q", srv.moq_port),
+            None,
+            "moq-quic-push",
+        ),
+        (
+            format!("https://127.0.0.1:{}/moq/live/dur_moq_wt", srv.moq_port),
+            Some(ProtocolChoice::MoqWt),
+            "moq-wt-push",
+        ),
+    ] {
+        let rep = timeout(
+            Duration::from_secs(8),
+            commands::push::execute(
+                global.clone(),
+                PushArgs {
+                    target,
+                    protocol,
+                    source: PushSourceKind::Synthetic,
+                    input: None,
+                    loop_input: false,
+                    pace: PaceMode::Realtime,
+                    video_track: None,
+                    audio_track: None,
+                    duration: Some(Duration::from_millis(900)),
+                    synthetic: SyntheticArgs {
+                        gop: 6,
+                        ..Default::default()
+                    },
+                    rtsp_transport: RtspTransportMode::Tcp,
+                    ice_policy: IcePolicyChoice::UdpAndTcp,
+                    ice_servers: Vec::new(),
+                    ice_restart_after: None,
+                    ice_restart_rebind: false,
+                    moq_underlay: MoqUnderlayChoice::Auto,
+                    moq_publish_mode: MoqPublishModeChoice::Publish,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rep.source.kind, "synthetic");
+        assert_eq!(rep.source.bytes_received, None);
+        assert!(rep.frames_forwarded > 0);
+        assert_eq!(rep.sinks[0].kind, expected_kind);
+        assert!(rep.sinks[0].frames_consumed > 0);
+        assert!(rep.sinks[0].frames_consumed <= rep.frames_forwarded);
+        assert!(rep.sinks[0].bytes_sent > 0);
     }
 
     // 2. WebRTC (WHIP + WHEP) and MoQ (Raw QUIC + WebTransport): bounded pull + user-cancelled push & pull.

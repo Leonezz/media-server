@@ -36,8 +36,8 @@ impl<S: FrameSink> Media for DeliveryDriver<S> {
     async fn finish(&mut self) -> ClientUtilsResult<()> {
         self.drain(false).await
     }
-    fn settle_delivery(&mut self) {
-        self.flush_ready();
+    fn settle_delivery(&mut self) -> ClientUtilsResult<()> {
+        self.flush_ready()
     }
     fn frames_delivered(&self) -> u64 {
         self.delivered()

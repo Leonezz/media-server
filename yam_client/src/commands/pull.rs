@@ -118,37 +118,46 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
         assertion_failures: assertion_res.as_ref().err().map(Vec::as_slice),
     };
     let output = super::emit_report("pull", writes_to_stdout, format, &result, |out| {
-        let rx_bytes = super::format_optional_bytes(report.source.bytes_received);
-        if let Some(s) = stats {
-            writeln!(
-                out,
-                "pull complete: source={} rx_bytes={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
-                report.source.kind,
-                rx_bytes,
-                s.ttff_ms,
-                s.video_codec,
-                s.video_frames,
-                s.video_keyframes,
-                s.audio_codec,
-                s.audio_frames,
-                s.layers_seen,
-                s.bytes_total,
-                report.elapsed_ms,
-            )?;
-        }
-        if let Some(capture_sink) = report.sinks.get(1) {
-            writeln!(
-                out,
-                "{} capture: target={} frames={} bytes={}",
-                capture_sink.kind,
-                capture_sink.target.as_deref().unwrap_or("-"),
-                capture_sink.frames_consumed,
-                capture_sink.bytes_sent,
-            )?;
-        }
-        Ok(())
+        write_pull_summary(out, &report)
     });
     super::finish_report(assertion_res.map_err(ClientError::AssertionFailed), output)
+}
+
+fn write_pull_summary(
+    out: &mut dyn std::io::Write,
+    report: &PipelineReport,
+) -> std::io::Result<()> {
+    let stats = report.sinks[0].stats.as_ref();
+    let rx_bytes = super::format_optional_bytes(report.source.bytes_received);
+    if let Some(s) = stats {
+        writeln!(
+            out,
+            "pull complete: source={} rx_frames={} rx_bytes={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
+            report.source.kind,
+            report.source.frames_emitted,
+            rx_bytes,
+            s.ttff_ms,
+            s.video_codec,
+            s.video_frames,
+            s.video_keyframes,
+            s.audio_codec,
+            s.audio_frames,
+            s.layers_seen,
+            s.bytes_total,
+            report.elapsed_ms,
+        )?;
+    }
+    if let Some(capture_sink) = report.sinks.get(1) {
+        writeln!(
+            out,
+            "{} capture: target={} frames={} bytes={}",
+            capture_sink.kind,
+            capture_sink.target.as_deref().unwrap_or("-"),
+            capture_sink.frames_consumed,
+            capture_sink.bytes_sent,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -245,5 +254,44 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"previous");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pull_text_summary_reports_rx_frames_and_rx_bytes() {
+        use crate::pipeline::{SinkReport, SourceReport, sinks::stats::StatsSnapshot};
+
+        let report = PipelineReport {
+            source: SourceReport {
+                kind: "whep".into(),
+                frames_emitted: 12,
+                bytes_received: Some(4096),
+                ..Default::default()
+            },
+            sinks: vec![SinkReport {
+                kind: "stats".into(),
+                frames_consumed: 10,
+                bytes_sent: 2048,
+                stats: Some(StatsSnapshot {
+                    ttff_ms: Some(45),
+                    video_codec: Some("H264".into()),
+                    video_frames: 5,
+                    video_keyframes: 1,
+                    audio_codec: Some("OPUS".into()),
+                    audio_frames: 5,
+                    bytes_total: 2048,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            frames_forwarded: 10,
+            elapsed_ms: 300,
+        };
+        let mut buf = Vec::new();
+        write_pull_summary(&mut buf, &report).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains("source=whep rx_frames=12 rx_bytes=4096"),
+            "{text}"
+        );
     }
 }

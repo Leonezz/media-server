@@ -3,7 +3,7 @@ mod drain;
 mod peer;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -15,7 +15,7 @@ use moq_adapter::egress::{
     MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
 };
 use moq_formats::{
-    primitives::{FullTrackName, Location, RequestId, TrackAlias},
+    primitives::{FullTrackName, GroupId, Location, ObjectId, RequestId, TrackAlias},
     transport::{data_streams::ObjectStatus, params::GroupOrder},
 };
 use moq_proto::connection_driver::StreamProgress;
@@ -79,6 +79,8 @@ pub(super) struct Publisher {
     // The transport owns each stream after submission, independently of the
     // SUBSCRIBE lifetime. TrackAlias is canonical for a track in this session.
     submitted: HashMap<MoqStandardTrackKind, (TrackAlias, Location)>,
+    published_video: BTreeSet<Location>,
+    published_audio: BTreeSet<Location>,
     frames_published: u64,
     subscribers: Vec<PeerTrackSubscription>,
     drain: Option<Drain>,
@@ -96,10 +98,56 @@ impl Publisher {
             next_alias: 1,
             namespace: Namespace::Idle,
             submitted: HashMap::new(),
+            published_video: BTreeSet::new(),
+            published_audio: BTreeSet::new(),
             frames_published: 0,
             subscribers: Vec::new(),
             drain: None,
             failure: None,
+        }
+    }
+
+    pub(super) fn record_published_media(
+        &mut self,
+        track: MoqStandardTrackKind,
+        location: Location,
+    ) {
+        let set = match track {
+            MoqStandardTrackKind::Video => &mut self.published_video,
+            MoqStandardTrackKind::Audio => &mut self.published_audio,
+            MoqStandardTrackKind::Catalog => return,
+        };
+        let mut floor_group = self
+            .packager
+            .largest_location(track)
+            .map_or(location.group.0, |largest| {
+                largest.group.0.saturating_sub(4)
+            });
+        for ev in &self.queued {
+            if let MoqEgressEvent::Object(obj) = ev
+                && obj.track == track
+            {
+                floor_group = floor_group.min(obj.group_id.0);
+                break;
+            }
+        }
+        if let Some(PublishTrackState::PendingAccept { queue, .. }) = self.tracks.get(&track) {
+            for ev in queue {
+                if let MoqEgressEvent::Object(obj) = ev {
+                    floor_group = floor_group.min(obj.group_id.0);
+                    break;
+                }
+            }
+        }
+        if floor_group > 0 {
+            let split = Location {
+                group: GroupId(floor_group),
+                object: ObjectId(0),
+            };
+            *set = set.split_off(&split);
+        }
+        if set.insert(location) {
+            self.frames_published = self.frames_published.saturating_add(1);
         }
     }
 
@@ -779,20 +827,17 @@ impl<T: WireTap> MoqClientEngine<T> {
             group: obj.group_id,
             object: obj.object_id,
         };
-        let is_new_media = matches!(
-            obj.track,
-            MoqStandardTrackKind::Video | MoqStandardTrackKind::Audio
-        ) && self
-            .publisher
-            .submitted
-            .get(&obj.track)
-            .is_none_or(|&(_, prev)| location > prev);
         self.publisher
             .submitted
-            .insert(obj.track, (alias, location));
-        if is_new_media {
-            self.publisher.frames_published = self.publisher.frames_published.saturating_add(1);
-        }
+            .entry(obj.track)
+            .and_modify(|(prev_alias, prev_loc)| {
+                *prev_alias = alias;
+                if location > *prev_loc {
+                    *prev_loc = location;
+                }
+            })
+            .or_insert((alias, location));
+        self.publisher.record_published_media(obj.track, location);
         if T::ENABLED {
             if obj.track == MoqStandardTrackKind::Catalog {
                 self.tap.on_event(

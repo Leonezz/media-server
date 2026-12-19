@@ -69,7 +69,9 @@ pub(super) trait Media: Send {
     fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         std::future::ready(Ok(()))
     }
-    fn settle_delivery(&mut self) {}
+    fn settle_delivery(&mut self) -> ClientUtilsResult<()> {
+        Ok(())
+    }
     fn frames_delivered(&self) -> u64 {
         0
     }
@@ -293,7 +295,6 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         let input = self.drive_transport(client, resource).await;
         self.finish(client, input).await?;
-        self.media.settle_delivery();
         Ok(WebRtcSessionReport {
             frames_delivered: self.media.frames_delivered(),
             frames_published: self.engine.frames_published(),
@@ -312,7 +313,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     ) -> WebRtcClientResult<()> {
         let playback = self.media.spec().is_none();
         let upstream = match input {
-            Ok(DriveEnd::Complete) => return Ok(()),
+            Ok(DriveEnd::Complete) => {
+                return settle_delivery("whep.settle", Ok(()), self.media.settle_delivery());
+            }
             Ok(DriveEnd::EngineClosed(Some("dtls_close_notify"))) if playback => Ok(()),
             Ok(DriveEnd::EngineClosed(reason)) => Err(match reason {
                 Some("dtls_close_notify") => WebRtcClientError::Protocol(
@@ -334,7 +337,8 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             .config
             .session
             .until_cancelled(drain_until_stop(&mut self.controls, self.media.finish()))
-            .await;
+            .await
+            .and_then(|()| self.media.settle_delivery());
         settle_delivery("whep.drain", upstream, drained)
     }
 

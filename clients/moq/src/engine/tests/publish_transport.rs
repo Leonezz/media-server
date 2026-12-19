@@ -884,7 +884,21 @@ async fn frames_published_counts_only_submitted_media_objects() {
     link.exchange();
     assert_eq!(link.client.frames_published(), 2);
 
-    // PublishNamespace: unsubscribed frames stay at 0; overlapping SUBSCRIBE bootstrap does not double-count.
+    // PublishNamespace: unsubscribed frames stay at 0; multi-frame GOP overlapping SUBSCRIBEs and
+    // peer FETCH neither regress `submitted_tail` nor double-count or miss objects.
+    use moq_formats::transport::{messages::FetchRequest, params::MessageParameter};
+
+    let delta_video = |ts_ms: u64| MediaFrame::Video {
+        frame_info: codec_common::video::VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::CodedFrames,
+            codec_common::MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+        ),
+        payload: codec_common::video::VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(&[0x11, 0x00, 0x00, 0xaa, 0xbb]),
+        },
+    };
+
     let mut announce = QuicLink::before_setup(MoqPublishMode::PublishNamespace).await;
     announce.complete_setup(RequestId(256));
     let ns_bi = announce.peer.streams().accept(Dir::Bi).unwrap();
@@ -904,26 +918,91 @@ async fn frames_published_counts_only_submitted_media_objects() {
     );
     announce.exchange();
     announce.push_config();
+    // Push a 3-frame GOP: (group 0, object 0), (0, 1), (0, 2).
     announce
         .client
         .push_frame(announce.now, &keyframe(0, 512))
         .unwrap();
+    announce
+        .client
+        .push_frame(announce.now, &delta_video(33))
+        .unwrap();
+    announce
+        .client
+        .push_frame(announce.now, &delta_video(66))
+        .unwrap();
     announce.exchange();
     assert_eq!(announce.client.frames_published(), 0);
 
-    for req_id in [RequestId::SERVER_INITIAL, RequestId(3)] {
+    // 1) Peer standalone FETCH for (0, 0)..=(0, 0) publishes object (0, 0) once via fulfill_fetch.
+    let fetch_bi = announce.peer.streams().open(Dir::Bi).unwrap();
+    announce.write(
+        fetch_bi,
+        RequestStreamMessage::Fetch(FetchRequest {
+            request_id: RequestId::SERVER_INITIAL,
+            subscriber_priority: SubscriberPriority(32),
+            group_order: GroupOrder::Ascending,
+            mode: FetchMode::Standalone {
+                track: FullTrackName::new(announce.client.namespace.clone(), "video"),
+                start: Location::ZERO,
+                end: Location::ZERO,
+            },
+            parameters: Vec::new(),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    announce.exchange();
+    assert_eq!(announce.client.frames_published(), 1);
+
+    // 2) First SUBSCRIBE starts at (0, 1) via AbsoluteStart -> sends (0, 1) and (0, 2) -> total 3.
+    let sub1_bi = announce.peer.streams().open(Dir::Bi).unwrap();
+    announce.write(
+        sub1_bi,
+        RequestStreamMessage::Subscribe(SubscribeRequest {
+            request_id: RequestId(3),
+            track: FullTrackName::new(announce.client.namespace.clone(), "video"),
+            parameters: vec![MessageParameter::SubscriptionFilter(
+                SubscriptionFilter::AbsoluteStart {
+                    start: Location {
+                        group: GroupId(0),
+                        object: ObjectId(1),
+                    },
+                },
+            )],
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    announce.exchange();
+    assert_eq!(announce.client.frames_published(), 3);
+
+    // 3) Second and third overlapping SUBSCRIBEs (including a bounded range ending at (0, 0) and
+    //    full LatestObject replay of (0, 0)..=(0, 2)) must neither double-count nor regress tail.
+    for (req_id, params) in [
+        (
+            RequestId(5),
+            vec![MessageParameter::SubscriptionFilter(
+                SubscriptionFilter::AbsoluteRange {
+                    start: Location::ZERO,
+                    end_group: GroupId(0),
+                },
+            )],
+        ),
+        (RequestId(7), Vec::new()),
+    ] {
         let sub_bi = announce.peer.streams().open(Dir::Bi).unwrap();
         announce.write(
             sub_bi,
             RequestStreamMessage::Subscribe(SubscribeRequest {
                 request_id: req_id,
                 track: FullTrackName::new(announce.client.namespace.clone(), "video"),
-                parameters: Vec::new(),
+                parameters: params,
             })
             .encode_to_bytes()
             .unwrap(),
         );
         announce.exchange();
-        assert_eq!(announce.client.frames_published(), 1);
+        assert_eq!(announce.client.frames_published(), 3);
     }
 }

@@ -18,6 +18,7 @@ pub(super) struct PendingFrame {
     is_keyframe: bool,
     rid: Option<String>,
     sent_any: bool,
+    all_sent: bool,
     units: SmallVec<[TapUnitId; 4]>,
 }
 
@@ -103,6 +104,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             is_keyframe,
             rid,
             sent_any: false,
+            all_sent: true,
             units: SmallVec::new(),
         });
         self.advance_media(now)
@@ -156,6 +158,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             match result {
                 Ok((sent, maybe_id)) => {
                     frame.sent_any |= sent;
+                    frame.all_sent &= sent;
                     if let Some(id) = maybe_id {
                         frame.units.push(id);
                     }
@@ -172,6 +175,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             }
         } else {
             if frame.sent_any
+                && frame.all_sent
                 && let ClientMedia::Publish(tx) = &mut self.media
             {
                 tx.frames_published = tx.frames_published.saturating_add(1);

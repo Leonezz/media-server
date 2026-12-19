@@ -100,9 +100,14 @@ pub(super) async fn stop_during_delivery() {
 
     assert!(!blocked.resume.is_closed());
     player.control().send(ClientControl::Stop).await.unwrap();
-    timeout(Duration::from_secs(2), player.join())
+    let play_report = timeout(Duration::from_secs(2), player.join())
         .await
         .expect("Stop waited for the blocked sink to become writable");
+    assert_eq!(
+        play_report.frames_delivered, blocked.seq,
+        "blocked un-flushed frame must not be counted as delivered"
+    );
+    assert!(play_report.bytes_received > 0 && play_report.bytes_sent > 0);
     assert!(
         blocked.resume.is_closed(),
         "pending send future outlived the session"
@@ -118,6 +123,57 @@ pub(super) async fn stop_during_delivery() {
         deliveries.try_recv(),
         Err(mpsc::error::TryRecvError::Disconnected)
     ));
-    publisher.stop().await;
+    let pub_report = publisher.stop().await;
+    assert!(pub_report.frames_published > 0 && pub_report.bytes_sent > 0);
+
+    // Empty media input over WHIP + idle WHEP pull: 0 media frames, >0 handshake wire bytes.
+    use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
+    use webrtc_client::client::WhipPublishSpec;
+
+    let (empty_tx, empty_rx) = mpsc::channel(1);
+    let whip_url = env.whip_url("live", "empty_webrtc");
+    let whip_task = tokio::spawn(async move {
+        WebRtcClient::default()
+            .push_with_spec(
+                &whip_url,
+                WhipPublishSpec {
+                    video_codec: Some(RtpVideoCodec::Vp8),
+                    audio_codec: Some(RtpAudioCodec::Opus),
+                    ..Default::default()
+                },
+                empty_rx,
+                None,
+            )
+            .await
+    });
+    env.wait_for_publication("live", "empty_webrtc").await;
+
+    let (whep_tx, _whep_rx) = mpsc::channel(4);
+    let (whep_ctrl_tx, whep_ctrl_rx) = mpsc::channel(1);
+    let whep_url = env.whep_url("live", "empty_webrtc");
+    let whep_task = tokio::spawn(async move {
+        WebRtcClient::default()
+            .pull(&whep_url, whep_tx, Some(whep_ctrl_rx))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    whep_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+    let idle_whep = timeout(Duration::from_secs(4), whep_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(idle_whep.frames_delivered, 0);
+    assert!(idle_whep.bytes_received > 0 && idle_whep.bytes_sent > 0);
+
+    drop(empty_tx);
+    let empty_whip = timeout(Duration::from_secs(4), whip_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_whip.frames_published, 0);
+    assert!(empty_whip.bytes_sent > 0 && empty_whip.bytes_received > 0);
+
     env.tasks.shutdown().await;
 }

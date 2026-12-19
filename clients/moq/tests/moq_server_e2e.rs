@@ -1305,6 +1305,89 @@ async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_und
             "expected QUIC handshake rx bytes for {url}"
         );
     }
+
+    // Catalog-only publication (0 media samples) + subscriber pull until upstream EOF on both underlays.
+    for (idx, (push_url, pull_url)) in [
+        (
+            env.raw_quic_url("live", "cfg_only_quic"),
+            env.raw_quic_url("live", "cfg_only_quic"),
+        ),
+        (
+            env.webtransport_url("live", "cfg_only_wt"),
+            env.webtransport_url("live", "cfg_only_wt"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (tx, rx) = mpsc::channel(4);
+        let pub_cfg = config.clone();
+        let pub_task =
+            tokio::spawn(async move { MoqClient::new(pub_cfg).push(&push_url, rx, None).await });
+        let (vcfg, _) = build_video_generator(VideoCodecCommon::AVC);
+        tx.send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+        let stream = if idx == 0 {
+            "cfg_only_quic"
+        } else {
+            "cfg_only_wt"
+        };
+        env.wait_stream_ready("live", stream).await;
+
+        let (frame_tx, mut frame_rx) = mpsc::channel(8);
+        let sub_cfg = config.clone();
+        let pull_task = tokio::spawn(async move {
+            MoqClient::new(sub_cfg)
+                .pull(&pull_url, frame_tx, None)
+                .await
+        });
+        let mut delivered_count = 0u64;
+        let mut got_vcfg = false;
+        while !got_vcfg {
+            let frame = timeout(Duration::from_secs(4), frame_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            delivered_count += 1;
+            match frame {
+                MediaFrame::VideoConfig { .. } => got_vcfg = true,
+                MediaFrame::Metadata { .. } => {}
+                other => panic!("unexpected media frame on catalog-only stream: {other:?}"),
+            }
+        }
+        drop(tx);
+        while let Some(frame) = timeout(Duration::from_secs(4), frame_rx.recv())
+            .await
+            .unwrap()
+        {
+            delivered_count += 1;
+            assert!(
+                matches!(
+                    frame,
+                    MediaFrame::VideoConfig { .. } | MediaFrame::Metadata { .. }
+                ),
+                "unexpected media frame on catalog-only stream: {frame:?}"
+            );
+        }
+
+        let (pub_res, pull_res) = timeout(Duration::from_secs(4), async {
+            tokio::join!(pub_task, pull_task)
+        })
+        .await
+        .unwrap();
+        let pub_rep = pub_res.unwrap().unwrap();
+        let pull_rep = pull_res.unwrap().unwrap();
+        assert_eq!(pub_rep.frames_published, 0);
+        assert!(pub_rep.bytes_sent > 0 && pub_rep.bytes_received > 0);
+        assert_eq!(pull_rep.frames_delivered, delivered_count);
+        assert!(pull_rep.bytes_received > 0 && pull_rep.bytes_sent > 0);
+    }
+
     env.tasks.shutdown().await;
 }
 
