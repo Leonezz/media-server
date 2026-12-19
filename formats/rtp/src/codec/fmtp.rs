@@ -206,7 +206,9 @@ pub(super) fn decimal<N: FromStr<Err = ParseIntError>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{av1::RtpAv1Fmtp, opus::RtpOpusFmtp, vp8::RtpVp8Fmtp, vp9::RtpVp9Fmtp};
+    use crate::codec::{
+        av1::RtpAv1Fmtp, hevc::RtpHevcFmtp, opus::RtpOpusFmtp, vp8::RtpVp8Fmtp, vp9::RtpVp9Fmtp,
+    };
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, TextInspect};
     use yams_diagnostics::{DiagnosticReport, find_source};
 
@@ -254,6 +256,9 @@ mod tests {
 
     #[test]
     fn numeric_failures_keep_their_codec_variant_and_actual_byte_position() {
+        invalid_number::<RtpHevcFmtp>("profile-id", "profile-id", |e| {
+            matches!(e, RtpError::HevcFmtpError(_))
+        });
         invalid_number::<RtpAv1Fmtp>("PROFILE", "profile", |e| {
             matches!(e, RtpError::Av1FmtpError(_))
         });

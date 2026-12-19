@@ -163,8 +163,10 @@ pub enum RtpError {
     HevcPacketizationFailed,
     #[error("unsupported HEVC RTP payload type {kind}")]
     UnsupportedHevcPayload { kind: u8 },
-    #[error("invalid hevc sdp fmtp parameters: {0}")]
-    HevcFmtpError(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("invalid HEVC SDP parameters")]
+    HevcFmtpError,
     #[cfg(feature = "codecs")]
     #[context]
     #[error("AV1 RTP sequence failed")]
@@ -306,7 +308,8 @@ impl Diagnostic for RtpError {
             #[cfg(feature = "codecs")]
             Self::HevcPacketizationFailed(ref e) => e.diagnostic_or("rtp.hevc_packetize"),
             Self::UnsupportedHevcPayload { kind } => reason!("rtp.hevc_unsupported_payload", kind),
-            Self::HevcFmtpError(_) => reason!("rtp.fmtp", codec = "hevc"),
+            #[cfg(feature = "codecs")]
+            Self::HevcFmtpError(ref e) => e.diagnostic_or("rtp.hevc_fmtp"),
             #[cfg(feature = "codecs")]
             Self::Av1SequenceFailed(ref e) => e.diagnostic_or("rtp.av1_sequence"),
             #[cfg(feature = "codecs")]

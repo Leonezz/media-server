@@ -1056,6 +1056,129 @@ mod tests {
     }
 
     #[test]
+    fn hevc_sdp_rejects_corrupt_entries_even_after_a_valid_set_or_without_an_sps() {
+        use codec_hevc::errors::HevcCodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let (_, _, _, cfg) = sample_hevc_config();
+        let mut params = RtpHevcFmtp::from(&cfg);
+        params.sprop_pps.push(Bytes::from_static(&[0x44, 1]));
+        let error = params
+            .to_string()
+            .parse::<RtpHevcFmtp>()
+            .unwrap()
+            .to_video_config()
+            .unwrap_err();
+        assert!(matches!(error, RtpError::HevcFmtpError(_)));
+        assert!(find_source::<HevcCodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error).to_string();
+        for expected in [
+            "rtp.hevc_config",
+            "codec.hevc_parameter",
+            "kind=pps",
+            "index=1",
+            "bytes=2",
+        ] {
+            assert!(report.contains(expected), "{report}");
+        }
+
+        let absent = RtpHevcFmtp::default();
+        assert!(absent.to_video_config().unwrap().is_none());
+        let mut partial = RtpHevcFmtp::from(&cfg);
+        partial.sprop_sps.clear();
+        assert!(partial.to_video_config().unwrap().is_none());
+        partial.sprop_vps[0] = partial.sprop_pps[0].clone();
+        let error = partial.to_video_config().unwrap_err();
+        assert!(matches!(
+            find_source::<HevcCodecError>(&error),
+            Some(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::VpsNut,
+                actual: HevcNaluType::PpsNut
+            })
+        ));
+        let error = "sprop-pps=RAE="
+            .parse::<RtpHevcFmtp>()
+            .unwrap()
+            .to_video_config()
+            .unwrap_err();
+        assert!(find_source::<HevcCodecError>(&error).is_some());
+    }
+
+    #[test]
+    fn hevc_sdp_resolves_the_pps_chain_without_reordering_raw_parameters() {
+        use codec_hevc::params::{HevcSpsId, HevcVpsId};
+
+        let (mut vps, mut sps, mut pps, cfg) = sample_hevc_config();
+        let mut params = RtpHevcFmtp::from(&cfg);
+        sps.sps_id = HevcSpsId::try_new(1).unwrap();
+        vps.vps_id = HevcVpsId::try_new(1).unwrap();
+        sps.vps_id = vps.vps_id;
+        pps.sps_id = sps.sps_id;
+        params.sprop_pps[0] = HevcNalUnit::from(pps).encode_to_bytes().unwrap();
+        assert!(params.to_video_config().is_err());
+        params
+            .sprop_sps
+            .push(HevcNalUnit::from(sps).encode_to_bytes().unwrap());
+        assert!(params.to_video_config().is_err());
+        params
+            .sprop_vps
+            .push(HevcNalUnit::from(vps).encode_to_bytes().unwrap());
+        let config = params.to_video_config().unwrap().unwrap();
+        assert_eq!(
+            (config.vps, config.sps, config.pps),
+            (Some(vps), Some(sps), Some(pps))
+        );
+        config.validate_parameter_sets().unwrap();
+        assert_eq!(RtpHevcFmtp::from(&config), params);
+    }
+
+    #[test]
+    fn hevc_parameter_lists_keep_base64_coordinates_and_the_decoded_prefix() {
+        use wire_codec::{BitHit, BitPos, NodeStatus, TextInspect};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let (_, _, _, cfg) = sample_hevc_config();
+        let mut params = RtpHevcFmtp::from(&cfg);
+        params.sprop_vps.clear();
+        params.sprop_sps.clear();
+        let prefix = format!("扩展=PRIVATE_VALUE;{params}, ");
+        let raw = format!("{prefix}PRIVATE_VALUE");
+        let inspected = RtpHevcFmtp::inspect_text(&raw);
+        let first = inspected.tree.find_by_path("sprop-pps[0]").unwrap();
+        let attached: Vec<_> = inspected.tree.attachments_for(first.id).collect();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].bytes, params.sprop_pps[0]);
+        let last = inspected.tree.find_by_path("sprop-pps[1]").unwrap();
+        assert_eq!(last.status, NodeStatus::Invalid);
+        assert_eq!(last.span.byte_range(), prefix.len()..raw.len());
+        assert_eq!(
+            inspected.tree.node_at_bit(BitPos::from_byte(prefix.len())),
+            BitHit::Node(last.id)
+        );
+        for error in [
+            inspected.parsed.unwrap_err(),
+            raw.parse::<RtpHevcFmtp>().unwrap_err(),
+        ] {
+            assert!(find_source::<base64::DecodeError>(&error).is_some());
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "rtp.invalid_base64");
+            let rendered = format!("{error} {error:?} {report}");
+            assert!(
+                rendered.contains("index=1")
+                    && rendered.contains(&format!("byte_offset={}", prefix.len())),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("PRIVATE_"));
+        }
+        let empty = RtpHevcFmtp::inspect_text(&prefix);
+        assert!(empty.parsed.is_err());
+        assert_eq!(
+            empty.tree.find_by_path("sprop-pps[1]").unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+
+    #[test]
     fn test_rtsp_describe_sdp_hevc_fmtp_to_base64_sps_end_to_end_inspect() {
         use std::borrow::Cow;
 
