@@ -102,7 +102,7 @@ impl SessionBuilder {
             draft
                 .container_configs
                 .mp4
-                .report_box_only(&mut self.issues);
+                .report_index_warnings(&mut self.issues);
         }
         self.doctor
             .push_packets(draft.packets.range(self.packets_seen..), &mut self.issues);

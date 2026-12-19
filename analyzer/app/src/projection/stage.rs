@@ -415,14 +415,16 @@ fn audio_format(rate: u32, channels: Option<u16>) -> String {
 }
 
 fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> StageDataKind {
-    if let Some(&cfg) = session.track_configs(track_id).first() {
-        return project_frame_stage(session, cfg);
-    }
     let Some(track) = session.track(track_id) else {
         return StageDataKind::Empty {
             hint: t!("stage_missing_track"),
         };
     };
+    if track.container_info.is_none()
+        && let Some(&cfg) = session.track_configs(track_id).first()
+    {
+        return project_frame_stage(session, cfg);
+    }
     let mut rows = vec![
         SummaryRow {
             key: t!("stage_track").into_owned(),
@@ -437,6 +439,74 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
             value: format!("{} Hz", track.timescale),
         },
     ];
+    if let Some(source_id) = track.source_track_id {
+        rows.push(SummaryRow {
+            key: t!("stage_track_source_id").into_owned(),
+            value: source_id.to_string(),
+        });
+    }
+    if let Some(info) = &track.container_info {
+        rows.push(SummaryRow {
+            key: t!("stage_track_handler").into_owned(),
+            value: info.handler_fourcc.clone(),
+        });
+        if let Some(entry) = &info.sample_entry_fourcc {
+            rows.push(SummaryRow {
+                key: t!("stage_track_sample_entry").into_owned(),
+                value: entry.clone(),
+            });
+        }
+        if let Some(oti) = info.esds_object_type_indication {
+            rows.push(SummaryRow {
+                key: t!("stage_track_oti").into_owned(),
+                value: format!("0x{oti:02X}"),
+            });
+        }
+        if let Some(lang) = &info.language {
+            rows.push(SummaryRow {
+                key: t!("stage_track_language").into_owned(),
+                value: lang.clone(),
+            });
+        }
+        if let Some(count) = info.declared_sample_count {
+            rows.push(SummaryRow {
+                key: t!("stage_track_samples").into_owned(),
+                value: count.to_string(),
+            });
+        }
+        let mut capability = if info.capabilities.indexed {
+            t!("overview_track_indexed").into_owned()
+        } else if info.capabilities.syntax_inspectable {
+            t!("overview_track_syntax_only").into_owned()
+        } else {
+            t!("overview_track_not_indexed").into_owned()
+        };
+        if let Some(reason) = &info.capabilities.reason {
+            capability.push_str(" · ");
+            capability.push_str(&super::overview::format_track_capability_reason(reason));
+        }
+        rows.push(SummaryRow {
+            key: t!("stage_track_capability").into_owned(),
+            value: capability,
+        });
+        for (label, supported) in [
+            (t!("stage_track_demux"), info.capabilities.demux_supported),
+            (
+                t!("stage_track_preview"),
+                info.capabilities.playback_supported,
+            ),
+        ] {
+            rows.push(SummaryRow {
+                key: label.into_owned(),
+                value: if supported {
+                    t!("stage_track_supported")
+                } else {
+                    t!("overview_unavailable")
+                }
+                .into_owned(),
+            });
+        }
+    }
     if let (Some(w), Some(h)) = (track.width, track.height) {
         rows.push(SummaryRow {
             key: t!("stage_resolution").into_owned(),

@@ -118,7 +118,7 @@ impl HybridVideoDecoder {
         }
 
         if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
-            || !matches!(frame.codec, CodecKind::H264 | CodecKind::Hevc)
+            || !frame.codec.supports_video_preview()
         {
             return DecodeState::Undecodable {
                 missing_prereq: VideoIssue::unsupported(frame).at(frame_id, "select"),

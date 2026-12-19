@@ -149,6 +149,7 @@ impl FilterBar {
             TrackKind::Audio => ("A", IconName::AudioLines),
             TrackKind::Script => ("M", IconName::Layers),
             TrackKind::Signaling => ("S", IconName::Layers),
+            TrackKind::Unknown => ("?", IconName::Layers),
         };
         let detail = match (track.width, track.height, track.sample_rate) {
             (Some(w), Some(h), _) => format!(" {w}×{h}"),

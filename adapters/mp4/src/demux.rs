@@ -178,6 +178,81 @@ impl<R: Read + Seek> Mp4File<R> {
         &self.boxes
     }
 
+    /// Enumerate every declared `moov/trak` across all `moov` boxes in file order without
+    /// running playback track selection or consuming this scanned file handle.
+    pub fn inventory_tracks(
+        &mut self,
+    ) -> Mp4AdapterResult<Vec<crate::inventory::Mp4MoovTrackInventory>> {
+        let mut inventories = Vec::new();
+        for (moov_idx, loc) in self.boxes.iter().enumerate() {
+            if loc.box_type != FourCC::MOOV {
+                continue;
+            }
+            let payload = loc.read_payload(&mut self.reader)?;
+            let moov = MovieBox::decode_exact(payload.clone())?;
+            let spans = crate::inventory::scan_moov_track_spans(&payload, loc.payload_start)?;
+            let next_moov = self.next_initialization(moov_idx);
+            let has_fragments = self.boxes[moov_idx + 1..next_moov]
+                .iter()
+                .any(|b| b.box_type == FourCC::MOOF);
+            let is_fragmented = moov.has_mvex() || has_fragments;
+            let tracks = crate::inventory::inventory_moov_tracks_with(
+                &moov,
+                is_fragmented,
+                has_fragments,
+                &spans,
+            );
+            inventories.push(crate::inventory::Mp4MoovTrackInventory {
+                init_box: moov_idx,
+                is_fragmented,
+                tracks,
+            });
+        }
+        Ok(inventories)
+    }
+
+    /// Open one initialization independently, stopping before the next moov.
+    /// Sample offsets remain absolute. Add the returned box index to the
+    /// demuxer's local indices to address the original recording's box list.
+    pub fn demux_initialization(
+        &mut self,
+        init_box: usize,
+        config: Mp4DemuxConfig,
+    ) -> Mp4AdapterResult<(usize, Mp4Demuxer<&mut R>)> {
+        if self
+            .boxes
+            .get(init_box)
+            .is_none_or(|b| b.box_type != FourCC::MOOV)
+        {
+            return Err(Mp4AdapterError::MissingMoov);
+        }
+        // A flat MP4 may place its mdat before the first moov. Later
+        // initializations must never read samples belonging to an earlier one.
+        let first = if self.boxes[..init_box]
+            .iter()
+            .rev()
+            .any(|b| b.box_type == FourCC::MOOV)
+        {
+            init_box
+        } else {
+            0
+        };
+        let end = self.next_initialization(init_box);
+        let period = Mp4File {
+            reader: &mut self.reader,
+            boxes: self.boxes[first..end].to_vec(),
+            file_len: self.boxes.get(end).map_or(self.file_len, |b| b.start),
+        };
+        Ok((first, period.demux(config)?))
+    }
+
+    fn next_initialization(&self, init_box: usize) -> usize {
+        self.boxes[init_box + 1..]
+            .iter()
+            .position(|b| b.box_type == FourCC::MOOV)
+            .map_or(self.boxes.len(), |rel| init_box + 1 + rel)
+    }
+
     pub fn demux(self, config: Mp4DemuxConfig) -> Mp4AdapterResult<Mp4Demuxer<R>> {
         Mp4Demuxer::from_file(self, config)
     }

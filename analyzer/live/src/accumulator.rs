@@ -480,7 +480,9 @@ impl LiveSessionAccumulator {
         let slot = match slot_kind {
             TrackKind::Video => &mut self.video_track_idx,
             TrackKind::Audio => &mut self.audio_track_idx,
-            TrackKind::Script | TrackKind::Signaling => &mut self.sig_track_idx,
+            TrackKind::Script | TrackKind::Signaling | TrackKind::Unknown => {
+                &mut self.sig_track_idx
+            }
         };
         if let Some(idx) = *slot
             && (slot_kind != TrackKind::Audio || self.draft.tracks[idx].codec == codec)
@@ -510,6 +512,9 @@ impl LiveSessionAccumulator {
             height: None,
             sample_rate: None,
             channels: None,
+            source_track_id: None,
+            init_packet: None,
+            container_info: None,
         });
         id
     }

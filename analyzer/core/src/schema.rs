@@ -268,9 +268,9 @@ impl FieldRegistry {
                         key: "track.kind",
                         category: FieldCategory::Track,
                         value_type: FieldValueType::Enum,
-                        description: "Owning track media kind (video, audio, script, signaling)",
+                        description: "Owning track media kind (video, audio, script, signaling, unknown)",
                         example: "track.kind == \"video\"",
-                        enum_values: &["video", "audio", "script", "signaling"],
+                        enum_values: &["video", "audio", "script", "signaling", "unknown"],
                     },
                     eval: |frame, session| {
                         let k = session
@@ -280,6 +280,7 @@ impl FieldRegistry {
                                 TrackKind::Audio => "audio",
                                 TrackKind::Script => "script",
                                 TrackKind::Signaling => "signaling",
+                                TrackKind::Unknown => "unknown",
                             })
                             .unwrap_or("unknown");
                         Some(FieldValue::Str(k.to_owned()))
