@@ -147,10 +147,16 @@ pub enum RtpError {
     Vp9PacketizationFailed,
     #[error("invalid vp9 sdp fmtp parameters: {0}")]
     Vp9FmtpError(String),
-    #[error("hevc rtp sequence error: {0}")]
-    HevcSequenceFailed(String),
-    #[error("hevc packetization failed: {0}")]
-    HevcPacketizationFailed(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("HEVC RTP sequence failed")]
+    HevcSequenceFailed,
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("HEVC RTP packetization failed")]
+    HevcPacketizationFailed,
+    #[error("unsupported HEVC RTP payload type {kind}")]
+    UnsupportedHevcPayload { kind: u8 },
     #[error("invalid hevc sdp fmtp parameters: {0}")]
     HevcFmtpError(String),
     #[cfg(feature = "codecs")]
@@ -284,8 +290,11 @@ impl Diagnostic for RtpError {
             #[cfg(feature = "codecs")]
             Self::Vp9PacketizationFailed(ref e) => e.diagnostic_or("rtp.vp9_packetize"),
             Self::Vp9FmtpError(_) => reason!("rtp.fmtp", codec = "vp9"),
-            Self::HevcSequenceFailed(_) => reason!("rtp.sequence", codec = "hevc"),
-            Self::HevcPacketizationFailed(_) => reason!("rtp.packetize", codec = "hevc"),
+            #[cfg(feature = "codecs")]
+            Self::HevcSequenceFailed(ref e) => e.diagnostic_or("rtp.hevc_sequence"),
+            #[cfg(feature = "codecs")]
+            Self::HevcPacketizationFailed(ref e) => e.diagnostic_or("rtp.hevc_packetize"),
+            Self::UnsupportedHevcPayload { kind } => reason!("rtp.hevc_unsupported_payload", kind),
             Self::HevcFmtpError(_) => reason!("rtp.fmtp", codec = "hevc"),
             #[cfg(feature = "codecs")]
             Self::Av1SequenceFailed(ref e) => e.diagnostic_or("rtp.av1_sequence"),
