@@ -26,7 +26,7 @@ fn mp4_rejects_cross_codec_updates_and_roundtrips_description_changes() {
     let hevc_rec = HevcDecoderConfigurationRecord::decode_exact(hvcc_bytes()).unwrap();
     let hevc_cfg = MediaFrame::VideoConfig {
         timestamp_nano: 33_333_333,
-        config: Box::new(VideoConfig::from(hevc_rec)),
+        config: Box::new(VideoConfig::try_from(hevc_rec).unwrap()),
         layer_id: None,
     };
     let aac_stereo_cfg = aac_config();

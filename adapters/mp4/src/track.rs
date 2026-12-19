@@ -82,8 +82,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             ..
         } => {
             let rec = HevcDecoderConfigurationRecord::decode_exact(hvcc.clone())?;
-            let config = VideoConfig::from(rec);
-            config.validate_parameter_sets()?;
+            let config = VideoConfig::try_from(rec)?;
             let nalu_len_size = config.nalu_length_size();
             let dims = config
                 .dimensions()

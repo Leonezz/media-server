@@ -89,7 +89,7 @@ fn hvcc(width: u8) -> HevcDecoderConfigurationRecord {
 fn config(codec: VideoCodecCommon, width: u8) -> MediaFrame {
     let config = match codec {
         VideoCodecCommon::AVC => VideoConfig::from(avcc(width)),
-        VideoCodecCommon::HEVC => VideoConfig::from(hvcc(width)),
+        VideoCodecCommon::HEVC => VideoConfig::try_from(hvcc(width)).unwrap(),
         _ => unreachable!(),
     };
     MediaFrame::VideoConfig {

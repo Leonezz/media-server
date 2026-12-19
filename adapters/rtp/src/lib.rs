@@ -398,7 +398,7 @@ pub fn extract_inband_video_config(
                 vec![pps_bytes],
                 &sps,
             );
-            (sig, VideoConfig::from(hvcc))
+            (sig, VideoConfig::try_from(hvcc)?)
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Av1(av1)) => {
             let Some(seq) = av1.sequence_header.as_ref() else {
@@ -429,7 +429,9 @@ pub fn extract_inband_video_config(
         }
         RtpBufferItem::Audio(_) => return Ok(None),
     };
-    config.validate_parameter_sets()?;
+    if let VideoConfig::H264(avc) = &config {
+        avc.validate_parameter_sets()?;
+    }
     Ok(Some((
         sig,
         MediaFrame::VideoConfig {

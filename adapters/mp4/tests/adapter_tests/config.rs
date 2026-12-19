@@ -133,7 +133,7 @@ fn nalu_4byte_normalization_and_parameter_set_validation_across_all_muxers() {
     // HEVC 1-byte hvcC normalized to 4-byte hvcC
     let mut hvcc = HevcDecoderConfigurationRecord::decode_exact(hvcc_bytes()).unwrap();
     hvcc.length_size = HevcNaluLengthSize::OneByte;
-    let hevc_cfg = VideoConfig::from(hvcc);
+    let hevc_cfg = VideoConfig::try_from(hvcc).unwrap();
     let (hevc_entry, _, _, hevc_nalu_len) = encode_video_sample_entry(&hevc_cfg).unwrap();
     assert_eq!(hevc_nalu_len, Some(4));
     if let SampleEntry::Hevc { hvcc: raw_hvcc, .. } = hevc_entry {
@@ -632,9 +632,12 @@ fn pending_samples_only_drain_under_their_own_configuration() {
     let frames = build_h264_and_opus_test_frames();
     let hevc = MediaFrame::VideoConfig {
         timestamp_nano: 0,
-        config: Box::new(VideoConfig::from(
-            HevcDecoderConfigurationRecord::decode_exact(hvcc_bytes()).unwrap(),
-        )),
+        config: Box::new(
+            VideoConfig::try_from(
+                HevcDecoderConfigurationRecord::decode_exact(hvcc_bytes()).unwrap(),
+            )
+            .unwrap(),
+        ),
         layer_id: None,
     };
     let mut file = Cursor::new(Vec::new());

@@ -117,18 +117,7 @@ impl FlvDemuxState {
                         .with_reason(err.diagnostic())
                     },
                 )?;
-                config.validate_parameter_sets().ctx(
-                    FlvAdapterError::DecodeVideoConfig,
-                    |err| {
-                        frame!(
-                            "flv.validate_video_config",
-                            track_id,
-                            dts_ms,
-                            codec = codec_id.get_codec_name()
-                        )
-                        .with_reason(err.diagnostic())
-                    },
-                )?;
+
                 Ok(Some(MediaFrame::VideoConfig {
                     timestamp_nano,
                     config: Box::new(config),
@@ -193,11 +182,13 @@ fn decode_config(codec_id: VideoCodecCommon, body: Bytes) -> FlvAdapterResult<Vi
     let video_config = match codec_id {
         VideoCodecCommon::AVC => {
             let config = AvcDecoderConfigurationRecord::decode_exact(body)?;
-            VideoConfig::from(config)
+            let config = VideoConfig::from(config);
+            config.validate_parameter_sets()?;
+            config
         }
         VideoCodecCommon::HEVC => {
             let config = HevcDecoderConfigurationRecord::decode_exact(body)?;
-            VideoConfig::from(config)
+            VideoConfig::try_from(config)?
         }
         VideoCodecCommon::AV1 => {
             let config = Av1CodecConfigurationRecord::decode_exact(body)?;

@@ -126,11 +126,10 @@ pub fn build_video_msf_track(
             })?;
             hvcc.length_size = codec_hevc::hvcc::HevcNaluLengthSize::FourBytes;
             let raw_hvcc = hvcc.encode_to_bytes()?;
-            let sps_dims = hevc
-                .sps
-                .as_ref()
-                .map(|s| (s.cropped_width(), s.cropped_height()))
-                .or_else(|| VideoConfig::from(hvcc.clone()).dimensions());
+            let sps_dims = match &hevc.sps {
+                Some(s) => Some((s.cropped_width(), s.cropped_height())),
+                None => VideoConfig::try_from(hvcc.clone())?.dimensions(),
+            };
             let track = MsfTrack {
                 namespace: None,
                 name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
@@ -315,7 +314,7 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
                 return Ok(None);
             };
             let hvcc = HevcDecoderConfigurationRecord::decode_exact(&raw[..])?;
-            validated_config(VideoConfig::from(hvcc)).map(Some)
+            Ok(Some(VideoConfig::try_from(hvcc)?))
         }
         Some(WebCodecsCodec::Av01(params)) => {
             let mut av1_cfg = match track.decoded_init_data()? {
@@ -371,7 +370,7 @@ pub fn decode_inline_loc_video_config(
     match codec {
         WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => {
             let hvcc = HevcDecoderConfigurationRecord::decode_exact(raw)?;
-            validated_config(VideoConfig::from(hvcc))
+            Ok(VideoConfig::try_from(hvcc)?)
         }
         WebCodecsCodec::Av01(_) => {
             let av1c = Av1CodecConfigurationRecord::decode_exact(raw)?;
@@ -561,7 +560,7 @@ pub(crate) fn parse_hevc_payload(
                 vec![pps_raw],
                 &sps,
             );
-            Some((sig, VideoConfig::from(hvcc)))
+            Some((sig, VideoConfig::try_from(hvcc)?))
         } else {
             None
         }

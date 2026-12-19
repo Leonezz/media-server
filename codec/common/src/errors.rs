@@ -11,6 +11,23 @@ pub enum CodecCommonError {
     Wire(#[from] WireCodecError),
     #[error("invalid video parameter sets: {0}")]
     InvalidParameterSets(&'static str),
+    #[context]
+    #[error("invalid HEVC decoder configuration")]
+    ReadHevcConfiguration,
+    #[error("conflicting HEVC parameter {kind} id {id} at array {array} entry {index}")]
+    ConflictingHevcParameter {
+        kind: &'static str,
+        id: u8,
+        array: usize,
+        index: usize,
+    },
+    #[error("HEVC {kind} id {id} refers to missing {target} id {target_id}")]
+    MissingHevcReference {
+        kind: &'static str,
+        id: u8,
+        target: &'static str,
+        target_id: u8,
+    },
     #[error("invalid codec id: {0}")]
     InvalidCodecId(u8),
     #[error("invalid nalu size length minus one: {0}")]
@@ -49,6 +66,31 @@ impl Diagnostic for CodecCommonError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::InvalidParameterSets(_) => reason!("codec.invalid_parameter_sets"),
+            Self::ReadHevcConfiguration(e) => e.diagnostic_or("codec.read_hvcc"),
+            Self::ConflictingHevcParameter {
+                kind,
+                id,
+                array,
+                index,
+            } => reason!(
+                "codec.hevc_conflict",
+                kind = *kind,
+                id = *id,
+                array = *array,
+                index = *index
+            ),
+            Self::MissingHevcReference {
+                kind,
+                id,
+                target,
+                target_id,
+            } => reason!(
+                "codec.hevc_reference",
+                kind = *kind,
+                id = *id,
+                target = *target,
+                target_id = *target_id
+            ),
             Self::InvalidCodecId(id) => reason!("codec.invalid_id", id = *id),
             Self::InvalidNaluSizeLengthMinueOne(n) => {
                 reason!("codec.invalid_nalu_width", length_minus_one = *n)

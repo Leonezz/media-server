@@ -17,6 +17,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{H264VideoConfig, HevcVideoConfig, VideoConfig, VideoFrameUnit};
 use crate::errors::{
+    CodecCommonError,
     CodecCommonError::{EncodeH264ParameterSet, HevcCodec, InvalidParameterSets},
     CodecCommonResult,
 };
@@ -172,6 +173,42 @@ impl H264VideoConfig {
     }
 }
 
+impl TryFrom<HevcDecoderConfigurationRecord> for VideoConfig {
+    type Error = CodecCommonError;
+
+    fn try_from(record: HevcDecoderConfigurationRecord) -> CodecCommonResult<Self> {
+        // Raw hvcC inspection can continue past a broken inner NAL. Installing
+        // that record as decoder state requires every supplied entry to pass.
+        let mut parsed = read_hvcc(&record, None)?;
+        parsed.hvcc = Some(record);
+        Ok(Self::from(parsed))
+    }
+}
+
+fn read_hvcc(
+    record: &HevcDecoderConfigurationRecord,
+    expected: Option<&HevcVideoConfig>,
+) -> CodecCommonResult<HevcVideoConfig> {
+    record.validate_layout().ctx(HevcCodec, |e| {
+        frame!("codec.check_hvcc", arrays = record.arrays.len()).with_reason(e.diagnostic())
+    })?;
+    read_hevc_parameters(
+        record
+            .arrays
+            .iter()
+            .map(|a| (a.nal_unit_type, a.nalus.as_slice())),
+        expected,
+    )
+    .ctx(CodecCommonError::ReadHevcConfiguration, |e| {
+        frame!(
+            "codec.read_hvcc",
+            arrays = record.arrays.len(),
+            length_size = record.length_size.byte_len()
+        )
+        .with_reason(e.diagnostic())
+    })
+}
+
 impl HevcVideoConfig {
     pub fn validate_parameter_sets(&self) -> CodecCommonResult<()> {
         if let Some(s) = &self.sps
@@ -185,13 +222,7 @@ impl HevcVideoConfig {
         let Some(record) = &self.hvcc else {
             return Ok(());
         };
-        read_hevc_parameters(
-            record
-                .arrays
-                .iter()
-                .map(|a| (a.nal_unit_type, a.nalus.as_slice())),
-            Some(self),
-        )?;
+        read_hvcc(record, Some(self))?;
         Ok(())
     }
 
@@ -229,6 +260,14 @@ fn read_hevc_parameters<'a>(
     arrays: impl IntoIterator<Item = (HevcNaluType, &'a [Bytes])>,
     expected: Option<&HevcVideoConfig>,
 ) -> CodecCommonResult<HevcVideoConfig> {
+    fn kind_name(kind: HevcNaluType) -> &'static str {
+        match kind {
+            HevcNaluType::VpsNut => "vps",
+            HevcNaluType::SpsNut => "sps",
+            HevcNaluType::PpsNut => "pps",
+            _ => "other",
+        }
+    }
     let mut vps = HashMap::new();
     let mut sps = HashMap::new();
     let mut pps = HashMap::new();
@@ -267,12 +306,7 @@ fn read_hevc_parameters<'a>(
                 }))
             };
             let Some(id) = decode().ctx(HevcCodec, |error| {
-                let kind = match kind {
-                    HevcNaluType::VpsNut => "vps",
-                    HevcNaluType::SpsNut => "sps",
-                    HevcNaluType::PpsNut => "pps",
-                    _ => "other",
-                };
+                let kind = kind_name(kind);
                 frame!(
                     "codec.hevc_parameter",
                     kind,
@@ -289,9 +323,12 @@ fn read_hevc_parameters<'a>(
             if let Some(old) = seen.insert((kind, id), raw)
                 && old != raw
             {
-                return Err(InvalidParameterSets(
-                    "conflicting HEVC parameter sets with the same ID",
-                ));
+                return Err(CodecCommonError::ConflictingHevcParameter {
+                    kind: kind_name(kind),
+                    id,
+                    array,
+                    index,
+                });
             }
         }
     }
@@ -313,10 +350,32 @@ fn read_hevc_parameters<'a>(
             "parsed HEVC parameters disagree with hvcC",
         ));
     }
-    if (!vps.is_empty() && sps.values().any(|s| !vps.contains_key(&s.vps_id)))
-        || (!sps.is_empty() && pps.values().any(|p| !sps.contains_key(&p.sps_id)))
+    // Pick a stable failing ID even if more than one reference is bad.
+    if !vps.is_empty()
+        && let Some(s) = sps
+            .values()
+            .filter(|s| !vps.contains_key(&s.vps_id))
+            .min_by_key(|s| s.sps_id.get())
     {
-        return Err(InvalidParameterSets("unknown HEVC parameter set reference"));
+        return Err(CodecCommonError::MissingHevcReference {
+            kind: "sps",
+            id: s.sps_id.get(),
+            target: "vps",
+            target_id: s.vps_id.get(),
+        });
+    }
+    if !sps.is_empty()
+        && let Some(p) = pps
+            .values()
+            .filter(|p| !sps.contains_key(&p.sps_id))
+            .min_by_key(|p| p.pps_id.get())
+    {
+        return Err(CodecCommonError::MissingHevcReference {
+            kind: "pps",
+            id: p.pps_id.get(),
+            target: "sps",
+            target_id: p.sps_id.get(),
+        });
     }
     if let Some(p) = first.pps {
         first.sps = sps.get(&p.sps_id).copied();
@@ -409,7 +468,9 @@ impl InbandParameterSets {
                         .hvcc
                         .as_ref()
                         .ok_or(InvalidParameterSets("missing hvcC"))?;
-                    sets.decoder_record(record)?.map(VideoConfig::from)
+                    sets.decoder_record(record)?
+                        .map(VideoConfig::try_from)
+                        .transpose()?
                 } else {
                     None
                 };
@@ -420,7 +481,7 @@ impl InbandParameterSets {
             }
             _ => return Err(InvalidParameterSets("parameter set codec mismatch")),
         };
-        if let Some(config) = &next {
+        if let Some(VideoConfig::H264(config)) = &next {
             config.validate_parameter_sets()?;
         }
         Ok(next)
