@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, ExportCapability, ExportRange, FilterExpr, FilterMode, FrameId,
-    FrameKind, QuickFilter, TrackId,
+    AnalysisSession, AnalyzerError, EntityAnchor, ExportCapability, ExportRange, FilterExpr,
+    FilterMode, FrameId, FrameKind, QuickFilter, TrackId,
 };
 
 use super::SessionState;
@@ -43,7 +43,7 @@ pub struct FilterState {
     pub quick_filter: QuickFilter,
     pub filter_preset: FilterPreset,
     pub filter_input: String,
-    pub filter_error: Option<String>,
+    pub filter_error: Option<Arc<AnalyzerError>>,
     pub compiled_expr: Option<FilterExpr>,
     pub visible_frame_ids: Vec<(FrameId, bool)>,
     pub filter_matches: Vec<FrameId>,
@@ -540,7 +540,7 @@ impl SessionState {
                 }
             }
             Err(err) => {
-                self.filter.filter_error = Some(err.to_string());
+                self.filter.filter_error = Some(Arc::new(err));
                 self.filter.filter_match_cursor = None;
             }
         }
@@ -853,7 +853,14 @@ mod tests {
 
         tab.filter.filter_input = "frame.type == \"".into();
         tab.apply_filter_input();
-        assert!(tab.filter.filter_error.is_some());
+        assert!(matches!(
+            tab.filter.filter_error.as_deref(),
+            Some(AnalyzerError::FilterSyntax {
+                offset: 14,
+                source: analyzer_core::filter::FilterError::UnterminatedString,
+                ..
+            })
+        ));
         assert_eq!(tab.filter.filter_match_cursor, None);
         assert!(tab.step_filter_match(true).is_empty());
         assert_eq!(tab.selection.selected_frame, Some(last));
