@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { MediaFailure } from '@/core/media/media-error';
 import { Button } from '@/components/ui/primitives';
 import { LocalWhipPublisherPanel } from '@/components/shared/LocalWhipPublisherPanel';
 import {
@@ -90,7 +91,7 @@ export function WhipPublishTab({
         return handle;
       });
     } catch (err) {
-      setWhipError(err instanceof Error ? err.message : String(err));
+      setWhipError(MediaFailure.text(err, 'publish'));
     } finally {
       setWhipBusy(false);
     }

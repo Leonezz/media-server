@@ -1,3 +1,4 @@
+import { MediaFailure } from './media-error.ts';
 import {
   mediaUrl,
   validHttpBase,
@@ -35,7 +36,7 @@ async function selectLayer(
   send: (init: RequestInit) => Promise<Response>,
   layer: string | null,
 ): Promise<WhepLayerSelectionInfo> {
-  if (layer !== null && !validLayer(layer)) throw new Error('视频层 RID 无效');
+  if (layer !== null && !validLayer(layer)) throw new MediaFailure('invalidLayer');
   const res = await send(layer === null
     ? { method: 'DELETE' }
     : {
@@ -43,7 +44,7 @@ async function selectLayer(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ layer }),
       });
-  return res.json().catch(() => { throw new Error('切层响应无效'); });
+  return res.json().catch((cause) => { throw new MediaFailure('layerResponse', { cause }); });
 }
 
 // The inspector controls an existing YAMS session by its trusted server and ID.
@@ -53,7 +54,7 @@ export function selectWhepSessionLayer(
   sessionId: string,
   layer: string | null,
 ): Promise<WhepLayerSelectionInfo> {
-  if (!validHttpBase(httpBaseUrl) || !validSegment(sessionId)) throw new Error('会话地址无效');
+  if (!validHttpBase(httpBaseUrl) || !validSegment(sessionId)) throw new MediaFailure('sessionAddress');
   const base = httpBaseUrl.replace(/\/+$/, '');
   const url = new URL(`${base}/webrtc/v1/resource/${encodeURIComponent(sessionId)}/layer`);
   return selectLayer((init) => signalingRequest(url, init), layer);
@@ -68,7 +69,7 @@ export async function startWhepPlay(opts: StreamTarget & PlaybackOptions & {
   const endpoint = mediaUrl('whep', opts, opts);
   const normPref = normalizeWebRtcVideoCodec(preferredVideoCodec);
   if (tracks !== 'audio' && normPref === 'H265' && !getSupportedWebRtcVideoCodecs('recv').includes('H265')) {
-    throw new Error('当前浏览器 WebRTC 不支持 H.265/HEVC 解码，请使用 MoQ 或 HTTP-FLV 播放');
+    throw new MediaFailure('hevcUnsupported');
   }
 
   const pc = new RTCPeerConnection();

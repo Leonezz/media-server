@@ -6,6 +6,7 @@ import { RtpInboundTrackPanel, RtpOutboundTrackPanel } from '@/components/shared
 import { LocalWhipPublisherPanel } from '@/components/shared/LocalWhipPublisherPanel';
 import { useBrowserPublishStore } from '@/components/drawer/browser-publish-store';
 import { resolveEndpoints } from '@/core/api-client';
+import { MediaFailure } from '@/core/media/media-error';
 import { selectWhepSessionLayer } from '@/core/media-clients';
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
@@ -36,7 +37,7 @@ export function WebRtcSessionInspector({
     try {
       await selectWhepSessionLayer(endpoints.httpBaseUrl, report.meta.key, layer);
     } catch (err) {
-      setLayerErr(err instanceof Error ? err.message : String(err));
+      setLayerErr(MediaFailure.text(err, 'layerSwitch'));
     } finally {
       setLayerBusy(false);
     }

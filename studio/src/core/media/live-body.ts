@@ -1,3 +1,5 @@
+import { MediaFailure } from './media-error.ts';
+
 /** One fetch and one consumer per long-lived HTTP session. The reader is
  * advanced only after the previous chunk was accepted by the decoder. */
 export async function readLiveBody(
@@ -11,7 +13,7 @@ export async function readLiveBody(
   });
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => {});
-    throw new Error(`媒体请求失败 (HTTP ${response.status})`);
+    throw MediaFailure.http('liveRequest', response.status);
   }
   const reader = response.body.getReader();
   try {

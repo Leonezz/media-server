@@ -1,3 +1,4 @@
+import { MediaFailure } from './media-error.ts';
 import { createSyntheticTestSource } from '../test-source.ts';
 
 export interface PublishInput {
@@ -22,13 +23,13 @@ export async function openPublishSource(input: PublishInput) {
   } else if (sourceKind === 'screen') {
     stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: fps }, audio: true });
   } else {
-    if (!localFile) throw new Error('请先选择本地 MP4 / WebM 视频文件');
+    if (!localFile) throw new MediaFailure('chooseSource');
     const video = document.createElement('video') as HTMLVideoElement & {
       captureStream?: (fps?: number) => MediaStream;
       mozCaptureStream?: (fps?: number) => MediaStream;
     };
     const capture = video.captureStream ?? video.mozCaptureStream;
-    if (!capture) throw new Error('当前浏览器不支持媒体文件采集');
+    if (!capture) throw new MediaFailure('captureUnsupported');
     video.src = URL.createObjectURL(localFile);
     release = () => { video.pause(); URL.revokeObjectURL(video.src); };
     video.loop = true;
