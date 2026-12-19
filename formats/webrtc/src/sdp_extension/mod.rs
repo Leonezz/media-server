@@ -147,7 +147,7 @@ mod tests {
             }
         }
         check::<Ssrc>(
-            "　PRIVATE_ID cname:PRIVATE_CNAME",
+            "\u{3000}PRIVATE_ID cname:PRIVATE_CNAME",
             "id",
             "PRIVATE_ID",
             "ssrc.id",
@@ -155,7 +155,7 @@ mod tests {
             IntErrorKind::InvalidDigit,
         );
         check::<SsrcGroup>(
-            "前缀PRIVATE_ID 7 PRIVATE_ID",
+            "\u{2603}\u{2606}PRIVATE_ID 7 PRIVATE_ID",
             "ssrc",
             "PRIVATE_ID",
             "ssrc-group.ssrc",
