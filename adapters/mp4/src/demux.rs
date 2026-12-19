@@ -24,6 +24,7 @@ use crate::{
 mod tracks;
 use tracks::IndexedTracks;
 pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace};
+pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};
 
 const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
 

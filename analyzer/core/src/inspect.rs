@@ -8,7 +8,8 @@ use codec_aac::adts::AdtsFrame;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
-    obu::{Av1Obu, Av1ObuStream},
+    frame::{Av1FrameContext, Av1FrameHeaderPrefix},
+    obu::{Av1Obu, Av1ObuStream, Av1ObuType},
     seq::Av1SequenceHeader,
 };
 use codec_h264::{
@@ -20,8 +21,11 @@ use codec_hevc::{
     nalu::HevcNalUnit,
 };
 use codec_opus::{head::OpusHead, packet::OpusPacket};
-use codec_vp8::frame::Vp8Frame;
-use codec_vp9::superframe::Vp9Superframe;
+use codec_vp8::{
+    frame::Vp8Frame,
+    vpcc::{VpCodec, VpCodecConfigurationRecord},
+};
+use codec_vp9::superframe::{Vp9Superframe, Vp9SuperframeIndex};
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
@@ -37,7 +41,7 @@ use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
 use turn_formats::channel_data::ChannelData as TurnChannelData;
 use wire_codec::{
-    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireInspect,
+    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireDecode, WireInspect,
     WireInspectWith, WireSchema,
 };
 
@@ -107,7 +111,7 @@ fn inspect_target_bytes(
         ) => session.video_parameters(frame, layer_range.start),
         _ => &VideoParameters::Missing,
     };
-    let (raw_bytes, tree, error_message) = match target {
+    let (raw_bytes, mut tree, mut error_message) = match target {
         InspectTarget::FlvHeader => {
             from_report(&slice, framing::FileHeader::inspect_bytes(slice.clone()))
         }
@@ -129,6 +133,16 @@ fn inspect_target_bytes(
             &slice,
             codec_opus::dops::OpusSpecificBox::inspect_bytes(slice.clone()),
         ),
+        InspectTarget::VpCodecConfig
+            if let Some(codec) = frame
+                .and_then(|id| session.frame(id))
+                .and_then(|f| vp_codec(&f.codec)) =>
+        {
+            from_report(
+                &slice,
+                VpCodecConfigurationRecord::inspect_vpcc_flexible(slice.clone(), codec),
+            )
+        }
         InspectTarget::VpCodecConfig if slice.len() == 8 => from_report(
             &slice,
             codec_vp8::vpcc::VpCodecConfigurationRecord::inspect_bytes(slice.clone()),
@@ -170,13 +184,16 @@ fn inspect_target_bytes(
         ),
         InspectTarget::Av1Config => from_report(
             &slice,
-            Av1CodecConfigurationRecord::inspect_bytes(slice.clone()),
+            Av1CodecConfigurationRecord::inspect_checked(slice.clone()),
         ),
         InspectTarget::Av1Obu => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
         InspectTarget::Av1SequenceHeader => {
             from_report(&slice, Av1SequenceHeader::inspect_bytes(slice.clone()))
         }
         InspectTarget::Vp8Frame => from_report(&slice, Vp8Frame::inspect_bytes(slice.clone())),
+        InspectTarget::Vp9SuperframeIndex => {
+            from_report(&slice, Vp9SuperframeIndex::inspect_bytes(slice.clone()))
+        }
         InspectTarget::Vp9FrameHeader => {
             from_report(&slice, Vp9Superframe::inspect_sample(slice.clone()))
         }
@@ -218,6 +235,20 @@ fn inspect_target_bytes(
         },
     };
 
+    if matches!(
+        target,
+        InspectTarget::Mp4Sample
+            | InspectTarget::IvfFrame
+            | InspectTarget::FlvTag
+            | InspectTarget::Av1Obu
+    ) && let Some(frame) = frame
+        .and_then(|id| session.frame(id))
+        .filter(|f| f.codec == CodecKind::Av1)
+        && let ByteBacking::StreamSlice { layer_range, .. } = &backing
+    {
+        let failure = mount_frame_headers(session, frame, layer_range.start, &raw_bytes, &mut tree);
+        error_message = error_message.or(failure);
+    }
     let mut payload_kind = PayloadKind::for_target(target);
     if let InspectTarget::Http(kind) = target {
         payload_kind = kind.payload_kind(&raw_bytes);
@@ -240,6 +271,71 @@ fn inspect_target_bytes(
     };
     view.append_transport_packets(session, 0);
     Ok(view)
+}
+
+/// Only the sequence active at the selected unit can establish its
+/// conditional header fields. A later sequence must not change this view.
+fn mount_frame_headers(
+    session: &AnalysisSession,
+    frame: &crate::MediaFrame,
+    base: usize,
+    raw: &Bytes,
+    tree: &mut SyntaxTree,
+) -> Option<String> {
+    let payloads: std::collections::HashMap<_, _> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "payload")
+        .map(|n| (n.span.byte_range(), n.id))
+        .collect();
+    let mut error = None;
+    for &id in &frame.sub_units {
+        let Some(unit) = session.sub_unit(id) else {
+            continue;
+        };
+        if !matches!(unit.kind, crate::SubUnitKind::Av1Obu { obu_type: 3 | 6 })
+            || unit.byte_range.start < base
+            || unit.byte_range.end - base > raw.len()
+        {
+            continue;
+        }
+        let Some(seq) = session
+            .presentation()
+            .action_for_unit(id)
+            .and_then(|a| a.configuration)
+            .and_then(|c| session.index.producers.sequence(c))
+        else {
+            continue;
+        };
+        let end = unit.byte_range.end - base;
+        let Ok(obu) = Av1Obu::decode_exact(raw.slice(unit.byte_range.start - base..end)) else {
+            // The outer OBU inspector owns a framing failure.
+            continue;
+        };
+        if !matches!(
+            obu.header.obu_type,
+            Av1ObuType::Frame | Av1ObuType::FrameHeader
+        ) {
+            continue;
+        }
+        let start = end - obu.payload.len();
+        let Some(&parent) = payloads.get(&(start..end)) else {
+            continue;
+        };
+        let (report, _) = Av1FrameHeaderPrefix::inspect_prefix_with(
+            obu.payload,
+            Av1FrameContext {
+                sequence: seq,
+                obu_type: obu.header.obu_type,
+                extension: obu.header.extension,
+            },
+        );
+        if let Err(e) = report.parsed {
+            error.get_or_insert_with(|| e.to_string());
+        }
+        tree.mount_subtree(parent, start as u32, report.tree);
+    }
+    error
 }
 
 fn inspect_flv_tag_tree(
@@ -309,6 +405,14 @@ fn inspect_video_sample(
     })
 }
 
+fn vp_codec(codec: &CodecKind) -> Option<VpCodec> {
+    match codec {
+        CodecKind::Vp8 => Some(VpCodec::Vp8),
+        CodecKind::Vp9 => Some(VpCodec::Vp9),
+        _ => None,
+    }
+}
+
 fn inspect_flv_payload(
     body: FLVTagBody,
     config: FlvConfig,
@@ -327,7 +431,10 @@ fn inspect_flv_payload(
             match codec {
                 CodecKind::H264 => trace(AvcDecoderConfigurationRecord::inspect_bytes(body)),
                 CodecKind::Hevc => trace(HevcDecoderConfigurationRecord::inspect_bytes(body)),
-                CodecKind::Av1 => trace(Av1CodecConfigurationRecord::inspect_bytes(body)),
+                CodecKind::Av1 => trace(Av1CodecConfigurationRecord::inspect_checked(body)),
+                CodecKind::Vp8 | CodecKind::Vp9 => trace(
+                    VpCodecConfigurationRecord::inspect_vpcc_flexible(body, vp_codec(&codec)?),
+                ),
                 _ => return None,
             }
         }

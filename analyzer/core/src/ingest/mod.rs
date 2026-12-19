@@ -24,13 +24,16 @@ pub mod flv;
 pub mod ivf;
 pub mod mp4;
 pub mod pcap;
+pub(crate) mod presentation;
 pub mod signaling;
+pub mod vp;
 
 /// Opaque container state shared by an ingest draft and its published snapshots.
 /// Each format owns its accessors and the meaning of configuration offsets.
 #[derive(Debug, Clone, Default)]
 pub struct ContainerConfigs {
     pub(crate) flv: flv::FlvConfigs,
+    pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
 }
 
@@ -174,14 +177,18 @@ impl crate::AnalysisSession {
     /// configuration records have their own lengths, independent of this width.
     pub fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
         let frame = self.frame(id)?;
-        if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
-            return None;
-        }
         match self.format {
-            InputFormat::Flv => self
-                .flv_config_at(frame.byte_range.start)
-                .nalu_length_size(&frame.codec),
-            InputFormat::Mp4 => self.mp4_nalu_length_size(id),
+            InputFormat::Flv
+                if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) =>
+            {
+                self.flv_config_at(frame.byte_range.start)
+                    .nalu_length_size(&frame.codec)
+            }
+            // A failed payload still uses the width of its validated
+            // description. Configuration records have no sample clock.
+            InputFormat::Mp4 if self.mp4_record(id)?.clock().is_some() => {
+                self.mp4_nalu_length_size(id)
+            }
             _ => None,
         }
     }

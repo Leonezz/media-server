@@ -2,8 +2,9 @@
 //! recording visits bounded partial blocks and the source headers. Cumulative
 //! counts also pinpoint a first picture or damaged record without a full scan.
 use std::ops::Range;
+use wire_codec::WireEncode;
 
-use super::{ExportCapability, ExportRange};
+use super::{ExportCapability, ExportRange, ExportRequest, Mp4TrackSelection, mp4};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, FrameId, FrameKind, InputFormat,
     MediaFrame, SnapshotVec, SubUnitKind,
@@ -44,6 +45,7 @@ pub(crate) struct ExportIndex {
     blocks: SnapshotVec<Totals>,
     totals: Totals,
     invalid: SnapshotVec<FrameId>,
+    pub(super) mp4: imbl::HashMap<crate::TrackId, mp4::TrackIndex>,
 }
 
 pub(super) fn valid_tag(tag: &[u8], len: usize) -> bool {
@@ -51,11 +53,25 @@ pub(super) fn valid_tag(tag: &[u8], len: usize) -> bool {
 }
 
 impl ExportIndex {
-    pub(crate) fn push(&mut self, format: InputFormat, source: &ByteSource, frame: &MediaFrame) {
+    pub(crate) fn push(
+        &mut self,
+        format: InputFormat,
+        source: &ByteSource,
+        frame: &MediaFrame,
+        mp4: Option<&crate::ingest::mp4::Mp4Record>,
+    ) {
+        if format == InputFormat::Mp4 {
+            if frame.kind != FrameKind::Config {
+                self.mp4
+                    .entry(frame.track_id)
+                    .or_default()
+                    .push(frame, mp4, source.len());
+            }
+            return;
+        }
         if !matches!(
             format,
             InputFormat::Flv
-                | InputFormat::Mp4
                 | InputFormat::Ivf
                 | InputFormat::AacAdts
                 | InputFormat::AnnexBH264
@@ -78,6 +94,25 @@ impl ExportIndex {
         self.totals.add(frame);
         if (frame.index + 1).is_multiple_of(BLOCK) {
             self.blocks.push(self.totals);
+        }
+    }
+
+    /// A previously pending record was already included in the byte and
+    /// picture counts. Only its damage flag can change at the next boundary.
+    pub(crate) fn reconcile_damage(&mut self, old: &MediaFrame, new: &MediaFrame) {
+        if damaged(old) == damaged(new) {
+            return;
+        }
+        let adjust = |totals: &mut Totals| {
+            if damaged(new) {
+                totals.damaged += 1;
+            } else {
+                totals.damaged -= 1;
+            }
+        };
+        adjust(&mut self.totals);
+        for block in self.blocks.tail_mut(new.index / BLOCK) {
+            adjust(block);
         }
     }
 
@@ -129,7 +164,7 @@ impl ExportIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Layout {
-    Mp4,
+    Mp4(Mp4TrackSelection),
     Flv {
         header: usize,
         configs: Vec<FrameId>,
@@ -139,8 +174,7 @@ pub(super) enum Layout {
         span: Range<usize>,
     },
     Ivf {
-        header: usize,
-        count: u32,
+        header: tokio_util::bytes::Bytes,
     },
     Raw,
 }
@@ -165,7 +199,21 @@ pub struct ExportPlan {
 
 impl ExportPlan {
     pub fn is_remux(&self) -> bool {
-        matches!(self.layout, Layout::Mp4)
+        self.mp4_tracks().is_some()
+    }
+
+    pub fn mp4_tracks(&self) -> Option<Mp4TrackSelection> {
+        match self.layout {
+            Layout::Mp4(tracks) => Some(tracks),
+            _ => None,
+        }
+    }
+
+    pub fn request(&self) -> ExportRequest {
+        ExportRequest {
+            range: self.output,
+            mp4_tracks: self.mp4_tracks(),
+        }
     }
 
     pub fn flv_configs(&self) -> &[FrameId] {
@@ -177,7 +225,8 @@ impl ExportPlan {
 }
 
 impl AnalysisSession {
-    pub fn export_plan(&self, range: ExportRange) -> AnalyzerResult<ExportPlan> {
+    pub fn export_plan(&self, request: impl Into<ExportRequest>) -> AnalyzerResult<ExportPlan> {
+        let ExportRequest { range, mp4_tracks } = request.into();
         let session = self;
         if session.export_capability() == ExportCapability::Unavailable {
             return Err(AnalyzerError::UnsupportedFormat(format!(
@@ -200,6 +249,14 @@ impl AnalysisSession {
             )));
         }
 
+        if self.format == InputFormat::Mp4 {
+            return mp4::plan(self, range, mp4_tracks);
+        }
+        if mp4_tracks.is_some() {
+            return Err(AnalyzerError::InvalidRange(
+                "Track selection requires an MP4 source".into(),
+            ));
+        }
         let snapped_start = if range.snap_to_gop_idr {
             session.export_start_frame(range.start_frame)
         } else {
@@ -215,11 +272,6 @@ impl AnalysisSession {
         let mut config_count = 0;
         let mut prefix_units = 0;
         let layout = match self.format {
-            InputFormat::Mp4 => {
-                total_bytes -= b.config_bytes - a.config_bytes;
-                config_count = super::mp4::plan(session, snapped_start..=end)?;
-                Layout::Mp4
-            }
             InputFormat::Flv => {
                 let raw = session.source.slice_bytes(0..9)?;
                 let header = session
@@ -256,17 +308,15 @@ impl AnalysisSession {
                 }
             }
             InputFormat::Ivf => {
-                let header = self
-                    .container_header_range
-                    .as_ref()
-                    .map_or(32, |r| r.end.max(32));
-                if header > self.source.len() {
-                    return Err(AnalyzerError::InvalidRange("Incomplete IVF header".into()));
-                }
-                let count = u32::try_from(end - snapped_start + 1)
+                let mut header = self
+                    .ivf_header()
+                    .cloned()
+                    .ok_or_else(|| AnalyzerError::InvalidRange("Incomplete IVF header".into()))?;
+                header.frame_count = u32::try_from(end - snapped_start + 1)
                     .map_err(|_| AnalyzerError::InvalidRange("Too many IVF records".into()))?;
-                total_bytes += header;
-                Layout::Ivf { header, count }
+                let header = header.encode_to_bytes()?;
+                total_bytes += header.len();
+                Layout::Ivf { header }
             }
             InputFormat::AnnexBH264 | InputFormat::AnnexBHevc => {
                 let prefix = annex_b_prefix_start(self, snapped_start);

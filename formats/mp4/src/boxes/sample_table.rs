@@ -383,15 +383,25 @@ impl SampleSizeBox {
     }
 }
 
+impl SampleSizeBox {
+    pub(crate) fn read_prefix<C: ByteCursor>(
+        c: &mut C,
+    ) -> Mp4FormatResult<(FullBoxHeader, u32, u32)> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let raw_sample_size = c.u32_be(f.sample_size)?;
+        let sample_count = c.u32_be(f.sample_count)?;
+        Ok((full_header, raw_sample_size, sample_count))
+    }
+}
+
 impl WireInspect for SampleSizeBox {
     type Error = Mp4FormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        let raw_sample_size = c.u32_be(f.sample_size)?;
-        let sample_count = c.u32_be(f.sample_count)?;
+        let (full_header, raw_sample_size, sample_count) = Self::read_prefix(c)?;
         let mode = if let Some(sample_size) = NonZeroU32::new(raw_sample_size) {
             SampleSizeMode::Uniform {
                 sample_size,
@@ -476,16 +486,27 @@ impl CompactSampleSizeBox {
     }
 }
 
+impl CompactSampleSizeBox {
+    pub(crate) fn read_prefix<C: ByteCursor>(
+        c: &mut C,
+    ) -> Mp4FormatResult<(FullBoxHeader, u8, u32)> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        c.advance(f.reserved, 3)?;
+        let field_size = c.u8(f.field_size)?;
+        let sample_count = c.u32_be(f.sample_count)?;
+        Ok((full_header, field_size, sample_count))
+    }
+}
+
 impl WireInspect for CompactSampleSizeBox {
     type Error = Mp4FormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        c.advance(f.reserved, 3)?;
-        let field_size = c.u8(f.field_size)?;
-        let sample_count = c.u32_be(f.sample_count)? as usize;
+        let (full_header, field_size, sample_count) = Self::read_prefix(c)?;
+        let sample_count = sample_count as usize;
         let byte_len = match field_size {
             4 => sample_count.div_ceil(2),
             8 => sample_count,

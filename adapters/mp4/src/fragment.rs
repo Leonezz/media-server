@@ -1,10 +1,14 @@
-use std::num::NonZeroU32;
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU32,
+};
 
 use bytes::Bytes;
-use mp4_formats::{fourcc::FourCC, header::BoxHeader};
-use wire_codec::{ByteReader, WireDecode};
 
-use mp4_formats::boxes::{MovieFragmentBox, SampleFlags, TrackExtendsBox, TrackRunBox};
+use mp4_formats::{fourcc::FourCC, mp4_box::Mp4Box};
+use wire_codec::WireDecode;
+
+use mp4_formats::boxes::{MovieFragmentBox, TrackExtendsBox};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -22,7 +26,8 @@ pub struct TrackFragmentDefaults {
     pub track_id: u32,
     pub timescale: NonZeroU32,
     pub edit_shift_ns: i128,
-    pub next_dts_ticks: u64,
+    /// Lost clocks stay unknown until the next explicit tfdt.
+    pub next_dts_ticks: Option<u64>,
     pub stsd_entry_count: u32,
 }
 
@@ -45,37 +50,6 @@ pub struct FragmentSample {
     pub flags_explicit: bool,
 }
 
-fn add_signed_offset(base: u64, delta: i32) -> Mp4AdapterResult<u64> {
-    let sum = i128::from(base) + i128::from(delta);
-    u64::try_from(sum).map_err(|_| {
-        Mp4AdapterError::InvalidFragment(format!(
-            "trun data_offset {delta} from base {base:#x} produces negative/overflowing file offset"
-        ))
-    })
-}
-
-fn advance_unselected_truns(
-    truns: &[TrackRunBox],
-    traf_base: u64,
-    default_size: u32,
-) -> Mp4AdapterResult<u64> {
-    let mut running_offset = traf_base;
-    for trun in truns {
-        let mut cursor = match trun.data_offset {
-            Some(rel) => add_signed_offset(traf_base, rel)?,
-            None => running_offset,
-        };
-        for sample in &trun.samples {
-            let sz = u64::from(sample.size.unwrap_or(default_size));
-            cursor = cursor.checked_add(sz).ok_or_else(|| {
-                Mp4AdapterError::InvalidFragment("unselected traf offset overflow".into())
-            })?;
-        }
-        running_offset = cursor;
-    }
-    Ok(running_offset)
-}
-
 /// Resolve all selected-track samples inside a `moof` box into absolute offsets and timestamps,
 /// accurately maintaining `prev_traf_end` even across unselected `traf`s per ISO/IEC 14496-12 §8.8.
 pub fn resolve_moof_samples(
@@ -86,152 +60,248 @@ pub fn resolve_moof_samples(
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
     let mut out = Vec::new();
-    let mut prev_traf_end = moof_offset;
-    // Multiple trafs can advance a track in the same moof. Expose those
-    // advances to the caller only after all trafs resolve successfully.
-    let mut next_video = video.as_ref().map_or(0, |t| t.next_dts_ticks);
-    let mut next_audio = audio.as_ref().map_or(0, |t| t.next_dts_ticks);
+    let next = resolve_layout(
+        moof,
+        moof_offset,
+        all_trex,
+        |id| {
+            video
+                .as_deref()
+                .filter(|v| v.track_id == id)
+                .or_else(|| audio.as_deref().filter(|a| a.track_id == id))
+        },
+        true,
+        |record| {
+            out.push(FragmentSample {
+                kind: if video
+                    .as_ref()
+                    .is_some_and(|v| v.track_id == record.track_id)
+                {
+                    FragmentTrackKind::Video
+                } else {
+                    FragmentTrackKind::Audio
+                },
+                sample: record.sample,
+                flags_explicit: record.flags_explicit,
+            })
+        },
+    )?;
+    out.sort_by_key(|s| s.sample.dts_ns);
+    for track in video.into_iter().chain(audio) {
+        if let Some(&ticks) = next.advances.get(&track.track_id) {
+            track.next_dts_ticks = ticks;
+        }
+    }
+    Ok(out)
+}
 
-    for traf in &moof.trafs {
-        let traf_base = if let Some(bdo) = traf.tfhd.base_data_offset {
-            bdo
-        } else if traf.tfhd.default_base_is_moof() {
-            moof_offset
-        } else {
-            prev_traf_end
-        };
+/// Locate a sample without requiring a supported description. A hole in
+/// an earlier run invalidates decoding history, even after offsets recover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackSample {
+    pub track_id: u32,
+    pub sample: IndexedSample,
+    pub flags_explicit: bool,
+    pub after_gap: bool,
+}
 
-        let track_id = traf.tfhd.track_id;
+#[derive(Debug, thiserror::Error)]
+#[error("track {track_id}, traf {traf}, trun {run}, sample {sample}: {reason}")]
+pub struct FragmentIssue {
+    pub track_id: u32,
+    pub traf: usize,
+    pub run: usize,
+    pub sample: usize,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Default)]
+pub struct FragmentIndex {
+    /// Per-traf declarations, including runs whose payload cannot be located.
+    pub declared_counts: Vec<(u32, u64)>,
+    pub samples: Vec<TrackSample>,
+    /// First failure per affected traf. Bound diagnostics even when one
+    /// invalid offset propagates to thousands of subsequent samples.
+    pub issues: Vec<FragmentIssue>,
+    pub trailing_gaps: HashSet<u32>,
+}
+
+/// Resolve the same layout as playback. A local failure is recoverable
+/// when later samples independently establish both their offset and clock.
+pub fn index_fragment(
+    payload: Bytes,
+    moof_offset: u64,
+    tracks: &mut HashMap<u32, TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+) -> Mp4AdapterResult<FragmentIndex> {
+    let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
+    let mut samples = Vec::new();
+    let resolved = resolve_layout(
+        &moof,
+        moof_offset,
+        all_trex,
+        |id| tracks.get(&id),
+        false,
+        |item| samples.push(item),
+    )?;
+    for (id, ticks) in resolved.advances {
+        if let Some(track) = tracks.get_mut(&id) {
+            track.next_dts_ticks = ticks;
+        }
+    }
+    samples.sort_by_key(|s| s.sample.dts_ns);
+    Ok(FragmentIndex {
+        declared_counts: crate::inventory::counts_from_moof(&moof),
+        samples,
+        issues: resolved.issues,
+        trailing_gaps: resolved.gaps,
+    })
+}
+
+#[derive(Default)]
+struct Layout {
+    advances: HashMap<u32, Option<u64>>,
+    issues: Vec<FragmentIssue>,
+    gaps: HashSet<u32>,
+}
+
+fn resolve_layout<'a>(
+    moof: &MovieFragmentBox,
+    moof_offset: u64,
+    all_trex: &[TrackExtendsBox],
+    track: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
+    strict: bool,
+    mut emit: impl FnMut(TrackSample),
+) -> Mp4AdapterResult<Layout> {
+    let mut prev_traf_end = Some(moof_offset);
+    let mut layout = Layout::default();
+    for (traf_index, traf) in moof.trafs.iter().enumerate() {
+        let header = &traf.tfhd;
+        let track_id = header.track_id;
+        let state = track(track_id);
         let trex = all_trex.iter().find(|t| t.track_id == track_id);
-
-        let default_duration = traf
-            .tfhd
+        let base = header
+            .base_data_offset
+            .or_else(|| header.default_base_is_moof().then_some(moof_offset))
+            .or(prev_traf_end);
+        let mut cursor = base;
+        let default_duration = header
             .default_sample_duration
-            .or_else(|| trex.map(|t| t.default_sample_duration))
-            .unwrap_or(0);
-        let default_size = traf
-            .tfhd
+            .or_else(|| trex.map(|t| t.default_sample_duration));
+        let default_size = header
             .default_sample_size
-            .or_else(|| trex.map(|t| t.default_sample_size))
-            .unwrap_or(0);
-        let (default_flags, default_flags_explicit) =
-            if let Some(flags) = traf.tfhd.default_sample_flags {
-                (flags, true)
-            } else if let Some(tx) = trex {
-                (
-                    tx.default_sample_flags,
-                    tx.default_sample_flags.to_raw() != 0,
-                )
-            } else {
-                (SampleFlags::default(), false)
-            };
-
-        let sample_description_index = traf
-            .tfhd
+            .or_else(|| trex.map(|t| t.default_sample_size));
+        let default_flags = header.default_sample_flags.or_else(|| {
+            trex.map(|t| t.default_sample_flags)
+                .filter(|f| f.to_raw() != 0)
+        });
+        let sample_description_index = header
             .sample_description_index
             .or_else(|| trex.map(|t| t.default_sample_description_index))
             .unwrap_or(1);
 
-        let target = if let Some(v) = video.as_deref().filter(|v| v.track_id == track_id) {
-            Some((FragmentTrackKind::Video, v, &mut next_video))
-        } else {
-            audio
-                .as_deref()
-                .filter(|a| a.track_id == track_id)
-                .map(|a| (FragmentTrackKind::Audio, a, &mut next_audio))
-        };
-
-        if let Some((kind, state, next_dts)) = target {
-            if traf.tfhd.sample_description_index.is_some()
-                || traf.truns.iter().any(|t| !t.samples.is_empty())
-            {
-                state.description_slot(sample_description_index)?;
-            }
-            if traf.tfhd.duration_is_empty() && traf.truns.is_empty() {
-                prev_traf_end = traf_base;
-                continue;
-            }
-
-            let mut dts_ticks: i128 = if let Some(tfdt) = traf.tfdt {
-                i128::from(tfdt.base_media_decode_time)
-            } else {
-                i128::from(*next_dts)
-            };
-            let mut running_offset = traf_base;
-
-            for trun in &traf.truns {
-                let mut trun_cursor = match trun.data_offset {
-                    Some(rel) => add_signed_offset(traf_base, rel)?,
-                    None => running_offset,
-                };
-                for (idx, s) in trun.samples.iter().enumerate() {
-                    let dur = s.duration.unwrap_or(default_duration);
-                    let size = s.size.unwrap_or(default_size);
-                    let (flags, explicit) = if let Some(f) = s.flags {
-                        (f, true)
-                    } else if idx == 0
-                        && let Some(ff) = trun.first_sample_flags
-                    {
-                        (ff, true)
-                    } else {
-                        (default_flags, default_flags_explicit)
-                    };
-
-                    let dts_ns = ticks_to_ns(dts_ticks, state.timescale) + state.edit_shift_ns;
-                    let clock = media_core::sample::SampleClock {
-                        timescale: state.timescale,
-                        dts: u64::try_from(dts_ticks).map_err(|_| {
-                            Mp4AdapterError::InvalidFragment("fragment decode time overflow".into())
-                        })?,
-                        composition_offset: s.composition_time_offset.unwrap_or(0),
-                        duration: dur,
-                    };
-                    let pts_ns = ticks_to_ns(clock.pts(), state.timescale) + state.edit_shift_ns;
-                    let duration_ns = u_ticks_to_ns(u64::from(dur), state.timescale);
-
-                    let next_cursor =
-                        trun_cursor.checked_add(u64::from(size)).ok_or_else(|| {
-                            Mp4AdapterError::InvalidFragment("trun sample offset overflow".into())
-                        })?;
-
-                    out.push(FragmentSample {
-                        kind,
-                        sample: IndexedSample {
-                            clock,
-                            file_offset: trun_cursor,
-                            size,
-                            dts_ns,
-                            pts_ns,
-                            duration_ns,
-                            is_sync: flags.is_sync(),
-                            sample_description_index,
-                        },
-                        flags_explicit: explicit,
-                    });
-
-                    trun_cursor = next_cursor;
-                    dts_ticks += i128::from(dur);
-                }
-                running_offset = trun_cursor;
-            }
-
-            *next_dts = u64::try_from(dts_ticks).map_err(|_| {
-                Mp4AdapterError::InvalidFragment("fragment decode time overflow".into())
-            })?;
-            prev_traf_end = running_offset;
-        } else {
-            prev_traf_end = advance_unselected_truns(&traf.truns, traf_base, default_size)?;
+        if strict
+            && let Some(state) = state
+            && (header.sample_description_index.is_some()
+                || traf.truns.iter().any(|t| !t.samples.is_empty()))
+        {
+            state.description_slot(sample_description_index)?;
         }
+        if header.duration_is_empty() && traf.truns.is_empty() {
+            prev_traf_end = base;
+            continue;
+        }
+        let mut dts = traf.tfdt.map(|t| t.base_media_decode_time).or_else(|| {
+            layout
+                .advances
+                .get(&track_id)
+                .copied()
+                .unwrap_or_else(|| state.and_then(|t| t.next_dts_ticks))
+        });
+        for (run_index, trun) in traf.truns.iter().enumerate() {
+            if let Some(rel) = trun.data_offset {
+                cursor = base.and_then(|n| n.checked_add_signed(i64::from(rel)));
+            }
+            for (idx, s) in trun.samples.iter().enumerate() {
+                // Offset and clock can fail and recover independently. An
+                // unselected traf still supplies the next implicit base.
+                let start = cursor;
+                let size = s.size.or(default_size);
+                cursor = start
+                    .zip(size)
+                    .and_then(|(n, len)| n.checked_add(u64::from(len)));
+                let current = dts;
+                let duration = s.duration.or(default_duration);
+                dts = current
+                    .zip(duration)
+                    .and_then(|(t, n)| t.checked_add(u64::from(n)));
+                let problem = if size.is_none() {
+                    Some("missing sample size")
+                } else if cursor.is_none() {
+                    Some("unresolved or overflowing data offset")
+                } else if state.is_some() && duration.is_none() {
+                    Some("missing sample duration")
+                } else if state.is_some() && dts.is_none() {
+                    Some("unresolved or overflowing decode time")
+                } else {
+                    None
+                };
+                if let Some(reason) = problem {
+                    let issue = FragmentIssue {
+                        track_id,
+                        traf: traf_index,
+                        run: run_index,
+                        sample: idx,
+                        reason,
+                    };
+                    if strict && state.is_some() {
+                        return Err(Mp4AdapterError::FragmentLayout(issue));
+                    }
+                    if layout.issues.last().is_none_or(|e| e.traf != traf_index) {
+                        layout.issues.push(issue);
+                    }
+                    layout.gaps.insert(track_id);
+                    continue;
+                }
+                let Some(state) = state else { continue };
+                let flags = s
+                    .flags
+                    .or(if idx == 0 {
+                        trun.first_sample_flags
+                    } else {
+                        None
+                    })
+                    .or(default_flags);
+                let clock = media_core::sample::SampleClock {
+                    timescale: state.timescale,
+                    dts: current.expect("checked decode time"),
+                    composition_offset: s.composition_time_offset.unwrap_or(0),
+                    duration: duration.expect("checked duration"),
+                };
+                emit(TrackSample {
+                    track_id,
+                    sample: IndexedSample {
+                        clock,
+                        file_offset: start.expect("checked data offset"),
+                        size: size.expect("checked size"),
+                        dts_ns: ticks_to_ns(i128::from(clock.dts), state.timescale)
+                            + state.edit_shift_ns,
+                        pts_ns: ticks_to_ns(clock.pts(), state.timescale) + state.edit_shift_ns,
+                        duration_ns: u_ticks_to_ns(u64::from(clock.duration), state.timescale),
+                        is_sync: flags.unwrap_or_default().is_sync(),
+                        sample_description_index,
+                    },
+                    flags_explicit: flags.is_some(),
+                    after_gap: layout.gaps.remove(&track_id),
+                });
+            }
+        }
+        if state.is_some() {
+            layout.advances.insert(track_id, dts);
+        }
+        prev_traf_end = cursor;
     }
-
-    out.sort_by_key(|s| s.sample.dts_ns);
-    if let Some(track) = video {
-        track.next_dts_ticks = next_video;
-    }
-    if let Some(track) = audio {
-        track.next_dts_ticks = next_audio;
-    }
-    Ok(out)
+    Ok(layout)
 }
 
 // A seekable recording can have longer fragments than a low-latency live session.
@@ -249,52 +319,11 @@ pub(crate) fn decode_moof(
 /// zero-field `trun` boxes with huge `sample_count` cannot amplify allocations before checking
 /// `max_samples_per_fragment`.
 fn precheck_moof_sample_limit(moof_payload: &[u8], max_samples: usize) -> Mp4AdapterResult<()> {
-    let mut reader = ByteReader::from_slice(moof_payload);
-    let mut total_samples = 0usize;
-    while reader.has_remaining() {
-        let Ok(hdr) = BoxHeader::decode(&mut reader) else {
-            break;
-        };
-        let payload_len = match hdr.payload_size {
-            Some(sz) => match usize::try_from(sz) {
-                Ok(n) if n <= reader.remaining() => n,
-                _ => break,
-            },
-            None => reader.remaining(),
-        };
-        let Ok(mut sub) = reader.split_sub_reader(payload_len) else {
-            break;
-        };
-        if hdr.box_type != FourCC::TRAF {
-            continue;
-        }
-        while sub.has_remaining() {
-            let Ok(child_hdr) = BoxHeader::decode(&mut sub) else {
-                break;
-            };
-            let child_len = match child_hdr.payload_size {
-                Some(sz) => match usize::try_from(sz) {
-                    Ok(n) if n <= sub.remaining() => n,
-                    _ => break,
-                },
-                None => sub.remaining(),
-            };
-            let Ok(mut trun_sub) = sub.split_sub_reader(child_len) else {
-                break;
-            };
-            if child_hdr.box_type == FourCC::TRUN && trun_sub.remaining() >= 8 {
-                let _version_flags = trun_sub.read_u32_be()?;
-                let sample_count = trun_sub.read_u32_be()? as usize;
-                total_samples = total_samples.checked_add(sample_count).ok_or_else(|| {
-                    Mp4AdapterError::InvalidFragment("moof sample count overflow".into())
-                })?;
-                if total_samples > max_samples {
-                    return Err(Mp4AdapterError::InvalidFragment(format!(
-                        "moof sample count {total_samples} exceeds max_samples_per_fragment ({max_samples})"
-                    )));
-                }
-            }
-        }
+    let total_samples = Mp4Box::declared_samples_in(FourCC::MOOF, moof_payload);
+    if total_samples > max_samples {
+        return Err(Mp4AdapterError::InvalidFragment(format!(
+            "moof sample count {total_samples} exceeds max_samples_per_fragment ({max_samples})"
+        )));
     }
     Ok(())
 }

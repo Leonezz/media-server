@@ -229,7 +229,19 @@ pub enum TapTransportKind {
     },
     IsobmffBox {
         box_type: [u8; 4],
+        /// Present for input demuxers. Output muxers report their bytes only.
+        position: Option<TapBoxPosition>,
     },
+}
+
+/// The first unit identifies a logical demux stream in the session-wide
+/// sequencer. The offset is not a transport or a concatenated-capture offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapBoxPosition {
+    pub stream: TapUnitId,
+    pub init: Option<TapUnitId>,
+    pub discontinuity_sequence: Option<u64>,
+    pub offset: u64,
 }
 
 /// A container frame's original location. The initialization unit scopes

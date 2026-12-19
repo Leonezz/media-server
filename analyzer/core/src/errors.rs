@@ -67,7 +67,7 @@ pub enum AnalyzerError {
     #[error("invalid AAC ADTS header")]
     AdtsHeader,
     #[error("invalid IVF header: {0}")]
-    IvfHeader(#[from] crate::ingest::ivf::IvfHeaderError),
+    IvfHeader(#[from] ivf_formats::IvfHeaderError),
     #[context]
     #[error("invalid SDP text encoding")]
     SdpEncoding,
@@ -95,6 +95,12 @@ pub enum AnalyzerError {
 
     #[error("invalid byte or frame range: {0}")]
     InvalidRange(String),
+    #[error(
+        "MP4 tracks #{first} and #{second} have the same kind. Choose one track of each kind to include"
+    )]
+    AmbiguousMp4Tracks { first: u32, second: u32 },
+    #[error("Select at least one MP4 audio or video track with samples in the range")]
+    InvalidMp4Selection,
 
     #[error("invalid filter expression at byte {offset}: {source}")]
     FilterSyntax {
@@ -167,6 +173,12 @@ impl Diagnostic for AnalyzerError {
             }
             Self::MissingNalUnits { bytes } => reason!("annexb.missing_units", bytes = *bytes),
             Self::InvalidRange(_) => reason!("analyzer.invalid_range"),
+            Self::AmbiguousMp4Tracks { first, second } => reason!(
+                "analyzer.ambiguous_mp4_tracks",
+                first = *first,
+                second = *second
+            ),
+            Self::InvalidMp4Selection => reason!("analyzer.invalid_mp4_selection"),
             Self::FilterSyntax {
                 offset,
                 origin,

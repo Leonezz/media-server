@@ -514,23 +514,32 @@ fn two_supported_audio_tracks_preserve_both_without_duplicates_or_phantom_frames
             .count(),
         2
     );
-    assert!(session.track_frames(TrackId(1)).is_empty());
+    let alternate = session.track_frames(TrackId(1));
+    assert_eq!(alternate.len(), 2);
+    assert_eq!(session.frame(alternate[0]).unwrap().kind, FrameKind::Config);
+    let sample = session.frame(alternate[1]).unwrap();
+    assert_eq!(sample.kind, FrameKind::Audio);
+    assert_eq!(
+        &session.source.as_slice()[sample.payload_range.clone()],
+        &a1
+    );
+    assert_eq!(session.indexed_samples(TrackId(1)), 1);
 
     let info0 = session.tracks[0].container_info.as_ref().unwrap();
     let info1 = session.tracks[1].container_info.as_ref().unwrap();
     assert!(info0.capabilities.indexed);
-    assert!(!info1.capabilities.indexed);
+    assert!(info1.capabilities.indexed);
     assert!(info1.capabilities.demux_supported);
-    assert!(!info1.capabilities.playback_supported);
-    assert_eq!(
-        info1.capabilities.reason,
-        Some(TrackCapabilityReason::SkippedByPlaybackSelection)
-    );
+    assert!(info1.capabilities.playback_supported);
+    assert_eq!(info1.capabilities.reason, None);
 
     let stack = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(1)));
     let node = stack.active_node().unwrap();
-    assert_eq!(node.frame_id, None);
-    assert_eq!(node.badge, "STSD");
+    assert_eq!(node.frame_id, Some(alternate[0]));
+    assert_eq!(node.target, InspectTarget::AacAudioSpecificConfig);
+    let stsd = stack.slots[2].active_node().unwrap();
+    assert_eq!(stsd.badge, "STSD");
+    assert_eq!(Some(&stsd.byte_range), info1.stsd_byte_range.as_ref());
     assert_eq!(
         inspect_lineage_node(&session, node).unwrap().error_message,
         None
@@ -680,7 +689,15 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
                 );
                 assert!(sample.payload_range.start > session.packet(init).unwrap().byte_range.end);
             } else {
-                assert!(frames.is_empty());
+                assert_eq!(frames.len(), 1);
+                let raw = session.frame(frames[0]).unwrap();
+                assert_eq!(raw.kind, FrameKind::Unit);
+                assert_eq!(session.mp4_record(raw.id).unwrap().init, init);
+                assert_eq!(session.indexed_samples(track.id), 0);
+                assert_eq!(
+                    &session.source.as_slice()[raw.payload_range.clone()],
+                    &[0x21, 0x10, 0x04, 0x60]
+                );
                 assert!(
                     session
                         .diagnostics
@@ -693,12 +710,80 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
 }
 
 #[test]
+fn external_or_invalid_data_references_never_claim_coincident_local_bytes() {
+    use mp4_formats::boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry};
+
+    // The local mdat deliberately contains bytes at both declared offsets.
+    let payload = [0x21, 0x10, 0x04, 0x60];
+    for index in [0, 2, 3] {
+        let mut entry = aac_entry(2, &[0x11, 0x90]);
+        let SampleEntry::Mp4a { audio, .. } = &mut entry else {
+            unreachable!()
+        };
+        audio.data_reference_index = index;
+        let mut refs = DataInformationBox::self_contained();
+        refs.dref
+            .entries
+            .push(DataReferenceEntry::Url(DataEntryUrlBox {
+                full_header: FullBoxHeader::new(0, 0),
+                location: "other.m4a".into(),
+            }));
+        let mut movie = MovieBox {
+            mvhd: MovieHeaderBox::default(),
+            tracks: vec![
+                make_track(
+                    TrackHeaderBox::default_audio(1, 1024),
+                    HandlerType::Audio,
+                    "External",
+                    *b"und",
+                    48_000,
+                    1024,
+                    single_stbl(entry, vec![4], 1024, 0),
+                ),
+                make_track(
+                    TrackHeaderBox::default_audio(2, 1024),
+                    HandlerType::Audio,
+                    "Local",
+                    *b"und",
+                    48_000,
+                    1024,
+                    single_stbl(aac_entry(2, &[0x11, 0x90]), vec![4], 1024, 0),
+                ),
+            ],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        movie.tracks[0].mdia.minf.dinf = Some(refs);
+        let offset = (build_mp4(&movie, &payload).len() - payload.len()) as u64;
+        for track in &mut movie.tracks {
+            track.mdia.minf.stbl.stco.offsets[0] = offset;
+        }
+        let session =
+            AnalysisSession::from_bytes("refs.mp4", build_mp4(&movie, &payload), None).unwrap();
+        let info = session.tracks[0].container_info.as_ref().unwrap();
+        assert_eq!(info.declared_sample_count, Some(1));
+        assert!(!info.capabilities.demux_supported);
+        assert!(info.stsd_byte_range.is_some());
+        assert!(session.track_frames(TrackId(0)).is_empty());
+        assert_eq!(session.indexed_samples(TrackId(1)), 1);
+        assert!(session.diagnostics.iter().any(
+            |d| d.code == "MP4_NON_LOCAL_DATA" && d.packet_id == session.tracks[0].init_packet
+        ));
+    }
+}
+
+#[test]
 fn non_aac_audio_specific_config_is_never_indexed_as_aac() {
     let twin_vq = audio_fragment(aac_entry(2, &[0x39, 0x90]));
     let session = AnalysisSession::from_bytes("twin-vq.mp4", twin_vq.into(), None).unwrap();
     assert_eq!(session.tracks.len(), 1);
     assert!(matches!(session.tracks[0].codec, CodecKind::Unknown(_)));
-    assert!(session.frames.is_empty());
+    assert_eq!(session.frames.len(), 1);
+    assert_eq!(session.frames[0].kind, FrameKind::Unit);
+    assert_eq!(session.indexed_samples(TrackId(0)), 0);
+    assert!(session.track_configs(TrackId(0)).is_empty());
 }
 
 #[test]
@@ -720,7 +805,8 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     let unknown_entry = |fourcc: [u8; 4]| SampleEntry::Unknown {
         format: FourCC::new(fourcc),
         data_reference_index: 1,
-        payload: Bytes::from_static(&[0; 8]),
+        // Opaque entries are written verbatim, including the data reference.
+        payload: Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 1]),
     };
     let moov_unknown = MovieBox {
         mvhd: MovieHeaderBox::default(),
@@ -811,7 +897,14 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     )
     .unwrap();
     assert_eq!(audio_session.tracks.len(), 1);
-    assert!(audio_session.frames.is_empty());
+    assert_eq!(audio_session.frames.len(), 1);
+    let raw = &audio_session.frames[0];
+    assert_eq!(raw.kind, FrameKind::Unit);
+    assert_eq!(
+        &audio_session.source.as_slice()[raw.payload_range.clone()],
+        mp3.as_slice()
+    );
+    assert_eq!(audio_session.indexed_samples(TrackId(0)), 0);
     assert!(
         audio_session
             .diagnostics

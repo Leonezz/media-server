@@ -490,6 +490,8 @@ pub struct MediaTrack {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FrameKind {
+    /// A bounded source record without an established picture or audio packet.
+    Unit,
     VideoKey,
     VideoDelta,
     Audio,
@@ -508,6 +510,7 @@ impl FrameKind {
             Self::Config => "CFG",
             Self::Script => "META",
             Self::Signaling => "SIG",
+            Self::Unit => "UNIT",
         }
     }
 
@@ -520,6 +523,7 @@ impl FrameKind {
             Self::Config => "config",
             Self::Script => "script",
             Self::Signaling => "signaling",
+            Self::Unit => "unit",
         }
     }
 }
@@ -543,6 +547,7 @@ pub enum InspectTarget {
     Av1SequenceHeader,
     Vp8Frame,
     Vp9FrameHeader,
+    Vp9SuperframeIndex,
     AacAudioSpecificConfig,
     AacAdtsFrame,
     OpusHead,
@@ -595,6 +600,7 @@ pub enum SubUnitKind {
     Av1SequenceHeader,
     Vp8Frame,
     Vp9Frame,
+    Vp9SuperframeIndex,
     AacAdtsFrame,
     OpusHead,
     OpusSpecificBox,
@@ -1126,6 +1132,7 @@ pub const fn sub_unit_badge(kind: &SubUnitKind) -> &'static str {
         SubUnitKind::Av1SequenceHeader => "SEQ",
         SubUnitKind::Vp8Frame => "VP8",
         SubUnitKind::Vp9Frame => "VP9",
+        SubUnitKind::Vp9SuperframeIndex => "VP9 index",
         SubUnitKind::AacAdtsFrame => "ADTS",
         SubUnitKind::OpusHead => "OpusHead",
         SubUnitKind::OpusSpecificBox => "dOps",

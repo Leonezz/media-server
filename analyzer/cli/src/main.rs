@@ -7,8 +7,8 @@ use std::{
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    FrameId, PacketId, SignalingId, TrackId, demo, export_doctor_json, export_doctor_markdown,
-    format_syntax_tree_text, inspect_lineage_node,
+    FrameId, Mp4TrackSelection, PacketId, SignalingId, TrackId, demo, export_doctor_json,
+    export_doctor_markdown, format_syntax_tree_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -61,7 +61,7 @@ enum Command {
         #[arg(long)]
         sub_unit: Option<usize>,
     },
-    /// Extract a playable media slice (optionally snapping start backward to nearest IDR).
+    /// Extract a media slice, optionally starting at the preceding random access point.
     Extract {
         #[command(flatten)]
         input: InputArgs,
@@ -71,6 +71,12 @@ enum Command {
         end: usize,
         #[arg(long, default_value_t = false)]
         no_snap_idr: bool,
+        /// Zero-based MP4 video track number from doctor. Omit audio for video only.
+        #[arg(long)]
+        video_track: Option<u32>,
+        /// Zero-based MP4 audio track number from doctor. Omit video for audio only.
+        #[arg(long)]
+        audio_track: Option<u32>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -119,7 +125,7 @@ impl From<CaptureProtocol> for LiveProtocol {
 
 #[derive(Args)]
 struct InputArgs {
-    /// Path to a recording or bitstream (MP4, fMP4, CMAF, local VOD .m3u8/.mpd, FLV, .h264, .h265).
+    /// Recording or bitstream (IVF, AV1 OBU, MP4, fMP4, CMAF, local VOD .m3u8/.mpd, FLV, .h264, .h265).
     #[arg(value_name = "FILE", required_unless_present = "demo")]
     file: Option<PathBuf>,
     /// Matching initialization file for a media-only CMAF/fMP4 segment.
@@ -248,6 +254,8 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             start,
             end,
             no_snap_idr,
+            video_track,
+            audio_track,
             output,
         } => {
             let session = load_session(&input)?;
@@ -257,7 +265,15 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 snap_to_gop_idr: !no_snap_idr,
             };
             let inputs: Vec<_> = input.file.into_iter().chain(input.init).collect();
-            let length = analyzer_core::export::write_sample(&session, range, &output, &inputs)?;
+            let request = if video_track.is_none() && audio_track.is_none() {
+                range.into()
+            } else {
+                range.with_mp4_tracks(Mp4TrackSelection {
+                    video: video_track.map(TrackId),
+                    audio: audio_track.map(TrackId),
+                })
+            };
+            let length = analyzer_core::export::write_sample(&session, request, &output, &inputs)?;
             writeln!(
                 writer,
                 "Extracted {} bytes to {} (snap_to_gop_idr={})",
@@ -320,10 +336,7 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
             let _ = writeln!(out, "Tracks:");
             for t in &session.tracks {
                 let track_num = t.id.0;
-                let indexed_samples = session
-                    .track_frames(t.id)
-                    .len()
-                    .saturating_sub(session.track_configs(t.id).len());
+                let indexed_samples = session.indexed_samples(t.id);
                 if let Some(info) = &t.container_info {
                     let _ = writeln!(
                         out,
@@ -447,9 +460,58 @@ fn render_inspect_report(
     }
     if let EntityAnchor::Frame(frame_id) = selection {
         append_frame_context(&mut out, session, frame_id);
+        append_presentation(&mut out, session, anchor);
     }
     out.push_str(&format_syntax_tree_text(&view.tree));
     Ok(out)
+}
+
+fn append_presentation(out: &mut String, session: &AnalysisSession, anchor: EntityAnchor) {
+    use analyzer_core::presentation::{ActionKind, DecodeAction};
+
+    let graph = session.presentation();
+    let mut describe = |action: &DecodeAction| {
+        if let Some(display) = action.display.and_then(|id| graph.display(id)) {
+            out.push_str(&format!(
+                "Display #{} · trigger record #{} · ",
+                display.id.0, action.record.0
+            ));
+            match display.target {
+                Ok(id) => {
+                    let picture = graph.picture(id).expect("indexed display target");
+                    let origin = graph.action(picture.producer).expect("indexed producer");
+                    out.push_str(&format!(
+                        "picture #{} from record #{}",
+                        id.0, origin.record.0
+                    ));
+                    if let Some(span) = session.action_spans(origin.id).next() {
+                        out.push_str(&format!(" · first unit at byte {}", span.range.start));
+                    }
+                    out.push('\n');
+                }
+                Err(reason) => out.push_str(&format!("{reason}\n")),
+            }
+        } else if let ActionKind::Reconstruct(id) = action.kind {
+            out.push_str(&format!(
+                "Hidden picture #{} from record #{}\n",
+                id.0, action.record.0
+            ));
+        } else if let ActionKind::Unresolved(reason) = action.kind {
+            out.push_str(&format!(
+                "Unresolved action in record #{} · {reason}\n",
+                action.record.0
+            ));
+        }
+    };
+    match anchor {
+        EntityAnchor::Frame(id) => graph.actions_for_record(id).for_each(describe),
+        EntityAnchor::SubUnit(id) => {
+            if let Some(action) = graph.action_for_unit(id) {
+                describe(action);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: FrameId) {
@@ -515,6 +577,42 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_keeps_zero_based_mp4_track_ids_and_omitted_kinds() {
+        let args = [
+            "yams-probe",
+            "extract",
+            "movie.mp4",
+            "--start",
+            "0",
+            "--end",
+            "12",
+            "-o",
+            "clip.mp4",
+        ];
+        for (extra, expected) in [
+            (&[][..], (None, None)),
+            (&["--video-track", "0"], (Some(0), None)),
+            (&["--audio-track", "7"], (None, Some(7))),
+            (
+                &["--video-track", "2", "--audio-track", "9"],
+                (Some(2), Some(9)),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
+            let Command::Extract {
+                video_track,
+                audio_track,
+                ..
+            } = cli.command
+            else {
+                unreachable!()
+            };
+            assert_eq!((video_track, audio_track), expected);
+        }
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--audio-track", "-1"])).is_err());
+    }
 
     #[test]
     fn capture_rejects_clock_overflow_before_parsing_the_url() {
@@ -659,6 +757,37 @@ mod tests {
         let report =
             render_inspect_report(&session, EntityAnchor::Packet(PacketId(0)), None, None).unwrap();
         assert!(report.contains("major_brand"), "{report}");
+    }
+
+    #[test]
+    fn inspect_keeps_the_display_trigger_and_hidden_origin_separate() {
+        let bytes = vec![
+            0x0a, 11, 2, 0, 0, 5, 0x5d, 0xff, 0xe3, 0xc6, 0xaf, 0x98, 4, 0x32, 4, 0x28, 2, 0x90,
+            0, // hidden refresh of slot 7
+            0x1a, 1, 0xf8, // show slot 7
+            0x1a, 1, 0x88, // slot 0 has no picture
+        ];
+        let session = AnalysisSession::from_bytes(
+            "display.obu",
+            bytes.into(),
+            Some(std::path::Path::new("display.obu")),
+        )
+        .unwrap();
+        let inspect = |id| {
+            render_inspect_report(&session, EntityAnchor::Frame(FrameId(id)), None, None).unwrap()
+        };
+        assert!(inspect(1).contains("Hidden picture #0"));
+        let shown = inspect(2);
+        assert!(
+            shown.contains("Display #0 · trigger record #2 · picture #0 from record #1"),
+            "{shown}"
+        );
+        assert!(shown.contains("frame_to_show_map_idx: 7"), "{shown}");
+        let missing = inspect(3);
+        assert!(
+            missing.contains("Display #1 · trigger record #3 · reference slot 0 is empty"),
+            "{missing}"
+        );
     }
 
     #[test]

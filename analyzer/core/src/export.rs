@@ -1,5 +1,6 @@
 mod mp4;
 mod plan;
+pub use mp4::Mp4TrackSelection;
 pub(crate) use plan::ExportIndex;
 pub use plan::ExportPlan;
 use plan::Layout;
@@ -46,8 +47,37 @@ pub struct ExportRange {
     pub snap_to_gop_idr: bool,
 }
 
+/// An explicit selection uses Analyzer track IDs, which distinguish
+/// successive initializations even if the file reuses a numeric track ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportRequest {
+    pub range: ExportRange,
+    pub mp4_tracks: Option<Mp4TrackSelection>,
+}
+
+impl From<ExportRange> for ExportRequest {
+    fn from(range: ExportRange) -> Self {
+        Self {
+            range,
+            mp4_tracks: None,
+        }
+    }
+}
+
+impl ExportRange {
+    pub fn with_mp4_tracks(self, tracks: Mp4TrackSelection) -> ExportRequest {
+        ExportRequest {
+            range: self,
+            mp4_tracks: Some(tracks),
+        }
+    }
+}
+
 /// Materialize a clip in memory. File destinations use write_sample instead.
-pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> AnalyzerResult<Bytes> {
+pub fn export_sample_bytes(
+    session: &AnalysisSession,
+    range: impl Into<ExportRequest>,
+) -> AnalyzerResult<Bytes> {
     let plan = session.export_plan(range)?;
     let mut out = std::io::Cursor::new(Vec::with_capacity(plan.total_bytes));
     emit(session, &plan, &mut out)?;
@@ -56,7 +86,7 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
 
 pub fn write_sample(
     session: &AnalysisSession,
-    range: ExportRange,
+    range: impl Into<ExportRequest>,
     path: &std::path::Path,
     inputs: &[std::path::PathBuf],
 ) -> AnalyzerResult<usize> {
@@ -91,7 +121,7 @@ fn emit(
         Ok(())
     };
     match &plan.layout {
-        Layout::Mp4 => return mp4::emit(session, plan.output, output),
+        Layout::Mp4(tracks) => return mp4::emit(session, plan.output, *tracks, output),
         Layout::Flv { header, configs } => {
             output.write_all(&source.slice_bytes(0..*header)?)?;
             output.write_all(&[0; 4])?;
@@ -110,10 +140,8 @@ fn emit(
                 output.write_all(&(bytes.len() as u32).to_be_bytes())?;
             }
         }
-        Layout::Ivf { header, count } => {
-            output.write_all(source.slice(0..24)?)?;
-            output.write_all(&count.to_le_bytes())?;
-            output.write_all(source.slice(28..*header)?)?;
+        Layout::Ivf { header } => {
+            output.write_all(header)?;
             for frame in media {
                 raw(output, frame)?;
             }
@@ -188,10 +216,7 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
     let _ = writeln!(out, "## Tracks");
     for track in &session.tracks {
         let track_num = track.id.0;
-        let indexed_samples = session
-            .track_frames(track.id)
-            .len()
-            .saturating_sub(session.track_configs(track.id).len());
+        let indexed_samples = session.indexed_samples(track.id);
         if let Some(info) = &track.container_info {
             let _ = writeln!(
                 out,

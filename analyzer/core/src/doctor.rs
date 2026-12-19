@@ -13,6 +13,7 @@ use crate::{
         DiagnosticId, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, TrackId,
         TrackKind,
     },
+    presentation::Restart,
 };
 
 const VIDEO_REORDER_CAPACITY: usize = 32;
@@ -307,7 +308,12 @@ impl StreamDoctor {
                 frame.kind,
                 FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
             );
-            let timing = is_media.then(|| resolve_timing(frame, context));
+            let has_dts = context.is_none_or(|ctx| ctx.format.has_dts());
+            let has_pts =
+                context.is_none_or(|ctx| ctx.format.has_pts(ctx.frame_times.get(&frame.id)));
+            let timing = (is_media && (has_dts || has_pts)).then(|| resolve_timing(frame, context));
+            let restart = context.map(|ctx| ctx.index.presentation.restart(frame.id));
+            let invalid_header = !frame.is_corrupted && restart == Some(Restart::Damaged);
 
             {
                 let state = self.tracks.entry(track_id).or_default();
@@ -340,7 +346,22 @@ impl StreamDoctor {
             // 1. Track config / keyframe prerequisite + error propagation
             {
                 let state = self.tracks.get_mut(&track_id).expect("track exists");
-                if track_kind == TrackKind::Video {
+                if track_kind == TrackKind::Video && restart == Some(Restart::MissingConfiguration)
+                {
+                    frame.is_error_propagated = true;
+                    state.broken_gop = true;
+                    issues.push(DiagnosticIssue {
+                        id: DiagnosticId(issues.len() as u32),
+                        code: "MISSING_DECODER_CONFIG".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!("Missing configuration for frame #{}", frame.index),
+                        detail: "No validated sequence is available for this frame header."
+                            .to_owned(),
+                        frame_id: Some(frame.id),
+                        packet_id,
+                        timestamp_ms: has_pts.then_some(frame.pts_ms),
+                    });
+                } else if track_kind == TrackKind::Video && !invalid_header {
                     match frame.kind {
                         FrameKind::Config => {
                             state.seen_anchor = true;
@@ -363,11 +384,11 @@ impl StreamDoctor {
                                         ),
                                         frame_id: Some(frame.id),
                                         packet_id,
-                                        timestamp_ms: Some(frame.pts_ms),
+                                        timestamp_ms: has_pts.then_some(frame.pts_ms),
                                     });
                                 }
                             }
-                            state.last_keyframe_dts_ms = Some(frame.dts_ms);
+                            state.last_keyframe_dts_ms = has_dts.then_some(frame.dts_ms);
                         }
                         FrameKind::VideoDelta => {
                             if !state.seen_anchor {
@@ -381,10 +402,10 @@ impl StreamDoctor {
                                         "Delta frame #{} before keyframe/config",
                                         frame.index
                                     ),
-                                    detail: "Inter frame arrived without an antecedent Sequence Header or IDR keyframe on this track.".to_owned(),
+                                    detail: "A dependent frame arrived before a configuration or a random access point on this track.".to_owned(),
                                     frame_id: Some(frame.id),
                                     packet_id,
-                                    timestamp_ms: Some(frame.pts_ms),
+                                    timestamp_ms: has_pts.then_some(frame.pts_ms),
                                 });
                             } else if state.broken_gop && !frame.is_corrupted {
                                 frame.is_error_propagated = true;
@@ -403,8 +424,30 @@ impl StreamDoctor {
                 Self::check_references(frame, picture, ctx.format, issues);
             }
 
-            // 2. Corrupted frame detection + poison downstream delta frames until next IDR
-            if frame.is_corrupted {
+            if let Some(ctx) = context
+                && let Some(missing) = ctx
+                    .index
+                    .presentation
+                    .displays_for_record(frame.id)
+                    .find_map(|d| d.target.err())
+            {
+                frame.is_error_propagated = true;
+                issues.push(DiagnosticIssue {
+                    id: DiagnosticId(issues.len() as u32),
+                    code: "UNRESOLVED_DISPLAY".into(),
+                    severity: DiagnosticSeverity::Error,
+                    title: format!("Unresolved display in frame #{}", frame.index),
+                    detail: format!("The requested picture is unavailable ({missing})."),
+                    frame_id: Some(frame.id),
+                    packet_id,
+                    timestamp_ms: has_pts.then_some(frame.pts_ms),
+                });
+            }
+
+            // Preserve the original draft for replay. A failed contextual parse
+            // blocks remux here and is marked as corruption on the published copy.
+            if frame.is_corrupted || invalid_header {
+                frame.is_error_propagated |= invalid_header;
                 if track_kind == TrackKind::Video {
                     self.tracks
                         .get_mut(&track_id)
@@ -420,10 +463,14 @@ impl StreamDoctor {
                         frame.codec.short_name(),
                         frame.index
                     ),
-                    detail: frame.summary.clone(),
+                    detail: if invalid_header {
+                        "Invalid frame header or missing picture payload.".into()
+                    } else {
+                        frame.summary.clone()
+                    },
                     frame_id: Some(frame.id),
                     packet_id,
-                    timestamp_ms: Some(frame.pts_ms),
+                    timestamp_ms: has_pts.then_some(frame.pts_ms),
                 });
             }
 
@@ -463,6 +510,19 @@ impl StreamDoctor {
                     });
                 }
 
+                // A hidden picture advances decode order without entering the
+                // presentation reorder queue or selecting an A/V sync anchor.
+                self.tracks
+                    .get_mut(&track_id)
+                    .expect("track exists")
+                    .last_dts_us = has_dts.then_some(timing.dts_us);
+                if !has_pts
+                    || context.is_some_and(|ctx| {
+                        ctx.index.presentation.has_display(frame.id) == Some(false)
+                    })
+                {
+                    continue;
+                }
                 if !timing.local_clock {
                     let sync = self
                         .sync_periods
@@ -490,7 +550,6 @@ impl StreamDoctor {
                 };
                 let evicted = {
                     let state = self.tracks.get_mut(&track_id).expect("track exists");
-                    state.last_dts_us = Some(timing.dts_us);
                     state.reorder_buf.push(Reverse(entry));
                     (state.reorder_buf.len() > state.reorder_capacity())
                         .then(|| state.reorder_buf.pop().expect("non-empty").0)
@@ -1565,6 +1624,10 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
+                    sync: None,
+                    edited_ns: None,
+                    delivered: false,
+                    status: crate::ingest::mp4::Mp4DescriptionStatus::Supported,
                     init: PacketId(0),
                     source: SampleSource {
                         description_index: 1,
@@ -1816,6 +1879,10 @@ mod tests {
         let (video, audio, key) = test_video_and_audio_tracks();
         let mk_mp4_record =
             |seq: u64, dts_ms: u64, pts_ms: u64, dur_ms: u32| crate::ingest::mp4::Mp4Record {
+                sync: None,
+                edited_ns: None,
+                delivered: false,
+                status: crate::ingest::mp4::Mp4DescriptionStatus::Supported,
                 init: PacketId(0),
                 source: SampleSource {
                     description_index: 1,
@@ -2358,6 +2425,10 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame_id,
                 crate::ingest::mp4::Mp4Record {
+                    sync: None,
+                    edited_ns: None,
+                    delivered: false,
+                    status: crate::ingest::mp4::Mp4DescriptionStatus::Supported,
                     init: PacketId(0),
                     source: SampleSource {
                         description_index: 1,

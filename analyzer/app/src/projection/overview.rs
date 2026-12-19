@@ -275,9 +275,7 @@ impl SessionState {
                     _ => (AnalysisView::Bitstream, false),
                 };
                 let records = session.track_frames(track.id);
-                let indexed_samples = records
-                    .len()
-                    .saturating_sub(session.track_configs(track.id).len());
+                let indexed_samples = session.indexed_samples(track.id);
                 let (declared_samples, status, status_reason) =
                     if let Some(info) = &track.container_info {
                         let status = if !info.capabilities.indexed {
@@ -300,7 +298,8 @@ impl SessionState {
                     } else {
                         (None, None, None)
                     };
-                let open = if let Some(first) = session.nearest_presentation(track.id, i64::MIN)
+                let open = if indexed_samples > 0
+                    && let Some(first) = session.nearest_presentation(track.id, i64::MIN)
                     && view != AnalysisView::Bitstream
                 {
                     if multiple {

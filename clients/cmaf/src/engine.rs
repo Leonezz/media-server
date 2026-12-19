@@ -142,6 +142,7 @@ impl CmafIngestMuxEngine {
                     direction: TapDir::Tx,
                     kind: TapTransportKind::IsobmffBox {
                         box_type: *hdr.box_type.as_bytes(),
+                        position: None,
                     },
                     payload: bytes.slice(pos..pos + total_sz),
                 },
@@ -405,7 +406,7 @@ mod tests {
                 TapEvent::TransportUnit {
                     id,
                     direction: TapDir::Tx,
-                    kind: TapTransportKind::IsobmffBox { box_type },
+                    kind: TapTransportKind::IsobmffBox { box_type, .. },
                     payload,
                 } => Some((*id, *box_type, payload.clone())),
                 _ => None,
@@ -477,7 +478,7 @@ mod tests {
             .filter_map(|e| match e {
                 TapEvent::TransportUnit {
                     id,
-                    kind: TapTransportKind::IsobmffBox { box_type },
+                    kind: TapTransportKind::IsobmffBox { box_type, .. },
                     payload,
                     ..
                 } => Some((*id, (*box_type, payload.clone()))),
@@ -494,6 +495,7 @@ mod tests {
                     kind:
                         TapTransportKind::IsobmffBox {
                             box_type: [b'm', b'o', b'o', b'f'],
+                            ..
                         },
                     payload,
                     ..

@@ -20,6 +20,7 @@ pub mod inspect;
 pub mod lineage;
 pub mod model;
 pub mod prediction;
+pub mod presentation;
 pub mod reconstruction;
 pub mod schema;
 mod snapshot;
@@ -30,8 +31,8 @@ pub use detect::{InputFormat, LiveProtocol, detect_format};
 pub use doctor::{DiagnosticIssue, DiagnosticSeverity, DoctorConfig, StreamDoctor};
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
-    ExportCapability, ExportPlan, ExportRange, export_doctor_json, export_doctor_markdown,
-    export_sample_bytes,
+    ExportCapability, ExportPlan, ExportRange, ExportRequest, Mp4TrackSelection,
+    export_doctor_json, export_doctor_markdown, export_sample_bytes,
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{InspectView, format_syntax_tree_text, inspect_lineage_node};
@@ -470,6 +471,32 @@ mod tests {
             }
         }
         session
+    }
+
+    #[test]
+    fn enhanced_flv_only_installs_checked_sequences_and_uses_the_bitstream_for_restart() {
+        let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        let config = [0x81, 0, 0x1c, 0, 0x0a, 4, 0x18, 0, 0, 0x11];
+        let mut bad = config;
+        bad[2] = 0x0c;
+        push_video_tag(&mut file, 0, b"\x90av01", &config);
+        push_video_tag(&mut file, 1, b"\xa3av01", &[0x32, 1, 0x30]);
+        push_video_tag(&mut file, 2, b"\x90av01", &bad);
+        push_video_tag(&mut file, 3, b"\x93av01", &[0x32, 1, 0x10]);
+        let s = AnalysisSession::from_bytes("switch.flv", file.into(), None).unwrap();
+        assert_eq!(
+            s.tracks[0].decoder_config.as_deref(),
+            Some(config.as_slice())
+        );
+        assert_eq!(s.frames[1].kind, FrameKind::VideoKey);
+        assert!(s.frames[2].is_corrupted);
+        assert_eq!(s.frames[3].kind, FrameKind::VideoDelta);
+        assert_eq!(s.frames[3].gop_index, 1);
+        let unit = s.sub_units_of(FrameId(2))[0];
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(unit.id));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.raw_bytes.as_ref(), bad);
+        assert!(view.error_message.unwrap().contains("mono_chrome"));
     }
 
     #[test]

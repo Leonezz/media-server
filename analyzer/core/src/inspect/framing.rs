@@ -1,14 +1,12 @@
 //! Inspect the container in packet coordinates, then offset the codec trace once.
-use crate::{
-    AnalysisSession, CodecKind, InspectTarget,
-    ingest::ivf::{IvfFrame, IvfHeader},
-};
+use crate::{AnalysisSession, CodecKind, InspectTarget};
 use codec_av1::obu::Av1ObuStream;
 use codec_h26x::annexb::AnnexB;
 use codec_h264::nalu::NalUnit;
 use codec_hevc::nalu::HevcNalUnit;
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::superframe::Vp9Superframe;
+use ivf_formats::{IvfFrame, IvfHeader};
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     ByteCursor, StructSchema, SyntaxTree, WireCodecError, WireInspect, WireInspectWith, WireSchema,
@@ -146,6 +144,7 @@ pub(super) fn inspect(
 
 #[cfg(test)]
 mod tests {
+    use ivf_formats::IvfHeaderError;
     use std::ops::Range;
 
     use tokio_util::bytes::{BufMut, BytesMut};
@@ -154,7 +153,7 @@ mod tests {
     use super::*;
     use crate::{
         ByteSource, EntityAnchor, ExportRange, FrameId, InputFormat, InspectView, PacketId,
-        export_sample_bytes, ingest::ivf::IvfHeaderError, inspect_lineage_node,
+        export_sample_bytes, inspect_lineage_node,
     };
 
     fn view(session: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
@@ -350,6 +349,52 @@ mod tests {
     }
 
     #[test]
+    fn ivf_invalid_clocks_preserve_the_source_without_synthesizing_a_timeline() {
+        let raw = ivf(b"VP90", &[0x88]);
+        for field in [16..20, 20..24] {
+            let mut bytes = raw.to_vec();
+            bytes[field].fill(0);
+            bytes[38..46].copy_from_slice(&u64::MAX.to_le_bytes());
+            let session = AnalysisSession::from_bytes("clock.ivf", bytes.into(), None).unwrap();
+            assert_eq!(session.frames.len(), 1);
+            assert_eq!(session.ivf_record(FrameId(0)).unwrap().timestamp, u64::MAX);
+            assert!(session.frame_time(FrameId(0)).is_none());
+            assert_eq!(session.frames[0].duration_ms, None);
+            assert!(session.nearest_decode_time(0).is_none());
+            assert!(
+                session
+                    .nearest_presentation(session.tracks[0].id, 0)
+                    .is_none()
+            );
+            assert!(
+                session
+                    .diagnostics
+                    .iter()
+                    .any(|i| i.code == "IVF_INVALID_TIMEBASE")
+            );
+            let packet = packet(&session, 0);
+            assert_eq!(
+                packet.tree.find_by_path("timestamp").unwrap().value,
+                SyntaxValue::UInt(u64::MAX)
+            );
+        }
+    }
+
+    #[test]
+    fn ivf_record_spacing_is_not_a_declared_duration() {
+        let raw = ivf(b"VP90", &[0x88]);
+        let mut bytes = raw.to_vec();
+        bytes[24..28].copy_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&raw[34..]);
+        bytes[51..59].copy_from_slice(&12u64.to_le_bytes());
+        let session = AnalysisSession::from_bytes("vfr.ivf", bytes.into(), None).unwrap();
+        let t = session.frame_time(FrameId(1)).unwrap();
+        assert_eq!((t.ticks, t.numerator, t.denominator), (12, 1001, 30000));
+        assert_eq!(session.frames[1].duration_ms, None);
+        assert_eq!(session.frames[0].duration_ms, None);
+    }
+
+    #[test]
     fn ivf_rejects_a_declared_header_smaller_than_its_fixed_fields() {
         for size in [0u16, 16, 31] {
             let mut raw = ivf(b"VP90", &[0x88]).to_vec();
@@ -411,9 +456,25 @@ mod tests {
     }
 
     #[test]
+    fn av1_rejects_invalid_sequences_and_over_budget_samples_without_losing_the_packet() {
+        for bytes in [vec![0x0a, 1, 0xe0], [0x12, 0].repeat(16_385)] {
+            let session =
+                AnalysisSession::from_bytes("bad.ivf", ivf(b"AV01", &bytes), None).unwrap();
+            assert_eq!(session.frames.len(), 1);
+            assert!(session.frames[0].is_corrupted);
+            assert_eq!(session.summary.keyframe_count, 0);
+            let view = packet(&session, 0);
+            assert!(view.error_message.is_some());
+            assert_eq!(&view.raw_bytes[12..], bytes.as_slice());
+        }
+    }
+
+    #[test]
     fn ivf_packet_and_frame_agree_on_invalid_vp_samples() {
         for (fourcc, payload) in [
             (b"VP80", &[][..]),
+            (b"VP80", &[0x30, 0, 0, 0x9d, 1, 0x2a, 16, 0, 16, 0][..]),
+            (b"VP80", &[0x51, 0, 0, 0x55][..]),
             (b"VP90", &[][..]),
             (b"VP90", &[0x88, 0, 0xc1, 1, 1, 0xc1][..]), // invalid second header
             (b"VP90", &[0x88, 0x8b, 0xc1, 1, 2, 0xc1][..]), // inconsistent sizes
@@ -421,6 +482,8 @@ mod tests {
             let session =
                 AnalysisSession::from_bytes("bad.ivf", ivf(fourcc, payload), None).unwrap();
             assert!(session.frames[0].is_corrupted, "{fourcc:?} {payload:?}");
+            assert_eq!(session.frames[0].gop_index, 0);
+            assert_eq!(session.summary.keyframe_count, 0);
             let view = packet(&session, 0);
             assert!(view.error_message.is_some(), "{fourcc:?} {payload:?}");
             assert_eq!(span(&view, "payload"), 12..12 + payload.len());

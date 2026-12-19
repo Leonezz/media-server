@@ -303,6 +303,34 @@ where
     ScPayload: ScopeTarget,
     F: FnMut(BoxHeader, &mut C::Sub) -> Mp4FormatResult<()>,
 {
+    decode_child_boxes_at(
+        c,
+        box_scope,
+        header_scope,
+        payload_scope,
+        0,
+        |header, sub, _| on_child(header, sub),
+    )
+}
+
+/// Supply the bounded payload range in the enclosing input. Only a fully
+/// validated child length establishes the position of the next sibling.
+pub(crate) fn decode_child_boxes_at<C, ScBox, ScHdr, ScPayload, F>(
+    c: &mut C,
+    box_scope: ScBox,
+    header_scope: ScHdr,
+    payload_scope: ScPayload,
+    base: usize,
+    mut on_child: F,
+) -> Mp4FormatResult<()>
+where
+    C: ByteCursor,
+    ScBox: ScopeTarget,
+    ScHdr: ScopeTarget,
+    ScPayload: ScopeTarget,
+    F: FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
+{
+    let initial = c.remaining();
     let mut idx = 0u32;
     while c.has_remaining() {
         c.scope_indexed(box_scope, idx, |bc| {
@@ -320,7 +348,10 @@ where
                     actual: bc.remaining() as u64,
                 });
             }
-            bc.sub_bytes(payload_scope, payload_len, |sub| on_child(header, sub))
+            let start = base + (initial - bc.remaining());
+            bc.sub_bytes(payload_scope, payload_len, |sub| {
+                on_child(header, sub, start..start + payload_len)
+            })
         })?;
         idx = idx.saturating_add(1);
     }

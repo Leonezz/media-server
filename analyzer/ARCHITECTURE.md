@@ -86,6 +86,10 @@ flowchart TD
 - **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision
   identifies one publication of that source. Dense entity IDs index records within the source.
   A `SessionId` identifies a workspace tab. Two recordings can both have a `FrameId(0)`.
+  A `FrameId` selects an encoded record. The [presentation index](core/src/presentation.rs)
+  links samples, configurations, decode actions, pictures and display events. A display
+  can reuse an earlier picture. Its trigger locates the bytes that requested display,
+  and its picture leads back to the record that produced the image.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
@@ -96,7 +100,7 @@ flowchart TD
   selectable. [Sample export](core/src/export.rs) retains the selected picture's prefix
   and the parameter sets needed for decoding. Trailing zero bytes belong to the packet.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
-  `micros()` converts elapsed presentation ticks. Choose presentation time for display
+  `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.
   ADTS uses the native sample clock until an incompatible rate change. In that case
   ingest converts the entire track, including earlier frames, to 28,224,000 ticks per second.
@@ -145,6 +149,10 @@ progress and immutable prefixes. A single FLV of at least 4 MiB can publish its
 first prefix after 512 records or 2 MiB if still in the first half of the file.
 Subsequent partial snapshots are demand-driven by a requested track and time.
 Multi-file batches and other formats publish completed recordings.
+
+[MP4 ingest](core/src/ingest/mp4/inventory.rs) lists tracks before interpreting samples.
+When a sample description is unsupported, the track retains its container metadata
+and accessible byte ranges. Browsing the recording does not require a decoder.
 
 The [file adapter](gpui/src/stores/engine_store/files.rs) delivers progress and
 results by task ID. A partial tab retains its identity and selection when the
@@ -988,6 +996,10 @@ Preview and output refer to the same immutable snapshot. A failed write leaves
 a [retry](gpui/src/stores/engine_store/export.rs) on its originating tab. It
 preserves the confirmed data and prompts for a new destination. Each attempt
 checks open recordings and the paths of pending file jobs, including hard links.
+
+For MP4, preview and output share the [selected tracks](core/src/export/mp4.rs).
+An ambiguous range requires explicit selection by zero-based Analyzer track number.
+Selecting only video or only audio excludes the other kind.
 
 ## Where to make a change
 

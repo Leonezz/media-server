@@ -1,4 +1,7 @@
 //! One selection and description state for indexed files and both streaming readers.
+mod inventory;
+pub use inventory::{InterpretedSample, SampleInterpreter};
+
 use std::{num::NonZeroU64, sync::Arc};
 
 use bytes::Bytes;
@@ -31,14 +34,60 @@ use crate::{
 // active index, in-band overrides and decode clocks move at a fragment boundary.
 #[derive(Clone)]
 struct SelectedTrack {
-    descriptions: Arc<[DecodedTrackConfig]>,
+    descriptions: Arc<[Option<DecodedTrackConfig>]>,
     active_slot: usize,
+    // The next validated sample must re-establish a description after loss.
+    needs_configuration: bool,
     generation: u64,
     records: Arc<[Option<SourceSpan>]>,
     inband_config: Option<Arc<VideoConfig>>,
     parameters: Option<InbandParameterSets>,
     edit: Option<PresentationEdit>,
     frag: TrackFragmentDefaults,
+}
+
+fn track_defaults(
+    moov: &MovieBox,
+    trak: &TrackBox,
+    read_sample_tables: bool,
+) -> (TrackFragmentDefaults, u32) {
+    let track_id = trak.tkhd.track_id;
+    let stbl = &trak.mdia.minf.stbl;
+    let trex = moov.mvex.as_ref().and_then(|m| m.trex_for_track(track_id));
+    let frag = TrackFragmentDefaults {
+        track_id,
+        timescale: trak.mdia.mdhd.timescale,
+        edit_shift_ns: compute_edit_shift_ns(trak, moov.mvhd.timescale),
+        next_dts_ticks: sum_stts_ticks(trak),
+        stsd_entry_count: u32::try_from(stbl.stsd.entries.len()).unwrap_or(u32::MAX),
+    };
+    // Hybrid files begin on the first chunk. Streaming input starts from trex.
+    let index = stbl
+        .stsc
+        .entries
+        .first()
+        .filter(|_| read_sample_tables && stbl.stsz.sample_count() != 0)
+        .map(|entry| entry.sample_description_index.get())
+        .or_else(|| trex.map(|t| t.default_sample_description_index))
+        .unwrap_or(1);
+    (frag, index)
+}
+
+fn record_spans(trak: &TrackBox, payload: &[u8], header_size: u64) -> Arc<[Option<SourceSpan>]> {
+    trak.mdia
+        .minf
+        .stbl
+        .stsd
+        .entries
+        .iter()
+        .map(|entry| {
+            let range = wire_codec::subslice_byte_range(payload, entry.decoder_record()?)?;
+            Some(SourceSpan {
+                offset: header_size.checked_add(range.start as u64)?,
+                size: u32::try_from(range.len()).ok()?,
+            })
+        })
+        .collect()
 }
 
 impl SelectedTrack {
@@ -48,46 +97,48 @@ impl SelectedTrack {
         descriptions: Vec<DecodedTrackConfig>,
         read_sample_tables: bool,
     ) -> Mp4AdapterResult<Self> {
-        let track_id = trak.tkhd.track_id;
-        let stbl = &trak.mdia.minf.stbl;
-        let trex = moov
-            .mvex
-            .as_ref()
-            .and_then(|m| m.trex_for_track(track_id))
-            .copied();
-        let stbl_end_dts_ticks = sum_stts_ticks(trak);
-        let frag = TrackFragmentDefaults {
-            track_id,
-            timescale: trak.mdia.mdhd.timescale,
-            edit_shift_ns: compute_edit_shift_ns(trak, moov.mvhd.timescale),
-            next_dts_ticks: stbl_end_dts_ticks,
-            stsd_entry_count: u32::try_from(descriptions.len()).unwrap_or(u32::MAX),
-        };
-        // A hybrid file starts on its first chunk. Streaming readers begin
-        // directly on fragments, where trex supplies the default for tfhd.
-        let index = stbl
-            .stsc
-            .entries
-            .first()
-            .filter(|_| read_sample_tables && stbl.stsz.sample_count() != 0)
-            .map(|entry| entry.sample_description_index.get())
-            .or_else(|| trex.map(|t| t.default_sample_description_index))
-            .unwrap_or(1);
+        let (frag, index) = track_defaults(moov, trak, read_sample_tables);
         let initial_slot = frag.description_slot(index)?;
-        Ok(Self {
+        Ok(Self::from_entries(
+            moov,
+            trak,
+            frag,
+            initial_slot,
+            descriptions.into_iter().map(Some).collect(),
+        ))
+    }
+
+    fn from_entries(
+        moov: &MovieBox,
+        trak: &TrackBox,
+        frag: TrackFragmentDefaults,
+        initial_slot: usize,
+        descriptions: Vec<Option<DecodedTrackConfig>>,
+    ) -> Self {
+        let edit = frag
+            .next_dts_ticks
+            .and_then(|ticks| PresentationEdit::from_track(trak, moov.mvhd.timescale, ticks));
+        Self {
             descriptions: descriptions.into(),
             active_slot: initial_slot,
+            needs_configuration: false,
             generation: 0,
             records: Arc::default(),
             inband_config: None,
             parameters: None,
-            edit: PresentationEdit::from_track(trak, moov.mvhd.timescale, stbl_end_dts_ticks),
+            edit,
             frag,
-        })
+        }
     }
 
     fn description(&self) -> &DecodedTrackConfig {
-        &self.descriptions[self.active_slot]
+        self.entry(self.active_slot)
+    }
+
+    fn entry(&self, slot: usize) -> &DecodedTrackConfig {
+        self.descriptions[slot]
+            .as_ref()
+            .expect("admitted description")
     }
 
     fn source(&self, payload: SamplePayload) -> SampleSource {
@@ -133,12 +184,15 @@ impl SelectedTrack {
         let slot = self
             .frag
             .description_slot(sample.sample_description_index)?;
-        let changed = slot != self.active_slot;
+        let changed = self.needs_configuration || slot != self.active_slot;
         let dts_ns = u64::try_from(sample.dts_ns.max(0)).map_err(|_| {
             Mp4AdapterError::InvalidSampleTable("sample DTS exceeds u64 nanoseconds".into())
         })?;
         let mut emit_config = changed;
-        let frame = match &self.descriptions[slot] {
+        let frame = match self.descriptions[slot]
+            .as_ref()
+            .expect("admitted description")
+        {
             DecodedTrackConfig::Video {
                 codec,
                 config,
@@ -244,6 +298,7 @@ impl SelectedTrack {
             })?;
         }
         self.active_slot = slot;
+        self.needs_configuration = false;
         Ok((emit_config.then(|| self.config_frame(dts_ns)), frame))
     }
 }
@@ -488,22 +543,7 @@ impl DemuxTracks {
                 .iter()
                 .find(|t| t.tkhd.track_id == track.frag.track_id)
             {
-                track.records = trak
-                    .mdia
-                    .minf
-                    .stbl
-                    .stsd
-                    .entries
-                    .iter()
-                    .map(|entry| {
-                        let bytes = entry.decoder_record()?;
-                        let range = wire_codec::subslice_byte_range(payload, bytes)?;
-                        Some(SourceSpan {
-                            offset: header_size + range.start as u64,
-                            size: u32::try_from(range.len()).ok()?,
-                        })
-                    })
-                    .collect();
+                track.records = record_spans(trak, payload, header_size);
             }
         }
     }
@@ -689,7 +729,7 @@ impl PendingFragment {
     }
 }
 
-fn sum_stts_ticks(track: &TrackBox) -> u64 {
+fn sum_stts_ticks(track: &TrackBox) -> Option<u64> {
     track
         .mdia
         .minf
@@ -697,8 +737,8 @@ fn sum_stts_ticks(track: &TrackBox) -> u64 {
         .stts
         .entries
         .iter()
-        .fold(0u64, |acc, e| {
-            acc.saturating_add(u64::from(e.sample_count).saturating_mul(u64::from(e.sample_delta)))
+        .try_fold(0u64, |acc, e| {
+            acc.checked_add(u64::from(e.sample_count) * u64::from(e.sample_delta))
         })
 }
 
@@ -712,26 +752,44 @@ fn decode_track_stsd_entries(
             "track {id} has empty stsd"
         )));
     }
-    let mut decoded_entries = Vec::with_capacity(trak.mdia.minf.stbl.stsd.entries.len());
-    for (slot, entry) in trak.mdia.minf.stbl.stsd.entries.iter().enumerate() {
-        let decoded = decode_sample_entry(entry).ctx(Mp4AdapterError::DecodeDescription, |e| {
-            frame!("mp4.decode_description", description_index = slot + 1)
-                .with_reason(e.diagnostic())
-        })?;
-        let matches_handler = matches!(
-            (&desired_handler, &decoded),
-            (HandlerType::Video, DecodedTrackConfig::Video { .. })
-                | (HandlerType::Audio, DecodedTrackConfig::Audio { .. })
-        );
-        if !matches_handler {
-            return Err(Mp4AdapterError::InvalidSampleTable(format!(
-                "track {id} stsd entry does not match handler {:?}",
-                trak.mdia.hdlr.handler_type
-            )));
-        }
-        decoded_entries.push(decoded);
+    (0..trak.mdia.minf.stbl.stsd.entries.len())
+        .map(|slot| decode_description(trak, desired_handler, slot))
+        .collect()
+}
+
+fn decode_description(
+    trak: &TrackBox,
+    desired_handler: HandlerType,
+    slot: usize,
+) -> Mp4AdapterResult<DecodedTrackConfig> {
+    let id = trak.tkhd.track_id;
+    let entry = &trak.mdia.minf.stbl.stsd.entries[slot];
+    if !crate::inventory::local_data(trak, entry) {
+        return Err(Mp4AdapterError::NonLocalData {
+            track_id: id,
+            index: entry.data_reference_index(),
+        });
     }
-    Ok(decoded_entries)
+    let decoded = decode_sample_entry(entry).ctx(Mp4AdapterError::DecodeDescription, |e| {
+        frame!("mp4.decode_description", description_index = slot + 1).with_reason(e.diagnostic())
+    })?;
+    if let Some(aot) = crate::inventory::unsupported_audio_object_type(&decoded) {
+        return Err(Mp4AdapterError::UnsupportedCodec(format!(
+            "MPEG-4 audio object type {aot}"
+        )));
+    }
+    let matches_handler = matches!(
+        (&desired_handler, &decoded),
+        (HandlerType::Video, DecodedTrackConfig::Video { .. })
+            | (HandlerType::Audio, DecodedTrackConfig::Audio { .. })
+    );
+    if !matches_handler {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {id} stsd entry does not match handler {:?}",
+            trak.mdia.hdlr.handler_type
+        )));
+    }
+    Ok(decoded)
 }
 
 #[derive(Default)]
@@ -790,7 +848,7 @@ fn select_track<'a>(
     Ok(None)
 }
 
-fn declared_duration(moov: &MovieBox) -> Option<u64> {
+pub fn declared_duration(moov: &MovieBox) -> Option<u64> {
     // mvhd is already expressed on the edited movie timeline. When its
     // duration is unknown, prefer mehd, then use the latest presentation end
     // across all samples (decode order need not match presentation order).

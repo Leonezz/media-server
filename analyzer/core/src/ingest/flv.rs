@@ -1,12 +1,13 @@
 use std::ops::Range;
 
-use super::{extract_avcc_ps_subunits, split_length_prefixed_sub_units};
+use super::{av1::Av1Index, extract_avcc_ps_subunits, split_length_prefixed_sub_units, vp};
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_opus::{
     head::{OpusChannelMapping, OpusHead},
     packet::OpusPacketSummary,
 };
+use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use flv_formats::{
     header::FLVHeader,
     tag::{
@@ -102,6 +103,8 @@ pub struct FlvTagIndexer {
     multitrack_audio_idx: Option<usize>,
     script_track_idx: Option<usize>,
     current_gop_index: u32,
+    av1: Av1Index,
+    invalid_vp_config: bool,
 }
 
 impl FlvTagIndexer {
@@ -384,6 +387,8 @@ fn process_decoded_flv_tag(
         multitrack_audio_idx,
         script_track_idx,
         current_gop_index,
+        av1,
+        invalid_vp_config,
     } = indexer;
     let mut config = draft.container_configs.flv.current();
     let frame_id = FrameId(draft.frames.len() as u32);
@@ -394,7 +399,7 @@ fn process_decoded_flv_tag(
 
     match &tag.body_with_filter.body {
         FLVTagBody::Video { header, body } => {
-            let (codec, frame_kind, cts_ms, is_seq_hdr, mut summary) =
+            let (codec, mut frame_kind, cts_ms, is_seq_hdr, mut summary) =
                 classify_video_header(header);
             let track_id = ensure_track(
                 &mut draft.tracks,
@@ -411,10 +416,6 @@ fn process_decoded_flv_tag(
             {
                 track.codec = codec.clone();
                 track.label = format!("Video ({})", codec.short_name());
-            }
-
-            if frame_kind == FrameKind::VideoKey {
-                *current_gop_index = current_gop_index.saturating_add(1);
             }
 
             let payload_range = subslice_file_range(tag_range.start, base_ptr, body, tag_range.end);
@@ -498,23 +499,54 @@ fn process_decoded_flv_tag(
                                 inspect_target: InspectTarget::Av1Config,
                             });
                             sub_unit_ids.push(id);
+                            let mut candidate = Av1Index::default();
                             if let Ok(record) =
                                 Av1CodecConfigurationRecord::decode_exact(body.clone())
                             {
-                                draft.tracks[track_id.0 as usize].decoder_config =
-                                    Some(body.clone());
                                 let start = payload_range.end - record.config_obus.len();
-                                let (_, malformed) = super::av1::Av1Index::default()
-                                    .collect_payload(
-                                        record.config_obus,
-                                        start,
-                                        frame_id,
-                                        &mut draft.sub_units,
-                                        &mut sub_unit_ids,
-                                    );
-                                frame_corrupted = malformed;
+                                let parsed = candidate.collect_payload(
+                                    record.config_obus.clone(),
+                                    start,
+                                    frame_id,
+                                    &mut draft.sub_units,
+                                    &mut sub_unit_ids,
+                                );
+                                frame_corrupted =
+                                    parsed.is_err() || record.parse_sequence_header().is_err();
                             } else {
                                 frame_corrupted = true;
+                            }
+                            if frame_corrupted {
+                                av1.invalidate();
+                            } else {
+                                *av1 = candidate;
+                                draft.tracks[track_id.0 as usize].decoder_config =
+                                    Some(body.clone());
+                            }
+                        }
+                        CodecKind::Vp8 | CodecKind::Vp9 => {
+                            let kind = if codec == CodecKind::Vp8 {
+                                VpCodec::Vp8
+                            } else {
+                                VpCodec::Vp9
+                            };
+                            let id = SubUnitId(draft.sub_units.len() as u32);
+                            draft.sub_units.push(SubUnit {
+                                id,
+                                frame_id,
+                                kind: SubUnitKind::VpCodecConfig,
+                                label: "VPCodecConfigurationRecord (vpcC)".into(),
+                                byte_range: payload_range.clone(),
+                                inspect_target: InspectTarget::VpCodecConfig,
+                            });
+                            sub_unit_ids.push(id);
+                            frame_corrupted =
+                                VpCodecConfigurationRecord::decode_vpcc_flexible(body, kind)
+                                    .is_err();
+                            *invalid_vp_config = frame_corrupted;
+                            if !frame_corrupted {
+                                draft.tracks[track_id.0 as usize].decoder_config =
+                                    Some(body.clone());
                             }
                         }
                         _ => {}
@@ -536,37 +568,49 @@ fn process_decoded_flv_tag(
                 } else {
                     match codec {
                         CodecKind::Av1 => {
-                            let (_, malformed) = super::av1::Av1Index::default().collect_payload(
+                            let parsed = av1.collect_payload(
                                 body.clone(),
                                 payload_range.start,
                                 frame_id,
                                 &mut draft.sub_units,
                                 &mut sub_unit_ids,
                             );
-                            frame_corrupted = malformed;
+                            frame_corrupted = parsed.is_err();
+                            frame_kind = parsed.unwrap_or(FrameKind::VideoDelta);
                         }
                         CodecKind::Vp8 | CodecKind::Vp9 => {
-                            let (kind, target) = if codec == CodecKind::Vp8 {
-                                (SubUnitKind::Vp8Frame, InspectTarget::Vp8Frame)
+                            let kind = if codec == CodecKind::Vp8 {
+                                VpCodec::Vp8
                             } else {
-                                (SubUnitKind::Vp9Frame, InspectTarget::Vp9FrameHeader)
+                                VpCodec::Vp9
                             };
-                            let sub_id = SubUnitId(draft.sub_units.len() as u32);
-                            draft.sub_units.push(SubUnit {
-                                id: sub_id,
-                                frame_id,
+                            let sample = vp::index_sample(
                                 kind,
-                                label: format!("{} Frame", codec.short_name()),
-                                byte_range: payload_range.clone(),
-                                inspect_target: target,
-                            });
-                            sub_unit_ids.push(sub_id);
+                                body.clone(),
+                                payload_range.start,
+                                frame_id,
+                                &mut draft.sub_units,
+                                &mut sub_unit_ids,
+                            );
+                            frame_corrupted = sample.is_err();
+                            frame_kind = if matches!(sample, Ok(true)) && !*invalid_vp_config {
+                                FrameKind::VideoKey
+                            } else {
+                                FrameKind::VideoDelta
+                            };
                         }
                         _ => {}
                     }
                 }
             }
 
+            if frame_kind == FrameKind::VideoKey {
+                if frame_corrupted || tag.tag_header.filter_enabled || body.is_empty() {
+                    frame_kind = FrameKind::VideoDelta;
+                } else {
+                    *current_gop_index = current_gop_index.saturating_add(1);
+                }
+            }
             let pts_ms = dts_ms + cts_ms;
             draft.packets.push(PacketRecord {
                 id: packet_id,

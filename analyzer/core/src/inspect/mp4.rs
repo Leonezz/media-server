@@ -19,7 +19,8 @@ use wire_codec::{
 
 use super::{InspectView, VideoParameters, inspect_target_bytes};
 use crate::{
-    AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, MediaFrame, ingest::mp4::Mp4Record,
+    AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, MediaFrame,
+    ingest::mp4::{Mp4DescriptionStatus, Mp4Record},
 };
 
 #[derive(WireSchema)]
@@ -34,6 +35,10 @@ struct Samples;
 #[wire(name = "mp4_sample")]
 #[wire_computed(track_id)]
 #[wire_computed(sample_description_index)]
+#[wire_computed(configuration_generation)]
+#[wire_computed(container_sync)]
+#[wire_computed(sync_explicit)]
+#[wire_computed(delivered)]
 #[wire_computed(discontinuity_sequence)]
 #[wire_computed(timescale, unit = "ticks/s")]
 #[wire_computed(source_dts, unit = "ticks")]
@@ -59,6 +64,16 @@ impl WireInspectWith<&Mp4Record> for Sample {
         c.computed(f.sample_description_index, || {
             (SyntaxValue::UInt(r.source.description_index.into()), None)
         });
+        if r.config.is_some() {
+            c.computed(f.configuration_generation, || {
+                (SyntaxValue::UInt(r.source.generation), None)
+            });
+        }
+        if let Some(sync) = r.sync {
+            c.computed(f.container_sync, || (SyntaxValue::Bool(sync.is_sync), None));
+            c.computed(f.sync_explicit, || (SyntaxValue::Bool(sync.explicit), None));
+        }
+        c.computed(f.delivered, || (SyntaxValue::Bool(r.delivered), None));
         if let Some(sequence) = r.discontinuity_sequence {
             c.computed(f.discontinuity_sequence, || {
                 (SyntaxValue::UInt(sequence), None)
@@ -99,6 +114,9 @@ pub(super) fn inspect_sample(
     let Some(parent) = tree.find_by_path("sample_data").map(|n| n.id) else {
         return (raw, tree, error);
     };
+    if frame.kind == FrameKind::Unit && record.status != Mp4DescriptionStatus::Supported {
+        return (raw, tree, error);
+    }
     let parsed = match frame.codec {
         CodecKind::Opus => Some(super::trace(OpusPacket::inspect_bytes(slice.clone()))),
         CodecKind::Aac => None, // An MP4 AAC access unit does not have an ADTS header.
@@ -225,11 +243,20 @@ pub(super) fn inspect_box(
             return super::from_report(slice, TrakBoxFrame::inspect_bytes(slice.clone()));
         }
     }
-    let report = Mp4Box::inspect_bytes(slice.clone());
-    let mut tree = report.tree;
-    let parsed = match report.parsed {
-        Err(e) => return (slice.clone(), tree, Some(e.to_string())),
-        Ok(parsed) => parsed,
+    let strict = Mp4Box::inspect_bytes(slice.clone());
+    let (parsed, mut tree, error) = match strict.parsed {
+        Ok(parsed) => (parsed, strict.tree, None),
+        Err(e) => {
+            let error = Some(e.to_string());
+            if slice.get(4..8) != Some(b"moov") {
+                return (slice.clone(), strict.tree, error);
+            }
+            let recovered = Mp4Box::inspect_inventory(slice.clone());
+            let Ok(parsed) = recovered.parsed else {
+                return (slice.clone(), strict.tree, error);
+            };
+            (parsed, recovered.tree, error)
+        }
     };
     if let ByteBacking::StreamSlice { layer_range, .. } = backing {
         match parsed {
@@ -264,7 +291,7 @@ pub(super) fn inspect_box(
             _ => {}
         }
     }
-    (slice.clone(), tree, None)
+    (slice.clone(), tree, error)
 }
 
 // One page of sample descriptors, never the full set of access-unit syntax.

@@ -41,7 +41,7 @@ impl VideoParameters {
     }
 }
 
-pub(super) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
+pub(crate) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
     match *kind {
         SubUnitKind::AvcDecoderConfig | SubUnitKind::HevcDecoderConfig => true,
         SubUnitKind::H264Nalu { nal_type } => {

@@ -86,6 +86,15 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
             t!("failure_annexb", locale = locale, bytes = bytes)
         }
         E::InvalidRange(_) => t!("failure_range", locale = locale),
+        E::AmbiguousMp4Tracks { first, second } => {
+            t!(
+                "failure_mp4_tracks",
+                locale = locale,
+                first = first,
+                second = second
+            )
+        }
+        E::InvalidMp4Selection => t!("failure_mp4_selection", locale = locale),
         E::InspectionUnavailable(_) => t!("failure_inspect", locale = locale),
         E::FilterSyntax { offset, source, .. } => {
             let reason = match source {
@@ -111,6 +120,19 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mp4_selection_errors_identify_the_conflicting_tracks_in_both_languages() {
+        let conflict = AnalyzerError::AmbiguousMp4Tracks {
+            first: 1,
+            second: 4,
+        };
+        for (locale, select) in [("en", "Select"), ("zh-CN", "选择")] {
+            let text = analyzer_error(&conflict, locale);
+            assert!(text.contains("#1") && text.contains("#4") && text.contains(select));
+            assert!(analyzer_error(&AnalyzerError::InvalidMp4Selection, locale).contains(select));
+        }
+    }
 
     #[test]
     fn localized_errors_preserve_byte_offsets_without_input_values() {

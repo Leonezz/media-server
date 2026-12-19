@@ -809,7 +809,7 @@ fn invalid_later_traf_cannot_advance_an_earlier_tracks_clock() {
         track_id: 1,
         timescale: NonZeroU32::new(90_000).unwrap(),
         edit_shift_ns: 0,
-        next_dts_ticks: 7,
+        next_dts_ticks: Some(7),
         stsd_entry_count: 2,
     };
     let mut audio = TrackFragmentDefaults {
@@ -817,7 +817,111 @@ fn invalid_later_traf_cannot_advance_an_earlier_tracks_clock() {
         ..video.clone()
     };
     assert!(resolve_moof_samples(&moof, 0, Some(&mut video), Some(&mut audio), &[]).is_err());
-    assert_eq!((video.next_dts_ticks, audio.next_dts_ticks), (7, 7));
+    assert_eq!(
+        (video.next_dts_ticks, audio.next_dts_ticks),
+        (Some(7), Some(7))
+    );
+}
+
+#[test]
+fn a_lost_fragment_clock_requires_its_own_tfdt_even_with_known_offsets() {
+    use std::collections::HashMap;
+
+    use mp4_adapter::{
+        errors::Mp4AdapterError,
+        fragment::{TrackFragmentDefaults, index_fragment, resolve_moof_samples},
+    };
+
+    let init = description_init(1);
+    let (_, raw) = extract_top_level_boxes(&init).remove(1);
+    let defaults = MovieBox::decode_exact(raw).unwrap().mvex.unwrap().trexs;
+    let fragment = description_fragment(1, None, &len_prefixed_sample(TEST_IDR_NALU), true);
+    let (_, raw) = extract_top_level_boxes(&fragment).remove(0);
+    let mut moof = MovieFragmentBox::decode_exact(raw).unwrap();
+    moof.trafs[0].tfdt.as_mut().unwrap().base_media_decode_time = u64::MAX;
+    let mut video = TrackFragmentDefaults {
+        track_id: 1,
+        timescale: NonZeroU32::new(90_000).unwrap(),
+        edit_shift_ns: 0,
+        next_dts_ticks: Some(7),
+        stsd_entry_count: 2,
+    };
+    let mut audio = TrackFragmentDefaults {
+        track_id: 2,
+        timescale: NonZeroU32::new(48_000).unwrap(),
+        ..video.clone()
+    };
+    let err =
+        resolve_moof_samples(&moof, 0, Some(&mut video), Some(&mut audio), &defaults).unwrap_err();
+    let Mp4AdapterError::FragmentLayout(issue) = err else {
+        panic!("unexpected layout error {err:?}")
+    };
+    assert_eq!(
+        (issue.track_id, issue.traf, issue.run, issue.sample),
+        (1, 0, 0, 0)
+    );
+    assert_eq!(
+        (video.next_dts_ticks, audio.next_dts_ticks),
+        (Some(7), Some(7))
+    );
+
+    let mut tracks = HashMap::from([(1, video), (2, audio)]);
+    let mut tfdt = moof.trafs[0].tfdt;
+    for step in 0..2 {
+        let index =
+            index_fragment(moof.encode_to_bytes().unwrap(), 0, &mut tracks, &defaults).unwrap();
+        assert_eq!(index.issues.len(), 1);
+        assert_eq!(index.issues[0].track_id, 1);
+        assert!(index.trailing_gaps.contains(&1));
+        assert_eq!(tracks[&1].next_dts_ticks, None);
+        assert_eq!(index.samples.len(), 1);
+        assert_eq!(index.samples[0].track_id, 2);
+        assert_eq!(index.samples[0].sample.clock.dts, step * 1024);
+        for traf in &mut moof.trafs {
+            traf.tfdt = None;
+        }
+    }
+    tfdt.as_mut().unwrap().base_media_decode_time = 6000;
+    moof.trafs[0].tfdt = tfdt;
+    let recovered =
+        index_fragment(moof.encode_to_bytes().unwrap(), 0, &mut tracks, &defaults).unwrap();
+    assert!(recovered.issues.is_empty() && recovered.trailing_gaps.is_empty());
+    assert_eq!(recovered.samples.len(), 2);
+    assert_eq!(tracks[&1].next_dts_ticks, Some(9000));
+    assert_eq!(tracks[&2].next_dts_ticks, Some(3072));
+}
+
+#[test]
+fn an_empty_duration_traf_does_not_move_either_decode_cursor() {
+    use mp4_adapter::fragment::{TrackFragmentDefaults, index_fragment, resolve_moof_samples};
+    use std::collections::HashMap;
+
+    let fragment = description_fragment(4, None, &len_prefixed_sample(TEST_IDR_NALU), true);
+    let (_, raw) = extract_top_level_boxes(&fragment).remove(0);
+    let mut moof = MovieFragmentBox::decode_exact(raw).unwrap();
+    moof.trafs.truncate(1);
+    let traf = &mut moof.trafs[0];
+    traf.tfhd.full_header.flags |= TfhdFlags::DURATION_IS_EMPTY;
+    traf.truns.clear();
+    assert_eq!(traf.tfdt.unwrap().base_media_decode_time, 9_000);
+    let mut video = TrackFragmentDefaults {
+        track_id: 1,
+        timescale: NonZeroU32::new(90_000).unwrap(),
+        edit_shift_ns: 0,
+        next_dts_ticks: Some(7),
+        stsd_entry_count: 2,
+    };
+    let mut tracks = HashMap::from([(1, video.clone())]);
+    assert!(
+        resolve_moof_samples(&moof, 0, Some(&mut video), None, &[])
+            .unwrap()
+            .is_empty()
+    );
+    let index = index_fragment(moof.encode_to_bytes().unwrap(), 0, &mut tracks, &[]).unwrap();
+    assert_eq!(index.declared_counts, [(1, 0)]);
+    assert!(index.samples.is_empty());
+    assert_eq!(video.next_dts_ticks, Some(7));
+    assert_eq!(tracks[&1].next_dts_ticks, Some(7));
 }
 
 #[test]

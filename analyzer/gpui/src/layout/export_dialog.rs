@@ -2,10 +2,13 @@ use std::borrow::Cow;
 use std::{cell::Cell, num::ParseIntError, sync::Arc};
 
 use analyzer_app::SessionState;
-use analyzer_core::{AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange};
+use analyzer_core::{
+    AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange, ExportRequest,
+    MediaTrack, Mp4TrackSelection, TrackKind,
+};
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -14,7 +17,7 @@ use gpui_kit::component::{
 use rust_i18n::t;
 
 use crate::{
-    components::{action, bytes, primary, readout, tool},
+    components::{action, bytes, choice, primary, readout, tool},
     design::{colors, metrics},
 };
 
@@ -109,6 +112,7 @@ fn preview(
     first: &str,
     last: &str,
     align: bool,
+    mp4_tracks: Option<Mp4TrackSelection>,
 ) -> Result<ExportPlan, PreviewError> {
     let Some(max) = session.frames.len().checked_sub(1) else {
         return Err(PreviewError::Empty);
@@ -136,10 +140,13 @@ fn preview(
         return Err(PreviewError::Reversed { start, end });
     }
     session
-        .export_plan(ExportRange {
-            start_frame: start,
-            end_frame: end,
-            snap_to_gop_idr: align,
+        .export_plan(ExportRequest {
+            mp4_tracks,
+            range: ExportRange {
+                start_frame: start,
+                end_frame: end,
+                snap_to_gop_idr: align,
+            },
         })
         .map_err(PreviewError::Plan)
 }
@@ -203,6 +210,15 @@ fn plan_warnings(session: &AnalysisSession, plan: &ExportPlan) -> Vec<String> {
         warnings.push(t!("export_dependent", frame = first.id.0).into_owned());
     }
     warnings
+}
+
+/// The session number is the selection key. A source ID can recur in a later moov.
+fn track_label(track: &MediaTrack) -> String {
+    let mut label = format!("#{} {}", track.id.0, track.codec.short_name());
+    if let (Some(source), Some(init)) = (track.source_track_id, track.init_packet) {
+        label.push_str(&format!(" · MP4 ID {source} · moov #{}", init.0));
+    }
+    label
 }
 
 fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
@@ -278,6 +294,21 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
             range_label(start, end),
             true,
         ));
+    if let Some(tracks) = plan.mp4_tracks() {
+        let included = [tracks.video, tracks.audio]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| session.track(id))
+            .map(track_label)
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        details = details.child(row(
+            "export-tracks-included",
+            t!("export_tracks"),
+            included,
+            true,
+        ));
+    }
     if start < requested {
         details = details.child(row(
             "export-alignment",
@@ -325,13 +356,14 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
         )
 }
 
-type Completion = Box<dyn FnOnce(Option<ExportRange>, &mut App)>;
+type Completion = Box<dyn FnOnce(Option<ExportRequest>, &mut App)>;
 
 struct ExportDialog {
     session: Arc<AnalysisSession>,
     title: String,
     source_hint: String,
     align: bool,
+    mp4_tracks: Option<Mp4TrackSelection>,
     presets: Presets,
     start: Entity<InputState>,
     end: Entity<InputState>,
@@ -343,7 +375,7 @@ pub(crate) fn open(
     tab: &SessionState,
     window: &mut Window,
     cx: &mut App,
-    complete: impl FnOnce(Option<ExportRange>, &mut App) + 'static,
+    complete: impl FnOnce(Option<ExportRequest>, &mut App) + 'static,
 ) {
     let presets = Presets::new(tab);
     let (first, last) = presets.initial();
@@ -366,6 +398,7 @@ pub(crate) fn open(
             title: tab.title.clone(),
             source_hint: source_hint(tab),
             align: true,
+            mp4_tracks: None,
             presets,
             start,
             end,
@@ -420,6 +453,7 @@ impl ExportDialog {
             &self.start.read(cx).value(),
             &self.end.read(cx).value(),
             self.align,
+            self.mp4_tracks,
         )
     }
 
@@ -428,8 +462,54 @@ impl ExportDialog {
             && let Some(complete) = self.complete.take()
         {
             window.close_dialog(cx);
-            complete(Some(preview.output), cx);
+            complete(Some(preview.request()), cx);
         }
+    }
+
+    fn track_choices(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let choices = self.session.tracks.iter().filter_map(|track| {
+            let kind = track.kind;
+            let label = match kind {
+                TrackKind::Audio => t!("action_audio"),
+                TrackKind::Video => t!("action_video"),
+                _ => return None,
+            };
+            let id = track.id;
+            let mut next = self.mp4_tracks.unwrap_or_default();
+            let slot = if kind == TrackKind::Video {
+                &mut next.video
+            } else {
+                &mut next.audio
+            };
+            let selected = *slot == Some(id);
+            *slot = (!selected).then_some(id);
+            let text = format!("{label} {}", track_label(track));
+            Some(
+                choice(("export-track", id.0 as usize), selected)
+                    .label(text.clone())
+                    .accessibility_label(format!("{} · {text}", t!("export_tracks")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mp4_tracks = Some(next);
+                        cx.notify();
+                    })),
+            )
+        });
+        div()
+            .id("export-tracks")
+            .max_h(metrics().row * 3.)
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                choice("export-auto-tracks", self.mp4_tracks.is_none())
+                    .label(t!("export_auto_tracks"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mp4_tracks = None;
+                        cx.notify();
+                    })),
+            )
+            .children(choices)
     }
 
     fn set_range(
@@ -486,6 +566,12 @@ impl Render for ExportDialog {
                 .child(div().text_xs().child(label.clone()))
                 .child(Input::new(state).small().aria_label(label))
         };
+        let mp4 = self.session.export_capability() == ExportCapability::RemuxMp4;
+        let rules = if mp4 {
+            t!("export_mp4_help")
+        } else {
+            t!("export_help")
+        };
         let source = format!("{} · #0–#{}", self.source_hint, self.presets.all.1);
         div()
             .w_full()
@@ -525,11 +611,12 @@ impl Render for ExportDialog {
                     .child(input(t!("export_start"), &self.start))
                     .child(input(t!("export_end"), &self.end)),
             )
+            .children(mp4.then(|| self.track_choices(cx)))
             .child(
-                readout("export-rules", t!("export_help"))
+                readout("export-rules", rules.clone())
                     .text_size(metrics().small)
                     .text_color(colors::text_secondary())
-                    .child(t!("export_help")),
+                    .child(rules),
             )
             .children(
                 self.session
@@ -593,13 +680,30 @@ mod tests {
         first: &str,
         last: &str,
     ) -> Result<ExportPlan, PreviewError> {
-        super::preview(session, first, last, true)
+        super::preview(session, first, last, true, None)
     }
 
     fn tab() -> SessionState {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
         SessionState::new(SessionId(1), "demo".into(), None, false, session).0
+    }
+
+    #[test]
+    fn export_labels_disambiguate_the_same_source_track_across_initializations() {
+        use analyzer_core::{PacketId, TrackId};
+        let mut track = tab().session.tracks[0].clone();
+        track.id = TrackId(0);
+        track.source_track_id = Some(7);
+        track.init_packet = Some(PacketId(1));
+        let first = track_label(&track);
+        assert!(first.starts_with("#0 "));
+        assert!(first.ends_with("MP4 ID 7 · moov #1"));
+        track.id = TrackId(2);
+        track.init_packet = Some(PacketId(8));
+        let later = track_label(&track);
+        assert!(later.starts_with("#2 "));
+        assert!(later.ends_with("MP4 ID 7 · moov #8"));
     }
 
     #[test]
@@ -716,7 +820,7 @@ mod tests {
     fn first_picture_dependencies_are_visible_even_when_the_range_starts_with_audio() {
         // The shipped demo has a shorter first GOP than the parser fixture.
         let s = demo::http_flv_demo(analyzer_decode::build_decodable_demo_flv_bytes()).unwrap();
-        let plan = super::preview(&s, "4", "9", false).unwrap();
+        let plan = super::preview(&s, "4", "9", false, None).unwrap();
         let first = plan.first_picture.unwrap();
         assert!(first.0 > 4);
         assert_eq!(
@@ -740,7 +844,7 @@ mod tests {
         let clip = preview(&tab.session, "4", "7").unwrap();
         assert_eq!(clip.requested_start, 4);
         assert_eq!(clip.config_count, 2);
-        let exact = super::preview(&tab.session, "4", "7", false).unwrap();
+        let exact = super::preview(&tab.session, "4", "7", false, None).unwrap();
         assert_eq!(exact.output.start_frame, 4);
         assert_eq!(
             exact.total_bytes,

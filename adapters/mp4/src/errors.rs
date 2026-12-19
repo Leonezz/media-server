@@ -50,6 +50,9 @@ pub enum Mp4AdapterError {
     #[error("invalid fragmented MP4 stream: {0}")]
     InvalidFragment(String),
 
+    #[error("invalid fragment layout at {0}")]
+    FragmentLayout(#[from] crate::fragment::FragmentIssue),
+
     #[context]
     #[error("could not decode MP4 track")]
     DecodeTrack,
@@ -76,6 +79,9 @@ pub enum Mp4AdapterError {
 
     #[error("unsupported MP4 codec or track configuration: {0}")]
     UnsupportedCodec(String),
+
+    #[error("track {track_id} data reference {index} does not identify local media")]
+    NonLocalData { track_id: u32, index: u16 },
 
     #[error("invalid MP4 sample table: {0}")]
     InvalidSampleTable(String),
@@ -111,6 +117,13 @@ impl Diagnostic for Mp4AdapterError {
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
+            Self::FragmentLayout(ref issue) => reason!(
+                "mp4.fragment_layout",
+                track_id = issue.track_id,
+                traf = issue.traf,
+                run = issue.run,
+                sample = issue.sample
+            ),
             Self::DecodeVideoSample(ref e) => return e.diagnostic(),
             Self::DecodeTrack(_) => reason!("mp4.decode_track"),
             Self::DecodeDescription(_) => reason!("mp4.decode_description"),
@@ -120,6 +133,9 @@ impl Diagnostic for Mp4AdapterError {
             Self::NoSupportedTracks => reason!("mp4.no_supported_tracks"),
             Self::TrackNotFound(track_id) => reason!("mp4.track_not_found", track_id),
             Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
+            Self::NonLocalData { track_id, index } => {
+                reason!("mp4.non_local_data", track_id, index)
+            }
             Self::InvalidSampleTable(_) => reason!("mp4.invalid_sample_table"),
             Self::SampleOutOfBounds {
                 track_id,

@@ -174,7 +174,7 @@ impl SessionState {
                     Some(t!("interleave_config", codec = f.codec.short_name()).into_owned())
                 }
                 FrameKind::Audio => Some(f.codec.short_name().to_owned()),
-                FrameKind::Script | FrameKind::Signaling => None,
+                FrameKind::Unit | FrameKind::Script | FrameKind::Signaling => None,
             };
             for (layer, present) in [
                 (SyntaxLayer::Transport, !transport.is_empty()),

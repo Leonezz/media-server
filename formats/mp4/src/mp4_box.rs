@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
-    WireSchema,
+    WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
         MovieFragmentBox, MovieFragmentRandomAccessBox, ProducerReferenceTimeBox,
         ProgressiveDownloadInfoBox, ProtectionSystemSpecificHeaderBox, SegmentIndexBox,
         SegmentTypeBox, SubsegmentIndexBox, UserDataBox,
+        moov::{InventoryInput, MovieInventory},
     },
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
@@ -45,6 +46,60 @@ pub enum Mp4Box {
 }
 
 impl Mp4Box {
+    /// Preflight the expansion of a bounded moov or moof without allocating
+    /// rows. Stop at the first unknown sibling boundary at each level. The
+    /// full reader still owns validation and reports any damaged children.
+    pub fn declared_samples_in(kind: FourCC, mut payload: &[u8]) -> usize {
+        use crate::boxes::{CompactSampleSizeBox, SampleSizeBox, TrackRunBox};
+        let mut total = 0usize;
+        while !payload.is_empty() {
+            let Ok((header, body)) = BoxHeader::decode_prefix(payload) else {
+                break;
+            };
+            let len = header.payload_size.unwrap_or(body.len() as u64);
+            let Ok(len) = usize::try_from(len) else { break };
+            let Some((child, suffix)) = body.split_at_checked(len) else {
+                break;
+            };
+            payload = suffix;
+            let mut cursor = ByteReader::from_slice(child);
+            // The allowed edges form two fixed, acyclic paths. Neither
+            // compressed data nor unknown containers are descended into.
+            let count = match (kind, header.box_type) {
+                (FourCC::MOOV, FourCC::TRAK)
+                | (FourCC::TRAK, FourCC::MDIA)
+                | (FourCC::MDIA, FourCC::MINF)
+                | (FourCC::MINF, FourCC::STBL)
+                | (FourCC::MOOF, FourCC::TRAF) => Self::declared_samples_in(header.box_type, child),
+                (FourCC::TRAF, FourCC::TRUN) => {
+                    TrackRunBox::read_prefix(&mut cursor).map_or(0, |(_, count)| count as usize)
+                }
+                (FourCC::STBL, FourCC::STSZ) => SampleSizeBox::read_prefix(&mut cursor)
+                    .map_or(0, |(_, _, count)| count as usize),
+                (FourCC::STBL, FourCC::STZ2) => CompactSampleSizeBox::read_prefix(&mut cursor)
+                    .map_or(0, |(_, _, count)| count as usize),
+                _ => 0,
+            };
+            total = total.saturating_add(count);
+        }
+        total
+    }
+
+    /// Whole-box counterpart used at capture admission. A damaged top-level
+    /// length cannot establish any complete sample table.
+    pub fn declared_samples(bytes: &[u8]) -> usize {
+        let Ok((header, payload)) = BoxHeader::decode_prefix(bytes) else {
+            return 0;
+        };
+        if header
+            .payload_size
+            .is_some_and(|n| n != payload.len() as u64)
+        {
+            return 0;
+        }
+        Self::declared_samples_in(header.box_type, payload)
+    }
+
     /// Return the canonical [`BoxType`] for this box node.
     pub fn box_type(&self) -> BoxType {
         match self {
@@ -136,6 +191,27 @@ impl WireInspect for Mp4Box {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_box(c, None)
+    }
+}
+
+impl WireInspectWith<InventoryInput> for Mp4Box {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, input: InventoryInput) -> Mp4FormatResult<Self> {
+        Self::read_box(c, Some(input.0))
+    }
+}
+
+impl Mp4Box {
+    /// Use the same bounded recovery as MovieInventory for an inspection
+    /// that needs the unaffected siblings of a malformed track or entry.
+    pub fn inspect_inventory(bytes: Bytes) -> wire_codec::InspectReport<Self, Mp4FormatError> {
+        Self::inspect_bytes_with(bytes.clone(), InventoryInput(bytes))
+    }
+
+    fn read_box<C: ByteCursor>(c: &mut C, input: Option<Bytes>) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let header = c.scope(f.box_header, BoxHeader::decode_wire)?;
         let payload_len = match header.payload_size {
@@ -151,6 +227,17 @@ impl WireInspect for Mp4Box {
             });
         }
         c.sub_bytes(f.box_payload, payload_len, |sub| {
+            if header.box_type == FourCC::MOOV
+                && let Some(input) = input
+            {
+                let start = header.header_size as usize;
+                let payload = input.slice(start..start + payload_len);
+                let inventory = sub.scope(f.moov, |cursor| {
+                    MovieInventory::decode_wire_with(cursor, InventoryInput(payload))
+                })?;
+                finish_exact_sub(sub)?;
+                return Ok(Self::Moov(Box::new(inventory.movie)));
+            }
             Self::decode_payload(header, sub)
         })
     }

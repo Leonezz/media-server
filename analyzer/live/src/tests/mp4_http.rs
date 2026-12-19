@@ -69,6 +69,356 @@ fn chunked(bytes: &Bytes, split: Option<usize>, strip_transport: bool) -> Analys
 }
 
 #[test]
+fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
+    use analyzer_core::presentation::PictureId;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{
+            Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, Vp8VideoConfig,
+            Vp9VideoConfig, reader::parse_to_nal_units,
+        },
+    };
+    use media_core::MediaFrame;
+    use wire_codec::WireDecode;
+
+    // Complete black frames from libvpx (16x16 VP8 and 64x64 VP9) and
+    // SVT-AV1 (64x64), 25 fps. The third AV1 sample shows slot 5, which
+    // the third of four pictures in the preceding sample refreshed.
+    let av1 = Av1VideoConfig::from_av1c(
+        WireDecode::decode_exact(Bytes::from_static(&[
+            0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x15, 0x7f, 0xfc, 0x4a,
+            0xf9, 0x00, 0x40,
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let vp8: &[&[u8]] = &[
+        VP8_KEY,
+        &[
+            0xb1, 0x01, 0x00, 0x01, 0x10, 0x10, 0x00, 0x18, 0x00, 0x18, 0x58, 0x2f, 0xf4, 0x00,
+            0x08, 0x00, 0x00,
+        ],
+    ];
+    let vp9: &[&[u8]] = &[
+        &[
+            0x82, 0x49, 0x83, 0x42, 0x00, 0x03, 0xf0, 0x03, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18,
+            0x42, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x67, 0x3f, 0xff, 0xff, 0x59, 0xaf, 0x11,
+            0x3b, 0xb3, 0x00,
+        ],
+        &[
+            0x86, 0x00, 0x40, 0x92, 0x9c, 0x00, 0x49, 0x40, 0x00, 0x03, 0x60, 0x00, 0x00, 0x54,
+            0x70,
+        ],
+    ];
+    let av1_samples: &[&[u8]] = &[
+        &[
+            0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x15, 0x7f, 0xfc, 0x4a, 0xf9, 0x00, 0x40, 0x32,
+            0x0f, 0x10, 0x00, 0xb6, 0x02, 0x07, 0x1c, 0x30, 0xc1, 0x00, 0x02, 0x00, 0x95, 0xcd,
+            0xcb, 0xa0,
+        ],
+        &[
+            0x32, 0x11, 0x28, 0x08, 0x00, 0x40, 0x00, 0x00, 0x3d, 0x6f, 0x00, 0x00, 0x01, 0x00,
+            0x03, 0x80, 0x00, 0x9c, 0x10, 0x32, 0x11, 0x28, 0x04, 0x02, 0x00, 0x00, 0x24, 0xb5,
+            0x6f, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0x00, 0x9b, 0x70, 0x32, 0x11, 0x28, 0x02,
+            0x84, 0x00, 0x00, 0x86, 0x35, 0x6f, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0x00, 0x96,
+            0x40, 0x32, 0x11, 0x30, 0x03, 0x00, 0x00, 0x01, 0x65, 0x2b, 0x00, 0x00, 0x00, 0x02,
+            0x00, 0x03, 0x00, 0x00, 0x91, 0x80,
+        ],
+        &[0x1a, 0x01, 0xd8],
+    ];
+    for (config, samples, pictures) in [
+        (
+            VideoConfig::from(Vp8VideoConfig {
+                width: Some(16),
+                height: Some(16),
+                ..Default::default()
+            }),
+            vp8,
+            2,
+        ),
+        (
+            VideoConfig::from(Vp9VideoConfig {
+                width: Some(64),
+                height: Some(64),
+                ..Default::default()
+            }),
+            vp9,
+            2,
+        ),
+        (VideoConfig::from(av1), av1_samples, 5),
+    ] {
+        let codec = VideoCodecCommon::from(&config);
+        let mut frames = vec![SequencedMediaFrame {
+            frame_seq: 0,
+            received_at: Instant::now(),
+            frame: MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(config),
+                layer_id: None,
+            },
+        }];
+        for (i, raw) in samples.iter().enumerate() {
+            frames.push(SequencedMediaFrame {
+                frame_seq: i as u64 + 1,
+                received_at: Instant::now(),
+                frame: MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        codec,
+                        if i == 0 {
+                            FrameType::KeyFrame
+                        } else {
+                            FrameType::CodedFrames
+                        },
+                        MediaFrameTimestamp::with_timestamp_ms(i as u64 * 40),
+                    ),
+                    payload: parse_to_nal_units(raw, codec, None).unwrap(),
+                },
+            });
+        }
+        let bytes = mux_fmp4(frames);
+        let local = AnalysisSession::from_bytes("video.mp4", bytes.clone(), None).unwrap();
+        let graph = local.presentation();
+        assert_eq!(graph.samples().len(), samples.len());
+        assert_eq!(graph.pictures().len(), pictures);
+        assert_eq!(graph.displays().len(), samples.len());
+        if codec == VideoCodecCommon::AV1 {
+            let display = graph.displays()[2];
+            assert_eq!(display.target, Ok(PictureId(3)));
+            assert_eq!(graph.action(display.trigger).unwrap().record, FrameId(3));
+            let picture = graph.picture(PictureId(3)).unwrap();
+            assert_eq!(graph.action(picture.producer).unwrap().record, FrameId(2));
+        }
+        let split = local.frames[1].payload_range.start + 1;
+        for strip in [false, true] {
+            let live = chunked(&bytes, Some(split), strip);
+            assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+            assert_eq!(local.packets.len(), live.packets.len());
+            for packet in &local.packets {
+                let pos = local.mp4_box_position(packet.id).unwrap();
+                assert_eq!(pos.offset, packet.byte_range.start as u64);
+                assert_eq!(pos.stream, PacketId(0));
+                assert_eq!(live.mp4_box_position(packet.id), Some(pos));
+            }
+            let captured = live.presentation();
+            assert!(graph.actions().iter().eq(captured.actions().iter()));
+            assert!(graph.pictures().iter().eq(captured.pictures().iter()));
+            assert!(graph.displays().iter().eq(captured.displays().iter()));
+            assert_eq!(captured.samples().len(), samples.len());
+            for (sample, raw) in captured.samples().iter().zip(samples) {
+                let span = live.sample_spans(sample.id).next().unwrap();
+                assert_eq!(live.source.slice(span.range).unwrap(), *raw);
+                assert_eq!(
+                    live.frame_time(sample.record),
+                    local.frame_time(sample.record)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn late_boxes_cannot_rebind_to_a_new_init_that_reuses_the_track_ids() {
+    use client_utils::tap::MemoryTap;
+    use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+    let raw = sample_fmp4();
+    let local = AnalysisSession::from_bytes("local", raw.clone(), None).unwrap();
+    let mut tap = MemoryTap::new();
+    let mut engine = HttpFmp4DemuxEngine::new(Default::default());
+    engine
+        .push_bytes(&raw, Instant::now(), &mut tap, &mut Vec::new())
+        .unwrap();
+    let mut capture = accumulator::LiveSessionAccumulator::new("reinit", InputFormat::Mp4);
+    let mut new_init = None;
+    let mut media = Vec::new();
+    for (at, event) in tap.snapshot() {
+        let TapEvent::TransportUnit {
+            id,
+            kind:
+                TapTransportKind::IsobmffBox {
+                    box_type,
+                    position: Some(mut position),
+                },
+            payload,
+            direction,
+        } = event.clone()
+        else {
+            continue;
+        };
+        capture.push_tap_event(at, event);
+        if box_type == *b"moov" {
+            let replacement = TapUnitId(id.0 + 100);
+            new_init = Some(replacement);
+            position.init = new_init;
+            capture.push_tap_event(
+                at,
+                TapEvent::TransportUnit {
+                    id: replacement,
+                    direction,
+                    payload,
+                    kind: TapTransportKind::IsobmffBox {
+                        box_type,
+                        position: Some(position),
+                    },
+                },
+            );
+        } else if matches!(&box_type, b"moof" | b"mdat") {
+            position.init = new_init;
+            media.push((
+                at,
+                TapEvent::TransportUnit {
+                    id: TapUnitId(id.0 + 200),
+                    direction,
+                    payload,
+                    kind: TapTransportKind::IsobmffBox {
+                        box_type,
+                        position: Some(position),
+                    },
+                },
+            ));
+        }
+    }
+    let stale = capture.snapshot();
+    assert_eq!(stale.tracks.len(), 2 * local.tracks.len());
+    assert!(stale.presentation().samples().is_empty());
+    assert!(stale.diagnostics.iter().any(|d| d.code == "MP4_STALE_INIT"));
+    for (at, event) in media {
+        capture.push_tap_event(at, event);
+    }
+    let ready = capture.snapshot();
+    assert_eq!(
+        ready.presentation().samples().len(),
+        local.presentation().samples().len()
+    );
+    assert!(
+        ready
+            .presentation()
+            .samples()
+            .iter()
+            .all(|s| s.track.0 as usize >= local.tracks.len())
+    );
+    assert!(stale.presentation().samples().is_empty());
+}
+
+#[test]
+fn interleaved_streams_keep_independent_offsets_without_any_delivery_callbacks() {
+    use client_utils::tap::MemoryTap;
+    use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+    let raw = sample_fmp4();
+    let local = AnalysisSession::from_bytes("local", raw.clone(), None).unwrap();
+    let mut tap = MemoryTap::new();
+    let mut engine = HttpFmp4DemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    engine
+        .push_bytes(&raw, Instant::now(), &mut tap, &mut frames)
+        .unwrap();
+    let mut capture = accumulator::LiveSessionAccumulator::new("two inputs", InputFormat::Mp4);
+    for (at, event) in tap.snapshot() {
+        let TapEvent::TransportUnit {
+            id,
+            kind:
+                TapTransportKind::IsobmffBox {
+                    box_type,
+                    position: Some(pos),
+                },
+            payload,
+            direction,
+        } = event
+        else {
+            continue;
+        };
+        for lane in 0..2 {
+            let unit = |u: TapUnitId| TapUnitId(2 * u.0 + lane);
+            let mut position = pos;
+            position.stream = unit(pos.stream);
+            position.init = pos.init.map(unit);
+            position.discontinuity_sequence = Some(100 + lane);
+            capture.push_tap_event(
+                at,
+                TapEvent::TransportUnit {
+                    id: unit(id),
+                    direction,
+                    kind: TapTransportKind::IsobmffBox {
+                        box_type,
+                        position: Some(position),
+                    },
+                    payload: payload.clone(),
+                },
+            );
+        }
+    }
+    let session = capture.snapshot();
+    assert_eq!(session.tracks.len(), 2 * local.tracks.len());
+    assert_eq!(session.frames.len(), 2 * local.frames.len());
+    for lane in 0..2 {
+        let records = session
+            .frames
+            .iter()
+            .filter(|f| {
+                session.mp4_record(f.id).unwrap().discontinuity_sequence == Some(100 + lane)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), local.frames.len());
+        for (actual, expected) in records.into_iter().zip(&local.frames) {
+            let meta = session.mp4_record(actual.id).unwrap();
+            assert!(!meta.delivered);
+            assert_eq!(meta.source, local.mp4_record(expected.id).unwrap().source);
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(
+                session
+                    .source
+                    .slice_bytes(actual.payload_range.clone())
+                    .unwrap(),
+                local
+                    .source
+                    .slice_bytes(expected.payload_range.clone())
+                    .unwrap()
+            );
+            let p = *actual.packet_ids.last().unwrap();
+            let position = session.mp4_box_position(p).unwrap();
+            assert_eq!(position.init, Some(meta.init));
+            assert_eq!(position.stream.0, lane as u32);
+            assert_eq!(
+                position.offset,
+                local
+                    .packet(*expected.packet_ids.last().unwrap())
+                    .unwrap()
+                    .byte_range
+                    .start as u64
+            );
+        }
+    }
+}
+
+#[test]
+fn http_discovery_precedes_codec_admission_with_and_without_transport() {
+    use analyzer_core::TrackKind;
+    let mut bytes = sample_fmp4().to_vec();
+    let stsd = bytes.windows(4).position(|w| w == b"stsd").unwrap();
+    let format = stsd + bytes[stsd..].windows(4).position(|w| w == b"avc1").unwrap();
+    bytes[format..format + 4].copy_from_slice(b"zzzz");
+    let bytes = Bytes::from(bytes);
+    let local = AnalysisSession::from_bytes("mixed", bytes.clone(), None).unwrap();
+    for stripped in [false, true] {
+        let live = chunked(&bytes, Some(bytes.len() - 3), stripped);
+        assert_eq!(live.tracks, local.tracks);
+        assert_eq!(live.frames.len(), local.frames.len());
+        for (a, b) in live.frames.iter().zip(&local.frames) {
+            assert_eq!(a.payload_range, b.payload_range);
+            let meta = live.mp4_record(a.id).unwrap();
+            let origin = local.mp4_record(b.id).unwrap();
+            assert_eq!(meta.source, origin.source);
+            assert_eq!(meta.config, origin.config);
+            assert_eq!((meta.dts_ns, meta.pts_ns), (origin.dts_ns, origin.pts_ns));
+            assert_eq!(a.packet_ids, b.packet_ids);
+            assert_eq!(
+                meta.delivered,
+                live.track(a.track_id).unwrap().kind == TrackKind::Audio
+            );
+        }
+    }
+}
+
+#[test]
 fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
     let bytes = sample_fmp4();
     let full = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
@@ -418,6 +768,17 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
             assert_eq!(session.packets.len(), local.packets.len());
             assert_eq!(session.frames.len(), local.frames.len());
             for (p, expected) in session.packets.iter().zip(local.packets.iter()) {
+                // The manifest occupies capture bytes, never demux offsets.
+                let pos = session.mp4_box_position(p.id).unwrap();
+                let origin = local.mp4_box_position(expected.id).unwrap();
+                assert_eq!(
+                    (pos.stream, pos.init, pos.offset),
+                    (origin.stream, origin.init, origin.offset)
+                );
+                assert_eq!(
+                    p.byte_range.start,
+                    manifest.len() + expected.byte_range.start
+                );
                 assert_eq!(
                     session.source.slice_bytes(p.byte_range.clone()).unwrap(),
                     bytes.slice(expected.byte_range.clone())
@@ -464,7 +825,7 @@ fn range_inside_an_ignored_200_response_never_maps_the_prefix_or_suffix() {
     let wire = Bytes::from_static(b"extra\x00\x00\x00\x08freeend");
     acc.push_http_body(now, HttpBodyKind::Body, wire.slice(..7));
     acc.push_http_body(now, HttpBodyKind::Body, wire.slice(7..));
-    acc.push_http_box(now, TapUnitId(42), *b"free", 8);
+    acc.push_http_box(now, TapUnitId(42), *b"free", 8, None);
     let session = acc.snapshot();
     let rx = session.http_stream(HttpDirection::Rx).unwrap();
     assert_eq!(rx.as_slice(), wire.as_ref());
@@ -514,6 +875,51 @@ fn signed_manifest_is_available_locally_without_copying_it_into_reports_or_logs(
     ] {
         assert!(!public.contains("signed-child-key"));
     }
+}
+
+#[test]
+fn terminal_snapshot_applies_late_mp4_alignment_without_changing_sample_clocks() {
+    use client_utils::tap::MemoryTap;
+    use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+
+    let mut demux = HttpFmp4DemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut frames = Vec::new();
+    demux
+        .push_bytes(&sample_fmp4(), Instant::now(), &mut tap, &mut frames)
+        .unwrap();
+    demux.finish_eof().unwrap();
+    let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::Mp4);
+    for (at, event) in tap.snapshot() {
+        acc.push_tap_event(at, event);
+    }
+    let prefix = acc.snapshot();
+    let key = prefix
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    let before = prefix.mp4_record(key).unwrap();
+    for mut item in frames {
+        if item.frame.is_video() && !item.frame.is_sequence_header() {
+            let aligned = item.frame.get_presentation_timestamp_ns() + 2_000_000_000;
+            item.frame.set_presentation_timestamp_ns(aligned);
+        }
+        acc.push_media_frame(item);
+    }
+    // Terminal status can arrive in the same poll as the last media callback.
+    let final_view = acc.snapshot_final();
+    let after = final_view.mp4_record(key).unwrap();
+    assert!(after.delivered && !before.delivered);
+    assert_eq!(after.clock(), before.clock());
+    assert_eq!(after.pts_ns, before.pts_ns + 2_000_000_000);
+    assert!(prefix.summary.duration_ms < 2_000);
+    assert!(final_view.summary.duration_ms >= 2_000);
+    assert_eq!(
+        final_view.summary.duration_ms,
+        acc.snapshot().summary.duration_ms
+    );
 }
 
 #[test]
@@ -681,7 +1087,16 @@ fn local_playlists_keep_unselected_tracks_and_their_source_boxes() {
                 );
             }
             if info.sample_entry_fourcc.as_deref() == Some("zzzz") {
-                assert!(session.track_frames(track.id).is_empty());
+                let units = session.track_frames(track.id);
+                assert!(!units.is_empty());
+                assert_eq!(session.indexed_samples(track.id), 0);
+                assert!(!info.capabilities.playback_supported);
+                assert!(
+                    units
+                        .iter()
+                        .all(|&id| session.frame(id).unwrap().kind == FrameKind::Unit
+                            && !session.mp4_record(id).unwrap().delivered)
+                );
                 let stack = session.resolve_lineage(EntityAnchor::TrackConfig(track.id));
                 let node = stack.active_node().unwrap();
                 assert_eq!(node.badge, "STSD");
