@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use analyzer_app::{ReconstructionSelection, SessionState};
+use analyzer_app::{ReconstructionSelection, SessionState, messages::TEXT};
 use analyzer_core::{
     SourceId,
     dependencies::{DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits},
@@ -46,13 +46,13 @@ impl DependencyView {
 
     pub fn empty_message(&self) -> String {
         if self.stopping() {
-            "正在停止…".into()
+            TEXT.stopping.into()
         } else if self.pending.is_some() {
-            "正在重放输入…".into()
+            TEXT.replaying.into()
         } else {
             self.error
                 .as_ref()
-                .map_or_else(|| "暂无采样输入记录".into(), ToString::to_string)
+                .map_or_else(|| TEXT.no_input.into(), ToString::to_string)
         }
     }
 
@@ -482,9 +482,9 @@ mod tests {
         assert!(!state.can_replay());
         assert_eq!(state.empty_message(), "No chroma inputs");
         state.pending = Some((Limits::default(), Arc::new(AtomicBool::new(false))));
-        assert_eq!(state.empty_message(), "正在重放输入…");
+        assert_eq!(state.empty_message(), TEXT.replaying);
         state.stop();
-        assert_eq!(state.empty_message(), "正在停止…");
+        assert_eq!(state.empty_message(), TEXT.stopping);
         state.pending = None;
         assert_eq!(state.empty_message(), "No chroma inputs");
     }

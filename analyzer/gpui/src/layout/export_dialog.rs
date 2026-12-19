@@ -1,6 +1,6 @@
 use std::{cell::Cell, num::ParseIntError, sync::Arc};
 
-use analyzer_app::SessionState;
+use analyzer_app::{SessionState, messages::TEXT};
 use analyzer_core::{AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange};
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
@@ -43,31 +43,62 @@ impl Presets {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RecordField {
+    First,
+    Last,
+}
+
+impl RecordField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::First => TEXT.first_record,
+            Self::Last => TEXT.last_record,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum PreviewError {
-    #[error("当前来源没有可导出的媒体记录。")]
+    #[error("No media records are available for export")]
     Empty,
-    #[error("请输入{0}。")]
-    Missing(&'static str),
-    #[error("{0}须为非负整数，可带 # 前缀。")]
-    Invalid(&'static str),
-    #[error("{name}超出了可用范围，请输入 0 至 {max}。")]
+    #[error("{0:?} record number is required")]
+    Missing(RecordField),
+    #[error("{0:?} record number must be a nonnegative integer with an optional # prefix")]
+    Invalid(RecordField),
+    #[error("{name:?} record number must be between 0 and {max}")]
     Overflow {
-        name: &'static str,
+        name: RecordField,
         max: usize,
         #[source]
         source: ParseIntError,
     },
-    #[error("{name}超出了可用范围，请输入 0 至 {max}。")]
+    #[error("{name:?} record number must be between 0 and {max}")]
     Outside {
-        name: &'static str,
+        name: RecordField,
         max: usize,
         value: usize,
     },
-    #[error("结束记录不能小于起始记录。")]
+    #[error("The last record must not precede the first")]
     Reversed { start: usize, end: usize },
     #[error("{0}")]
     Plan(#[from] AnalyzerError),
+}
+
+impl PreviewError {
+    fn user_message(&self) -> String {
+        match self {
+            Self::Empty => TEXT.preview_empty.to_owned(),
+            Self::Missing(field) => TEXT.preview_missing.replace("{field}", field.label()),
+            Self::Invalid(field) => TEXT.preview_invalid.replace("{field}", field.label()),
+            Self::Overflow { name, max, .. } | Self::Outside { name, max, .. } => TEXT
+                .preview_range
+                .replace("{field}", name.label())
+                .replace("{max}", &max.to_string()),
+            Self::Reversed { .. } => TEXT.preview_reversed.to_owned(),
+            Self::Plan(error) => error.to_string(),
+        }
+    }
 }
 
 fn preview(
@@ -79,7 +110,7 @@ fn preview(
     let Some(max) = session.frames.len().checked_sub(1) else {
         return Err(PreviewError::Empty);
     };
-    let parse = |name: &'static str, text: &str| {
+    let parse = |name: RecordField, text: &str| {
         let text = text.trim();
         let digits = text.strip_prefix('#').unwrap_or(text);
         if digits.is_empty() {
@@ -96,8 +127,8 @@ fn preview(
         }
         Ok(value)
     };
-    let start = parse("起始记录", first)?;
-    let end = parse("结束记录", last)?;
+    let start = parse(RecordField::First, first)?;
+    let end = parse(RecordField::Last, last)?;
     if start > end {
         return Err(PreviewError::Reversed { start, end });
     }
@@ -401,7 +432,7 @@ impl Render for ExportDialog {
         let details = match preview {
             Ok(plan) => plan_details(&self.session, plan),
             Err(error) => {
-                let message = error.to_string();
+                let message = error.user_message();
                 div().child(
                     readout("invalid-range", message.clone())
                         .text_color(colors::danger())
@@ -588,7 +619,7 @@ mod tests {
         let overflow = format!("{}0", usize::MAX);
         let error = preview(&tab.session, "0", &overflow).unwrap_err();
         assert!(
-            matches!(&error, PreviewError::Overflow { name: "结束记录", max: n, .. } if *n == max)
+            matches!(&error, PreviewError::Overflow { name: RecordField::Last, max: n, .. } if *n == max)
         );
         assert_eq!(
             yams_diagnostics::find_source::<ParseIntError>(&error)
@@ -598,14 +629,20 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            format!("结束记录超出了可用范围，请输入 0 至 {max}。")
+            format!("Last record number must be between 0 and {max}")
         );
+        let message = error.user_message();
+        assert!(message.contains(TEXT.last_record));
+        assert!(message.contains(&max.to_string()));
+        assert!(!message.contains('{'));
         let invalid = preview(&tab.session, "#private-value", "0").unwrap_err();
-        assert!(matches!(invalid, PreviewError::Invalid("起始记录")));
-        assert!(!format!("{invalid:?} {invalid}").contains("private-value"));
+        assert!(matches!(invalid, PreviewError::Invalid(RecordField::First)));
+        assert!(
+            !format!("{invalid:?} {invalid} {}", invalid.user_message()).contains("private-value")
+        );
         assert!(matches!(
             preview(&tab.session, "0", &(max + 1).to_string()),
-            Err(PreviewError::Outside { name: "结束记录", max: n, value }) if n == max && value == max + 1
+            Err(PreviewError::Outside { name: RecordField::Last, max: n, value }) if n == max && value == max + 1
         ));
         assert!(matches!(
             preview(&tab.session, "#3", "2"),

@@ -440,7 +440,14 @@ fn profile_controls(
                     ),
                     report.lost > 0,
                 ),
-                Some(Err(error)) => (format!("录制失败 · {error}"), true),
+                Some(Err(error)) => (
+                    format!(
+                        "{} · {}",
+                        analyzer_app::messages::TEXT.profile_failed,
+                        error.user_message()
+                    ),
+                    true,
+                ),
                 None => (
                     format!("录制 GPUI 帧、列表和解码任务，{SECONDS} 秒后自动保存到本机。"),
                     false,

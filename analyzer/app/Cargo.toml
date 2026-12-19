@@ -7,4 +7,5 @@ edition.workspace = true
 analyzer-core.workspace = true
 wire-codec.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true

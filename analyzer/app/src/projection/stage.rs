@@ -149,7 +149,10 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
         },
         SummaryRow {
             key: "记录大小".into(),
-            value: size.map_or_else(|| "仅元数据".into(), |len| format!("{len} B")),
+            value: size.map_or_else(
+                || crate::messages::TEXT.metadata_only.into(),
+                |len| format!("{len} B"),
+            ),
         },
     ];
     if let Some(record) = http
@@ -259,7 +262,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                     Some(("脱敏文本 · 仅有局部偏移", text.to_owned())),
                 )
             } else if sig.byte_range.is_empty() {
-                ("仅元数据".to_owned(), None)
+                (crate::messages::TEXT.metadata_only.to_owned(), None)
             } else {
                 let label = match dir {
                     SignalingDirection::LocalMeta => "已解析的元数据",

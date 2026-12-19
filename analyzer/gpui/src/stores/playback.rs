@@ -23,25 +23,40 @@ use yams_diagnostics::{
 #[with_context]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PlaybackError {
-    #[error("音频选区为空或超出采样范围")]
+    #[error("The audio selection is empty or out of bounds")]
     InvalidRange {
         start: usize,
         end: usize,
         available: usize,
     },
-    #[error("试听需要有效的单声道或立体声样本")]
+    #[error("Audio preview requires valid mono or stereo samples")]
     InvalidPcm { sample_rate: u32, channels: u16 },
     #[context(from = std::io::Error, diagnostic)]
-    #[error("无法启动试听线程")]
+    #[error("Could not start the audio preview worker")]
     Spawn,
-    #[error("试听线程不可用")]
+    #[error("The audio preview worker is unavailable")]
     WorkerClosed,
     #[context]
-    #[error("无法打开音频输出设备")]
+    #[error("Could not open the audio output device")]
     Open,
     #[context]
-    #[error("音频输出失败")]
+    #[error("Audio output failed")]
     Output,
+}
+
+impl PlaybackError {
+    pub(crate) fn user_message(&self) -> &'static str {
+        use analyzer_app::messages::TEXT;
+
+        match self {
+            Self::InvalidRange { .. } => TEXT.audio_range,
+            Self::InvalidPcm { .. } => TEXT.audio_pcm,
+            Self::Spawn(_) => TEXT.audio_spawn,
+            Self::WorkerClosed => TEXT.audio_closed,
+            Self::Open(_) => TEXT.audio_open,
+            Self::Output(_) => TEXT.audio_output,
+        }
+    }
 }
 
 impl Diagnostic for PlaybackError {
@@ -742,7 +757,10 @@ mod tests {
         );
         let report = DiagnosticReport::capture(&spawn);
         assert_eq!(report.code(), "io.permission_denied");
-        assert_eq!(spawn.to_string(), "无法启动试听线程");
+        assert_eq!(
+            spawn.to_string(),
+            "Could not start the audio preview worker"
+        );
         assert!(!format!("{spawn:?} {report}").contains("PRIVATE"));
 
         let device = DeviceSinkError::BuildError(CpalError::with_message(
@@ -763,7 +781,7 @@ mod tests {
         let report = DiagnosticReport::capture(&open);
         assert_eq!(report.code(), "audio.device.busy");
         assert!(report.to_string().contains("stage=build"));
-        assert_eq!(open.to_string(), "无法打开音频输出设备");
+        assert_eq!(open.to_string(), "Could not open the audio output device");
         assert!(!format!("{open:?} {report}").contains("PRIVATE"));
     }
 
@@ -797,7 +815,7 @@ mod tests {
         );
         let report = DiagnosticReport::capture(failure.as_ref());
         assert_eq!(report.code(), "audio.device.stream_invalidated");
-        assert_eq!(failure.to_string(), "音频输出失败");
+        assert_eq!(failure.to_string(), "Audio output failed");
         assert!(!format!("{failure:?} {report}").contains("PRIVATE"));
 
         let (stopped, _out) = memory(context(2), 24_000, 2);

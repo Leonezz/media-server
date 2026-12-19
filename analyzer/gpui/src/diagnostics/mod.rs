@@ -74,33 +74,49 @@ type ProfileResult<T> = Result<T, ProfileError>;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ProfileError {
     #[context(from = std::num::ParseIntError)]
-    #[error("YAMS_ANALYZER_PROFILE_SECONDS 需要 1 至 120 之间的整数")]
+    #[error("YAMS_ANALYZER_PROFILE_SECONDS must be an integer between 1 and 120")]
     InvalidSeconds,
-    #[error("性能录制时长超出 1 至 120 秒范围")]
+    #[error("Profile duration must be between 1 and 120 seconds")]
     DurationRange,
     #[context]
-    #[error("无法启动性能记录线程")]
+    #[error("Could not start the profiling worker")]
     Spawn,
-    #[error("性能记录线程意外退出")]
+    #[error("The profiling worker stopped unexpectedly")]
     Panicked,
     #[context]
-    #[error("无法创建性能记录目录")]
+    #[error("Could not create the profile directory")]
     Directory,
     #[context]
-    #[error("无法创建性能记录临时文件")]
+    #[error("Could not create a temporary profile file")]
     Create,
     #[context]
-    #[error("无法写入性能记录 JSON")]
+    #[error("Could not write the profile JSON")]
     Encode,
     #[context]
-    #[error("无法完成性能记录写入")]
+    #[error("Could not flush the profile file")]
     Flush,
     #[context]
-    #[error("无法发布性能记录文件")]
+    #[error("Could not publish the profile file")]
     Publish,
 }
 
 impl ProfileError {
+    pub(crate) fn user_message(&self) -> &'static str {
+        use analyzer_app::messages::TEXT;
+
+        match self {
+            Self::InvalidSeconds(_) => TEXT.profile_duration_parse,
+            Self::DurationRange => TEXT.profile_duration_range,
+            Self::Spawn(_) => TEXT.profile_spawn,
+            Self::Panicked => TEXT.profile_panic,
+            Self::Directory(_) => TEXT.profile_directory,
+            Self::Create(_) => TEXT.profile_create,
+            Self::Encode(_) => TEXT.profile_encode,
+            Self::Flush(_) => TEXT.profile_flush,
+            Self::Publish(_) => TEXT.profile_publish,
+        }
+    }
+
     fn report(&self) {
         let stage = match self {
             Self::InvalidSeconds(_) | Self::DurationRange => "profile.duration",

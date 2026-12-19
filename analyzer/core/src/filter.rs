@@ -442,10 +442,10 @@ mod tests {
     #[test]
     fn filter_errors_use_original_utf8_byte_offsets_without_echoing_tokens() {
         for (prefix, suffix, kind) in [
-            ("\u{2003}  ", "🔐", "character"),
+            ("\u{2003}  ", "\u{1f510}", "character"),
             ("frame.type == ", "'private-value", "unterminated_string"),
             (
-                "\u{2003}field == '文字' ",
+                "\u{2003}field == '\u{2603}\u{2602}' ",
                 "'private-value'",
                 "trailing_token",
             ),
@@ -471,7 +471,7 @@ mod tests {
             assert!(message.contains(&format!("kind={kind}")), "{message}");
             assert!(message.contains(&format!("offset={offset}")), "{message}");
             let rendered = format!("{error:?} {error} {message}");
-            for secret in ["private-value", "🔐", "文字"] {
+            for secret in ["private-value", "\u{1f510}", "\u{2603}\u{2602}"] {
                 assert!(!rendered.contains(secret));
             }
         }
