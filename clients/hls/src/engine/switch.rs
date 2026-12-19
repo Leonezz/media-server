@@ -176,14 +176,18 @@ impl HlsPullEngine {
         {
             return;
         }
-        let behind = match (self.primary.last_consumed_msn, audio.last_consumed_msn) {
-            (Some(p), Some(a)) => a <= p,
-            (Some(_), None) => true,
-            _ => {
-                self.primary.has_consumed_or_partial_media()
-                    && !audio.has_consumed_or_partial_media()
-            }
-        };
+        let needs_initial_init = audio.reloaded_for_skip
+            || (!self.primary.has_consumed_or_partial_media()
+                && audio.committed_init.is_none()
+                && !audio.is_finished()
+                && audio.demux.file_info().is_none());
+        let behind = needs_initial_init
+            || (audio.consumed_duration_secs <= self.primary.consumed_duration_secs + 1e-6
+                && (self.primary.has_consumed_or_partial_media()
+                    || self
+                        .queue
+                        .iter()
+                        .any(|s| s.role() == Some(HlsTrackRole::Primary))));
         if behind && let Some(action) = audio.take_reload() {
             self.enqueue_front(action);
         }
@@ -368,6 +372,7 @@ impl HlsPullEngine {
             track.next_expected_msn = source.next_expected_msn;
             track.last_consumed_part = source.last_consumed_part;
             track.next_expected_part = source.next_expected_part;
+            track.consumed_duration_secs = source.consumed_duration_secs;
             track.progress = source.progress;
             if role == HlsTrackRole::Audio
                 && let Some(progress) = &mut track.progress
