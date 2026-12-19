@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use media_core::delivery::DeliveryError;
 use observability::{NodeGuard, ObservabilityHub, VideoProgress};
 use stream_types::{EndpointInfo, StreamIdentifier};
 use yams_diagnostics::FailureCount;
@@ -25,6 +26,14 @@ use super::{
 };
 
 const OBS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+fn eviction_reason(error: DeliveryError) -> &'static str {
+    match error {
+        DeliveryError::FrameTooLarge => "frame_too_large",
+        DeliveryError::RecoveryTimeout => "recovery_timeout",
+        DeliveryError::Overloaded => "overloaded",
+    }
+}
 
 /// Domain probe owned by `StreamCenter` for a published stream's lifecycle.
 #[derive(Debug)]
@@ -184,6 +193,10 @@ impl StreamSourceObs {
         subs: &HashMap<SubscriptionId, SubscribeHandler>,
     ) {
         self.refresh_topology(subs);
+        self.emit_subscriber_left(uuid);
+    }
+
+    pub(crate) fn emit_subscriber_left(&self, uuid: SubscriptionId) {
         observability::obs_event!(
             self.events,
             Info,
@@ -192,6 +205,34 @@ impl StreamSourceObs {
             node = (self.stream_key).to_string(),
             stream = (self.stream_key).to_string(),
             subscribe_id = (uuid).to_string(),
+        );
+    }
+
+    pub(crate) fn on_subscriber_kicked(
+        &self,
+        uuid: SubscriptionId,
+        protocol: &PlayProtocol,
+        session_id: Option<&str>,
+        error: DeliveryError,
+    ) {
+        let reason = eviction_reason(error);
+        observability::counter!(
+            "yams.streamcenter.subscribers_kicked_total",
+            "reason" => reason
+        )
+        .increment(1);
+        let sub_proto_label = play_protocol_label(protocol);
+        observability::obs_event!(
+            self.events,
+            Warn,
+            "streamcenter",
+            "stream.subscriber_kicked",
+            node = (self.stream_key).to_string(),
+            stream = (self.stream_key).to_string(),
+            subscribe_id = (uuid).to_string(),
+            protocol = sub_proto_label,
+            session_id = session_id,
+            reason = reason,
         );
     }
 

@@ -7,6 +7,7 @@ use std::{
 use stream_types::StreamIdentifier;
 
 use crate::{
+    delivery::SubscriberRetention,
     errors::{StreamCenterError, StreamCenterResult},
     events::LayerSelectionResult,
     gop::{CacheUpdate, GopQueue, MediaFrame},
@@ -181,12 +182,12 @@ impl SubscribeHandler {
         update: &FrameUpdate,
         now: Instant,
         requests: &mut Vec<String>,
-    ) -> bool {
+    ) -> SubscriberRetention {
         if ((!self.options.tracks().video() || !self.data_sender.expects_video())
             && frame.is_video())
             || (!self.options.tracks().audio() && frame.is_audio())
         {
-            return true;
+            return SubscriberRetention::Keep;
         }
         if let Some(rid) = frame.video_layer() {
             let state = &mut self.layer_state;
@@ -197,7 +198,7 @@ impl SubscribeHandler {
                     .codec()
                     .is_some_and(|actual| actual != codec)
             {
-                return true;
+                return SubscriberRetention::Keep;
             }
 
             if state.active_layer.is_none() {
@@ -237,7 +238,7 @@ impl SubscribeHandler {
                 return self.activate(stream, timeline, rid, frame, now);
             }
             if state.active_layer.as_deref() != Some(rid) {
-                return true;
+                return SubscriberRetention::Keep;
             }
         }
         if frame.is_metadata()
@@ -260,13 +261,13 @@ impl SubscribeHandler {
         rid: &str,
         frame: &MediaFrame,
         now: Instant,
-    ) -> bool {
+    ) -> SubscriberRetention {
         let Some(config) = timeline
             .layers
             .cache(rid)
             .and_then(|cache| cache.video_config.as_ref())
         else {
-            return true;
+            return SubscriberRetention::Keep;
         };
         let header = MediaFrame::VideoConfig {
             timestamp_nano: frame.get_presentation_timestamp_ns(),
@@ -277,12 +278,15 @@ impl SubscribeHandler {
             .data_sender
             .offer(self.sequence, &[&header, frame], now)
         {
-            Ok(media_core::delivery::Offer::WaitingForKeyframe) => return true,
-            Ok(_) => {}
-            Err(_) => {
-                StreamSourceObs::on_subscriber_send_fail();
-                return false;
+            Ok(media_core::delivery::Offer::WaitingForKeyframe) => {
+                return SubscriberRetention::Keep;
             }
+            Ok(_) => {}
+            Err(StreamCenterError::Delivery(err)) => {
+                StreamSourceObs::on_subscriber_send_fail();
+                return SubscriberRetention::Evicted(err);
+            }
+            Err(_) => return SubscriberRetention::Disconnected,
         }
         self.record(stream, &header, now, false);
         self.record(stream, frame, now, false);
@@ -296,6 +300,6 @@ impl SubscribeHandler {
         }
         state.codec = Some(config.into());
         state.active_layer = state.pending_layer.take();
-        true
+        SubscriberRetention::Keep
     }
 }
