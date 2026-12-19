@@ -1,5 +1,6 @@
 import { createFile, MP4BoxBuffer } from 'mp4box';
 import { MediaFailure } from './media-error.ts';
+import { frameAudioCodec } from './audio-codec.ts';
 import { readLiveBody } from './live-body.ts';
 import type { PlayerContext, PlayerHandle } from './playback';
 
@@ -20,6 +21,12 @@ function initialization() {
     if (!info.isFragmented || !tracks.length) throw new MediaFailure('mp4Tracks');
     const codecs = tracks.map(({ codec }) => codec.toLowerCase() === 'opus' ? 'opus' : codec);
     mime = `${info.videoTracks.length ? 'video' : 'audio'}/mp4; codecs="${codecs.join(',')}"`;
+    if (!MediaSource.isTypeSupported(mime)) {
+      const audio = info.audioTracks.map(track => frameAudioCodec(track.codec));
+      if (audio.includes('AC-3')) throw new MediaFailure('mp4Ac3Codecs');
+      if (audio.includes('MP3')) throw new MediaFailure('mp4Mp3Codecs');
+      throw new MediaFailure('mp4Codecs');
+    }
   };
   return (data: Uint8Array<ArrayBuffer>) => {
     const length = Math.min(data.byteLength, MAX_INIT_BYTES - offset);
@@ -28,7 +35,6 @@ function initialization() {
     file.appendBuffer(MP4BoxBuffer.fromArrayBuffer(data.slice(0, length).buffer, offset));
     offset += length;
     if (!mime) return null;
-    if (!MediaSource.isTypeSupported(mime)) throw new MediaFailure('mp4Codecs');
     return { mime, prefix };
   };
 }

@@ -3,8 +3,9 @@ import { Check, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
 import type { PlaybackOptions } from '@/core/media/media-request';
+import { mediaHint } from '@/core/media/media-error';
 import {
-  buildMediaCommand, httpPlaybackCommands, type CliAudioSpec, type CliKind, type CliProfile,
+  buildMediaCommand, CLI_AUDIO, commandAudioIssue, httpPlaybackCommands, type CliAudioSpec, type CliKind, type CliProfile,
   type CliResolution, type CliSourceKind, type CliVideoCodec,
 } from '@/core/media/commands';
 import { ConnectionSteps } from './ConnectionSteps';
@@ -26,12 +27,14 @@ const CLI_PRESETS: Array<{
 export function CliCommandsTab({
   app,
   stream,
+  audioCodec,
   endpoints,
   playback,
   onOpenStream,
 }: {
   app: string;
   stream: string;
+  audioCodec?: string;
   endpoints: {
     httpBaseUrl: string;
     host: string;
@@ -58,9 +61,10 @@ export function CliCommandsTab({
     cliKind === 'cmaf_pub' || cliKind === 'rtmp_pub' || cliKind === 'rtsp_tcp' || cliKind === 'rtsp_udp';
   const isPlayCli = cliKind.endsWith('_play');
 
-  const cliText = buildMediaCommand({
+  const audioIssue = commandAudioIssue(cliKind, cliAudio, audioCodec, playback);
+  const cliText = audioIssue ? '' : buildMediaCommand({
     app, stream, endpoints, cliKind, cliSource, cliFilePath, cliRes, cliFps, cliKbps,
-    cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback,
+    cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback, audioCodec,
   });
 
   return (
@@ -248,19 +252,29 @@ export function CliCommandsTab({
               <div>
                 <label className="block text-[10px] text-zinc-500 mb-1">音频编码</label>
                 <select
+                  aria-label="音频编码"
                   value={cliAudio}
                   onChange={(e) => setCliAudio(e.target.value as CliAudioSpec)}
                   className="w-full h-7 px-1.5 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-200 mono-num"
                 >
-                  <option value="aac_128k">AAC 48kHz 128k 立体声</option>
-                  <option value="aac_64k_mono">AAC 44.1kHz 64k 单声道</option>
-                  <option value="opus_128k">Opus 48kHz 128k 立体声</option>
-                  <option value="opus_64k_mono">Opus 48kHz 64k 单声道</option>
-                  <option value="none">无音频 (-an 纯视频)</option>
+                  {(Object.keys(CLI_AUDIO) as CliAudioSpec[]).map((preset) => {
+                    const issue = commandAudioIssue(cliKind, preset);
+                    return (
+                      <option key={preset} value={preset} disabled={Boolean(issue)} title={mediaHint(issue)}>
+                        {CLI_AUDIO[preset].label}{issue ? '（不可用）' : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             )}
           </div>
+          {isPublishCli && !audioIssue && cliAudio === 'mp3_128k' && (
+            <p className="text-zinc-400">需要 libmp3lame 编码器。HTTP-FLV 预览请选择标准 FLV。</p>
+          )}
+          {cliKind === 'rtmp_pub' && cliAudio === 'ac3_192k' && (
+            <p className="text-zinc-400">需要支持 Enhanced RTMP 和 AC-3 封装的 FFmpeg，标准 FLV 无法传输 AC-3。</p>
+          )}
         </div>
       )}
 
@@ -278,7 +292,9 @@ export function CliCommandsTab({
         </div>
       )}
 
-      <div className="rounded-lg bg-zinc-950 border border-zinc-800 overflow-hidden">
+      {audioIssue ? (
+        <p role="alert" className="text-amber-300">{mediaHint(audioIssue)}</p>
+      ) : <div className="rounded-lg bg-zinc-950 border border-zinc-800 overflow-hidden">
         <div className="px-3 py-1.5 bg-zinc-900/80 border-b border-zinc-800 flex items-center justify-between gap-2">
           <span className="text-[11px] text-zinc-400 mono-num truncate">
             {isPublishCli
@@ -301,7 +317,7 @@ export function CliCommandsTab({
         <pre className="p-3 text-[11px] mono-num text-amber-200/90 overflow-x-auto whitespace-pre-wrap leading-relaxed m-0">
           {cliText}
         </pre>
-      </div>
+      </div>}
 
       <ConnectionSteps
         app={app}

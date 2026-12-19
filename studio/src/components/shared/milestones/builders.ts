@@ -1,4 +1,6 @@
 import { shortId } from '../../../lib/utils.ts';
+import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
+import { audioFormat } from '../../../domains/telemetry.ts';
 import { isPackager, subscriptionCounts } from '../../../domains/association.ts';
 import { buildFragmentedMilestones } from './fragmented.ts';
 import type {
@@ -188,6 +190,8 @@ export function buildMilestoneSteps(params: {
       const pubEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.published');
       const vCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.video_config_updated');
       const aCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.audio_config_updated');
+      const audio = s.audio_config;
+      const audioCodec = frameAudioCodec(audio?.codec) ?? audio?.codec;
       const subEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.subscriber_joined');
 
       return [
@@ -211,10 +215,10 @@ export function buildMilestoneSteps(params: {
         },
         {
           id: 'a-cfg',
-          title: '音频编码头解析 (AudioSpecificConfig / Opus)',
-          detail: s.audio_config
-            ? `${s.audio_config.codec} (${s.audio_config.profile}) · ${s.audio_config.sample_rate}Hz · ${s.audio_config.channels}ch`
-            : '无音频轨或等待音频头',
+          title: '音频编码配置解析',
+          detail: audio && audioCodec
+            ? [audio.profile.startsWith(audioCodec) ? audio.profile : `${audioCodec} · ${audio.profile}`, audioFormat(audio)].join(' · ')
+            : '无音频轨或等待音频配置',
           status: s.audio_config ? 'done' : 'pending',
           atUnixMs: aCfgEv?.timestamp_unix_ms,
           relMs: aCfgEv ? aCfgEv.timestamp_unix_ms - t0 : undefined,

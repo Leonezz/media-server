@@ -4,6 +4,8 @@ import { InteractiveSeriesChart, StallBar } from '@/components/shared/TelemetryW
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
 import { isPackager, nodeKey, subscriberFor, subscriptionCounts } from './association';
+import { audioFormat } from './telemetry';
+import { frameAudioCodec } from '@/core/media/audio-codec';
 
 export function StreamCenterInspector({ report }: { report: NodeReport<StreamSnapshot> }) {
   const s = report.snapshot;
@@ -97,23 +99,23 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
             <div className="grid grid-cols-3 gap-2 mono-num">
               <div>
                 <div className="text-[11px] text-zinc-500">编码</div>
-                <div className="text-zinc-100 mt-0.5">{ac.codec}</div>
+                <div className="text-zinc-100 mt-0.5">{frameAudioCodec(ac.codec) ?? ac.codec}</div>
               </div>
-              <div>
-                <div className="text-[11px] text-zinc-500">采样率 / 声道</div>
+              <div className="col-span-2">
+                <div className="text-[11px] text-zinc-500">采样率 / 声道 / 帧规格</div>
                 <div className="text-zinc-100 mt-0.5">
-                  {ac.sample_rate} Hz · {ac.channels}ch
+                  {audioFormat(ac)}
                 </div>
               </div>
-              <div>
+              <div className="col-span-3">
                 <div className="text-[11px] text-zinc-500">Profile</div>
-                <div className="text-zinc-200 mt-0.5 truncate" title={ac.profile}>
+                <div className="text-zinc-200 mt-0.5 break-words">
                   {ac.profile}
                 </div>
               </div>
             </div>
           ) : (
-            <div className="text-zinc-500 py-1">无音频轨道或尚未收到音频头</div>
+            <div className="text-zinc-500 py-1">无音频轨道或尚未解析出音频配置</div>
           )}
         </div>
       </div>

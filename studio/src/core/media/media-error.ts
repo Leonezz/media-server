@@ -3,6 +3,10 @@ import messages from './media-error.zh-CN.json' with { type: 'json' };
 export type MediaIssue = keyof typeof messages;
 export type MoqTrackRole = 'catalog' | 'video' | 'audio';
 
+export function mediaHint(issue?: MediaIssue) {
+  return issue && messages[issue];
+}
+
 // Browser exceptions may quote a URL, SDP line or media payload. Keep the
 // original cause for inspection and build UI text only from reviewed fields.
 export class MediaFailure extends Error {
