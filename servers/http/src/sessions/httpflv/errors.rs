@@ -6,6 +6,8 @@ use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 use yams_diagnostics::with_context;
 
+use crate::sessions::lookahead::LookaheadLimit;
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum HttpFlvSessionError {
@@ -13,6 +15,9 @@ pub enum HttpFlvSessionError {
     Forbidden,
     #[error("no compatible tracks for this FLV mode")]
     NoCompatibleTracks,
+    #[context(from = LookaheadLimit, diagnostic)]
+    #[error("initial codec lookahead buffer exceeded budget")]
+    LookaheadOverflow,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("stream center process event failed: {0:?}")]

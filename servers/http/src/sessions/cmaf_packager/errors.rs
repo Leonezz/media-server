@@ -14,8 +14,8 @@ pub enum CmafPackagerError {
     StreamCenterError(#[from] StreamCenterError),
     #[error("mp4 adapter error: {0}")]
     Mp4AdapterError(#[from] Mp4AdapterError),
-    #[error("initial codec lookahead buffer exceeded budget")]
-    LookaheadOverflow,
+    #[error("CMAF initialization budget exhausted")]
+    LookaheadOverflow(#[source] std::sync::Arc<yams_diagnostics::ContextError>),
     #[error("stream has no compatible tracks for HLS/CMAF playback")]
     NoCompatibleTracks,
     #[error("HLS/CMAF asset not found")]

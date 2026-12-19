@@ -133,8 +133,8 @@ pub(super) async fn run_packager_loop(
             guard.exit = PackagerExit::Failed("stream_error");
             return;
         }
-        Err(InitialCodecError::Probe(LookaheadError::RequestTooLarge)) => {
-            handle.set_failed(TerminalReason::LookaheadOverflow);
+        Err(InitialCodecError::Probe(LookaheadError::Overflow(limit))) => {
+            handle.set_failed(TerminalReason::from_lookahead(limit));
             guard.exit = PackagerExit::Failed("lookahead_overflow");
             return;
         }

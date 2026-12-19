@@ -6,6 +6,8 @@ use yams_diagnostics::with_context;
 use mp4_adapter::errors::Mp4AdapterError;
 use stream_center::errors::StreamCenterError;
 
+use crate::sessions::lookahead::LookaheadLimit;
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum HttpFmp4SessionError {
@@ -13,6 +15,7 @@ pub enum HttpFmp4SessionError {
     Forbidden,
     #[error("no compatible tracks for HTTP-fMP4 playback")]
     NoCompatibleTracks,
+    #[context(from = LookaheadLimit, diagnostic)]
     #[error("initial codec lookahead buffer exceeded budget")]
     LookaheadOverflow,
     #[error("timed out waiting for initial media track configuration")]
