@@ -1032,7 +1032,7 @@ mod tests {
             byte_range: 0..0,
             frame_id: None,
             inspect_target: InspectTarget::RawBytes,
-            raw_text: Some("RTSP/1.0 200\nCSeq: 11".into()),
+            transcript: Some("RTSP/1.0 200\nCSeq: 11".into()),
         });
         let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
         tab.select_anchor(EntityAnchor::Signaling(id), true);

@@ -573,7 +573,10 @@ pub struct SignalingEvent {
     pub byte_range: Range<usize>,
     pub frame_id: Option<FrameId>,
     pub inspect_target: InspectTarget,
-    pub raw_text: Option<String>,
+    /// Sanitized transcript for a live RTSP event without retained bytes.
+    /// Never duplicate file, manifest or handshake contents in this record.
+    #[serde(skip)]
+    pub transcript: Option<String>,
 }
 
 impl SignalingEvent {
@@ -581,7 +584,7 @@ impl SignalingEvent {
     /// source range always takes precedence, including RTSP imported from a file.
     pub fn redacted_transcript(&self) -> Option<&str> {
         if self.byte_range.is_empty() && self.protocol == "RTSP" {
-            self.raw_text.as_deref().filter(|text| !text.is_empty())
+            self.transcript.as_deref().filter(|text| !text.is_empty())
         } else {
             None
         }
@@ -814,17 +817,25 @@ impl AnalysisSession {
         self.signaling.get(id.0 as usize)
     }
 
-    /// Read a playlist locally without duplicating signed child URIs into
-    /// serializable signaling events or debug output.
+    /// Raw control messages stay local to the capture. The inspector borrows
+    /// them from the selected event's original range, never a serialized copy.
     pub fn signaling_text(&self, id: SignalingId) -> Option<&str> {
         let event = self.signaling_event(id)?;
+        if event.byte_range.is_empty() {
+            return event.redacted_transcript();
+        }
         if matches!(
             event.inspect_target,
-            InspectTarget::HlsPlaylist | InspectTarget::DashMpd
-        ) {
+            InspectTarget::HlsPlaylist
+                | InspectTarget::DashMpd
+                | InspectTarget::SdpSession
+                | InspectTarget::RtspRequest
+                | InspectTarget::RtspResponse
+        ) || event.protocol == "MSF"
+        {
             return std::str::from_utf8(self.source.slice(event.byte_range.clone()).ok()?).ok();
         }
-        event.raw_text.as_deref()
+        None
     }
 
     pub fn sub_units_of(&self, frame_id: FrameId) -> Vec<&SubUnit> {

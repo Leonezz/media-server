@@ -1202,6 +1202,28 @@ mod tests {
     }
 
     #[test]
+    fn control_text_is_inspectable_without_copying_secrets_into_event_metadata() {
+        use tokio_util::bytes::Bytes;
+
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=PRIVATE\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n";
+        let rtsp = "DESCRIBE rtsp://example.org/live?token=PRIVATE RTSP/1.0\r\nCSeq: 5\r\nAuthorization: Basic PRIVATE\r\n\r\n";
+        for (format, text) in [(InputFormat::Sdp, sdp), (InputFormat::Rtsp, rtsp)] {
+            let source = ByteSource::from_bytes("recording", Bytes::from_static(text.as_bytes()));
+            let session = AnalysisSession::from_source(source, format).unwrap();
+            assert_eq!(session.signaling.len(), 1);
+            let event = &session.signaling[0];
+            assert!(event.transcript.is_none());
+            assert_eq!(session.signaling_text(event.id), Some(text));
+            assert!(!session.frames[0].is_corrupted);
+            let json = serde_json::to_string(event).unwrap();
+            assert!(!json.contains("PRIVATE") && !json.contains("transcript"));
+            assert!(!format!("{session:?}").contains("PRIVATE"));
+            assert!(!export_doctor_json(&session).unwrap().contains("PRIVATE"));
+            assert!(!export_doctor_markdown(&session).contains("PRIVATE"));
+        }
+    }
+
+    #[test]
     fn test_aac_adts_ingest_and_rtsp_sdp_text_inspect() {
         use tokio_util::bytes::Bytes;
 

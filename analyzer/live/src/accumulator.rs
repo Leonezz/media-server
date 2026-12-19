@@ -14,6 +14,7 @@ use analyzer_core::{
         flv::FlvTagIndexer,
         hevc_nalu_label,
         mp4::{self, LocatedFrame, Mp4Indexer},
+        signaling::redacted_rtsp_message,
     },
     source::ByteSourceBuilder,
 };
@@ -95,64 +96,6 @@ impl CaptureBytes {
             .map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h));
         self.frozen.snapshot(name, header)
     }
-}
-
-/// RTSP transcripts omit the stream URL and credentials, retaining only the
-/// request method or response status, protocol version and transaction number.
-fn redacted_rtsp_message(raw: &[u8]) -> Option<(String, String)> {
-    let mut lines = raw.split(|&b| b == b'\n');
-    let mut parts = std::str::from_utf8(lines.next()?)
-        .ok()?
-        .split_ascii_whitespace();
-    let first = parts.next()?;
-    let second = parts.next()?;
-    let is_version = |version: &str| matches!(version, "RTSP/1.0" | "RTSP/2.0");
-    let (mut summary, mut transcript) = if is_version(first) {
-        if second.len() != 3 || !second.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        (format!("RTSP {second}"), format!("{first} {second}"))
-    } else {
-        let version = parts.next()?;
-        if !is_version(version)
-            || parts.next().is_some()
-            || !matches!(
-                first,
-                "DESCRIBE"
-                    | "ANNOUNCE"
-                    | "OPTIONS"
-                    | "SETUP"
-                    | "PLAY"
-                    | "PAUSE"
-                    | "RECORD"
-                    | "TEARDOWN"
-                    | "GET_PARAMETER"
-                    | "SET_PARAMETER"
-                    | "REDIRECT"
-                    | "PLAY_NOTIFY"
-            )
-        {
-            return None;
-        }
-        (first.to_owned(), format!("{first} [redacted] {version}"))
-    };
-    for raw_line in lines {
-        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if raw_line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = std::str::from_utf8(raw_line)
-            .ok()
-            .and_then(|line| line.split_once(':'))
-            && name.eq_ignore_ascii_case("CSeq")
-            && let Ok(cseq) = value.trim().parse::<u32>()
-        {
-            summary.push_str(&format!(" (CSeq={cseq})"));
-            transcript.push_str(&format!("\nCSeq: {cseq}"));
-            break;
-        }
-    }
-    Some((summary, transcript))
 }
 
 /// Keep references to the observed fragments until the boundary arrives. A
@@ -860,7 +803,7 @@ impl LiveSessionAccumulator {
                 byte_range: self.wire_buf.append(&raw),
                 frame_id: None,
                 inspect_target,
-                raw_text: None,
+                transcript: None,
             });
             return;
         }
@@ -1011,7 +954,7 @@ impl LiveSessionAccumulator {
             byte_range: range,
             frame_id: None,
             inspect_target,
-            raw_text: None, // Local-only URI text is borrowed from the captured bytes.
+            transcript: None, // Local-only URI text is borrowed from the captured bytes.
         });
     }
 
@@ -1089,7 +1032,7 @@ impl LiveSessionAccumulator {
     }
 
     fn handle_signaling(&mut self, ts_us: i64, sig: TapSignalingEvent) {
-        let (protocol, direction, summary, bytes_opt, target, raw_text) = match sig {
+        let (protocol, direction, summary, bytes_opt, target, transcript) = match sig {
             TapSignalingEvent::HttpRawHead {
                 direction,
                 status_code,
@@ -1151,7 +1094,7 @@ impl LiveSessionAccumulator {
                     format!("SDP ({kind})"),
                     Some(b),
                     InspectTarget::SdpSession,
-                    Some(sdp_text.to_string()),
+                    None,
                 )
             }
             TapSignalingEvent::RtspControl {
@@ -1180,7 +1123,14 @@ impl LiveSessionAccumulator {
             } => (
                 "RTMP-AMF".to_owned(),
                 format!("{direction:?}"),
-                format!("AMF `{name}` (tx={transaction_id})"),
+                match name.as_ref() {
+                    "connect" | "createStream" | "deleteStream" | "closeStream" | "close"
+                    | "play" | "play2" | "receiveAudio" | "receiveVideo" | "publish" | "seek"
+                    | "pause" | "_result" | "_error" | "onStatus" => {
+                        format!("AMF `{name}` (tx={transaction_id})")
+                    }
+                    _ => format!("AMF command (tx={transaction_id})"),
+                },
                 (direction == TapDir::Rx).then_some(raw_payload),
                 InspectTarget::RawBytes,
                 None,
@@ -1198,20 +1148,14 @@ impl LiveSessionAccumulator {
                 InspectTarget::RawBytes,
                 None,
             ),
-            TapSignalingEvent::MsfCatalog {
-                namespace,
-                raw_json,
-            } => {
-                let txt = String::from_utf8(raw_json.to_vec()).ok();
-                (
-                    "MSF".to_owned(),
-                    "RX".to_owned(),
-                    format!("MSF Catalog `{namespace}`"),
-                    Some(raw_json),
-                    InspectTarget::RawBytes,
-                    txt,
-                )
-            }
+            TapSignalingEvent::MsfCatalog { raw_json, .. } => (
+                "MSF".to_owned(),
+                "RX".to_owned(),
+                format!("MSF Catalog ({}B)", raw_json.len()),
+                Some(raw_json),
+                InspectTarget::RawBytes,
+                None,
+            ),
         };
 
         let range = bytes_opt
@@ -1230,7 +1174,7 @@ impl LiveSessionAccumulator {
             byte_range: range,
             frame_id: None,
             inspect_target: target,
-            raw_text,
+            transcript,
         });
     }
 

@@ -1325,6 +1325,43 @@ mod tests {
     }
 
     #[test]
+    fn signaling_metadata_omits_sdp_catalog_and_unrecognized_command_text() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("capture", InputFormat::Unknown);
+        let sdp = "v=0\r\ns=PRIVATE\r\n";
+        let catalog = r#"{"name":"PRIVATE"}"#;
+        for event in [
+            TapSignalingEvent::Sdp {
+                kind: "answer",
+                direction: TapDir::Rx,
+                sdp_text: sdp.into(),
+            },
+            TapSignalingEvent::MsfCatalog {
+                namespace: "PRIVATE".into(),
+                raw_json: Bytes::from_static(catalog.as_bytes()),
+            },
+            TapSignalingEvent::RtmpAmfCommand {
+                direction: TapDir::Rx,
+                csid: 6,
+                msid: 1,
+                amf_version: 0,
+                name: "PRIVATE".into(),
+                transaction_id: 7.0,
+                raw_payload: Bytes::from_static(b"PRIVATE"),
+            },
+        ] {
+            acc.push_tap_event(Instant::now(), TapEvent::Signaling(event));
+        }
+        let session = acc.snapshot();
+        assert_eq!(session.signaling_text(session.signaling[0].id), Some(sdp));
+        assert_eq!(
+            session.signaling_text(session.signaling[1].id),
+            Some(catalog)
+        );
+        assert_eq!(session.signaling_text(session.signaling[2].id), None);
+        assert!(!format!("{:?}", session.signaling).contains("PRIVATE"));
+    }
+
+    #[test]
     fn control_requests_do_not_retain_stream_keys_or_authorization() {
         let mut acc = accumulator::LiveSessionAccumulator::new(
             "rtsp://viewer:secret@example.com/signed-secret",

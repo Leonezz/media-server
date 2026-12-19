@@ -488,7 +488,7 @@ fn signed_manifest_is_available_locally_without_copying_it_into_reports_or_logs(
     );
     let session = acc.snapshot();
     let event = &session.signaling[0];
-    assert!(event.raw_text.is_none());
+    assert!(event.transcript.is_none());
     assert_eq!(
         session.signaling_text(event.id).unwrap().as_bytes(),
         raw.as_ref()
