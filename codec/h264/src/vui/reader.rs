@@ -1,23 +1,14 @@
 use wire_codec::{
-    BitCursor, BitDecode, BitRead, BitReadCursor, ByteCursor, FieldSpec, StructSchema, WireInspect,
+    BitCursor, BitDecode, BitRead, BitReadCursor, ByteCursor, StructSchema, WireInspect,
 };
 
-use crate::errors::H264CodecError;
+use crate::{errors::H264CodecError, reader::ue_u8};
 
 use super::{
     AspectRatioIdc, AspectRatioInfo, AspectRatioInfoExtendedSAR, BitstreamRestriction,
     ChromaLocInfo, ColourDescription, TimingInfo, VideoFormat, VideoSignalType, VuiParameters,
     hrd_parameters::{HrdParameters, SchedSel},
 };
-
-fn ue_u8_cursor<C: BitCursor>(
-    cursor: &mut C,
-    field: FieldSpec,
-    name: &'static str,
-) -> Result<u8, H264CodecError> {
-    u8::try_from(cursor.ue(field)?)
-        .map_err(|_| H264CodecError::SyntaxError(format!("{name} exceeds u8::MAX")))
-}
 
 impl SchedSel {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
@@ -36,7 +27,7 @@ impl SchedSel {
 impl HrdParameters {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let cpb_cnt_minus1 = ue_u8_cursor(cursor, f.cpb_cnt_minus1, "cpb_cnt_minus1")?;
+        let cpb_cnt_minus1 = ue_u8(cursor, f.cpb_cnt_minus1)?;
         if cpb_cnt_minus1 > 31 {
             return Err(H264CodecError::SyntaxError(format!(
                 "cpb_cnt_minus1 out of range [0, 31]: {cpb_cnt_minus1}"
@@ -149,15 +140,10 @@ impl ChromaLocInfo {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
         let f = &Self::F;
         Ok(Self {
-            chroma_sample_loc_type_top_field: ue_u8_cursor(
-                cursor,
-                f.chroma_sample_loc_type_top_field,
-                "chroma_sample_loc_type_top_field",
-            )?,
-            chroma_sample_loc_type_bottom_field: ue_u8_cursor(
+            chroma_sample_loc_type_top_field: ue_u8(cursor, f.chroma_sample_loc_type_top_field)?,
+            chroma_sample_loc_type_bottom_field: ue_u8(
                 cursor,
                 f.chroma_sample_loc_type_bottom_field,
-                "chroma_sample_loc_type_bottom_field",
             )?,
         })
     }
@@ -180,26 +166,10 @@ impl BitstreamRestriction {
         Ok(Self {
             motion_vectors_over_pic_boundaries_flag: cursor
                 .bit(f.motion_vectors_over_pic_boundaries_flag)?,
-            max_bytes_per_pic_denom: ue_u8_cursor(
-                cursor,
-                f.max_bytes_per_pic_denom,
-                "max_bytes_per_pic_denom",
-            )?,
-            max_bits_per_mb_denom: ue_u8_cursor(
-                cursor,
-                f.max_bits_per_mb_denom,
-                "max_bits_per_mb_denom",
-            )?,
-            log2_max_mv_length_horizontal: ue_u8_cursor(
-                cursor,
-                f.log2_max_mv_length_horizontal,
-                "log2_max_mv_length_horizontal",
-            )?,
-            log2_max_mv_length_vertical: ue_u8_cursor(
-                cursor,
-                f.log2_max_mv_length_vertical,
-                "log2_max_mv_length_vertical",
-            )?,
+            max_bytes_per_pic_denom: ue_u8(cursor, f.max_bytes_per_pic_denom)?,
+            max_bits_per_mb_denom: ue_u8(cursor, f.max_bits_per_mb_denom)?,
+            log2_max_mv_length_horizontal: ue_u8(cursor, f.log2_max_mv_length_horizontal)?,
+            log2_max_mv_length_vertical: ue_u8(cursor, f.log2_max_mv_length_vertical)?,
             max_num_reorder_frames: cursor.ue(f.max_num_reorder_frames)?,
             max_dec_frame_buffering: cursor.ue(f.max_dec_frame_buffering)?,
         })
