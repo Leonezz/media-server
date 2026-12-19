@@ -13,7 +13,7 @@ use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
 use rtmp_server::config::RtmpSessionConfig;
 use server_utils::auth::{AdmissionService, PlayIntent};
-use webrtc_server::config::WebRtcServerConfig;
+use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
 use yams_diagnostics::Diagnostic;
 
 use crate::{
@@ -401,9 +401,17 @@ impl RawAppConfig {
         let announced_ips = self
             .value("webrtc_server.announced_ips")
             .filter(|v| !v.is_empty())
-            .map(|raw| raw.parse())
+            .map(|raw| raw.parse::<ExplicitIps>())
             .transpose()
-            .map_err(|reason| self.error("webrtc_server.announced_ips", reason))?;
+            .map_err(|error| {
+                let cause = error.diagnostic_or("webrtc.invalid_address");
+                self.invalid_value(
+                    "webrtc_server.announced_ips",
+                    "expected unicast IP addresses",
+                    error,
+                    cause,
+                )
+            })?;
         Ok(WebRtcServerConfig {
             address: self.get("webrtc_server.address", address)?,
             port: self.get("webrtc_server.port", defaults.port)?,

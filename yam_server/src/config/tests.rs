@@ -266,6 +266,73 @@ fn invalid_candidates_never_fall_back_to_auto_and_errors_omit_credentials() {
 }
 
 #[test]
+fn invalid_scalars_retain_the_winning_origin_source_and_field_call_site() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let error = rejected(load(
+        &[],
+        &[(
+            "YAM_WEBRTC_ICE_SERVERS",
+            "stun:host,turn:user:PRIVATE@host:bad",
+        )],
+    ));
+    assert!(
+        matches!(&error, AppError::InvalidConfig { field, origin: "environment", .. } if field == "webrtc_server.ice_servers")
+    );
+    assert!(find_source::<webrtc_server::config::WebRtcConfigError>(&error).is_some());
+    assert!(find_source::<ice_formats::IceServerError>(&error).is_some());
+    assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "ice.port");
+    let ops: Vec<_> = report
+        .frames()
+        .iter()
+        .map(|frame| frame.operation())
+        .collect();
+    assert_eq!(ops, ["server.config", "webrtc.ice_server"]);
+    let text = error.public_message();
+    for field in [
+        "number=2",
+        "webrtc_server.ice_servers",
+        "origin=environment",
+        "yam_server/src/config.rs:",
+        "servers/webrtc/src/config.rs:",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    assert!(!format!("{error:?} {text}").contains("PRIVATE"));
+
+    for (flag, value, code) in [
+        ("--webrtc-ice-mode", "PRIVATE", "ice.mode"),
+        ("--webrtc-ice-tcp", "PRIVATE", "webrtc.ice_tcp"),
+        (
+            "--webrtc-announced-ips",
+            "127.0.0.1,PRIVATE",
+            "webrtc.invalid_address",
+        ),
+        (
+            "--webrtc-candidate-ips",
+            "127.0.0.1,0.0.0.0",
+            "webrtc.not_unicast",
+        ),
+        ("--log-level", "PRIVATE", "logger.level"),
+    ] {
+        let err = rejected(load(&[flag, value], &[]));
+        assert_eq!(err.reason().code(), code);
+        assert!(err.public_message().contains("origin=CLI"));
+        assert!(!format!("{err} {err:?} {}", err.public_message()).contains("PRIVATE"));
+    }
+    let bad_port = rejected(load(&[], &[("YAM_HTTP_PORT", "70000")]));
+    assert!(find_source::<std::num::ParseIntError>(&bad_port).is_some());
+    assert_eq!(bad_port.reason().code(), "config.integer");
+    let bad_address = rejected(load(&[], &[("YAM_HTTP_ADDRESS", "not an address")]));
+    assert_eq!(bad_address.reason().code(), "config.address");
+    let bad_bool = rejected(load(&[], &[("YAM_HTTP_ENABLE", "TRUE")]));
+    assert_eq!(bad_bool.reason().code(), "config.boolean");
+    assert!(load(&["--http-port", "0"], &[("YAM_HTTP_PORT", "PRIVATE")]).is_ok());
+}
+
+#[test]
 fn toml_syntax_unknown_fields_and_overridden_values() {
     let path = std::env::temp_dir().join(format!("yam-config-{}.toml", std::process::id()));
     let mut file = std::fs::File::create_new(&path).unwrap();

@@ -18,7 +18,7 @@ use url::Url;
 use webrtc_client::client::{IceTransportPolicy, WhepSignalingMode};
 use webrtc_proto::types::IceServerConfig;
 
-use yams_diagnostics::{ResultExt, frame, reason};
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame, reason};
 
 use crate::{
     cli::{
@@ -277,14 +277,19 @@ pub fn build_moq_cert_verification(
 }
 
 pub fn parse_ice_servers(raw: &[String]) -> ClientResult<Vec<IceServerConfig>> {
-    let mut out = Vec::with_capacity(raw.len());
-    for (index, entry) in raw.iter().enumerate() {
-        let parsed = IceServerConfig::parse_entry(entry).ok_or_else(|| {
-            ClientError::InvalidArgument(format!("invalid --ice-server #{}", index + 1))
-        })?;
-        out.push(parsed);
-    }
-    Ok(out)
+    raw.iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            IceServerConfig::parse_entry(entry).map_err(|error| {
+                let number = index + 1;
+                let frame = frame!("client.ice_server", number).with_reason(error.diagnostic());
+                ClientError::IceServer {
+                    number,
+                    source: ContextError::with_frame(error, frame),
+                }
+            })
+        })
+        .collect()
 }
 
 pub fn map_ice_policy(choice: IcePolicyChoice) -> IceTransportPolicy {
@@ -434,6 +439,21 @@ mod tests {
         }
         let err = parse_ice_servers(&["stun:localhost".into(), " ".into()]).unwrap_err();
         assert!(err.to_string().contains("--ice-server #2"));
+        let err = parse_ice_servers(&[
+            "stun:localhost".into(),
+            "turn:user:PRIVATE_KEY@PRIVATE_HOST:bad".into(),
+        ])
+        .unwrap_err();
+        assert!(matches!(err, ClientError::IceServer { number: 2, .. }));
+        assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&err).is_some());
+        let message = err.public_message();
+        assert!(
+            message.contains("--ice-server #2")
+                && message.contains("ice.port")
+                && message.contains("target.rs:"),
+            "{message}"
+        );
+        assert!(!format!("{err} {err:?} {message}").contains("PRIVATE"));
     }
 
     #[test]

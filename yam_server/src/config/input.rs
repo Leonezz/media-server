@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
-use yams_diagnostics::{ContextError, Diagnostic, Reason, ResultExt, frame};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, ResultExt, frame, reason};
 
 use config::{File, FileFormat, Source};
 
@@ -76,6 +76,26 @@ fn environment_key(section: &str, name: &str) -> String {
         _ => format!("YAM_{}_{name}", section.trim_end_matches("_server")),
     }
     .to_ascii_uppercase()
+}
+
+// Only project the reviewed category. The parsed value and the parser's
+// message can both contain credentials.
+fn scalar_reason(error: &(dyn std::error::Error + 'static)) -> Reason {
+    if let Some(error) = error.downcast_ref::<webrtc_server::config::WebRtcConfigError>() {
+        error.diagnostic_or("webrtc.config")
+    } else if error.is::<ice_formats::InvalidIceMode>() {
+        reason!("ice.mode")
+    } else if error.is::<std::net::AddrParseError>() {
+        reason!("config.address")
+    } else if error.is::<std::num::ParseIntError>() {
+        reason!("config.integer")
+    } else if error.is::<std::str::ParseBoolError>() {
+        reason!("config.boolean")
+    } else if error.is::<tracing::metadata::ParseLevelError>() {
+        reason!("logger.level")
+    } else {
+        reason!("config.invalid_value")
+    }
 }
 
 impl RawAppConfig {
@@ -270,12 +290,20 @@ impl RawAppConfig {
         self.fields.get(key).map(|v| v.value.trim())
     }
 
-    pub(super) fn get<T: FromStr>(&self, key: &str, default: T) -> AppResult<T> {
-        match self.value(key) {
-            None => Ok(default),
-            Some(raw) => raw
-                .parse()
-                .map_err(|_| self.error(key, "invalid value or out of range")),
+    #[track_caller]
+    pub(super) fn get<T: FromStr>(&self, key: &'static str, default: T) -> AppResult<T>
+    where
+        T::Err: std::error::Error + Send + Sync + 'static,
+    {
+        let Some(raw) = self.value(key) else {
+            return Ok(default);
+        };
+        match raw.parse::<T>() {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let cause = scalar_reason(&error);
+                Err(self.invalid_value(key, "invalid value or out of range", error, cause))
+            }
         }
     }
 }
