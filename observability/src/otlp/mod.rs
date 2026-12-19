@@ -15,7 +15,7 @@ pub struct TraceExportStats {
 
 #[cfg(feature = "otlp")]
 mod layer;
-pub use config::{OtlpConfig, OtlpEndpoint};
+pub use config::{InvalidEndpoint, OtlpConfig, OtlpEndpoint};
 #[cfg(feature = "otlp")]
 pub use layer::OtlpRuntime;
 

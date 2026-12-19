@@ -14,6 +14,7 @@ use observability::{OtlpConfig, OtlpEndpoint};
 use rtmp_server::config::RtmpSessionConfig;
 use server_utils::auth::{AdmissionService, PlayIntent};
 use webrtc_server::config::WebRtcServerConfig;
+use yams_diagnostics::Diagnostic;
 
 use crate::{
     cli::AppCli,
@@ -90,6 +91,7 @@ impl AppConfig {
                 field: format!("{endpoint:?}"),
                 origin: "adopted TCP listener",
                 reason: "listener is disabled, duplicate, or incompatible with the selected address",
+                source: None,
             });
         }
         self.listeners.insert(endpoint, listener);
@@ -122,6 +124,7 @@ impl AppConfig {
             field: field.into(),
             origin: "service composition",
             reason,
+            source: None,
         };
         if ![
             self.http_server.enable,
@@ -481,10 +484,13 @@ impl RawAppConfig {
             } else {
                 OtlpEndpoint::from_traces(url)
             }
-            .map_err(|_| {
-                self.error(
+            .map_err(|error| {
+                let cause = error.diagnostic_or("otlp.endpoint");
+                self.invalid_value(
                     "observability.otlp_endpoint",
                     "expected a valid HTTP collector URL without credentials or fragment",
+                    error,
+                    cause,
                 )
             })?
         } else {

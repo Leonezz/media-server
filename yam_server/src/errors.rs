@@ -11,6 +11,7 @@ pub enum AppError {
         field: String,
         origin: &'static str,
         reason: &'static str,
+        source: Option<ContextError>,
     },
     #[context]
     #[error("cannot read configuration file")]
@@ -55,7 +56,11 @@ impl AppError {
             return reason;
         }
         match self {
-            Self::InvalidConfig { .. } => reason!("server.invalid_config"),
+            Self::InvalidConfig {
+                source: Some(source),
+                ..
+            } => source.diagnostic_or("server.invalid_config"),
+            Self::InvalidConfig { source: None, .. } => reason!("server.invalid_config"),
             Self::ReadConfig(_) => reason!("server.read_config"),
             Self::Service { source, .. } => source.diagnostic_or("server.service"),
             Self::UnexpectedExit(name) => reason!("server.unexpected_exit", service = *name),
@@ -72,7 +77,7 @@ impl AppError {
     /// Command-line text never formats an arbitrary service error or panic payload.
     pub fn public_message(&self) -> String {
         match self {
-            Self::InvalidConfig { .. } => self.to_string(),
+            Self::InvalidConfig { source: None, .. } => self.to_string(),
             _ => format!(
                 "{} ({})",
                 self,

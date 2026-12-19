@@ -299,15 +299,34 @@ fn collector_urls_validate_transport_and_hide_export_query() {
         https.otlp().endpoint.public_url(),
         "https://collector/traces"
     );
-    for url in [
-        "ftp://secret",
-        "not-a-url-secret",
-        "https://host/#secret",
-        "http://u:secret@host",
+    for (url, code) in [
+        ("ftp://secret", "otlp.endpoint_transport"),
+        ("not-a-url-secret", "otlp.endpoint_parse"),
+        ("https://host/#secret", "otlp.endpoint_fragment"),
+        ("http://u:secret@host", "otlp.endpoint_credentials"),
+        ("https://host:0/secret", "otlp.endpoint_port"),
     ] {
         let err = rejected(load(&["--otlp-endpoint", url], &[]));
-        assert!(!format!("{err} {err:?}").contains("secret"));
+        assert!(
+            yams_diagnostics::find_source::<observability::otlp::InvalidEndpoint>(&err).is_some()
+        );
+        assert_eq!(err.reason().code(), code);
+        let message = err.public_message();
+        assert!(
+            message.contains(code) && message.contains("CLI") && message.contains("config.rs:"),
+            "{message}"
+        );
+        assert!(!format!("{err} {err:?} {message}").contains("secret"));
     }
+    let error = rejected(load(
+        &[],
+        &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://host:secret")],
+    ));
+    assert!(error.public_message().contains("environment"));
+    assert!(matches!(
+        yams_diagnostics::find_source::<observability::otlp::InvalidEndpoint>(&error),
+        Some(observability::otlp::InvalidEndpoint::Parse(_))
+    ));
     let cfg = load(
         &[
             "--otlp-base-endpoint",

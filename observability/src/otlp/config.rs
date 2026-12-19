@@ -1,12 +1,35 @@
 use url::Url;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 /// Keep endpoint query parameters private to the exporter.
 #[derive(Clone)]
 pub struct OtlpEndpoint(pub(super) Url);
 
 #[derive(Debug, thiserror::Error)]
-#[error("expected an HTTP(S) collector URL without userinfo or fragment")]
-pub struct InvalidEndpoint;
+pub enum InvalidEndpoint {
+    #[error("malformed collector URL")]
+    Parse(#[from] url::ParseError),
+    #[error("expected an HTTP(S) collector host")]
+    Transport,
+    #[error("collector URL contains userinfo")]
+    Credentials,
+    #[error("collector URL contains a fragment")]
+    Fragment,
+    #[error("collector port cannot be zero")]
+    ZeroPort,
+}
+
+impl Diagnostic for InvalidEndpoint {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Parse(_) => reason!("otlp.endpoint_parse"),
+            Self::Transport => reason!("otlp.endpoint_transport"),
+            Self::Credentials => reason!("otlp.endpoint_credentials"),
+            Self::Fragment => reason!("otlp.endpoint_fragment"),
+            Self::ZeroPort => reason!("otlp.endpoint_port"),
+        })
+    }
+}
 
 impl OtlpEndpoint {
     pub fn from_base(raw: &str) -> Result<Self, InvalidEndpoint> {
@@ -25,15 +48,18 @@ impl OtlpEndpoint {
     }
 
     fn parse(raw: &str) -> Result<Self, InvalidEndpoint> {
-        let url = Url::parse(raw).map_err(|_| InvalidEndpoint)?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.has_host()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.port() == Some(0)
-        {
-            return Err(InvalidEndpoint);
+        let url = Url::parse(raw)?;
+        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+            return Err(InvalidEndpoint::Transport);
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(InvalidEndpoint::Credentials);
+        }
+        if url.fragment().is_some() {
+            return Err(InvalidEndpoint::Fragment);
+        }
+        if url.port() == Some(0) {
+            return Err(InvalidEndpoint::ZeroPort);
         }
         Ok(Self(url))
     }
@@ -57,5 +83,22 @@ impl Default for OtlpConfig {
             endpoint: OtlpEndpoint::from_traces("http://127.0.0.1:4318/v1/traces").unwrap(),
             service_name: "yam_server".to_owned(),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_endpoint_preserves_the_url_parse_error() {
+        let Err(error) = OtlpEndpoint::from_base("http://host:PRIVATE/") else {
+            panic!("non-numeric port was accepted")
+        };
+        assert!(matches!(
+            error,
+            InvalidEndpoint::Parse(url::ParseError::InvalidPort)
+        ));
+        assert!(yams_diagnostics::find_source::<url::ParseError>(&error).is_some());
+        assert!(!format!("{error} {error:?}").contains("PRIVATE"));
     }
 }

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, ResultExt, frame};
 
 use config::{File, FileFormat, Source};
 
@@ -38,6 +38,7 @@ fn invalid(field: &str, origin: &'static str, reason: &'static str) -> AppError 
         field: field.into(),
         origin,
         reason,
+        source: None,
     }
 }
 
@@ -237,12 +238,32 @@ impl RawAppConfig {
         Ok(Self { fields, otlp_base })
     }
 
+    fn origin(&self, key: &str) -> &'static str {
+        self.fields.get(key).map_or("default", |v| v.origin)
+    }
+
     pub(super) fn error(&self, key: &str, reason: &'static str) -> AppError {
-        invalid(
-            key,
-            self.fields.get(key).map_or("default", |v| v.origin),
+        invalid(key, self.origin(key), reason)
+    }
+
+    #[track_caller]
+    pub(super) fn invalid_value(
+        &self,
+        field: &'static str,
+        reason: &'static str,
+        error: impl std::error::Error + Send + Sync + 'static,
+        cause: Reason,
+    ) -> AppError {
+        let origin = self.origin(field);
+        AppError::InvalidConfig {
+            field: field.into(),
+            origin,
             reason,
-        )
+            source: Some(ContextError::with_frame(
+                error,
+                frame!("server.config", field, origin).with_reason(cause),
+            )),
+        }
     }
 
     pub(super) fn value(&self, key: &str) -> Option<&str> {
