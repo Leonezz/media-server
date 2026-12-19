@@ -6,7 +6,11 @@ use rtp_formats::{
     codec::rtx::wrap_rtx_packet,
     header::RtpHeader,
     packet::RtpTrivialPacket,
-    rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket},
+    rtcp::{
+        RtcpPacket,
+        compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
+        feedback::RtcpFeedbackPacket,
+    },
 };
 use wire_codec::WireDecode;
 
@@ -36,9 +40,10 @@ impl Tracks<'_> {
         mut self,
         now: Instant,
         data: &[u8],
+        rtcp_mode: RtcpValidationMode,
     ) -> RtpSessionResult<MuxedPacketOutput> {
         if is_rtcp_packet(data) {
-            let compound = RtcpCompoundPacket::decode_exact(data)?;
+            let compound = RtcpCompoundPacket::decode_exact_with_mode(data, rtcp_mode)?;
             let feedback_events = self.receive_rtcp(now, &compound);
             return Ok(MuxedPacketOutput::Rtcp {
                 compound,

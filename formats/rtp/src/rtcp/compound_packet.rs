@@ -8,6 +8,17 @@ use crate::errors::{RtpError, RtpResult};
 
 use super::{RtcpPacket, RtcpPacketSizeTrait, RtcpPacketTrait, common_header::RtcpCommonHeader};
 
+/// RTCP packet framing validation policy.
+///
+/// - [`Self::Compound`]: strict RFC 3550 compound RTCP (starts with SR/RR and carries matching SDES CNAME).
+/// - [`Self::ReducedSize`]: RFC 5506 reduced-size RTCP negotiated via `a=rtcp-rsize` (permits standalone RR/SR/feedback without SDES CNAME).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtcpValidationMode {
+    #[default]
+    Compound,
+    ReducedSize,
+}
+
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "rtcp_compound_packet")]
 #[wire_scope(common_header)]
@@ -16,11 +27,14 @@ pub struct RtcpCompoundPacket {
     packets: Vec<RtcpPacket>,
 }
 
-impl WireInspect for RtcpCompoundPacket {
+impl WireInspectWith<RtcpValidationMode> for RtcpCompoundPacket {
     type Error = RtpError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        mode: RtcpValidationMode,
+    ) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut packets = Vec::new();
         let mut idx = 0usize;
@@ -37,11 +51,25 @@ impl WireInspect for RtcpCompoundPacket {
             idx += 1;
         }
         let result = Self { packets };
-        if result.is_reduced_feedback() {
-            return Ok(result);
+        match mode {
+            RtcpValidationMode::Compound => result.validate_compound()?,
+            RtcpValidationMode::ReducedSize => {
+                if result.packets.is_empty() {
+                    return Err(RtpError::EmptyRtcpCompoundPacket);
+                }
+                result.validate_packets()?;
+            }
         }
-        result.validate_compound()?;
         Ok(result)
+    }
+}
+
+impl WireInspect for RtcpCompoundPacket {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(cursor, RtcpValidationMode::Compound)
     }
 }
 
@@ -100,11 +128,11 @@ impl RtcpCompoundPacketBuilder {
         Ok(compound)
     }
 
-    /// RFC 5506 feedback, when the session allows reduced-size RTCP.
+    /// RFC 5506 reduced-size RTCP packet, when the session negotiated `a=rtcp-rsize`.
     pub fn build_reduced(self) -> RtpResult<RtcpCompoundPacket> {
         let compound = RtcpCompoundPacket { packets: self.0 };
-        if !compound.is_reduced_feedback() {
-            return Err(RtpError::InvalidReducedFeedback);
+        if compound.packets.is_empty() {
+            return Err(RtpError::EmptyRtcpCompoundPacket);
         }
         compound.validate_packets()?;
         Ok(compound)
@@ -116,6 +144,54 @@ impl RtcpCompoundPacket {
         RtcpCompoundPacketBuilder::new()
     }
 
+    pub fn decode_exact_with_mode<B: Buf + Clone>(
+        buf: B,
+        mode: RtcpValidationMode,
+    ) -> RtpResult<Self> {
+        let mut reader = ByteReader::new(buf);
+        let packet = Self::decode_wire_with(&mut reader, mode)?;
+        if reader.has_remaining() {
+            return Err(RtpError::RtcpPacketTooLong);
+        }
+        Ok(packet)
+    }
+
+    /// Bounded, privacy-safe summary of raw RTCP packet type bytes (capped at 8 headers).
+    pub fn summarize_raw_packet_types(data: &[u8]) -> String {
+        use std::fmt::Write;
+        const MAX_HEADERS: usize = 8;
+        let mut out = String::from("pt=[");
+        let mut offset = 0usize;
+        let mut count = 0usize;
+        while offset < data.len() && count < MAX_HEADERS {
+            if offset + 4 > data.len() {
+                if count > 0 {
+                    out.push(',');
+                }
+                out.push_str("trunc");
+                break;
+            }
+            let pt = data[offset + 1];
+            let len_words = usize::from(u16::from_be_bytes([data[offset + 2], data[offset + 3]]));
+            let packet_bytes = len_words.saturating_add(1).saturating_mul(4);
+            if count > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{pt}");
+            count += 1;
+            if offset.saturating_add(packet_bytes) > data.len() {
+                out.push_str(":trunc");
+                break;
+            }
+            offset += packet_bytes;
+        }
+        if offset < data.len() && count == MAX_HEADERS {
+            out.push_str(",...");
+        }
+        out.push(']');
+        out
+    }
+
     #[inline]
     pub fn encoded_len(&self) -> usize {
         self.packets.iter().map(RtcpPacket::encoded_len).sum()
@@ -123,24 +199,6 @@ impl RtcpCompoundPacket {
 
     pub fn packets(&self) -> &[RtcpPacket] {
         &self.packets
-    }
-
-    fn is_reduced_feedback(&self) -> bool {
-        let mut packets = self.packets.as_slice();
-        while let [
-            RtcpPacket::ReceiverReport(_) | RtcpPacket::SenderReport(_),
-            rest @ ..,
-        ] = packets
-        {
-            packets = rest;
-        }
-        !packets.is_empty()
-            && packets.iter().all(|p| {
-                matches!(
-                    p,
-                    RtcpPacket::TransportFeedback(_) | RtcpPacket::PayloadFeedback(_)
-                )
-            })
     }
 
     fn validate_compound(&self) -> RtpResult<()> {
@@ -241,9 +299,12 @@ mod tests {
     }
 
     #[test]
-    fn reduced_feedback_and_regular_reports_have_distinct_requirements() {
+    fn reduced_size_and_compound_modes_have_distinct_requirements() {
+        let sr = RtcpPacket::SenderReport(RtcpSenderReport::builder().ssrc(2).build());
         assert!(RtcpCompoundPacket::builder().build().is_err());
+        assert!(RtcpCompoundPacket::builder().build_reduced().is_err());
         assert!(RtcpCompoundPacket::builder().packet(pli()).build().is_err());
+        assert!(RtcpCompoundPacket::builder().packet(rr(1)).build().is_err());
         assert!(
             RtcpCompoundPacket::builder()
                 .packet(rr(1))
@@ -251,26 +312,60 @@ mod tests {
                 .build()
                 .is_err()
         );
-        assert!(
-            RtcpCompoundPacket::builder()
-                .packet(rr(1))
-                .build_reduced()
-                .is_err()
-        );
-        assert!(
-            RtcpCompoundPacket::builder()
-                .packet(pli())
-                .packet(rr(1))
-                .build_reduced()
-                .is_err()
-        );
-        for packets in [vec![pli()], vec![rr(1), pli()]] {
+        for packets in [
+            vec![pli()],
+            vec![rr(1)],
+            vec![sr],
+            vec![rr(1), pli()],
+            vec![pli(), rr(1)],
+        ] {
             let reduced = RtcpCompoundPacket::builder()
                 .packets(packets)
                 .build_reduced()
                 .unwrap();
-            assert!(RtcpCompoundPacket::decode_exact(reduced.encode_to_bytes().unwrap()).is_ok());
+            let raw = reduced.encode_to_bytes().unwrap();
+            assert!(matches!(
+                RtcpCompoundPacket::decode_exact(raw.clone()),
+                Err(RtpError::MissingCnameInRtcpCompound)
+                    | Err(RtpError::BadFirstPacketInRtcpCompound)
+            ));
+            assert!(
+                RtcpCompoundPacket::decode_exact_with_mode(raw, RtcpValidationMode::ReducedSize)
+                    .is_ok()
+            );
         }
+        assert!(matches!(
+            RtcpCompoundPacket::decode_exact_with_mode(
+                Bytes::new(),
+                RtcpValidationMode::ReducedSize
+            ),
+            Err(RtpError::EmptyRtcpCompoundPacket)
+        ));
+        let padded_rr = [0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
+        let mut bad_padding = padded_rr.to_vec();
+        bad_padding.extend_from_slice(&rr(2).encode_to_bytes().unwrap());
+        assert!(matches!(
+            RtcpCompoundPacket::decode_exact_with_mode(
+                Bytes::from(bad_padding),
+                RtcpValidationMode::ReducedSize
+            ),
+            Err(RtpError::UnexpectedRtcpPadding)
+        ));
+        let rr_bytes = rr(1).encode_to_bytes().unwrap();
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&rr_bytes),
+            "pt=[201]"
+        );
+        let mut rr_pli = rr_bytes.to_vec();
+        rr_pli.extend_from_slice(&pli().encode_to_bytes().unwrap());
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&rr_pli),
+            "pt=[201,206]"
+        );
+        assert_eq!(
+            RtcpCompoundPacket::summarize_raw_packet_types(&[0x80, 201]),
+            "pt=[trunc]"
+        );
     }
 
     #[test]

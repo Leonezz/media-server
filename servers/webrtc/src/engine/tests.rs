@@ -520,3 +520,141 @@ fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
         }
     }
 }
+
+#[test]
+fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtcp_rsize() {
+    use crate::negotiate::{
+        WhepClientAnswerParams, WhepOfferParams, generate_whep_offer,
+        negotiate_whep_server_offer_as_client,
+    };
+    use rtp_formats::rtcp::{
+        RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket,
+        receiver_report::RtcpReceiverReport,
+    };
+    use webrtc_proto::peer::ReceivedMedia;
+
+    let now = Instant::now();
+    for with_rsize in [false, true] {
+        let cert = ServerCertificate::generate().unwrap();
+        let client = ServerCertificate::generate().unwrap();
+        let mut ice = IceAgent::new(now, IceAgentConfig::default());
+        let offer = generate_whep_offer(WhepOfferParams {
+            local_ufrag: ice.local_ufrag(),
+            local_pwd: ice.local_pwd(),
+            cert_fingerprint: &cert.sha256_fingerprint,
+            candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: false,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap();
+        let mut answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &offer.answer_sdp,
+            local_ufrag: "playerUfrag",
+            local_pwd: "playerPassword123456789012",
+            cert_fingerprint: &client.sha256_fingerprint,
+            local_candidates: &[],
+            want_video: true,
+            want_audio: false,
+        })
+        .unwrap();
+        if !with_rsize {
+            answer.local_sdp = answer.local_sdp.replace("a=rtcp-rsize\r\n", "");
+        }
+        ice.set_remote_credentials("playerUfrag".into(), "playerPassword123456789012".into());
+        let hub =
+            observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+        let session_id = format!("rsize-{with_rsize}");
+        let obs = WebRtcSessionObs::register(
+            &hub,
+            session_id.clone(),
+            "live/rsize".into(),
+            IceMode::Lite,
+            IceRole::Controlled,
+            &offer,
+            &[],
+            8000,
+        );
+        let mut peer = WebRtcPeerEngine::new(
+            session_id.clone(),
+            ClockAnchor::new(now, UNIX_EPOCH),
+            ice,
+            cert.dtls_cert.clone(),
+            offer,
+            (Vec::new(), None),
+            obs,
+        )
+        .unwrap();
+        let accepted = peer.prepare_answer(None, &answer.local_sdp).unwrap();
+        assert_eq!(accepted.rtcp_rsize, with_rsize);
+        peer.commit_answer(now, accepted).unwrap();
+
+        let video_ssrc = peer.negotiated.video.as_ref().unwrap().ssrc;
+        let feedback = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
+            rtp_session::mux::RtpMuxedEngine::build_pli(video_ssrc, 0x9999),
+        ));
+        let built = peer
+            .build_feedback_packet(now, video_ssrc, feedback)
+            .unwrap()
+            .unwrap();
+        if with_rsize {
+            assert_eq!(built.packets().len(), 1);
+            assert!(matches!(built.packets()[0], RtcpPacket::PayloadFeedback(_)));
+        } else {
+            assert!(built.packets().len() >= 2);
+            assert!(matches!(
+                built.packets()[0],
+                RtcpPacket::ReceiverReport(_) | RtcpPacket::SenderReport(_)
+            ));
+            assert!(
+                built
+                    .packets()
+                    .iter()
+                    .any(|p| matches!(p, RtcpPacket::SourceDescription(_)))
+            );
+        }
+
+        // Feed a decrypted standalone RR (the recurring Chromium WHEP pattern).
+        peer.obs.on_dtls_connected(
+            now,
+            "SRTP_AES128_CM_HMAC_SHA1_80",
+            Some(&client.sha256_fingerprint),
+            Some(&client.sha256_fingerprint),
+        );
+        let standalone_rr = RtcpCompoundPacket::builder()
+            .packet(RtcpPacket::ReceiverReport(
+                RtcpReceiverReport::builder().ssrc(0x5555_6666).build(),
+            ))
+            .build_reduced()
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let result = peer.handle_media(
+            now,
+            ReceivedMedia {
+                transport_id: TransportId::UdpV4,
+                src_addr: "127.0.0.1:40000".parse().unwrap(),
+                is_rtcp: true,
+                raw_len: standalone_rr.len() + 10,
+                plaintext: Ok(standalone_rr.to_vec()),
+            },
+        );
+        let snap = hub
+            .get_node(Some("webrtc_session"), &session_id, false)
+            .unwrap()
+            .snapshot;
+        assert_eq!(snap["srtp"]["rtcp_ok"], 1);
+        assert_eq!(snap["srtp"]["rtcp_auth_fail"], 0);
+        assert_eq!(snap["signaling"]["rtcp_rsize"], with_rsize);
+        if with_rsize {
+            assert!(result.is_ok());
+            assert_eq!(snap["srtp"]["rtcp_parse_fail"], 0);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(snap["srtp"]["rtcp_parse_fail"], 1);
+        }
+    }
+}

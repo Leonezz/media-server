@@ -491,6 +491,33 @@ impl WebRtcSessionObs {
         );
     }
 
+    pub fn on_rtcp_parse_err(&self, rtcp_rsize: bool, code: &'static str, packet_types: &str) {
+        if let Some(n) = self.node() {
+            n.rtcp_parse_fail.inc();
+        }
+        let rsize_label = if rtcp_rsize { "true" } else { "false" };
+        observability::counter!(
+            "yams.webrtc.rtcp_parse_failures_total",
+            "code" => code,
+            "rtcp_rsize" => rsize_label
+        )
+        .increment(1);
+        observability::obs_event!(
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Warn,
+            "webrtc",
+            "rtcp.parse_failed",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
+            code = code,
+            rtcp_rsize = rtcp_rsize,
+            packet_types = packet_types.to_owned(),
+        );
+    }
+
     #[inline]
     pub fn on_srtp_protect_rtp(&self, protected_len: usize) {
         if let Some(n) = self.node() {

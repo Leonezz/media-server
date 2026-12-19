@@ -11,7 +11,7 @@ use yams_diagnostics::SourceLocation;
 use super::{
     ClientNegotiatedSession, NegotiatedExtMap, NegotiatedSession, NegotiatedTrack, SessionRole,
     codec::{match_first_video_in_media, match_opus, match_rtx_for_pt, rtp_payloads},
-    media::direction,
+    media::{direction, has_rtcp_rsize},
     remote::{RemoteKind, RemoteTransport},
     tracks::{
         collect_tracks_msid_semantic, extract_media_msids, extract_media_ssrcs,
@@ -23,6 +23,7 @@ use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 struct Answer {
     remote: RemoteTransport,
     extensions: NegotiatedExtMap,
+    rtcp_rsize: bool,
     video: Option<NegotiatedTrack<RtpVideoCodec>>,
     audio: Option<NegotiatedTrack<RtpAudioCodec>>,
 }
@@ -102,6 +103,8 @@ impl Answer {
         } else {
             MediaDirection::RecvOnly
         };
+        let mut accepted_count = 0usize;
+        let mut all_rtcp_rsize = true;
         let video = if let Some(video) = video
             && let Some((pt, codec, fmtp)) = match_first_video_in_media(&video.payloads)
             // Only a WHEP client offers a list. Senders already have a packetizer
@@ -133,6 +136,8 @@ impl Answer {
                 Some(rtx)
             });
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
+            accepted_count += 1;
+            all_rtcp_rsize &= has_rtcp_rsize(media);
             Some(track)
         } else {
             None
@@ -152,6 +157,8 @@ impl Answer {
             }
             track.fmtp = fmtp;
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
+            accepted_count += 1;
+            all_rtcp_rsize &= has_rtcp_rsize(media);
             Some(track)
         } else {
             None
@@ -166,6 +173,7 @@ impl Answer {
         Ok(Self {
             remote,
             extensions,
+            rtcp_rsize: accepted_count > 0 && all_rtcp_rsize,
             video,
             audio,
         })
@@ -182,6 +190,7 @@ pub fn apply_client_offer_answer(
     let Answer {
         remote,
         extensions,
+        rtcp_rsize,
         video,
         audio,
     } = Answer::negotiate(
@@ -206,6 +215,7 @@ pub fn apply_client_offer_answer(
     session.remote_ice_lite = remote.ice_lite;
     session.dtls_setup = remote.local_setup;
     session.transport_cc = extensions.transport_wide_cc.is_some();
+    session.rtcp_rsize = rtcp_rsize;
     session.extmap = extensions;
     Ok(())
 }
@@ -219,6 +229,7 @@ pub fn apply_whep_answer(
     let Answer {
         remote,
         extensions,
+        rtcp_rsize,
         video,
         audio,
     } = Answer::negotiate(
@@ -238,6 +249,7 @@ pub fn apply_whep_answer(
     session.remote_candidates = remote.candidates;
     session.dtls_setup = remote.local_setup;
     session.transport_cc = extensions.transport_wide_cc.is_some();
+    session.rtcp_rsize = rtcp_rsize;
     session.extmap = extensions;
     Ok(())
 }

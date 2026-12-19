@@ -260,3 +260,103 @@ fn dedicated_and_muxed_receivers_share_nack_cooldown_and_abandonment() {
         0
     );
 }
+
+#[test]
+fn rtcp_rsize_accepts_standalone_rr_and_feedback_while_compound_rejects_them() {
+    use crate::errors::RtpSessionError;
+    use rtp_formats::errors::RtpError;
+
+    let t0 = Instant::now();
+    let anchor = ClockAnchor::new(
+        t0,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000),
+    );
+    let video_ssrc = 0x1122_3344;
+    let peer_ssrc = 0x5566_7788;
+    let mut engine = RtpMuxedEngine::with_clock_anchor(anchor);
+    engine.add_track(video_ssrc, 90_000, 2_000_000, Some("srv".into()), 64);
+    let rtp_hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
+        .ssrc(video_ssrc)
+        .sequence_number(10)
+        .timestamp(90_000)
+        .build();
+    let rtp_pkt = RtpTrivialPacket::new(rtp_hdr, Bytes::from_static(&[1, 2, 3, 4]));
+    engine.on_outgoing_rtp(&rtp_pkt, t0);
+    let _sr = engine
+        .build_rtcp_report(video_ssrc, t0 + Duration::from_millis(50), Vec::new())
+        .unwrap()
+        .unwrap();
+    let lsr = SimpleShortNtp::from(anchor.wall_at(t0 + Duration::from_millis(50)));
+
+    let dlsr = (0.015_f64 * 65536.0) as u32;
+    let rb = ReportBlock::builder()
+        .ssrc(video_ssrc)
+        .highest_sequence_number_received(10)
+        .last_sr(lsr)
+        .delay_since_last_sr(dlsr)
+        .build();
+    let rr = RtcpPacket::ReceiverReport(
+        RtcpReceiverReport::builder()
+            .ssrc(peer_ssrc)
+            .report_block(rb)
+            .unwrap()
+            .build(),
+    );
+    let pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(
+        peer_ssrc, video_ssrc,
+    )));
+    let standalone_rr = RtcpCompoundPacket::builder()
+        .packet(rr)
+        .build_reduced()
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+    let pli_then_rr = RtcpCompoundPacket::builder()
+        .packet(pli)
+        .packet(RtcpPacket::ReceiverReport(
+            RtcpReceiverReport::builder().ssrc(peer_ssrc).build(),
+        ))
+        .build_reduced()
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+
+    // Default (strict RFC 3550 compound) rejects both Chromium reduced-size forms.
+    assert!(matches!(
+        engine.on_incoming_packet(&standalone_rr, t0 + Duration::from_millis(80)),
+        Err(RtpSessionError::RtpFormatError(
+            RtpError::MissingCnameInRtcpCompound
+        ))
+    ));
+    assert!(matches!(
+        engine.on_incoming_packet(&pli_then_rr, t0 + Duration::from_millis(80)),
+        Err(RtpSessionError::RtpFormatError(
+            RtpError::BadFirstPacketInRtcpCompound
+        ))
+    ));
+
+    // After negotiating a=rtcp-rsize, both are accepted and advance stats & feedback.
+    engine.set_rtcp_rsize(true);
+    let rr_time = t0 + Duration::from_millis(80);
+    assert!(matches!(
+        engine.on_incoming_packet(&standalone_rr, rr_time).unwrap(),
+        MuxedPacketOutput::Rtcp { .. }
+    ));
+    let out = engine.on_incoming_packet(&pli_then_rr, rr_time).unwrap();
+    match out {
+        MuxedPacketOutput::Rtcp {
+            feedback_events, ..
+        } => {
+            assert!(matches!(
+                feedback_events.as_slice(),
+                [RtpFeedbackEvent::Pli { media_ssrc, .. }] if *media_ssrc == video_ssrc
+            ));
+        }
+        other => panic!("expected Rtcp output, got {other:?}"),
+    }
+    let snap = engine.inspect_outbound_track(video_ssrc, rr_time).unwrap();
+    assert_eq!(snap.rr_rx_count, 2);
+    assert_eq!(snap.pli_rx_count, 1);
+    let rtt = snap.rtt_ms.expect("RTT computed from reduced-size RR");
+    assert!((rtt - 15.0).abs() < 1.0, "unexpected RTT: {rtt}");
+}
