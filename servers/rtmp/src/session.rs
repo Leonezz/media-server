@@ -121,6 +121,19 @@ impl RtmpSession {
                     ) {
                         self.flush_after_exit().await;
                     }
+                    // Parsing the aggregate failed before the driver tried to
+                    // publish its prefix. Report only the secondary failure here.
+                    if let Some(primary) = self.engine.take_pending_aggregate_error() {
+                        log_failure!(
+                            WARN,
+                            "rtmp.aggregate_prefix",
+                            &err,
+                            err.reason(),
+                            "RTMP aggregate prefix delivery failed",
+                            session_id = self.session_id()
+                        );
+                        return Err(primary);
+                    }
                     return Err(err);
                 }
             }

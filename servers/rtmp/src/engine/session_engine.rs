@@ -263,6 +263,9 @@ impl RtmpSessionEngine {
     pub(crate) fn has_pending_aggregate_error(&self) -> bool {
         self.pending_aggregate_error.is_some()
     }
+    pub(crate) fn take_pending_aggregate_error(&mut self) -> Option<RtmpServerError> {
+        self.pending_aggregate_error.take().map(|error| *error)
+    }
     pub fn incomplete_input(&self) -> bool {
         !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() > 0
     }
@@ -387,8 +390,8 @@ impl RtmpSessionEngine {
         if let Some(ev) = self.events.pop_front() {
             return Ok(Some(ev));
         }
-        if let Some(error) = self.pending_aggregate_error.take() {
-            return Err(*error);
+        if let Some(error) = self.take_pending_aggregate_error() {
+            return Err(error);
         }
 
         // Suspend inbound chunk parsing while awaiting an external async publish/play decision so
