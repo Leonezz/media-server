@@ -10,9 +10,10 @@ use std::{
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
-use zip::ZipArchive;
+use yams_diagnostics::{ContextFrame, Diagnostic, Reason, ResultExt, frame, reason};
+use zip::{ZipArchive, result::ZipError};
 
-use super::{Result, UpdateError, VERSION, Version};
+use super::{Result, UpdateError, VERSION, ValidationError, Version};
 
 const MAX_ARCHIVE: u64 = 256 << 20;
 const MAX_EXPANDED: u64 = 512 << 20;
@@ -21,33 +22,56 @@ const BINARY: &str = "Contents/MacOS/yams-analyzer";
 #[cfg(target_os = "linux")]
 const BINARY: &str = "yams-analyzer";
 
+fn file_context(operation: &'static str) -> impl FnOnce(&io::Error) -> ContextFrame {
+    move |error| frame!(operation).with_reason(error.diagnostic())
+}
+
+fn zip_reason(error: &ZipError) -> Reason {
+    match error {
+        ZipError::Io(error) => error.diagnostic_or("update.zip_io"),
+        ZipError::InvalidArchive(_) => reason!("update.invalid_zip"),
+        ZipError::UnsupportedArchive(_) => reason!("update.unsupported_zip"),
+        ZipError::FileNotFound => reason!("update.missing_entry"),
+        _ => reason!("update.zip"),
+    }
+}
+
 pub(super) fn replace(reader: impl Read, checksum: &str, version: &Version) -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let exe = std::env::current_exe().ctx(UpdateError::File, file_context("update.executable"))?;
     replace_at(&exe, reader, checksum, version)
 }
 
 fn replace_at(exe: &Path, reader: impl Read, checksum: &str, version: &Version) -> Result<PathBuf> {
     if !exe.ends_with(BINARY) {
-        return Err(UpdateError::Manual);
+        return Err(ValidationError::UnsupportedInstall).diagnose(UpdateError::Manual);
     }
     #[cfg(target_os = "macos")]
     let destination = exe
         .ancestors()
         .nth(3)
         .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
-        .ok_or(UpdateError::Manual)?;
+        .ok_or(ValidationError::UnsupportedInstall)
+        .diagnose(UpdateError::Manual)?;
     #[cfg(target_os = "linux")]
     let destination = exe;
 
-    let parent = destination.parent().ok_or(UpdateError::Manual)?;
+    let parent = destination
+        .parent()
+        .ok_or(ValidationError::UnsupportedInstall)
+        .diagnose(UpdateError::Manual)?;
     let staging = tempfile::Builder::new()
         .prefix(".analyzer-update-")
-        .tempdir_in(parent)?;
-    let archive = tempfile::tempfile_in(staging.path())?;
+        .tempdir_in(parent)
+        .ctx(UpdateError::File, file_context("update.stage"))?;
+    let archive = tempfile::tempfile_in(staging.path())
+        .ctx(UpdateError::File, file_context("update.temp_file"))?;
     let mut archive = download(reader, archive, checksum)?;
-    let staged = staging
-        .path()
-        .join(destination.file_name().ok_or(UpdateError::Manual)?);
+    let staged = staging.path().join(
+        destination
+            .file_name()
+            .ok_or(ValidationError::UnsupportedInstall)
+            .diagnose(UpdateError::Manual)?,
+    );
     #[cfg(target_os = "macos")]
     {
         for path in [
@@ -83,9 +107,13 @@ fn replace_at(exe: &Path, reader: impl Read, checksum: &str, version: &Version) 
                 "-R=identifier \"cc.zhuwenq.yams-analyzer\"",
             ])
             .arg(&staged)
-            .status()?;
+            // Verification output can include the staging path.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ctx(UpdateError::File, file_context("update.codesign"))?;
         if !status.success() {
-            return Err(UpdateError::Untrusted);
+            return Err(ValidationError::CodeSignature).diagnose(UpdateError::Untrusted);
         }
     }
     #[cfg(target_os = "linux")]
@@ -95,18 +123,25 @@ fn replace_at(exe: &Path, reader: impl Read, checksum: &str, version: &Version) 
     let binary = staged.join(BINARY);
     #[cfg(target_os = "linux")]
     let binary = staged.clone();
-    check_version(&binary, &version.to_string())?;
+    check_version(&binary, &version.to_string()).here()?;
 
     // A second instance might already have installed a newer release.
-    let lock = File::open(exe)?;
-    lock.try_lock().map_err(|_| UpdateError::Manual)?;
-    check_version(exe, VERSION)?;
+    let lock = File::open(exe).ctx(UpdateError::File, file_context("update.open_current"))?;
+    lock.try_lock().ctx(UpdateError::Manual, |error| {
+        frame!("update.lock").with_reason(match error {
+            fs::TryLockError::WouldBlock => reason!("update.busy"),
+            fs::TryLockError::Error(error) => error.diagnostic_or("update.lock"),
+        })
+    })?;
+    check_version(exe, VERSION).here()?;
     exchange(&staged, destination)?;
     Ok(destination.to_owned())
 }
 
 fn exchange(staged: &Path, destination: &Path) -> Result<()> {
-    renameat_with(CWD, staged, CWD, destination, RenameFlags::EXCHANGE).map_err(io::Error::from)?;
+    renameat_with(CWD, staged, CWD, destination, RenameFlags::EXCHANGE)
+        .map_err(io::Error::from)
+        .ctx(UpdateError::File, file_context("update.exchange"))?;
     // The temp directory now owns the old version. The process keeps its
     // mapped executable, and existing analysis sessions continue uninterrupted.
     Ok(())
@@ -116,10 +151,10 @@ fn check_version(exe: &Path, expected: &str) -> Result<()> {
     let output = Command::new(exe)
         .arg("--version")
         .output()
-        .map_err(|_| UpdateError::Package)?;
+        .ctx(UpdateError::Package, file_context("update.run_version"))?;
     if !output.status.success() || output.stdout != format!("YAMS Analyzer {expected}\n").as_bytes()
     {
-        return Err(UpdateError::Package);
+        return Err(ValidationError::BinaryVersion).diagnose(UpdateError::Package);
     }
     Ok(())
 }
@@ -129,38 +164,73 @@ fn download(mut reader: impl Read, mut file: File, expected: &str) -> Result<Zip
     let mut hash = Sha256::new();
     let mut block = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut block).map_err(|_| UpdateError::Network)?;
+        let n = reader.read(&mut block).ctx(UpdateError::Network, |error| {
+            super::read_context(error, "archive", bytes)
+        })?;
         if n == 0 {
             break;
         }
         bytes += n as u64;
         if bytes > MAX_ARCHIVE {
-            return Err(UpdateError::Package);
+            return Err(ValidationError::Limit {
+                resource: "archive",
+                bytes,
+                limit: MAX_ARCHIVE,
+            })
+            .diagnose(UpdateError::Package);
         }
         hash.update(&block[..n]);
-        file.write_all(&block[..n])?;
+        file.write_all(&block[..n])
+            .ctx(UpdateError::File, file_context("update.write_archive"))?;
     }
     if format!("{:x}", hash.finalize()) != expected {
-        return Err(UpdateError::Untrusted);
+        return Err(ValidationError::Checksum).diagnose(UpdateError::Untrusted);
     }
-    file.rewind()?;
-    ZipArchive::new(file).map_err(|_| UpdateError::Package)
+    file.rewind()
+        .ctx(UpdateError::File, file_context("update.rewind"))?;
+    ZipArchive::new(file).ctx(UpdateError::Package, |error| {
+        frame!("update.open_zip", bytes).with_reason(zip_reason(error))
+    })
 }
 
 fn extract(archive: &mut ZipArchive<File>, name: &str, to: &Path, binary: bool) -> Result<()> {
-    let entry = archive.by_name(name).map_err(|_| UpdateError::Package)?;
+    let entry = archive.by_name(name).ctx(UpdateError::Package, |error| {
+        frame!("update.zip_entry", binary).with_reason(zip_reason(error))
+    })?;
     let size = entry.size();
-    if !entry.is_file() || entry.is_symlink() || size == 0 || size > MAX_EXPANDED {
-        return Err(UpdateError::Package);
+    if !entry.is_file() || entry.is_symlink() || size == 0 {
+        return Err(ValidationError::ArchiveEntry).diagnose(UpdateError::Package);
     }
-    fs::create_dir_all(to.parent().ok_or(UpdateError::Package)?)?;
-    let mut output = File::create_new(to)?;
-    let written = io::copy(&mut entry.take(size + 1), &mut output)?;
+    if size > MAX_EXPANDED {
+        return Err(ValidationError::Limit {
+            resource: "entry",
+            bytes: size,
+            limit: MAX_EXPANDED,
+        })
+        .diagnose(UpdateError::Package);
+    }
+    let parent = to
+        .parent()
+        .ok_or(ValidationError::ArchiveEntry)
+        .diagnose(UpdateError::Package)?;
+    fs::create_dir_all(parent).ctx(UpdateError::File, file_context("update.create_directory"))?;
+    let mut output =
+        File::create_new(to).ctx(UpdateError::File, file_context("update.create_entry"))?;
+    let written = io::copy(&mut entry.take(size + 1), &mut output)
+        .ctx(UpdateError::File, file_context("update.extract"))?;
     if written != size {
-        return Err(UpdateError::Package);
+        return Err(ValidationError::EntrySize {
+            expected: size,
+            written,
+        })
+        .diagnose(UpdateError::Package);
     }
-    output.set_permissions(Permissions::from_mode(if binary { 0o755 } else { 0o644 }))?;
-    output.sync_all()?;
+    output
+        .set_permissions(Permissions::from_mode(if binary { 0o755 } else { 0o644 }))
+        .ctx(UpdateError::File, file_context("update.permissions"))?;
+    output
+        .sync_all()
+        .ctx(UpdateError::File, file_context("update.sync"))?;
     Ok(())
 }
 
@@ -169,6 +239,7 @@ mod tests {
     use super::*;
     use crate::platform::update::{CHECKSUMS, SIGNATURE, archive_name, public_key, verify};
     use std::io::Cursor;
+    use yams_diagnostics::{DiagnosticReport, find_source};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     /// Run from the release matrix. The installation target is always a
@@ -206,7 +277,7 @@ mod tests {
         };
         let attempt = |v| replace_at(&exe, File::open(&package).unwrap(), &hash, v);
         let other = Version::new(version.major, version.minor, version.patch.wrapping_add(1));
-        assert!(matches!(attempt(&other), Err(UpdateError::Package)));
+        assert!(matches!(attempt(&other), Err(UpdateError::Package(_))));
         check_version(&exe, VERSION).unwrap();
         let installed = attempt(&version).unwrap();
         assert!(installed.exists());
@@ -222,8 +293,39 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         assert!(matches!(
             download(&b"not a zip"[..], file, &"0".repeat(64)),
-            Err(UpdateError::Untrusted)
+            Err(UpdateError::Untrusted(_))
         ));
+    }
+
+    #[test]
+    fn invalid_archive_and_missing_binary_keep_their_causes_without_paths_or_bytes() {
+        let bytes = b"PRIVATE_ARCHIVE not a valid zip file";
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let Err(error) = download(&bytes[..], tempfile::tempfile().unwrap(), &hash) else {
+            panic!("expected an invalid archive");
+        };
+        assert!(matches!(error, UpdateError::Package(_)));
+        assert!(find_source::<ZipError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.frames()[0].operation(), "update.open_zip");
+        assert!(report.frames()[0].location().file().ends_with("install.rs"));
+        assert!(
+            !format!("{error} {error:?} {report} {}", error.user_message()).contains("PRIVATE")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let error = check_version(&dir.path().join("PRIVATE_BINARY"), VERSION).unwrap_err();
+        assert!(matches!(error, UpdateError::Package(_)));
+        assert_eq!(
+            find_source::<io::Error>(&error).unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "io.not_found");
+        assert_eq!(report.frames()[0].operation(), "update.run_version");
+        assert!(
+            !format!("{error} {error:?} {report} {}", error.user_message()).contains("PRIVATE")
+        );
     }
 
     #[test]
@@ -243,10 +345,25 @@ mod tests {
         extract(&mut archive, "app/yams-analyzer", &target, true).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "trusted");
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
-        assert!(extract(&mut archive, "app/missing", &target, true).is_err());
+        let err = extract(&mut archive, "app/PRIVATE_MISSING", &target, true).unwrap_err();
+        assert!(matches!(
+            find_source::<ZipError>(&err),
+            Some(ZipError::FileNotFound)
+        ));
+        assert_eq!(
+            DiagnosticReport::capture(&err).code(),
+            "update.missing_entry"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "trusted");
         let old = out.path().join("installed");
         fs::write(&old, "previous").unwrap();
-        assert!(exchange(&out.path().join("absent"), &old).is_err());
+        let err = exchange(&out.path().join("absent"), &old).unwrap_err();
+        assert!(matches!(err, UpdateError::File(_)));
+        assert!(find_source::<io::Error>(&err).is_some());
+        assert_eq!(
+            DiagnosticReport::capture(&err).frames()[0].operation(),
+            "update.exchange"
+        );
         assert_eq!(fs::read_to_string(&old).unwrap(), "previous");
         exchange(&target, &old).unwrap();
         assert_eq!(fs::read_to_string(old).unwrap(), "trusted");

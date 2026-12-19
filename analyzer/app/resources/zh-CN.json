@@ -1,5 +1,12 @@
 {
   "metadata_only": "仅元数据",
+  "update_network": "无法连接 GitHub，请检查网络后重试",
+  "update_request": "GitHub 请求失败（HTTP {status}）",
+  "update_metadata": "版本信息无效或不完整",
+  "update_untrusted": "安装包签名或校验值不匹配，已取消安装",
+  "update_manual": "此版本不支持就地更新，请从发布页下载安装",
+  "update_package": "安装包内容或版本不正确，已取消安装",
+  "update_file": "无法访问应用或临时文件，请检查权限和磁盘空间",
   "profile_duration_parse": "YAMS_ANALYZER_PROFILE_SECONDS 需要 1 至 120 之间的整数",
   "profile_duration_range": "性能录制时长超出 1 至 120 秒范围",
   "profile_spawn": "无法启动性能记录线程",

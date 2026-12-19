@@ -8,6 +8,7 @@ use gpui::{
     assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{Disableable as _, WindowExt as _};
+use yams_diagnostics::{Diagnostic, log_failure};
 
 #[cfg(feature = "diagnostics")]
 use crate::diagnostics::{Recorder, SECONDS};
@@ -30,6 +31,20 @@ enum UpdateState {
     Installing(Arc<update::Progress>),
     Installed { path: PathBuf, version: String },
     Failed(String),
+}
+
+impl UpdateState {
+    fn failed(action: &'static str, error: update::UpdateError) -> Self {
+        log_failure!(
+            WARN,
+            "analyzer.update",
+            &error,
+            error.diagnostic_or("update.failed"),
+            "Analyzer update failed",
+            action = action
+        );
+        Self::Failed(error.user_message())
+    }
 }
 
 pub(super) struct SystemStatus {
@@ -89,11 +104,12 @@ impl SystemStatus {
             return;
         }
         let progress = Arc::new(update::Progress::default());
-        self.update = if install.is_some() {
-            UpdateState::Installing(progress.clone())
+        let (state, action) = if install.is_some() {
+            (UpdateState::Installing(progress.clone()), "install")
         } else {
-            UpdateState::Checking
+            (UpdateState::Checking, "check")
         };
+        self.update = state;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let next = cx
@@ -111,9 +127,11 @@ impl SystemStatus {
                             .map(|found| found.map_or(UpdateState::Current, UpdateState::Available))
                     }
                 })
-                .await;
+                .await
+                .unwrap_or_else(|error| UpdateState::failed(action, error));
+            // The worker may finish after the owning window has closed.
             let _ = this.update(cx, |status, cx| {
-                status.update = next.unwrap_or_else(|err| UpdateState::Failed(err.to_string()));
+                status.update = next;
                 cx.notify();
             });
         })
@@ -509,4 +527,64 @@ fn profile_controls(
                     )
                 }),
         )
+}
+
+#[test]
+fn update_owner_reports_once_per_failure_and_only_displays_reviewed_fields() {
+    use std::io;
+
+    use analyzer_app::messages::TEXT;
+    use yams_diagnostics::{ResultExt, SourceLocation, testing::LogBuffer};
+
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let error = Err::<(), _>(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "PRIVATE_PATH https://example.invalid/?sig=PRIVATE_TOKEN",
+    ))
+    .diagnose(update::UpdateError::File)
+    .unwrap_err();
+    assert!(!format!("{error} {error:?}").contains("PRIVATE"));
+    assert!(logs.contents().is_empty());
+    let UpdateState::Failed(message) = UpdateState::failed("install", error) else {
+        panic!("an update failure should remain retryable");
+    };
+    assert_eq!(message, TEXT.update_file);
+    let observed = logs.contents();
+    assert_eq!(observed.lines().count(), 1);
+    for token in [
+        "analyzer.update",
+        "install",
+        "io.permission_denied",
+        "UpdateError::File",
+    ] {
+        assert!(observed.contains(token), "{observed}");
+    }
+    assert!(!observed.contains("PRIVATE") && !observed.contains("example.invalid"));
+
+    let error = update::UpdateError::Request {
+        status: reqwest::StatusCode::FORBIDDEN,
+        resource: "releases",
+        origin: SourceLocation::caller(),
+    };
+    let UpdateState::Failed(message) = UpdateState::failed("check", error) else {
+        panic!("expected a failed release check");
+    };
+    assert!(message.contains("HTTP 403") && !message.contains('{'));
+    let observed = logs.contents();
+    assert_eq!(observed.lines().count(), 2);
+    let observed = observed.lines().nth(1).unwrap();
+    for field in [
+        "update.http_status",
+        "status=403",
+        "resource=releases",
+        "system.rs:",
+    ] {
+        assert!(observed.contains(field), "{observed}");
+    }
 }
