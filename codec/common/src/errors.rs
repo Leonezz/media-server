@@ -66,6 +66,8 @@ pub enum CodecCommonError {
     WriteAudioConfigFailed,
     #[error("invalid sampling frequency index: {0}")]
     InvalidSamplingFrequencyIndex(u8),
+    #[error("AAC channel configuration {configuration} does not establish a channel count")]
+    UnknownAacChannels { configuration: u8 },
 }
 
 impl Diagnostic for CodecCommonError {
@@ -102,6 +104,9 @@ impl Diagnostic for CodecCommonError {
             Self::InvalidCodecId(id) => reason!("codec.invalid_id", id = *id),
             Self::InvalidNaluSizeLengthMinueOne(n) => {
                 reason!("codec.invalid_nalu_width", length_minus_one = *n)
+            }
+            Self::UnknownAacChannels { configuration } => {
+                reason!("aac.channel_configuration", configuration = *configuration)
             }
             Self::InvalidSamplingFrequencyIndex(index) => {
                 reason!("codec.invalid_sampling_frequency", index = *index)

@@ -99,3 +99,19 @@ pub struct ProgramConfigElement {
     comment_field_bytes: u8, // 8 bits
     pub comment_field_data: Vec<u8>, // 8 bits
 }
+
+impl ProgramConfigElement {
+    /// Count only the output elements. Coupling, ancillary data and
+    /// mixdown selections do not create extra channels.
+    pub(super) fn channels(&self) -> Option<u8> {
+        let lfe = u8::try_from(self.lfe_element_tag_select.len()).ok()?;
+        self.front_channel_elements
+            .iter()
+            .chain(&self.side_channel_elements)
+            .chain(&self.back_channel_elements)
+            .try_fold(lfe, |count, element| {
+                count.checked_add(if element.is_cpe { 2 } else { 1 })
+            })
+            .filter(|&count| count > 0)
+    }
+}
