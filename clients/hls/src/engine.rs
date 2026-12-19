@@ -243,6 +243,21 @@ impl Step {
             Self::Init { .. } | Self::Request(_) => None,
         }
     }
+
+    pub(super) fn discontinuity_sequence(&self) -> Option<u64> {
+        match self {
+            Self::Init { init, .. } => Some(init.discontinuity_sequence),
+            Self::Segment {
+                discontinuity_sequence,
+                ..
+            }
+            | Self::Part {
+                discontinuity_sequence,
+                ..
+            } => Some(*discontinuity_sequence),
+            Self::Request(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +306,10 @@ struct HlsTrackState {
     next_expected_msn: Option<u64>,
     next_expected_part: Option<(u64, u32)>,
     known_segment_part_counts: HashMap<u64, u32>,
+    consumed_duration_secs: f64,
+    known_segment_durations: HashMap<u64, f64>,
+    known_part_durations: HashMap<(u64, u32), f64>,
+    counted_segment_durations: HashMap<u64, f64>,
     missing_segment_attempts: HashMap<u64, u8>,
     missing_part_attempts: HashMap<(u64, u32), u8>,
     last_progress: Option<PlaylistProgress>,
@@ -327,6 +346,10 @@ impl HlsTrackState {
             next_expected_msn: None,
             next_expected_part: None,
             known_segment_part_counts: HashMap::new(),
+            consumed_duration_secs: 0.0,
+            known_segment_durations: HashMap::new(),
+            known_part_durations: HashMap::new(),
+            counted_segment_durations: HashMap::new(),
             missing_segment_attempts: HashMap::new(),
             missing_part_attempts: HashMap::new(),
             last_progress: None,
@@ -449,12 +472,28 @@ impl HlsTrackState {
     }
 
     fn mark_segment_consumed(&mut self, msn: u64) {
-        self.consumed_segments.insert(msn);
+        if self.consumed_segments.insert(msn) {
+            let seg_dur = self
+                .known_segment_durations
+                .get(&msn)
+                .copied()
+                .unwrap_or(0.0);
+            let already = self.counted_segment_durations.remove(&msn).unwrap_or(0.0);
+            self.consumed_duration_secs += (seg_dur - already).max(0.0);
+        }
         self.advance_consumed_watermark_to(msn);
     }
 
     fn mark_part_consumed(&mut self, msn: u64, part: u32) {
-        self.consumed_parts.insert((msn, part));
+        if self.consumed_parts.insert((msn, part)) {
+            let dur = self
+                .known_part_durations
+                .get(&(msn, part))
+                .copied()
+                .unwrap_or(0.0);
+            self.consumed_duration_secs += dur;
+            *self.counted_segment_durations.entry(msn).or_insert(0.0) += dur;
+        }
         self.last_consumed_part = Some(match self.last_consumed_part {
             Some(prev) if prev > (msn, part) => prev,
             _ => (msn, part),
@@ -761,7 +800,15 @@ impl HlsPullEngine {
                     return self.stage_candidate(role, fetched_url, &media);
                 }
                 self.schedule_media_playlist(role, fetched_url, &media)?;
-                if role == HlsTrackRole::Primary {
+                let audio_needs_initial_init = role == HlsTrackRole::Audio
+                    && self.audio.as_ref().is_some_and(|a| {
+                        a.reloaded_for_skip
+                            || (!self.primary.has_consumed_or_partial_media()
+                                && a.committed_init.is_none()
+                                && !a.is_finished()
+                                && a.demux.file_info().is_none())
+                    });
+                if role == HlsTrackRole::Primary || audio_needs_initial_init {
                     self.promote_audio_reload_if_starved();
                 }
                 Ok(())

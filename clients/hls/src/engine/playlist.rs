@@ -38,29 +38,62 @@ impl HlsPullEngine {
     pub(super) fn commit_plan(&mut self, plan: TrackPlan) {
         self.segments_skipped += plan.skipped_segments;
         self.parts_skipped += plan.skipped_parts;
-        // The other rendition may already have a full VOD window queued.
-        // Compare durations within these plans, never sequence numbers from
-        // different playlists. An init wins a tie with its companion's media.
-        if self.queue.is_empty()
-            || plan.actions.is_empty()
-            || self.queue.iter().any(|s| matches!(s, Step::Request(_)))
-        {
+        // Separate queued control requests from media/init steps so a pending
+        // reload or switch request never disables discontinuity-aware merging.
+        let mut requests = Vec::new();
+        let mut queued = std::collections::VecDeque::new();
+        for step in self.queue.drain(..) {
+            if matches!(step, Step::Request(_)) {
+                requests.push(step);
+            } else {
+                queued.push_back(step);
+            }
+        }
+        self.queue.extend(requests);
+        if queued.is_empty() || plan.actions.is_empty() {
+            self.queue.extend(queued);
             self.queue.extend(plan.actions);
             return;
         }
-        let mut queued = std::mem::take(&mut self.queue);
+        // Order merged steps by (discontinuity_sequence, epoch_duration_secs, !is_init),
+        // resetting epoch duration at each discontinuity so #EXTINF micro-drift
+        // cannot schedule media from disc N+1 ahead of the companion init for disc N+1.
+        let step_key = |step: &Step, cur_disc: Option<u64>, epoch_time: f64| -> (u64, f64, bool) {
+            let disc = step.discontinuity_sequence().unwrap_or(0);
+            let eff_time = if cur_disc == Some(disc) {
+                epoch_time
+            } else {
+                0.0
+            };
+            (disc, eff_time, !matches!(step, Step::Init { .. }))
+        };
+        let advance = |step: &Step, cur_disc: &mut Option<u64>, epoch_time: &mut f64| {
+            let disc = step.discontinuity_sequence().unwrap_or(0);
+            if *cur_disc != Some(disc) {
+                *cur_disc = Some(disc);
+                *epoch_time = 0.0;
+            }
+            *epoch_time += step.duration_secs();
+        };
         let mut incoming = plan.actions.into_iter().peekable();
         self.queue.reserve(queued.len() + incoming.len());
-        let (mut queued_time, mut incoming_time) = (0.0, 0.0);
+        let (mut queued_disc, mut queued_time) = (None, 0.0);
+        let (mut incoming_disc, mut incoming_time) = (None, 0.0);
         while let (Some(a), Some(b)) = (queued.front(), incoming.peek()) {
-            if (queued_time, !matches!(a, Step::Init { .. }))
-                <= (incoming_time, !matches!(b, Step::Init { .. }))
-            {
-                queued_time += a.duration_secs();
-                self.queue.push_back(queued.pop_front().unwrap());
+            let (ad, at, ai) = step_key(a, queued_disc, queued_time);
+            let (bd, bt, bi) = step_key(b, incoming_disc, incoming_time);
+            let ord = ad
+                .cmp(&bd)
+                .then_with(|| at.total_cmp(&bt))
+                .then_with(|| ai.cmp(&bi));
+            if ord != std::cmp::Ordering::Greater {
+                let step = queued.pop_front().unwrap();
+                advance(&step, &mut queued_disc, &mut queued_time);
+                self.queue.push_back(step);
             } else {
-                incoming_time += b.duration_secs();
-                self.queue.push_back(incoming.next().unwrap());
+                let step = incoming.next().unwrap();
+                advance(&step, &mut incoming_disc, &mut incoming_time);
+                self.queue.push_back(step);
             }
         }
         self.queue.extend(queued);
@@ -133,7 +166,8 @@ impl HlsTrackState {
                     .as_ref()
                     .is_some_and(|(obs_msn, obs_init)| {
                         obs_init.discontinuity_sequence == media_disc_seq
-                            && *obs_msn > media.media_sequence
+                            && (*obs_msn > media.media_sequence
+                                || (*obs_msn == media.media_sequence && media.init_map.is_none()))
                             && *obs_msn < first_present_msn
                             && self.committed_init.as_ref() != Some(obs_init)
                             && !first_has_own_map
@@ -168,6 +202,12 @@ impl HlsTrackState {
         self.reload_interval = if use_ll { part } else { target };
 
         for seg in &media.segments {
+            self.known_segment_durations
+                .insert(seg.sequence, seg.duration.max(0.0));
+            for (idx, p) in seg.parts.iter().enumerate() {
+                self.known_part_durations
+                    .insert((seg.sequence, idx as u32), p.duration.max(0.0));
+            }
             if !seg.parts.is_empty() {
                 let cnt = seg.parts.len() as u32;
                 self.known_segment_part_counts.insert(seg.sequence, cnt);
@@ -175,6 +215,10 @@ impl HlsTrackState {
                     self.mark_segment_consumed(seg.sequence);
                 }
             }
+        }
+        for (idx, p) in media.trailing_parts.iter().enumerate() {
+            self.known_part_durations
+                .insert((trailing_msn, idx as u32), p.duration.max(0.0));
         }
 
         // Detect uncompleted segments or partial segments that slid out of the reloaded
@@ -312,6 +356,12 @@ impl HlsTrackState {
             .retain(|&(msn, _)| msn >= min_window_msn);
         self.known_segment_part_counts
             .retain(|&seq, _| seq >= min_window_msn);
+        self.known_segment_durations
+            .retain(|&seq, _| seq >= min_window_msn);
+        self.known_part_durations
+            .retain(|&(msn, _), _| msn >= min_window_msn);
+        self.counted_segment_durations
+            .retain(|&seq, _| seq >= min_window_msn);
         self.missing_segment_attempts
             .retain(|&seq, _| seq >= min_window_msn);
         self.missing_part_attempts
@@ -332,6 +382,7 @@ impl HlsTrackState {
         } else {
             plan.schedule_standard_track(self, media, &mut new_actions)?;
         }
+        plan.push_initial_map_if_missing(self, media, &mut new_actions);
         let final_disc_seq = plan.discontinuity_sequence();
         plan.finish_map_tracking(self);
         self.observed_discontinuity_sequence =

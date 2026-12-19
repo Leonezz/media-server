@@ -90,12 +90,35 @@ impl<'a> SegmentPlan<'a> {
             && let (Some(committed), Some(committed_msn)) =
                 (&track.committed_init, track.committed_init_msn)
             && committed.discontinuity_sequence == media_disc_seq
-            && committed_msn > media.media_sequence
+            && (plan.active_map.is_none() || committed_msn > media.media_sequence)
         {
             plan.active_map = Some((committed_msn, committed.clone()));
             plan.latest_observed_map = Some((committed_msn, committed.clone()));
         }
         Ok(plan)
+    }
+
+    pub(super) fn push_initial_map_if_missing(
+        &mut self,
+        track: &HlsTrackState,
+        media: &MediaPlaylist,
+        out: &mut Vec<Step>,
+    ) {
+        if track.committed_init.is_none()
+            && self.planned_init.is_none()
+            && let Some((map_msn, init)) = &self.active_map
+            && (!media.end_list || !media.segments.is_empty() || !media.trailing_parts.is_empty())
+        {
+            out.insert(
+                0,
+                Step::Init {
+                    role: track.role,
+                    init: init.clone(),
+                    map_msn: *map_msn,
+                },
+            );
+            self.planned_init = Some(init.clone());
+        }
     }
 
     pub(super) fn discontinuity_sequence(&self) -> u64 {
