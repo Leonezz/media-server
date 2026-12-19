@@ -24,6 +24,7 @@ pub trait ByteCursor {
     type Sub: ByteCursor;
     type MsbArray<const N: usize>: BitCursor;
     type LsbArray<const N: usize>: BitCursor;
+    type MsbPrefix<'a>: BitCursor;
     type MsbSlice: BitCursor;
     type RbspSlice: RbspBitCursor;
 
@@ -179,6 +180,15 @@ pub trait ByteCursor {
         Sc: ScopeTarget,
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(&mut Self::LsbArray<N>) -> Result<T, E>;
+
+    /// Probe up to N bytes of a variable-length MSB-first header. Commit
+    /// only the bytes touched on success. On error keep the parent cursor
+    /// unchanged, including when the failed fields have diagnostic spans.
+    fn msb_prefix<const N: usize, Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: for<'a> FnOnce(&mut Self::MsbPrefix<'a>) -> Result<T, E>;
 
     /// Consume `byte_len` bytes and parse as an MSB-first bitstream.
     fn msb_bits<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>

@@ -1175,6 +1175,7 @@ mod tests {
             max_frame_height: NonZeroU32::new(1080).unwrap(),
             color_config: Av1ColorConfig::default(),
             film_grain_params_present: false,
+            tools: Default::default(),
         };
         let vcfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None).unwrap());
         let kf_sample = encode_av1_obus(&[

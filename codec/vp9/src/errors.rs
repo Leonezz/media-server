@@ -16,6 +16,9 @@ pub enum Vp9CodecError {
         source: Box<Vp9CodecError>,
     },
 
+    #[error("invalid VP9 superframe index marker {actual:#04x}")]
+    InvalidIndexMarker { actual: u8 },
+
     #[error("empty VP9 frame")]
     EmptyFrame,
 
@@ -32,6 +35,9 @@ pub enum Vp9CodecError {
 
     #[error("sRGB color space (7) is invalid in VP9 Profile {0} (requires Profile 1 or Profile 3)")]
     InvalidSrgbProfile(u8),
+
+    #[error("vpcC cannot represent VP9 4:4:0 chroma subsampling")]
+    UnrepresentableChroma440,
 
     #[error("invalid VP9 profile value: {0} (must be 0..=3)")]
     InvalidProfile(u8),
@@ -69,11 +75,13 @@ impl Diagnostic for Vp9CodecError {
             Self::FrameHeader { index, ref source } => source
                 .diagnostic_or("vp9.frame_header")
                 .field("frame_index", index),
+            Self::InvalidIndexMarker { actual } => reason!("vp9.index_marker", actual),
             Self::EmptyFrame => reason!("vp9.empty_frame"),
             Self::InvalidFrameMarker(marker) => reason!("vp9.frame_marker", marker),
             Self::NonZeroReservedBit { .. } => reason!("vp9.reserved_bit"),
             Self::InvalidSyncCode(..) => reason!("vp9.sync_code"),
             Self::InvalidSrgbProfile(profile) => reason!("vp9.srgb_profile", profile),
+            Self::UnrepresentableChroma440 => reason!("vp9.chroma_440"),
             Self::InvalidProfile(profile) => reason!("vp9.profile", profile),
             Self::InvalidColorSpace(value) => reason!("vp9.color_space", value),
             Self::SuperframeSize {

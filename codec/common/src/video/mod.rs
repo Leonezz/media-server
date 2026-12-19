@@ -16,7 +16,7 @@ use codec_hevc::{
     params::{HevcPps, HevcSps, HevcVps},
 };
 use codec_vp8::{
-    frame::{Vp8FrameHeader, Vp8KeyFrameHeader},
+    frame::{Vp8Frame, Vp8KeyFrameHeader},
     vpcc::VpCodecConfigurationRecord,
 };
 use codec_vp9::{
@@ -24,7 +24,7 @@ use codec_vp9::{
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::WireEncode;
+use wire_codec::{WireDecode, WireEncode};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -178,12 +178,15 @@ impl Default for Vp9VideoConfig {
 }
 
 impl Vp9VideoConfig {
-    pub fn from_intra_info(profile: Vp9Profile, info: &Vp9IntraFrameInfo) -> Self {
-        Self {
+    pub fn from_intra_info(
+        profile: Vp9Profile,
+        info: &Vp9IntraFrameInfo,
+    ) -> CodecCommonResult<Self> {
+        Ok(Self {
             width: Some(info.render_width.get()),
             height: Some(info.render_height.get()),
-            vpcc: vpcc_from_vp9_intra_info(profile, info, None),
-        }
+            vpcc: vpcc_from_vp9_intra_info(profile, info, None)?,
+        })
     }
 
     pub const fn from_vpcc(vpcc: VpCodecConfigurationRecord) -> Self {
@@ -507,7 +510,9 @@ impl VideoFrameUnit {
             Self::Av1 { frame } => {
                 inspect_av1_sample(frame.clone()).is_ok_and(|info| info.is_keyframe)
             }
-            Self::Vp8 { frame } => Vp8FrameHeader::inspect(frame).is_ok_and(|h| h.is_keyframe()),
+            Self::Vp8 { frame } => {
+                Vp8Frame::decode_exact(frame.clone()).is_ok_and(|f| f.header.is_keyframe())
+            }
             Self::Vp9 { frame } => inspect_vp9_sample(frame).is_ok_and(|h| h.is_keyframe()),
         }
     }
@@ -614,6 +619,7 @@ mod tests {
             max_frame_height: NonZeroU32::new(360).unwrap(),
             color_config: Av1ColorConfig::default(),
             film_grain_params_present: false,
+            tools: Default::default(),
         };
         let err = Av1VideoConfig::from_sequence_header(&seq, None).unwrap_err();
         assert!(matches!(

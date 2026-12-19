@@ -5,7 +5,7 @@ use codec_common::{
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_hevc::hvcc::HevcDecoderConfigurationRecord;
-use codec_vp8::vpcc::VpCodecConfigurationRecord;
+use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use flv_formats::tag::{
     enhanced::ex_video::ex_video_header::VideoPacketType,
     video_tag_header::{FrameTypeFLV, VideoTagHeader},
@@ -199,11 +199,11 @@ fn decode_config(codec_id: VideoCodecCommon, body: Bytes) -> FlvAdapterResult<Vi
             VideoConfig::try_from(config)?
         }
         VideoCodecCommon::VP8 => {
-            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
+            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body, VpCodec::Vp8)?;
             VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc))
         }
         VideoCodecCommon::VP9 => {
-            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
+            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body, VpCodec::Vp9)?;
             VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(vpcc))
         }
         other => return Err(FlvAdapterError::UnsupportedVideoConfig(other)),

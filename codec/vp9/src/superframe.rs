@@ -20,13 +20,66 @@ use crate::{
 pub const VP9_SUPERFRAME_MARKER_MASK: u8 = 0xE0;
 pub const VP9_SUPERFRAME_MARKER_BITS: u8 = 0xC0;
 
+/// The trailing index is independently inspectable at its original offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "superframe_index")]
+#[wire_transient(superframe_header, hex)]
+#[wire_transient(frame_size, unit = "bytes")]
+#[wire_transient(superframe_footer, hex)]
+pub struct Vp9SuperframeIndex {
+    #[wire(skip)]
+    sizes: [u32; 8],
+    #[wire(skip)]
+    count: usize,
+}
+
+impl Vp9SuperframeIndex {
+    pub fn frame_sizes(&self) -> &[u32] {
+        &self.sizes[..self.count]
+    }
+}
+
+impl WireInspect for Vp9SuperframeIndex {
+    type Error = Vp9CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Vp9CodecResult<Self> {
+        let f = &Self::F;
+        let marker = c.try_map_u8(f.superframe_header, |actual| {
+            if actual & VP9_SUPERFRAME_MARKER_MASK != VP9_SUPERFRAME_MARKER_BITS {
+                return Err(Vp9CodecError::InvalidIndexMarker { actual });
+            }
+            Ok(actual)
+        })?;
+        let width = ((marker >> 3) & 3) + 1;
+        let count = usize::from((marker & 7) + 1);
+        let mut sizes = [0; 8];
+        for (i, size) in sizes[..count].iter_mut().enumerate() {
+            let index = i as u32;
+            *size = match width {
+                1 => u32::from(c.u8_indexed(f.frame_size, index)?),
+                2 => u32::from(c.u16_le_indexed(f.frame_size, index)?),
+                3 => c.u24_le_indexed(f.frame_size, index)?,
+                _ => c.u32_le_indexed(f.frame_size, index)?,
+            };
+            if *size == 0 {
+                return Err(Vp9CodecError::EmptySubframe { index: i });
+            }
+        }
+        c.try_map_u8(f.superframe_footer, |actual| {
+            if actual != marker {
+                return Err(Vp9CodecError::InvalidIndexMarker { actual });
+            }
+            Ok(())
+        })?;
+        Ok(Self { sizes, count })
+    }
+}
+
 /// Parsed VP9 Annex B superframe (1..=8 compressed frames + optional trailing superframe index).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "vp9_superframe")]
 #[wire_scope(superframe_index)]
-#[wire_transient(superframe_header, hex)]
-#[wire_transient(frame_size, unit = "bytes")]
-#[wire_transient(superframe_footer, hex)]
 pub struct Vp9Superframe {
     pub frames: Vec<Bytes>,
 }
@@ -101,21 +154,12 @@ impl WireInspect for Vp9Superframe {
         }
 
         let index_start = total_len - index_size;
-        let mut sizes = [0usize; 8];
-        let sizes = &mut sizes[..frame_count];
-        // At most eight 32-bit sizes. Sum before converting to a byte offset.
-        let mut sum = 0u64;
-        let mut pos = tail_len - index_size + 1;
-        for (index, size) in sizes.iter_mut().enumerate() {
-            for i in 0..bytes_per_size {
-                *size |= (tail[pos + i] as usize) << (i * 8);
-            }
-            if *size == 0 {
-                return Err(Vp9CodecError::EmptySubframe { index });
-            }
-            pos += bytes_per_size;
-            sum += *size as u64;
-        }
+        // The bounded tail determines how to split the preceding data.
+        // The same grammar records its fields once the main cursor arrives.
+        let mut probe = ByteReader::new(&tail[tail_len - index_size..tail_len]);
+        let index = Vp9SuperframeIndex::decode_wire(&mut probe)?;
+        let sizes = index.frame_sizes();
+        let sum = sizes.iter().copied().map(u64::from).sum::<u64>();
         if sum != index_start as u64 {
             return Err(Vp9CodecError::SuperframeSize {
                 declared: sum,
@@ -125,29 +169,9 @@ impl WireInspect for Vp9Superframe {
         }
         let mut frames = Vec::with_capacity(frame_count);
         for (idx, sz) in sizes.iter().enumerate() {
-            frames.push(c.bytes_indexed(f.frames, idx as u32, *sz)?);
+            frames.push(c.bytes_indexed(f.frames, idx as u32, *sz as usize)?);
         }
-        c.scope(f.superframe_index, |ic| {
-            let _hdr = ic.u8(f.superframe_header)?;
-            for idx in 0..frame_count {
-                match bytes_per_size {
-                    1 => {
-                        let _ = ic.u8_indexed(f.frame_size, idx as u32)?;
-                    }
-                    2 => {
-                        let _ = ic.u16_le_indexed(f.frame_size, idx as u32)?;
-                    }
-                    3 => {
-                        let _ = ic.u24_le_indexed(f.frame_size, idx as u32)?;
-                    }
-                    _ => {
-                        let _ = ic.u32_le_indexed(f.frame_size, idx as u32)?;
-                    }
-                }
-            }
-            let _ftr = ic.u8(f.superframe_footer)?;
-            Ok::<_, Vp9CodecError>(())
-        })?;
+        c.scope(f.superframe_index, Vp9SuperframeIndex::decode_wire)?;
 
         Ok(Self { frames })
     }

@@ -580,12 +580,11 @@ impl MoqIngestEngine {
                         if state.last_inband_vp8_dims != Some(dims)
                             && state.last_video_init_bytes.is_none()
                         {
+                            let cfg = Vp9VideoConfig::from_intra_info(vp9_hdr.profile, info)?;
                             state.last_inband_vp8_dims = Some(dims);
                             out.push(MediaFrame::VideoConfig {
                                 timestamp_nano: pts_nano,
-                                config: Box::new(VideoConfig::Vp9(
-                                    Vp9VideoConfig::from_intra_info(vp9_hdr.profile, info),
-                                )),
+                                config: Box::new(VideoConfig::Vp9(cfg)),
                                 layer_id: None,
                             });
                         }

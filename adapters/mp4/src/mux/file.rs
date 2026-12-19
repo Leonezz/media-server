@@ -447,6 +447,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     .ok_or_else(missing)?;
                 let codec = VideoCodecCommon::from(config.as_ref());
                 require_codec(active.codec, codec)?;
+                if codec == VideoCodecCommon::VP8 {
+                    crate::track::validate_vp8_sample(&sample.payload)?;
+                }
                 let frame_type = if sample.is_sync {
                     FrameType::KeyFrame
                 } else {

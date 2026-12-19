@@ -5,6 +5,7 @@
 
 pub mod av1c;
 pub mod errors;
+pub mod frame;
 pub mod obu;
 pub mod seq;
 
@@ -196,9 +197,13 @@ mod tests {
             truncated
         );
         let child = Av1ObuStream::inspect_bytes(truncated.config_obus.clone());
-        let bad = Av1CodecConfigurationRecord::inspect_bytes(raw);
+        let opaque = Av1CodecConfigurationRecord::inspect_bytes(raw.clone());
+        assert_eq!(opaque.parsed.unwrap(), truncated);
+        assert!(!opaque.tree.diagnostics.is_empty());
+        let bad = Av1CodecConfigurationRecord::inspect_checked(raw.clone());
         for err in [
             bad.parsed.unwrap_err(),
+            Av1CodecConfigurationRecord::decode_checked(raw).unwrap_err(),
             child.parsed.unwrap_err(),
             truncated.parse_sequence_header().unwrap_err(),
             truncated.rfc6381_codec_suffix().unwrap_err(),
@@ -209,7 +214,8 @@ mod tests {
                 yams_diagnostics::typed_causes::<Av1CodecError>(&err).last(),
                 Some(Av1CodecError::TruncatedObu {
                     declared_len: 3,
-                    remaining: 1
+                    remaining: 1,
+                    ..
                 })
             ));
             let report = yams_diagnostics::DiagnosticReport::capture(&err);
@@ -230,6 +236,147 @@ mod tests {
             bad.tree.diagnostics[0].span,
             child.tree.diagnostics[0].span.shifted_bytes(4)
         );
+    }
+
+    #[test]
+    fn sequence_and_checked_config_match_at_every_cut_and_split() {
+        use std::collections::VecDeque;
+        use yams_diagnostics::Diagnostic;
+
+        let raw = [0x02, 0, 0, 5, 0x5d, 0xff, 0xe3, 0xc6, 0xaf, 0x98, 4];
+        let sequence = Av1SequenceHeader::parse_payload(&raw).unwrap();
+        let config = Av1CodecConfigurationRecord::from_parsed_sequence_header(&sequence)
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        assert_eq!(&config[4..6], &[0x0a, 11]);
+        assert_eq!(&config[6..], &raw);
+        for cut in 0..=raw.len() {
+            let (traced, rest) =
+                Av1SequenceHeader::inspect_prefix(Bytes::copy_from_slice(&raw[..cut]));
+            assert_eq!(traced.parsed.is_ok(), cut == raw.len());
+            assert!(rest.is_empty());
+            if cut == raw.len() {
+                let trailing = traced.tree.find_by_path("trailing_one_bit").unwrap();
+                assert_eq!(trailing.span.start, BitPos::new(10, 5));
+                assert_eq!(
+                    traced.tree.node_at_bit(trailing.span.start),
+                    BitHit::Node(trailing.id)
+                );
+            } else {
+                assert!(!traced.tree.diagnostics.is_empty());
+            }
+            for split in 0..=cut {
+                let mut input = VecDeque::with_capacity(cut);
+                for &b in raw[..split].iter().rev() {
+                    input.push_front(b);
+                }
+                input.extend(&raw[split..cut]);
+                let mut plain = ByteReader::new(input);
+                let result = Av1SequenceHeader::decode_wire(&mut plain);
+                assert_eq!(plain.read_remaining_bytes(), rest);
+                match (result, &traced.parsed) {
+                    (Ok(a), Ok(b)) => assert_eq!(&a, b),
+                    (Err(a), Err(b)) => {
+                        assert_eq!(
+                            a.diagnostic().unwrap().code(),
+                            b.diagnostic().unwrap().code()
+                        );
+                        assert_eq!(a.to_string(), b.to_string());
+                    }
+                    other => panic!("plain/trace divergence at {split}/{cut}: {other:?}"),
+                }
+            }
+        }
+        for cut in 0..=config.len() {
+            let raw = config.slice(..cut);
+            let checked = Av1CodecConfigurationRecord::inspect_checked(raw.clone());
+            let plain = Av1CodecConfigurationRecord::decode_checked(raw.clone());
+            // The four-byte configuration with no embedded sequence is legal.
+            assert_eq!(plain.is_ok(), cut == 4 || cut == config.len(), "cut {cut}");
+            assert_eq!(plain.as_ref().ok(), checked.parsed.as_ref().ok());
+            if let Err(err) = plain {
+                assert_eq!(
+                    err.diagnostic().unwrap().code(),
+                    checked.parsed.unwrap_err().diagnostic().unwrap().code()
+                );
+                assert!(!checked.tree.diagnostics.is_empty(), "cut {cut}");
+            }
+            for split in 0..=cut {
+                let mut input = VecDeque::with_capacity(cut);
+                for &b in raw[..split].iter().rev() {
+                    input.push_front(b);
+                }
+                input.extend(&raw[split..]);
+                let value = Av1CodecConfigurationRecord::decode_exact(input);
+                assert_eq!(value.is_ok(), cut >= 4);
+                if let Ok(record) = value {
+                    assert_eq!(record.config_obus, raw.slice(4..));
+                    assert_eq!(
+                        record.parse_sequence_header().is_ok(),
+                        cut == 4 || cut == config.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sequence_tools_trailing_bits_and_configuration_identity() {
+        let parse = |last| Av1SequenceHeader::parse_payload(&[0x18, 0, 0, last]);
+        let baseline = parse(0x11).unwrap();
+        for last in [0x91, 0x51, 0x31] {
+            let seq = parse(last).unwrap();
+            assert_ne!(baseline, seq);
+            assert_eq!(seq.to_obu().unwrap().payload.as_ref(), &[0x18, 0, 0, last]);
+        }
+        for last in [0x10, 0x90] {
+            assert!(parse(last).is_err());
+            let report = Av1SequenceHeader::inspect_payload(&[0x18, 0, 0, last]);
+            assert!(report.parsed.is_err());
+            let node = report.tree.find_by_path("trailing_one_bit").unwrap();
+            assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+            assert_eq!(node.span.start, BitPos::new(3, 7));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+        let mismatch = Av1CodecConfigurationRecord::decode_exact(
+            &[0x81, 0, 0x0c, 0, 0x0a, 4, 0x18, 0, 0, 0x11][..],
+        )
+        .unwrap();
+        assert!(!mismatch.mono_chrome);
+        assert!(baseline.color_config.mono_chrome);
+        assert!(mismatch.parse_sequence_header().is_err());
+    }
+
+    #[test]
+    fn only_the_first_displayed_key_at_the_start_is_a_random_access_point() {
+        let key = [0x32, 1, 0x10];
+        let hidden = [0x32, 1, 0x08];
+        let inter = [0x32, 1, 0x30];
+        let existing = [0x1a, 1, 0xf8];
+        for (first, rest, expected) in [
+            (key, inter, true),
+            (hidden, inter, false),
+            (inter, key, false),
+            (existing, key, false),
+        ] {
+            let data = Bytes::from([first, rest].concat());
+            assert_eq!(
+                inspect_av1_sample(data.clone()).unwrap().is_keyframe,
+                expected
+            );
+            assert_eq!(
+                Av1ObuStream::inspect_bytes(data)
+                    .parsed
+                    .unwrap()
+                    .info
+                    .is_keyframe,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -295,8 +442,8 @@ mod tests {
         let mut state = Av1SequenceState::default();
         let frame = Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x20]));
         let header = Av1Obu::new(Av1ObuType::FrameHeader, Bytes::from_static(&[0x80]));
-        assert!(!state.is_keyframe(&frame));
-        assert!(!state.is_keyframe(&header));
+        assert!(!state.observe(&frame).unwrap());
+        assert!(!state.observe(&header).unwrap());
         let reduced = Av1SequenceHeader {
             seq_profile: Av1Profile::Main,
             still_picture: true,
@@ -308,16 +455,26 @@ mod tests {
             max_frame_height: NonZeroU32::new(360).unwrap(),
             color_config: Av1ColorConfig::default(),
             film_grain_params_present: false,
+            tools: Default::default(),
         }
         .to_obu()
         .unwrap();
-        assert!(!state.is_keyframe(&reduced));
-        assert!(!state.is_keyframe(&Av1Obu::new(Av1ObuType::TemporalDelimiter, Bytes::new())));
-        assert!(state.is_keyframe(&frame));
-        assert!(state.is_keyframe(&header));
-        assert!(!state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::new())));
+        assert!(!state.observe(&reduced).unwrap());
+        assert!(
+            !state
+                .observe(&Av1Obu::new(Av1ObuType::TemporalDelimiter, Bytes::new()))
+                .unwrap()
+        );
+        assert!(state.observe(&frame).unwrap());
+        assert!(state.observe(&header).unwrap());
+        assert!(
+            !state
+                .observe(&Av1Obu::new(Av1ObuType::Frame, Bytes::new()))
+                .unwrap()
+        );
         let damaged = Av1Obu::new(Av1ObuType::SequenceHeader, Bytes::new());
-        assert!(!state.is_keyframe(&damaged));
+        assert!(state.observe(&damaged).is_err());
+        assert!(state.needs_sequence());
         let units = [reduced, damaged, frame.clone()];
         for error in [
             crate::seq::inspect_av1_obus(&units).unwrap_err(),
@@ -331,8 +488,15 @@ mod tests {
                     .contains("index=1")
             );
         }
-        assert!(!state.is_keyframe(&frame));
-        assert!(state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0]))));
+        assert!(!state.observe(&frame).unwrap());
+        assert!(
+            !state
+                .observe(&Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x10])))
+                .unwrap()
+        );
+        state.observe(&units[0]).unwrap();
+        assert!(!state.needs_sequence());
+        assert!(state.observe(&frame).unwrap());
     }
 
     #[test]
@@ -380,6 +544,7 @@ mod tests {
                 separate_uv_delta_q: false,
             },
             film_grain_params_present: false,
+            tools: Default::default(),
         };
 
         let seq_obu = Av1Obu::try_from(&seq).unwrap();
@@ -442,7 +607,7 @@ mod tests {
         let kf_sample = encode_av1_obus(&[
             Av1Obu::new(Av1ObuType::TemporalDelimiter, Bytes::new()),
             seq_obu,
-            Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x00, 0x11, 0x22])),
+            Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x10, 0x11, 0x22])),
         ]);
         let info = inspect_av1_sample(kf_sample).unwrap();
         assert!(info.is_keyframe);

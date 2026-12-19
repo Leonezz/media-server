@@ -1,5 +1,5 @@
 use codec_av1::{
-    obu::{Av1Obu, Av1ObuType},
+    obu::{Av1Obu, Av1ObuStream, Av1ObuType},
     seq::Av1SequenceState,
 };
 use tokio_util::bytes::Bytes;
@@ -109,7 +109,8 @@ pub(super) fn ingest_av1_obu_observed(
 
         let obu_type = obu.header.obu_type;
         let is_config = obu_type == Av1ObuType::SequenceHeader;
-        let is_key = av1.sequence.is_keyframe(&obu);
+        let observed = av1.sequence.observe(&obu);
+        let is_key = matches!(observed, Ok(true));
         if is_key {
             gop_index = gop_index.saturating_add(1);
         }
@@ -161,8 +162,8 @@ pub(super) fn ingest_av1_obu_observed(
             gop_index,
             sub_units,
             packet_ids: vec![pkt_id],
-            is_corrupted: false,
-            is_error_propagated: false,
+            is_corrupted: observed.is_err(),
+            is_error_propagated: av1.sequence.needs_sequence() && !is_config,
             summary,
         });
 
@@ -191,20 +192,18 @@ impl Av1Index {
         sub_units: &mut crate::SnapshotVec<SubUnit>,
         out_ids: &mut Vec<SubUnitId>,
     ) -> (bool, bool) {
-        let mut reader = ByteReader::from_bytes(payload);
-        let mut offset = payload_start;
-        let mut is_key = false;
-        while !reader.is_empty() {
-            let remaining = reader.remaining();
-            let Ok(obu) = Av1Obu::decode(&mut reader) else {
-                return (is_key, true);
-            };
-            let end = offset + (remaining - reader.remaining());
-            is_key |= self.sequence.is_keyframe(&obu);
-            index_obu(&obu, offset..end, frame_id, sub_units, out_ids);
-            offset = end;
+        match Av1ObuStream::visit_with_state(payload, &mut self.sequence, |range, obu| {
+            index_obu(
+                &obu,
+                payload_start + range.start..payload_start + range.end,
+                frame_id,
+                sub_units,
+                out_ids,
+            );
+        }) {
+            Ok(stream) => (stream.info.is_keyframe, false),
+            Err(_) => (false, true),
         }
-        (is_key, false)
     }
 }
 
@@ -248,7 +247,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_key_frame_obus_start_a_gop() {
-        let bytes = Bytes::from_static(&[0x12, 0, 0x32, 1, 0x20, 0x1a, 1, 0, 0x32, 1, 0x80]);
+        let bytes = Bytes::from_static(&[0x12, 0, 0x32, 1, 0x20, 0x1a, 1, 0x10, 0x32, 1, 0x80]);
         let source = ByteSource::from_bytes("frames.obu", bytes);
         let draft = ingest_av1_obu(&source).unwrap();
         assert_eq!(

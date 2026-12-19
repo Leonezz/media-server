@@ -291,7 +291,7 @@ fn midstream_codec_reconfig_and_rfc6381_regressions() {
 
     let vp8 = SampleEntry::Vp8 {
         visual: VisualSampleEntryHeader::new(640, 360),
-        vpcc: Bytes::from_static(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x80]),
+        vpcc: Bytes::from_static(&[1, 0, 0, 0, 0, 10, 0x80, 1, 1, 1, 0, 0]),
         pasp: None,
         btrt: None,
         visual_ext: VisualSampleExtensions::default(),
@@ -571,6 +571,115 @@ fn mp4_never_silently_drops_samples_waiting_for_configuration() {
     );
 }
 
+#[test]
+fn vp_configuration_and_declaration_share_one_validated_record() {
+    use mp4_adapter::track::{DecodedTrackConfig, decode_sample_entry, encode_video_sample_entry};
+
+    let entry = |vpcc| SampleEntry::Vp9 {
+        visual: VisualSampleEntryHeader::new(640, 360),
+        vpcc,
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
+    };
+    let full = Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0]);
+    for input in [full.slice(4..), full.clone()] {
+        let source = entry(input);
+        assert_eq!(
+            rfc6381_codec_string(&source).as_deref(),
+            Some("vp09.00.31.08")
+        );
+        let DecodedTrackConfig::Video { config, .. } = decode_sample_entry(&source).unwrap() else {
+            panic!("expected video");
+        };
+        let (SampleEntry::Vp9 { vpcc, .. }, ..) = encode_video_sample_entry(&config).unwrap()
+        else {
+            panic!("expected vp09");
+        };
+        assert_eq!(vpcc, full);
+    }
+    for invalid in [
+        full.slice(..7),
+        Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0xa0, 1, 1, 1, 0, 0]),
+        Bytes::from_static(&[0, 31, 0x84, 1, 1, 1, 0, 0]),
+        Bytes::from_static(&[0, 31, 0x80, 1, 1, 0, 0, 0]),
+    ] {
+        let source = entry(invalid);
+        assert!(decode_sample_entry(&source).is_err());
+        assert!(rfc6381_codec_string(&source).is_none());
+    }
+}
+
+#[test]
+fn vp8_invisible_samples_cannot_be_muxed_as_independent_mp4_samples() {
+    let mut mp4 = Mp4Muxer::new(Cursor::new(Vec::new()));
+    let mut sample = vp8_frame();
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Vp8 { frame },
+        ..
+    } = &mut sample
+    else {
+        unreachable!();
+    };
+    *frame = Bytes::from_static(&[0x21, 0, 0, 0x55]);
+    assert!(mp4.write_frame(&sample).is_err());
+    mp4.write_frame(&vp8_frame()).unwrap();
+}
+
+#[test]
+fn vp8_container_sync_cannot_promote_an_inter_frame_to_a_restart_point() {
+    use codec_common::video::Vp8VideoConfig;
+
+    let mut output = Cursor::new(Vec::new());
+    let mut muxer = Mp4Muxer::new(&mut output);
+    muxer
+        .write_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp8(Vp8VideoConfig {
+                width: Some(320),
+                height: Some(180),
+                ..Default::default()
+            })),
+            layer_id: None,
+        })
+        .unwrap();
+
+    // The only sample is marked sync in the movie, but its VP8 tag
+    // describes a displayed inter frame with a two-byte first partition.
+    let mut sample = vp8_frame();
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Vp8 { frame },
+        ..
+    } = &mut sample
+    else {
+        unreachable!()
+    };
+    *frame = Bytes::from_static(&[0x51, 0, 0, 0x55, 0x66]);
+    muxer.write_frame(&sample).unwrap();
+    muxer.finish().unwrap();
+
+    let mut demux =
+        Mp4Demuxer::open(Cursor::new(output.into_inner()), Mp4DemuxConfig::default()).unwrap();
+    assert!(matches!(
+        demux.next_frame().unwrap(),
+        Some(MediaFrame::Metadata { .. })
+    ));
+    assert!(matches!(
+        demux.next_frame().unwrap(),
+        Some(MediaFrame::VideoConfig { .. })
+    ));
+    let Some(MediaFrame::Video {
+        frame_info,
+        payload,
+    }) = demux.next_frame().unwrap()
+    else {
+        panic!("missing inter frame");
+    };
+    assert_eq!(frame_info.frame_type, FrameType::CodedFrames);
+    assert!(!payload.is_random_access());
+    assert!(demux.next_frame().unwrap().is_none());
+}
+
 fn vp8_frame() -> MediaFrame {
     MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
@@ -580,7 +689,7 @@ fn vp8_frame() -> MediaFrame {
         ),
         payload: VideoFrameUnit::Vp8 {
             frame: Bytes::from_static(&[
-                0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                0x30, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00, 0x00,
             ]),
         },
     }

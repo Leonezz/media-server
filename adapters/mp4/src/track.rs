@@ -1,6 +1,6 @@
 use std::{fmt::Write as _, num::NonZeroU32};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
@@ -10,7 +10,7 @@ use codec_common::{
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_hevc::hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize};
 use codec_opus::{dops::OpusSpecificBox, head::OpusHead};
-use codec_vp8::vpcc::VpCodecConfigurationRecord;
+use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use media_core::StreamMetadata;
 use mp4_formats::{
     boxes::{
@@ -18,9 +18,8 @@ use mp4_formats::{
         VisualSampleEntryHeader, VisualSampleExtensions,
     },
     descriptors::EsdsBox,
-    header::FullBoxHeader,
 };
-use wire_codec::{ByteWriter, WireDecode, WireEncode};
+use wire_codec::{WireDecode, WireEncode};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -42,6 +41,18 @@ pub enum DecodedTrackConfig {
         format: AudioFormat,
         bitrate_bps: Option<u32>,
     },
+}
+
+/// VP8 cannot bundle an invisible picture with its display frame in a
+/// superframe. This restriction belongs to MP4, not the raw VP8 grammar.
+pub fn validate_vp8_sample(bytes: &Bytes) -> Mp4AdapterResult<()> {
+    if !codec_vp8::frame::Vp8Frame::decode_exact(bytes.clone())?
+        .header
+        .show_frame
+    {
+        return Err(Mp4AdapterError::InvisibleVp8Sample);
+    }
+    Ok(())
 }
 
 /// Convert an ISO BMFF `SampleEntry` into YAMS strongly-typed `VideoConfig` / `AudioConfig`.
@@ -122,7 +133,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         SampleEntry::Vp8 {
             visual, vpcc, btrt, ..
         } => {
-            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc)?;
+            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, VpCodec::Vp9)?;
             let w = (visual.width > 0).then(|| u32::from(visual.width));
             let h = (visual.height > 0).then(|| u32::from(visual.height));
             let config = VideoConfig::Vp8(Vp8VideoConfig {
@@ -143,7 +154,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         SampleEntry::Vp9 {
             visual, vpcc, btrt, ..
         } => {
-            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc)?;
+            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, VpCodec::Vp8)?;
             let w = (visual.width > 0).then(|| u32::from(visual.width));
             let h = (visual.height > 0).then(|| u32::from(visual.height));
             let config = VideoConfig::Vp9(Vp9VideoConfig {
@@ -384,7 +395,7 @@ pub fn encode_video_sample_entry(
         VideoConfig::Vp8(cfg) => Ok((
             SampleEntry::Vp8 {
                 visual,
-                vpcc: encode_vpcc_fullbox(&cfg.vpcc)?,
+                vpcc: cfg.vpcc.into_full_box().encode_to_bytes()?,
                 pasp: None,
                 btrt: None,
                 visual_ext: VisualSampleExtensions::default(),
@@ -396,7 +407,7 @@ pub fn encode_video_sample_entry(
         VideoConfig::Vp9(cfg) => Ok((
             SampleEntry::Vp9 {
                 visual,
-                vpcc: encode_vpcc_fullbox(&cfg.vpcc)?,
+                vpcc: cfg.vpcc.into_full_box().encode_to_bytes()?,
                 pasp: None,
                 btrt: None,
                 visual_ext: VisualSampleExtensions::default(),
@@ -406,16 +417,6 @@ pub fn encode_video_sample_entry(
             None,
         )),
     }
-}
-
-fn encode_vpcc_fullbox(vpcc: &VpCodecConfigurationRecord) -> Mp4AdapterResult<Bytes> {
-    let mut buf = BytesMut::with_capacity(16);
-    {
-        let mut writer = ByteWriter::new(&mut buf);
-        FullBoxHeader::new(1, 0).encode(&mut writer)?;
-        vpcc.encode(&mut writer)?;
-    }
-    Ok(buf.freeze())
 }
 
 /// Derive `(default_sample_ticks, is_opus)` in audio track timescale units for an [`AudioConfig`].
@@ -525,42 +526,26 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             Some(out)
         }
         SampleEntry::Av1 { av1c, .. } => {
-            if av1c.len() < 3 {
-                return None;
-            }
-            let profile = av1c[1] >> 5;
-            let level = av1c[1] & 0x1F;
-            let tier = if (av1c[2] & 0x80) != 0 { 'H' } else { 'M' };
-            let high_bitdepth = (av1c[2] & 0x40) != 0;
-            let twelve_bit = (av1c[2] & 0x20) != 0;
-            let bit_depth = if high_bitdepth && twelve_bit {
-                12
-            } else if high_bitdepth {
-                10
-            } else {
-                8
-            };
+            let record = Av1CodecConfigurationRecord::decode_checked(av1c.clone()).ok()?;
+            let profile = record.seq_profile.as_u8();
+            let level = record.seq_level_idx_0.get();
+            let tier = record.seq_tier_0.as_char();
+            let bit_depth = record.bit_depth.as_u8();
             Some(format!("av01.{profile}.{level:02}{tier}.{bit_depth:02}"))
         }
-        SampleEntry::Vp9 { vpcc, .. } => {
-            // SampleEntry::Vp9 stores 4-byte FullBoxHeader + VpCodecConfigurationRecord payload.
-            if vpcc.len() < 7 {
-                return None;
-            }
-            let profile = vpcc[4];
-            let level = vpcc[5];
-            let bit_depth = (vpcc[6] >> 4).max(8);
-            Some(format!("vp09.{profile:02}.{level:02}.{bit_depth:02}"))
-        }
-        SampleEntry::Vp8 { vpcc, .. } => {
-            // SampleEntry::Vp8 stores 4-byte FullBoxHeader + VpCodecConfigurationRecord payload.
-            if vpcc.len() < 7 {
-                return None;
-            }
-            let profile = vpcc[4];
-            let level = vpcc[5];
-            let bit_depth = (vpcc[6] >> 4).max(8);
-            Some(format!("vp08.{profile:02}.{level:02}.{bit_depth:02}"))
+        SampleEntry::Vp9 { vpcc, .. } | SampleEntry::Vp8 { vpcc, .. } => {
+            let (prefix, codec) = match entry {
+                SampleEntry::Vp8 { .. } => ("vp08", VpCodec::Vp8),
+                _ => ("vp09", VpCodec::Vp9),
+            };
+            // A malformed description has no truthful decoder declaration.
+            let record = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, codec).ok()?;
+            Some(format!(
+                "{prefix}.{:02}.{:02}.{:02}",
+                record.profile.as_u8(),
+                record.level.as_u8(),
+                record.bit_depth.as_u8()
+            ))
         }
         SampleEntry::Mp4a { esds, .. } => {
             let dc = esds.es_descriptor.decoder_config.as_ref()?;

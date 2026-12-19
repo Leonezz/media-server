@@ -377,7 +377,7 @@ pub fn extract_inband_video_config(
             let Some(info) = vp9.intra_info.as_ref() else {
                 return Ok(None);
             };
-            let cfg = Vp9VideoConfig::from_intra_info(vp9.profile, info);
+            let cfg = Vp9VideoConfig::from_intra_info(vp9.profile, info)?;
             let sig = vp_signature(cfg.width, cfg.height, &cfg.vpcc)?;
             (sig, VideoConfig::Vp9(cfg))
         }

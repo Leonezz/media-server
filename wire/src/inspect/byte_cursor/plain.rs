@@ -20,6 +20,7 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     type Sub = ByteReader<Bytes>;
     type MsbArray<const N: usize> = OwnedMsbBitReader<[u8; N]>;
     type LsbArray<const N: usize> = OwnedLsbBitReader<[u8; N]>;
+    type MsbPrefix<'a> = crate::MsbBitReader<'a>;
     type MsbSlice = OwnedMsbBitReader<Bytes>;
     type RbspSlice = OwnedRbspBitReader<Bytes>;
 
@@ -355,6 +356,21 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
         let arr = self.read_array::<N>()?;
         let mut br = OwnedLsbBitReader::new(arr);
         f(&mut br)
+    }
+
+    #[inline]
+    fn msb_prefix<const N: usize, Sc, T, E, F>(&mut self, _scope: Sc, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: for<'a> FnOnce(&mut Self::MsbPrefix<'a>) -> Result<T, E>,
+    {
+        let mut bytes = [0; N];
+        let len = self.peek_up_to(&mut bytes);
+        let mut bits = crate::MsbBitReader::new(&bytes[..len]);
+        let value = f(&mut bits)?;
+        self.advance(bits.position_bits().div_ceil(8))?;
+        Ok(value)
     }
 
     #[inline(always)]

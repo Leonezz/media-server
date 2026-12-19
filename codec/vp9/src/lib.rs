@@ -114,9 +114,26 @@ mod tests {
         assert_eq!(parsed0, kf0);
         assert!(parsed0.is_keyframe());
 
-        let vpcc = vpcc_from_vp9_intra_info(parsed0.profile, parsed0.intra_info().unwrap(), None);
+        let vpcc =
+            vpcc_from_vp9_intra_info(parsed0.profile, parsed0.intra_info().unwrap(), None).unwrap();
         let codec_params = Vp09CodecStringParams::from(&vpcc);
         assert_eq!(codec_params.to_string(), "00.40.08.00.01.01.01.00");
+        let mut chroma440 = *parsed0.intra_info().unwrap();
+        chroma440.color_config.subsampling_x = false;
+        let header = Vp9FrameHeader {
+            profile: Vp9Profile::Profile1,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: true,
+                info: chroma440,
+            },
+        };
+        let raw = header.encode_prefix_with_tail(&[]).unwrap();
+        assert_eq!(Vp9FrameHeader::inspect(&raw).unwrap(), header);
+        assert!(matches!(
+            vpcc_from_vp9_intra_info(header.profile, &chroma440, None),
+            Err(Vp9CodecError::UnrepresentableChroma440)
+        ));
         assert_eq!(
             "00.40.08.00.01.01.01.00"
                 .parse::<Vp09CodecStringParams>()
@@ -249,6 +266,58 @@ mod tests {
     }
 
     #[test]
+    fn hidden_inter_refresh_and_tail_index_have_local_coordinates() {
+        use crate::superframe::Vp9SuperframeIndex;
+        use wire_codec::{BitHit, BitPos, SyntaxValue, WireInspect};
+        let raw = Bytes::from_static(&[0x84, 0, 0x80, 0x49, 0x7a, 0x18]);
+        let (report, rest) = Vp9FrameHeader::inspect_prefix(raw.clone());
+        let header = report.parsed.unwrap();
+        assert_eq!(rest.as_ref(), &raw[3..]);
+        assert!(matches!(
+            header.kind,
+            Vp9FrameHeaderKind::InterFrame {
+                show_frame: false,
+                refresh_frame_flags: 4,
+                ..
+            }
+        ));
+        let field = report
+            .tree
+            .find_by_path("header_bits.refresh_frame_flags")
+            .unwrap();
+        assert_eq!(field.value, SyntaxValue::UInt(4));
+        assert_eq!(field.span.start, BitPos::new(1, 3));
+        assert_eq!(
+            report.tree.node_at_bit(field.span.start),
+            BitHit::Node(field.id)
+        );
+        let encoded = header.encode_prefix_with_tail(&[]).unwrap();
+        assert_eq!(Vp9FrameHeader::inspect(&encoded).unwrap(), header);
+        let index = Vp9SuperframeIndex::inspect_bytes(Bytes::from_static(&[
+            0xc9, 0xf3, 0x0b, 0xa1, 2, 0xc9,
+        ]));
+        assert_eq!(index.parsed.unwrap().frame_sizes(), &[3059, 673]);
+        assert_eq!(
+            index
+                .tree
+                .find_by_path("frame_size[1]")
+                .unwrap()
+                .span
+                .byte_range(),
+            3..5
+        );
+        let bad = Vp9SuperframeIndex::inspect_bytes(Bytes::from_static(&[0xc1, 5, 7, 0xc0]));
+        assert!(matches!(
+            bad.parsed,
+            Err(crate::errors::Vp9CodecError::InvalidIndexMarker { actual: 0xc0 })
+        ));
+        assert_eq!(
+            bad.tree.find_by_path("superframe_footer").unwrap().status,
+            wire_codec::NodeStatus::Invalid
+        );
+    }
+
+    #[test]
     fn test_vp9_annex_b_superframe_pack_and_zero_copy_split() {
         let altref = Bytes::from(vec![0x82; 300]); // > 255 bytes -> 2-byte size entries
         let visible = Bytes::from_static(&[0x86, 0x11, 0x22, 0x33]);
@@ -271,6 +340,59 @@ mod tests {
             .find_by_path("superframe_index.frame_size[0]")
             .unwrap();
         assert_eq!(fs0.value, wire_codec::SyntaxValue::UInt(300));
+    }
+
+    #[test]
+    fn failed_header_probe_keeps_the_prefix_and_field_diagnostic() {
+        use wire_codec::{BitPos, ByteReader, NodeStatus, WireCodecError, WireInspect};
+
+        for (raw, field, status, start, end) in [
+            (
+                &[0, 0x8b][..],
+                "frame_marker",
+                NodeStatus::Invalid,
+                BitPos::new(0, 0),
+                BitPos::new(0, 2),
+            ),
+            (
+                &[0x82][..],
+                "frame_sync_code",
+                NodeStatus::Truncated,
+                BitPos::new(1, 0),
+                BitPos::new(1, 0),
+            ),
+        ] {
+            let mut reader = ByteReader::from_slice(raw);
+            let (report, tail) = Vp9FrameHeader::inspect_prefix(Bytes::copy_from_slice(raw));
+            for error in [
+                Vp9FrameHeader::decode_wire(&mut reader).unwrap_err(),
+                report.parsed.unwrap_err(),
+            ] {
+                match status {
+                    NodeStatus::Invalid => {
+                        assert!(matches!(error, Vp9CodecError::InvalidFrameMarker(0)))
+                    }
+                    _ => assert!(matches!(
+                        error,
+                        Vp9CodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                    )),
+                }
+            }
+            assert_eq!(reader.remaining(), raw.len());
+            assert_eq!(tail.as_ref(), raw);
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(
+                (node.status, node.span.start, node.span.end),
+                (status, start, end)
+            );
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            // The diagnostic extent may be longer than the committed input.
+            assert_eq!(report.tree.nodes[0].span.end, end);
+            assert_eq!(
+                report.tree.nodes[0].span.effective_bits,
+                end.to_wire_bits() as u32
+            );
+        }
     }
 
     #[test]
@@ -300,6 +422,27 @@ mod tests {
         let tail = vec![0xAB; 1024];
         let raw = kf.encode_prefix_with_tail(&tail).unwrap();
         let header_len = raw.len() - 1024;
+
+        for cut in 0..=header_len {
+            let (report, tail) =
+                Vp9FrameHeader::inspect_prefix(Bytes::copy_from_slice(&raw[..cut]));
+            for split in 0..=cut {
+                let mut input = std::collections::VecDeque::with_capacity(cut);
+                for &b in raw[..split].iter().rev() {
+                    input.push_front(b);
+                }
+                input.extend(&raw[split..cut]);
+                let mut segmented = ByteReader::new(input);
+                let plain = Vp9FrameHeader::decode_wire(&mut segmented);
+                assert_eq!(plain.as_ref().ok(), report.parsed.as_ref().ok());
+                assert_eq!(plain.is_ok(), cut == header_len);
+                assert_eq!(segmented.remaining(), tail.len(), "cut {cut} split {split}");
+                assert_eq!(
+                    tail.as_ref(),
+                    if cut == header_len { &[] } else { &raw[..cut] }
+                );
+            }
+        }
 
         let mut reader = ByteReader::from_slice(&raw);
         let decoded = Vp9FrameHeader::decode_wire(&mut reader).unwrap();

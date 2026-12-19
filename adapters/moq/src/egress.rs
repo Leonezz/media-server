@@ -336,6 +336,7 @@ impl MoqEgressEngine {
                             let cfg = header
                                 .intra_info()
                                 .map(|i| Vp9VideoConfig::from_intra_info(header.profile, i))
+                                .transpose()?
                                 .unwrap_or_default();
                             out.extend(self.update_catalog(|c| {
                                 c.video_config = Some(VideoConfig::Vp9(cfg))

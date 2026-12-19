@@ -19,6 +19,8 @@ pub enum Av1CodecError {
     TruncatedObu {
         declared_len: usize,
         remaining: usize,
+        #[source]
+        source: WireCodecError,
     },
     #[error("unexpected AV1 OBU type: expected {expected:?}, got {actual:?}")]
     UnexpectedObuType {
@@ -37,6 +39,10 @@ pub enum Av1CodecError {
     InvalidInitialDisplayDelay(u8),
     #[error("AV1 High tier is forbidden for seq_level_idx {0} (< 8 / Level 4.0)")]
     InvalidHighTierForLowLevel(u8),
+    #[error("AV1 OBU_FRAME cannot use show_existing_frame")]
+    ShowExistingInFrame,
+    #[error("invalid AV1 trailing bits at {field}")]
+    InvalidTrailingBits { field: &'static str },
     #[error("invalid AV1 sequence header ({context}): {reason}")]
     InvalidSequenceHeader {
         context: &'static str,
@@ -47,6 +53,14 @@ pub enum Av1CodecError {
     StreamObu,
     #[error("AV1 stream exceeds the limit of {max} OBUs")]
     ObuLimit { max: u32 },
+    #[error("av1C field {field} disagrees with the sequence header")]
+    ConfigurationMismatch { field: &'static str },
+    #[error("invalid config OBU {index} at offset {offset}: {reason}")]
+    InvalidConfigObu {
+        index: usize,
+        offset: usize,
+        reason: &'static str,
+    },
     #[error("invalid av1C marker bit (expected 1, got {0})")]
     InvalidAv1cMarker(u8),
     #[error("unsupported av1C version {0} (expected 1)")]
@@ -68,6 +82,7 @@ impl Diagnostic for Av1CodecError {
             Self::TruncatedObu {
                 declared_len,
                 remaining,
+                ..
             } => reason!("av1.truncated_obu", declared_len, remaining),
             Self::UnexpectedObuType { expected, actual } => reason!(
                 "av1.unexpected_obu_type",
@@ -82,6 +97,8 @@ impl Diagnostic for Av1CodecError {
                 reason!("av1.display_delay", delay_minus_one)
             }
             Self::InvalidHighTierForLowLevel(level) => reason!("av1.high_tier", level),
+            Self::ShowExistingInFrame => reason!("av1.show_existing_in_frame"),
+            Self::InvalidTrailingBits { field } => reason!("av1.trailing_bits", field),
             Self::InvalidSequenceHeader { context, .. } => {
                 let field = if context == "av1C bit_depth" {
                     "av1C.bit_depth"
@@ -92,6 +109,10 @@ impl Diagnostic for Av1CodecError {
             }
             Self::StreamObu(ref e) => return e.diagnostic(),
             Self::ObuLimit { max } => reason!("av1.obu_limit", max),
+            Self::ConfigurationMismatch { field } => reason!("av1.config_mismatch", field),
+            Self::InvalidConfigObu { index, offset, .. } => {
+                reason!("av1.config_obu", index, offset)
+            }
             Self::InvalidAv1cMarker(marker) => reason!("av1.config_marker", marker),
             Self::UnsupportedAv1cVersion(version) => reason!("av1.config_version", version),
         })

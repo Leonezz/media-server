@@ -54,6 +54,10 @@ fn encode_video_sample_payload(
     payload: &VideoFrameUnit,
 ) -> Mp4AdapterResult<Bytes> {
     require_codec(codec, payload.codec_id())?;
+    if let VideoFrameUnit::Vp8 { frame } = payload {
+        crate::track::validate_vp8_sample(frame)?;
+        return Ok(frame.clone());
+    }
     // Emitted `avcC`/`hvcC` records are always normalized to 4-byte NALU length prefixes.
     let packaging = NaluPackaging::LengthPrefixed { len_bytes: 4 };
     let mut buf = BytesMut::new();

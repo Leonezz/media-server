@@ -754,6 +754,7 @@ mod tests {
             max_frame_height: NonZeroU32::new(1080).unwrap(),
             color_config: Av1ColorConfig::default(),
             film_grain_params_present: false,
+            tools: Default::default(),
         }
     }
 
@@ -923,7 +924,7 @@ mod tests {
             Av1ObuType::Metadata,
             Bytes::from_static(&[0x01, 0x02, 0x03]),
         );
-        let mut kf_payload = vec![0x00u8]; // show_existing_frame=0, frame_type=KEY_FRAME(00)
+        let mut kf_payload = vec![0x10u8]; // show_existing_frame=0, frame_type=KEY_FRAME, show_frame=1
         kf_payload.extend((0..950).map(|i| (i % 239) as u8));
         let kf_obu = Av1Obu::new(Av1ObuType::Frame, Bytes::from(kf_payload));
 

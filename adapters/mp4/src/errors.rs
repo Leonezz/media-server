@@ -27,6 +27,9 @@ pub enum Mp4AdapterError {
     #[error("vp8 codec error: {0}")]
     Vp8(#[from] codec_vp8::errors::Vp8CodecError),
 
+    #[error("a VP8 sample in MP4 must contain a displayed frame")]
+    InvisibleVp8Sample,
+
     #[error("aac codec error: {0}")]
     Aac(#[from] codec_aac::errors::AACCodecError),
 
@@ -102,6 +105,7 @@ impl Diagnostic for Mp4AdapterError {
             Self::Hevc(ref error) => return error.diagnostic(),
             Self::Av1(ref error) => return error.diagnostic(),
             Self::Vp8(ref error) => return error.diagnostic(),
+            Self::InvisibleVp8Sample => reason!("mp4.invisible_vp8_sample"),
             Self::Aac(ref error) => return error.diagnostic(),
             Self::Opus(ref error) => return error.diagnostic(),
             Self::MissingMoov => reason!("mp4.missing_moov"),

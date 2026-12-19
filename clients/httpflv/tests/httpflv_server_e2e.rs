@@ -256,11 +256,12 @@ fn build_enhanced_gop(video_codec: VideoCodecCommon) -> Vec<MediaFrame> {
                 max_frame_height: NonZeroU32::new(720).unwrap(),
                 color_config: Av1ColorConfig::default(),
                 film_grain_params_present: false,
+                tools: Default::default(),
             };
             let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None).unwrap());
             let obus = encode_av1_obus(&[
                 seq.to_obu().unwrap(),
-                Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x00, 0x12, 0x34])),
+                Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x10, 0x12, 0x34])),
             ]);
             let kf = MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
@@ -294,7 +295,8 @@ fn build_enhanced_gop(video_codec: VideoCodecCommon) -> Vec<MediaFrame> {
                 },
             };
             let vp9_cfg =
-                Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap());
+                Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap())
+                    .unwrap();
             let raw_vp9 = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x55, 0x66]).unwrap());
             let kf = MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(

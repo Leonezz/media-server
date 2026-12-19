@@ -18,7 +18,7 @@ use crate::{
 pub const VP8_KEYFRAME_START_CODE: [u8; 3] = [0x9D, 0x01, 0x2A];
 
 /// Maximum 19-bit unsigned Partition 0 byte length (`2^19 - 1 = 524_287`).
-pub const MAX_VP8_PARTITION0_SIZE: u32 = 0x7F_FFFF;
+pub const MAX_VP8_PARTITION0_SIZE: u32 = (1 << 19) - 1;
 
 /// Maximum 14-bit unsigned coded frame width or height (`2^14 - 1 = 16_383`).
 pub const MAX_VP8_DIMENSION: u16 = 0x3FFF;
@@ -441,7 +441,8 @@ impl Vp8FrameHeader {
                 let (color_space, clamping) =
                     if first_partition_size.get() > 0 && kc.has_remaining() {
                         let mut scratch = [0u8; 2];
-                        let peek_len = kc.peek_up_to(&mut scratch);
+                        let limit = first_partition_size.as_usize().min(scratch.len());
+                        let peek_len = kc.peek_up_to(&mut scratch[..limit]);
                         if let Some(mut bd) = Vp8BoolDecoder::new(&scratch[..peek_len]) {
                             let cs = Vp8ColorSpace::from_bool(bd.read_bool(128));
                             let cl = Vp8Clamping::from_bool(bd.read_bool(128));
@@ -543,6 +544,7 @@ impl Vp8Frame {
                 header_len: self.header.uncompressed_header_len(),
                 declared,
                 actual: self.compressed_data.len(),
+                source: None,
             });
         }
         Ok(())
@@ -586,8 +588,22 @@ impl WireInspect for Vp8Frame {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let header = Vp8FrameHeader::decode_header(c)?;
-        let compressed_data = c.remaining_bytes(Self::F.compressed_data);
-        Self::new(header, compressed_data)
+        let declared = header.first_partition_size.as_usize();
+        let actual = c.remaining();
+        // A bounded sample must contain partition 0. Attribute a short
+        // read to the partition and keep its available prefix in the trace.
+        let compressed_data = c
+            .bytes(Self::F.compressed_data, actual.max(declared))
+            .map_err(|source| Vp8CodecError::TruncatedPartition0 {
+                source: Some(source),
+                header_len: header.uncompressed_header_len(),
+                declared,
+                actual,
+            })?;
+        Ok(Self {
+            header,
+            compressed_data,
+        })
     }
 }
 

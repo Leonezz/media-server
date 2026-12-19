@@ -19,6 +19,11 @@ use crate::{
 
 use super::ByteCursor;
 
+enum BitExtent {
+    Fixed(usize),
+    Prefix,
+}
+
 /// Zero-copy bounded byte inspector recording full [`SyntaxTree`](crate::inspect::SyntaxTree) spans.
 #[derive(Debug)]
 pub struct InspectByteReader {
@@ -304,7 +309,7 @@ impl InspectByteReader {
     fn run_bit_subscope<S, T, E, F>(
         &mut self,
         desc: &'static FieldDescriptor,
-        byte_len: usize,
+        extent: BitExtent,
         make_source: impl FnOnce(&Self, usize) -> S,
         f: F,
     ) -> Result<T, E>
@@ -313,11 +318,10 @@ impl InspectByteReader {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(&mut InspectBitReader<S>) -> Result<T, E>,
     {
-        let start_byte = match self.slice_raw(desc, None, BitCoding::Group, byte_len) {
-            Ok(s) => s,
-            Err(e) => return Err(E::from(e)),
+        let start_byte = match extent {
+            BitExtent::Fixed(len) => self.slice_raw(desc, None, BitCoding::Group, len)?,
+            BitExtent::Prefix => self.pos,
         };
-        let end_byte = start_byte + byte_len;
         let scope_id =
             self.builder
                 .enter_scope(desc, None, BitPos::from_byte(start_byte), S::BIT_ORDER);
@@ -330,6 +334,11 @@ impl InspectByteReader {
         let (source_after, restored_builder) = bit_reader.into_parts();
         self.builder = restored_builder;
 
+        if matches!(extent, BitExtent::Prefix) && res.is_ok() {
+            self.pos += (source_after.logical_bits_read() as usize).div_ceil(8);
+        }
+        let end_byte = self.pos;
+        let byte_len = end_byte - start_byte;
         let escapes_in_slice = self
             .builder
             .ebsp_escapes()
