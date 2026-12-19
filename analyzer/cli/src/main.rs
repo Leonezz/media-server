@@ -10,7 +10,7 @@ use analyzer_core::{
     FrameId, PacketId, SignalingId, demo, export_doctor_json, export_doctor_markdown,
     format_syntax_tree_text, inspect_lineage_node,
 };
-use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
+use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing_subscriber::{
@@ -75,6 +75,9 @@ enum Command {
     Capture {
         #[arg(value_name = "URL")]
         url: String,
+        /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme).
+        #[arg(long, value_enum)]
+        protocol: Option<CaptureProtocol>,
         /// Omit HTTP and connection records. Keep FLV tags or MP4 boxes and HLS/DASH manifests.
         #[arg(long)]
         strip_transport: bool,
@@ -84,6 +87,31 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CaptureProtocol {
+    Httpflv,
+    Httpfmp4,
+    Hls,
+    Dash,
+    Rtmp,
+    Rtsp,
+    Moq,
+}
+
+impl From<CaptureProtocol> for LiveProtocol {
+    fn from(value: CaptureProtocol) -> Self {
+        match value {
+            CaptureProtocol::Httpflv => Self::HttpFlv,
+            CaptureProtocol::Httpfmp4 => Self::HttpFmp4,
+            CaptureProtocol::Hls => Self::Hls,
+            CaptureProtocol::Dash => Self::Dash,
+            CaptureProtocol::Rtmp => Self::Rtmp,
+            CaptureProtocol::Rtsp => Self::Rtsp,
+            CaptureProtocol::Moq => Self::Moq,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -234,6 +262,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         }
         Command::Capture {
             url,
+            protocol,
             strip_transport,
             duration,
             format,
@@ -244,6 +273,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             let handle = LiveCaptureHandle::start_with_options(
                 url,
                 CaptureOptions {
+                    protocol: protocol.map(Into::into),
                     strip_transport,
                     ..CaptureOptions::default()
                 },
@@ -505,15 +535,66 @@ mod tests {
     #[test]
     fn capture_transport_is_opt_out() {
         for strip in [false, true] {
-            let mut args = vec!["yams-probe", "capture", "https://example.test/live.flv"];
+            let mut args = vec![
+                "yams-probe",
+                "capture",
+                "https://example.test/live.flv",
+                "--protocol",
+                "httpflv",
+            ];
             if strip {
                 args.push("--strip-transport");
             }
             let cli = Cli::try_parse_from(args).unwrap();
-            assert!(
-                matches!(cli.command, Command::Capture { strip_transport, .. } if strip_transport == strip)
-            );
+            assert!(matches!(
+                cli.command,
+                Command::Capture {
+                    protocol: Some(CaptureProtocol::Httpflv),
+                    strip_transport,
+                    ..
+                } if strip_transport == strip
+            ));
         }
+
+        let cli = Cli::try_parse_from([
+            "yams-probe",
+            "capture",
+            "https://user:secret@example.test/PRIVATE/live.flv",
+        ])
+        .unwrap();
+        let error = run(cli, Vec::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            ProbeError::Capture(LiveCaptureError::ProtocolRequired)
+        ));
+        let message = error.public_message();
+        assert!(
+            message.contains("capture.protocol_required")
+                && !message.contains("secret")
+                && !message.contains("PRIVATE"),
+            "{message}"
+        );
+
+        let cli = Cli::try_parse_from([
+            "yams-probe",
+            "capture",
+            "http://example.test/PRIVATE/live",
+            "--protocol",
+            "moq",
+        ])
+        .unwrap();
+        let error = run(cli, Vec::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            ProbeError::Capture(LiveCaptureError::ProtocolSchemeMismatch {
+                protocol: LiveProtocol::Moq
+            })
+        ));
+        let message = error.public_message();
+        assert!(
+            message.contains("capture.protocol_mismatch") && !message.contains("PRIVATE"),
+            "{message}"
+        );
     }
 
     #[test]

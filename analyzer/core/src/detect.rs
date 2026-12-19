@@ -48,6 +48,69 @@ impl InputFormat {
     }
 }
 
+/// Supported live-capture transport protocols shared across analyzer crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiveProtocol {
+    HttpFlv,
+    HttpFmp4,
+    Hls,
+    Dash,
+    Rtmp,
+    Rtsp,
+    Moq,
+}
+
+impl LiveProtocol {
+    pub const HTTP_PROTOCOLS: &'static [Self] =
+        &[Self::HttpFlv, Self::HttpFmp4, Self::Hls, Self::Dash];
+    pub const HTTPS_PROTOCOLS: &'static [Self] = &[
+        Self::HttpFlv,
+        Self::HttpFmp4,
+        Self::Hls,
+        Self::Dash,
+        Self::Moq,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HttpFlv => "HTTP-FLV",
+            Self::HttpFmp4 => "HTTP-fMP4",
+            Self::Hls => "HLS",
+            Self::Dash => "DASH",
+            Self::Rtmp => "RTMP",
+            Self::Rtsp => "RTSP",
+            Self::Moq => "MoQ",
+        }
+    }
+
+    pub const fn supports_strip(self) -> bool {
+        matches!(
+            self,
+            Self::HttpFlv | Self::HttpFmp4 | Self::Hls | Self::Dash
+        )
+    }
+
+    pub const fn input_format(self) -> InputFormat {
+        match self {
+            Self::HttpFlv => InputFormat::Flv,
+            Self::HttpFmp4 | Self::Hls | Self::Dash => InputFormat::Mp4,
+            Self::Rtsp => InputFormat::Rtsp,
+            Self::Rtmp | Self::Moq => InputFormat::Unknown,
+        }
+    }
+
+    pub fn accepts_scheme(self, scheme: &str) -> bool {
+        match self {
+            Self::HttpFlv | Self::HttpFmp4 | Self::Hls | Self::Dash => {
+                matches!(scheme, "http" | "https")
+            }
+            Self::Rtmp => matches!(scheme, "rtmp" | "rtmps"),
+            Self::Rtsp => matches!(scheme, "rtsp" | "rtsps"),
+            Self::Moq => matches!(scheme, "https" | "moq" | "moqt" | "quic" | "wt"),
+        }
+    }
+}
+
 /// Detect the input format using magic bytes / headers first, falling back to file extension.
 pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
     if bytes.len() >= 3 && &bytes[..3] == b"FLV" {
