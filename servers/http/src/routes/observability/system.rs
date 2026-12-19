@@ -17,7 +17,7 @@ use super::json_response;
 /// `GET /metrics`
 pub(crate) async fn serve_prometheus(State(ctx): State<HttpServerContext>) -> Response {
     match ctx.observability.render_prometheus() {
-        Some(text) => {
+        Ok(Some(text)) => {
             let mut resp = (StatusCode::OK, text).into_response();
             resp.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -25,9 +25,10 @@ pub(crate) async fn serve_prometheus(State(ctx): State<HttpServerContext>) -> Re
             );
             resp
         }
-        None => (
-            StatusCode::NOT_FOUND,
-            "prometheus exporter is not enabled in this build",
+        Ok(None) => (StatusCode::NOT_FOUND, "prometheus exporter is disabled").into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "process metrics unavailable",
         )
             .into_response(),
     }

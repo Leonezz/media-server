@@ -62,7 +62,39 @@ mod imp {
     use super::{ObservabilityConfig, OverviewReport};
 
     #[cfg(feature = "prometheus")]
-    static GLOBAL_PROMETHEUS: OnceLock<Result<PrometheusHandle, String>> = OnceLock::new();
+    type RecorderState = Result<PrometheusHandle, Arc<ObservabilityError>>;
+
+    #[cfg(feature = "prometheus")]
+    static GLOBAL_PROMETHEUS: OnceLock<RecorderState> = OnceLock::new();
+
+    #[cfg(feature = "prometheus")]
+    fn install_recorder() -> RecorderState {
+        use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
+
+        PrometheusBuilder::new()
+            .install_recorder()
+            .ctx(ObservabilityError::RecorderInstall, |error| {
+                let cause = match error {
+                    metrics_exporter_prometheus::BuildError::FailedToSetGlobalRecorder(_) => {
+                        reason!("metrics.recorder_conflict")
+                    }
+                    _ => reason!("metrics.install"),
+                };
+                frame!("metrics.install").with_reason(cause)
+            })
+            .map_err(|error| {
+                // Invoked once per process. Scrapes and later hosts share this
+                // error without repeated logs or recorder installation attempts.
+                log_failure!(
+                    WARN,
+                    "metrics.install",
+                    &error,
+                    error.diagnostic_or("metrics.install"),
+                    "Process metrics unavailable"
+                );
+                Arc::new(error)
+            })
+    }
 
     #[derive(Debug)]
     struct HubInner {
@@ -70,6 +102,8 @@ mod imp {
         registry: Arc<IntrospectRegistry>,
         events: Arc<EventStore>,
         cpu_sampler: CpuSampler,
+        #[cfg(feature = "prometheus")]
+        recorder: OnceLock<RecorderState>,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -90,6 +124,8 @@ mod imp {
                     registry,
                     events,
                     cpu_sampler: CpuSampler::new(),
+                    #[cfg(feature = "prometheus")]
+                    recorder: OnceLock::new(),
                 })),
             }
         }
@@ -107,46 +143,21 @@ mod imp {
             self.inner.is_some()
         }
 
-        /// Install the process-wide Prometheus recorder (idempotent across calls/tests).
-        fn install_prometheus_recorder(&self) -> ObservabilityResult<()> {
-            if !self.is_active() {
-                return Ok(());
-            }
+        /// A disabled hub has no exporter. Only a started runtime can expose
+        /// the process recorder, including a shared installation failure.
+        pub fn render_prometheus(&self) -> Result<Option<String>, Arc<ObservabilityError>> {
             #[cfg(feature = "prometheus")]
-            {
-                let res = GLOBAL_PROMETHEUS.get_or_init(|| {
-                    PrometheusBuilder::new()
-                        .install_recorder()
-                        .map_err(|e| e.to_string())
-                });
-                match res {
-                    Ok(_) => Ok(()),
-                    Err(msg) => Err(ObservabilityError::RecorderInstall(msg.clone())),
-                }
+            if let Some(inner) = &self.inner {
+                let recorder = inner
+                    .recorder
+                    .get()
+                    .ok_or_else(|| Arc::new(ObservabilityError::RecorderNotStarted))?;
+                return recorder
+                    .as_ref()
+                    .map(|handle| Some(handle.render()))
+                    .map_err(Arc::clone);
             }
-            #[cfg(not(feature = "prometheus"))]
-            {
-                let _ = ObservabilityError::RecorderInstall;
-                Ok(())
-            }
-        }
-
-        /// Render OpenMetrics / Prometheus exposition text if the `prometheus` feature is enabled.
-        pub fn render_prometheus(&self) -> Option<String> {
-            if !self.is_active() {
-                return None;
-            }
-            #[cfg(feature = "prometheus")]
-            {
-                if let Some(Ok(handle)) = GLOBAL_PROMETHEUS.get() {
-                    return Some(handle.render());
-                }
-                None
-            }
-            #[cfg(not(feature = "prometheus"))]
-            {
-                None
-            }
+            Ok(None)
         }
 
         pub fn register<N: Introspectable>(
@@ -274,9 +285,10 @@ mod imp {
             let Some(inner) = hub.inner.clone() else {
                 return Self(None);
             };
-            if let Err(error) = hub.install_prometheus_recorder() {
-                tracing::warn!(%error,"process metrics unavailable");
-            }
+            #[cfg(feature = "prometheus")]
+            inner
+                .recorder
+                .get_or_init(|| GLOBAL_PROMETHEUS.get_or_init(install_recorder).clone());
             Self(Some(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -333,11 +345,10 @@ mod imp {
             false
         }
 
-        pub fn render_prometheus(&self) -> Option<String> {
-            if !self.is_active() {
-                return None;
-            }
-            None
+        pub fn render_prometheus(
+            &self,
+        ) -> Result<Option<String>, std::sync::Arc<ObservabilityError>> {
+            Ok(None)
         }
 
         pub fn register<N: Introspectable>(

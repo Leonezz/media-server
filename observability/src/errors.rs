@@ -4,8 +4,11 @@ use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 #[with_context]
 #[derive(Debug, Error)]
 pub enum ObservabilityError {
-    #[error("prometheus recorder installation failed: {0}")]
-    RecorderInstall(String),
+    #[error("metrics runtime has not started")]
+    RecorderNotStarted,
+    #[context]
+    #[error("prometheus recorder installation failed")]
+    RecorderInstall,
     #[error("CPU profiling is disabled")]
     ProfilingDisabled,
     #[error("another cpu profile capture is already in progress")]
@@ -30,7 +33,8 @@ pub enum ObservabilityError {
 impl Diagnostic for ObservabilityError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::RecorderInstall(_) => reason!("metrics.install"),
+            Self::RecorderNotStarted => reason!("metrics.not_started"),
+            Self::RecorderInstall(source) => source.diagnostic_or("metrics.install"),
             Self::ProfilingDisabled => reason!("profile.disabled"),
             Self::ProfilingBusy => reason!("profile.busy"),
             Self::ProfileStart(source) => source.diagnostic_or("profile.start"),

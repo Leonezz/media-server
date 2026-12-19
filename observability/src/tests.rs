@@ -99,7 +99,7 @@ fn test_disabled_zero_sized_erasure() {
         "disabled ThrottledCell must never invoke closure"
     );
     assert!(hub.list_nodes(None, true).is_empty());
-    assert!(hub.render_prometheus().is_none());
+    assert!(hub.render_prometheus().unwrap().is_none());
     guard.close_with("done");
 }
 
@@ -361,10 +361,27 @@ fn test_prometheus_exposition() {
         .build()
         .unwrap();
     let _entered = runtime.enter();
+    assert!(matches!(
+        hub.render_prometheus().unwrap_err().as_ref(),
+        crate::ObservabilityError::RecorderNotStarted
+    ));
     let _telemetry = crate::TelemetryRuntime::start(&hub);
-    assert!(ObservabilityHub::noop().render_prometheus().is_none());
+    let unstarted = ObservabilityHub::with_defaults();
+    assert!(matches!(
+        unstarted.render_prometheus().unwrap_err().as_ref(),
+        crate::ObservabilityError::RecorderNotStarted
+    ));
+    assert!(
+        ObservabilityHub::noop()
+            .render_prometheus()
+            .unwrap()
+            .is_none()
+    );
     crate::counter!("yams_test_prom_counter", "suite" => "unit").increment(3);
-    let rendered = hub.render_prometheus().expect("renders prometheus text");
+    let rendered = hub
+        .render_prometheus()
+        .unwrap()
+        .expect("renders prometheus text");
     assert!(rendered.contains("yams_test_prom_counter"));
 }
 
