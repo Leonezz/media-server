@@ -7,7 +7,9 @@ use wire_codec::{
 
 use crate::{
     errors::{AACCodecError, AACCodecResult},
-    mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex,
+    mpeg4_configuration::audio_specific_config::{
+        indexed_channels, sampling_frequency_index::SamplingFrequencyIndex,
+    },
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -149,11 +151,11 @@ impl AdtsHeader {
     }
 
     pub fn channels(self) -> Option<u16> {
-        match self.channel_configuration {
-            0 => None, // specified by a program_config_element() in the payload
-            7 => Some(8),
-            n => Some(n.into()),
+        // An ADTS header has only three bits and carries no PCE.
+        if self.channel_configuration > 7 {
+            return None;
         }
+        indexed_channels(self.channel_configuration).map(u16::from)
     }
 }
 

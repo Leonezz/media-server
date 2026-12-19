@@ -66,6 +66,45 @@ fn negative_composition_time_survives_avc_and_hevc_remux() {
 }
 
 #[test]
+fn aac_unusable_layout_keeps_the_previous_configuration_and_typed_failure() {
+    use codec_common::errors::CodecCommonError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let mut state = FlvDemuxState::default();
+    let mono = Bytes::from_static(b"\xaf\x00\x11\x80\x04\xc4\0\0\0\0");
+    let frames = state.demux_body(FLVTagType::Audio, 0, mono).unwrap();
+    let [MediaFrame::AudioConfig { audio_format, .. }] = frames.as_slice() else {
+        panic!("expected mono config");
+    };
+    assert_eq!(audio_format.channels, ChannelLayout::Mono);
+    let no_elements = Bytes::from_static(b"\xaf\x00\x11\x80\x04\xc0\0\0\0\0");
+    let error = state
+        .demux_body(FLVTagType::Audio, 23, no_elements)
+        .unwrap_err();
+    assert!(matches!(
+        find_source::<CodecCommonError>(&error),
+        Some(CodecCommonError::UnknownAacChannels { configuration: 0 })
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "aac.channel_configuration");
+    assert!(report.to_string().contains("flv.decode_audio_config"));
+    assert!(report.to_string().contains("dts_ms=23"));
+    let empty = Bytes::from_static(b"\xaf\x00");
+    assert!(
+        state
+            .demux_body(FLVTagType::Audio, 24, empty)
+            .unwrap()
+            .is_empty()
+    );
+    let raw = Bytes::from_static(b"\xaf\x01\x42");
+    let frames = state.demux_body(FLVTagType::Audio, 46, raw).unwrap();
+    let [MediaFrame::Audio { frame_info, .. }] = frames.as_slice() else {
+        panic!("expected coded frame");
+    };
+    assert_eq!(frame_info.format.channels, ChannelLayout::Mono);
+}
+
+#[test]
 fn nonzero_avc_tracks_keep_independent_nalu_lengths() {
     let mut state = FlvDemuxState::default();
     // OneTrack sequence headers declare 1- and 2-byte NAL lengths respectively.
