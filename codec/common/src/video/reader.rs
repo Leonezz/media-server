@@ -32,12 +32,13 @@ pub fn parse_to_hevc_nal_units(
     let mut nal_units = Vec::with_capacity(bytes.len());
     for (nalu_index, nalu_bytes) in bytes.into_iter().enumerate() {
         let size_bytes = nalu_bytes.len();
-        nal_units.push(
-            codec_hevc::nalu::HevcNalUnit::decode_exact(nalu_bytes)
-                .ctx(CodecCommonError::HevcCodec, |_| {
-                    frame!("codec.decode_nalu", codec = "HEVC", nalu_index, size_bytes)
-                })?,
-        );
+        nal_units.push(codec_hevc::nalu::HevcNalUnit::decode_exact(nalu_bytes).ctx(
+            CodecCommonError::HevcCodec,
+            |error| {
+                frame!("codec.decode_nalu", codec = "HEVC", nalu_index, size_bytes)
+                    .with_reason(error.diagnostic())
+            },
+        )?);
     }
     Ok(nal_units)
 }
@@ -87,15 +88,27 @@ pub fn parse_nal_units_zero_copy(
             Ok(VideoFrameUnit::Hevc { nal_units })
         }
         VideoCodecCommon::VP8 => {
-            codec_vp8::frame::Vp8FrameHeader::inspect(&bytes)?;
+            codec_vp8::frame::Vp8Frame::decode_exact(bytes.clone()).ctx(
+                CodecCommonError::Vp8Codec,
+                |e| {
+                    frame!("codec.decode_sample", codec = "VP8", bytes = bytes.len())
+                        .with_reason(e.diagnostic())
+                },
+            )?;
             Ok(VideoFrameUnit::Vp8 { frame: bytes })
         }
         VideoCodecCommon::VP9 => {
-            codec_vp9::config::inspect_vp9_sample(&bytes)?;
+            codec_vp9::config::inspect_vp9_sample(&bytes).ctx(CodecCommonError::Vp9Codec, |e| {
+                frame!("codec.decode_sample", codec = "VP9", bytes = bytes.len())
+                    .with_reason(e.diagnostic())
+            })?;
             Ok(VideoFrameUnit::Vp9 { frame: bytes })
         }
         VideoCodecCommon::AV1 => {
-            codec_av1::obu::split_av1_obus(bytes.clone())?;
+            codec_av1::obu::split_av1_obus(bytes.clone()).ctx(CodecCommonError::Av1Codec, |e| {
+                frame!("codec.decode_sample", codec = "AV1", bytes = bytes.len())
+                    .with_reason(e.diagnostic())
+            })?;
             Ok(VideoFrameUnit::Av1 { frame: bytes })
         }
         _ => Err(CodecCommonError::InvalidCodecId(0)),

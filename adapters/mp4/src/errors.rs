@@ -55,6 +55,10 @@ pub enum Mp4AdapterError {
     #[error("could not decode MP4 sample description")]
     DecodeDescription,
 
+    #[context]
+    #[error("could not decode MP4 video sample")]
+    DecodeVideoSample,
+
     #[error("track {track_id} is not a {expected} track")]
     TrackHandlerMismatch {
         track_id: u32,
@@ -95,14 +99,15 @@ impl Diagnostic for Mp4AdapterError {
             Self::Wire(ref error) => return error.diagnostic(),
             Self::CodecCommon(ref error) => return error.diagnostic(),
             Self::H264(_) => reason!("mp4.h264"),
-            Self::Hevc(_) => reason!("mp4.hevc"),
-            Self::Av1(_) => reason!("mp4.av1"),
-            Self::Vp8(_) => reason!("mp4.vp8"),
-            Self::Aac(_) => reason!("mp4.aac"),
-            Self::Opus(_) => reason!("mp4.opus"),
+            Self::Hevc(ref error) => return error.diagnostic(),
+            Self::Av1(ref error) => return error.diagnostic(),
+            Self::Vp8(ref error) => return error.diagnostic(),
+            Self::Aac(ref error) => return error.diagnostic(),
+            Self::Opus(ref error) => return error.diagnostic(),
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
+            Self::DecodeVideoSample(ref e) => return e.diagnostic(),
             Self::DecodeTrack(_) => reason!("mp4.decode_track"),
             Self::DecodeDescription(_) => reason!("mp4.decode_description"),
             Self::TrackHandlerMismatch { track_id, expected } => {

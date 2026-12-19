@@ -101,33 +101,28 @@ impl WireInspect for Vp9Superframe {
         }
 
         let index_start = total_len - index_size;
-        let mut sizes = Vec::with_capacity(frame_count);
-        let mut sum = 0usize;
+        let mut sizes = [0usize; 8];
+        let sizes = &mut sizes[..frame_count];
+        // At most eight 32-bit sizes. Sum before converting to a byte offset.
+        let mut sum = 0u64;
         let mut pos = tail_len - index_size + 1;
-        for _ in 0..frame_count {
-            let mut sz = 0usize;
+        for (index, size) in sizes.iter_mut().enumerate() {
             for i in 0..bytes_per_size {
-                sz |= (tail[pos + i] as usize) << (i * 8);
+                *size |= (tail[pos + i] as usize) << (i * 8);
+            }
+            if *size == 0 {
+                return Err(Vp9CodecError::EmptySubframe { index });
             }
             pos += bytes_per_size;
-            sum = sum.checked_add(sz).ok_or_else(|| {
-                Vp9CodecError::InvalidSuperframe("superframe size sum overflow".to_owned())
-            })?;
-            sizes.push(sz);
+            sum += *size as u64;
         }
-        if sum != index_start {
-            return Err(Vp9CodecError::InvalidSuperframe(format!(
-                "superframe sizes sum to {sum}, expected payload size {index_start}"
-            )));
+        if sum != index_start as u64 {
+            return Err(Vp9CodecError::SuperframeSize {
+                declared: sum,
+                actual: index_start,
+                count: frame_count,
+            });
         }
-        for &sz in &sizes {
-            if sz == 0 {
-                return Err(Vp9CodecError::InvalidSuperframe(
-                    "zero-length sub-frame inside VP9 superframe".to_owned(),
-                ));
-            }
-        }
-
         let mut frames = Vec::with_capacity(frame_count);
         for (idx, sz) in sizes.iter().enumerate() {
             frames.push(c.bytes_indexed(f.frames, idx as u32, *sz)?);

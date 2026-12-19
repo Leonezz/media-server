@@ -233,6 +233,37 @@ fn unknown_movie_duration_uses_edited_presentation_end_instead_of_decode_order()
 }
 
 #[test]
+fn invalid_video_sample_preserves_track_position_and_nalu_source() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    use wire_codec::WireCodecError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let mut file = interleaved_avc_aac_file(1024);
+    let start = file.windows(4).position(|b| b == b"mdat").unwrap() + 4;
+    file[start..start + 4].copy_from_slice(&64u32.to_be_bytes());
+    let mut demux = Mp4Demuxer::open(Cursor::new(file), Mp4DemuxConfig::default()).unwrap();
+    let error = loop {
+        match demux.next_frame() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("corrupt sample was accepted"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error, Mp4AdapterError::DecodeVideoSample(_)));
+    assert!(matches!(
+        find_source::<WireCodecError>(&error),
+        Some(WireCodecError::UnexpectedEof { needed: 64, .. })
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "wire.unexpected_eof");
+    let report = report.to_string();
+    assert!(report.contains("mp4.decode_sample"));
+    assert!(report.contains("track_id=1 description_index=1"));
+    assert!(report.contains(&format!("file_offset={start}")));
+    assert!(report.contains("codec.split_nalus"));
+}
+
+#[test]
 fn indexed_samples_must_be_inside_mdat_even_if_they_fit_in_the_file() {
     let mut file = interleaved_avc_aac_file(1024);
     let marker = file.windows(4).position(|b| b == b"mdat").unwrap();

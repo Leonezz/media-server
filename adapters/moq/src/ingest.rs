@@ -13,7 +13,7 @@ use codec_common::{
         Vp8VideoConfig, Vp9VideoConfig,
     },
 };
-use codec_vp8::frame::Vp8FrameHeader;
+use codec_vp8::frame::Vp8Frame;
 use codec_vp9::config::inspect_vp9_sample;
 use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
@@ -23,6 +23,7 @@ use moq_formats::{
     primitives::{FullTrackName, GroupId, ObjectId},
 };
 use tokio_util::bytes::Bytes;
+use wire_codec::WireDecode;
 use yams_diagnostics::{FailureCount, log_failure};
 
 use crate::{
@@ -490,7 +491,7 @@ impl MoqIngestEngine {
                         payload: VideoFrameUnit::Av1 { frame: payload },
                     });
                 } else if matches!(binding.codec, WebCodecsCodec::Vp8) {
-                    let vp8_hdr = Vp8FrameHeader::inspect(&payload)?;
+                    let vp8_hdr = Vp8Frame::decode_exact(payload.clone())?.header;
                     if let Some(kf) = vp8_hdr.keyframe() {
                         let dims = kf.display_dimensions();
                         if state.last_inband_vp8_dims != Some(dims) {

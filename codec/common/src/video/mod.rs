@@ -560,6 +560,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_video_samples_reject_truncated_vp8_and_damaged_later_vp9_frames() {
+        use codec_vp8::errors::Vp8CodecError;
+        use codec_vp9::errors::Vp9CodecError;
+        use yams_diagnostics::{Diagnostic, find_source};
+
+        let vp8 = reader::parse_to_nal_units(&[0x51, 0, 0, 0x55], VideoCodecCommon::VP8, None)
+            .unwrap_err();
+        assert!(matches!(
+            find_source::<Vp8CodecError>(&vp8),
+            Some(Vp8CodecError::TruncatedPartition0 {
+                declared: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert_eq!(vp8.diagnostic().unwrap().code(), "vp8.truncated_partition");
+        let vp9 =
+            reader::parse_to_nal_units(&[0x8b, 0, 0xc1, 1, 1, 0xc1], VideoCodecCommon::VP9, None)
+                .unwrap_err();
+        assert!(
+            matches!(find_source::<Vp9CodecError>(&vp9), Some(Vp9CodecError::FrameHeader { index: 1, source }) if matches!(**source, Vp9CodecError::InvalidFrameMarker(0)))
+        );
+        assert_eq!(vp9.diagnostic().unwrap().code(), "vp9.frame_marker");
+        let report = yams_diagnostics::DiagnosticReport::capture(&vp9);
+        assert_eq!(report.code(), "vp9.frame_marker");
+        assert!(report.to_string().contains("frame_index=1"));
+        assert_eq!(report.frames()[0].operation(), "codec.decode_sample");
+        assert!(report.frames()[0].location().file().ends_with("reader.rs"));
+    }
+
+    #[test]
     fn h264_decoder_equality_checks_inband_sps_and_pps_at_fixed_dimensions() {
         let sps = NalUnit::decode_exact(Bytes::from_static(&[
             0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,

@@ -3,6 +3,8 @@
 
 use std::{fmt, str::FromStr};
 
+use tokio_util::bytes::Bytes;
+
 pub use codec_vp8::vpcc::{
     VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodecConfigurationRecord, VpLevel,
     VpProfile, VpcCFlags, VpcCFullBox,
@@ -42,10 +44,27 @@ pub fn vpcc_from_vp9_intra_info(
     }
 }
 
-/// Inspect a VP9 sample (including Annex B superframes) and return the first sub-frame's [`Vp9FrameHeader`].
-pub fn inspect_vp9_sample(raw: &[u8]) -> Vp9CodecResult<Vp9FrameHeader> {
-    let subframes = split_superframe(tokio_util::bytes::Bytes::copy_from_slice(raw))?;
-    Vp9FrameHeader::inspect(&subframes[0])
+/// Validate every uncompressed header in a VP9 sample, returning the first
+/// for frame classification. A bad indexed frame retains its position.
+pub fn inspect_vp9_sample(raw: &Bytes) -> Vp9CodecResult<Vp9FrameHeader> {
+    let subframes = split_superframe(raw.clone())?;
+    let mut headers = subframes.iter().enumerate().map(|(index, frame)| {
+        Vp9FrameHeader::inspect(frame).map_err(|source| {
+            if frame.len() == raw.len() {
+                source
+            } else {
+                Vp9CodecError::FrameHeader {
+                    index,
+                    source: Box::new(source),
+                }
+            }
+        })
+    });
+    let first = headers.next().ok_or(Vp9CodecError::EmptyFrame)??;
+    for header in headers {
+        header?;
+    }
+    Ok(first)
 }
 
 /// Estimate minimal WebM VP9 [`VpLevel`] from coded dimensions.

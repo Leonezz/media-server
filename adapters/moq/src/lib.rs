@@ -639,6 +639,41 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_video_does_not_install_inferred_catalog_or_start_a_group() {
+        let mut egress = MoqEgressEngine::default();
+        for (codec, payload, code) in [
+            (
+                VideoCodecCommon::VP8,
+                VideoFrameUnit::Vp8 {
+                    frame: Bytes::from_static(&[0x51, 0, 0, 0x55]),
+                },
+                "vp8.truncated_partition",
+            ),
+            (
+                VideoCodecCommon::VP9,
+                VideoFrameUnit::Vp9 {
+                    frame: Bytes::from_static(&[0x8b, 0, 0xc1, 1, 1, 0xc1]),
+                },
+                "vp9.frame_marker",
+            ),
+        ] {
+            let error = egress
+                .push_frame(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        codec,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(7),
+                    ),
+                    payload,
+                })
+                .unwrap_err();
+            assert_eq!(error.reason().code(), code);
+            assert!(egress.latest_catalog_object().is_none());
+            assert_eq!(egress.largest_location(MoqStandardTrackKind::Video), None);
+        }
+    }
+
+    #[test]
     fn test_moq_vp8_egress_and_ingest_roundtrip() {
         let mut egress = MoqEgressEngine::new(2);
         let mut ingest = MoqIngestEngine::new();
