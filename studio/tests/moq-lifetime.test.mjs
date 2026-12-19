@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { useStudioStore } from '../src/core/store.ts';
+import { AccessError } from '../src/core/api-client.ts';
+import { HttpError } from '../src/core/request-error.ts';
 import { startMoqPlay } from '../src/core/media/moq-play-client.ts';
 import { startMoqPublish } from '../src/core/media/moq-publish-client.ts';
+import { MediaFailure } from '../src/core/media/media-error.ts';
+import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 import {
   encodeFramedControlMessage, encodeSubgroupHeader, encodeSubgroupObject, encodeUtf8,
   MSG_SETUP, MSG_SUBSCRIBE_OK, MSG_PUBLISH_OK, MSG_REQUEST_ERROR, tryDecodeVarInt,
@@ -89,7 +93,8 @@ function fixture(t, { publishing = false, stall, reject, mismatch, refusalCode =
   install('MediaStreamTrackProcessor', class { readable = new ReadableStream(); });
   function catalog(names = ['video', 'audio'], isComplete = true, groupId = 0) {
     const props = { hasProperties: true, trackAlias: 1, groupId, priority: 0, endOfGroupOnFin: true };
-    const tracks = names.map(name => ({ name, codec: name === 'video' ? 'vp8' : 'opus' }));
+    const tracks = names.map(name => typeof name === 'string'
+      ? { name, codec: name === 'video' ? 'vp8' : 'opus' } : name);
     const payload = encodeUtf8(JSON.stringify({ isComplete, tracks }));
     incoming.enqueue(new ReadableStream({ start(c) {
       c.enqueue(encodeSubgroupHeader(props));
@@ -102,7 +107,10 @@ function fixture(t, { publishing = false, stall, reject, mismatch, refusalCode =
 
 test('audio-only SUBSCRIBE refusal fails setup and releases its synthetic audio stream', async t => {
   const { calls, profile } = fixture(t, { reject: 2 });
-  await assert.rejects(startMoqPlay({ ...profile, tracks: 'audio' }), /SUBSCRIBE.*audio.*拒绝/);
+  await assert.rejects(startMoqPlay({ ...profile, tracks: 'audio' }), error => {
+    assert.equal(MediaFailure.text(error), `SUBSCRIBE 'audio' ${messages.trackRefused} (code=4)`);
+    return error.code === 'trackRefused';
+  });
   assert.equal(calls.audioCloses, 1);
   assert.equal(calls.tracks, 1);
   assert.equal(calls.closes, 1);
@@ -136,15 +144,49 @@ for (const publishing of [false, true]) {
     await entered.promise;
     t.mock.timers.tick(12001);
     assert.equal(calls.closes, 1);
-    await assert.rejects(opening, /超时/);
+    await assert.rejects(opening, { code: 'moqSetupTimeout' });
   });
 }
 
 test('a post-PUBLISH encoder error releases all acquired resources', async t => {
   const { calls } = fixture(t, { publishing: true, configureFails: true });
-  await assert.rejects(startMoqPublish(publish), /encoder unavailable/);
+  await assert.rejects(startMoqPublish(publish), error => {
+    assert.match(error.cause.message, /encoder unavailable/);
+    return MediaFailure.text(error, 'publish') === messages.moqVideoEncode;
+  });
   assert.equal(calls.closes, 1);
   assert.equal(calls.encoders, 1);
+});
+
+test('MoQ discovery preserves the HTTP cause and exposes only its status', async t => {
+  const { calls, profile } = fixture(t);
+  for (const status of [401, 403, 429, 503]) {
+    globalThis.fetch.mock.mockImplementation(async () => new Response('PRIVATE', { status }));
+    await assert.rejects(startMoqPlay(profile), error => {
+      assert.ok(error.cause instanceof HttpError);
+      assert.equal(error.cause instanceof AccessError, status === 401 || status === 403);
+      assert.equal(error.cause.status, status);
+      return MediaFailure.text(error) === messages.moqUnavailable + ` (HTTP ${status})`;
+    });
+  }
+  assert.equal(calls.requests, 0);
+});
+
+test('peer track and decoder details never reach a live MoQ hint', async t => {
+  const { calls, profile, catalog } = fixture(t);
+  const cause = new DOMException('PRIVATE codec rejected', 'NotSupportedError');
+  t.mock.method(globalThis.VideoDecoder.prototype, 'configure', ({ codec }) => {
+    assert.equal(codec, 'PRIVATE codec');
+    throw cause;
+  });
+  const player = await startMoqPlay(profile);
+  t.after(player.stop);
+  catalog([{ role: 'video', name: 'PRIVATE track', codec: 'PRIVATE codec' }]);
+  await setImmediate();
+  assert.equal(calls.errors.length, 1);
+  assert.equal(calls.errors[0].cause, cause);
+  assert.equal(MediaFailure.text(calls.errors[0]), messages.moqVideoConfig);
+  assert.equal(calls.closes, 1);
 });
 
 test('auto waits for decoded video even if audio starts first, and ignores stale callbacks', async t => {
@@ -259,15 +301,18 @@ test('a complete catalog without playable tracks fails even if both subscription
   catalog([]);
   await setImmediate();
   assert.equal(calls.closes, 1);
-  assert.match(calls.errors[0], /轨道/);
+  assert.equal(MediaFailure.text(calls.errors[0]), messages.moqNoTracks);
 });
 
 test('remote termination reports one error and tears down a live publisher', async t => {
   const { calls, profile, remote } = fixture(t, { publishing: true });
   const handle = await startMoqPublish({ ...publish, onError: profile.onError });
-  remote.reject(new Error('unexpected disconnect'));
+  const cause = new Error('unexpected disconnect wt://PRIVATE@media.example/path');
+  remote.reject(cause);
   await setImmediate();
   assert.equal(calls.errors.length, 1);
+  assert.equal(calls.errors[0].cause, cause);
+  assert.equal(MediaFailure.text(calls.errors[0]), messages.moqClosed);
   assert.equal(calls.encoders, 1);
   await handle.stop();
   assert.equal(calls.closes, 1);
@@ -290,7 +335,7 @@ test('media deadline is not a session lifetime and audio cannot keep stalled vid
   audio.output({ numberOfChannels: 1, numberOfFrames: 960, sampleRate: 48000, copyTo() {}, close() {} });
   advance(6001);
   assert.equal(calls.closes, 1);
-  assert.match(calls.errors[0], /媒体.*超时/);
+  assert.equal(MediaFailure.text(calls.errors[0]), messages.moqMediaTimeout);
   await player.stop();
   assert.equal(calls.errors.length, 1);
 });
@@ -311,7 +356,7 @@ test('only an absent optional audio track permits video-only fallback, never a d
 
 test('a delayed response for a different request cannot install a track alias', async t => {
   const { calls, profile } = fixture(t, { mismatch: 2 });
-  await assert.rejects(startMoqPlay(profile), /请求 ID 不匹配/);
+  await assert.rejects(startMoqPlay(profile), { code: 'moqRequestId' });
   assert.equal(calls.closes, 1);
 });
 
@@ -322,7 +367,7 @@ test('reject an oversized encoder output before copying it, and ignore any later
   calls.output(chunk);
   calls.output(chunk);
   assert.equal(calls.errors.length, 1);
-  assert.match(calls.errors[0], /积压/);
+  assert.equal(MediaFailure.text(calls.errors[0]), messages.moqBacklog);
   assert.equal(calls.closes, 1);
   await handle.stop();
 });

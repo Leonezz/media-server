@@ -1,3 +1,4 @@
+import { MediaFailure } from '@/core/media/media-error';
 import { createAudioLevelMeter } from '@/core/media/audio-meter';
 import { PLAYERS, type PlayerHandle } from '@/core/media/playback';
 import type { PlaybackOptions, PlayProto } from '@/core/media/media-request';
@@ -181,8 +182,8 @@ export async function selectPersistentWhepLayer(sess: PlayerSession, layer: stri
       activeLayer: info.active_layer ?? sess.state.activeLayer,
       selectedLayer: info.target_layer ?? null,
     });
-  } catch {
-    if (handle === sess.handle?.whep) update(sess, { error: 'WHEP 切层失败' });
+  } catch (error) {
+    if (handle === sess.handle?.whep) update(sess, { error: MediaFailure.text(error, 'layerSwitch') });
   }
 }
 
@@ -197,11 +198,11 @@ export async function startPersistentSession(
   await stopping;
   if (signal.aborted) return;
 
-  const fail = (error: string) => {
-    if (!signal.aborted) void stopPersistentSession(sess, error);
+  const fail = (error: unknown) => {
+    if (!signal.aborted) void stopPersistentSession(sess, MediaFailure.text(error));
   };
   const t0 = performance.now();
-  const deadline = window.setTimeout(() => fail('等待媒体超时，请检查流和编码支持'), 30000);
+  const deadline = window.setTimeout(() => fail(new MediaFailure('playbackTimeout')), 30000);
   signal.addEventListener('abort', () => window.clearTimeout(deadline), { once: true });
   const first = (startLabel: string) => {
     if (signal.aborted || sess.state.playing) return;
@@ -225,7 +226,7 @@ export async function startPersistentSession(
       else if (!frames || (opts.playback?.tracks !== 'video' && !video.videoWidth)) first('起播');
     }, { once: true, signal });
   }
-  video.addEventListener('error', () => fail('浏览器无法解码此媒体'), { signal });
+  video.addEventListener('error', () => fail(new MediaFailure('decode', { cause: video.error })), { signal });
   video.addEventListener('ended', () => {
     if (!signal.aborted) void stopPersistentSession(sess);
   }, { signal });
@@ -247,7 +248,7 @@ export async function startPersistentSession(
     }
     if (handle.stream) {
       video.srcObject = handle.stream;
-      void video.play().catch(() => fail('无法自动播放，请检查浏览器播放权限'));
+      void video.play().catch(cause => fail(new MediaFailure('autoplay', { cause })));
       if (handle.whep && handle.stream.getAudioTracks().length) {
         const cleanup = createAudioLevelMeter(handle.stream, (l, r) => {
           if (!signal.aborted) update(sess, { vu: [l, r] });
@@ -256,7 +257,6 @@ export async function startPersistentSession(
       }
     }
   } catch (error) {
-    fail(error instanceof Error && !/https?:|token=|v=0/i.test(error.message)
-      ? error.message : '媒体连接失败，请检查协议支持与服务状态');
+    fail(error);
   }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { MediaFailure } from '@/core/media/media-error';
 import { Button } from '@/components/ui/primitives';
 import { uploadCmaf } from '@/core/media/cmaf-publish';
 import { cmafLiveCommand } from '@/core/media/commands';
@@ -42,7 +43,7 @@ export function CmafPublishTab({ target, enabled, onOpenStream }: {
       if (controller !== current.current) return;
       setState('failed');
       setMessage(controller.signal.aborted ? '已取消上传' :
-        error instanceof Error && error.name === 'Error' ? error.message : '上传失败或超时，请检查连接与服务状态');
+        MediaFailure.text(error, 'upload'));
     } finally {
       if (current.current === controller) current.current = null;
     }

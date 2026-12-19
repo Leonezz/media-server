@@ -5,7 +5,9 @@
  */
 
 import { moqDiscovery } from '../api-client.ts';
+import { HttpError } from '../request-error.ts';
 import { useStudioStore } from '../store.ts';
+import { MediaFailure, type MediaIssue } from './media-error.ts';
 import { resolveMoqEndpoint, validHttpBase } from './media-request.ts';
 
 export const MSG_SUBSCRIBE = 0x03;
@@ -512,7 +514,7 @@ export interface MoqSession {
   signal: AbortSignal;
   connect: () => Promise<WebTransportSession>;
   progress: () => void;
-  fail: (message: string) => void;
+  fail: (code: MediaIssue, cause?: unknown) => void;
 }
 
 const SETUP_TIMEOUT_MS = 12_000;
@@ -521,25 +523,26 @@ const MEDIA_TIMEOUT_MS = 30_000;
 // The same owner covers discovery, SETUP, every track request and live I/O.
 // A late WebTransport promise must not delay cancellation or publish a handle.
 export async function startMoqSession<T extends object>(
-  opts: { httpBaseUrl: string; signal?: AbortSignal; onError?: (message: string) => void },
+  opts: { httpBaseUrl: string; signal?: AbortSignal; onError?: (error: MediaFailure) => void },
   prepare: (session: MoqSession) => Promise<T>,
 ) {
   opts.signal?.throwIfAborted();
   const controller = new AbortController();
   const { signal } = controller;
   let live = false;
-  const fail = (message: string) => {
+  const fail = (code: MediaIssue, cause?: unknown) => {
     if (signal.aborted) return;
-    controller.abort(new Error(message));
-    if (live) opts.onError?.(message);
+    const error = new MediaFailure(code, { cause });
+    controller.abort(error);
+    if (live) opts.onError?.(error);
   };
   const cancel = () => controller.abort(opts.signal?.reason);
   opts.signal?.addEventListener('abort', cancel, { once: true });
-  let timer = setTimeout(() => fail('MoQ 协商超时'), SETUP_TIMEOUT_MS);
+  let timer = setTimeout(() => fail('moqSetupTimeout'), SETUP_TIMEOUT_MS);
   let lastMedia = 0;
   const checkMedia = () => {
     const remaining = MEDIA_TIMEOUT_MS - (performance.now() - lastMedia);
-    if (remaining <= 0) fail('MoQ 媒体进度超时');
+    if (remaining <= 0) fail('moqMediaTimeout');
     else timer = setTimeout(checkMedia, remaining);
   };
   const interrupted = new Promise<never>((_, reject) => {
@@ -552,8 +555,7 @@ export async function startMoqSession<T extends object>(
   const connect = async () => {
     signal.throwIfAborted();
     const wt = await connectMoqSession(opts.httpBaseUrl, signal);
-    const disconnected = () => fail('MoQ 连接已关闭');
-    void wt.closed.then(disconnected, disconnected);
+    void wt.closed.then(() => fail('moqClosed'), (cause) => fail('moqClosed', cause));
     signal.throwIfAborted();
     return wt;
   };
@@ -602,24 +604,29 @@ export async function requestMoqTrack(
   signal.throwIfAborted();
   if (!response) return null;
   const id = tryDecodeVarInt(response.payload);
-  if (!id || id.value !== BigInt(requestId)) throw new Error('MoQ 轨道响应的请求 ID 不匹配');
+  if (!id || id.value !== BigInt(requestId)) throw new MediaFailure('moqRequestId');
   return { msgType: response.msgType, payload: response.payload.subarray(id.bytesRead) };
 }
 
 async function connectMoqSession(httpBaseUrl: string, signal: AbortSignal) {
   const WTCtor = (globalThis as unknown as { WebTransport?: WebTransportCtor }).WebTransport;
   if (!WTCtor) {
-    throw new Error('当前浏览器环境不支持 WebTransport API（请使用 Chrome / Edge / Firefox HTTPS 或 localhost）');
+    throw new MediaFailure('webTransportUnsupported');
   }
 
-  if (!validHttpBase(httpBaseUrl)) throw new Error('HTTP 服务地址无效');
+  if (!validHttpBase(httpBaseUrl)) throw new MediaFailure('invalidHttpBase');
   const { targets, activeTargetId, managementToken } = useStudioStore.getState();
   const target = targets.find((entry) => entry.id === activeTargetId) ?? targets[0];
   const { api, host } = moqDiscovery(httpBaseUrl, target, managementToken);
   for (let attempt = 0; ; attempt++) {
-    const endpoint = resolveMoqEndpoint(host, await api.fetchMoqEndpoint(signal));
+    const info = await api.fetchMoqEndpoint(signal).catch((cause) => {
+      signal.throwIfAborted();
+      if (cause instanceof HttpError) throw MediaFailure.http('moqUnavailable', cause.status, { cause });
+      throw new MediaFailure('moqUnavailable', { cause });
+    });
+    const endpoint = resolveMoqEndpoint(host, info);
     signal.throwIfAborted();
-    if (!endpoint) throw new Error('MoQ 服务不可用或端点配置无效');
+    if (!endpoint) throw new MediaFailure('moqUnavailable');
     const hashes = endpoint.hashes.map((hash) => ({
       algorithm: 'sha-256' as const,
       value: hexToBytes(hash) as BufferSource,
@@ -635,7 +642,7 @@ async function connectMoqSession(httpBaseUrl: string, signal: AbortSignal) {
       signal.throwIfAborted();
       ready = true;
       const setup = await exchangeControl(wt, signal, encodeSetupMessage(endpoint.url.pathname));
-      if (setup?.msgType !== MSG_SETUP) throw new Error('MOQT SETUP 握手响应异常');
+      if (setup?.msgType !== MSG_SETUP) throw new MediaFailure('moqHandshake');
       return wt;
     } catch (error) {
       signal.removeEventListener('abort', abort);

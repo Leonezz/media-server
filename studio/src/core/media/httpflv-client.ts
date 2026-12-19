@@ -1,4 +1,5 @@
 import mpegts from 'mpegts.js';
+import { MediaFailure } from './media-error.ts';
 import { readLiveBody } from './live-body';
 import { mediaUrl, type PlaybackOptions, type StreamTarget } from './media-request';
 
@@ -9,14 +10,14 @@ export interface HttpFlvPlayerHandle {
 
 export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
   videoElement: HTMLVideoElement;
-  onError?: (err: string) => void;
+  onError?: (error: MediaFailure) => void;
   onSession?: (key: string) => void;
 }): HttpFlvPlayerHandle {
   const { tracks, videoElement, onError } = opts;
   const url = mediaUrl('httpflv', opts, opts);
 
   if (!mpegts.isSupported()) {
-    throw new Error('当前浏览器不支持 MSE / HTTP-FLV 播放');
+    throw new MediaFailure('flvUnsupported');
   }
 
   const mediaDataSource: mpegts.MediaDataSource = {
@@ -46,10 +47,10 @@ export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
           if (signal.aborted) return;
           this._status = mpegts.LoaderStatus.kComplete;
           this.onComplete(0, offset - 1);
-        }).catch(() => {
+        }).catch((cause) => {
           if (signal.aborted) return;
           this._status = mpegts.LoaderStatus.kError;
-          onError?.('HTTP-FLV 正文读取失败');
+          onError?.(MediaFailure.from('flvBody', cause));
         });
       }
       abort() { this.controller.abort(); }
@@ -63,8 +64,8 @@ export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
     liveBufferLatencyMinRemain: 0.3,
   });
 
-  player.on(mpegts.Events.ERROR, (errType: string, errDetail: string) => {
-    onError?.(`${errType}: ${errDetail}`);
+  player.on(mpegts.Events.ERROR, (type: unknown, detail: unknown, cause?: unknown) => {
+    onError?.(new MediaFailure('flvPlayback', { cause: cause ?? detail ?? type }));
   });
 
   videoElement.autoplay = true;

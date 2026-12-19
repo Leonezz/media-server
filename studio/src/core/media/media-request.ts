@@ -1,3 +1,4 @@
+import { MediaFailure } from './media-error.ts';
 import type { MoqEndpointInfo, ServerProtocolsInfo } from '../../types/common';
 
 export type TrackSelection = 'auto' | 'audio' | 'video';
@@ -74,7 +75,7 @@ export function validSegment(value: string): boolean {
 }
 
 export function streamPath(app: string, stream: string): string {
-  if (!validSegment(app) || !validSegment(stream)) throw new Error('应用名或流名无效');
+  if (!validSegment(app) || !validSegment(stream)) throw new MediaFailure('invalidStream');
   return `${encodeURIComponent(app)}/${encodeURIComponent(stream)}`;
 }
 
@@ -98,7 +99,7 @@ export function currentStreamRoute(pathname: string) {
 }
 
 export function moqNamespace({ app, stream }: StreamTarget): string[] {
-  if (!validSegment(app) || !validSegment(stream)) throw new Error('应用名或流名无效');
+  if (!validSegment(app) || !validSegment(stream)) throw new MediaFailure('invalidStream');
   // MOQT tuples carry the original UTF-8 values, not URL-encoded path segments.
   return ['yams', app, stream];
 }
@@ -134,12 +135,12 @@ export function playbackQuery(options: PlaybackOptions = {}, replay = true): URL
   const query = new URLSearchParams({ tracks });
   if (replay) {
     if (!Number.isInteger(replayGops) || replayGops < 0 || replayGops > MAX_REPLAY_GOPS) {
-      throw new Error(`GOP 回放数量必须为 0 到 ${MAX_REPLAY_GOPS} 的整数`);
+      throw MediaFailure.replayLimit(MAX_REPLAY_GOPS);
     }
     query.set('replayGops', String(replayGops));
   }
   if (layer !== undefined) {
-    if (!validLayer(layer) || tracks === 'audio') throw new Error('视频层 RID 无效');
+    if (!validLayer(layer) || tracks === 'audio') throw new MediaFailure('invalidLayer');
     query.set('layer', layer);
   }
   return query;
@@ -158,7 +159,7 @@ export function checkAssetUrl(manifest: string, child: string) {
       !asset.pathname.startsWith(base.pathname) || asset.hash ||
       encodedSeparator ||
       [...asset.searchParams.keys()].some(key => !['tracks', 'layer', '_HLS_msn', '_HLS_part'].includes(key))) {
-    throw new Error('清单子资源超出当前媒体流的范围');
+    throw new MediaFailure('assetScope');
   }
   return asset.href;
 }
@@ -174,7 +175,7 @@ export function mediaUrl(
   { httpBaseUrl, app, stream }: StreamTarget,
   options: PlaybackOptions = {},
 ): string {
-  if (!validHttpBase(httpBaseUrl)) throw new Error('HTTP 服务地址无效');
+  if (!validHttpBase(httpBaseUrl)) throw new MediaFailure('invalidHttpBase');
   const base = httpBaseUrl.replace(/\/+$/, '');
   const path = streamPath(app, stream);
   if (protocol === 'whip') return `${base}/webrtc/v1/whip/${path}`;

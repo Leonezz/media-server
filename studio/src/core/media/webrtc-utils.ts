@@ -1,3 +1,5 @@
+import { MediaFailure } from './media-error.ts';
+
 export type WebRtcVideoCodecKind = 'H264' | 'VP8' | 'VP9' | 'AV1' | 'H265';
 export type WebRtcAudioMode = 'opus_128k_stereo' | 'opus_64k_mono' | 'none';
 
@@ -129,8 +131,6 @@ export function tuneOpusOfferSdp(sdp: string, mode: WebRtcAudioMode): string {
   return out.join('\r\n');
 }
 
-class SignalingError extends Error {}
-
 // A redirect could forward the SDP or repeat a mutation outside the configured origin.
 export async function signalingRequest(url: URL, init: RequestInit): Promise<Response> {
   const timeout = AbortSignal.timeout(init.method === 'DELETE' ? 3000 : 12000);
@@ -140,10 +140,10 @@ export async function signalingRequest(url: URL, init: RequestInit): Promise<Res
     credentials: 'omit',
     referrerPolicy: 'no-referrer',
     signal: init.signal ? AbortSignal.any([timeout, init.signal]) : timeout,
-  }).catch(() => {
-    throw new SignalingError('WebRTC 信令请求失败');
+  }).catch((cause) => {
+    throw new MediaFailure('signaling', { cause });
   });
-  if (!response.ok) throw new SignalingError(`WebRTC 信令请求失败 (HTTP ${response.status})`);
+  if (!response.ok) throw MediaFailure.http('signaling', response.status);
   return response;
 }
 
@@ -151,7 +151,7 @@ function scopedUrl(value: string, base: URL, origin: string): URL {
   const url = new URL(value, base);
   if (url.origin !== origin || url.protocol !== base.protocol || url.username || url.password ||
       url.hash) {
-    throw new SignalingError('WebRTC 会话资源地址无效');
+    throw new MediaFailure('invalidResource');
   }
   return url;
 }
@@ -212,17 +212,17 @@ export async function openWebRtcResource(
     });
     const base = scopedUrl(response.url || endpoint, initial, initial.origin);
     const location = response.headers.get('Location');
-    if (!location?.trim()) throw new SignalingError('WebRTC 响应缺少 Location');
+    if (!location?.trim()) throw new MediaFailure('missingLocation');
     const candidate = scopedUrl(location, base, initial.origin);
     const sessionId = candidate.pathname.split('/').pop();
     if (!sessionId || candidate.pathname === base.pathname) {
-      throw new SignalingError('WebRTC 会话 ID 无效');
+      throw new MediaFailure('invalidSession');
     }
     resource = candidate;
     if (role === 'whep') {
       const value = response.headers.get('WHEP-Resource-Token');
       if (value !== null && !/^[A-Za-z0-9_-]{43}$/.test(value)) {
-        throw new SignalingError('WHEP 会话凭证无效');
+        throw new MediaFailure('invalidProof');
       }
       proof = value;
     }
@@ -235,14 +235,13 @@ export async function openWebRtcResource(
     const transportCc = sdp.includes('transport-cc')
       || sdp.includes('draft-holmer-rmcat-transport-wide-cc-extensions-01');
     const requestLayer = async (init: RequestInit) => {
-      if (!resource || !layerUrl) throw new SignalingError('WHEP 会话不可切层');
+      if (!resource || !layerUrl) throw new MediaFailure('layerUnavailable');
       return control(layerUrl, init);
     };
     return { sessionId, layerUrl: layerUrl && new URL(layerUrl.href), close, requestLayer, transportCc };
   } catch (error) {
     await close();
     // Browser SDP errors may quote an entire SDP line, including ICE credentials.
-    if (error instanceof SignalingError) throw error;
-    throw new SignalingError('WebRTC 会话协商失败');
+    throw MediaFailure.from('negotiation', error);
   }
 }

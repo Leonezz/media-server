@@ -4,6 +4,8 @@ import { useStudioStore } from '../src/core/store.ts';
 import { isLocalServerInfo, localServerOrigin } from '../src/core/hosted.ts';
 import { PLAYBACK, availablePlayback, mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
+import { MediaFailure } from '../src/core/media/media-error.ts';
+import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 
 const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
 
@@ -60,7 +62,8 @@ test('manifest, continuous MP4 and CMAF ingest share the encoded path but not th
     assert.equal(new URL(mediaUrl(proto, target, { replayGops: NaN })).search, '?tracks=auto');
     assert.throws(() => mediaUrl(proto, target, { layer: 'low', tracks: 'audio' }));
   }
-  assert.throws(() => mediaUrl('httpfmp4', target, { replayGops: 200 }));
+  assert.throws(() => mediaUrl('httpfmp4', target, { replayGops: 200 }),
+    error => MediaFailure.text(error) === messages.invalidReplay.replace('{max}', '100'));
   assert.throws(() => mediaUrl('unknown', target));
 });
 
@@ -96,11 +99,33 @@ test('MoQ uses only a transport path on the configured server', () => {
 
 const layerLink = (url) => `<${url}>; rel="urn:ietf:params:whep:ext:core:layer"`;
 
+test('media hints accept only reviewed failures, never browser or library text', () => {
+  const secret = 'rtmps://user:PRIVATE@media.example/publish?signature=PRIVATE';
+  for (const value of [
+    new Error(secret), new DOMException(secret, 'NotAllowedError'), secret,
+    { code: 'invalidLayer', message: secret, toString() { assert.fail('unexpected conversion'); } },
+    { get message() { assert.fail('unexpected message access'); } },
+  ]) {
+    assert.equal(MediaFailure.text(value), messages.playback);
+    assert.equal(MediaFailure.text(value, 'upload'), messages.upload);
+  }
+  const cause = new Error(secret);
+  const error = new MediaFailure('hlsPlayback', { cause });
+  error.message = secret;
+  assert.equal(error.cause, cause);
+  assert.equal(MediaFailure.text(error), messages.hlsPlayback);
+  assert.equal(MediaFailure.text(MediaFailure.http('signaling', secret)), messages.signaling);
+  assert.equal(MediaFailure.text(MediaFailure.http('signaling', 403)), messages.signaling + ' (HTTP 403)');
+  assert.doesNotMatch(MediaFailure.text(MediaFailure.track('PUBLISH', secret, 'trackRefused', 1n)), /PRIVATE/);
+});
+
 function signal(t, headers, setRemoteDescription = async () => {}) {
   const requests = [];
+  const authorization = [];
   const pc = { close() {}, setRemoteDescription };
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     requests.push([init.method, url.href]);
+    authorization.push(new Headers(init.headers).get('Authorization'));
     assert.equal(init.redirect, 'error');
     assert.equal(init.credentials, 'omit');
     assert.equal(init.referrerPolicy, 'no-referrer');
@@ -108,7 +133,7 @@ function signal(t, headers, setRemoteDescription = async () => {}) {
     return new Response('answer', { status: 201, headers });
   });
   return {
-    requests,
+    requests, authorization,
     open: () => openWebRtcResource(pc, endpoint, async () => 'offer', 'whep'),
   };
 }
@@ -143,23 +168,40 @@ test('end WebRTC signaling before closing DTLS, even for concurrent or failed de
   assert.deepEqual(log, ['DELETE', 'close']);
 });
 
-for (const Location of ['https://peer.example/id', 'http://media.example/id',
+for (const Location of ['https://peer.example/id', 'http://media.example/id', 'rtmps://PRIVATE@peer.example/id',
   'https://media.example:8443/id', 'https://user@media.example/id', '?token=PRIVATE', '/']) {
   test(`reject untrusted or unusable Location (${Location}) before cleanup`, async (t) => {
     const { open, requests } = signal(t, { Location });
-    await assert.rejects(open(), (error) => !String(error).includes('PRIVATE'));
+    await assert.rejects(open(), (error) => {
+      assert.doesNotMatch(MediaFailure.text(error), /PRIVATE/);
+      return !String(error).includes('PRIVATE');
+    });
     assert.deepEqual(requests, [['POST', endpoint]]);
   });
 }
+
+test('an invalid WHEP proof is never reflected or used for cleanup', async t => {
+  const { open, requests, authorization } = signal(t, { Location: '/resource/owned', 'WHEP-Resource-Token': 'PRIVATE!' });
+  await assert.rejects(open(), error => {
+    assert.equal(MediaFailure.text(error), messages.invalidProof);
+    assert.doesNotMatch(String(error), /PRIVATE/);
+    return true;
+  });
+  assert.deepEqual(requests, [['POST', endpoint], ['DELETE', 'https://media.example/resource/owned']]);
+  assert.deepEqual(authorization, [null, null]);
+});
 
 for (const badLink of [true, false]) {
   test(`clean up the validated resource after ${badLink ? 'cross-origin Link' : 'SDP rejection'}`, async (t) => {
     const headers = { Location: '/resource/owned' };
     if (badLink) headers.Link = layerLink('https://peer.example/layer');
-    const { open, requests } = signal(t, headers, badLink ? undefined : async () => {
-      throw new Error('WebRTC invalid a=ice-pwd:PRIVATE');
+    const cause = new Error('WebRTC invalid a=ice-pwd:PRIVATE');
+    const { open, requests } = signal(t, headers, badLink ? undefined : async () => { throw cause; });
+    await assert.rejects(open(), error => {
+      if (!badLink) assert.equal(error.cause, cause);
+      assert.equal(MediaFailure.text(error), badLink ? messages.invalidResource : messages.negotiation);
+      return !String(error).includes('PRIVATE');
     });
-    await assert.rejects(open(), (error) => !String(error).includes('PRIVATE'));
     assert.deepEqual(requests, [['POST', endpoint], ['DELETE', 'https://media.example/resource/owned']]);
   });
 }
