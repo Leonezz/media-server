@@ -2,6 +2,7 @@ pub mod projection;
 pub use projection::*;
 pub mod command;
 pub mod engine;
+pub mod messages;
 pub mod session_state;
 pub mod types;
 

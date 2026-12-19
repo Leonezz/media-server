@@ -1,10 +1,11 @@
 use wire_codec::{
-    BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor, ByteCursor, FieldSpec,
-    RbspBitCursor, RbspBitReader, StructSchema, WireInspectWith,
+    BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor, ByteCursor, RbspBitCursor,
+    RbspBitReader, StructSchema, WireInspectWith,
 };
 
 use crate::{
     errors::H264CodecError,
+    reader::{se_i8, ue_u8},
     scaling_list::{ScalingListRaw, SeqScalingMatrix},
     sps::chroma_format_idc::ChromaFormatIdc,
 };
@@ -13,24 +14,6 @@ use super::{
     MoreData, NumSliceGroupsMinus1Positive, Pps, SliceGroupMapType0, SliceGroupMapType2,
     SliceGroupMapType6, SliceGroupMapType345, SliceGroupMapTypeRelated, SliceGroupMaptype2Item,
 };
-
-fn ue_u8_cursor<C: BitCursor>(
-    cursor: &mut C,
-    field: FieldSpec,
-    name: &'static str,
-) -> Result<u8, H264CodecError> {
-    u8::try_from(cursor.ue(field)?)
-        .map_err(|_| H264CodecError::SyntaxError(format!("{name} exceeds u8::MAX")))
-}
-
-fn se_i8_cursor<C: BitCursor>(
-    cursor: &mut C,
-    field: FieldSpec,
-    name: &'static str,
-) -> Result<i8, H264CodecError> {
-    i8::try_from(cursor.se(field)?)
-        .map_err(|_| H264CodecError::SyntaxError(format!("{name} out of i8 range")))
-}
 
 impl SliceGroupMapType0 {
     pub fn decode_bits_with_cursor<C: BitCursor>(
@@ -143,8 +126,7 @@ impl NumSliceGroupsMinus1Positive {
         num_slice_groups_minus1: usize,
     ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let slice_group_map_type =
-            ue_u8_cursor(cursor, f.slice_group_map_type, "slice_group_map_type")?;
+        let slice_group_map_type = ue_u8(cursor, f.slice_group_map_type)?;
         let slice_group_map_type_related = SliceGroupMapTypeRelated::decode_bits_with_cursor(
             cursor,
             (num_slice_groups_minus1, slice_group_map_type),
@@ -241,10 +223,8 @@ impl Pps {
         cursor: &mut C,
     ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let pic_parameter_set_id =
-            ue_u8_cursor(cursor, f.pic_parameter_set_id, "pic_parameter_set_id")?;
-        let seq_parameter_set_id =
-            ue_u8_cursor(cursor, f.seq_parameter_set_id, "seq_parameter_set_id")?;
+        let pic_parameter_set_id = ue_u8(cursor, f.pic_parameter_set_id)?;
+        let seq_parameter_set_id = ue_u8(cursor, f.seq_parameter_set_id)?;
         let entropy_coding_mode_flag = cursor.bit(f.entropy_coding_mode_flag)?;
         let bottom_field_pic_order_in_frame_present_flag =
             cursor.bit(f.bottom_field_pic_order_in_frame_present_flag)?;
@@ -264,24 +244,15 @@ impl Pps {
         } else {
             None
         };
-        let num_ref_idx_10_default_active_minus1 = ue_u8_cursor(
-            cursor,
-            f.num_ref_idx_10_default_active_minus1,
-            "num_ref_idx_l0_default_active_minus1",
-        )?;
-        let num_ref_idx_11_default_active_minus1 = ue_u8_cursor(
-            cursor,
-            f.num_ref_idx_11_default_active_minus1,
-            "num_ref_idx_l1_default_active_minus1",
-        )?;
+        let num_ref_idx_10_default_active_minus1 =
+            ue_u8(cursor, f.num_ref_idx_10_default_active_minus1)?;
+        let num_ref_idx_11_default_active_minus1 =
+            ue_u8(cursor, f.num_ref_idx_11_default_active_minus1)?;
         let weighted_pred_flag = cursor.bit(f.weighted_pred_flag)?;
         let weighted_bipred_idc = cursor.bits(f.weighted_bipred_idc, 2)? as u8;
-        let pic_init_qp_minus26 =
-            se_i8_cursor(cursor, f.pic_init_qp_minus26, "pic_init_qp_minus26")?;
-        let pic_init_qs_minus26 =
-            se_i8_cursor(cursor, f.pic_init_qs_minus26, "pic_init_qs_minus26")?;
-        let chroma_qp_index_offset =
-            se_i8_cursor(cursor, f.chroma_qp_index_offset, "chroma_qp_index_offset")?;
+        let pic_init_qp_minus26 = se_i8(cursor, f.pic_init_qp_minus26)?;
+        let pic_init_qs_minus26 = se_i8(cursor, f.pic_init_qs_minus26)?;
+        let chroma_qp_index_offset = se_i8(cursor, f.chroma_qp_index_offset)?;
         let deblocking_filter_control_present_flag =
             cursor.bit(f.deblocking_filter_control_present_flag)?;
         let constrained_intra_pred_flag = cursor.bit(f.constrained_intra_pred_flag)?;

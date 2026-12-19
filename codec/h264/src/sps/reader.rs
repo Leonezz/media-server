@@ -4,6 +4,7 @@ use wire_codec::{
 
 use crate::{
     errors::H264CodecError,
+    reader::{map_ue_u8, ue_u8},
     scaling_list::{ScalingListRaw, SeqScalingMatrix},
     vui::VuiParameters,
 };
@@ -15,11 +16,7 @@ use super::{
 impl ProfileIdcRelated {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let chroma_format_idc = cursor.try_map_ue(f.chroma_format_idc, |raw| {
-            let chroma_raw =
-                u8::try_from(raw).map_err(|_| H264CodecError::UnknownChromaFormatIdc(u8::MAX))?;
-            ChromaFormatIdc::try_from(chroma_raw)
-        })?;
+        let chroma_format_idc = map_ue_u8(cursor, f.chroma_format_idc, ChromaFormatIdc::try_from)?;
         let separate_colour_plane_flag = if matches!(chroma_format_idc, ChromaFormatIdc::Chroma444)
         {
             Some(cursor.bit(f.separate_colour_plane_flag)?)
@@ -141,8 +138,7 @@ impl Sps {
             Ok(v)
         })?;
         let level_idc = cursor.bits(f.level_idc, 8)? as u8;
-        let seq_parameter_set_id = u8::try_from(cursor.ue(f.seq_parameter_set_id)?)
-            .map_err(|_| H264CodecError::SyntaxError("seq_parameter_set_id exceeds u8".into()))?;
+        let seq_parameter_set_id = ue_u8(cursor, f.seq_parameter_set_id)?;
         let profile_idc_related = if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]
             .contains(&profile_idc)
         {

@@ -4,7 +4,7 @@ mod files;
 mod prediction;
 mod scan;
 
-use analyzer_app::VideoComparison;
+use analyzer_app::{VideoComparison, messages::TEXT};
 use comparison::FramePair;
 pub(crate) use comparison::ReferenceWindow;
 pub(crate) use prediction::{PredictionView, TracePage};
@@ -366,11 +366,11 @@ impl EngineStore {
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
             match handle.request_keyframe() {
-                Ok(()) => self.engine.set_status("关键帧请求已入队", false),
+                Ok(()) => self.engine.set_status(TEXT.keyframe_queued, false),
                 Err(error) => {
                     let message = match error {
-                        LiveCaptureError::ControlFull(_) => "控制队列已满，关键帧请求未发送",
-                        _ => "采集已结束，关键帧请求未发送",
+                        LiveCaptureError::ControlFull(_) => TEXT.keyframe_full,
+                        _ => TEXT.keyframe_stopped,
                     };
                     self.engine.set_status(message, true);
                 }
@@ -453,7 +453,7 @@ impl EngineStore {
                                         reason!("dialog.open"),
                                         "Could not show the file chooser"
                                     );
-                                    store.engine.set_status("无法打开文件选择对话框", true);
+                                    store.engine.set_status(TEXT.open_failed, true);
                                 }
                                 Err(_) => {
                                     tracing::warn!(
@@ -461,7 +461,7 @@ impl EngineStore {
                                         code = "dialog.closed",
                                         "File chooser closed without a result"
                                     );
-                                    store.engine.set_status("文件选择对话框未返回结果", true);
+                                    store.engine.set_status(TEXT.open_closed, true);
                                 }
                             }
                             cx.notify();

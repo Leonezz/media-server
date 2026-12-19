@@ -1,16 +1,17 @@
-//! Shared syntax of semicolon-separated SDP media type parameters.
+//! Codec parameter validation and media-local SDP inspection.
 use std::{
     error::Error,
     num::{NonZeroU32, ParseIntError},
     str::FromStr,
 };
 
-use wire_codec::{
-    DelimitedFields, FieldSpec, InspectLabel, TextCursor, TextFieldError, WireSchema,
-};
+use wire_codec::{FieldSpec, InspectLabel, TextCursor, TextFieldError};
 use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame};
 
 use crate::errors::{RtpError, RtpResult};
+
+use super::fmtp_syntax::Pair;
+pub(super) use super::fmtp_syntax::pairs;
 
 /// Expand media-local SDP format parameters through the same readers used
 /// for negotiation. Unknown encodings stay opaque. A codec error annotates
@@ -40,6 +41,13 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
             // scope_str retains failed nodes and diagnostics on the cursor.
             let _ = c.scope_str(T::SCHEMA.root, params, T::decode_text);
         }
+        // RTX is an auxiliary payload, not a primary media codec.
+        if encoding_name
+            .is_some_and(|name| name.eq_ignore_ascii_case(crate::payload_types::RTP_ENCODING_RTX))
+        {
+            expand::<super::rtx::RtxFmtp>(c, params);
+            return true;
+        }
         let Some(Ok(codec)) = encoding_name.map(str::parse::<RtpCodec>) else {
             return false;
         };
@@ -54,81 +62,6 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
         }
         true
     }
-}
-
-#[derive(WireSchema)]
-#[wire(name = "fmtp_syntax")]
-#[wire_transient(name)]
-#[wire_transient(equals)]
-#[wire_transient(separator)]
-#[wire_transient(padding)]
-#[wire_transient(unknown)]
-struct Syntax;
-
-pub(super) struct Pair<'a> {
-    pub raw: &'a str,
-    pub key: &'a str,
-    pub value: &'a str,
-    pub has_equals: bool,
-    index: u32,
-}
-
-impl<'a> Pair<'a> {
-    pub fn unknown(&self, c: &mut impl TextCursor<'a>) {
-        if !self.value.is_empty() {
-            c.record_str_indexed(Syntax::F.unknown, self.index, self.value);
-        }
-    }
-}
-
-fn padding<'a>(c: &mut impl TextCursor<'a>, text: &'a str, index: &mut u32) {
-    if !text.is_empty() {
-        c.record_str_indexed(Syntax::F.padding, *index, text);
-        *index = index.saturating_add(1);
-    }
-}
-
-/// Give codecs borrowed slices in the original coordinate space. Each codec
-/// decides whether an empty entry, a bare key or an extension is acceptable.
-pub(super) fn pairs<'a, C: TextCursor<'a>, E>(
-    c: &mut C,
-    mut parse: impl FnMut(&mut C, Pair<'a>) -> Result<(), E>,
-) -> Result<(), E> {
-    let f = &Syntax::F;
-    let mut fields = DelimitedFields::new(c.remaining_str(), ';', f.separator);
-    let mut index = 0u32;
-    let mut spaces = 0u32;
-    while let Some(raw) = fields.next(c) {
-        let (left, right) = raw.split_at(raw.find('=').unwrap_or(raw.len()));
-        let name = left.trim_start();
-        padding(c, &left[..left.len() - name.len()], &mut spaces);
-        let key = name.trim_end();
-        if !key.is_empty() {
-            c.record_str_indexed(f.name, index, key);
-        }
-        padding(c, &name[key.len()..], &mut spaces);
-        let has_equals = !right.is_empty();
-        let (equals, rest) = right.split_at(usize::from(has_equals));
-        if has_equals {
-            c.record_str_indexed(f.equals, index, equals);
-        }
-        let body = rest.trim_start();
-        padding(c, &rest[..rest.len() - body.len()], &mut spaces);
-        let value = body.trim_end();
-        parse(
-            c,
-            Pair {
-                raw,
-                key,
-                value,
-                has_equals,
-                index,
-            },
-        )?;
-        padding(c, &body[value.len()..], &mut spaces);
-        index = index.saturating_add(1);
-    }
-    Ok(())
 }
 
 type Wrap = fn(ContextError) -> RtpError;
@@ -285,7 +218,7 @@ mod tests {
         field: &str,
         variant: fn(&RtpError) -> bool,
     ) {
-        let prefix = format!("扩展 = PRIVATE_NUMBER ; {key} = ");
+        let prefix = format!("\u{2603}\u{2606} = PRIVATE_NUMBER ; {key} = ");
         let text = format!("{prefix}PRIVATE_NUMBER ; ignored=1");
         let inspected = T::inspect_text(&text);
         let node = inspected.tree.find_by_path(field).unwrap();
@@ -328,11 +261,13 @@ mod tests {
         use wire_codec::TextInspectWith;
 
         let mut sdp =
-            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=演示 PRIVATE_BAD\r\nt=0 0\r\n".to_owned();
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=\u{2603}\u{2606} PRIVATE_BAD\r\nt=0 0\r\n"
+                .to_owned();
         let cases = [
             ("video", "H264/90000", "max-fs", "rtp_h264_fmtp.max_fs"),
             ("video", "HEVC/90000", "profile-id", "hevc_fmtp.profile-id"),
             ("video", "VP8/90000", "max-fr", "rtp_vp8_fmtp.max_fr"),
+            ("video", "rTx/90000", "apt", "rtx_fmtp.apt"),
             (
                 "video",
                 "vp9/90000",
@@ -385,7 +320,10 @@ mod tests {
             assert_eq!(tree.diagnostics[i].node_id, node.id);
         }
         let raw = tree
-            .find_by_path("media_description[7].attributes[0].fmtp.params")
+            .find_by_path(&format!(
+                "media_description[{}].attributes[0].fmtp.params",
+                cases.len()
+            ))
             .unwrap();
         assert_eq!(&sdp[raw.span.byte_range()], "x=PRIVATE_BAD");
         assert!(!format!("{:?}", tree.diagnostics).contains("PRIVATE_"));
@@ -412,7 +350,7 @@ mod tests {
 
     #[test]
     fn parameters_cover_original_separators_and_keep_unknown_extensions_opaque() {
-        let raw = " 空 = 未知 ; MAX-FR = 30 ;; bare ;max-fs=12; ";
+        let raw = " \u{2602} = \u{2603}\u{2606} ; MAX-FR = 30 ;; bare ;max-fs=12; ";
         let report = RtpVp8Fmtp::inspect_text(raw);
         let value = report.parsed.unwrap();
         assert_eq!(value, raw.parse::<RtpVp8Fmtp>().unwrap());

@@ -1,4 +1,8 @@
+use std::num::ParseIntError;
+
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use yams_diagnostics::SourceLocation;
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -74,23 +78,66 @@ pub enum CmpOp {
 
 pub type FilterValue = FieldValue;
 
+/// Safe to display. Input values can include private filenames and URLs.
+#[derive(Debug, Error)]
+pub enum FilterError {
+    #[error("unexpected character")]
+    Character,
+    #[error("unterminated string literal")]
+    UnterminatedString,
+    #[error("invalid integer: {0}")]
+    Integer(#[source] ParseIntError),
+    #[error("missing closing parenthesis")]
+    ClosingParen,
+    #[error("expected field identifier")]
+    Field,
+    #[error("expected comparison value")]
+    Value,
+    #[error("unexpected trailing token")]
+    TrailingToken,
+}
+
+impl FilterError {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Character => "character",
+            Self::UnterminatedString => "unterminated_string",
+            Self::Integer(_) => "integer",
+            Self::ClosingParen => "closing_paren",
+            Self::Field => "field",
+            Self::Value => "value",
+            Self::TrailingToken => "trailing_token",
+        }
+    }
+
+    #[track_caller]
+    fn at(self, offset: usize) -> AnalyzerError {
+        AnalyzerError::FilterSyntax {
+            offset,
+            source: self,
+            origin: SourceLocation::caller(),
+        }
+    }
+}
+
 impl FilterExpr {
     pub fn parse(input: &str) -> AnalyzerResult<Option<Self>> {
-        let trimmed = input.trim();
+        let trimmed = input.trim_start();
+        let base = input.len() - trimmed.len();
+        let trimmed = trimmed.trim_end();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let tokens = tokenize(trimmed)?;
+        // Keep byte offsets in the original input, including Unicode whitespace.
+        let tokens = tokenize(trimmed, base)?;
         let mut parser = Parser {
             tokens: &tokens,
             pos: 0,
+            end: input.len(),
         };
         let expr = parser.parse_or()?;
-        if parser.pos < parser.tokens.len() {
-            return Err(AnalyzerError::FilterSyntax(format!(
-                "unexpected trailing token `{:?}`",
-                parser.tokens[parser.pos]
-            )));
+        if parser.peek().is_some() {
+            return Err(FilterError::TrailingToken.at(parser.offset()));
         }
         Ok(Some(expr))
     }
@@ -161,7 +208,7 @@ enum Token {
     RParen,
 }
 
-fn tokenize(input: &str) -> AnalyzerResult<Vec<Token>> {
+fn tokenize(input: &str, base: usize) -> AnalyzerResult<Vec<(usize, Token)>> {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -172,50 +219,51 @@ fn tokenize(input: &str) -> AnalyzerResult<Vec<Token>> {
             i += 1;
             continue;
         }
-        match ch {
+        let offset = base + i;
+        let token = match ch {
             '(' => {
-                out.push(Token::LParen);
                 i += 1;
+                Token::LParen
             }
             ')' => {
-                out.push(Token::RParen);
                 i += 1;
+                Token::RParen
             }
             '&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
-                out.push(Token::And);
                 i += 2;
+                Token::And
             }
             '|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
-                out.push(Token::Or);
                 i += 2;
+                Token::Or
             }
             '=' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
-                out.push(Token::Eq);
                 i += 2;
+                Token::Eq
             }
             '!' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
-                out.push(Token::Ne);
                 i += 2;
+                Token::Ne
             }
             '!' => {
-                out.push(Token::Not);
                 i += 1;
+                Token::Not
             }
             '>' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
-                out.push(Token::Ge);
                 i += 2;
+                Token::Ge
             }
             '>' => {
-                out.push(Token::Gt);
                 i += 1;
+                Token::Gt
             }
             '<' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
-                out.push(Token::Le);
                 i += 2;
+                Token::Le
             }
             '<' => {
-                out.push(Token::Lt);
                 i += 1;
+                Token::Lt
             }
             '"' | '\'' => {
                 let quote = bytes[i];
@@ -225,12 +273,11 @@ fn tokenize(input: &str) -> AnalyzerResult<Vec<Token>> {
                     i += 1;
                 }
                 if i >= bytes.len() {
-                    return Err(AnalyzerError::FilterSyntax(
-                        "unterminated string literal".to_owned(),
-                    ));
+                    return Err(FilterError::UnterminatedString.at(offset));
                 }
-                out.push(Token::Str(input[start..i].to_owned()));
+                let token = Token::Str(input[start..i].to_owned());
                 i += 1;
+                token
             }
             c if c.is_ascii_digit()
                 || (c == '-' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit()) =>
@@ -242,8 +289,8 @@ fn tokenize(input: &str) -> AnalyzerResult<Vec<Token>> {
                 }
                 let val: i64 = input[start..i]
                     .parse()
-                    .map_err(|e| AnalyzerError::FilterSyntax(format!("invalid integer: {e}")))?;
-                out.push(Token::Int(val));
+                    .map_err(|e| FilterError::Integer(e).at(offset))?;
+                Token::Int(val)
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let start = i;
@@ -256,30 +303,34 @@ fn tokenize(input: &str) -> AnalyzerResult<Vec<Token>> {
                         break;
                     }
                 }
-                out.push(Token::Ident(input[start..i].to_owned()));
+                Token::Ident(input[start..i].to_owned())
             }
-            other => {
-                return Err(AnalyzerError::FilterSyntax(format!(
-                    "unexpected character `{other}`"
-                )));
-            }
-        }
+            _ => return Err(FilterError::Character.at(offset)),
+        };
+        out.push((offset, token));
     }
     Ok(out)
 }
 
 struct Parser<'a> {
-    tokens: &'a [Token],
+    tokens: &'a [(usize, Token)],
     pos: usize,
+    end: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn offset(&self) -> usize {
+        self.tokens
+            .get(self.pos)
+            .map_or(self.end, |(offset, _)| *offset)
+    }
+
     fn peek(&self) -> Option<&'a Token> {
-        self.tokens.get(self.pos)
+        self.tokens.get(self.pos).map(|(_, token)| token)
     }
 
     fn next(&mut self) -> Option<&'a Token> {
-        let tok = self.tokens.get(self.pos);
+        let tok = self.peek();
         if tok.is_some() {
             self.pos += 1;
         }
@@ -315,8 +366,9 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(Token::LParen)) {
             self.next();
             let inner = self.parse_or()?;
+            let offset = self.offset();
             if !matches!(self.next(), Some(Token::RParen)) {
-                return Err(AnalyzerError::FilterSyntax("missing `)`".to_owned()));
+                return Err(FilterError::ClosingParen.at(offset));
             }
             return Ok(inner);
         }
@@ -324,13 +376,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> AnalyzerResult<FilterExpr> {
+        let offset = self.offset();
         let field = match self.next() {
             Some(Token::Ident(s)) => s.clone(),
-            other => {
-                return Err(AnalyzerError::FilterSyntax(format!(
-                    "expected field identifier, got {other:?}"
-                )));
-            }
+            _ => return Err(FilterError::Field.at(offset)),
         };
 
         // Bare boolean field shorthand (e.g. `frame.corrupted` or `!frame.corrupted`)
@@ -368,19 +417,90 @@ impl<'a> Parser<'a> {
             }
         };
 
+        let offset = self.offset();
         let value = match self.next() {
             Some(Token::Int(v)) => FilterValue::Int(*v),
             Some(Token::Str(s)) => FilterValue::Str(s.clone()),
             Some(Token::Ident(s)) if s == "true" => FilterValue::Bool(true),
             Some(Token::Ident(s)) if s == "false" => FilterValue::Bool(false),
             Some(Token::Ident(s)) => FilterValue::Str(s.clone()),
-            other => {
-                return Err(AnalyzerError::FilterSyntax(format!(
-                    "expected comparison value, got {other:?}"
-                )));
-            }
+            _ => return Err(FilterError::Value.at(offset)),
         };
 
         Ok(FilterExpr::Cmp { field, op, value })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::IntErrorKind;
+
+    use yams_diagnostics::find_source;
+
+    use super::*;
+
+    #[test]
+    fn filter_errors_use_original_utf8_byte_offsets_without_echoing_tokens() {
+        for (prefix, suffix, kind) in [
+            ("\u{2003}  ", "\u{1f510}", "character"),
+            ("frame.type == ", "'private-value", "unterminated_string"),
+            (
+                "\u{2003}field == '\u{2603}\u{2602}' ",
+                "'private-value'",
+                "trailing_token",
+            ),
+            ("(x && y  ", "", "closing_paren"),
+            ("x && ", "'private-value'", "field"),
+            ("x == ", ")", "value"),
+            ("x ==  ", "", "value"),
+        ] {
+            let input = format!("{prefix}{suffix}");
+            let error = FilterExpr::parse(&input).unwrap_err();
+            let AnalyzerError::FilterSyntax {
+                offset,
+                source,
+                origin,
+            } = &error
+            else {
+                panic!("unexpected filter error {error:?}");
+            };
+            assert_eq!(*offset, prefix.len());
+            assert_eq!(source.label(), kind);
+            assert!(origin.file().ends_with("filter.rs"));
+            let message = error.public_message();
+            assert!(message.contains(&format!("kind={kind}")), "{message}");
+            assert!(message.contains(&format!("offset={offset}")), "{message}");
+            let rendered = format!("{error:?} {error} {message}");
+            for secret in ["private-value", "\u{1f510}", "\u{2603}\u{2602}"] {
+                assert!(!rendered.contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_failure_retains_the_parse_error_and_the_start_of_the_literal() {
+        let prefix = "\u{2003}frame.index >= ";
+        for (literal, expected) in [
+            ("9223372036854775808", IntErrorKind::PosOverflow),
+            ("-9223372036854775809", IntErrorKind::NegOverflow),
+        ] {
+            let error = FilterExpr::parse(&format!("{prefix}{literal}")).unwrap_err();
+            assert!(matches!(
+                error,
+                AnalyzerError::FilterSyntax { offset, source: FilterError::Integer(_), .. }
+                    if offset == prefix.len()
+            ));
+            assert_eq!(
+                find_source::<ParseIntError>(&error).unwrap().kind(),
+                &expected
+            );
+            assert!(!format!("{error:?} {error}").contains(literal));
+        }
+        for value in [i64::MIN, i64::MAX] {
+            assert!(matches!(
+                FilterExpr::parse(&format!("{prefix}{value}\u{2003}")).unwrap(),
+                Some(FilterExpr::Cmp { value: FilterValue::Int(parsed), .. }) if parsed == value
+            ));
+        }
     }
 }

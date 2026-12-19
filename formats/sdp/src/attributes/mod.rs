@@ -16,8 +16,9 @@ use wire_codec::{TextCursor, TextInspect, WireSchema};
 
 use crate::{CRLF, errors::SDPError};
 
+/// Parse an unsigned SDP field, preserving the parser location and the token's byte range in the root input.
 #[track_caller]
-fn number<'a, N>(
+pub fn parse_uint<'a, N>(
     c: &mut impl TextCursor<'a>,
     field: wire_codec::FieldSpec,
     token: &'a str,

@@ -20,7 +20,7 @@ use mp4_adapter::{cmaf::CmafInitSegment, errors::Mp4AdapterError};
 use server_utils::auth::Grant;
 use stream_center::errors::StreamCenterError;
 
-use crate::server::delivery::WindowDelivery;
+use crate::{server::delivery::WindowDelivery, sessions::lookahead::LookaheadLimit};
 
 use super::{
     config::CmafPackagerConfig,
@@ -44,12 +44,21 @@ pub(super) enum TerminalReason {
     InvalidLayer(String),
     Busy,
     Closed,
-    LookaheadOverflow,
+    LookaheadOverflow(Arc<ContextError>),
     UnsupportedCodec(String),
     Worker(Arc<ContextError>),
 }
 
 impl TerminalReason {
+    #[track_caller]
+    pub(super) fn from_lookahead(limit: LookaheadLimit) -> Self {
+        let cause = limit.diagnostic();
+        Self::LookaheadOverflow(Arc::new(ContextError::with_frame(
+            limit,
+            frame!("cmaf.lookahead").with_reason(cause),
+        )))
+    }
+
     #[track_caller]
     pub(super) fn from_stream_center(err: StreamCenterError, stage: &'static str) -> Self {
         match err {
@@ -60,12 +69,17 @@ impl TerminalReason {
             StreamCenterError::InvalidLayer(layer) => Self::InvalidLayer(layer),
             StreamCenterError::Busy | StreamCenterError::Delivery(_) => Self::Busy,
             StreamCenterError::Closed => Self::Closed,
-            StreamCenterError::ReplayTooLarge | StreamCenterError::RequestTooLarge => {
-                Self::LookaheadOverflow
-            }
             other => {
+                // Centre admission budgets have the same retry status as
+                // probe exhaustion, but retain their own category and source.
+                let wrap = match other {
+                    StreamCenterError::ReplayTooLarge | StreamCenterError::RequestTooLarge => {
+                        Self::LookaheadOverflow
+                    }
+                    _ => Self::Worker,
+                };
                 let cause = other.reason();
-                Self::Worker(Arc::new(ContextError::with_frame(
+                wrap(Arc::new(ContextError::with_frame(
                     other,
                     frame!("cmaf.stream", stage).with_reason(cause),
                 )))
@@ -98,7 +112,9 @@ impl TerminalReason {
             }
             Self::Busy => CmafPackagerError::StreamCenterError(StreamCenterError::Busy),
             Self::Closed => CmafPackagerError::StreamCenterError(StreamCenterError::Closed),
-            Self::LookaheadOverflow => CmafPackagerError::LookaheadOverflow,
+            Self::LookaheadOverflow(source) => {
+                CmafPackagerError::LookaheadOverflow(Arc::clone(source))
+            }
             Self::UnsupportedCodec(msg) => {
                 CmafPackagerError::Mp4AdapterError(Mp4AdapterError::UnsupportedCodec(msg.clone()))
             }
@@ -228,15 +244,24 @@ impl CmafPackagerHandle {
     }
 
     pub(super) fn set_failed(&self, reason: TerminalReason) {
-        if let TerminalReason::Worker(source) = &reason {
-            log_failure!(
+        match &reason {
+            TerminalReason::Worker(source) => log_failure!(
                 ERROR,
                 "cmaf.worker",
                 source.as_ref(),
                 reason!("cmaf.worker"),
                 "CMAF packaging stopped unexpectedly",
                 instance_id = self.instance_id()
-            );
+            ),
+            TerminalReason::LookaheadOverflow(source) => log_failure!(
+                WARN,
+                "cmaf.worker",
+                source.as_ref(),
+                reason!("cmaf.lookahead"),
+                "CMAF packaging budget exhausted",
+                instance_id = self.instance_id()
+            ),
+            _ => {}
         }
         *self
             .terminal_error
@@ -535,6 +560,24 @@ mod tests {
     use super::*;
     use axum::{http::StatusCode, response::IntoResponse};
     use yams_diagnostics::{DiagnosticReport, find_source};
+
+    #[test]
+    fn center_budget_rejections_keep_their_original_reason_and_retry_status() {
+        for cause in [
+            StreamCenterError::ReplayTooLarge,
+            StreamCenterError::RequestTooLarge,
+        ] {
+            let code = cause.reason().code();
+            let terminal = TerminalReason::from_stream_center(cause, "subscribe");
+            let error = crate::errors::HttpServerError::from(terminal.to_error());
+            let source = find_source::<StreamCenterError>(&error).unwrap();
+            assert_eq!(source.reason().code(), code);
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), code);
+            assert!(report.to_string().contains("stage=subscribe"));
+            assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 
     #[test]
     fn waiting_readers_share_the_original_worker_failure_and_stage() {

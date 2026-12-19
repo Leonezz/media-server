@@ -61,8 +61,13 @@ mod tests {
         }
         for (input, field, range, code) in [
             ("av01.0.05H.08", "tier", 9..10, "av1.high_tier"),
-            ("av01.0.中.08", "level_tier", 7..10, "wire.invalid_text"),
-            ("0.08M.08.0.中", "chroma", 11..14, "wire.invalid_text"),
+            (
+                "av01.0.\u{2603}.08",
+                "level_tier",
+                7..10,
+                "wire.invalid_text",
+            ),
+            ("0.08M.08.0.\u{2603}", "chroma", 11..14, "wire.invalid_text"),
             (
                 "0.08M.08.0.1x2",
                 "subsampling_y",
@@ -333,7 +338,7 @@ mod tests {
     #[test]
     fn av01_non_ascii_level_does_not_split_a_utf8_character() {
         assert!(matches!(
-            "av01.0.中.08".parse::<Av01CodecStringParams>(),
+            "av01.0.\u{2603}.08".parse::<Av01CodecStringParams>(),
             Err(Av1CodecError::InvalidCodecString(_))
         ));
     }

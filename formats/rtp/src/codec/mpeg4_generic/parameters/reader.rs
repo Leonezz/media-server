@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn damaged_hex_config_keeps_the_original_pair_and_integer_error() {
         use yams_diagnostics::{DiagnosticReport, find_source};
-        let prefix = "扩展=12zz;mode=AAC-hbr;config=";
+        let prefix = "\u{2603}\u{2606}=12zz;mode=AAC-hbr;config=";
         let input = format!("{prefix}12zz");
         let inspected = RtpMpeg4Fmtp::inspect_text(&input);
         let node = inspected.tree.find_by_path("config").unwrap();
@@ -173,7 +173,7 @@ mod tests {
             assert_eq!(report.code(), "wire.invalid_integer");
             assert!(!format!("{report} {error} {error:?}").contains("12zz"));
         }
-        for bad in ["", "1", "12+3", "12汉", "PRIVATE_TOKEN"] {
+        for bad in ["", "1", "12+3", "12\u{2603}", "PRIVATE_TOKEN"] {
             assert!(matches!(
                 RtpMpeg4Fmtp::parse_text(&format!("{prefix}{bad}")),
                 Err(RtpMpeg4Error::InvalidConfig(_))

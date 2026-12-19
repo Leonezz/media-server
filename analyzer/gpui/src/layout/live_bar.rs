@@ -1,4 +1,4 @@
-use analyzer_app::{AppCommand, LiveState, SessionId, TransportView};
+use analyzer_app::{AppCommand, LiveState, SessionId, TransportView, messages::TEXT};
 use analyzer_live::{CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, redact_url};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement, ParentElement,
@@ -91,18 +91,18 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
 // response) in a label or tooltip.
 fn failure_reason(error: &CaptureIssue) -> String {
     match error {
-        CaptureIssue::MissingInit => {
-            "缺少 moov，请打开 HLS/DASH 清单或同时选择本地初始化段与媒体分片"
+        CaptureIssue::MissingInit => TEXT.capture_init,
+        CaptureIssue::MissingFragment => TEXT.capture_fragment,
+        CaptureIssue::HttpStatus(code) => {
+            return TEXT.capture_status.replace("{status}", &code.to_string());
         }
-        CaptureIssue::MissingFragment => "缺少 moof，请在本地打开普通 MP4 或使用 fMP4 流",
-        CaptureIssue::HttpStatus(code) => return format!("服务器返回 HTTP {code}"),
-        CaptureIssue::Timeout => "接收超时",
-        CaptureIssue::Refused => "服务器拒绝连接",
-        CaptureIssue::Authentication => "身份验证失败",
-        CaptureIssue::Tls => "TLS 连接失败",
-        CaptureIssue::Resolve => "无法解析主机名",
-        CaptureIssue::Limit { .. } => "已达采集上限",
-        CaptureIssue::Other => "接收失败，请检查直播地址和服务器状态",
+        CaptureIssue::Timeout => TEXT.capture_timeout,
+        CaptureIssue::Refused => TEXT.capture_refused,
+        CaptureIssue::Authentication => TEXT.capture_auth,
+        CaptureIssue::Tls => TEXT.capture_tls,
+        CaptureIssue::Resolve => TEXT.capture_host,
+        CaptureIssue::Limit { .. } => TEXT.capture_limit,
+        CaptureIssue::Other => TEXT.capture_failed,
     }
     .to_owned()
 }
@@ -714,11 +714,11 @@ mod tests {
         }
         assert!(failure_reason(&CaptureIssue::MissingInit).contains("moov"));
         assert!(failure_reason(&CaptureIssue::MissingFragment).contains("moof"));
-        assert_eq!(failure_reason(&CaptureIssue::Refused), "服务器拒绝连接");
+        assert_eq!(failure_reason(&CaptureIssue::Refused), TEXT.capture_refused);
         for status in [401, 403, 404, 503] {
             assert_eq!(
                 failure_reason(&CaptureIssue::HttpStatus(status)),
-                format!("服务器返回 HTTP {status}")
+                TEXT.capture_status.replace("{status}", &status.to_string())
             );
         }
     }

@@ -67,7 +67,12 @@ mod tests {
                 17..24,
                 "wire.invalid_integer",
             ),
-            ("1.6.中120", "general_tier_flag", 4..7, "wire.invalid_text"),
+            (
+                "1.6.\u{2603}120",
+                "general_tier_flag",
+                4..7,
+                "wire.invalid_text",
+            ),
             ("1.6.L", "general_level_idc", 5..5, "wire.invalid_integer"),
             (
                 "1.6.L120.0.0.0.0.0.0.0",

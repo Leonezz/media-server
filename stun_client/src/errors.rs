@@ -10,6 +10,7 @@ pub enum AppError {
     #[context]
     #[error("could not write STUN result")]
     Report,
+    #[context(from = utils::net::protocol::ParseProtocolError)]
     #[error("unknown STUN transport")]
     UnknownProtocol,
     #[error("STUN server must be a host and port")]
@@ -46,7 +47,7 @@ impl AppError {
         match self {
             Self::Logger(_) => reason!("logger.subscriber"),
             Self::Report(_) => reason!("stun.report"),
-            Self::UnknownProtocol => reason!("stun.protocol"),
+            Self::UnknownProtocol(_) => reason!("stun.protocol"),
             Self::InvalidServer => reason!("stun.server"),
             Self::Resolve(_) => reason!("stun.resolve"),
             Self::NoAddresses => reason!("stun.no_addresses"),
@@ -68,3 +69,20 @@ impl AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use utils::net::protocol::{ParseProtocolError, Protocol};
+
+    use super::*;
+
+    #[test]
+    fn unknown_transport_keeps_the_parse_source_without_storing_the_argument() {
+        let error = AppError::from("private-value".parse::<Protocol>().unwrap_err());
+        assert!(matches!(error, AppError::UnknownProtocol(_)));
+        assert!(yams_diagnostics::find_source::<ParseProtocolError>(&error).is_some());
+        let message = error.public_message();
+        assert!(message.contains("stun.protocol"), "{message}");
+        assert!(!format!("{error:?} {message}").contains("private-value"));
+    }
+}

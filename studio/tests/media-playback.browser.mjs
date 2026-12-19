@@ -44,12 +44,48 @@ function start(bin, args) {
 
 let browser, site, page;
 const errors = [];
-const requests = [];
+const servedInstances = new Set();
+// Frequent MPD refreshes must not evict the last actual segment transfers.
+const transfers = { manifests: [], media: [] };
+function observeMedia(page, base) {
+  const pending = new WeakMap();
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin !== base) return;
+    const path = url.pathname;
+    const protocol = /^\/(dash|hls|cmaf|live_stream|fmp4)\//.exec(path)?.[1];
+    if (!protocol) return;
+    const manifest = /\.(mpd|m3u8)$/.test(path);
+    const sequence = /\/seg_(\d{1,20})\.m4s$/.exec(path)?.[1];
+    const asset = manifest ? 'manifest' : path.endsWith('/init.mp4') ? 'init' : sequence ? 'segment' : 'media';
+    const sample = { protocol, asset, sequence, state: 'requested' };
+    pending.set(request, sample);
+    const recent = manifest ? transfers.manifests : transfers.media;
+    recent.push(sample);
+    if (recent.length > 8) recent.shift();
+  });
+  page.on('response', response => {
+    const sample = pending.get(response.request());
+    if (!sample) return;
+    sample.status = response.status();
+    sample.state = 'headers';
+    // Keep the instance for the ownership assertion only, never in the report.
+    const instance = /\/instances\/([^/]+)\//.exec(new URL(response.url()).pathname)?.[1];
+    if (instance && sample.status === 200) servedInstances.add(`${sample.protocol}/${instance}`);
+  });
+  for (const event of ['requestfinished', 'requestfailed']) {
+    page.on(event, request => {
+      const sample = pending.get(request);
+      if (sample) sample.state = event === 'requestfinished' ? 'finished' : 'failed';
+    });
+  }
+}
+
 try {
   const kinds = ['http', 'rtmp', 'rtsp', 'webrtc', 'moq'];
   const ports = await unusedPorts(kinds.length);
   const base = `http://127.0.0.1:${ports[0]}`;
-  const api = async key => (await fetch(`${base}/rest/v1/${key}`)).json();
+  const api = async (key, signal) => (await fetch(`${base}/rest/v1/${key}`, { signal })).json();
   site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
   const studio = `http://127.0.0.1:${site.httpServer.address().port}`;
   const server = start(resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server'), [
@@ -84,6 +120,16 @@ try {
   await page.addInitScript((httpBaseUrl) => {
     const send = window.fetch;
     window.mediaRequests = [];
+    window.mediaEvents = new WeakMap();
+    for (const type of ['playing', 'waiting', 'seeking', 'seeked', 'error']) {
+      document.addEventListener(type, ({ target }) => {
+        if (!(target instanceof HTMLVideoElement)) return;
+        const events = window.mediaEvents.get(target) ?? [];
+        events.push([type, target.currentTime, target.getVideoPlaybackQuality().totalVideoFrames]);
+        if (events.length > 8) events.shift();
+        window.mediaEvents.set(target, events);
+      }, true);
+    }
     window.fetch = (resource, init) => {
       const request = resource instanceof Request ? resource : null;
       const path = new URL(request?.url ?? resource, location.href).pathname;
@@ -96,17 +142,12 @@ try {
       activeId: 'test', targets: [{ id: 'test', name: 'Playback', httpBaseUrl }],
     }));
   }, base);
-  page.on('pageerror', e => errors.push(e.message.slice(0, 160)));
-  page.on('response', res => {
-    if (res.url().startsWith(base) && !res.url().includes('/rest/')) {
-      requests.push([res.status(), new URL(res.url()).pathname]);
-    }
-  });
+  page.on('pageerror', () => errors.push('page error'));
+  observeMedia(page, base);
   if (process.env.STUDIO_PLAYBACK_TRACE) {
-    page.on('console', msg => { if (msg.type() !== 'debug') console.log(msg.type(), msg.text().slice(0, 200)); });
-    page.on('requestfailed', req => console.log('network', req.failure()?.errorText, new URL(req.url()).pathname));
+    page.on('requestfailed', req => console.log('Media request failed', req.resourceType()));
     page.on('response', res => {
-      if (res.url().includes('/dash/')) console.log('HTTP', res.status(), new URL(res.url()).pathname);
+      if (res.url().includes('/dash/')) console.log('DASH response', res.status());
     });
   }
   await page.goto(`${studio}/streams/live/browser`);
@@ -118,7 +159,7 @@ try {
   }
   const playback = () => page.locator('video').evaluateAll(videos => videos.map(v => ({
     width: v.videoWidth, height: v.videoHeight, frames: v.getVideoPlaybackQuality().totalVideoFrames,
-    time: v.currentTime, error: v.error?.message, url: !!(v.getAttribute('src') || v.srcObject),
+    time: v.currentTime, error: v.error?.code, url: !!(v.getAttribute('src') || v.srcObject),
   })).filter(v => v.url));
   const first = await sleepUntil(async () => {
     const snapshot = await playback();
@@ -146,8 +187,7 @@ try {
   const window = windows[0].snapshot;
   for (const key of ['hls', 'dash']) {
     assert.ok(window.delivery[key].body_bytes > 0);
-    assert.ok(requests.some(([status, path]) => status === 200 && path.includes(`/${key}/`) &&
-      path.includes(`/instances/${window.instance_id}/`)));
+    assert.ok(servedInstances.has(`${key}/${window.instance_id}`), `${key} served the active window`);
   }
   const assets = await page.evaluate(() => window.mediaRequests);
   for (const key of ['hls', 'dash']) {
@@ -168,6 +208,7 @@ try {
   const slotB = page.getByLabel('槽位 B 协议');
   assert.equal(await slotA.inputValue(), 'httpfmp4');
   await slotB.selectOption('dash');
+  transfers.manifests.length = transfers.media.length = 0;
   await page.getByRole('button', { name: '同步重连' }).click();
   await sleepUntil(async () => {
     const values = await playback();
@@ -241,15 +282,19 @@ try {
   if (process.argv.includes('--pages')) await testHostedStudio(browser, base, api, sleepUntil);
 } catch (err) {
   if (page) {
-    console.error('Page errors', errors.slice(0, 4));
-    console.error('Recent media responses', requests.slice(-12));
-    console.error((await page.locator('body').innerText()).slice(0, 1000));
-    console.error(await page.locator('video').evaluateAll(vs => vs.map(v => [
-      v.videoWidth, v.currentTime, v.getVideoPlaybackQuality().totalVideoFrames, v.error?.message,
-      { paused: v.paused, ready: v.readyState, seeking: v.seeking,
-        ranges: Array.from({ length: v.buffered.length }, (_, i) => [v.buffered.start(i), v.buffered.end(i)]) },
-    ])));
-    if (process.env.STUDIO_SCREENSHOT) await page.screenshot({ path: process.env.STUDIO_SCREENSHOT });
+    const videos = await page.locator('video').evaluateAll(elements => {
+      const ranges = value => Array.from({ length: Math.min(value.length, 8) }, (_, i) => [value.start(i), value.end(i)]);
+      return elements.slice(0, 8).map((v, index) => ({
+        index, width: v.videoWidth, time: v.currentTime, frames: v.getVideoPlaybackQuality().totalVideoFrames,
+        error: v.error?.code, paused: v.paused, ready: v.readyState, seeking: v.seeking,
+        buffered: ranges(v.buffered), seekable: ranges(v.seekable), events: window.mediaEvents?.get(v),
+      }));
+    }).catch(() => 'Video state unavailable');
+    // Node's default object formatting collapses nested time ranges to [Array].
+    console.error('Playback failure', JSON.stringify({ pageErrors: errors.length, transfers, videos }));
+    if (process.env.STUDIO_SCREENSHOT) {
+      await page.screenshot({ path: process.env.STUDIO_SCREENSHOT }).catch(() => {});
+    }
   }
   for (const child of children) if (child.log) console.error(child.log);
   throw err;

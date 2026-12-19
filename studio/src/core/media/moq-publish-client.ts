@@ -1,3 +1,4 @@
+import { MediaFailure, type MoqTrackRole } from './media-error.ts';
 import { moqNamespace, type StreamTarget } from './media-request.ts';
 import {
   LOC_MICROSECOND_TIMESCALE,
@@ -131,7 +132,7 @@ export interface MoqPublishOptions extends StreamTarget {
   videoCodec?: MoqVideoCodecKind;
   audioCodec?: MoqAudioCodecKind;
   signal?: AbortSignal;
-  onError?: (message: string) => void;
+  onError?: (error: MediaFailure) => void;
   onStateChange?: (label: string) => void;
 }
 
@@ -153,10 +154,10 @@ export function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPublishHand
 async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   const { signal } = session;
   if (typeof VideoEncoder === 'undefined') {
-    throw new Error('当前浏览器不支持 WebCodecs VideoEncoder API');
+    throw new MediaFailure('videoEncoderUnsupported');
   }
   const vTrack = opts.mediaStream.getVideoTracks()[0];
-  if (!vTrack) throw new Error('MoQ 推流需要视频轨道');
+  if (!vTrack) throw new MediaFailure('moqVideoRequired');
 
   const videoCodecKind: MoqVideoCodecKind = opts.videoCodec ?? 'h264';
   const audioCodecKind: MoqAudioCodecKind = opts.audioCodec ?? 'opus';
@@ -185,15 +186,13 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     }
     signal.throwIfAborted();
     if (!supported) {
-      const swSup = await VideoEncoder.isConfigSupported(baseVideoCfg).catch(() => ({
-        supported: false,
-        config: undefined,
-      }));
+      const swSup = await VideoEncoder.isConfigSupported(baseVideoCfg).catch((cause) => {
+        signal.throwIfAborted();
+        throw new MediaFailure('videoEncoding', { cause });
+      });
       signal.throwIfAborted();
       if (!swSup.supported) {
-        throw new Error(
-          `当前浏览器 WebCodecs VideoEncoder 不支持 ${videoCodecKind.toUpperCase()} (${baseVideoCfg.codec}) 编码`,
-        );
+        throw new MediaFailure('videoEncoding');
       }
       if (swSup.config) selectedVideoCfg = swSup.config;
     }
@@ -210,12 +209,13 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
       sampleRate: 48000,
       numberOfChannels: 2,
       bitrate: 128000,
-    }).catch(() => ({ supported: false }));
+    }).catch((cause) => {
+      signal.throwIfAborted();
+      throw new MediaFailure('audioEncoding', { cause });
+    });
     signal.throwIfAborted();
     if (!aSup.supported) {
-      throw new Error(
-        `当前浏览器 WebCodecs AudioEncoder 不支持 ${audioCodecKind.toUpperCase()} (${targetAudioCodecStr}) 编码，请切换为 Opus 或无音频`,
-      );
+      throw new MediaFailure('audioEncoding');
     }
   }
 
@@ -224,19 +224,19 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   const wt = await session.connect();
   signal.throwIfAborted();
 
-  const announceTrack = async (reqId: number, trackName: string, alias: number) => {
+  const announceTrack = async (reqId: number, role: MoqTrackRole, alias: number) => {
     const resp = await requestMoqTrack(wt, signal, reqId, encodePublishRequest({
-      requestId: reqId, namespace, trackName, trackAlias: alias,
+      requestId: reqId, namespace, trackName: role, trackAlias: alias,
     }));
     if (!resp) {
-      throw new Error(`PUBLISH '${trackName}' 未收到服务端响应`);
+      throw MediaFailure.track('PUBLISH', role, 'trackUnanswered');
     }
     if (resp.msgType === MSG_REQUEST_ERROR) {
       const codeVi = tryDecodeVarInt(resp.payload);
-      throw new Error(`PUBLISH '${trackName}' 被拒绝 (code=${codeVi?.value ?? -1})`);
+      throw MediaFailure.track('PUBLISH', role, 'trackRefused', codeVi?.value);
     }
     if (resp.msgType !== MSG_PUBLISH_OK) {
-      throw new Error(`PUBLISH '${trackName}' 非预期响应 (${resp.msgType})`);
+      throw MediaFailure.track('PUBLISH', role, 'trackUnexpected', resp.msgType);
     }
   };
 
@@ -363,14 +363,14 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     return (chunk: EncodedVideoChunk | EncodedAudioChunk, send: (data: Uint8Array) => Promise<void>) => {
       const size = chunk.byteLength;
       if (frames >= 120 || bytes + size > 8 * 1024 * 1024) {
-        session.fail('MoQ 推流发送积压超限');
+        session.fail('moqBacklog');
         return;
       }
       const data = new Uint8Array(size);
       chunk.copyTo(data);
       frames++;
       bytes += size;
-      chain = chain.then(() => send(data)).catch(() => session.fail('MoQ 媒体发送失败')).finally(() => {
+      chain = chain.then(() => send(data)).catch(cause => session.fail('moqSend', cause)).finally(() => {
         frames--;
         bytes -= size;
       });
@@ -460,7 +460,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
         session.progress();
       });
     },
-    error: () => session.fail('MoQ 视频编码失败'),
+    error: (cause) => session.fail('moqVideoEncode', cause),
   });
 
   signal.addEventListener('abort', () => {
@@ -468,7 +468,11 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     void videoWriter?.abort().catch(() => {});
     void audioWriter?.abort().catch(() => {});
   }, { once: true });
-  vEncoder.configure(selectedVideoCfg);
+  try {
+    vEncoder.configure(selectedVideoCfg);
+  } catch (cause) {
+    throw new MediaFailure('moqVideoEncode', { cause });
+  }
 
   // Drive video frames via MediaStreamTrackProcessor if available, else Canvas pump
   const TrackProcessorCtor = (
@@ -507,9 +511,9 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
             frame.close();
           }
         }
-        session.fail('MoQ 视频采集已结束');
-      } catch {
-        session.fail('MoQ 视频采集失败');
+        session.fail('moqVideoEnded');
+      } catch (cause) {
+        session.fail('moqVideoCapture', cause);
       }
     })();
   } else {
@@ -535,8 +539,8 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
           finally { vf.close(); }
           encodedFrames += 1;
         }
-      } catch {
-        session.fail('MoQ 视频采集失败');
+      } catch (cause) {
+        session.fail('moqVideoCapture', cause);
       }
     }, Math.max(15, Math.round(1000 / opts.fps)));
     signal.addEventListener('abort', () => window.clearInterval(videoPumpTimer), { once: true });
@@ -634,18 +638,22 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
           audioObjId += 1;
         });
       },
-      error: () => session.fail('MoQ 音频编码失败'),
+      error: (cause) => session.fail('moqAudioEncode', cause),
     });
 
     signal.addEventListener('abort', () => {
       if (aEncoder.state !== 'closed') aEncoder.close();
     }, { once: true });
-    aEncoder.configure({
-      codec: targetAudioCodecStr,
-      sampleRate: 48000,
-      numberOfChannels: 2,
-      bitrate: 128000,
-    });
+    try {
+      aEncoder.configure({
+        codec: targetAudioCodecStr,
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        bitrate: 128000,
+      });
+    } catch (cause) {
+      throw new MediaFailure('moqAudioEncode', { cause });
+    }
 
     const aproc = new AudioProcCtor({ track: aTrack });
     const audioTrackReader = aproc.readable.getReader();
@@ -658,8 +666,8 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
           try { if (!signal.aborted) aEncoder.encode(ad); }
           finally { ad.close(); }
         }
-      } catch {
-        session.fail('MoQ 音频采集失败');
+      } catch (cause) {
+        session.fail('moqAudioCapture', cause);
       }
     })();
   }

@@ -3,7 +3,7 @@
 use std::{fmt, str::FromStr};
 
 use sdp_formats::{
-    attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension},
+    attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension, parse_uint},
     errors::SDPError,
 };
 
@@ -71,41 +71,26 @@ impl SdpAttributeExtension for Ssrc {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::TextInspect for Ssrc {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let s = cursor.remaining_str();
-        let (id_str, rest) = s
-            .trim()
-            .split_once(' ')
-            .ok_or_else(|| format!("invalid ssrc attribute: {}", s))?;
-        let id: u32 = cursor.parse_uint_str(f.id, id_str, |e| format!("invalid ssrc id: {}", e))?;
+        let mut parts = cursor.remaining_str().trim().splitn(2, ' ');
+        let id_str = super::required_token(cursor, f.id, parts.next(), "ssrc.id")?;
+        let rest = super::required_token(cursor, f.attribute, parts.next(), "ssrc.attribute")?;
+        let id = parse_uint(cursor, f.id, id_str, "ssrc.id")?;
         let (attribute, value) = match rest.split_once(':') {
             Some((a, v)) => (
-                cursor.try_map_str(f.attribute, a, |x| Ok::<_, String>(x.to_owned()))?,
-                Some(cursor.try_map_str(f.value, v, |x| Ok::<_, String>(x.to_owned()))?),
+                cursor.record_str(f.attribute, a).to_owned(),
+                Some(cursor.record_str(f.value, v).to_owned()),
             ),
-            None => (
-                cursor.try_map_str(f.attribute, rest, |x| Ok::<_, String>(x.to_owned()))?,
-                None,
-            ),
+            None => (cursor.record_str(f.attribute, rest).to_owned(), None),
         };
         Ok(Self {
             id,
@@ -116,7 +101,7 @@ impl wire_codec::TextInspect for Ssrc {
 }
 
 impl FromStr for Ssrc {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
     }
@@ -228,52 +213,37 @@ impl SdpAttributeExtension for SsrcGroup {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::InspectLabel for SsrcGroupSemantics {}
 
 impl wire_codec::TextInspect for SsrcGroup {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
-        let sem_raw = parts
-            .next()
-            .ok_or_else(|| format!("missing semantics in ssrc-group: {}", s))?;
-        let semantics: SsrcGroupSemantics = cursor.try_map_str(f.semantics, sem_raw, |x| {
-            Ok::<_, String>(x.parse().expect("infallible"))
-        })?;
-        let mut ssrcs = Vec::new();
-        for tok in parts {
-            let id: u32 = cursor.parse_uint_str(f.ssrcs, tok, |e| {
-                format!("invalid ssrc '{}' in ssrc-group: {}", tok, e)
-            })?;
-            ssrcs.push(id);
-        }
-        if ssrcs.is_empty() {
-            return Err(format!("ssrc-group missing ssrc ids: {}", s));
-        }
+        let sem_raw =
+            super::required_token(cursor, f.semantics, parts.next(), "ssrc-group.semantics")?;
+        let semantics = cursor
+            .record_str(f.semantics, sem_raw)
+            .parse()
+            .expect("infallible");
+        let first = super::required_token(cursor, f.ssrcs, parts.next(), "ssrc-group.ssrc")?;
+        let ssrcs = std::iter::once(first)
+            .chain(parts)
+            .map(|tok| parse_uint(cursor, f.ssrcs, tok, "ssrc-group.ssrc"))
+            .collect::<Result<_, _>>()?;
         Ok(Self { semantics, ssrcs })
     }
 }
 
 impl FromStr for SsrcGroup {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)

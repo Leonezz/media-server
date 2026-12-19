@@ -131,7 +131,11 @@ pub(super) fn match_rtx_for_pt(
         if !map.encoding_name.eq_ignore_ascii_case(SUBTYPE_RTX) || map.clock_rate != clock_rate {
             return None;
         }
-        let params = candidate.fmtp?.params.parse::<RtxFmtp>().ok()?;
+        // RTX is optional. An invalid association only removes this candidate;
+        // a later RTX entry may still describe the selected primary payload.
+        let Ok(params) = candidate.fmtp?.params.parse::<RtxFmtp>() else {
+            return None;
+        };
         (params.apt == primary_pt).then_some((map.payload_type, params.rtx_time))
     })
 }

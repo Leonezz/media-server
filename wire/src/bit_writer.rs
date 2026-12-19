@@ -188,6 +188,22 @@ impl MsbBitWriter {
         self.bytes.len() * 8 + (self.used_bits as usize)
     }
 
+    /// Append one record without copying the existing bitstream. A failed
+    /// encoder leaves even a partially filled leading byte unchanged.
+    pub fn encode_record<T: crate::BitEncode + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), T::Error> {
+        let (len, byte, used) = (self.bytes.len(), self.cur_byte, self.used_bits);
+        let result = value.encode_bits(self);
+        if result.is_err() {
+            self.bytes.truncate(len);
+            self.cur_byte = byte;
+            self.used_bits = used;
+        }
+        result
+    }
+
     /// Pad any partial byte with zeros and return the raw byte buffer.
     pub fn into_vec(mut self) -> Vec<u8> {
         self.byte_align_zero();

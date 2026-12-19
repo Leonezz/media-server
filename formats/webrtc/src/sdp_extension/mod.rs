@@ -10,21 +10,298 @@ pub mod rfc8843;
 pub mod rfc8851;
 pub mod rfc8853;
 
+use sdp_formats::{attributes::SDPAttribute, errors::SDPError};
+use wire_codec::{FieldSpec, TextCursor};
+
+fn attribute_value<'a>(attr: &'a SDPAttribute, name: &'static str) -> Result<&'a str, SDPError> {
+    match attr {
+        SDPAttribute::Trivial(t) if t.name == name => t
+            .value
+            .as_deref()
+            .ok_or(SDPError::MissingAttributeValue(name)),
+        _ => Err(SDPError::UnexpectedAttribute(name)),
+    }
+}
+
+// A missing token has a zero-width span at the end of this attribute, even
+// when the cursor is nested in a larger SDP document.
+fn required_token<'a>(
+    cursor: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    token: Option<&'a str>,
+    name: &'static str,
+) -> Result<&'a str, SDPError> {
+    if let Some(token) = token
+        && !token.is_empty()
+    {
+        return Ok(token);
+    }
+    let input = cursor.remaining_str();
+    cursor.try_map_str(field, &input[input.len()..], |_| {
+        Err(SDPError::MissingAttributeValue(name))
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{
+        error::Error as _,
+        fmt::Debug,
+        num::{IntErrorKind, ParseIntError},
+        str::FromStr,
+    };
+
     use super::{
         rfc4585::RtcpFb,
-        rfc5576::Ssrc,
+        rfc5576::{Ssrc, SsrcGroup},
         rfc5761::RtcpMux,
         rfc8122::{Fingerprint, Setup, SetupRole},
         rfc8285::ExtMap,
         rfc8445::{
             Candidate, CandidateAddress, CandidateType, IceOption, IceOptions, IcePwd, IceUfrag,
         },
-        rfc8830::Msid,
+        rfc8830::{Msid, MsidSemantic},
         rfc8843::{Group, Mid},
+        rfc8851::{Rid, RidDirection},
+        rfc8853::Simulcast,
     };
-    use sdp_formats::session::{SDPAttrManager, Sdp};
+    use sdp_formats::{
+        attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension},
+        errors::SDPError,
+        session::{SDPAttrManager, Sdp},
+    };
+    use wire_codec::{BitHit, BitPos, NodeStatus, TextInspect};
+
+    fn attribute<T: SdpAttributeExtension>(value: &str) -> SDPAttribute {
+        SDPAttribute::Trivial(SDPTrivialAttribute {
+            name: T::attr_name().to_owned(),
+            value: Some(value.to_owned()),
+        })
+    }
+
+    fn rejected<T>(raw: &str, node_name: &str, token: &str) -> [SDPError; 3]
+    where
+        T: TextInspect<Error = SDPError> + FromStr<Err = SDPError> + SdpAttributeExtension + Debug,
+    {
+        let report = T::inspect_text(raw);
+        let start = raw.rfind(token).unwrap();
+        let range = start..start + token.len();
+        let [diag] = report.tree.diagnostics.as_slice() else {
+            panic!("expected one field diagnostic");
+        };
+        let node = report.tree.get(diag.node_id).unwrap();
+        assert_eq!(node.name(), node_name);
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), range);
+        assert_eq!(diag.span, node.span);
+        if !range.is_empty() {
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(start)),
+                BitHit::Node(node.id)
+            );
+        }
+        let errors = [
+            raw.parse::<T>().unwrap_err(),
+            report.parsed.unwrap_err(),
+            T::try_from_attr(&attribute::<T>(raw)).unwrap_err(),
+        ];
+        for error in &errors {
+            assert_eq!(diag.message, error.to_string());
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        }
+        errors
+    }
+
+    #[test]
+    fn integer_failures_keep_the_parser_source_and_original_token_range() {
+        fn check<T>(raw: &str, node: &str, token: &str, field: &str, file: &str, kind: IntErrorKind)
+        where
+            T: TextInspect<Error = SDPError>
+                + FromStr<Err = SDPError>
+                + SdpAttributeExtension
+                + Debug,
+        {
+            let start = raw.rfind(token).unwrap();
+            for error in rejected::<T>(raw, node, token) {
+                let SDPError::InvalidInteger {
+                    field: actual,
+                    origin,
+                    range: Some(range),
+                    ..
+                } = &error
+                else {
+                    panic!("expected a located integer error");
+                };
+                assert_eq!(*actual, field);
+                assert!(origin.file().ends_with(file));
+                assert_eq!(*range, start..start + token.len());
+                assert_eq!(
+                    error
+                        .source()
+                        .unwrap()
+                        .downcast_ref::<ParseIntError>()
+                        .unwrap()
+                        .kind(),
+                    &kind
+                );
+            }
+        }
+        check::<Ssrc>(
+            "\u{3000}PRIVATE_ID cname:PRIVATE_CNAME",
+            "id",
+            "PRIVATE_ID",
+            "ssrc.id",
+            "rfc5576.rs",
+            IntErrorKind::InvalidDigit,
+        );
+        check::<SsrcGroup>(
+            "\u{2603}\u{2606}PRIVATE_ID 7 PRIVATE_ID",
+            "ssrc",
+            "PRIVATE_ID",
+            "ssrc-group.ssrc",
+            "rfc5576.rs",
+            IntErrorKind::InvalidDigit,
+        );
+        check::<ExtMap>(
+            " 65536/sendonly PRIVATE_URI",
+            "id",
+            "65536",
+            "extmap.id",
+            "rfc8285.rs",
+            IntErrorKind::PosOverflow,
+        );
+        check::<Candidate>(
+            "1 1 udp PRIVATE_ID host 9 typ host",
+            "priority",
+            "PRIVATE_ID",
+            "candidate.priority",
+            "rfc8445.rs",
+            IntErrorKind::InvalidDigit,
+        );
+        check::<Candidate>(
+            "1 1 udp 1 host 9 typ srflx rport PRIVATE_ID",
+            "rel_port",
+            "PRIVATE_ID",
+            "candidate.rport",
+            "rfc8445.rs",
+            IntErrorKind::InvalidDigit,
+        );
+    }
+
+    #[test]
+    fn extension_errors_identify_the_field_without_echoing_the_value() {
+        for (errors, field) in [
+            (
+                rejected::<Msid>("user PRIVATE/TRACK", "appdata", "PRIVATE/TRACK"),
+                "msid.appdata",
+            ),
+            (
+                rejected::<Msid>("user track PRIVATE_EXTRA", "extra", "PRIVATE_EXTRA"),
+                "msid.extra",
+            ),
+            (
+                rejected::<Rid>("PRIVATE_RID PRIVATE_DIR", "direction", "PRIVATE_DIR"),
+                "rid.direction",
+            ),
+            (
+                rejected::<Simulcast>(
+                    "recv f send rid=q;~PRIVATE/RID",
+                    "send",
+                    "rid=q;~PRIVATE/RID",
+                ),
+                "simulcast.rid",
+            ),
+            (
+                rejected::<Simulcast>("send q send PRIVATE_ID", "direction", "send"),
+                "simulcast.duplicate_send",
+            ),
+        ] {
+            assert!(
+                errors.into_iter().all(
+                    |e| matches!(e, SDPError::InvalidAttributeExtension(name) if name == field)
+                )
+            );
+        }
+        for (errors, field) in [
+            (rejected::<Group>("   ", "semantics", ""), "group.semantics"),
+            (
+                rejected::<RtcpFb>("PRIVATE_PT  ", "fb_type", ""),
+                "rtcp-fb.fb_type",
+            ),
+            (
+                rejected::<Fingerprint>("PRIVATE_FINGERPRINT", "value", ""),
+                "fingerprint.value",
+            ),
+            (rejected::<ExtMap>("PRIVATE_ID", "uri", ""), "extmap.uri"),
+        ] {
+            assert!(
+                errors
+                    .into_iter()
+                    .all(|e| matches!(e, SDPError::MissingAttributeValue(name) if name == field))
+            );
+        }
+        for (error, field) in [
+            (
+                "PRIVATE_ROLE".parse::<SetupRole>().unwrap_err(),
+                "setup.role",
+            ),
+            (
+                Setup::try_from_attr(&attribute::<Setup>("PRIVATE_ROLE")).unwrap_err(),
+                "setup.role",
+            ),
+            (
+                "PRIVATE_DIRECTION".parse::<RidDirection>().unwrap_err(),
+                "rid.direction",
+            ),
+            (
+                MsidSemantic::try_from_attr(&attribute::<MsidSemantic>("WMS PRIVATE/ID"))
+                    .unwrap_err(),
+                "msid-semantic.stream",
+            ),
+        ] {
+            assert!(matches!(error, SDPError::InvalidAttributeExtension(name) if name == field));
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn extension_inspection_preserves_accepted_wire_forms() {
+        fn accepted<T>(raw: &str) -> T
+        where
+            T: TextInspect<Error = SDPError>
+                + FromStr<Err = SDPError>
+                + SdpAttributeExtension
+                + Debug
+                + PartialEq,
+        {
+            let report = T::inspect_text(raw);
+            let value = raw.parse::<T>().unwrap();
+            assert_eq!(report.parsed.unwrap(), value);
+            assert_eq!(T::try_from_attr(&attribute::<T>(raw)).unwrap(), value);
+            assert!(report.tree.diagnostics.is_empty());
+            value
+        }
+        assert_eq!(
+            accepted::<RtcpFb>("* nack   pli  fast").param.as_deref(),
+            Some("pli fast")
+        );
+        assert_eq!(
+            accepted::<Fingerprint>(" SHA-256  aa:Bb "),
+            Fingerprint::sha256("AA:BB")
+        );
+        assert_eq!(accepted::<Ssrc>("7 cname:camera"), Ssrc::cname(7, "camera"));
+        assert_eq!(accepted::<SsrcGroup>("custom 7 8").ssrcs, [7, 8]);
+        let ext = accepted::<ExtMap>("65535/recvonly urn:test ignored");
+        assert_eq!((ext.id, ext.uri.as_str()), (65535, "urn:test"));
+        assert!(accepted::<Group>("BUNDLE").mids.is_empty());
+        assert_eq!(accepted::<Msid>("- t"), Msid::no_stream("t"));
+        let rid = accepted::<Rid>("h  SeNd max-br=unknown");
+        assert_eq!(rid.direction, RidDirection::Send);
+        assert_eq!(rid.max_br(), None);
+        let sim = accepted::<Simulcast>("SEND rid=f;~h recv q");
+        assert!(sim.send[1].alternatives[0].paused);
+        assert_eq!(sim.recv.len(), 1);
+    }
 
     #[test]
     fn test_parse_realistic_webrtc_offer_sdp() {

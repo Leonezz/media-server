@@ -272,7 +272,7 @@ mod tests {
         assert!(!format!("{error} {error:?}").contains("PRIVATE_"));
         // Byte-indexed calendar components require ASCII at every boundary.
         assert!(matches!(
-            "202年12T010203Z".parse::<AbsoluteTimeFormat>(),
+            "202\u{2603}12T010203Z".parse::<AbsoluteTimeFormat>(),
             Err(RtspMessageError::InvalidAbsoluteTime)
         ));
     }

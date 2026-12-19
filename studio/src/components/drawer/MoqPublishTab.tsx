@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { MediaFailure } from '@/core/media/media-error';
 import { Button } from '@/components/ui/primitives';
 import {
   probeSupportedMoqCodecs,
@@ -73,12 +74,17 @@ export function MoqPublishTab({
       await publishFromBrowser({
         app, stream, width, height, fps, sourceKind, localFile, label: 'MoQ 推流中',
       }, (mediaStream, onStateChange, signal, fail) => startMoqPublish({
-        signal, onError: (message) => { if (!signal.aborted) { setMoqError(message); fail(message); } },
+        signal, onError: (error) => {
+          if (signal.aborted) return;
+          const message = MediaFailure.text(error, 'publish');
+          setMoqError(message);
+          fail(message);
+        },
         httpBaseUrl, app, stream, mediaStream, width, height, fps,
         maxBitrateKbps: maxKbps, videoCodec, audioCodec, onStateChange,
       }));
     } catch (err) {
-      setMoqError(err instanceof Error ? err.message : String(err));
+      setMoqError(MediaFailure.text(err, 'publish'));
     } finally {
       setMoqBusy(false);
     }
