@@ -21,7 +21,7 @@ use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LocHeaderView, LocProperty},
     msf::{MsfCatalog, MsfCatalogDocument, MsfTrack, MsfTrackRole},
-    primitives::{FullTrackName, GroupId, ObjectId},
+    primitives::{FullTrackName, GroupId, Location, ObjectId},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
@@ -38,6 +38,8 @@ use crate::{
 pub const DEFAULT_MAX_PENDING_OBJECTS: usize = 64;
 pub const DEFAULT_MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PENDING_TRACK_EXPIRY: Duration = Duration::from_secs(5);
+pub const DEFAULT_MAX_EXPECTED_TRACKS: usize = 32;
+const MAX_RETIRED_TRACKS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct MoqIngestItem {
@@ -105,14 +107,16 @@ impl TrackProgress {
 #[derive(Debug)]
 pub struct MoqIngestEngine {
     catalog: Option<MsfCatalog>,
+    last_catalog_location: Option<Location>,
     tracks: HashMap<String, IngestTrackBinding>,
     pre_catalog_queue: VecDeque<PendingPreCatalogObject>,
     pending_bytes: usize,
     max_pending_objects: usize,
     max_pending_bytes: usize,
     pending_track_expiry: Duration,
+    max_expected_tracks: usize,
     expected_tracks: HashMap<String, Instant>,
-    retired_tracks: HashSet<String>,
+    retired_tracks: VecDeque<String>,
 }
 
 impl Default for MoqIngestEngine {
@@ -137,15 +141,58 @@ impl MoqIngestEngine {
     ) -> Self {
         Self {
             catalog: None,
+            last_catalog_location: None,
             tracks: HashMap::new(),
             pre_catalog_queue: VecDeque::new(),
             pending_bytes: 0,
             max_pending_objects,
             max_pending_bytes,
             pending_track_expiry,
+            max_expected_tracks: DEFAULT_MAX_EXPECTED_TRACKS,
             expected_tracks: HashMap::new(),
-            retired_tracks: HashSet::new(),
+            retired_tracks: VecDeque::new(),
         }
+    }
+
+    pub fn with_max_expected_tracks(mut self, max_expected_tracks: usize) -> Self {
+        self.max_expected_tracks = max_expected_tracks;
+        self
+    }
+
+    fn is_retired_track(&self, track_name: &str) -> bool {
+        self.retired_tracks.iter().any(|name| name == track_name)
+    }
+
+    fn remove_retired_track(&mut self, track_name: &str) {
+        self.retired_tracks.retain(|name| name != track_name);
+    }
+
+    fn retire_pre_catalog_track(&mut self, track_name: String) {
+        if self.catalog.is_some() || self.is_retired_track(&track_name) {
+            return;
+        }
+        if self.retired_tracks.len() >= MAX_RETIRED_TRACKS {
+            self.retired_tracks.pop_front();
+        }
+        self.retired_tracks.push_back(track_name);
+    }
+
+    fn drop_pending_objects_for_track(&mut self, track_name: &str) -> usize {
+        let mut dropped = 0usize;
+        self.pre_catalog_queue.retain(|item| {
+            if item.track_name == track_name {
+                self.pending_bytes = self.pending_bytes.saturating_sub(item.size);
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+        dropped
+    }
+
+    pub fn next_expiry_deadline(&self) -> Option<Instant> {
+        self.expected_tracks.values().copied().min()
     }
 
     /// Register a track that the peer has announced/published before the catalog
@@ -154,7 +201,15 @@ impl MoqIngestEngine {
         if track_name == FullTrackName::CATALOG_TRACK_NAME || self.tracks.contains_key(track_name) {
             return;
         }
-        self.retired_tracks.remove(track_name);
+        if !self.expected_tracks.contains_key(track_name) {
+            if self.expected_tracks.len() >= self.max_expected_tracks {
+                let _ = self.expire_pending(now);
+            }
+            if self.expected_tracks.len() >= self.max_expected_tracks {
+                return;
+            }
+        }
+        self.remove_retired_track(track_name);
         if let Some(deadline) = now.checked_add(self.pending_track_expiry) {
             self.expected_tracks
                 .entry(track_name.to_owned())
@@ -175,7 +230,9 @@ impl MoqIngestEngine {
         }
         for name in &expired {
             self.expected_tracks.remove(name);
-            self.retired_tracks.insert(name.clone());
+            if self.catalog.is_none() {
+                self.retire_pre_catalog_track(name.clone());
+            }
         }
         let expired_set: HashSet<&str> = expired.iter().map(String::as_str).collect();
         let mut dropped = 0usize;
@@ -194,17 +251,10 @@ impl MoqIngestEngine {
     /// Discard buffered objects for a cancelled/reset undeclared track.
     pub fn discard_pending_track(&mut self, track_name: &str) -> usize {
         self.expected_tracks.remove(track_name);
-        let mut dropped = 0usize;
-        self.pre_catalog_queue.retain(|item| {
-            if item.track_name == track_name {
-                self.pending_bytes = self.pending_bytes.saturating_sub(item.size);
-                dropped += 1;
-                false
-            } else {
-                true
-            }
-        });
-        dropped
+        if self.catalog.is_none() && !self.tracks.contains_key(track_name) {
+            self.retire_pre_catalog_track(track_name.to_owned());
+        }
+        self.drop_pending_objects_for_track(track_name)
     }
 
     /// Drain any remaining buffered objects for tracks never declared before EOS.
@@ -213,6 +263,7 @@ impl MoqIngestEngine {
         self.pre_catalog_queue.clear();
         self.pending_bytes = 0;
         self.expected_tracks.clear();
+        self.retired_tracks.clear();
         dropped
     }
 
@@ -277,8 +328,9 @@ impl MoqIngestEngine {
             self.max_pending_bytes,
             self.pending_track_expiry,
         );
+        candidate.max_expected_tracks = self.max_expected_tracks;
+        candidate.last_catalog_location = self.last_catalog_location;
         candidate.expected_tracks = self.expected_tracks.clone();
-        candidate.retired_tracks = self.retired_tracks.clone();
         let mut out = Vec::new();
         let mut meta = StreamMetadata::default();
         for (index, track) in snap.tracks.iter().enumerate() {
@@ -432,16 +484,13 @@ impl MoqIngestEngine {
         for old_name in self.tracks.keys() {
             if !candidate.tracks.contains_key(old_name) {
                 candidate.expected_tracks.remove(old_name);
-                candidate.retired_tracks.insert(old_name.clone());
             }
         }
         for name in &removed {
             candidate.expected_tracks.remove(name);
-            candidate.retired_tracks.insert(name.clone());
         }
         for active_name in candidate.tracks.keys() {
             candidate.expected_tracks.remove(active_name);
-            candidate.retired_tracks.remove(active_name);
         }
         let expired: Vec<String> = candidate
             .expected_tracks
@@ -451,7 +500,6 @@ impl MoqIngestEngine {
             .collect();
         for name in expired {
             candidate.expected_tracks.remove(&name);
-            candidate.retired_tracks.insert(name);
         }
         candidate.catalog = Some(snap);
         let mut dropped = FailureCount::default();
@@ -534,10 +582,22 @@ impl MoqIngestEngine {
         properties: &[LocProperty],
         payload: Bytes,
     ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
-        let _ = self.expire_pending(now);
         if track_name == FullTrackName::CATALOG_TRACK_NAME {
-            return self.on_catalog_object_at(now, &payload);
+            let location = Location {
+                group: group_id,
+                object: object_id,
+            };
+            if self
+                .last_catalog_location
+                .is_some_and(|prev| location <= prev)
+            {
+                return Ok(Vec::new());
+            }
+            let items = self.on_catalog_object_at(now, &payload)?;
+            self.last_catalog_location = Some(location);
+            return Ok(items);
         }
+        let _ = self.expire_pending(now);
         if payload.is_empty() {
             return Ok(Vec::new());
         }
@@ -546,7 +606,7 @@ impl MoqIngestEngine {
         let loc_view = LocHeaderView::from_properties(properties);
 
         let mut provisional = None;
-        let can_buffer = (self.catalog.is_none() && !self.retired_tracks.contains(track_name))
+        let can_buffer = (self.catalog.is_none() && !self.is_retired_track(track_name))
             || self.expected_tracks.contains_key(track_name);
         if !self.tracks.contains_key(track_name) && can_buffer {
             if let Some(codec) = &loc_view.codec_string
@@ -577,12 +637,17 @@ impl MoqIngestEngine {
                 {
                     return Err(MoqAdapterError::PreCatalogLimit);
                 }
-                if self.catalog.is_none()
-                    && let Some(deadline) = now.checked_add(self.pending_track_expiry)
-                {
-                    self.expected_tracks
-                        .entry(track_name.to_owned())
-                        .or_insert(deadline);
+                if self.catalog.is_none() {
+                    if !self.expected_tracks.contains_key(track_name)
+                        && self.expected_tracks.len() >= self.max_expected_tracks
+                    {
+                        return Err(MoqAdapterError::PreCatalogLimit);
+                    }
+                    if let Some(deadline) = now.checked_add(self.pending_track_expiry) {
+                        self.expected_tracks
+                            .entry(track_name.to_owned())
+                            .or_insert(deadline);
+                    }
                 }
                 self.pending_bytes += size;
                 self.pre_catalog_queue.push_back(PendingPreCatalogObject {
@@ -875,6 +940,9 @@ impl MoqIngestEngine {
             .collect();
         if let Some(new) = provisional {
             self.tracks.insert(track_name.to_owned(), new);
+            self.expected_tracks.remove(track_name);
+            self.remove_retired_track(track_name);
+            let _ = self.drop_pending_objects_for_track(track_name);
         }
         Ok(frames)
     }

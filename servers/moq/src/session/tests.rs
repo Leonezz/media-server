@@ -91,13 +91,17 @@ impl Session {
     }
 
     async fn request(&mut self, request: Message) -> (Message, Vec<Action>) {
+        self.request_at(Instant::now(), request).await
+    }
+
+    async fn request_at(&mut self, now: Instant, request: Message) -> (Message, Vec<Action>) {
         let request_id = request.request_id();
         let sid = StreamId::new(Side::Client, Dir::Bi, request_id.0 / 2 + 1);
         self.engine
             .handle_bi_stream_data(sid, &request.encode_to_bytes().unwrap(), false);
         for event in self.engine.poll().events {
             self.bindings
-                .handle_event(&mut self.engine, Instant::now(), event)
+                .handle_event(&mut self.engine, now, event)
                 .await;
         }
         let mut actions = self.engine.poll().actions;
@@ -503,6 +507,440 @@ async fn aliases_and_fetch_share_the_original_publication_after_one_alias_is_can
     assert!(desc.subscribers.contains_key(&first));
     session.bindings.close().await;
     assert!(session.center.describe(&key.stream_id).await.is_err());
+}
+
+fn publish_named(id: u64, stream: &str, name: &str, alias: u64) -> Message {
+    Message::Publish(PublishRequest {
+        request_id: RequestId(id),
+        track: track(stream, name),
+        track_alias: TrackAlias(alias),
+        group_order: GroupOrder::Ascending,
+        largest_location: None,
+        forward: true,
+        parameters: vec![],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_inbound_object(
+    session: &mut Session,
+    now: Instant,
+    request_id: RequestId,
+    stream: &str,
+    name: &str,
+    alias: TrackAlias,
+    group: u64,
+    object: u64,
+    properties: Vec<moq_formats::loc::LocProperty>,
+    payload: Bytes,
+) {
+    session
+        .bindings
+        .handle_event(
+            &mut session.engine,
+            now,
+            MoqtSessionEvent::InboundObject {
+                request_id,
+                track: track(stream, name),
+                track_alias: alias,
+                group_id: GroupId(group),
+                subgroup_id: moq_formats::primitives::SubgroupId(0),
+                object_id: ObjectId(object),
+                status: moq_formats::transport::data_streams::ObjectStatus::Normal,
+                properties,
+                payload,
+                from_datagram: false,
+            },
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn ingest_incremental_catalog_preserves_early_audio_and_ignores_stale_catalog() {
+    use codec_common::{
+        audio::{AudioConfig, OpusConfig},
+        video::{VideoConfig, Vp8VideoConfig},
+    };
+    use moq_adapter::codec_bridge::{build_audio_msf_track, build_video_msf_track};
+    use moq_formats::{
+        loc::LocProperty,
+        msf::{MsfCatalog, MsfCatalogDocument},
+    };
+    use stream_center::{events::SubscribeRequest as CenterSubscribe, stream_source::PlayProtocol};
+
+    let mut session = Session::new().await;
+    let t0 = Instant::now();
+    for (req_id, name, alias) in [(0, "catalog", 1), (2, "video", 2), (4, "audio", 3)] {
+        assert!(matches!(
+            session
+                .request_at(t0, publish_named(req_id, "inc", name, alias))
+                .await
+                .0,
+            Message::PublishOk(_)
+        ));
+    }
+
+    let id = StreamIdentifier::new("live".to_owned(), "inc".to_owned()).unwrap();
+    let mut sub = session
+        .center
+        .subscribe(CenterSubscribe::current(
+            PlayProtocol::MoQ,
+            id,
+            stream_types::PlaybackOptions::default(),
+        ))
+        .await
+        .unwrap();
+
+    let (video, _) = build_video_msf_track(
+        &VideoConfig::Vp8(Vp8VideoConfig::default()),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (audio, _) =
+        build_audio_msf_track(&AudioConfig::Opus(OpusConfig::default()), Some(64_000)).unwrap();
+    let encode = |tracks| {
+        Bytes::from(
+            MsfCatalogDocument::Snapshot(MsfCatalog {
+                tracks,
+                ..Default::default()
+            })
+            .to_json_vec()
+            .unwrap(),
+        )
+    };
+    let video_only = encode(vec![video.clone()]);
+    let video_and_audio = encode(vec![video, audio]);
+    let opus = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+
+    // Audio objects 0 and 1 arrive before Catalog #0 (video-only).
+    for (obj, ts_us) in [(0, 0), (1, 20_000)] {
+        push_inbound_object(
+            &mut session,
+            t0,
+            RequestId(4),
+            "inc",
+            "audio",
+            TrackAlias(3),
+            0,
+            obj,
+            vec![LocProperty::Timestamp(ts_us)],
+            opus.clone(),
+        )
+        .await;
+    }
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(0),
+        "inc",
+        "catalog",
+        TrackAlias(1),
+        0,
+        0,
+        vec![],
+        video_only.clone(),
+    )
+    .await;
+
+    // Audio objects 2 and 3 arrive between Catalog #0 and Catalog #1.
+    for (obj, ts_us) in [(2, 40_000), (3, 60_000)] {
+        push_inbound_object(
+            &mut session,
+            t0,
+            RequestId(4),
+            "inc",
+            "audio",
+            TrackAlias(3),
+            0,
+            obj,
+            vec![LocProperty::Timestamp(ts_us)],
+            opus.clone(),
+        )
+        .await;
+    }
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(0),
+        "inc",
+        "catalog",
+        TrackAlias(1),
+        1,
+        0,
+        vec![],
+        video_and_audio,
+    )
+    .await;
+
+    // Out-of-order stale Catalog #0 arrives after Catalog #1 and must be ignored.
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(0),
+        "inc",
+        "catalog",
+        TrackAlias(1),
+        0,
+        0,
+        vec![],
+        video_only,
+    )
+    .await;
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(4),
+        "inc",
+        "audio",
+        TrackAlias(3),
+        0,
+        4,
+        vec![LocProperty::Timestamp(80_000)],
+        opus,
+    )
+    .await;
+
+    session.bindings.close().await;
+    let mut got_acfg = false;
+    let mut audio_ts = Vec::new();
+    while let Some(frame) = sub.recv().await.unwrap() {
+        match frame {
+            MediaFrame::AudioConfig { .. } => got_acfg = true,
+            MediaFrame::Audio { frame_info, .. } => audio_ts.push(frame_info.timestamp_nano),
+            _ => {}
+        }
+    }
+    assert!(got_acfg);
+    assert_eq!(
+        audio_ts,
+        vec![0, 20_000_000, 40_000_000, 60_000_000, 80_000_000]
+    );
+}
+
+#[tokio::test]
+async fn ingest_idle_expiry_cancel_and_drop_warn_with_publication_id_and_code() {
+    use std::time::Duration;
+
+    use moq_adapter::ingest::DEFAULT_PENDING_TRACK_EXPIRY;
+    use moq_formats::loc::LocProperty;
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut session = Session::new().await;
+    let t0 = Instant::now();
+    let stream_name = "PRIVATE_EXPIRY_STREAM";
+    assert!(matches!(
+        session
+            .request_at(t0, publish_named(0, stream_name, "catalog", 1))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    assert!(matches!(
+        session
+            .request_at(t0, publish_named(2, stream_name, "audio", 2))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    let pub_id = session
+        .bindings
+        .ingest()
+        .unwrap()
+        .publication
+        .id()
+        .to_string();
+    assert_eq!(
+        session.bindings.next_ingest_expiry(),
+        Some(t0 + DEFAULT_PENDING_TRACK_EXPIRY)
+    );
+
+    let opus = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(2),
+        stream_name,
+        "audio",
+        TrackAlias(2),
+        0,
+        0,
+        vec![LocProperty::Timestamp(0)],
+        opus.clone(),
+    )
+    .await;
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 1);
+    assert_eq!(
+        session
+            .bindings
+            .expire_pending_ingest(t0 + Duration::from_secs(4)),
+        0
+    );
+    assert_eq!(
+        session
+            .bindings
+            .expire_pending_ingest(t0 + DEFAULT_PENDING_TRACK_EXPIRY),
+        1
+    );
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 0);
+    assert_eq!(session.bindings.next_ingest_expiry(), None);
+
+    // Cancel an undeclared track: pending object drops and next object does not re-buffer.
+    assert!(matches!(
+        session
+            .request_at(t0, publish_named(4, stream_name, "aux_a", 3))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(4),
+        stream_name,
+        "aux_a",
+        TrackAlias(3),
+        0,
+        0,
+        vec![LocProperty::Timestamp(0)],
+        opus.clone(),
+    )
+    .await;
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 1);
+    session
+        .bindings
+        .handle_event(
+            &mut session.engine,
+            t0,
+            MoqtSessionEvent::RequestCancelled {
+                request_id: RequestId(4),
+            },
+        )
+        .await;
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 0);
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(4),
+        stream_name,
+        "aux_a",
+        TrackAlias(3),
+        0,
+        1,
+        vec![LocProperty::Timestamp(20_000)],
+        opus.clone(),
+    )
+    .await;
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 0);
+
+    // Unfinished pending object warns on drop via IngestDepackager.
+    assert!(matches!(
+        session
+            .request_at(t0, publish_named(6, stream_name, "aux_b", 4))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    push_inbound_object(
+        &mut session,
+        t0,
+        RequestId(6),
+        stream_name,
+        "aux_b",
+        TrackAlias(4),
+        0,
+        0,
+        vec![LocProperty::Timestamp(0)],
+        opus,
+    )
+    .await;
+    assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 1);
+    session.bindings.close().await;
+
+    let output = logs.contents();
+    for expected in [
+        "moq.ingest.expire_pending",
+        "moq.pending_track_expired",
+        "moq.ingest.discard_pending",
+        "moq.pending_track_cancelled",
+        "moq.ingest.finish",
+        "moq.pending_objects_unfinished",
+        &format!("publication_id={pub_id}"),
+    ] {
+        assert!(
+            output.contains(expected),
+            "missing {expected} in:\n{output}"
+        );
+    }
+    assert!(
+        !output.contains(stream_name),
+        "leaked stream name in:\n{output}"
+    );
+}
+
+#[tokio::test]
+async fn ingest_rejects_excess_published_tracks() {
+    use moq_adapter::ingest::DEFAULT_MAX_EXPECTED_TRACKS;
+
+    let mut session = Session::new().await;
+    let t0 = Instant::now();
+    for i in 0..DEFAULT_MAX_EXPECTED_TRACKS {
+        let req_id = (i as u64) * 2;
+        let name = format!("track_{i}");
+        let alias = i as u64 + 1;
+        assert!(matches!(
+            session
+                .request_at(t0, publish_named(req_id, "cap", &name, alias))
+                .await
+                .0,
+            Message::PublishOk(_)
+        ));
+    }
+
+    let overflow_id = DEFAULT_MAX_EXPECTED_TRACKS as u64 * 2;
+    let (reply, _) = session
+        .request_at(
+            t0,
+            publish_named(overflow_id, "cap", "overflow", overflow_id + 1),
+        )
+        .await;
+    let Message::RequestError(err) = reply else {
+        panic!("expected RequestError, got {reply:?}");
+    };
+    assert_eq!(err.error_code, RequestErrorCode::NotSupported);
+
+    // Cancelling one published track frees capacity for another.
+    session
+        .bindings
+        .handle_event(
+            &mut session.engine,
+            t0,
+            MoqtSessionEvent::RequestCancelled {
+                request_id: RequestId(0),
+            },
+        )
+        .await;
+    assert!(matches!(
+        session
+            .request_at(
+                t0,
+                publish_named(overflow_id + 2, "cap", "replacement", overflow_id + 3)
+            )
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    session.bindings.close().await;
 }
 
 mod admission;

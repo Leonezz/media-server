@@ -159,7 +159,7 @@ impl MoqSessionTask {
                 }
                 result = self.admissions.next() => {
                     if let Some(moqt)=self.driver.moqt_mut(){
-                        self.admissions.complete(&mut self.bindings,moqt,result);
+                        self.admissions.complete(&mut self.bindings, moqt, Instant::now(), result);
                     }
                 }
                 maybe_in = self.rx.recv() => {
@@ -213,7 +213,9 @@ impl MoqSessionTask {
                     }
                 }
                 () = sleep_fut => {
-                    self.driver.handle_timeout(Instant::now());
+                    let now = Instant::now();
+                    self.driver.handle_timeout(now);
+                    self.bindings.expire_pending_ingest(now);
                 }
                 _ = stats_tick.tick() => {
                     self.sample_telemetry(Instant::now(), false);
@@ -227,6 +229,7 @@ impl MoqSessionTask {
             next_deadline = dl
                 .into_iter()
                 .chain(self.drain_until.map(time::Instant::into_std))
+                .chain(self.bindings.next_ingest_expiry())
                 .min();
         };
 
