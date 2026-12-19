@@ -803,6 +803,119 @@ fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
 }
 
 #[test]
+fn sendonly_offers_reject_incompatible_answer_directions_without_committing() {
+    use crate::errors::WebRtcProtoError;
+    use sdp_formats::attributes::media_direction::MediaDirection;
+    use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
+    let (mut client, mut server) = pending_offers();
+    let good = recvonly_answer(9, 9, "");
+    let missing = good.replace("a=recvonly\r\n", "");
+    let setup = (client.dtls_setup, server.dtls_setup);
+    for (answer, index, label) in [
+        (good.replace("a=recvonly", "a=sendonly"), 1, "sendonly"),
+        (good.replacen("a=recvonly", "a=sendrecv", 1), 0, "sendrecv"),
+        (missing, 1, "sendrecv"),
+        // Only audio inherits the incompatible session-level direction.
+        (
+            good.replacen("a=recvonly\r\n", "", 1)
+                .replace("a=setup:active", "a=setup:active\r\na=sendonly"),
+            0,
+            "sendonly",
+        ),
+    ] {
+        for error in [
+            apply_client_offer_answer(&mut client, &answer).unwrap_err(),
+            apply_whep_answer(&mut server, &answer).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                WebRtcProtoError::AnswerDirection {
+                    media_index,
+                    expected: MediaDirection::RecvOnly,
+                    actual,
+                    origin,
+                } if media_index == index && actual.to_str() == label
+                    && origin.file().ends_with("answer.rs")
+            ));
+            let report =
+                DiagnosticReport::capture(&error).with_fallback(error.diagnostic().unwrap());
+            assert_eq!(report.code(), "webrtc.answer_direction");
+            let text = format!("{error:?} {error} {report}");
+            assert!(text.contains(&format!("media_index={index}")));
+            assert!(text.contains("expected=recvonly"));
+            assert!(text.contains(&format!("actual={label}")));
+            assert!(!text.contains("answerPassword"));
+        }
+        assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        assert!(client.remote_pwd.is_empty() && server.remote_pwd.is_empty());
+        assert!(client.remote_fingerprint.is_none() && server.remote_fingerprint.is_none());
+        assert_eq!((client.dtls_setup, server.dtls_setup), setup);
+        assert!(client.video.as_ref().unwrap().rtx.is_some());
+        assert!(server.video.as_ref().unwrap().rtx.is_some());
+    }
+    // Media attributes override the incompatible session default on retry.
+    let retry = good.replace("a=setup:active", "a=setup:active\r\na=sendonly");
+    apply_client_offer_answer(&mut client, &retry).unwrap();
+    apply_whep_answer(&mut server, &retry).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert_eq!(server.remote_ufrag, "answerU");
+    assert!(client.audio.is_some() && server.audio.is_some());
+}
+
+#[test]
+fn recvonly_whep_offer_requires_a_sender_and_accepts_inherited_sendonly_on_retry() {
+    use crate::errors::WebRtcProtoError;
+    use sdp_formats::attributes::media_direction::MediaDirection;
+
+    let mut client = build_whep_client_offer(WhepClientOfferParams {
+        local_ufrag: "playU",
+        local_pwd: "playPassword123456789012",
+        cert_fingerprint: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+        local_candidates: &[],
+        want_video: true,
+        want_audio: true,
+        preferred_video_codec: None,
+        enable_trickle: false,
+    })
+    .unwrap();
+    let answer = recvonly_answer(9, 9, "");
+    assert!(matches!(
+        apply_client_offer_answer(&mut client, &answer),
+        Err(WebRtcProtoError::AnswerDirection {
+            media_index: 1,
+            expected: MediaDirection::SendOnly,
+            actual: MediaDirection::RecvOnly,
+            ..
+        })
+    ));
+    assert!(client.remote_ufrag.is_empty());
+    let retry = answer
+        .replace("a=recvonly\r\n", "")
+        .replace("a=setup:active", "a=setup:active\r\na=sendonly");
+    apply_client_offer_answer(&mut client, &retry).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert!(client.audio.is_some() && client.video.is_some());
+}
+
+#[test]
+fn unselected_answer_sections_do_not_constrain_the_accepted_direction() {
+    let wrong_audio = recvonly_answer(9, 9, "").replacen("a=recvonly", "a=sendonly", 1);
+    for answer in [
+        wrong_audio.replace("m=audio 9", "m=audio 0"),
+        wrong_audio.replace("a=mid:1", "a=mid:unknown"),
+        wrong_audio.replace("a=sendonly", "a=inactive"),
+        wrong_audio.replace("opus/48000/2", "PCMU/8000"),
+    ] {
+        let (mut client, mut server) = pending_offers();
+        apply_client_offer_answer(&mut client, &answer).unwrap();
+        apply_whep_answer(&mut server, &answer).unwrap();
+        assert!(client.video.is_some() && server.video.is_some());
+        assert!(client.audio.is_none() && server.audio.is_none());
+    }
+}
+
+#[test]
 fn conflicting_payloads_do_not_silently_drop_a_track_or_commit_an_answer() {
     use crate::errors::WebRtcProtoError;
     use sdp_formats::errors::SDPError;
@@ -825,6 +938,14 @@ fn conflicting_payloads_do_not_silently_drop_a_track_or_commit_an_answer() {
         ),
         (
             good.replace("a=rtpmap:111", "a=rtpmap:111 opus/8000/2\r\na=rtpmap:111"),
+            "rtpmap",
+            111,
+            0,
+        ),
+        // A wrong video direction must not mask a conflicting audio declaration.
+        (
+            good.replace("a=recvonly", "a=sendonly")
+                .replace("a=rtpmap:111", "a=rtpmap:111 opus/8000/2\r\na=rtpmap:111"),
             "rtpmap",
             111,
             0,

@@ -574,6 +574,62 @@ async fn conflicting_payloads_reject_whep_post_and_leave_patch_retryable() {
 }
 
 #[tokio::test]
+async fn incompatible_whep_answer_direction_rejects_patch_and_keeps_the_same_offer() {
+    use sdp_formats::attributes::media_direction::MediaDirection;
+    use webrtc_proto::errors::WebRtcProtoError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let _publisher = publish_declared(&tx, None, Some(AudioCodecCommon::OPUS), true).await;
+        let (bus, _server) = start_server(tx.clone()).await;
+        let offer = open_play(&bus, request(None)).await.unwrap();
+        let before = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(before.len(), 1);
+        let mut bad = answer_request(&offer, false);
+        let WebRtcPatchPayload::AnswerSdp(answer) = &mut bad.payload else {
+            unreachable!()
+        };
+        *answer = answer.replace("a=recvonly", "a=sendonly");
+        let Err(error) = bus.patch(bad).await else {
+            panic!("sendonly answer accepted for a sendonly offer");
+        };
+        assert!(matches!(error, WebRtcSignalingError::InvalidDescription(_)));
+        assert!(matches!(
+            find_source::<WebRtcProtoError>(&error),
+            Some(WebRtcProtoError::AnswerDirection {
+                media_index: 0,
+                expected: MediaDirection::RecvOnly,
+                actual: MediaDirection::SendOnly,
+                ..
+            })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "webrtc.answer_direction");
+        assert_eq!(report.frames()[0].operation(), "whep.answer");
+        let origin = report.reason().unwrap().origin().unwrap();
+        assert!(origin.file().ends_with("answer.rs"));
+        let text = format!("{report} {error} {error:?}");
+        assert!(text.contains("media_index=0"));
+        assert!(text.contains("expected=recvonly"));
+        assert!(text.contains("actual=sendonly"));
+        assert!(!text.contains("playerPassword"));
+        assert!(!text.contains("playerUfrag"));
+        assert!(matches!(
+            bus.patch(answer_request(&offer, false)).await,
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+        let after = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(after.len(), 1);
+        assert_eq!(before.keys().next(), after.keys().next());
+        assert!(bus.delete(delete(&offer.session_id)).await.unwrap().deleted);
+        wait_for_subscribers(&tx, 0).await;
+    })
+    .await
+    .expect("corrected WHEP answer was not accepted");
+}
+
+#[tokio::test]
 async fn whep_answer_validates_only_accepted_tracks_before_committing_remote_state() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();

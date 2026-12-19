@@ -1,7 +1,8 @@
 use std::io;
 
+use sdp_formats::attributes::media_direction::MediaDirection;
 use thiserror::Error;
-use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, SourceLocation, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -15,6 +16,14 @@ pub enum WebRtcProtoError {
     #[context]
     #[error("conflicting SDP payload declarations")]
     Payloads,
+
+    #[error("SDP answer media {media_index} expected {expected}, got {actual}")]
+    AnswerDirection {
+        media_index: usize,
+        expected: MediaDirection,
+        actual: MediaDirection,
+        origin: SourceLocation,
+    },
 
     #[error("stun error: {0}")]
     Stun(#[from] stun_formats::errors::StunMessageError),
@@ -53,6 +62,18 @@ impl Diagnostic for WebRtcProtoError {
             Self::Stun(error) => error.diagnostic_or("webrtc.stun"),
             Self::Sdp(error) => error.diagnostic_or("webrtc.sdp"),
             Self::Payloads(error) => error.diagnostic_or("webrtc.payloads"),
+            Self::AnswerDirection {
+                media_index,
+                expected,
+                actual,
+                origin,
+            } => reason!(
+                "webrtc.answer_direction",
+                media_index = *media_index,
+                expected = expected.to_str(),
+                actual = actual.to_str()
+            )
+            .with_origin(*origin),
             Self::RtpFormat(error) => error.diagnostic_or("webrtc.rtp_format"),
             Self::Cert(_) => reason!("webrtc.certificate"),
             Self::Dtls(_) => reason!("webrtc.dtls"),

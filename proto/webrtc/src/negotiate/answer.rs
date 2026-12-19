@@ -2,15 +2,16 @@
 
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use sdp_formats::{
-    attributes::extension::SdpAttributeExtension,
+    attributes::{extension::SdpAttributeExtension, media_direction::MediaDirection},
     session::{RtpPayload, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use webrtc_formats::sdp_extension::rfc8843::Mid;
+use yams_diagnostics::SourceLocation;
 
 use super::{
     ClientNegotiatedSession, NegotiatedExtMap, NegotiatedSession, NegotiatedTrack, SessionRole,
     codec::{match_first_video_in_media, match_opus, match_rtx_for_pt, rtp_payloads},
-    media::is_inactive,
+    media::direction,
     remote::{RemoteKind, RemoteTransport},
     tracks::{
         collect_tracks_msid_semantic, extract_media_msids, extract_media_ssrcs,
@@ -30,6 +31,24 @@ struct AcceptedMedia<'a, C> {
     offered: &'a NegotiatedTrack<C>,
     media: &'a SDPMediaDescription,
     payloads: Vec<RtpPayload<'a>>,
+    index: usize,
+    direction: MediaDirection,
+}
+
+impl<C> AcceptedMedia<'_, C> {
+    // All local offers are unidirectional. RFC 3264 §6.1 requires the
+    // opposite direction for each accepted, active answer section.
+    fn validate_direction(&self, expected: MediaDirection) -> WebRtcProtoResult<()> {
+        if self.direction == expected {
+            return Ok(());
+        }
+        Err(WebRtcProtoError::AnswerDirection {
+            media_index: self.index,
+            expected,
+            actual: self.direction,
+            origin: SourceLocation::caller(),
+        })
+    }
 }
 
 fn accepted_media<'a, C>(
@@ -40,28 +59,29 @@ fn accepted_media<'a, C>(
     let Some(offered) = offered else {
         return Ok(None);
     };
-    let Some((index, media)) = answer
-        .media_description
-        .iter()
-        .enumerate()
-        .find(|(_, media)| {
-            media.media_line.media_type == kind
-                && media.media_line.port.port != 0
-                && !is_inactive(answer, media)
-                && media
-                    .attributes
-                    .iter()
-                    .find_map(|a| Mid::try_from_attr(a).ok())
-                    .is_none_or(|answer_mid| answer_mid.0 == offered.mid)
-        })
-    else {
-        return Ok(None);
-    };
-    Ok(Some(AcceptedMedia {
-        offered,
-        media,
-        payloads: rtp_payloads(media, index)?,
-    }))
+    for (index, media) in answer.media_description.iter().enumerate() {
+        if media.media_line.media_type != kind || media.media_line.port.port == 0 {
+            continue;
+        }
+        let direction = direction(answer, media);
+        if matches!(direction, MediaDirection::Inactive)
+            || media
+                .attributes
+                .iter()
+                .find_map(|a| Mid::try_from_attr(a).ok())
+                .is_some_and(|mid| mid.0 != offered.mid)
+        {
+            continue;
+        }
+        return Ok(Some(AcceptedMedia {
+            offered,
+            media,
+            payloads: rtp_payloads(media, index)?,
+            index,
+            direction,
+        }));
+    }
+    Ok(None)
 }
 
 impl Answer {
@@ -74,18 +94,27 @@ impl Answer {
     ) -> WebRtcProtoResult<Self> {
         let remote = RemoteTransport::read(sdp, peer)?;
         let mut extensions = NegotiatedExtMap::default();
-        let video = accepted_media(sdp, SDPMediaType::Video, offered_video)?.and_then(|accepted| {
+        // Structural payload conflicts take precedence over direction checks.
+        let video = accepted_media(sdp, SDPMediaType::Video, offered_video)?;
+        let audio = accepted_media(sdp, SDPMediaType::Audio, offered_audio)?;
+        let expected = if receiving {
+            MediaDirection::SendOnly
+        } else {
+            MediaDirection::RecvOnly
+        };
+        let video = if let Some(video) = video
+            && let Some((pt, codec, fmtp)) = match_first_video_in_media(&video.payloads)
+            // Only a WHEP client offers a list. Senders already have a packetizer
+            // configured for the exact codec and payload they offered.
+            && (receiving || (pt == video.offered.payload_type && codec == video.offered.codec))
+        {
+            video.validate_direction(expected)?;
             let AcceptedMedia {
                 offered,
                 media,
                 payloads,
-            } = accepted;
-            let (pt, codec, fmtp) = match_first_video_in_media(&payloads)?;
-            // Only a WHEP client offers a list of codecs. Senders already have
-            // a packetizer configured for the exact codec and payload they offered.
-            if !receiving && (pt != offered.payload_type || codec != offered.codec) {
-                return None;
-            }
+                ..
+            } = video;
             let mut track = offered.clone();
             let (ssrc, rtx_ssrc) = extract_media_ssrcs(media);
             track.remote_ssrc = ssrc;
@@ -105,17 +134,16 @@ impl Answer {
             });
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
             Some(track)
-        });
-        let audio = accepted_media(sdp, SDPMediaType::Audio, offered_audio)?.and_then(|accepted| {
-            let AcceptedMedia {
-                offered,
-                media,
-                payloads,
-            } = accepted;
-            let (pt, fmtp) = match_opus(&payloads)?;
-            if offered.codec != RtpAudioCodec::Opus || offered.payload_type != pt {
-                return None;
-            }
+        } else {
+            None
+        };
+        let audio = if let Some(audio) = audio
+            && let Some((pt, fmtp)) = match_opus(&audio.payloads)
+            && audio.offered.codec == RtpAudioCodec::Opus
+            && audio.offered.payload_type == pt
+        {
+            audio.validate_direction(expected)?;
+            let AcceptedMedia { offered, media, .. } = audio;
             let mut track = offered.clone();
             let (ssrc, _) = extract_media_ssrcs(media);
             track.remote_ssrc = ssrc;
@@ -125,7 +153,9 @@ impl Answer {
             track.fmtp = fmtp;
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
             Some(track)
-        });
+        } else {
+            None
+        };
 
         super::validate_bundle(video.as_ref(), audio.as_ref())?;
         if video.is_none() && audio.is_none() {
