@@ -1,9 +1,10 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 use crate::obu::Av1ObuType;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum Av1CodecError {
     #[error("wire codec error: {0}")]
@@ -41,8 +42,11 @@ pub enum Av1CodecError {
         context: &'static str,
         reason: String,
     },
-    #[error(transparent)]
-    InvalidConfigObus(WireCodecError),
+    #[context]
+    #[error("invalid OBU in AV1 stream")]
+    StreamObu,
+    #[error("AV1 stream exceeds the limit of {max} OBUs")]
+    ObuLimit { max: u32 },
     #[error("invalid av1C marker bit (expected 1, got {0})")]
     InvalidAv1cMarker(u8),
     #[error("unsupported av1C version {0} (expected 1)")]
@@ -86,7 +90,8 @@ impl Diagnostic for Av1CodecError {
                 };
                 reason!("av1.sequence_header", field)
             }
-            Self::InvalidConfigObus(ref e) => return e.diagnostic(),
+            Self::StreamObu(ref e) => return e.diagnostic(),
+            Self::ObuLimit { max } => reason!("av1.obu_limit", max),
             Self::InvalidAv1cMarker(marker) => reason!("av1.config_marker", marker),
             Self::UnsupportedAv1cVersion(version) => reason!("av1.config_version", version),
         })

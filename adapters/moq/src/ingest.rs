@@ -464,7 +464,7 @@ impl MoqIngestEngine {
                             .sequence_header_obu
                             .as_ref()
                             .map(|o| encode_av1_obus(std::slice::from_ref(o)));
-                        let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus);
+                        let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus)?;
                         let sig = av1_cfg.av1c.config_obus.to_vec();
                         if state.last_inband_hevc_sig.as_ref() != Some(&sig)
                             && state.last_video_init_bytes.is_none()

@@ -656,6 +656,13 @@ mod tests {
                 },
                 "vp9.frame_marker",
             ),
+            (
+                VideoCodecCommon::AV1,
+                VideoFrameUnit::Av1 {
+                    frame: Bytes::from_static(&[0x0a, 1, 0xe0]),
+                },
+                "av1.profile",
+            ),
         ] {
             let error = egress
                 .push_frame(&MediaFrame::Video {
@@ -929,7 +936,7 @@ mod tests {
             color_config: Av1ColorConfig::default(),
             film_grain_params_present: false,
         };
-        let vcfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
+        let vcfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None).unwrap());
         let kf_sample = encode_av1_obus(&[
             seq.to_obu().unwrap(),
             Av1Obu::new(

@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 use wire_codec::{NaluPackaging, WireDecode};
 
-use yams_diagnostics::{Diagnostic, ResultExt, find_source, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{FlvDemuxState, VideoTracks, timestamp_ns};
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
@@ -114,10 +114,7 @@ impl FlvDemuxState {
                             dts_ms,
                             codec = codec_id.get_codec_name()
                         )
-                        .with_reason(
-                            find_source::<wire_codec::WireCodecError>(err)
-                                .and_then(Diagnostic::diagnostic),
-                        )
+                        .with_reason(err.diagnostic())
                     },
                 )?;
                 config.validate_parameter_sets().ctx(
@@ -204,7 +201,7 @@ fn decode_config(codec_id: VideoCodecCommon, body: Bytes) -> FlvAdapterResult<Vi
         }
         VideoCodecCommon::AV1 => {
             let config = Av1CodecConfigurationRecord::decode_exact(body)?;
-            VideoConfig::from(config)
+            VideoConfig::try_from(config)?
         }
         VideoCodecCommon::VP8 => {
             let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;

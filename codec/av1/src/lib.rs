@@ -14,7 +14,7 @@ mod tests {
 
     use tokio_util::bytes::Bytes;
     use wire_codec::{
-        BitHit, BitPos, ByteReader, WireCodecError, WireDecode, WireEncode, WireInspect,
+        BitHit, BitPos, ByteReader, WireDecode, WireEncode, WireInspect,
         cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
     };
 
@@ -190,11 +190,31 @@ mod tests {
             Av1CodecConfigurationRecord::decode_exact(raw.clone()).unwrap(),
             truncated
         );
-        let child = Av1ObuStream::inspect_bytes(truncated.config_obus);
+        let child = Av1ObuStream::inspect_bytes(truncated.config_obus.clone());
         let bad = Av1CodecConfigurationRecord::inspect_bytes(raw);
+        for err in [
+            bad.parsed.unwrap_err(),
+            child.parsed.unwrap_err(),
+            truncated.parse_sequence_header().unwrap_err(),
+            truncated.rfc6381_codec_suffix().unwrap_err(),
+            inspect_av1_sample(truncated.config_obus.clone()).unwrap_err(),
+        ] {
+            assert!(matches!(err, Av1CodecError::StreamObu(_)));
+            assert!(matches!(
+                yams_diagnostics::typed_causes::<Av1CodecError>(&err).last(),
+                Some(Av1CodecError::TruncatedObu {
+                    declared_len: 3,
+                    remaining: 1
+                })
+            ));
+            let report = yams_diagnostics::DiagnosticReport::capture(&err);
+            assert_eq!(report.code(), "av1.truncated_obu");
+            assert_eq!(report.frames()[0].operation(), "av1.decode_obu");
+            assert!(report.to_string().contains("index=1 offset=2"));
+        }
         assert_eq!(
-            bad.parsed.unwrap_err().to_string(),
-            child.parsed.unwrap_err().to_string()
+            bad.tree.find_by_path("rfc6381_codec").unwrap().value,
+            wire_codec::SyntaxValue::Incomplete
         );
         let tail = bad
             .tree
@@ -208,6 +228,40 @@ mod tests {
     }
 
     #[test]
+    fn missing_and_broken_sequence_headers_are_distinct() {
+        use yams_diagnostics::{Diagnostic, typed_causes};
+        for config_obus in [Bytes::new(), Bytes::from_static(&[0x7a, 1, 0])] {
+            let record = Av1CodecConfigurationRecord {
+                config_obus,
+                ..Default::default()
+            };
+            assert_eq!(record.parse_sequence_header().unwrap(), None);
+            assert!(record.rfc6381_codec_suffix().is_ok());
+        }
+        for bytes in [
+            Bytes::from_static(&[0x0a, 1, 0xe0]),
+            Bytes::from_static(&[0x0a, 0]),
+        ] {
+            let parsed = inspect_av1_sample(bytes.clone()).unwrap_err();
+            let report = Av1ObuStream::inspect_bytes(bytes.clone());
+            let traced = report.parsed.unwrap_err();
+            assert_eq!(
+                parsed.diagnostic().unwrap().code(),
+                traced.diagnostic().unwrap().code()
+            );
+            for error in [parsed, traced] {
+                let cause = typed_causes::<Av1CodecError>(&error).last().unwrap();
+                if bytes.len() == 3 {
+                    assert!(matches!(cause, Av1CodecError::InvalidProfile(7)));
+                } else {
+                    assert!(matches!(cause, Av1CodecError::Wire(_)));
+                }
+            }
+            assert!(!report.tree.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
     fn obu_inspection_stops_at_the_unit_limit() {
         for count in [16_384, 16_385] {
             let mut cursor = ByteReader::from_bytes([0x12, 0].repeat(count).into());
@@ -217,9 +271,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(WireCodecError::InvalidData(
-                        "AV1 OBU inspection limit exceeded"
-                    ))
+                    Err(Av1CodecError::ObuLimit { max: 16_384 })
                 ));
             }
             assert!(cursor.is_empty());
@@ -348,9 +400,18 @@ mod tests {
         );
         let decoded_av1c = Av1CodecConfigurationRecord::decode_exact(av1c_bytes).unwrap();
         assert_eq!(decoded_av1c, av1c);
-        assert_eq!(decoded_av1c.parse_sequence_header().as_ref(), Some(&seq));
+        assert_eq!(
+            decoded_av1c.parse_sequence_header().unwrap().as_ref(),
+            Some(&seq)
+        );
 
-        let suffix = decoded_av1c.rfc6381_codec_suffix();
+        let mut damaged = decoded_av1c.clone();
+        damaged.config_obus = [damaged.config_obus.as_ref(), &[0x7a, 1]].concat().into();
+        assert!(matches!(
+            damaged.parse_sequence_header(),
+            Err(Av1CodecError::StreamObu(_))
+        ));
+        let suffix = decoded_av1c.rfc6381_codec_suffix().unwrap();
         assert_eq!(suffix, "0.13H.10.0.112.09.16.09.0");
         let parsed_params: Av01CodecStringParams = format!("av01.{suffix}").parse().unwrap();
         assert_eq!(parsed_params.to_string(), suffix);

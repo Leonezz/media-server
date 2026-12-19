@@ -155,7 +155,7 @@ pub fn build_video_msf_track(
             Ok((track, Some(raw_hvcc)))
         }
         VideoConfig::Av1(av1) => {
-            let codec_params = Av01CodecStringParams::from(&av1.av1c);
+            let codec_params = Av01CodecStringParams::try_from(&av1.av1c)?;
             let raw_av1c = av1.av1c.encode_to_bytes()?;
             let dims = cfg.dimensions();
             let track = MsfTrack {
@@ -321,9 +321,9 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
             let mut av1_cfg = match track.decoded_init_data()? {
                 Some(raw) => {
                     let av1c = Av1CodecConfigurationRecord::decode_exact(&raw[..])?;
-                    Av1VideoConfig::from_av1c(av1c)
+                    Av1VideoConfig::from_av1c(av1c)?
                 }
-                None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params)),
+                None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params))?,
             };
             if av1_cfg.width.is_none() {
                 av1_cfg.width = track.width;
@@ -375,7 +375,7 @@ pub fn decode_inline_loc_video_config(
         }
         WebCodecsCodec::Av01(_) => {
             let av1c = Av1CodecConfigurationRecord::decode_exact(raw)?;
-            Ok(VideoConfig::from(av1c))
+            Ok(VideoConfig::try_from(av1c)?)
         }
         WebCodecsCodec::Vp8 => {
             let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(raw)?;

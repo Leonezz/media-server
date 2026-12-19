@@ -20,6 +20,15 @@ impl VideoConfig {
         match self {
             VideoConfig::H264(c) => c.validate_parameter_sets(),
             VideoConfig::Hevc(c) => c.validate_parameter_sets(),
+            VideoConfig::Av1(c) => {
+                let embedded = super::Av1VideoConfig::parse_header(&c.av1c)?;
+                if let (Some(raw), Some(parsed)) = (&embedded, &c.sequence_header)
+                    && raw != parsed
+                {
+                    return Err(InvalidParameterSets("conflicting AV1 sequence header"));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

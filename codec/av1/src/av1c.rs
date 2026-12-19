@@ -13,7 +13,7 @@ use wire_codec::{
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
-    obu::{Av1Obu, Av1ObuStream, Av1ObuType, encode_av1_obus, split_av1_obus},
+    obu::{Av1Obu, Av1ObuStream, encode_av1_obus},
     seq::{
         Av1BitDepth, Av1ChromaSamplePosition, Av1InitialDisplayDelay, Av1Level, Av1Profile,
         Av1SequenceHeader, Av1Tier,
@@ -88,14 +88,12 @@ impl Av1CodecConfigurationRecord {
     }
 
     /// Extract and parse the embedded `OBU_SEQUENCE_HEADER` from `config_obus` when present.
-    pub fn parse_sequence_header(&self) -> Option<Av1SequenceHeader> {
-        if self.config_obus.is_empty() {
-            return None;
-        }
-        let obus = split_av1_obus(self.config_obus.clone()).ok()?;
-        obus.iter()
-            .find(|o| o.header.obu_type == Av1ObuType::SequenceHeader)
-            .and_then(|o| Av1SequenceHeader::from_obu(o).ok())
+    /// The raw record can preserve damaged payloads for inspection. A consumer
+    /// installing a decoder configuration must check the complete OBU stream.
+    pub fn parse_sequence_header(&self) -> Av1CodecResult<Option<Av1SequenceHeader>> {
+        Ok(Av1ObuStream::decode_exact(self.config_obus.clone())?
+            .info
+            .sequence_header)
     }
 
     /// Build a record with an embedded `OBU_SEQUENCE_HEADER` synthesized from `seq` if `config_obus` is empty.
@@ -110,8 +108,8 @@ impl Av1CodecConfigurationRecord {
     }
 
     /// Format the AV1-ISOBMFF §2.4 RFC 6381 suffix (`<profile>.<level><tier>.<bitDepth>...`, without leading `"av01."`).
-    pub fn rfc6381_codec_suffix(&self) -> String {
-        Av01CodecStringParams::from(self).to_string()
+    pub fn rfc6381_codec_suffix(&self) -> Av1CodecResult<String> {
+        Ok(Av01CodecStringParams::try_from(self)?.to_string())
     }
 }
 
@@ -161,7 +159,7 @@ impl WireInspect for Av1CodecConfigurationRecord {
             {
                 let obus = Av1ObuStream::inspect_bytes(record.config_obus.clone());
                 tree.mount_subtree(field.id, field.span.start.byte, obus.tree);
-                obus.parsed.map_err(Av1CodecError::InvalidConfigObus)?;
+                obus.parsed?;
             }
             Ok(record)
         });
@@ -277,10 +275,12 @@ impl WireInspect for Av1CodecConfigurationRecord {
             config_obus,
         };
         c.computed(f.rfc6381_codec, || {
-            (
-                SyntaxValue::Text(Cow::Owned(format!("av01.{}", rec.rfc6381_codec_suffix()))),
-                None,
-            )
+            // The nested OBU report carries the precise failure and raw range.
+            let value = match rec.rfc6381_codec_suffix() {
+                Ok(suffix) => SyntaxValue::Text(Cow::Owned(format!("av01.{suffix}"))),
+                Err(_) => SyntaxValue::Incomplete,
+            };
+            (value, None)
         });
         Ok(rec)
     }
@@ -349,9 +349,11 @@ pub struct Av01CodecStringParams {
     pub full_range: bool,
 }
 
-impl From<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
-    fn from(rec: &Av1CodecConfigurationRecord) -> Self {
-        let (cp, tc, mc, fr) = rec.parse_sequence_header().map_or(
+impl TryFrom<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
+    type Error = Av1CodecError;
+
+    fn try_from(rec: &Av1CodecConfigurationRecord) -> Av1CodecResult<Self> {
+        let (cp, tc, mc, fr) = rec.parse_sequence_header()?.map_or(
             (
                 CicpColorPrimaries::Unspecified,
                 CicpTransferCharacteristics::Unspecified,
@@ -367,7 +369,7 @@ impl From<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
                 )
             },
         );
-        Self {
+        Ok(Self {
             profile: rec.seq_profile,
             level: rec.seq_level_idx_0,
             tier: rec.seq_tier_0,
@@ -380,14 +382,7 @@ impl From<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
             transfer_characteristics: tc,
             matrix_coefficients: mc,
             full_range: fr,
-        }
-    }
-}
-
-impl From<Av1CodecConfigurationRecord> for Av01CodecStringParams {
-    #[inline]
-    fn from(rec: Av1CodecConfigurationRecord) -> Self {
-        Self::from(&rec)
+        })
     }
 }
 

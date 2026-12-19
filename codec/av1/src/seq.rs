@@ -9,13 +9,13 @@ use std::{
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     BitCursor, BitWrite, ByteCursor, InspectLabel, MsbBitReader, MsbBitWriter, StructSchema,
-    SyntaxValue, WireInspect, WireSchema,
+    SyntaxValue, WireDecode, WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
-    obu::{Av1Obu, Av1ObuType, split_av1_obus},
+    obu::{Av1Obu, Av1ObuStream, Av1ObuType},
 };
 
 /// AV1 §6.4.1 `seq_profile` (`0..=2`).
@@ -970,6 +970,5 @@ pub fn inspect_av1_obus(obus: &[Av1Obu]) -> Av1TemporalUnitInfo {
 
 /// Inspect a raw low-overhead AV1 OBU sample (`Bytes`) for `SequenceHeader` and `KEY_FRAME`.
 pub fn inspect_av1_sample(sample: Bytes) -> Av1CodecResult<Av1TemporalUnitInfo> {
-    let obus = split_av1_obus(sample)?;
-    Ok(inspect_av1_obus(&obus))
+    Ok(Av1ObuStream::decode_exact(sample)?.info)
 }

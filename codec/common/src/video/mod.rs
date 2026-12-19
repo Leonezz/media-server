@@ -5,7 +5,6 @@ pub mod writer;
 
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
-    obu::{Av1Obu, encode_av1_obus},
     seq::{Av1Profile, Av1SequenceHeader, inspect_av1_sample},
 };
 use codec_h264::{
@@ -27,7 +26,12 @@ use codec_vp9::{
 use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
 
-use crate::{FrameType, MediaFrameTimestamp};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::{
+    FrameType, MediaFrameTimestamp,
+    errors::{CodecCommonError, CodecCommonResult},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodecCommon {
@@ -228,33 +232,54 @@ pub struct Av1VideoConfig {
 }
 
 impl Av1VideoConfig {
-    pub fn from_sequence_header(seq: &Av1SequenceHeader, config_obus: Option<Bytes>) -> Self {
-        let obus = config_obus.unwrap_or_else(|| {
-            Av1Obu::try_from(seq)
-                .map(|o| encode_av1_obus(&[o]))
-                .unwrap_or_default()
-        });
-        let av1c = Av1CodecConfigurationRecord::from_sequence_header(seq, obus);
-        Self {
-            width: Some(seq.max_frame_width.get()),
-            height: Some(seq.max_frame_height.get()),
-            sequence_header: Some(seq.clone()),
-            av1c,
-        }
+    pub fn from_sequence_header(
+        seq: &Av1SequenceHeader,
+        config_obus: Option<Bytes>,
+    ) -> CodecCommonResult<Self> {
+        let av1c = if let Some(raw) = config_obus.filter(|raw| !raw.is_empty()) {
+            let av1c = Av1CodecConfigurationRecord::from_sequence_header(seq, raw);
+            if Self::parse_header(&av1c)?.as_ref() != Some(seq) {
+                return Err(CodecCommonError::InvalidParameterSets(
+                    "conflicting AV1 sequence header",
+                ));
+            }
+            av1c
+        } else {
+            Av1CodecConfigurationRecord::from_parsed_sequence_header(seq).ctx(
+                CodecCommonError::Av1Codec,
+                |e| {
+                    frame!(
+                        "codec.synthesize_av1_config",
+                        width = seq.max_frame_width.get(),
+                        height = seq.max_frame_height.get()
+                    )
+                    .with_reason(e.diagnostic())
+                },
+            )?
+        };
+        Ok(Self::new(av1c, Some(seq.clone())))
     }
 
-    pub fn from_av1c(av1c: Av1CodecConfigurationRecord) -> Self {
-        let seq = av1c.parse_sequence_header();
-        let (width, height) = seq.as_ref().map_or((None, None), |s| {
-            (
-                Some(s.max_frame_width.get()),
-                Some(s.max_frame_height.get()),
-            )
-        });
+    pub fn from_av1c(av1c: Av1CodecConfigurationRecord) -> CodecCommonResult<Self> {
+        let seq = Self::parse_header(&av1c)?;
+        Ok(Self::new(av1c, seq))
+    }
+
+    fn parse_header(
+        av1c: &Av1CodecConfigurationRecord,
+    ) -> CodecCommonResult<Option<Av1SequenceHeader>> {
+        av1c.parse_sequence_header()
+            .ctx(CodecCommonError::Av1Codec, |e| {
+                frame!("codec.read_av1_config", bytes = av1c.config_obus.len())
+                    .with_reason(e.diagnostic())
+            })
+    }
+
+    fn new(av1c: Av1CodecConfigurationRecord, sequence_header: Option<Av1SequenceHeader>) -> Self {
         Self {
-            width,
-            height,
-            sequence_header: seq,
+            width: sequence_header.as_ref().map(|s| s.max_frame_width.get()),
+            height: sequence_header.as_ref().map(|s| s.max_frame_height.get()),
+            sequence_header,
             av1c,
         }
     }
@@ -444,9 +469,11 @@ impl From<Av1VideoConfig> for VideoConfig {
     }
 }
 
-impl From<Av1CodecConfigurationRecord> for VideoConfig {
-    fn from(value: Av1CodecConfigurationRecord) -> Self {
-        Self::from(Av1VideoConfig::from_av1c(value))
+impl TryFrom<Av1CodecConfigurationRecord> for VideoConfig {
+    type Error = CodecCommonError;
+
+    fn try_from(value: Av1CodecConfigurationRecord) -> CodecCommonResult<Self> {
+        Ok(Self::from(Av1VideoConfig::from_av1c(value)?))
     }
 }
 
@@ -558,6 +585,64 @@ mod tests {
     use wire_codec::WireDecode;
 
     use super::*;
+
+    #[test]
+    fn av1_configuration_keeps_absence_corruption_and_synthesis_errors_distinct() {
+        use codec_av1::{
+            errors::Av1CodecError,
+            seq::{Av1ColorConfig, Av1Level, Av1Tier},
+        };
+        use std::num::NonZeroU32;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let empty = VideoConfig::try_from(Av1CodecConfigurationRecord::default()).unwrap();
+        assert_eq!(empty.dimensions(), None);
+        let mut seq = Av1SequenceHeader {
+            seq_profile: Av1Profile::Main,
+            still_picture: false,
+            reduced_still_picture_header: true,
+            seq_level_idx_0: Av1Level::LEVEL_4_0,
+            seq_tier_0: Av1Tier::Main,
+            initial_display_delay_minus_1_0: None,
+            max_frame_width: NonZeroU32::new(640).unwrap(),
+            max_frame_height: NonZeroU32::new(360).unwrap(),
+            color_config: Av1ColorConfig::default(),
+            film_grain_params_present: false,
+        };
+        let err = Av1VideoConfig::from_sequence_header(&seq, None).unwrap_err();
+        assert!(matches!(
+            find_source::<Av1CodecError>(&err),
+            Some(Av1CodecError::InvalidSequenceHeader { .. })
+        ));
+        assert_eq!(
+            DiagnosticReport::capture(&err).frames()[0].operation(),
+            "codec.synthesize_av1_config"
+        );
+
+        seq.still_picture = true;
+        let mut config = Av1VideoConfig::from_sequence_header(&seq, None).unwrap();
+        let raw = config.av1c.config_obus.clone();
+        seq.max_frame_width = NonZeroU32::new(1280).unwrap();
+        assert!(matches!(
+            Av1VideoConfig::from_sequence_header(&seq, Some(raw)),
+            Err(CodecCommonError::InvalidParameterSets(_))
+        ));
+        config.av1c.config_obus = Bytes::from_static(&[0x0a, 1, 0xe0]);
+        let record = config.av1c.clone();
+        for error in [
+            VideoConfig::from(config)
+                .validate_parameter_sets()
+                .unwrap_err(),
+            VideoConfig::try_from(record.clone()).unwrap_err(),
+            reader::parse_to_nal_units(&record.config_obus, VideoCodecCommon::AV1, None)
+                .unwrap_err(),
+        ] {
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "av1.profile");
+            assert_eq!(report.frames().len(), 2);
+            assert_eq!(report.frames()[1].operation(), "av1.decode_obu");
+        }
+    }
 
     #[test]
     fn full_video_samples_reject_truncated_vp8_and_damaged_later_vp9_frames() {

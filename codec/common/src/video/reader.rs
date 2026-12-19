@@ -105,10 +105,13 @@ pub fn parse_nal_units_zero_copy(
             Ok(VideoFrameUnit::Vp9 { frame: bytes })
         }
         VideoCodecCommon::AV1 => {
-            codec_av1::obu::split_av1_obus(bytes.clone()).ctx(CodecCommonError::Av1Codec, |e| {
-                frame!("codec.decode_sample", codec = "AV1", bytes = bytes.len())
-                    .with_reason(e.diagnostic())
-            })?;
+            codec_av1::seq::inspect_av1_sample(bytes.clone()).ctx(
+                CodecCommonError::Av1Codec,
+                |e| {
+                    frame!("codec.decode_sample", codec = "AV1", bytes = bytes.len())
+                        .with_reason(e.diagnostic())
+                },
+            )?;
             Ok(VideoFrameUnit::Av1 { frame: bytes })
         }
         _ => Err(CodecCommonError::InvalidCodecId(0)),

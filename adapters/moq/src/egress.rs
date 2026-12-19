@@ -342,15 +342,13 @@ impl MoqEgressEngine {
                             })?);
                         }
                         VideoFrameUnit::Av1 { frame: av1_raw } => {
-                            let cfg = inspect_av1_sample(av1_raw.clone())
-                                .ok()
-                                .and_then(|info| {
-                                    let seq = info.sequence_header?;
-                                    let obus =
-                                        info.sequence_header_obu.map(|o| encode_av1_obus(&[o]));
-                                    Some(Av1VideoConfig::from_sequence_header(&seq, obus))
-                                })
-                                .unwrap_or_default();
+                            let info = inspect_av1_sample(av1_raw.clone())?;
+                            let cfg = if let Some(seq) = info.sequence_header {
+                                let obus = info.sequence_header_obu.map(|o| encode_av1_obus(&[o]));
+                                Av1VideoConfig::from_sequence_header(&seq, obus)?
+                            } else {
+                                Av1VideoConfig::default()
+                            };
                             out.extend(self.update_catalog(|c| {
                                 c.video_config = Some(VideoConfig::from(cfg))
                             })?);

@@ -7,6 +7,7 @@ pub use engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+    errors::{CodecCommonError, CodecCommonResult},
     video::{
         Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
         Vp8VideoConfig, Vp9VideoConfig,
@@ -23,6 +24,7 @@ use rtp_formats::packet::{
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
 use wire_codec::{WireDecode, WireEncode};
+use yams_diagnostics::ResultExt;
 
 pub fn media_frame_to_rtp_packetizer_item(
     frame: MediaFrame,
@@ -112,13 +114,10 @@ pub fn media_frame_to_rtp_packetizer_item(
                     ] {
                         for array in hvcc.arrays.iter().filter(|a| a.nal_unit_type == kind) {
                             for raw in &array.nalus {
-                                nal_units.push(HevcNalUnit::decode_exact(raw.clone()).map_err(
-                                    |e| {
-                                        errors::RtpAdapterError::InvalidMediaConfiguration(
-                                            e.to_string(),
-                                        )
-                                    },
-                                )?);
+                                nal_units.push(
+                                    HevcNalUnit::decode_exact(raw.clone())
+                                        .at(CodecCommonError::HevcCodec)?,
+                                );
                             }
                         }
                     }
@@ -134,7 +133,9 @@ pub fn media_frame_to_rtp_packetizer_item(
                     av1_cfg
                         .sequence_header
                         .as_ref()
-                        .and_then(|s| codec_av1::obu::Av1Obu::try_from(s).ok())
+                        .map(codec_av1::obu::Av1Obu::try_from)
+                        .transpose()
+                        .at(CodecCommonError::Av1Codec)?
                         .map(|o| codec_av1::obu::encode_av1_obus(&[o]))
                 };
                 config_obus.map(|obus| {
@@ -334,61 +335,43 @@ fn frame_from_rtp(
     }
 }
 
-/// Extract an H.264 `MediaFrame::VideoConfig` from an in-band `RtpBufferItem` that carries
-/// both SPS and PPS NAL units.
-pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u8>, MediaFrame)> {
-    let RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) = item else {
-        return None;
-    };
-    let (Some(sps_nalu), Some(pps_nalu)) = (&h264.sps, &h264.pps) else {
-        return None;
-    };
-
-    let sps = codec_h264::sps::Sps::try_from(sps_nalu).ok()?;
-    let chroma = sps
-        .get_chroma_format_idc()
-        .unwrap_or(codec_h264::sps::chroma_format_idc::ChromaFormatIdc::Chroma420);
-    let pps = codec_h264::pps::Pps::try_from((chroma, pps_nalu)).ok()?;
-    let avc_record =
-        codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::try_from((
-            &sps, &pps,
-        ))
-        .ok()?;
-
-    let sps_bytes = sps_nalu.encode_to_vec().ok()?;
-    let pps_bytes = pps_nalu.encode_to_vec().ok()?;
-
-    let config_frame = MediaFrame::VideoConfig {
-        timestamp_nano: 0,
-        config: Box::new(VideoConfig::from(avc_record)),
-        layer_id: None,
-    };
-    Some((sps_bytes, pps_bytes, config_frame))
-}
-
-/// Unified codec-agnostic in-band `MediaFrame::VideoConfig` extractor for RTP ingest
-/// (WebRTC WHIP and RTSP `ANNOUNCE`).
-///
-/// Returns `(dedup_signature_bytes, MediaFrame::VideoConfig)` whenever an incoming keyframe or
-/// parameter-set unit carries sequence configuration (H.264 SPS+PPS, VP8 keyframe dimensions, etc.).
-pub fn extract_inband_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, MediaFrame)> {
-    match item {
-        RtpBufferItem::Video(RtpBufferVideoItem::H264(_)) => {
-            let (sps_bytes, pps_bytes, cfg_frame) = extract_h264_video_config(item)?;
+/// Return the signature and decoder config when the access unit carries one.
+/// Missing configuration is expected. A malformed set rejects this access unit,
+/// so the driver can continue with other completed units in the same batch.
+pub fn extract_inband_video_config(
+    item: &RtpBufferItem,
+) -> CodecCommonResult<Option<(Vec<u8>, MediaFrame)>> {
+    let (sig, config) = match item {
+        RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) => {
+            let (Some(sps_nalu), Some(pps_nalu)) = (&h264.sps, &h264.pps) else {
+                return Ok(None);
+            };
+            let sps = codec_h264::sps::Sps::try_from(sps_nalu)?;
+            let chroma = sps
+                .get_chroma_format_idc()
+                .unwrap_or(codec_h264::sps::chroma_format_idc::ChromaFormatIdc::Chroma420);
+            let pps = codec_h264::pps::Pps::try_from((chroma, pps_nalu))?;
+            let record = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::try_from((&sps, &pps))?;
+            let sps_bytes = sps_nalu.encode_to_vec()?;
+            let pps_bytes = pps_nalu.encode_to_vec()?;
             let mut sig = Vec::with_capacity(4 + sps_bytes.len() + pps_bytes.len());
             sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
             sig.extend_from_slice(&sps_bytes);
             sig.extend_from_slice(&pps_bytes);
-            Some((sig, cfg_frame))
+            (sig, VideoConfig::from(record))
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Hevc(hevc)) => {
             let (Some(sps_nalu), Some(pps_nalu)) = (&hevc.sps, &hevc.pps) else {
-                return None;
+                return Ok(None);
             };
-            let sps = codec_hevc::params::HevcSps::try_from(sps_nalu).ok()?;
-            let sps_bytes = sps_nalu.encode_to_bytes().ok()?;
-            let pps_bytes = pps_nalu.encode_to_bytes().ok()?;
-            let vps_bytes = hevc.vps.as_ref().and_then(|v| v.encode_to_bytes().ok());
+            let sps = codec_hevc::params::HevcSps::try_from(sps_nalu)?;
+            let sps_bytes = sps_nalu.encode_to_bytes()?;
+            let pps_bytes = pps_nalu.encode_to_bytes()?;
+            let vps_bytes = hevc
+                .vps
+                .as_ref()
+                .map(WireEncode::encode_to_bytes)
+                .transpose()?;
             let mut sig = Vec::with_capacity(12 + sps_bytes.len() + pps_bytes.len());
             if let Some(ref vb) = vps_bytes {
                 sig.extend_from_slice(&(vb.len() as u32).to_be_bytes());
@@ -397,67 +380,62 @@ pub fn extract_inband_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Med
             sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
             sig.extend_from_slice(&sps_bytes);
             sig.extend_from_slice(&pps_bytes);
-
             let hvcc = codec_hevc::hvcc::HevcDecoderConfigurationRecord::from_parameter_sets(
                 vps_bytes.into_iter().collect(),
                 vec![sps_bytes],
                 vec![pps_bytes],
                 &sps,
             );
-            let cfg_frame = MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::from(hvcc)),
-                layer_id: None,
-            };
-            Some((sig, cfg_frame))
+            (sig, VideoConfig::from(hvcc))
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Av1(av1)) => {
-            let seq = av1.sequence_header.as_ref()?;
-            let raw_seq_obus = av1
+            let Some(seq) = av1.sequence_header.as_ref() else {
+                return Ok(None);
+            };
+            let raw = av1
                 .sequence_header_obu
                 .as_ref()
                 .map(|o| codec_av1::obu::encode_av1_obus(std::slice::from_ref(o)));
-            let cfg = Av1VideoConfig::from_sequence_header(seq, raw_seq_obus);
-            let sig = cfg.av1c.encode_to_vec().ok()?;
-            let cfg_frame = MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::from(cfg)),
-                layer_id: None,
-            };
-            Some((sig, cfg_frame))
+            let cfg = Av1VideoConfig::from_sequence_header(seq, raw)?;
+            (cfg.av1c.encode_to_vec()?, VideoConfig::from(cfg))
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Vp8(vp8)) => {
-            let kf = vp8.keyframe_header.as_ref()?;
-            let cfg = Vp8VideoConfig::from_keyframe_header(kf);
-            let mut sig = Vec::with_capacity(16);
-            sig.extend_from_slice(&cfg.width.unwrap_or(0).to_be_bytes());
-            sig.extend_from_slice(&cfg.height.unwrap_or(0).to_be_bytes());
-            if let Ok(vpcc_bytes) = cfg.vpcc.encode_to_vec() {
-                sig.extend_from_slice(&vpcc_bytes);
-            }
-            let cfg_frame = MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::Vp8(cfg)),
-                layer_id: None,
+            let Some(kf) = vp8.keyframe_header.as_ref() else {
+                return Ok(None);
             };
-            Some((sig, cfg_frame))
+            let cfg = Vp8VideoConfig::from_keyframe_header(kf);
+            let sig = vp_signature(cfg.width, cfg.height, &cfg.vpcc)?;
+            (sig, VideoConfig::Vp8(cfg))
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Vp9(vp9)) => {
-            let info = vp9.intra_info.as_ref()?;
-            let cfg = Vp9VideoConfig::from_intra_info(vp9.profile, info);
-            let mut sig = Vec::with_capacity(16);
-            sig.extend_from_slice(&cfg.width.unwrap_or(0).to_be_bytes());
-            sig.extend_from_slice(&cfg.height.unwrap_or(0).to_be_bytes());
-            if let Ok(vpcc_bytes) = cfg.vpcc.encode_to_vec() {
-                sig.extend_from_slice(&vpcc_bytes);
-            }
-            let cfg_frame = MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::Vp9(cfg)),
-                layer_id: None,
+            let Some(info) = vp9.intra_info.as_ref() else {
+                return Ok(None);
             };
-            Some((sig, cfg_frame))
+            let cfg = Vp9VideoConfig::from_intra_info(vp9.profile, info);
+            let sig = vp_signature(cfg.width, cfg.height, &cfg.vpcc)?;
+            (sig, VideoConfig::Vp9(cfg))
         }
-        RtpBufferItem::Audio(_) => None,
-    }
+        RtpBufferItem::Audio(_) => return Ok(None),
+    };
+    config.validate_parameter_sets()?;
+    Ok(Some((
+        sig,
+        MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(config),
+            layer_id: None,
+        },
+    )))
+}
+
+fn vp_signature(
+    width: Option<u32>,
+    height: Option<u32>,
+    vpcc: &codec_vp8::vpcc::VpCodecConfigurationRecord,
+) -> CodecCommonResult<Vec<u8>> {
+    let mut sig = Vec::with_capacity(16);
+    sig.extend_from_slice(&width.unwrap_or(0).to_be_bytes());
+    sig.extend_from_slice(&height.unwrap_or(0).to_be_bytes());
+    sig.extend_from_slice(&vpcc.encode_to_vec()?);
+    Ok(sig)
 }

@@ -19,6 +19,7 @@ use rtp_formats::{
     payload_types::RtpVideoCodec,
 };
 use rtp_session::mux::RtpMuxedEngine;
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
 
@@ -96,6 +97,9 @@ pub(super) struct InboundVideoLayer {
     pub(super) local_rx_ssrc: u32,
     pub(super) primary_ssrc: Option<u32>,
     pub(super) rtx_ssrc: Option<u32>,
+    reorder_failures: FailureCount,
+    pub(super) rejected_packets: FailureCount,
+    pub(super) rejected_units: FailureCount,
     pkt_sequencer: RtpTrivialSequencer,
     gap_watchdog: SequencerGapWatchdog,
     pub(super) video_sequencer: Box<dyn RtpBufferedSequencer + Send + Sync>,
@@ -144,6 +148,9 @@ impl InboundVideoLayer {
             local_rx_ssrc,
             primary_ssrc,
             rtx_ssrc,
+            reorder_failures: FailureCount::default(),
+            rejected_packets: FailureCount::default(),
+            rejected_units: FailureCount::default(),
             pkt_sequencer: RtpTrivialSequencer::new_realtime(128),
             gap_watchdog: SequencerGapWatchdog::new(Duration::from_millis(200)),
             video_sequencer: create_webrtc_video_sequencer(codec),
@@ -164,7 +171,21 @@ impl InboundVideoLayer {
     }
 
     pub(super) fn enqueue(&mut self, now: Instant, pkt: RtpTrivialPacket) -> Vec<RtpTrivialPacket> {
-        let _ = self.pkt_sequencer.enqueue(pkt);
+        let sequence = pkt.header.sequence_number;
+        if let Err(error) = self.pkt_sequencer.enqueue(pkt)
+            && let Some(count) = self.reorder_failures.record()
+        {
+            log_failure!(
+                WARN,
+                "whip.reorder",
+                &error,
+                error.diagnostic_or("rtp.reorder"),
+                "WHIP reorder buffer rejected a video packet",
+                local_ssrc = self.local_rx_ssrc,
+                sequence = sequence,
+                count = count
+            );
+        }
         let mut out = self.pkt_sequencer.try_dump();
         out.extend(self.poll_gap(now));
         out

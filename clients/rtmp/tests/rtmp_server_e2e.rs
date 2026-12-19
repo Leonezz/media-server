@@ -295,7 +295,7 @@ fn build_enhanced_sequence(video_codec: VideoCodecCommon) -> Vec<MediaFrame> {
                 color_config: Av1ColorConfig::default(),
                 film_grain_params_present: false,
             };
-            let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
+            let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None).unwrap());
             let obus = encode_av1_obus(&[
                 seq.to_obu().unwrap(),
                 Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x00, 0x12, 0x34])),
