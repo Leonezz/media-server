@@ -171,6 +171,16 @@ impl AccessPolicy for Policy {
     }
 }
 
+// Both synthetic frame kinds carry the two bytes declared for partition 0.
+fn vp8_sample(key: bool, (width, height): (u32, u32)) -> Bytes {
+    if !key {
+        return Bytes::from_static(&[0x51, 0, 0, 0x55, 0x66]);
+    }
+    let [w0, w1] = u16::try_from(width).unwrap().to_le_bytes();
+    let [h0, h1] = u16::try_from(height).unwrap().to_le_bytes();
+    Bytes::copy_from_slice(&[0x50, 0, 0, 0x9d, 1, 0x2a, w0, w1, h0, h1, 0, 0])
+}
+
 pub(super) fn build_cmaf_vp8_aac_wire() -> Vec<u8> {
     use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
     use codec_common::{
@@ -207,9 +217,7 @@ pub(super) fn build_cmaf_vp8_aac_wire() -> Vec<u8> {
                 MediaFrameTimestamp::with_timestamp_nano(0),
             ),
             payload: VideoFrameUnit::Vp8 {
-                frame: Bytes::from_static(&[
-                    0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                ]),
+                frame: vp8_sample(true, (320, 180)),
             },
         },
         MediaFrame::Audio {
@@ -230,7 +238,7 @@ pub(super) fn build_cmaf_vp8_aac_wire() -> Vec<u8> {
                 MediaFrameTimestamp::with_timestamp_nano(33_333_333),
             ),
             payload: VideoFrameUnit::Vp8 {
-                frame: Bytes::from_static(&[0x31, 0x02, 0x00, 0x01, 0x02]),
+                frame: vp8_sample(false, (320, 180)),
             },
         },
     ];

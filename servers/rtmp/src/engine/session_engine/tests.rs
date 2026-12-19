@@ -278,10 +278,10 @@ fn publish_rejects_distinct_tracks_in_one_tag_or_across_tags() {
             ))
         ));
     }
-    let frames = decode(video(b"\x96\x01vp08\x07\x11\x00\x01")).unwrap();
+    let frames = decode(video(b"\x96\x01vp08\x07\x31\x00\x00\x01")).unwrap();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].video_layer(), None);
-    assert!(decode(video(b"\x96\x01vp08\x06\x11\x00\x01")).is_err());
+    assert!(decode(video(b"\x96\x01vp08\x06\x31\x00\x00\x01")).is_err());
     decode(audio(b"\x95\x00mp4a\x07\x11\x90")).unwrap();
     assert!(decode(audio(b"\x95\x00mp4a\x06\x12\x08")).is_err());
 }

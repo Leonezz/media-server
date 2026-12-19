@@ -55,9 +55,7 @@ async fn cmaf_packager_max_limit_eos_eviction_empty_eos_idle_wakeup_and_drop_cle
                         MediaFrameTimestamp::with_timestamp_nano(ts),
                     ),
                     payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(&[
-                            0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                        ]),
+                        frame: vp8_sample(key, (320, 180)),
                     },
                 })
                 .await
@@ -342,9 +340,7 @@ async fn republish_and_idle_eviction_isolate_derived_hls_and_dash_instance_asset
                         MediaFrameTimestamp::with_timestamp_nano(ts),
                     ),
                     payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(&[
-                            0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                        ]),
+                        frame: vp8_sample(key, (width, height)),
                     },
                 })
                 .await
@@ -629,9 +625,7 @@ async fn stale_describe_layer_result_never_overwrites_or_cancels_newer_publicati
                         MediaFrameTimestamp::with_timestamp_nano(ts),
                     ),
                     payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(&[
-                            0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                        ]),
+                        frame: vp8_sample(key, (width, height)),
                     },
                 })
                 .await

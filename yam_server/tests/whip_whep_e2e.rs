@@ -1,4 +1,6 @@
 //! WHIP/WHEP signaling, transport, media delivery and observability on loopback.
+#[path = "common/h264.rs"]
+mod h264;
 #[path = "whip_whep_e2e/http.rs"]
 mod http;
 #[path = "whip_whep_e2e/opus.rs"]

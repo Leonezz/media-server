@@ -162,10 +162,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
 
     // 3. Packetize a multi-fragment H.264 IDR keyframe + trailing P-frame, deliberately DROP
     //    the middle FU-A fragment of the IDR frame, wait for YAMS's RTCP NACK, and repair via RTX!
-    let sps =
-        NalUnit::decode_exact(&[0x67u8, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x47, 0xfe, 0x88][..])
-            .unwrap();
-    let pps = NalUnit::decode_exact(&[0x68u8, 0xce, 0x38, 0x80][..]).unwrap();
+    let (sps, pps, ..) = super::h264::make_test_video_config();
     let mut idr_bytes = vec![0x65u8];
     idr_bytes.extend((0..2800).map(|i| ((i * 31 + 7) & 0xFF) as u8));
     let idr = NalUnit::decode_exact(&idr_bytes[..]).unwrap();

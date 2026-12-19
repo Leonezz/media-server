@@ -90,9 +90,11 @@ fn vp8_frame(ts_ns: u64, is_key: bool) -> MediaFrame {
             MediaFrameTimestamp::with_timestamp_nano(ts_ns),
         ),
         payload: VideoFrameUnit::Vp8 {
-            frame: Bytes::from_static(&[
-                0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-            ]),
+            frame: if is_key {
+                Bytes::from_static(&[0x30, 0, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xb4, 0, 0])
+            } else {
+                Bytes::from_static(&[0x31, 0, 0, 1])
+            },
         },
     }
 }

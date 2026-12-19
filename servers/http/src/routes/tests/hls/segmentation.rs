@@ -59,9 +59,7 @@ async fn forced_non_keyframe_segment_cut_omits_hls_independent_segments_and_dash
                     MediaFrameTimestamp::with_timestamp_nano(idx * 100_000_000),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                    ]),
+                    frame: vp8_sample(idx == 0, (320, 180)),
                 },
             })
             .await
@@ -106,7 +104,7 @@ async fn forced_non_keyframe_segment_cut_omits_hls_independent_segments_and_dash
                     MediaFrameTimestamp::with_timestamp_nano(idx * 100_000_000),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[0x31, 0x02, 0x00, 0x01, 0x02]),
+                    frame: vp8_sample(false, (320, 180)),
                 },
             })
             .await
@@ -328,11 +326,7 @@ async fn hls_single_master_read_and_constant_target_duration_across_forced_cut_a
                 MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000), // 25 fps = 40 ms
             ),
             payload: VideoFrameUnit::Vp8 {
-                frame: if is_key {
-                    Bytes::from_static(&[0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a])
-                } else {
-                    Bytes::from_static(&[0x31, 0x02, 0x00, 0x01, 0x02])
-                },
+                frame: vp8_sample(is_key, (640, 360)),
             },
         }
     };
@@ -523,13 +517,7 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
             MediaFrameTimestamp::with_timestamp_nano(idx * 660_000_000),
         ),
         payload: VideoFrameUnit::Vp8 {
-            frame: if is_key {
-                Bytes::from_static(&[
-                    0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01, 0x00, 0x00,
-                ])
-            } else {
-                Bytes::from_static(&[0x51, 0x00, 0x00, 0x55, 0x66])
-            },
+            frame: vp8_sample(is_key, (640, 360)),
         },
     };
 
