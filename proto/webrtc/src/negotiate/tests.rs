@@ -735,6 +735,52 @@ a=extmap:5 {EXTMAP_URI_TRANSPORT_WIDE_CC}\r\n\
 }
 
 #[test]
+fn negotiation_debug_omits_both_descriptions_credentials_and_peer_attributes() {
+    let (mut client, mut server) = pending_offers();
+    let answer = recvonly_answer(
+        9,
+        9,
+        "a=fmtp:96 x-extension=PRIVATE_FMTP\r\na=candidate:1 1 udp 2122260223 192.0.2.7 50000 typ host\r\n",
+    );
+    apply_client_offer_answer(&mut client, &answer).unwrap();
+    apply_whep_answer(&mut server, &answer).unwrap();
+    assert_eq!(client.remote_ufrag, "answerU");
+    assert_eq!(server.remote_candidates.len(), 1);
+    assert_eq!(
+        server.video.as_ref().unwrap().fmtp.as_deref(),
+        Some("x-extension=PRIVATE_FMTP")
+    );
+    let config = WhepMsidConfig {
+        default_stream_id: Some("PRIVATE_STREAM".into()),
+        video_msids: vec![Msid::with_track("PRIVATE_MSID", "video0")],
+        ..Default::default()
+    };
+    let layer = WhipSimulcastLayerSpec::new("PRIVATE_RID", 1, None);
+    let text = format!(
+        "{client:?} {server:#?} {:?} {config:?} {layer:?}",
+        client.video
+    );
+    assert!(text.contains("payload_type") && text.contains("clock_rate"));
+    for private in [
+        "PRIVATE_",
+        "pubPassword",
+        "srvPassword",
+        "answerPassword",
+        "answerU",
+        "camera",
+        "192.0.2.7",
+        "BB:CC:DD",
+        "a=ice-",
+        "m=video",
+    ] {
+        assert!(
+            !text.contains(private),
+            "negotiation debug included {private}"
+        );
+    }
+}
+
+#[test]
 fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
     let (mut client, mut server) = pending_offers();
     let answer = recvonly_answer(0, 0, "");
