@@ -133,7 +133,7 @@ pub fn spawn_protocol_push_sink(
                     stats: None,
                     detail: Some(serde_json::json!({
                         "peer_addr": report.peer_addr.to_string(),
-                        "session_id": report.session_id,
+                        "session_established": report.session_established,
                         "rtp_packets_sent": report.rtp_packets_sent,
                     })),
                 })

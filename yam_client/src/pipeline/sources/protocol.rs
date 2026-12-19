@@ -328,7 +328,7 @@ pub fn spawn_protocol_pull_source(
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "peer_addr": report.peer_addr.to_string(),
-                        "session_id": report.session_id,
+                        "session_established": report.session_established,
                         "rtp_packets_received": report.rtp_packets_received,
                         "udp_fell_back_to_tcp": report.udp_fell_back_to_tcp,
                     })),
