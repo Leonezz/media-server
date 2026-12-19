@@ -124,33 +124,33 @@ impl FlvDemuxState {
                     layer_id,
                 }))
             }
-            VideoPacketType::MPEG2TSSequenceStart => Err(FlvAdapterError::RemuxFailed(
-                "mpeg2ts sequence start in flv is not supported".to_string(),
-            )),
+            VideoPacketType::MPEG2TSSequenceStart => {
+                Err(FlvAdapterError::UnsupportedMpeg2Ts { track_id })
+            }
             VideoPacketType::SequenceEnd if body.is_empty() => Ok(None),
             _ => {
+                let configured = self.video_configs.get(&track_id).map(|(codec, _)| *codec);
                 if self.awaiting_config.contains(&track_id)
-                    || self
-                        .video_configs
-                        .get(&track_id)
-                        .is_some_and(|(codec, _)| *codec != codec_id)
+                    || configured.is_some_and(|codec| codec != codec_id)
                 {
-                    return Err(FlvAdapterError::RemuxFailed(format!(
-                        "missing matching FLV video configuration for track {track_id}"
-                    )));
+                    return Err(FlvAdapterError::VideoConfigRequired {
+                        codec: codec_id,
+                        configured,
+                        track_id: Some(track_id),
+                    });
                 }
+                let len_bytes = self.video_nalu_length_for(track_id);
                 let nalus = codec_common::video::reader::parse_nal_units_zero_copy(
                     body,
                     codec_id,
-                    NaluPackaging::LengthPrefixed {
-                        len_bytes: self.video_nalu_length_for(track_id),
-                    },
+                    NaluPackaging::LengthPrefixed { len_bytes },
                 )
                 .ctx(FlvAdapterError::DecodeVideo, |err| {
                     frame!(
                         "flv.decode_video",
                         track_id,
                         dts_ms,
+                        len_bytes,
                         codec = codec_id.get_codec_name()
                     )
                     .with_reason(err.diagnostic())
@@ -163,9 +163,13 @@ impl FlvDemuxState {
                     FrameType::CodedFrames
                 };
                 let cts_ns = i64::from(info.composition_time.unwrap_or(0)) * 1_000_000;
-                let pts = timestamp_nano.checked_add_signed(cts_ns).ok_or_else(|| {
-                    FlvAdapterError::RemuxFailed(format!("FLV presentation time out of range: DTS {timestamp_nano} ns, offset {cts_ns} ns"))
-                })?;
+                let pts = timestamp_nano.checked_add_signed(cts_ns).ok_or(
+                    FlvAdapterError::PresentationTimeOutOfRange {
+                        track_id,
+                        dts_ns: timestamp_nano,
+                        offset_ns: cts_ns,
+                    },
+                )?;
                 let timestamp = MediaFrameTimestamp::new(pts, timestamp_nano);
                 let mut frame_info = VideoFrameInfo::new(codec_id, frame_type, timestamp);
                 frame_info.layer_id = layer_id;
@@ -202,12 +206,7 @@ fn decode_config(codec_id: VideoCodecCommon, body: Bytes) -> FlvAdapterResult<Vi
             let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
             VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(vpcc))
         }
-        other => {
-            return Err(FlvAdapterError::RemuxFailed(format!(
-                "unsupported video sequence start codec in flv: {:?}",
-                other
-            )));
-        }
+        other => return Err(FlvAdapterError::UnsupportedVideoConfig(other)),
     };
     Ok(video_config)
 }

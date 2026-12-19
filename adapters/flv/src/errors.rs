@@ -1,4 +1,7 @@
-use std::io;
+use std::{io, num::TryFromIntError};
+
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use flv_formats::tag::flv_tag_header::FLVTagType;
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
@@ -9,6 +12,11 @@ pub enum FlvAdapterError {
     #[error("invalid FLV tag body")]
     DecodeBody,
     #[context]
+    #[error("invalid FLV aggregate sub-tag")]
+    DecodeAggregateTag,
+    #[error("unsupported filtered FLV {tag_type:?} aggregate sub-tag at byte {offset}")]
+    FilteredAggregateTag { tag_type: FLVTagType, offset: usize },
+    #[context]
     #[error("invalid FLV audio configuration")]
     DecodeAudioConfig,
     #[context]
@@ -18,8 +26,14 @@ pub enum FlvAdapterError {
     #[error("invalid FLV video sample")]
     DecodeVideo,
     #[context]
+    #[error("FLV video configuration could not be encoded")]
+    EncodeVideoConfig,
+    #[context]
     #[error("video sample cannot be encoded as FLV")]
     EncodeVideo,
+    #[context]
+    #[error("NAL unit exceeds the declared FLV length width")]
+    NaluTooLarge,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("parse flv tag failed: {0}")]
@@ -40,18 +54,66 @@ pub enum FlvAdapterError {
     CodecCommon(#[from] codec_common::errors::CodecCommonError),
     #[error("multiple FLV {0} tracks cannot be represented by this output")]
     MultipleTracks(&'static str),
-    #[error("remux failed: {0}")]
-    RemuxFailed(String),
+    #[error("FLV video requires a matching {codec:?} sequence header")]
+    VideoConfigRequired {
+        codec: VideoCodecCommon,
+        configured: Option<VideoCodecCommon>,
+        track_id: Option<u8>,
+    },
+    #[error("missing FLV NAL length declaration for {0:?}")]
+    MissingNaluLength(VideoCodecCommon),
+    #[error("missing FLV decoder configuration record for {0:?}")]
+    MissingDecoderRecord(VideoCodecCommon),
+    #[error("invalid FLV NAL length width of {0} bytes")]
+    InvalidNaluWidth(u8),
+    #[error("FLV video declares {declared:?} but carries {actual:?}")]
+    VideoCodecMismatch {
+        declared: VideoCodecCommon,
+        actual: VideoCodecCommon,
+    },
+    #[error("FLV tag body length {bytes} cannot be represented as u32")]
+    BodyLengthOverflow {
+        bytes: usize,
+        source: TryFromIntError,
+    },
+    #[error("FLV {tag_type:?} tag exceeds the 24-bit data size with at least {bytes} bytes")]
+    TagTooLarge { tag_type: FLVTagType, bytes: usize },
+    #[error("FLV decode timestamp of {dts_ns} ns exceeds the millisecond timestamp range")]
+    TimestampOutOfRange {
+        dts_ns: u64,
+        source: TryFromIntError,
+    },
+    #[error("FLV composition time of {cts_ms} ms exceeds signed 24-bit range")]
+    CompositionTimeOutOfRange { cts_ms: i64 },
+    #[error(
+        "FLV presentation time out of range on track {track_id} at {dts_ns} ns with offset {offset_ns} ns"
+    )]
+    PresentationTimeOutOfRange {
+        track_id: u8,
+        dts_ns: u64,
+        offset_ns: i64,
+    },
+    #[error("unsupported FLV MPEG-2 TS sequence header on track {track_id}")]
+    UnsupportedMpeg2Ts { track_id: u8 },
+    #[error("unsupported FLV audio sequence header for {0:?}")]
+    UnsupportedAudioConfig(AudioCodecCommon),
+    #[error("unsupported FLV video sequence header for {0:?}")]
+    UnsupportedVideoConfig(VideoCodecCommon),
 }
+
+pub(crate) const MAX_TAG_DATA_BYTES: usize = 0xff_ffff;
 
 impl Diagnostic for FlvAdapterError {
     fn diagnostic(&self) -> Option<Reason> {
         match self {
             Self::DecodeBody(e)
+            | Self::DecodeAggregateTag(e)
             | Self::DecodeAudioConfig(e)
             | Self::DecodeVideoConfig(e)
             | Self::DecodeVideo(e)
-            | Self::EncodeVideo(e) => e.diagnostic(),
+            | Self::EncodeVideoConfig(e)
+            | Self::EncodeVideo(e)
+            | Self::NaluTooLarge(e) => e.diagnostic(),
             Self::Io(e) => e.diagnostic(),
             Self::Flv(e) => e.diagnostic(),
             Self::H264Codec(e) => e.diagnostic(),
@@ -62,7 +124,81 @@ impl Diagnostic for FlvAdapterError {
             Self::Av1Codec(e) => e.diagnostic(),
             Self::CodecCommon(e) => e.diagnostic(),
             Self::MultipleTracks(_) => Some(reason!("flv.multiple_tracks")),
-            Self::RemuxFailed(_) => Some(reason!("flv.remux")),
+            Self::FilteredAggregateTag { tag_type, offset } => Some(reason!(
+                "flv.filtered_aggregate_tag",
+                tag_type = u8::from(*tag_type),
+                offset = *offset
+            )),
+            Self::VideoConfigRequired {
+                codec,
+                configured,
+                track_id,
+            } => {
+                let mut reason =
+                    reason!("flv.video_config_required", codec = codec.get_codec_name());
+                if let Some(active) = configured {
+                    reason = reason.field("configured", active.get_codec_name());
+                }
+                if let Some(id) = track_id {
+                    reason = reason.field("track_id", *id);
+                }
+                Some(reason)
+            }
+            Self::MissingNaluLength(codec) => Some(reason!(
+                "flv.missing_nalu_length",
+                codec = codec.get_codec_name()
+            )),
+            Self::MissingDecoderRecord(codec) => Some(reason!(
+                "flv.missing_decoder_record",
+                codec = codec.get_codec_name()
+            )),
+            Self::InvalidNaluWidth(width) => Some(reason!("flv.nalu_width", len_bytes = *width)),
+            Self::VideoCodecMismatch { declared, actual } => Some(reason!(
+                "flv.video_codec_mismatch",
+                declared = declared.get_codec_name(),
+                actual = actual.get_codec_name()
+            )),
+            Self::BodyLengthOverflow { bytes, .. } => {
+                Some(reason!("flv.body_length", bytes = *bytes, max = u32::MAX))
+            }
+            Self::TagTooLarge { tag_type, bytes } => Some(reason!(
+                "flv.tag_too_large",
+                tag_type = u8::from(*tag_type),
+                bytes = *bytes,
+                max = MAX_TAG_DATA_BYTES
+            )),
+            Self::TimestampOutOfRange { dts_ns, .. } => Some(reason!(
+                "flv.timestamp",
+                dts_ns = *dts_ns,
+                max_ms = u32::MAX
+            )),
+            Self::CompositionTimeOutOfRange { cts_ms } => Some(reason!(
+                "flv.composition_time",
+                cts_ms = *cts_ms,
+                min_ms = -8_388_608,
+                max_ms = 8_388_607
+            )),
+            Self::PresentationTimeOutOfRange {
+                track_id,
+                dts_ns,
+                offset_ns,
+            } => Some(reason!(
+                "flv.presentation_time",
+                track_id = *track_id,
+                dts_ns = *dts_ns,
+                offset_ns = *offset_ns
+            )),
+            Self::UnsupportedMpeg2Ts { track_id } => {
+                Some(reason!("flv.unsupported_mpeg2ts", track_id = *track_id))
+            }
+            Self::UnsupportedAudioConfig(codec) => Some(reason!(
+                "flv.unsupported_audio_config",
+                codec = codec.get_codec_name()
+            )),
+            Self::UnsupportedVideoConfig(codec) => Some(reason!(
+                "flv.unsupported_video_config",
+                codec = codec.get_codec_name()
+            )),
         }
     }
 }

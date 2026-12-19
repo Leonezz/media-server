@@ -92,8 +92,11 @@ impl FlvDemuxState {
     ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
         let tag_header = FLVTagHeader {
             tag_type,
-            data_size: payload.len().try_into().map_err(|_| {
-                FlvAdapterError::RemuxFailed(format!("oversize FLV payload: {}", payload.len()))
+            data_size: payload.len().try_into().map_err(|source| {
+                FlvAdapterError::BodyLengthOverflow {
+                    bytes: payload.len(),
+                    source,
+                }
             })?,
             timestamp,
             filter_enabled: false,

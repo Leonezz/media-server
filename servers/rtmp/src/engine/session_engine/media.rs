@@ -6,6 +6,7 @@ use rtmp_formats::{chunk::ChunkMessageCommonHeader, message::RtmpUserMessageBody
 use stream_center::gop::MediaFrame;
 use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{RtmpServerError, RtmpServerResult};
 
@@ -48,14 +49,35 @@ impl RtmpSessionEngine {
                 limit_bytes: MAX_OUTPUT,
             });
         }
-        let tag = self.flv_mux.mux(frame, true)?;
+        let tag = self
+            .flv_mux
+            .mux(frame, true)
+            .ctx(RtmpServerError::FlvMux, |error| {
+                frame!(
+                    "rtmp.mux",
+                    stream_id = play.message_stream_id,
+                    dts_ns = frame.get_decode_timestamp_ns(),
+                    payload_bytes = frame.payload_bytes_len()
+                )
+                .with_reason(error.diagnostic())
+            })?;
         self.write_flv_tag(tag)?;
         self.flush_writer_to_out_buf(now);
         Ok(true)
     }
 
     fn write_flv_tag(&mut self, tag: FLVTag) -> RtmpServerResult<()> {
-        let payload_bytes = tag.body_with_filter.encode_to_bytes()?;
+        let payload_bytes =
+            tag.body_with_filter
+                .encode_to_bytes()
+                .ctx(RtmpServerError::EncodeFlvTag, |error| {
+                    frame!(
+                        "rtmp.encode_tag",
+                        tag_type = u8::from(tag.tag_header.tag_type),
+                        timestamp_ms = tag.tag_header.timestamp
+                    )
+                    .with_reason(error.diagnostic())
+                })?;
         match tag.tag_header.tag_type {
             FLVTagType::Audio => {
                 self.chunk_writer
@@ -109,22 +131,71 @@ impl RtmpSessionEngine {
             }
             _ => return Ok(Vec::new()),
         };
-        Ok(self
-            .ingress_demux
-            .demux_body(kind, header.timestamp, payload)?
-            .into_vec())
+        let mut frames = Vec::new();
+        self.demux_tag_into(header, kind, header.timestamp, payload, None, &mut frames)?;
+        Ok(frames)
     }
 
-    pub fn parse_aggregate_frame(
+    fn demux_tag_into(
+        &mut self,
+        header: &ChunkMessageCommonHeader,
+        kind: FLVTagType,
+        timestamp_ms: u32,
+        payload: Bytes,
+        index: Option<usize>,
+        frames: &mut Vec<MediaFrame>,
+    ) -> RtmpServerResult<()> {
+        let payload_bytes = payload.len();
+        let decoded = self
+            .ingress_demux
+            .demux_body(kind, timestamp_ms, payload)
+            .ctx(RtmpServerError::FlvDemux, |error| {
+                let mut context = frame!(
+                    "rtmp.demux",
+                    stream_id = header.message_stream_id,
+                    tag_type = u8::from(kind),
+                    timestamp_ms,
+                    payload_bytes
+                );
+                if let Some(index) = index {
+                    context = context
+                        .field("index", index)
+                        .field("aggregate_timestamp_ms", header.timestamp)
+                        .field("prefix_frames", frames.len());
+                }
+                context.with_reason(error.diagnostic())
+            })?;
+        frames.extend(decoded);
+        Ok(())
+    }
+
+    fn parse_aggregate_frame(
         &mut self,
         header: &ChunkMessageCommonHeader,
         payload: Bytes,
     ) -> RtmpServerResult<Vec<MediaFrame>> {
-        let mut result = Vec::new();
-        for tag in flv_adapter::aggregate_tags(header.timestamp, payload) {
-            let (kind, timestamp, body) = tag?;
-            result.extend(self.ingress_demux.demux_body(kind, timestamp, body)?);
+        let mut frames = Vec::new();
+        let result = flv_adapter::aggregate_tags(header.timestamp, payload)
+            .enumerate()
+            .try_for_each(|(index, tag)| {
+                let (kind, timestamp, body) = tag.ctx(RtmpServerError::Aggregate, |error| {
+                    frame!(
+                        "rtmp.aggregate",
+                        stream_id = header.message_stream_id,
+                        index,
+                        timestamp_ms = header.timestamp,
+                        prefix_frames = frames.len()
+                    )
+                    .with_reason(error.diagnostic())
+                })?;
+                self.demux_tag_into(header, kind, timestamp, body, Some(index), &mut frames)
+            });
+        if let Err(error) = result {
+            if frames.is_empty() {
+                return Err(error);
+            }
+            self.pending_aggregate_error = Some(Box::new(error));
         }
-        Ok(result)
+        Ok(frames)
     }
 }

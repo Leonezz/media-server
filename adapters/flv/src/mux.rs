@@ -1,6 +1,7 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioConfig, AudioFrameInfo},
+    errors::CodecCommonError,
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use flv_formats::tag::{
@@ -17,12 +18,12 @@ use flv_formats::tag::{
     },
 };
 use media_core::MediaFrame;
-use wire_codec::{NaluPackaging, WireEncode, WireEncodeWith};
+use wire_codec::{NaluPackaging, WireCodecError, WireEncode, WireEncodeWith};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    errors::{FlvAdapterError, FlvAdapterResult},
+    errors::{FlvAdapterError, FlvAdapterResult, MAX_TAG_DATA_BYTES},
     metadata,
 };
 
@@ -48,18 +49,17 @@ impl FlvMuxState {
             MediaFrame::Video { frame_info, .. } => {
                 let codec = frame_info.codec_id;
                 if self.awaiting_config || self.video.is_some_and(|(active, _)| active != codec) {
-                    return Err(FlvAdapterError::RemuxFailed(
-                        "missing matching FLV video sequence header".into(),
-                    ));
+                    return Err(FlvAdapterError::VideoConfigRequired {
+                        codec,
+                        configured: self.video.map(|(active, _)| active),
+                        track_id: None,
+                    });
                 }
                 match codec {
-                    VideoCodecCommon::AVC | VideoCodecCommon::HEVC => {
-                        self.video.and_then(|(_, width)| width).ok_or_else(|| {
-                            FlvAdapterError::RemuxFailed(
-                                "missing FLV NAL length declaration".into(),
-                            )
-                        })?
-                    }
+                    VideoCodecCommon::AVC | VideoCodecCommon::HEVC => self
+                        .video
+                        .and_then(|(_, width)| width)
+                        .ok_or(FlvAdapterError::MissingNaluLength(codec))?,
                     _ => 4,
                 }
             }
@@ -91,14 +91,11 @@ fn encode_frame(
     emit_mod_ex: bool,
 ) -> FlvAdapterResult<(FLVTag, Option<u8>)> {
     if !matches!(nalu_size_length, 1 | 2 | 4) {
-        return Err(FlvAdapterError::RemuxFailed(format!(
-            "invalid FLV NAL width: {nalu_size_length}"
-        )));
+        return Err(FlvAdapterError::InvalidNaluWidth(nalu_size_length));
     }
     let dts_ns = frame.get_decode_timestamp_ns();
-    let timestamp = u32::try_from(dts_ns / 1_000_000).map_err(|_| {
-        FlvAdapterError::RemuxFailed(format!("FLV timestamp out of range: {dts_ns} ns"))
-    })?;
+    let timestamp = u32::try_from(dts_ns / 1_000_000)
+        .map_err(|source| FlvAdapterError::TimestampOutOfRange { dts_ns, source })?;
     let fraction = (dts_ns % 1_000_000) as u32;
     let mod_ex = (emit_mod_ex && fraction > 0).then_some(fraction);
 
@@ -137,33 +134,53 @@ fn encode_frame(
             payload,
         } => {
             if payload.codec_id() != frame_info.codec_id {
-                return Err(FlvAdapterError::RemuxFailed(
-                    "video payload does not match FLV codec".into(),
-                ));
+                return Err(FlvAdapterError::VideoCodecMismatch {
+                    declared: frame_info.codec_id,
+                    actual: payload.codec_id(),
+                });
             }
             let header = video_header(frame_info, mod_ex)?;
-            if payload.bytes_cnt(nalu_size_length as usize) > 0xff_ffff {
-                return Err(FlvAdapterError::RemuxFailed(
-                    "video payload exceeds FLV DataSize".into(),
-                ));
+            let bytes = payload.bytes_cnt(nalu_size_length as usize);
+            if bytes > MAX_TAG_DATA_BYTES {
+                return Err(FlvAdapterError::TagTooLarge {
+                    tag_type: FLVTagType::Video,
+                    bytes,
+                });
             }
-            let body = payload
-                .encode_with_to_bytes(NaluPackaging::LengthPrefixed {
-                    len_bytes: nalu_size_length,
-                })
-                .ctx(FlvAdapterError::EncodeVideo, |err| {
-                    frame!(
-                        "flv.encode_video",
-                        dts_ns,
-                        len_bytes = nalu_size_length,
-                        codec = frame_info.codec_id.get_codec_name()
-                    )
-                    .with_reason(err.diagnostic())
-                })?;
+            let encoded = payload.encode_with_to_bytes(NaluPackaging::LengthPrefixed {
+                len_bytes: nalu_size_length,
+            });
+            // Only the length-prefix preflight can reject a NAL without
+            // invalidating the active plan. Nested codec errors stay fatal.
+            let operation = match &encoded {
+                Err(CodecCommonError::Wire(WireCodecError::LengthOverflow { .. })) => {
+                    FlvAdapterError::NaluTooLarge
+                }
+                _ => FlvAdapterError::EncodeVideo,
+            };
+            let body = encoded.ctx(operation, |err| {
+                frame!(
+                    "flv.encode_video",
+                    dts_ns,
+                    len_bytes = nalu_size_length,
+                    codec = frame_info.codec_id.get_codec_name()
+                )
+                .with_reason(err.diagnostic())
+            })?;
             FLVTagBody::Video { header, body }
         }
         MediaFrame::VideoConfig { config, .. } => {
-            let (body, width) = video_config(config, dts_ns, mod_ex)?;
+            let (body, width) = video_config(config, dts_ns, mod_ex).ctx(
+                FlvAdapterError::EncodeVideoConfig,
+                |error| {
+                    frame!(
+                        "flv.encode_video_config",
+                        dts_ns,
+                        codec = VideoCodecCommon::from(config.as_ref()).get_codec_name()
+                    )
+                    .with_reason(error.diagnostic())
+                },
+            )?;
             declared_width = width;
             body
         }
@@ -186,11 +203,11 @@ fn audio_header(info: &AudioFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<
 }
 
 fn video_header(info: &VideoFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<VideoTagHeader> {
-    let cts_ms = i128::from(info.timestamp.pts_ms()) - i128::from(info.timestamp.dts_ms());
+    // Both values are u64 nanoseconds divided by 1_000_000, so even
+    // the largest possible signed difference fits in i64 milliseconds.
+    let cts_ms = info.timestamp.pts_ms() as i64 - info.timestamp.dts_ms() as i64;
     if !(-8_388_608..=8_388_607).contains(&cts_ms) {
-        return Err(FlvAdapterError::RemuxFailed(format!(
-            "FLV composition time out of range: {cts_ms} ms"
-        )));
+        return Err(FlvAdapterError::CompositionTimeOutOfRange { cts_ms });
     }
     let cts_ms = cts_ms as i32;
     if info.codec_id == VideoCodecCommon::AVC {
@@ -246,24 +263,20 @@ fn video_config(
             mod_ex,
         )),
     };
-    let missing = |codec: &str| {
-        FlvAdapterError::RemuxFailed(format!(
-            "missing {codec} decoder configuration record for flv video config"
-        ))
-    };
+    let missing = || FlvAdapterError::MissingDecoderRecord(frame_info.codec_id);
     let (body, width) = match config {
         VideoConfig::H264(cfg) => {
             let record = cfg
                 .avc_decoder_configuration_record
                 .as_ref()
-                .ok_or_else(|| missing("avc"))?;
+                .ok_or_else(missing)?;
             (
                 record.encode_to_bytes()?,
                 Some(record.length_size_minus_one + 1),
             )
         }
         VideoConfig::Hevc(cfg) => {
-            let record = cfg.to_or_get_hvcc()?.ok_or_else(|| missing("hevc"))?;
+            let record = cfg.to_or_get_hvcc()?.ok_or_else(missing)?;
             (
                 record.encode_to_bytes()?,
                 Some(record.length_size.byte_len()),
@@ -300,10 +313,11 @@ fn build_tag(timestamp: u32, body: FLVTagBody) -> FlvAdapterResult<FLVTag> {
                 .sum(),
         ),
     };
-    if size > 0xff_ffff {
-        return Err(FlvAdapterError::RemuxFailed(format!(
-            "oversize FLV payload: {size}"
-        )));
+    if size > MAX_TAG_DATA_BYTES {
+        return Err(FlvAdapterError::TagTooLarge {
+            tag_type,
+            bytes: size,
+        });
     }
     let data_size = size as u32;
     Ok(FLVTag {

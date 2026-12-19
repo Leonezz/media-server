@@ -280,7 +280,14 @@ mod tests {
             .write_flv_tag(&make_vp8_video_frame(timestamp, true))
             .unwrap_err();
         let report = yams_diagnostics::DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), "flv.remux");
+        assert_eq!(report.code(), "flv.timestamp");
+        assert!(matches!(
+            yams_diagnostics::find_source::<flv_adapter::errors::FlvAdapterError>(&error),
+            Some(flv_adapter::errors::FlvAdapterError::TimestampOutOfRange { dts_ns, .. })
+                if *dts_ns == timestamp * 1_000_000
+        ));
+        assert!(yams_diagnostics::find_source::<std::num::TryFromIntError>(&error).is_some());
+        assert_eq!(report.frames()[0].operation(), "http.flv_mux");
         assert!(
             report
                 .to_string()
