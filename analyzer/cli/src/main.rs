@@ -693,4 +693,74 @@ mod tests {
             Command::Capture { duration: 3, .. }
         ));
     }
+
+    #[test]
+    fn doctor_json_accepts_reordered_video_and_reports_genuine_pts_gap() {
+        use analyzer_core::{
+            ByteSource, CodecKind, FrameKind, InputFormat, MediaFrame, MediaTrack, SessionBuilder,
+            SessionOrigin, TrackId, TrackKind, ingest::IngestDraft,
+        };
+
+        let make_session = |gap_ms: i64| {
+            let mut draft = IngestDraft {
+                tracks: vec![MediaTrack {
+                    id: TrackId(0),
+                    kind: TrackKind::Video,
+                    codec: CodecKind::H264,
+                    label: "Video".to_owned(),
+                    timescale: 1000,
+                    decoder_config: None,
+                    width: Some(1280),
+                    height: Some(720),
+                    sample_rate: None,
+                    channels: None,
+                }],
+                ..Default::default()
+            };
+            // Decode order jumps forward to frame at PTS 600ms before delivering 33..566ms.
+            let pts_order: Vec<i64> = [
+                0, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+            ]
+            .into_iter()
+            .map(|idx| idx * 33 + if idx >= 10 { gap_ms } else { 0 })
+            .collect();
+            for (i, pts_ms) in pts_order.into_iter().enumerate() {
+                let dts_ms = i as i64 * 33;
+                draft.frames.push(MediaFrame {
+                    id: FrameId(i as u32),
+                    track_id: TrackId(0),
+                    index: i,
+                    kind: if i == 0 {
+                        FrameKind::VideoKey
+                    } else {
+                        FrameKind::VideoDelta
+                    },
+                    codec: CodecKind::H264,
+                    dts_ms,
+                    pts_ms,
+                    cts_ms: pts_ms - dts_ms,
+                    duration_ms: Some(33),
+                    byte_range: 0..0,
+                    payload_range: 0..0,
+                    gop_index: 1,
+                    sub_units: Vec::new(),
+                    packet_ids: Vec::new(),
+                    is_corrupted: false,
+                    is_error_propagated: false,
+                    summary: format!("frame {i}"),
+                });
+            }
+            SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording).finish(
+                ByteSource::from_bytes("reordered.mp4", vec![].into()),
+                draft,
+            )
+        };
+
+        let clean_json = render_doctor_report(&make_session(0), ReportFormat::Json).unwrap();
+        assert!(!clean_json.contains("PTS_DISCONTINUITY"), "{clean_json}");
+
+        let gapped_json = render_doctor_report(&make_session(400), ReportFormat::Json).unwrap();
+        assert!(gapped_json.contains("PTS_DISCONTINUITY"), "{gapped_json}");
+        assert!(gapped_json.contains("330ms to 730ms"), "{gapped_json}");
+    }
 }

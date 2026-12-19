@@ -568,6 +568,11 @@ fn hls_discontinuities_count_each_presentation_once_without_rewriting_clocks() {
     assert_eq!(replay.frames.len(), 2 * single.frames.len());
     assert_eq!(single.mp4_presentation_count(), 1);
     assert_eq!(replay.mp4_presentation_count(), 2);
+    assert!(
+        replay.diagnostics.is_empty(),
+        "unexpected diagnostics across HLS discontinuity: {:?}",
+        replay.diagnostics
+    );
     let twice = 2 * single.summary.duration_ms;
     assert!(
         (twice..=twice + 1).contains(&replay.summary.duration_ms),
