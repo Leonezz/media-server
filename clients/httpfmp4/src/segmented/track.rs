@@ -46,6 +46,8 @@ impl MediaProgress {
     }
 }
 
+const SUB_SAMPLE_TOLERANCE_NS: i128 = 1_000_000;
+
 /// Only compare against positions committed *before* this response. A response
 /// may itself contain distinct samples with identical decode times.
 #[derive(Default)]
@@ -53,6 +55,8 @@ pub struct SegmentContinuation<'a> {
     after: MediaProgress,
     progress: Option<&'a mut MediaProgress>,
     timestamp_shift_ns: i128,
+    video_preroll_allowance_ns: i128,
+    video_dts_floor: Option<u64>,
     discontinuity_sequence: Option<u64>,
     probe: Option<&'a mut AccessPointProbe>,
 }
@@ -69,9 +73,18 @@ impl<'a> SegmentContinuation<'a> {
             after: *progress,
             progress: Some(progress),
             timestamp_shift_ns,
+            video_preroll_allowance_ns: 0,
+            video_dts_floor: None,
             discontinuity_sequence: None,
             probe: None,
         }
+    }
+
+    /// Allow a higher-preroll replacement video representation to admit its
+    /// access point while keeping transition DTS monotonic and PTS aligned.
+    pub fn with_video_preroll_allowance(mut self, allowance_ns: i128) -> Self {
+        self.video_preroll_allowance_ns = allowance_ns.max(0);
+        self
     }
 
     /// Identify this response's source clock without retiming its samples.
@@ -110,25 +123,76 @@ impl<'a> SegmentContinuation<'a> {
         }
     }
 
+    fn map_inband_config(&self, frame: &mut MediaFrame) -> Result<(), Mp4AdapterError> {
+        if self.timestamp_shift_ns == 0 {
+            return Ok(());
+        }
+        let overflow =
+            || Mp4AdapterError::InvalidFragment("shifted sample timestamp out of range".into());
+        let shift = |t: u64| -> Result<u64, Mp4AdapterError> {
+            let shifted = i128::from(t)
+                .checked_add(self.timestamp_shift_ns)
+                .ok_or_else(overflow)?;
+            if shifted > i128::from(u64::MAX) {
+                return Err(overflow());
+            }
+            Ok(u64::try_from(shifted.max(0)).expect("clamped within u64"))
+        };
+        match frame {
+            MediaFrame::VideoConfig { timestamp_nano, .. }
+            | MediaFrame::AudioConfig { timestamp_nano, .. } => {
+                *timestamp_nano = shift(*timestamp_nano)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn map_sample(&mut self, frame: &mut MediaFrame) -> Result<bool, Mp4AdapterError> {
+        let is_video = matches!(frame, MediaFrame::Video { .. });
         let Some(last) = self.after.position(frame) else {
             return Ok(true);
         };
         let overflow =
             || Mp4AdapterError::InvalidFragment("shifted sample timestamp out of range".into());
         let shift = |t| {
-            i128::from(t)
+            let shifted = i128::from(t)
                 .checked_add(self.timestamp_shift_ns)
-                .ok_or_else(overflow)
+                .ok_or_else(overflow)?;
+            if shifted > i128::from(u64::MAX) {
+                return Err(overflow());
+            }
+            Ok(shifted)
         };
-        let dts = shift(frame.get_decode_timestamp_ns())?;
-        if last.is_some_and(|t| dts <= i128::from(t)) {
+        let mut dts = shift(frame.get_decode_timestamp_ns())?;
+        let pts = shift(frame.get_presentation_timestamp_ns())?;
+        let mut adjusted_dts = false;
+        if let Some(last_dts) = *last {
+            let allowance = if is_video {
+                self.video_preroll_allowance_ns
+            } else {
+                0
+            };
+            if allowance > 0 {
+                if dts.saturating_add(allowance) <= i128::from(last_dts) {
+                    return Ok(false);
+                }
+                let floor = self.video_dts_floor.unwrap_or(last_dts);
+                if dts <= i128::from(floor) {
+                    dts = i128::from(floor.saturating_add(1));
+                    adjusted_dts = true;
+                }
+                self.video_dts_floor = Some(u64::try_from(dts.max(0)).map_err(|_| overflow())?);
+            } else if dts <= i128::from(last_dts) {
+                return Ok(false);
+            }
+        } else if dts < -SUB_SAMPLE_TOLERANCE_NS && pts < -SUB_SAMPLE_TOLERANCE_NS {
+            // Genuine pre-Period lead-in packet straddling the Period origin.
             return Ok(false);
         }
-        if self.timestamp_shift_ns != 0 {
-            let dts = u64::try_from(dts).map_err(|_| overflow())?;
-            let pts = u64::try_from(shift(frame.get_presentation_timestamp_ns())?)
-                .map_err(|_| overflow())?;
+        if self.timestamp_shift_ns != 0 || adjusted_dts {
+            let dts = u64::try_from(dts.max(0)).map_err(|_| overflow())?;
+            let pts = u64::try_from(pts.max(0)).map_err(|_| overflow())?;
             frame.set_decode_timestamp_ns(dts);
             frame.set_presentation_timestamp_ns(pts);
         }
@@ -198,7 +262,13 @@ impl AccessPointProbe {
         matches!(self.state, ProbeState::Rejected)
     }
 
-    fn gate(&mut self, out: &mut Vec<SequencedMediaFrame>, initial: usize, now: Instant) {
+    fn gate(
+        &mut self,
+        out: &mut Vec<SequencedMediaFrame>,
+        initial: usize,
+        now: Instant,
+        audio_only: bool,
+    ) {
         self.start(now, self.limits);
         let expired = self.remaining(now).is_zero();
         let ProbeState::Waiting { prefix, bytes } = &mut self.state else {
@@ -208,22 +278,28 @@ impl AccessPointProbe {
             return;
         };
         let batch = &out[initial..];
-        let first_video = batch
-            .iter()
-            .position(|item| matches!(item.frame, MediaFrame::Video { .. }));
+        let access = batch.iter().position(|item| {
+            if audio_only {
+                matches!(item.frame, MediaFrame::Audio { .. })
+            } else {
+                matches!(item.frame, MediaFrame::Video { .. })
+            }
+        });
         // Charge exactly the pre-roll, independent of how HTTP grouped the boxes.
-        let pre_roll = &batch[..first_video.unwrap_or(batch.len())];
+        let pre_roll = &batch[..access.unwrap_or(batch.len())];
         *bytes = pre_roll.iter().fold(*bytes, |sum, item| {
             sum.saturating_add(item.frame.retained_bytes())
         });
+        let bad_access =
+            !audio_only && access.is_some_and(|i| !batch[i].frame.is_video_key_frame());
         if expired
             || *bytes > self.limits.max_bytes()
             || prefix.len().saturating_add(pre_roll.len()) > self.limits.max_frames()
-            || first_video.is_some_and(|i| !batch[i].frame.is_video_key_frame())
+            || bad_access
         {
             self.state = ProbeState::Rejected;
             out.truncate(initial);
-        } else if first_video.is_some() {
+        } else if access.is_some() {
             out.splice(initial..initial, prefix.drain(..));
             self.state = ProbeState::Accepted;
         } else {
@@ -271,6 +347,11 @@ impl TrackInput<'_> {
             *self.awaiting_video_keyframe = false;
         }
 
+        let audio_only = self
+            .demux
+            .file_info()
+            .is_some_and(|info| info.video_codec.is_none());
+        let in_mdat = self.demux.last_batch_in_mdat();
         let mut valid = Ok(());
         let mut index = 0;
         let active = self.continuation.active();
@@ -281,6 +362,19 @@ impl TrackInput<'_> {
             }
             if valid.is_err() {
                 return false;
+            }
+            let rel_idx = index - initial - 1;
+            if in_mdat.get(rel_idx).copied().unwrap_or(false)
+                && matches!(
+                    item.frame,
+                    MediaFrame::VideoConfig { .. } | MediaFrame::AudioConfig { .. }
+                )
+            {
+                if let Err(err) = self.continuation.map_inband_config(&mut item.frame) {
+                    valid = Err(err);
+                    return false;
+                }
+                return true;
             }
             match self.continuation.map_sample(&mut item.frame) {
                 Ok(false) => return false,
@@ -306,8 +400,12 @@ impl TrackInput<'_> {
             }
             true
         });
+        if let Err(err) = valid {
+            out.truncate(initial);
+            return Err(err.into());
+        }
         if let Some(probe) = &mut self.continuation.probe {
-            probe.gate(out, initial, now);
+            probe.gate(out, initial, now, audio_only);
             if probe.is_accepted() {
                 *self.awaiting_video_keyframe = false;
             }
@@ -315,7 +413,6 @@ impl TrackInput<'_> {
         for item in &out[initial..] {
             self.continuation.record(&item.frame);
         }
-        valid?;
         decoded
     }
 }
@@ -331,22 +428,101 @@ mod tests {
         frame.set_decode_timestamp_ns(100);
         frame.set_presentation_timestamp_ns(80);
         let mut progress = MediaProgress::default();
+        // Sub-sample negative rounding and negative trun v1 CTS clamp cleanly to 0.
         let mut input = SegmentContinuation::resume_at(&mut progress, -90);
-        assert!(input.map_sample(&mut frame).is_err());
-        assert_eq!(frame.get_decode_timestamp_ns(), 100);
-        assert_eq!(frame.get_presentation_timestamp_ns(), 80);
+        assert!(input.map_sample(&mut frame).unwrap());
+        assert_eq!(frame.get_decode_timestamp_ns(), 10);
+        assert_eq!(frame.get_presentation_timestamp_ns(), 0);
+        // Genuine pre-Period lead-in packet straddling PeriodStart is dropped when last.is_none().
+        let mut lead_in = build_240_frame_4s_60fps_batch().remove(1).frame;
+        lead_in.set_decode_timestamp_ns(1_000_000);
+        lead_in.set_presentation_timestamp_ns(1_000_000);
+        let mut input = SegmentContinuation::resume_at(&mut progress, -21_333_333);
+        assert!(!input.map_sample(&mut lead_in).unwrap());
+        // Sub-sample rounding (-6_803 ns) clamps cleanly to 0 instead of failing.
+        let mut sub_sample = build_240_frame_4s_60fps_batch().remove(1).frame;
+        sub_sample.set_decode_timestamp_ns(10_000);
+        sub_sample.set_presentation_timestamp_ns(10_000);
+        let mut input = SegmentContinuation::resume_at(&mut progress, -16_803);
+        assert!(input.map_sample(&mut sub_sample).unwrap());
+        assert_eq!(sub_sample.get_decode_timestamp_ns(), 0);
+        assert_eq!(sub_sample.get_presentation_timestamp_ns(), 0);
+        // Normal shift preserves signed CTS and deduplication.
+        let mut frame = build_240_frame_4s_60fps_batch().remove(1).frame;
+        frame.set_decode_timestamp_ns(100);
+        frame.set_presentation_timestamp_ns(80);
         let mut input = SegmentContinuation::resume_at(&mut progress, -70);
         assert!(input.map_sample(&mut frame).unwrap());
         assert_eq!(frame.get_decode_timestamp_ns(), 30);
         assert_eq!(frame.get_presentation_timestamp_ns(), 10);
         input.record(&frame);
-        // Already delivered video may precede zero on the candidate clock.
         let mut input = SegmentContinuation::resume_at(&mut progress, -70);
         assert!(!input.map_sample(&mut frame).unwrap());
+        // Overflow (i128 / u64::MAX) fails without mutating the sample.
         let mut input = SegmentContinuation::resume_at(&mut progress, i128::MAX);
         assert!(input.map_sample(&mut frame).is_err());
         assert_eq!(frame.get_decode_timestamp_ns(), 30);
         assert_eq!(frame.get_presentation_timestamp_ns(), 10);
+        let mut input = SegmentContinuation::resume_at(&mut progress, i128::from(u64::MAX));
+        assert!(input.map_sample(&mut frame).is_err());
+        assert_eq!(frame.get_decode_timestamp_ns(), 30);
+        assert_eq!(frame.get_presentation_timestamp_ns(), 10);
+    }
+
+    #[test]
+    fn higher_preroll_video_continuation_keeps_idr_monotonic_with_aligned_pts() {
+        let mut progress = MediaProgress::default();
+        let mut prev = build_240_frame_4s_60fps_batch().remove(1).frame;
+        prev.set_decode_timestamp_ns(1_950_000_000);
+        prev.set_presentation_timestamp_ns(1_950_000_000);
+        let mut first = SegmentContinuation::resume(&mut progress);
+        assert!(first.map_sample(&mut prev).unwrap());
+        first.record(&prev);
+
+        let mut idr = build_240_frame_4s_60fps_batch().remove(1).frame;
+        idr.set_decode_timestamp_ns(1_900_000_000);
+        idr.set_presentation_timestamp_ns(2_000_000_000);
+        let mut switch = SegmentContinuation::resume_at(&mut progress, 0)
+            .with_video_preroll_allowance(100_000_000);
+        assert!(switch.map_sample(&mut idr).unwrap());
+        assert!(idr.get_decode_timestamp_ns() > 1_950_000_000);
+        assert_eq!(idr.get_presentation_timestamp_ns(), 2_000_000_000);
+    }
+
+    #[test]
+    fn audio_only_probe_accepts_first_audio_and_inband_config_shifts() {
+        use codec_common::{
+            FrameType,
+            audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+        };
+        let now = Instant::now();
+        let audio_frame = SequencedMediaFrame {
+            frame_seq: 1,
+            received_at: now,
+            frame: MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    1_000_000,
+                ),
+                payload: tokio_util::bytes::Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+            },
+        };
+        let mut probe = AccessPointProbe::default();
+        let mut out = vec![audio_frame];
+        probe.gate(&mut out, 0, now, true);
+        assert!(probe.is_accepted());
+        assert_eq!(out.len(), 1);
+
+        let mut cfg = build_240_frame_4s_60fps_batch().remove(0).frame;
+        cfg.set_decode_timestamp_ns(500_000_000);
+        let mut progress = MediaProgress::default();
+        let cont = SegmentContinuation::resume_at(&mut progress, 250_000_000);
+        cont.map_inband_config(&mut cfg).unwrap();
+        assert_eq!(cfg.get_decode_timestamp_ns(), 750_000_000);
     }
 
     #[test]
@@ -369,12 +545,12 @@ mod tests {
                 probe.start(now, QueueLimits::new(1, bytes, age).unwrap());
                 let mut out = vec![frames[0].clone(); count];
                 if split {
-                    probe.gate(&mut out, 0, now);
+                    probe.gate(&mut out, 0, now, false);
                     assert!(out.is_empty());
                     probe.start(now + elapsed, DeliveryPolicy::ordered().limits());
                 }
                 out.push(frames[sample].clone());
-                probe.gate(&mut out, 0, now + elapsed);
+                probe.gate(&mut out, 0, now + elapsed, false);
                 assert_eq!(probe.is_accepted(), accepted);
                 assert_eq!(probe.is_rejected(), !accepted);
                 if accepted {

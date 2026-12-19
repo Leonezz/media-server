@@ -280,6 +280,18 @@ impl DemuxTracks {
         -first
     }
 
+    pub(crate) fn declared_preroll_ns(&self) -> i128 {
+        self.preroll_ns(&[])
+    }
+
+    pub(crate) fn timeline_shift_ns(&self) -> Option<i128> {
+        self.timeline_shift_ns
+    }
+
+    pub(crate) fn reset_timeline(&mut self) {
+        self.timeline_shift_ns = None;
+    }
+
     /// Separately initialized renditions share a presentation clock. Account
     /// for both edit lists before either decoder normalizes its first sample.
     /// A replacement inherits the offset already used for delivered media.
