@@ -22,12 +22,12 @@ pub struct QueueLimits {
 pub const DURATION_HEADROOM: Duration = Duration::from_secs(3600);
 
 pub fn validate_duration(duration: Duration) -> Result<(), InvalidLimits> {
+    let Some(with_headroom) = duration.checked_add(DURATION_HEADROOM) else {
+        return Err(InvalidLimits);
+    };
     if duration.is_zero()
-        || i64::try_from(duration.as_nanos()).is_err()
-        || duration
-            .checked_add(DURATION_HEADROOM)
-            .and_then(|d| Instant::now().checked_add(d))
-            .is_none()
+        || i64::try_from(with_headroom.as_nanos()).is_err()
+        || Instant::now().checked_add(with_headroom).is_none()
     {
         return Err(InvalidLimits);
     }
@@ -608,6 +608,10 @@ mod tests {
         );
         assert_eq!(
             DeliveryPolicy::try_ordered(Duration::ZERO),
+            Err(InvalidLimits)
+        );
+        assert_eq!(
+            DeliveryPolicy::try_ordered(Duration::from_secs(9_223_372_035)),
             Err(InvalidLimits)
         );
         assert_eq!(

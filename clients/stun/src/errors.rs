@@ -14,7 +14,7 @@ pub enum StunClientError {
     #[context(from = StunMessageError, diagnostic)]
     #[error("invalid STUN message")]
     Message,
-    #[error("STUN timeout exceeds representable clock range")]
+    #[error("STUN timeout must be positive and within representable clock range")]
     InvalidTimeout,
     #[context]
     #[error("STUN transport deadline exceeded")]

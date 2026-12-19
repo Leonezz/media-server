@@ -206,11 +206,21 @@ impl<T: WireTap> MoqClient<T> {
         self.pull_loop(url, sink, control_rx).await
     }
 
-    fn setup_deadline(&self) -> MoqClientResult<Instant> {
-        time::Instant::now()
+    fn prepare_connect(&self, url: &str) -> MoqClientResult<(crate::url::MoqTargetUrl, Instant)> {
+        let target = crate::url::MoqTargetUrl::parse(url)?;
+        media_core::delivery::validate_duration(self.config.setup_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        media_core::delivery::validate_duration(self.config.idle_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        if let Some(keep_alive) = self.config.keep_alive_interval {
+            media_core::delivery::validate_duration(keep_alive)
+                .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        }
+        let deadline = time::Instant::now()
             .checked_add(self.config.setup_timeout)
             .map(time::Instant::into_std)
-            .ok_or_else(|| moq_proto::errors::MoqProtoError::TimeoutOverflow("setup").into())
+            .ok_or(client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        Ok((target, deadline))
     }
 
     async fn pull_loop<S: FrameSink, C: Into<MoqControl> + Send>(
@@ -219,6 +229,7 @@ impl<T: WireTap> MoqClient<T> {
         sink: S,
         mut control_rx: Option<mpsc::Receiver<C>>,
     ) -> MoqClientResult<()> {
+        let (target, setup_deadline) = self.prepare_connect(url)?;
         let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
         let mode = MoqSessionMode::PullSubscribe {
@@ -227,7 +238,6 @@ impl<T: WireTap> MoqClient<T> {
             filter: self.config.subscription_filter,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let session = match await_setup_with_controls(
             setup_deadline,
@@ -235,7 +245,7 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(url, mode, setup_deadline),
+            self.bind_and_connect(target, mode, setup_deadline),
         )
         .await?
         {
@@ -256,19 +266,21 @@ impl<T: WireTap> MoqClient<T> {
         start: Location,
         end: Location,
     ) -> MoqClientResult<MoqFetchBatch> {
+        let (target, setup_deadline) = self.prepare_connect(url)?;
         let mode = MoqSessionMode::PullFetch {
             track_name: track_name.to_owned(),
             start,
             end,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let stage = mode.setup_stage();
         let mut session = time::timeout_at(
             time::Instant::from_std(setup_deadline),
-            self.config
-                .session
-                .until_cancelled(self.bind_and_connect(url, mode, setup_deadline)),
+            self.config.session.until_cancelled(self.bind_and_connect(
+                target,
+                mode,
+                setup_deadline,
+            )),
         )
         .await
         .map_err(|_| MoqClientError::Timeout(stage))??;
@@ -296,11 +308,11 @@ impl<T: WireTap> MoqClient<T> {
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
         keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
     ) -> MoqClientResult<()> {
+        let (target, setup_deadline) = self.prepare_connect(url)?;
         let mode = MoqSessionMode::Push {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let mut session = match await_setup_with_controls(
             setup_deadline,
@@ -308,7 +320,7 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(url, mode, setup_deadline),
+            self.bind_and_connect(target, mode, setup_deadline),
         )
         .await?
         {

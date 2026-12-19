@@ -19,6 +19,7 @@ use crate::{
             protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
             synthetic::spawn_synthetic_source,
         },
+        validate_timeout,
     },
     target::{Direction, detect_protocol},
 };
@@ -48,6 +49,11 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             })
         })
         .collect::<ClientResult<Vec<_>>>()?;
+    validate_timeout("connect_timeout", global.connect_timeout)?;
+    validate_timeout("idle_timeout", global.idle_timeout)?;
+    if let Some(d) = args.duration {
+        validate_timeout("duration", d)?;
+    }
     let input = (args.input != "synthetic" && !is_url(&args.input)).then(|| Path::new(&args.input));
     let tap = prepare_outputs(
         input,
@@ -59,6 +65,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     )?;
 
     let cancel = CancellationToken::new();
+    let setup_guard = cancel.clone().drop_guard();
 
     let source = if args.input == "synthetic" {
         spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
@@ -135,6 +142,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         })
         .collect::<ClientResult<Vec<_>>>()?;
 
+    let _ = setup_guard.disarm();
     let pipeline = run_with_tap(
         source,
         sinks,

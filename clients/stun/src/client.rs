@@ -87,6 +87,9 @@ impl<T: WireTap> StunClient<T> {
         server_addr: SocketAddr,
         request: Message,
     ) -> StunClientResult<CompletedStunTx<()>> {
+        if !self.tx_config.is_representable(false) {
+            return Err(StunClientError::InvalidTimeout);
+        }
         let socket = UdpSocket::bind(self.local_addr)
             .await
             .ctx(StunClientError::Io, |e| {
@@ -180,6 +183,13 @@ impl<T: WireTap> StunClient<T> {
         server_addr: SocketAddr,
         request: Message,
     ) -> StunClientResult<CompletedStunTx<()>> {
+        if !self.tx_config.is_representable(true) {
+            return Err(StunClientError::InvalidTimeout);
+        }
+        let connect_t0 = Instant::now();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.tx_config.reliable_timeout)
+            .ok_or(StunClientError::InvalidTimeout)?;
         let tcp_socket = if self.local_addr.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
@@ -194,10 +204,6 @@ impl<T: WireTap> StunClient<T> {
                         .with_reason(e.diagnostic())
                 })?;
         }
-        let connect_t0 = Instant::now();
-        let deadline = tokio::time::Instant::now()
-            .checked_add(self.tx_config.reliable_timeout)
-            .ok_or(StunClientError::InvalidTimeout)?;
         let stream = tokio::time::timeout_at(deadline, tcp_socket.connect(server_addr))
             .await
             .ctx(StunClientError::Timeout, |_| frame!("stun.tcp.connect"))?
@@ -375,5 +381,66 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_timeouts_fail_before_binding_sockets() {
+        let occupied_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let occupied_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+
+        for cfg in [
+            StunTxConfig {
+                initial_rto: Duration::ZERO,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::from_millis(500),
+                max_transmissions: 1,
+                rm_multiplier: 0,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::MAX,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::from_secs(250_000_000),
+                max_transmissions: 7,
+                rm_multiplier: 16,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::from_secs(9_000_000),
+                max_transmissions: u32::MAX,
+                rm_multiplier: 16,
+                ..Default::default()
+            },
+        ] {
+            let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
+                .finish(Signing::fingerprint())
+                .unwrap();
+            let err = StunClient::new(Protocol::Udp, occupied_udp.local_addr().unwrap())
+                .with_tx_config(cfg)
+                .request(peer, req)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, StunClientError::InvalidTimeout), "{err:?}");
+        }
+
+        for bad_reliable in [Duration::ZERO, Duration::MAX] {
+            let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
+                .finish(Signing::fingerprint())
+                .unwrap();
+            let err = StunClient::new(Protocol::Tcp, occupied_tcp.local_addr().unwrap())
+                .with_tx_config(StunTxConfig {
+                    reliable_timeout: bad_reliable,
+                    ..Default::default()
+                })
+                .request(peer, req)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, StunClientError::InvalidTimeout), "{err:?}");
+        }
     }
 }

@@ -23,6 +23,7 @@ use crate::{
             protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
             synthetic::spawn_synthetic_source,
         },
+        validate_timeout,
     },
     tap::ClientTap,
     target::{ProtocolKind, build_http_config, fetch_server_info, http_get_json},
@@ -52,6 +53,9 @@ pub struct MatrixReport {
 
 pub async fn execute(mut global: GlobalOpts, args: MatrixArgs) -> ClientResult<MatrixReport> {
     super::reject_tap_out(&global, "matrix")?;
+    validate_timeout("connect_timeout", global.connect_timeout)?;
+    validate_timeout("idle_timeout", global.idle_timeout)?;
+    let group_budget = matrix_group_budget(args.case_duration, args.egress.len())?;
     let http_url = Url::parse(&args.http)?;
     let host = http_url
         .host_str()
@@ -91,6 +95,7 @@ pub async fn execute(mut global: GlobalOpts, args: MatrixArgs) -> ClientResult<M
             ingest,
             &args.egress,
             args.case_duration,
+            group_budget,
         )
         .await;
         cases.extend(ingest_cases);
@@ -152,6 +157,28 @@ pub async fn execute(mut global: GlobalOpts, args: MatrixArgs) -> ClientResult<M
     })
 }
 
+fn matrix_group_budget(case_duration: Duration, egress_count: usize) -> ClientResult<Duration> {
+    validate_timeout("case_duration", case_duration)?;
+    let mult = u32::try_from(egress_count)
+        .ok()
+        .and_then(|n| n.checked_add(2))
+        .ok_or_else(|| {
+            ClientError::InvalidArgument(
+                "case_duration budget overflows representable clock range".into(),
+            )
+        })?;
+    let budget = case_duration
+        .checked_mul(mult)
+        .and_then(|d| d.checked_add(Duration::from_secs(10)))
+        .ok_or_else(|| {
+            ClientError::InvalidArgument(
+                "case_duration budget overflows representable clock range".into(),
+            )
+        })?;
+    validate_timeout("case_duration", budget)?;
+    Ok(budget)
+}
+
 fn matrix_synthetic_args() -> SyntheticArgs {
     SyntheticArgs {
         gop: 15,
@@ -172,6 +199,7 @@ async fn run_ingest_group(
     ingest: MatrixIngest,
     egresses: &[MatrixEgress],
     case_duration: Duration,
+    total_budget: Duration,
 ) -> Vec<MatrixCaseResult> {
     if egresses.is_empty() {
         return Vec::new();
@@ -238,9 +266,6 @@ async fn run_ingest_group(
                     .collect();
             }
         };
-    let total_budget = case_duration
-        .saturating_mul(egresses.len() as u32 + 2)
-        .saturating_add(Duration::from_secs(10));
     let mut push_handle = tokio::spawn(run_fanout_pump(
         push_src,
         vec![push_sink],

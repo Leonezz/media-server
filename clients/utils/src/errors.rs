@@ -116,7 +116,7 @@ pub enum ClientUtilsError {
     DeliveryTimeout,
     #[error("media sink closed")]
     SinkClosed,
-    #[error("timeout exceeds representable clock range")]
+    #[error("timeout must be positive and within representable clock range")]
     InvalidTimeout,
     #[error("dial timed out during {0:?}")]
     DialTimeout(crate::dial::DialStage),

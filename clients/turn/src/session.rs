@@ -104,6 +104,9 @@ impl<T: WireTap> TurnClientSession<T> {
         config: TurnClientConfig,
         mut tap: T,
     ) -> TurnClientResult<(TurnClientHandle, mpsc::Receiver<RelayedPeerDatagram>, Self)> {
+        if !config.tx_config.is_representable(config.reliable_transport) {
+            return Err(TurnClientError::InvalidTimeout);
+        }
         let socket = UdpSocket::bind(local_bind)
             .await
             .ctx(TurnClientError::Io, |e| {
@@ -524,5 +527,40 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_tx_config_fails_before_binding_socket() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for tx_config in [
+            stun_proto::tx_pool::StunTxConfig {
+                initial_rto: Duration::ZERO,
+                ..Default::default()
+            },
+            stun_proto::tx_pool::StunTxConfig {
+                initial_rto: Duration::from_millis(500),
+                max_transmissions: 1,
+                rm_multiplier: 0,
+                ..Default::default()
+            },
+            stun_proto::tx_pool::StunTxConfig {
+                initial_rto: Duration::from_secs(250_000_000),
+                max_transmissions: 7,
+                rm_multiplier: 16,
+                ..Default::default()
+            },
+            stun_proto::tx_pool::StunTxConfig {
+                initial_rto: Duration::MAX,
+                ..Default::default()
+            },
+        ] {
+            let mut cfg = TurnClientConfig::new("127.0.0.1:3478".parse().unwrap(), "u", "p");
+            cfg.tx_config = tx_config;
+            let Err(err) = TurnClientSession::allocate(occupied.local_addr().unwrap(), cfg).await
+            else {
+                panic!("expected InvalidTimeout");
+            };
+            assert!(matches!(err, TurnClientError::InvalidTimeout), "{err:?}");
+        }
     }
 }

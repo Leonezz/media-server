@@ -131,11 +131,7 @@ impl<T: WireTap> RtspClient<T> {
             self.config.engine.base_local_ssrc = rand::rng().random();
         }
         async move {
-            if target.url_credentials.is_some() && self.config.engine.auth.is_some() {
-                return Err(RtspClientError::InvalidUrl(
-                    "conflicting credentials".into(),
-                ));
-            }
+            self.validate_target(&target)?;
             let mut forced_tcp = false;
             loop {
                 let mut session = self

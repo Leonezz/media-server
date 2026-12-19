@@ -129,23 +129,43 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         Ok(Some(offer))
     }
 
+    pub(super) fn prepare_signaling(
+        &self,
+        url: &str,
+    ) -> WebRtcClientResult<(Url, Arc<HttpClient<B>>)> {
+        let target = Url::parse(url)?;
+        media_core::delivery::validate_duration(self.config.http.connect_timeout)
+            .map_err(|_| ClientUtilsError::InvalidTimeout)?;
+        media_core::delivery::validate_duration(self.config.ice_timeout)
+            .map_err(|_| ClientUtilsError::InvalidTimeout)?;
+        let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
+        Ok((target, http))
+    }
+
     pub(super) async fn run_session<M: Media, C: Into<WebRtcControl> + Send>(
         &self,
         url: &str,
         media: M,
         controls: Option<mpsc::Receiver<C>>,
     ) -> WebRtcClientResult<()> {
-        let target = Url::parse(url)?;
-        time::Instant::now()
-            .checked_add(self.config.ice_timeout)
-            .ok_or(WebRtcClientError::Timeout("ICE establishment"))?;
-        let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
+        let (target, http) = self.prepare_signaling(url)?;
+        self.run_session_prepared(target, http, media, controls)
+            .await
+    }
+
+    pub(super) async fn run_session_prepared<M: Media, C: Into<WebRtcControl> + Send>(
+        &self,
+        target: Url,
+        http: Arc<HttpClient<B>>,
+        media: M,
+        controls: Option<mpsc::Receiver<C>>,
+    ) -> WebRtcClientResult<()> {
         // OPTIONS, POST and answer processing share a signaling deadline.
         // Keep the resource owner outside this timeout so an incomplete
         // response body still results in exactly one bounded DELETE.
         let deadline = time::Instant::now()
             .checked_add(self.config.http.connect_timeout)
-            .ok_or(WebRtcClientError::Timeout("signaling"))?;
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let mut controls = Inbox::new(controls);
         let Some(options_servers) = self
             .config
@@ -163,7 +183,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let ice_now = time::Instant::now();
         ice_now
             .checked_add(self.config.ice_timeout)
-            .ok_or(WebRtcClientError::Timeout("ICE establishment"))?;
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let mut ice = self.build_initial_ice_agent(
             ice_now.into_std(),
             IceRole::Controlling,
@@ -1199,27 +1219,61 @@ mod tests {
 
     #[tokio::test]
     async fn ice_timeout_overflow_is_rejected_cleanly_before_signaling() {
-        let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
-            transport_policy: IceTransportPolicy::TcpOnly,
-            ice_timeout: Duration::MAX,
-            ..Default::default()
-        });
-        let (_tx, rx) = mpsc::channel(1);
-        let err = client
-            .push_with_spec(
-                "http://127.0.0.1:8000/whip/live/overflow",
-                WhipPublishSpec {
-                    video_codec: Some(RtpVideoCodec::Vp8),
+        for bad in [Duration::ZERO, Duration::MAX] {
+            for cfg in [
+                WebRtcClientConfig {
+                    transport_policy: IceTransportPolicy::TcpOnly,
+                    ice_timeout: bad,
                     ..Default::default()
                 },
-                rx,
-                None,
-            )
-            .await
-            .expect_err("overflowing ice_timeout must be rejected");
-        assert!(
-            matches!(err, WebRtcClientError::Timeout("ICE establishment")),
-            "expected Timeout(\"ICE establishment\"), got {err:?}"
-        );
+                WebRtcClientConfig {
+                    transport_policy: IceTransportPolicy::TcpOnly,
+                    http: client_utils::http::HttpClientConfig {
+                        connect_timeout: bad,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ] {
+                let client = WebRtcClient::<MockHttpBackend>::with_backend(cfg);
+                let (_tx, rx) = mpsc::channel(1);
+                let err = client
+                    .push_with_spec(
+                        "http://127.0.0.1:8000/whip/live/overflow",
+                        WhipPublishSpec {
+                            video_codec: Some(RtpVideoCodec::Vp8),
+                            ..Default::default()
+                        },
+                        rx,
+                        None,
+                    )
+                    .await
+                    .expect_err("invalid timeout must be rejected before signaling");
+                assert!(
+                    matches!(
+                        err,
+                        WebRtcClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                    ),
+                    "expected InvalidTimeout, got {err:?}"
+                );
+
+                // Auto-probing `push` must also reject immediately without waiting on an idle channel.
+                let (_held_tx, idle_rx) = mpsc::channel(1);
+                let err = time::timeout(
+                    Duration::from_millis(100),
+                    client.push("http://127.0.0.1:8000/whip/live/overflow", idle_rx, None),
+                )
+                .await
+                .expect("invalid timeout must fail before publication::probe")
+                .expect_err("invalid timeout must be rejected");
+                assert!(
+                    matches!(
+                        err,
+                        WebRtcClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                    ),
+                    "expected InvalidTimeout, got {err:?}"
+                );
+            }
+        }
     }
 }

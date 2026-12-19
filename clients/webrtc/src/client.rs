@@ -259,6 +259,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         mut frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
     ) -> WebRtcClientResult<()> {
+        let (target, http) = self.prepare_signaling(url)?;
         let Some((spec, buffered)) = self
             .config
             .session
@@ -267,8 +268,13 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         else {
             return Ok(());
         };
-        self.run_session(url, Publication::new(spec, buffered, frame_rx), control_rx)
-            .await
+        self.run_session_prepared(
+            target,
+            http,
+            Publication::new(spec, buffered, frame_rx),
+            control_rx,
+        )
+        .await
     }
 
     /// Push live `MediaFrame`s to a WHIP endpoint using an explicit [`WhipPublishSpec`] (e.g. 3-layer
