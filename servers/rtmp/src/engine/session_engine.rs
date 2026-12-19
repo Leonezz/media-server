@@ -135,6 +135,9 @@ pub struct RtmpSessionEngine {
     // FMLE confirmations and late FCUnpublish must match the authorization scope.
     publish_scope: Option<(PublishIntent, u64)>,
     ingress_demux: FlvDemuxState,
+    // A single aggregate may contain both complete media and a failed sub-tag.
+    // Deliver the prefix once, then surface the cause before any further input.
+    pending_aggregate_error: Option<Box<RtmpServerError>>,
     flv_mux: flv_adapter::FlvMuxState,
     client_receive_audio: bool,
     client_receive_video: bool,
@@ -177,6 +180,7 @@ impl RtmpSessionEngine {
             scope_hash: std::hash::RandomState::new(),
             publish_scope: None,
             ingress_demux: FlvDemuxState::single_video_track(),
+            pending_aggregate_error: None,
             flv_mux: flv_adapter::FlvMuxState::default(),
             client_receive_audio: true,
             client_receive_video: true,
@@ -254,7 +258,10 @@ impl RtmpSessionEngine {
         self.in_buf.len()
     }
     pub fn needs_step(&self) -> bool {
-        self.resume_input || !self.events.is_empty()
+        self.resume_input || !self.events.is_empty() || self.has_pending_aggregate_error()
+    }
+    pub(crate) fn has_pending_aggregate_error(&self) -> bool {
+        self.pending_aggregate_error.is_some()
     }
     pub fn incomplete_input(&self) -> bool {
         !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() > 0
@@ -379,6 +386,9 @@ impl RtmpSessionEngine {
     ) -> RtmpServerResult<Option<RtmpEngineEvent>> {
         if let Some(ev) = self.events.pop_front() {
             return Ok(Some(ev));
+        }
+        if let Some(error) = self.pending_aggregate_error.take() {
+            return Err(*error);
         }
 
         // Suspend inbound chunk parsing while awaiting an external async publish/play decision so

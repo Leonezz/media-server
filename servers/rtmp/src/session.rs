@@ -102,7 +102,9 @@ impl RtmpSession {
                 return Ok(());
             }
             let mut work = 0;
-            while work < 32
+            // If the prefix filled this batch, its error is already known.
+            // Collect it before EOF, a deadline or a new read can mask it.
+            while (work < 32 || self.engine.has_pending_aggregate_error())
                 && let Some(event) = self.engine.step(
                     Instant::now(),
                     Self::now_epoch_ms(),

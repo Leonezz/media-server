@@ -12,6 +12,11 @@ pub enum FlvAdapterError {
     #[error("invalid FLV tag body")]
     DecodeBody,
     #[context]
+    #[error("invalid FLV aggregate sub-tag")]
+    DecodeAggregateTag,
+    #[error("unsupported filtered FLV {tag_type:?} aggregate sub-tag at byte {offset}")]
+    FilteredAggregateTag { tag_type: FLVTagType, offset: usize },
+    #[context]
     #[error("invalid FLV audio configuration")]
     DecodeAudioConfig,
     #[context]
@@ -102,6 +107,7 @@ impl Diagnostic for FlvAdapterError {
     fn diagnostic(&self) -> Option<Reason> {
         match self {
             Self::DecodeBody(e)
+            | Self::DecodeAggregateTag(e)
             | Self::DecodeAudioConfig(e)
             | Self::DecodeVideoConfig(e)
             | Self::DecodeVideo(e)
@@ -118,6 +124,11 @@ impl Diagnostic for FlvAdapterError {
             Self::Av1Codec(e) => e.diagnostic(),
             Self::CodecCommon(e) => e.diagnostic(),
             Self::MultipleTracks(_) => Some(reason!("flv.multiple_tracks")),
+            Self::FilteredAggregateTag { tag_type, offset } => Some(reason!(
+                "flv.filtered_aggregate_tag",
+                tag_type = u8::from(*tag_type),
+                offset = *offset
+            )),
             Self::VideoConfigRequired {
                 codec,
                 configured,

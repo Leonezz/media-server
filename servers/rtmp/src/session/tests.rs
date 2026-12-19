@@ -177,6 +177,75 @@ async fn idle_session() -> (RtmpSession, TcpStream) {
 }
 
 #[tokio::test]
+async fn aggregate_failure_at_batch_end_precedes_eof_and_an_expired_write_deadline() {
+    let (mut session, mut peer) = idle_session().await;
+    let past = Instant::now() - Duration::from_secs(2);
+    let mut handshake = vec![0; 1 + 2 * RTMP_HANDSHAKE_SIZE];
+    handshake[0] = 3;
+    session.engine.feed_inbound(past, &handshake);
+    assert!(matches!(
+        session
+            .engine
+            .step(past, 0, &[0; 1528], &[0; 1528])
+            .unwrap(),
+        Some(crate::engine::RtmpEngineEvent::HandshakeCompleted { .. })
+    ));
+    session
+        .engine
+        .accept_publish(past, &crate::engine::RtmpPublishReply::PublishCommand)
+        .unwrap();
+
+    let mut sender = Writer::new();
+    let video = Bytes::from_static(b"\x91vp08\x31\x00\x00\x01");
+    for timestamp in 0..31 {
+        sender
+            .write_video_on_stream(1, video.clone(), timestamp)
+            .unwrap();
+    }
+    let mut input = sender.take_bytes();
+    // Event 32 is the complete first sub-tag. The second is filtered.
+    // RTMP fmt=0, csid=6, message type=22, message stream id=1.
+    input.extend_from_slice(&[6, 0, 0, 31, 0, 0, 46, 22, 1, 0, 0, 0]);
+    input.extend_from_slice(&[9, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+    input.extend_from_slice(&video);
+    input.extend_from_slice(&20u32.to_be_bytes());
+    input.extend_from_slice(&[0x29, 0, 0, 7, 0, 0, 1, 0, 0, 0, 0]);
+    input.extend_from_slice(b"PRIVATE");
+    input.extend_from_slice(&18u32.to_be_bytes());
+    session.engine.feed_inbound(past, &input);
+    peer.shutdown().await.unwrap();
+    assert!(session.engine.poll_timeout().unwrap() < Instant::now());
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let result = session.run().await;
+    assert!(matches!(result, Err(RtmpServerError::Aggregate(_))));
+    assert!(!session.engine.has_pending_aggregate_error());
+    assert!(logs.contents().is_empty());
+    assert_eq!(
+        crate::server::record_session_result("aggregate", result),
+        "error"
+    );
+    let output = logs.contents();
+    assert_eq!(output.lines().count(), 1);
+    for fact in [
+        "rtmp.session",
+        "flv.filtered_aggregate_tag",
+        "index=1",
+        "prefix_frames=1",
+    ] {
+        assert!(output.contains(fact), "{output}");
+    }
+    assert!(!output.contains("PRIVATE"));
+}
+
+#[tokio::test]
 async fn partial_write_stall_is_logged_once_and_never_archived_as_graceful() {
     let (mut session, _peer) = idle_session().await;
     let past = Instant::now() - Duration::from_secs(2);
