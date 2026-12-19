@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use client_utils::{
     auth::{ClientAuth, WwwAuthenticateChallenge},
+    errors::AuthChallengeError,
     tap::{TapDir, TapEvent, TapSignalingEvent, WireTap},
 };
 use rtsp_formats::{
@@ -15,6 +16,7 @@ use rtsp_formats::{
 };
 use tokio_util::{bytes::Bytes, codec::Encoder};
 use url::Url;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{RtspClientEngine, RtspClientEvent};
 use crate::errors::{KeepaliveRejection, RtspClientError, RtspClientResult};
@@ -102,27 +104,24 @@ impl Transactions {
         Ok(self.last_cseq)
     }
 
-    fn challenge(&mut self, response: &RtspResponse) -> bool {
+    fn challenge(&mut self, response: &RtspResponse) -> Result<bool, AuthChallengeError> {
         if self
             .auth
             .as_ref()
             .and_then(ClientAuth::credentials)
             .is_none()
         {
-            return false;
+            return Ok(false);
         }
-        let Some(challenge) = response
-            .headers()
-            .get(RtspHeader::WWWAuthenticate)
-            .into_iter()
-            .filter_map(|hdr| WwwAuthenticateChallenge::parse(hdr).ok())
-            .min_by_key(|c| !matches!(c, WwwAuthenticateChallenge::Digest { .. }))
+        let headers = response.headers().get(RtspHeader::WWWAuthenticate);
+        let Some(challenge) =
+            WwwAuthenticateChallenge::select(headers.into_iter().map(String::as_str))?
         else {
-            return false;
+            return Ok(false);
         };
         self.digest_nc = 0;
         self.cached_challenge = Some(challenge);
-        true
+        Ok(true)
     }
 
     fn build_authorization_header(&mut self, method: RtspMethod, uri: &Url) -> Option<String> {
@@ -216,6 +215,7 @@ impl RtspClientEngine {
             }
             return Ok(None);
         };
+        let mut challenge = None;
         if response.status() == RtspStatus::Unauthorized {
             if request.auth_retried {
                 return Err(RtspClientError::AuthenticationFailed {
@@ -223,7 +223,24 @@ impl RtspClientEngine {
                     detail: "credentials rejected by server after challenge-response retry".into(),
                 });
             }
-            if self.transactions.challenge(response) {
+            let retry = match self.transactions.challenge(response) {
+                // The driver samples keepalive rejections while media keeps flowing.
+                Err(error) if slot == Slot::Keepalive => {
+                    challenge = Some(error);
+                    false
+                }
+                result => result.ctx(RtspClientError::AuthChallenge, |error| {
+                    let method: &'static str = (&request.method).into();
+                    frame!(
+                        "rtsp.challenge",
+                        method,
+                        cseq,
+                        status = u16::from(response.status())
+                    )
+                    .with_reason(error.diagnostic())
+                })?,
+            };
+            if retry {
                 request.auth_retried = true;
                 self.queue(now, slot, request, tap)?;
                 return Ok(None);
@@ -242,6 +259,7 @@ impl RtspClientEngine {
                         method: (&request.method).into(),
                         cseq,
                         status: response.status(),
+                        challenge,
                     }));
             }
             return Ok(None);
