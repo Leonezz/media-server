@@ -21,15 +21,30 @@ use super::media::encode_path_segment;
 
 async fn select_publication(
     ctx: &HttpServerContext,
-    intent: &PlayIntent,
+    request: &AuthorizedRequest<PlayIntent>,
 ) -> CmafPackagerResult<(PublicationKey, Vec<String>)> {
+    if request.grant().is_expired() {
+        return Err(crate::sessions::cmaf_packager::CmafPackagerError::Forbidden);
+    }
+    let intent = request.payload();
     let layer = intent.options.preferred_layer();
     let tracks = intent.options.tracks();
-    match ctx
-        .stream_center
-        .describe_layer(&intent.stream, layer)
+    let mut expiry = crate::sessions::GrantDeadline::new(request.grant().expires_at);
+    let desc = match expiry
+        .run_control(ctx.stream_center.describe_layer(&intent.stream, layer))
         .await
     {
+        crate::sessions::BoundedControl::GrantExpired => {
+            return Err(crate::sessions::cmaf_packager::CmafPackagerError::Forbidden);
+        }
+        crate::sessions::BoundedControl::Timeout(elapsed) => {
+            return Err(
+                crate::sessions::cmaf_packager::CmafPackagerError::describe_timeout(elapsed),
+            );
+        }
+        crate::sessions::BoundedControl::Ready(desc) => desc,
+    };
+    match desc {
         Ok(desc) => {
             let publication = desc.key();
             let layers = if layer.is_none() && tracks.video() {
@@ -58,7 +73,7 @@ pub(super) async fn collect_layers<T, F>(
 where
     F: Future<Output = CmafPackagerResult<T>> + Send,
 {
-    let (publication, layers) = select_publication(ctx, request.payload()).await?;
+    let (publication, layers) = select_publication(ctx, &request).await?;
     let load = |authorized: AuthorizedRequest<PlayIntent>| {
         let publication = &publication;
         let prepare = &prepare;
@@ -135,4 +150,129 @@ pub(super) fn bind_window(
         request.bind(&window.handle.delivery, window.archive);
     }
     window.handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use observability::ObservabilityHub;
+    use server_utils::auth::{
+        AdmissionService, AuthCredential, AuthProtocol, RequestMeta, authorize,
+    };
+    use std::time::Duration;
+    use stream_center::stream_center::StreamCenter;
+    use stream_types::StreamIdentifier;
+    use tokio::sync::watch;
+    use yams_diagnostics::find_source;
+
+    use crate::{
+        config::ServerProtocolsInfo,
+        sessions::cmaf_packager::{CmafPackagerError, CmafPackagerManager},
+    };
+
+    #[derive(Debug)]
+    struct ExpiringGrant(Duration);
+    impl server_utils::auth::Authenticator for ExpiringGrant {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a server_utils::auth::AuthRequest<'_>,
+        ) -> server_utils::auth::AuthFuture<'a> {
+            let ttl = self.0;
+            Box::pin(async move {
+                Ok(server_utils::auth::Identity {
+                    subject: server_utils::auth::Subject::Authenticated {
+                        issuer: "test".into(),
+                        id: "u".into(),
+                    },
+                    expires_at: Some(tokio::time::Instant::now() + ttl),
+                })
+            })
+        }
+    }
+    impl server_utils::auth::AccessPolicy for ExpiringGrant {
+        fn evaluate(
+            &self,
+            _: server_utils::auth::PolicyInput<'_>,
+        ) -> Result<server_utils::auth::Decision, AuthError> {
+            Ok(server_utils::auth::Decision::Allow(Default::default()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_publication_times_out_with_503_and_respects_shorter_grant() {
+        let _center = StreamCenter::new();
+        let ctx = HttpServerContext {
+            protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+            moq_cert_hashes_getter: None,
+            stream_center: _center.handle(),
+            signaling: None,
+            observability: ObservabilityHub::noop(),
+            auth: AdmissionService::local_development(),
+            client_ice_servers: Vec::new(),
+            cmaf_packager: CmafPackagerManager::default(),
+            httpfmp4_config: Default::default(),
+            httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
+        };
+        let id = StreamIdentifier::new("live".into(), "stalled_manifest".into()).unwrap();
+        let auth = authorize(
+            &AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::Hls,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
+            PlayIntent {
+                stream: id.clone(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let err = select_publication(&ctx, &auth).await.unwrap_err();
+        assert!(matches!(err, CmafPackagerError::ControlTimeout(_)));
+        assert!(find_source::<tokio::time::error::Elapsed>(&err).is_some());
+        let http = HttpServerError::from(err);
+        assert_eq!(http.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(http.reason().code(), "cmaf.describe_timeout");
+        assert_eq!(
+            http.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let output = logs.contents();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(
+            output.contains("WARN") && output.contains("cmaf.describe_timeout"),
+            "{output}"
+        );
+
+        let short_auth = AdmissionService::new(
+            Arc::new(ExpiringGrant(Duration::from_secs(1))),
+            Arc::new(ExpiringGrant(Duration::from_secs(1))),
+        );
+        let auth = authorize(
+            &short_auth,
+            RequestMeta::new(AuthProtocol::Hls, None, None),
+            PlayIntent {
+                stream: id,
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        let err = select_publication(&ctx, &auth).await.unwrap_err();
+        assert!(matches!(err, CmafPackagerError::Forbidden));
+    }
 }

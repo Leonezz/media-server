@@ -265,3 +265,104 @@ async fn cmaf_ingest_rejects_reinit_moov_and_observability_respects_noop_and_dom
 
     center_task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn stalled_center_times_out_cmaf_publish_with_503_and_respects_shorter_grant() {
+    use axum::response::IntoResponse;
+    use server_utils::auth::{AuthCredential, AuthProtocol, PublishIntent, RequestMeta, authorize};
+    use std::{sync::Arc, time::Duration};
+    use yams_diagnostics::find_source;
+
+    use crate::sessions::cmaf::{errors::CmafIngestSessionError, session::CmafIngestSession};
+
+    #[derive(Debug)]
+    struct ExpiringGrant(Duration);
+    impl server_utils::auth::Authenticator for ExpiringGrant {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a server_utils::auth::AuthRequest<'_>,
+        ) -> server_utils::auth::AuthFuture<'a> {
+            let ttl = self.0;
+            Box::pin(async move {
+                Ok(server_utils::auth::Identity {
+                    subject: server_utils::auth::Subject::Authenticated {
+                        issuer: "test".into(),
+                        id: "u".into(),
+                    },
+                    expires_at: Some(tokio::time::Instant::now() + ttl),
+                })
+            })
+        }
+    }
+    impl server_utils::auth::AccessPolicy for ExpiringGrant {
+        fn evaluate(
+            &self,
+            _: server_utils::auth::PolicyInput<'_>,
+        ) -> Result<server_utils::auth::Decision, server_utils::auth::AuthError> {
+            Ok(server_utils::auth::Decision::Allow(Default::default()))
+        }
+    }
+
+    let _center = StreamCenter::new();
+    let id = StreamIdentifier::new("live".into(), "stalled_ingest".into()).unwrap();
+    let wire = build_cmaf_vp8_aac_wire();
+    let auth = authorize(
+        &AdmissionService::local_development(),
+        RequestMeta::new(
+            AuthProtocol::CmafIngest,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+        ),
+        PublishIntent { stream: id.clone() },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let err = CmafIngestSession::new(_center.handle(), auth)
+        .run(Body::from(wire.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CmafIngestSessionError::ControlTimeout(_)));
+    assert!(find_source::<tokio::time::error::Elapsed>(&err).is_some());
+    let http = crate::errors::HttpServerError::from(err);
+    assert_eq!(http.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(http.reason().code(), "cmaf.publish_timeout");
+    assert_eq!(
+        http.into_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let output = logs.contents();
+    assert_eq!(output.lines().count(), 1, "{output}");
+    assert!(
+        output.contains("WARN") && output.contains("cmaf.publish_timeout"),
+        "{output}"
+    );
+
+    let short_auth = AdmissionService::new(
+        Arc::new(ExpiringGrant(Duration::from_secs(1))),
+        Arc::new(ExpiringGrant(Duration::from_secs(1))),
+    );
+    let auth = authorize(
+        &short_auth,
+        RequestMeta::new(AuthProtocol::CmafIngest, None, None),
+        PublishIntent { stream: id },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let err = CmafIngestSession::new(_center.handle(), auth)
+        .run(Body::from(wire))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CmafIngestSessionError::Forbidden));
+}
