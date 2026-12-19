@@ -247,5 +247,10 @@ async fn test_whip_to_whep_rfc8830_msid_passthrough_and_observability_e2e() {
 
 #[tokio::test]
 async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
-    simulcast::switch_layers().await;
+    simulcast::switch_layers(true).await;
+}
+
+#[tokio::test]
+async fn simulcast_waits_for_target_idr_while_malformed_opus_is_rejected() {
+    simulcast::switch_layers(false).await;
 }
