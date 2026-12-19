@@ -3,7 +3,10 @@
 //! resolve, and an explicit parsed parameter must match its own ID in the record.
 use std::collections::HashMap;
 
-use codec_h264::{errors::H264CodecError, slice::AvcParameterSets};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, errors::H264CodecError,
+    nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets,
+};
 use codec_hevc::{
     errors::{HevcCodecError, HevcCodecResult},
     hvcc::HevcDecoderConfigurationRecord,
@@ -473,33 +476,109 @@ fn read_hevc_parameters<'a>(
     Ok(first)
 }
 
-/// Per-description decoder state for streams that permit parameter NALs in
-/// samples. A later parameter set cannot retroactively change the first slice.
-#[derive(Clone)]
-pub struct InbandParameterSets {
-    sets: Sets,
+/// A parameter set following the first slice belongs to a later picture.
+/// Prepare changes on a shared snapshot, committing only on full success.
+#[derive(Clone, Debug, Default)]
+pub struct InbandAvcParameterSets {
+    sets: AvcParameterSets,
     pending: bool,
 }
 
+impl InbandAvcParameterSets {
+    pub fn from_avcc(record: &AvcDecoderConfigurationRecord) -> Self {
+        Self {
+            sets: AvcParameterSets::from_avcc(record),
+            pending: false,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        base: Option<&AvcDecoderConfigurationRecord>,
+        nal_units: &[NalUnit],
+    ) -> CodecCommonResult<Option<AvcDecoderConfigurationRecord>> {
+        if !self.pending
+            && !nal_units
+                .iter()
+                .any(|n| matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS))
+        {
+            return Ok(None);
+        }
+        let first_slice = nal_units
+            .iter()
+            .position(|n| n.header.nal_unit_type.is_vcl())
+            .unwrap_or(nal_units.len());
+        let (prefix, tail) = nal_units.split_at(first_slice);
+        let mut staged = self.sets.clone();
+        let changed = Self::apply(&mut staged, prefix, 0)? || self.pending;
+        let next = if changed {
+            staged.decoder_record(base)?
+        } else {
+            None
+        };
+        let pending = Self::apply(&mut staged, tail, first_slice)?;
+        self.sets = staged;
+        self.pending = pending;
+        Ok(next)
+    }
+
+    fn apply(
+        sets: &mut AvcParameterSets,
+        units: &[NalUnit],
+        start: usize,
+    ) -> CodecCommonResult<bool> {
+        let mut changed = false;
+        // Resolve PPS chroma from its own SPS in this group, even when the
+        // two were supplied in reverse order. Keep the original NAL index.
+        for (ty, kind) in [(NALUType::SPS, "sps"), (NALUType::PPS, "pps")] {
+            for (index, unit) in units
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.header.nal_unit_type == ty)
+            {
+                changed |=
+                    sets.try_observe(unit)
+                        .ctx(CodecCommonError::ParseH264NaluFailed, |e| {
+                            frame!(
+                                "codec.avc_parameter",
+                                kind,
+                                index = start + index,
+                                bytes = unit.body.len() + 1
+                            )
+                            .with_reason(e.diagnostic())
+                        })?;
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Per-description decoder state for streams with in-band parameter sets.
+#[derive(Clone)]
+pub struct InbandParameterSets(Sets);
+
 #[derive(Clone)]
 enum Sets {
-    Avc(AvcParameterSets),
-    Hevc(HevcParameterSets),
+    Avc(InbandAvcParameterSets),
+    Hevc {
+        sets: HevcParameterSets,
+        pending: bool,
+    },
 }
 
 impl InbandParameterSets {
     pub fn from_config(config: &VideoConfig) -> Option<Self> {
         let sets = match config {
-            VideoConfig::H264(c) => Sets::Avc(AvcParameterSets::from_avcc(
+            VideoConfig::H264(c) => Sets::Avc(InbandAvcParameterSets::from_avcc(
                 c.avc_decoder_configuration_record.as_ref()?,
             )),
-            VideoConfig::Hevc(c) => Sets::Hevc(HevcParameterSets::from_hvcc(c.hvcc.as_ref()?)),
+            VideoConfig::Hevc(c) => Sets::Hevc {
+                sets: HevcParameterSets::from_hvcc(c.hvcc.as_ref()?),
+                pending: false,
+            },
             _ => return None,
         };
-        Some(Self {
-            sets,
-            pending: false,
-        })
+        Some(Self(sets))
     }
 
     /// Only complete dependency chains become decoder records. A new SPS
@@ -509,38 +588,21 @@ impl InbandParameterSets {
         base: &VideoConfig,
         unit: &VideoFrameUnit,
     ) -> CodecCommonResult<Option<VideoConfig>> {
-        let mut changed = std::mem::take(&mut self.pending);
-        let next = match (&mut self.sets, base, unit) {
+        let next = match (&mut self.0, base, unit) {
             (Sets::Avc(sets), VideoConfig::H264(c), VideoFrameUnit::H264 { nal_units }) => {
-                let (prefix, tail) = nal_units.split_at(
-                    nal_units
-                        .iter()
-                        .position(|n| n.header.nal_unit_type.is_vcl())
-                        .unwrap_or(nal_units.len()),
-                );
-                for n in prefix {
-                    changed |= sets.observe(n);
-                }
-                let next = if changed {
-                    let record = c
-                        .avc_decoder_configuration_record
-                        .as_ref()
-                        .ok_or(InvalidParameterSets("missing avcC"))?;
-                    sets.decoder_record(record)?.map(VideoConfig::from)
-                } else {
-                    None
-                };
-                for n in tail {
-                    if matches!(
-                        n.header.nal_unit_type,
-                        codec_h264::nalu_type::NALUType::SPS | codec_h264::nalu_type::NALUType::PPS
-                    ) {
-                        self.pending |= sets.observe(n);
-                    }
-                }
-                next
+                let record = c
+                    .avc_decoder_configuration_record
+                    .as_ref()
+                    .ok_or(InvalidParameterSets("missing avcC"))?;
+                sets.observe(Some(record), nal_units)?
+                    .map(VideoConfig::from)
             }
-            (Sets::Hevc(sets), VideoConfig::Hevc(c), VideoFrameUnit::Hevc { nal_units }) => {
+            (
+                Sets::Hevc { sets, pending },
+                VideoConfig::Hevc(c),
+                VideoFrameUnit::Hevc { nal_units },
+            ) => {
+                let mut changed = std::mem::take(pending);
                 let (prefix, tail) = nal_units.split_at(
                     nal_units
                         .iter()
@@ -562,7 +624,7 @@ impl InbandParameterSets {
                     None
                 };
                 for n in tail {
-                    self.pending |= sets.observe(n);
+                    *pending |= sets.observe(n);
                 }
                 next
             }

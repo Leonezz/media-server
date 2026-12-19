@@ -9,8 +9,8 @@ use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFormat, AudioFrameInfo},
     video::{
-        Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
-        Vp8VideoConfig, Vp9VideoConfig,
+        Av1VideoConfig, InbandAvcParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo,
+        VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig,
     },
 };
 use codec_vp8::frame::Vp8Frame;
@@ -80,11 +80,22 @@ struct IngestTrackBinding {
 #[derive(Debug, Default, Clone)]
 struct TrackProgress {
     last_video_init_bytes: Option<Bytes>,
-    last_inband_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    avc: InbandAvcParameterSets,
     last_inband_config: Option<Bytes>,
     last_inband_vp8_dims: Option<(u32, u32)>,
     nalu_width: Option<u8>,
     next_timestamp: Option<(GroupId, ObjectId, u64)>,
+}
+
+impl TrackProgress {
+    fn configure_video(&mut self, config: &VideoConfig) {
+        self.nalu_width = config.nalu_length_size();
+        if let VideoConfig::H264(avc) = config
+            && let Some(record) = avc.avc_decoder_configuration_record.as_ref()
+        {
+            self.avc = InbandAvcParameterSets::from_avcc(record);
+        }
+    }
 }
 
 /// Per-publication MSF and LOC depackager.
@@ -209,7 +220,7 @@ impl MoqIngestEngine {
                     decode_video_config_from_track(track)
                         .ctx(MoqAdapterError::ConfigureTrack, context("video"))?
                         .map(|cfg| {
-                            binding.progress.nalu_width = cfg.nalu_length_size();
+                            binding.progress.configure_video(&cfg);
                             MediaFrame::VideoConfig {
                                 timestamp_nano: 0,
                                 config: Box::new(cfg),
@@ -421,7 +432,7 @@ impl MoqIngestEngine {
                         },
                     )?;
                     state.last_video_init_bytes = Some(inline_vcfg.clone());
-                    state.nalu_width = vcfg.nalu_length_size();
+                    state.configure_video(&vcfg);
                     out.push(MediaFrame::VideoConfig {
                         timestamp_nano: pts_nano,
                         config: Box::new(vcfg),
@@ -441,46 +452,29 @@ impl MoqIngestEngine {
                         bytes
                     )
                 };
-                if binding.codec.is_h264() {
-                    let (nal_units, inband_cfg) = parse_h264_payload(payload, state.nalu_width)
-                        .ctx(MoqAdapterError::DecodeVideoObject, |e| {
-                            video_context("h264").with_reason(e.reason())
-                        })?;
-
-                    if let Some((sps_raw, pps_raw, vcfg)) = inband_cfg {
-                        let pair = (sps_raw, pps_raw);
-                        if state.last_inband_sps_pps.as_ref() != Some(&pair)
-                            && state.last_video_init_bytes.is_none()
-                        {
-                            state.last_inband_sps_pps = Some(pair);
-                            out.push(MediaFrame::VideoConfig {
-                                timestamp_nano: pts_nano,
-                                config: Box::new(vcfg),
-                                layer_id: None,
-                            });
-                        }
-                    }
-
-                    let unit = VideoFrameUnit::H264 { nal_units };
-                    let is_key = marked_key || unit.is_random_access();
-
-                    out.push(MediaFrame::Video {
-                        frame_info: VideoFrameInfo::new(
+                if binding.codec.is_h264() || binding.codec.is_hevc() {
+                    let (unit, codec, inband_cfg) = if binding.codec.is_h264() {
+                        let (nal_units, config) =
+                            parse_h264_payload(payload, state.nalu_width, &mut state.avc)
+                                .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                                    video_context("h264").with_reason(e.reason())
+                                })?;
+                        (
+                            VideoFrameUnit::H264 { nal_units },
                             VideoCodecCommon::AVC,
-                            if is_key {
-                                FrameType::KeyFrame
-                            } else {
-                                FrameType::CodedFrames
-                            },
-                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
-                        ),
-                        payload: unit,
-                    });
-                } else if binding.codec.is_hevc() {
-                    let (nal_units, inband_cfg) = parse_hevc_payload(payload, state.nalu_width)
-                        .ctx(MoqAdapterError::DecodeVideoObject, |e| {
-                            video_context("hevc").with_reason(e.reason())
-                        })?;
+                            config,
+                        )
+                    } else {
+                        let (nal_units, config) = parse_hevc_payload(payload, state.nalu_width)
+                            .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                                video_context("hevc").with_reason(e.reason())
+                            })?;
+                        (
+                            VideoFrameUnit::Hevc { nal_units },
+                            VideoCodecCommon::HEVC,
+                            config,
+                        )
+                    };
                     if let Some((sig, vcfg)) = inband_cfg
                         && state.last_inband_config.as_deref() != Some(sig.as_slice())
                         && state.last_video_init_bytes.is_none()
@@ -492,11 +486,10 @@ impl MoqIngestEngine {
                             layer_id: None,
                         });
                     }
-                    let unit = VideoFrameUnit::Hevc { nal_units };
                     let is_key = marked_key || unit.is_random_access();
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
-                            VideoCodecCommon::HEVC,
+                            codec,
                             if is_key {
                                 FrameType::KeyFrame
                             } else {

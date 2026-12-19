@@ -14,6 +14,12 @@ pub enum H264CodecError {
     ForbiddenZeroBitSet(u8),
     #[error("unknown nalu type: {0}")]
     UnknownNaluType(u8),
+    #[error("invalid AVC parameter set field {field}")]
+    ParameterField { field: &'static str },
+    #[error("invalid AVC parameter set escape at byte {offset}")]
+    ParameterEscape { offset: usize },
+    #[error("PPS requires unavailable SPS {id}")]
+    MissingSps { id: u8 },
     #[error("invalid Exp-Golomb code: {0}")]
     InvalidExpGolombCode(String),
     #[error("syntax error: {0}")]
@@ -34,6 +40,9 @@ impl Diagnostic for H264CodecError {
             Self::Io(ref e) => return e.diagnostic(),
             Self::Wire(ref e) => return e.diagnostic(),
             Self::ForbiddenZeroBitSet(_) => reason!("h264.forbidden_bit"),
+            Self::ParameterField { field } => reason!("h264.parameter_field", field),
+            Self::ParameterEscape { offset } => reason!("h264.parameter_escape", offset),
+            Self::MissingSps { id } => reason!("h264.missing_sps", id),
             Self::UnknownNaluType(kind) => reason!("h264.nalu_type", kind),
             Self::InvalidExpGolombCode(_) => reason!("h264.exp_golomb"),
             Self::SyntaxError(_) => reason!("h264.syntax"),

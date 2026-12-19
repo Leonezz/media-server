@@ -2,15 +2,12 @@ use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
 use codec_common::{
     audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleRate},
-    video::{Av1VideoConfig, H264VideoConfig, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
+    video::{
+        Av1VideoConfig, H264VideoConfig, InbandAvcParameterSets, VideoConfig, Vp8VideoConfig,
+        Vp9VideoConfig,
+    },
 };
-use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    nalu::NalUnit,
-    nalu_type::NALUType,
-    pps::Pps,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
-};
+use codec_h264::{avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit};
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
     nalu::{HevcNalUnit, HevcNaluType},
@@ -32,11 +29,8 @@ use crate::errors::{MoqAdapterError, MoqAdapterResult};
 /// `(codec_id, avcc_raw_bytes, width, height)` extracted from [`H264VideoConfig`].
 pub type EncodedH264CatalogConfig = (WebCodecsCodec, Vec<u8>, Option<u32>, Option<u32>);
 
-/// `(nal_units, optional_inband_sps_pps_and_video_config)` parsed from an H.264 object payload.
-pub type ParsedH264ObjectPayload = (Vec<NalUnit>, Option<(Vec<u8>, Vec<u8>, VideoConfig)>);
-
-/// `(nal_units, optional_inband_signature_and_video_config)` parsed from an HEVC object payload.
-pub type ParsedHevcObjectPayload = (Vec<HevcNalUnit>, Option<(Vec<u8>, VideoConfig)>);
+/// A parsed object and any newly discovered in-band configuration.
+type ParsedVideoPayload<N> = (Vec<N>, Option<(Vec<u8>, VideoConfig)>);
 
 /// Serialize an [`AvcDecoderConfigurationRecord`] into raw bytes and compute its `avc1.PPCCLL` codec identifier.
 pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264CatalogConfig> {
@@ -478,50 +472,32 @@ fn split_nalus(payload: Bytes, length: Option<u8>) -> MoqAdapterResult<Vec<Bytes
 pub(crate) fn parse_h264_payload(
     payload: Bytes,
     length: Option<u8>,
-) -> MoqAdapterResult<ParsedH264ObjectPayload> {
+    sets: &mut InbandAvcParameterSets,
+) -> MoqAdapterResult<ParsedVideoPayload<NalUnit>> {
     let raw_nalus = split_nalus(payload, length)?;
     let mut nal_units = Vec::with_capacity(raw_nalus.len());
-    let mut found_sps: Option<(NalUnit, Vec<u8>)> = None;
-    let mut found_pps: Option<(NalUnit, Vec<u8>)> = None;
-
     for (index, raw) in raw_nalus.into_iter().enumerate() {
-        let nalu = NalUnit::decode_exact(raw.clone()).ctx(MoqAdapterError::DecodeNalu, |e| {
-            frame!("moq.decode_nalu", index, bytes = raw.len()).with_reason(e.diagnostic())
+        let bytes = raw.len();
+        let nalu = NalUnit::decode_exact(raw).ctx(MoqAdapterError::DecodeNalu, |e| {
+            frame!("moq.decode_nalu", index, bytes).with_reason(e.diagnostic())
         })?;
-        match nalu.header.nal_unit_type {
-            NALUType::SPS => found_sps = Some((nalu.clone(), raw.to_vec())),
-            NALUType::PPS => found_pps = Some((nalu.clone(), raw.to_vec())),
-            _ => {}
-        }
         nal_units.push(nalu);
     }
-
-    let extracted_cfg =
-        if let (Some((sps_nalu, sps_raw)), Some((pps_nalu, pps_raw))) = (found_sps, found_pps) {
-            if let Ok(sps) = Sps::try_from(&sps_nalu) {
-                let chroma = sps
-                    .get_chroma_format_idc()
-                    .unwrap_or(ChromaFormatIdc::Chroma420);
-                if let Ok(pps) = Pps::try_from((chroma, &pps_nalu)) {
-                    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps))?;
-                    Some((sps_raw, pps_raw, VideoConfig::from(avcc)))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-    Ok((nal_units, extracted_cfg))
+    let config = if let Some(record) = sets.observe(None, &nal_units)? {
+        Some((
+            record.encode_to_vec()?,
+            validated_config(VideoConfig::from(record))?,
+        ))
+    } else {
+        None
+    };
+    Ok((nal_units, config))
 }
 
 pub(crate) fn parse_hevc_payload(
     payload: Bytes,
     length: Option<u8>,
-) -> MoqAdapterResult<ParsedHevcObjectPayload> {
+) -> MoqAdapterResult<ParsedVideoPayload<HevcNalUnit>> {
     let raw_nalus = split_nalus(payload, length)?;
     let mut nal_units = Vec::with_capacity(raw_nalus.len());
     let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
