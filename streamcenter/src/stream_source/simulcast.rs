@@ -14,11 +14,12 @@ use crate::{
 };
 
 use super::{
-    SubscribeHandler, SubscriberLayerState,
+    FrameDrop, SubscribeHandler, SubscriberLayerState,
     timeline::{FrameUpdate, Timeline, VideoContinuity},
 };
 
 const LAYER_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_LAYERS: usize = 32;
 
 #[derive(Debug)]
 struct Layer {
@@ -90,11 +91,15 @@ impl Layers {
         rid: &str,
         frame: &MediaFrame,
         now: Instant,
-    ) -> Option<CacheUpdate> {
-        if !self.0.contains_key(rid)
-            && (self.0.len() >= 32 || stream_types::LayerId::validate(rid).is_err())
-        {
-            return None;
+    ) -> Result<CacheUpdate, FrameDrop> {
+        if !self.0.contains_key(rid) {
+            stream_types::LayerId::validate(rid).map_err(|source| FrameDrop::InvalidLayer {
+                bytes: rid.len(),
+                source,
+            })?;
+            if self.0.len() >= MAX_LAYERS {
+                return Err(FrameDrop::LayerLimit { limit: MAX_LAYERS });
+            }
         }
         let layer = self.get_or_insert(rid);
         if let MediaFrame::VideoConfig { config, .. } = frame {
@@ -103,7 +108,8 @@ impl Layers {
                 .map_or(0, |(w, h)| u64::from(w) * u64::from(h));
         }
         let update = layer.cache.append_frame(frame.clone());
-        layer.video.observe(frame, update, now).then_some(update)
+        layer.video.observe(frame, update, now)?;
+        Ok(update)
     }
 
     pub(super) fn ordered(&self) -> Vec<String> {

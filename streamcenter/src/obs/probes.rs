@@ -6,13 +6,14 @@ use std::{
 
 use observability::{NodeGuard, ObservabilityHub, VideoProgress};
 use stream_types::{EndpointInfo, StreamIdentifier};
+use yams_diagnostics::FailureCount;
 
 use crate::{
     events::SubscriptionId,
     gop::{GopQueue, MediaFrame},
     metadata::StreamMetadata,
     mix_queue::MixQueue,
-    stream_source::{PlayProtocol, PublishProtocol, SubscribeHandler},
+    stream_source::{FrameDrop, PlayProtocol, PublishProtocol, SubscribeHandler},
 };
 
 use super::{
@@ -143,7 +144,9 @@ pub struct StreamSourceObs {
     audio_config_updates: u64,
     last_keyframe_at: Option<Instant>,
     video_progress: VideoProgress,
-    non_keyframe_drops: u64,
+    non_keyframe_drops: FailureCount,
+    invalid_layer_drops: FailureCount,
+    layer_limit_drops: FailureCount,
     prev_sync_adj_total: u64,
     kf_requests_forwarded: u64,
     kf_requests_throttled: u64,
@@ -214,7 +217,9 @@ impl StreamSourceObs {
             audio_config_updates: 0,
             last_keyframe_at: None,
             video_progress: VideoProgress::default(),
-            non_keyframe_drops: 0,
+            non_keyframe_drops: FailureCount::default(),
+            invalid_layer_drops: FailureCount::default(),
+            layer_limit_drops: FailureCount::default(),
             prev_sync_adj_total: 0,
             kf_requests_forwarded: 0,
             kf_requests_throttled: 0,
@@ -394,24 +399,51 @@ impl StreamSourceObs {
         }
     }
 
-    /// Count frames rejected by the live timeline across all RIDs. Cache eviction
-    /// alone does not interrupt decoding and must not count as packet loss.
-    pub(crate) fn on_non_keyframe_dropped(&mut self) {
-        self.non_keyframe_drops += 1;
+    /// Count every rejection, sampling each cause independently per publication.
+    /// Cache eviction alone does not interrupt decoding or count as packet loss.
+    pub(crate) fn on_frame_dropped(&mut self, drop: FrameDrop, sequence: u64) {
+        let (reason, count) = match drop {
+            FrameDrop::BeforeKeyframe => ("not_keyframe", self.non_keyframe_drops.record()),
+            FrameDrop::InvalidLayer { .. } => ("invalid_layer", self.invalid_layer_drops.record()),
+            FrameDrop::LayerLimit { .. } => ("layer_limit", self.layer_limit_drops.record()),
+        };
         observability::counter!(
             "yams.streamcenter.frames_dropped_total",
-            "reason" => "not_keyframe"
+            "reason" => reason
         )
         .increment(1);
-        observability::obs_event!(
-            self.events,
-            Warn,
-            "streamcenter",
-            "stream.non_keyframe_dropped",
-            node = (self.stream_key).to_string(),
-            stream = (self.stream_key).to_string(),
-            dropped_total = self.non_keyframe_drops,
-        );
+        let Some(total) = count else { return };
+        match drop {
+            FrameDrop::BeforeKeyframe => observability::obs_event!(
+                self.events,
+                Warn,
+                "streamcenter",
+                "stream.non_keyframe_dropped",
+                stream = self.stream_key,
+                sequence = sequence,
+                dropped_total = total,
+            ),
+            FrameDrop::InvalidLayer { bytes, .. } => observability::obs_event!(
+                self.events,
+                Warn,
+                "streamcenter",
+                "stream.invalid_layer_dropped",
+                stream = self.stream_key,
+                sequence = sequence,
+                dropped_total = total,
+                rid_bytes = bytes,
+            ),
+            FrameDrop::LayerLimit { limit } => observability::obs_event!(
+                self.events,
+                Warn,
+                "streamcenter",
+                "stream.layer_limit_dropped",
+                stream = self.stream_key,
+                sequence = sequence,
+                dropped_total = total,
+                limit = limit,
+            ),
+        }
     }
 
     pub fn on_gop_cache_updated(
@@ -458,7 +490,7 @@ impl StreamSourceObs {
                     subscriber_queue_max_backlog: sub_max_backlog(),
                     av_sync_adjustments_video: adj_v,
                     av_sync_adjustments_audio: adj_a,
-                    non_keyframe_drops: self.non_keyframe_drops,
+                    non_keyframe_drops: self.non_keyframe_drops.total(),
                     keyframe_requests_forwarded: kf_fwd,
                     keyframe_requests_throttled: kf_thr,
                 }
