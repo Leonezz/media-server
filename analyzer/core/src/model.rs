@@ -240,6 +240,9 @@ pub enum TrackCapabilityReason {
     },
     UnsupportedAacFrameLength,
     UnsupportedAvcFormat,
+    UnsupportedAvcProfile {
+        profile_idc: u8,
+    },
     UnsupportedHevcFormat,
     UnsupportedOpusMapping {
         family: u8,
@@ -287,6 +290,9 @@ impl TrackCapabilityReason {
             }
             Self::UnsupportedAvcFormat => {
                 "H.264 preview requires progressive 8-bit monochrome or 4:2:0".to_owned()
+            }
+            Self::UnsupportedAvcProfile { profile_idc } => {
+                format!("H.264 preview does not support profile_idc {profile_idc}")
             }
             Self::UnsupportedHevcFormat => {
                 "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component".to_owned()

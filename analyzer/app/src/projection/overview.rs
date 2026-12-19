@@ -126,6 +126,11 @@ pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String 
         TrackCapabilityReason::UnsupportedAvcFormat => {
             t!("overview_track_reason_avc_format").into_owned()
         }
+        TrackCapabilityReason::UnsupportedAvcProfile { profile_idc } => t!(
+            "overview_track_reason_avc_profile",
+            profile_idc = profile_idc
+        )
+        .into_owned(),
         TrackCapabilityReason::UnsupportedHevcFormat => {
             t!("overview_track_reason_hevc_format").into_owned()
         }

@@ -1066,6 +1066,7 @@
   "overview_track_reason_aac_length": "AAC preview requires 1024 samples per frame",
   "overview_track_reason_aac_profile": "Preview requires AAC-LC",
   "overview_track_reason_avc_format": "H.264 preview requires progressive 8-bit monochrome or 4:2:0",
+  "overview_track_reason_avc_profile": "H.264 preview does not support profile_idc %{profile_idc}",
   "overview_track_reason_empty": "No samples declared",
   "overview_track_reason_empty_stsd": "Empty sample description (stsd)",
   "overview_track_reason_encrypted": "Encrypted (%{sample_entry})",

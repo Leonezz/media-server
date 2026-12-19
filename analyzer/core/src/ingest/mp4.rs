@@ -426,14 +426,23 @@ fn preview_limit(codec: &CodecKind, config: Option<&Encoded>) -> Option<TrackCap
             VideoConfig::H264(avc) => {
                 let sps = avc.sps.as_ref()?;
                 // OpenH264 accepts monochrome and 4:2:0, both progressive 8-bit.
-                (!sps.frame_mbs_only()
+                if !sps.frame_mbs_only()
                     || sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
                     || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
                     || matches!(
                         sps.get_chroma_format_idc(),
                         Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
-                    ))
-                .then_some(TrackCapabilityReason::UnsupportedAvcFormat)
+                    )
+                {
+                    return Some(TrackCapabilityReason::UnsupportedAvcFormat);
+                }
+                // OpenH264's ParseSps also checks the profile independently of
+                // pixel format. Lossless x264 can signal profile 244 for 4:2:0.
+                (!matches!(sps.profile_idc, 66 | 77 | 83 | 86 | 88 | 100)).then_some(
+                    TrackCapabilityReason::UnsupportedAvcProfile {
+                        profile_idc: sps.profile_idc,
+                    },
+                )
             }
             VideoConfig::Hevc(hevc) => {
                 let sps = hevc.sps.as_ref()?;
@@ -1249,6 +1258,14 @@ mod tests {
                 5, 7, 0x89, 0x12, 0xcb,
             ]),
             Some(TrackCapabilityReason::UnsupportedAvcFormat)
+        );
+        // libx264 -crf 0 -pix_fmt yuv420p, 64x64 at 5 fps.
+        assert_eq!(
+            avc(&[
+                0x67, 0xf4, 0, 0x0a, 0xae, 0xb2, 8, 0x4d, 0x80, 0x88, 0, 0, 3, 0, 8, 0, 0, 3, 0,
+                0x50, 0x78, 0x91, 0x32, 0x40,
+            ]),
+            Some(TrackCapabilityReason::UnsupportedAvcProfile { profile_idc: 244 })
         );
 
         let hevc = |sps| {
