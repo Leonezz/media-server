@@ -59,18 +59,75 @@ export function dashStartupRecovery(video: HTMLVideoElement, signal: AbortSignal
   return recover;
 }
 
-export async function startDash(url: string, ctx: PlayerContext): Promise<PlayerHandle> {
-  const { MediaPlayer } = await import('dashjs');
+const DASH_MANIFEST_DOWNLOAD_CODES = new Set([11, 25]);
+const DASH_MANIFEST_PARSE_CODES = new Set([10, 31, 32, 34]);
+const DASH_TRANSPORT_DOWNLOAD_CODES = new Set([12, 15, 16, 17, 18, 19, 26, 27, 28, 29]);
+const DASH_DECODE_CODES = new Set([20, 21, 22, 24, 35]);
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined;
+}
+
+function validHttpStatus(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599
+    ? value : undefined;
+}
+
+export function classifyDashError(event: unknown, aborted: boolean): MediaFailure | null {
+  if (aborted) return null;
+  const ev = asRecord(event);
+  const errObj = asRecord(ev?.error);
+  const errorKind = typeof ev?.error === 'string' ? ev.error : undefined;
+  const code = typeof errObj?.code === 'number' && Number.isFinite(errObj.code) ? errObj.code : undefined;
+  const status = validHttpStatus(asRecord(asRecord(errObj?.data)?.response)?.status)
+    ?? validHttpStatus(asRecord(ev?.request)?.status);
+  const options: ErrorOptions = { cause: event };
+
+  if (code !== undefined && DASH_MANIFEST_DOWNLOAD_CODES.has(code)) {
+    return status !== undefined ? MediaFailure.http('dashManifest', status, options) : new MediaFailure('dashManifest', options);
+  }
+  if ((code !== undefined && DASH_MANIFEST_PARSE_CODES.has(code)) || errorKind === 'manifestError') {
+    return new MediaFailure('dashManifest', options);
+  }
+  if ((code !== undefined && DASH_TRANSPORT_DOWNLOAD_CODES.has(code)) || errorKind === 'download') {
+    return status !== undefined ? MediaFailure.http('dashTransport', status, options) : new MediaFailure('dashTransport', options);
+  }
+  if (code === 23 || errorKind === 'capability') {
+    return new MediaFailure('dashUnsupported', options);
+  }
+  if ((code !== undefined && DASH_DECODE_CODES.has(code)) || errorKind === 'mediasource') {
+    return new MediaFailure('dashDecode', options);
+  }
+  return status !== undefined ? MediaFailure.http('dashPlayback', status, options) : new MediaFailure('dashPlayback', options);
+}
+
+export async function startDash(
+  url: string,
+  ctx: PlayerContext,
+  loadDash: () => Promise<Pick<typeof import('dashjs'), 'MediaPlayer'>> = () => import('dashjs'),
+): Promise<PlayerHandle> {
+  const { MediaPlayer } = await loadDash();
   ctx.signal.throwIfAborted();
   if (typeof MediaSource === 'undefined') throw new MediaFailure('dashUnsupported');
   const player = MediaPlayer().create();
   try {
-    player.updateSettings({ debug: { logLevel: 0 } });
+    player.updateSettings({
+      debug: { logLevel: 0 },
+      streaming: {
+        timeShiftBuffer: {
+          calcFromSegmentTimeline: true,
+          fallbackToSegmentTimeline: true,
+        },
+      },
+    });
     const loader = dashTransport(url, ctx.signal);
     player.extend('XHRLoader', loader, true);
     player.extend('FetchLoader', loader, true);
     player.extend('DashAdapter', directClock, true);
-    player.on(MediaPlayer.events.ERROR, (cause: unknown) => ctx.onError(new MediaFailure('dashPlayback', { cause })));
+    player.on(MediaPlayer.events.ERROR, (event: unknown) => {
+      const failure = classifyDashError(event, ctx.signal.aborted);
+      if (failure) ctx.onError(failure);
+    });
     player.on(MediaPlayer.events.BUFFER_LEVEL_UPDATED, dashStartupRecovery(ctx.video, ctx.signal));
     player.initialize(ctx.video, undefined, true);
     player.clearDefaultUTCTimingSources();

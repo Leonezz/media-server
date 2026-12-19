@@ -903,3 +903,585 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     packager.shutdown_and_wait().await;
     center_task.abort();
 }
+
+async fn publish_vp8_aac_configs(pub_handle: &mut stream_center::events::Publication) {
+    let vcfg = VideoConfig::from(Vp8VideoConfig {
+        width: Some(320),
+        height: Some(180),
+        ..Vp8VideoConfig::default()
+    });
+    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    let afmt = acfg.audio_format().unwrap();
+    pub_handle
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_handle
+        .send(MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(acfg),
+        })
+        .await
+        .unwrap();
+}
+
+async fn push_vp8_aac_pair(
+    pub_handle: &mut stream_center::events::Publication,
+    ts_ns: u64,
+    key: bool,
+) {
+    pub_handle
+        .send(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: vp8_sample(key, (320, 180)),
+            },
+        })
+        .await
+        .unwrap();
+    pub_handle
+        .send(MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ts_ns,
+            ),
+            payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dash_segment_waits_across_next_msn_rollover_and_rejects_invalid_or_stale_immediately() {
+    let (handle, center_task) = spawn_center();
+    let packager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .window_segments(2)
+            .eos_grace(Duration::from_millis(200))
+            .block_timeout(Duration::from_secs(3))
+            .segmenter(CmafSegmenterConfig {
+                min_segment_duration_ns: 300_000_000,
+                target_segment_duration_ns: 1_000_000_000,
+                part_target_duration_ns: 150_000_000,
+                ..Default::default()
+            })
+            .build()
+            .unwrap(),
+    );
+    let app = cmaf_router(
+        &handle,
+        packager.clone(),
+        AdmissionService::local_development(),
+        ObservabilityHub::noop(),
+    );
+
+    let sid = StreamIdentifier::new("live".into(), "dash_rollover".into()).unwrap();
+    let mut pub_handle = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+        .await
+        .unwrap();
+    pub_handle.ignore_control();
+    publish_vp8_aac_configs(&mut pub_handle).await;
+
+    // Initial 200ms leaves segment 0 active (`current_msn == 0`).
+    push_vp8_aac_pair(&mut pub_handle, 0, true).await;
+    push_vp8_aac_pair(&mut pub_handle, 200_000_000, false).await;
+
+    let mpd_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/dash_rollover/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mpd_resp.status(), StatusCode::OK);
+    let mpd_xml = String::from_utf8(
+        to_bytes(mpd_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
+    let base_url_1 = mpd.periods[0].adaptation_sets[0].representations[0]
+        .base_url
+        .clone()
+        .expect("expected instance BaseURL");
+    let id1 = base_url_1
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 1. Request `seg_1.m4s` (`current_msn + 1`) while `seg_0` is still active.
+    let seg1_path = format!("/dash/v1/live/dash_rollover/{base_url_1}seg_1.m4s");
+    let init1_path = format!("/dash/v1/live/dash_rollover/{base_url_1}init.mp4");
+    let seg1_wait = tokio::spawn({
+        let app = app.clone();
+        let seg1_path = seg1_path.clone();
+        async move {
+            let resp = app
+                .oneshot(request(Method::GET, &seg1_path, Body::empty()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !seg1_wait.is_finished(),
+        "seg_1.m4s (current_msn + 1) must wait across seg_0 rollover instead of returning 404"
+    );
+
+    // Keyframe at 500ms seals seg_0 (`current_msn` -> 1); frames + keyframe at 1100ms seal seg_1.
+    push_vp8_aac_pair(&mut pub_handle, 500_000_000, true).await;
+    push_vp8_aac_pair(&mut pub_handle, 700_000_000, false).await;
+    push_vp8_aac_pair(&mut pub_handle, 1_100_000_000, true).await;
+    push_vp8_aac_pair(&mut pub_handle, 1_300_000_000, false).await;
+
+    let streamed_seg1 = tokio::time::timeout(Duration::from_secs(3), seg1_wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!streamed_seg1.is_empty());
+
+    let completed_seg1 = {
+        let mut out = None;
+        for _ in 0..30 {
+            let resp = app
+                .clone()
+                .oneshot(request(Method::GET, &seg1_path, Body::empty()))
+                .await
+                .unwrap();
+            if resp.status() == StatusCode::OK {
+                out = Some(to_bytes(resp.into_body(), 1024 * 1024).await.unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        out.expect("expected completed seg_1.m4s")
+    };
+    assert_eq!(streamed_seg1, completed_seg1);
+
+    let init_bytes = to_bytes(
+        app.clone()
+            .oneshot(request(Method::GET, &init1_path, Body::empty()))
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&init_bytes, &mut frames).unwrap();
+    demux.push_bytes(&streamed_seg1, &mut frames).unwrap();
+    demux.finish_eof().unwrap();
+    assert!(frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
+    assert!(frames.iter().any(|f| matches!(f, MediaFrame::Audio { .. })));
+
+    // 2. Far-future msn (> current_msn + 1) immediately returns 404.
+    let t0 = tokio::time::Instant::now();
+    let far_future = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("/dash/v1/live/dash_rollover/{base_url_1}seg_50.m4s"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(far_future.status(), StatusCode::NOT_FOUND);
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    // 3. Evicted msn (< first_msn) immediately returns 404.
+    for ts in [1_600_000_000u64, 2_000_000_000, 2_400_000_000] {
+        push_vp8_aac_pair(&mut pub_handle, ts, true).await;
+    }
+    push_vp8_aac_pair(&mut pub_handle, 2_600_000_000, false).await;
+    let evicted_start = {
+        let mut start = 0;
+        for _ in 0..30 {
+            let r = app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/dash/v1/live/dash_rollover/manifest.mpd",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            let xml = String::from_utf8(to_bytes(r.into_body(), 64 * 1024).await.unwrap().to_vec())
+                .unwrap();
+            let m = dash_formats::parser::parse_mpd(&xml).unwrap();
+            let sn = m.periods[0].adaptation_sets[0].representations[0]
+                .segment_template
+                .as_ref()
+                .unwrap()
+                .start_number;
+            if sn > 0 {
+                start = sn;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(start > 0, "expected seg_0 to be evicted");
+        start
+    };
+    let t1 = tokio::time::Instant::now();
+    let evicted = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("/dash/v1/live/dash_rollover/{base_url_1}seg_0.m4s"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(evicted.status(), StatusCode::NOT_FOUND);
+    assert!(t1.elapsed() < Duration::from_secs(1));
+
+    // Grab the handle before closing so we can also test a closed handle directly.
+    let auth_req = authorize(
+        &AdmissionService::local_development(),
+        RequestMeta::new(
+            AuthProtocol::Dash,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+        ),
+        PlayIntent {
+            stream: sid.clone(),
+            options: PlaybackOptions::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let old_handle = packager.get_by_instance(&auth_req, &id1).unwrap();
+
+    // 4. Ended window immediately returns 404 for current_msn and current_msn + 1.
+    pub_handle.close().await.unwrap();
+    let static_mpd = {
+        let mut parsed = None;
+        for _ in 0..30 {
+            let r = app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/dash/v1/live/dash_rollover/manifest.mpd",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            let xml = String::from_utf8(to_bytes(r.into_body(), 64 * 1024).await.unwrap().to_vec())
+                .unwrap();
+            let m = dash_formats::parser::parse_mpd(&xml).unwrap();
+            if m.mpd_type == MpdType::Static {
+                parsed = Some(m);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        parsed.expect("expected Static MPD after close")
+    };
+    let static_tpl = static_mpd.periods[0].adaptation_sets[0].representations[0]
+        .segment_template
+        .as_ref()
+        .unwrap();
+    let ended_current_msn = static_tpl.start_number + static_tpl.timeline.len() as u64;
+    for missing_msn in [ended_current_msn, ended_current_msn + 1] {
+        let t = tokio::time::Instant::now();
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/dash/v1/live/dash_rollover/{base_url_1}seg_{missing_msn}.m4s"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "msn={missing_msn}");
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    // 5. Replacement generation gets a new instance_id; stale instance_id never serves it.
+    let mut pub_handle_2 = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    pub_handle_2.ignore_control();
+    publish_vp8_aac_configs(&mut pub_handle_2).await;
+    push_vp8_aac_pair(&mut pub_handle_2, 0, true).await;
+    push_vp8_aac_pair(&mut pub_handle_2, 200_000_000, false).await;
+
+    let base_url_2 = {
+        let mut found = None;
+        for _ in 0..30 {
+            let r = app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/dash/v1/live/dash_rollover/manifest.mpd",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            let xml = String::from_utf8(to_bytes(r.into_body(), 64 * 1024).await.unwrap().to_vec())
+                .unwrap();
+            let m = dash_formats::parser::parse_mpd(&xml).unwrap();
+            if m.mpd_type == MpdType::Dynamic {
+                found = m.periods[0].adaptation_sets[0].representations[0]
+                    .base_url
+                    .clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        found.expect("expected Dynamic MPD for replacement generation")
+    };
+    assert_ne!(base_url_2, base_url_1);
+
+    // Wait for old instance EOS grace to elapse and verify closed handle returns NotFound immediately.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !old_handle.is_closed_or_failed() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("expected old packager instance to close after eos_grace");
+    let t_closed = tokio::time::Instant::now();
+    assert!(matches!(
+        old_handle
+            .open_dash_segment(evicted_start, auth_req.grant())
+            .await,
+        Err(crate::sessions::cmaf_packager::errors::CmafPackagerError::NotFound)
+    ));
+    assert!(t_closed.elapsed() < Duration::from_secs(1));
+
+    for stale_path in [
+        format!("/dash/v1/live/dash_rollover/{base_url_1}seg_0.m4s"),
+        format!("/dash/v1/live/dash_rollover/{base_url_1}init.mp4"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(request(Method::GET, &stale_path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{stale_path}");
+    }
+    let gen2_init = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("/dash/v1/live/dash_rollover/{base_url_2}init.mp4"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(gen2_init.status(), StatusCode::OK);
+
+    pub_handle_2.close().await.unwrap();
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _metrics_guard = metrics::set_default_local_recorder(&recorder);
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _log_guard = tracing::subscriber::set_default(subscriber);
+
+    let (handle, center_task) = spawn_center();
+    let packager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .segmenter(CmafSegmenterConfig {
+                min_segment_duration_ns: 300_000_000,
+                target_segment_duration_ns: 1_000_000_000,
+                part_target_duration_ns: 150_000_000,
+                ..Default::default()
+            })
+            .build()
+            .unwrap(),
+    );
+    let hub = ObservabilityHub::with_defaults();
+    let app = cmaf_router(
+        &handle,
+        packager.clone(),
+        AdmissionService::local_development(),
+        hub.clone(),
+    );
+
+    let stream = "PRIVATE_STREAM";
+    let missing_manifest = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("/dash/v1/live/{stream}/manifest.mpd"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_manifest.status(), StatusCode::NOT_FOUND);
+
+    let sid = StreamIdentifier::new("live".into(), stream.into()).unwrap();
+    let mut pub_handle = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    pub_handle.ignore_control();
+    publish_vp8_aac_configs(&mut pub_handle).await;
+    push_vp8_aac_pair(&mut pub_handle, 0, true).await;
+    push_vp8_aac_pair(&mut pub_handle, 200_000_000, false).await;
+
+    let mpd_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("/dash/v1/live/{stream}/manifest.mpd"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mpd_resp.status(), StatusCode::OK);
+    let mpd_xml = String::from_utf8(
+        to_bytes(mpd_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
+    let base_url = mpd.periods[0].adaptation_sets[0].representations[0]
+        .base_url
+        .clone()
+        .expect("expected instance BaseURL");
+    let id = base_url.trim_end_matches('/').rsplit('/').next().unwrap();
+
+    // Seal seg_0 after manifest.mpd starts the packager so seg_0.m4s returns Complete(bytes).
+    push_vp8_aac_pair(&mut pub_handle, 500_000_000, true).await;
+    push_vp8_aac_pair(&mut pub_handle, 700_000_000, false).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(node) = hub.get_node(Some(PACKAGER_KIND), id, false)
+                && node.snapshot["latest_msn"] == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected seg_0 to be sealed into a complete segment");
+
+    let cases = [
+        (format!("{base_url}init.mp4"), StatusCode::OK),
+        (format!("{base_url}seg_0.m4s"), StatusCode::OK),
+        (format!("{base_url}seg_999.m4s"), StatusCode::NOT_FOUND),
+        (
+            "instances/stale_id/seg_0.m4s".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "instances/stale_id/init.mp4".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "unknown.bin?token=PRIVATE_SECRET".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (suffix, expected_status) in cases {
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/dash/v1/live/{stream}/{suffix}"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status, "{suffix}");
+        let _ = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    }
+
+    let rendered = recorder.handle().render();
+    let records: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("yams_dash_requests_total{"))
+        .collect();
+    let expected = [
+        ("manifest", "pre_bind", "404"),
+        ("manifest", "pre_bind", "200"),
+        ("init", "bound", "200"),
+        ("segment", "bound", "200"),
+        ("segment", "bound", "404"),
+        ("segment", "pre_bind", "404"),
+        ("init", "pre_bind", "404"),
+        ("other", "pre_bind", "400"),
+    ];
+    for (asset, stage, status) in expected {
+        assert!(
+            records.iter().any(|line| {
+                line.contains(&format!("asset=\"{asset}\""))
+                    && line.contains(&format!("stage=\"{stage}\""))
+                    && line.contains(&format!("status=\"{status}\""))
+                    && line.ends_with(" 1")
+            }),
+            "missing metric ({asset}, {stage}, {status}) in {records:?}"
+        );
+    }
+    assert_eq!(records.len(), expected.len(), "{rendered}");
+    assert!(!rendered.contains("PRIVATE"), "{rendered}");
+
+    let log_text = logs.contents();
+    let dash_logs: Vec<_> = log_text
+        .lines()
+        .filter(|line| line.contains("operation=\"dash.request\""))
+        .collect();
+    assert_eq!(dash_logs.len(), expected.len(), "{log_text}");
+    for (asset, stage, status) in expected {
+        assert!(
+            dash_logs.iter().any(|line| {
+                line.contains(&format!("asset=\"{asset}\""))
+                    && line.contains(&format!("stage=\"{stage}\""))
+                    && line.contains(&format!("status={status}"))
+            }),
+            "missing log ({asset}, {stage}, {status}) in {log_text}"
+        );
+    }
+    assert!(!log_text.contains("PRIVATE"), "{log_text}");
+
+    pub_handle.close().await.unwrap();
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}

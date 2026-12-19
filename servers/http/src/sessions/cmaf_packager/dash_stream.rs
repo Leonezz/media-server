@@ -48,22 +48,45 @@ impl CmafPackagerHandle {
         self.touch();
         self.wait_ready(grant).await?;
 
-        let styp = {
-            let win = self.window().read().unwrap_or_else(|e| e.into_inner());
-            if grant.is_expired() {
-                return Err(CmafPackagerError::Forbidden);
+        let mut watch_rx = self.subscribe_cursor();
+        let deadline = tokio::time::Instant::now().checked_add(self.config().block_timeout());
+        let styp = loop {
+            let _ = watch_rx.borrow_and_update();
+            let styp = {
+                let win = self.window().read().unwrap_or_else(|e| e.into_inner());
+                if grant.is_expired() {
+                    return Err(CmafPackagerError::Forbidden);
+                }
+                if let Some(bytes) = win.get_segment_bytes(msn) {
+                    return Ok(DashSegmentStream::Complete(bytes));
+                }
+                let c = win.cursor;
+                if c.failed {
+                    return Err(self.terminal_or_default());
+                }
+                if c.ended
+                    || c.closed
+                    || msn < c.current_msn
+                    || msn > c.current_msn.saturating_add(1)
+                {
+                    return Err(CmafPackagerError::NotFound);
+                }
+                (msn == c.current_msn).then(|| win.styp_bytes.clone())
+            };
+            if let Some(styp) = styp {
+                break styp;
             }
-            if let Some(bytes) = win.get_segment_bytes(msn) {
-                return Ok(DashSegmentStream::Complete(bytes));
+
+            tokio::select! {
+                biased;
+                _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
+                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::BlockTimeout),
+                changed = watch_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(CmafPackagerError::NotFound);
+                    }
+                }
             }
-            let c = win.cursor;
-            if c.failed {
-                return Err(self.terminal_or_default());
-            }
-            if c.ended || c.closed || msn != c.current_msn {
-                return Err(CmafPackagerError::NotFound);
-            }
-            win.styp_bytes.clone()
         };
 
         struct ChunkedState {
@@ -80,13 +103,13 @@ impl CmafPackagerHandle {
 
         let state = ChunkedState {
             handle: Arc::clone(self),
-            watch_rx: self.subscribe_cursor(),
+            watch_rx,
             grant: grant.clone(),
             msn,
             next_part_idx: 0,
             styp: (!styp.is_empty()).then_some(styp),
             pending: VecDeque::new(),
-            deadline: tokio::time::Instant::now().checked_add(self.config().block_timeout()),
+            deadline,
             done: false,
         };
 
