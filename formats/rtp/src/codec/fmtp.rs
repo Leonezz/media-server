@@ -190,6 +190,29 @@ impl<'a> Parameter<'a> {
     }
 }
 
+/// Decode an exact-length hexadecimal field and retain the offending pair's
+/// position. Only ASCII digits can be split into two-byte tokens.
+#[track_caller]
+pub(super) fn hex(
+    field: FieldSpec,
+    root: &str,
+    value: &str,
+    out: &mut [u8],
+) -> Result<(), TextFieldError> {
+    if !value.is_ascii() || value.is_empty() || value.len() != out.len() * 2 {
+        return Err(TextFieldError::invalid(field, root, value));
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        let pair = &value[2 * i..2 * i + 2];
+        if pair.starts_with('+') {
+            return Err(TextFieldError::invalid(field, root, pair));
+        }
+        *byte = u8::from_str_radix(pair, 16)
+            .map_err(|e| TextFieldError::invalid(field, root, pair).with_integer(e))?;
+    }
+    Ok(())
+}
+
 #[track_caller]
 pub(super) fn decimal<N: FromStr<Err = ParseIntError>>(
     field: FieldSpec,
@@ -203,6 +226,7 @@ pub(super) fn decimal<N: FromStr<Err = ParseIntError>>(
     }
     Ok(raw)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

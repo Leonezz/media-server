@@ -6,6 +6,7 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::errors::RtpError;
 
+#[yams_diagnostics::with_context]
 #[derive(Debug, Error)]
 pub enum RtpMpeg4Error {
     #[error("io error: {0}")]
@@ -20,16 +21,15 @@ pub enum RtpMpeg4Error {
     UnsupportedGenericMode,
     #[error("missing MPEG4-generic fmtp key/value separator")]
     InvalidFmtp,
+    #[context]
     #[error("invalid hexadecimal MPEG4-generic config")]
     InvalidConfig,
-    #[error("invalid integer in MPEG4-generic {field}")]
-    InvalidInteger {
-        field: &'static str,
-        #[source]
-        source: std::num::ParseIntError,
-    },
+    #[context]
+    #[error("invalid MPEG4-generic integer")]
+    InvalidInteger,
+    #[context]
     #[error("invalid randomAccessIndication")]
-    InvalidRandomAccess(#[source] std::str::ParseBoolError),
+    InvalidRandomAccess,
     #[error("incompatible {mode} format parameters: {reason}")]
     IncompatibleFmtp {
         mode: super::parameters::mode::Mode,
@@ -70,9 +70,9 @@ impl Diagnostic for RtpMpeg4Error {
             Self::InvalidFmtp | Self::IncompatibleFmtp { .. } => {
                 reason!("rtp.fmtp", codec = "mpeg4-generic")
             }
-            Self::InvalidConfig => reason!("rtp.mpeg4_config"),
-            Self::InvalidInteger { field, .. } => reason!("rtp.mpeg4_integer", field),
-            Self::InvalidRandomAccess(_) => reason!("rtp.mpeg4_random_access"),
+            Self::InvalidConfig(ref e) => e.diagnostic_or("rtp.mpeg4_config"),
+            Self::InvalidInteger(ref e) => e.diagnostic_or("rtp.mpeg4_integer"),
+            Self::InvalidRandomAccess(ref e) => e.diagnostic_or("rtp.mpeg4_random_access"),
             Self::SyntaxError(_) => reason!("rtp.mpeg4_syntax"),
             Self::AuxiliaryDataEmpty => reason!("rtp.mpeg4_auxiliary"),
             Self::AccessUnitEmpty => reason!("rtp.empty_access_unit"),
@@ -86,7 +86,7 @@ impl Diagnostic for RtpMpeg4Error {
             Self::PacketizeToRtpFailed(_) => reason!("rtp.packetize", codec = "mpeg4-generic"),
             Self::InvalidFragment => reason!("rtp.mpeg4_fragment"),
             Self::FragmentationDisabled => reason!("rtp.fragmentation_disabled"),
-            Self::AACCodecError(_) => reason!("rtp.aac"),
+            Self::AACCodecError(ref e) => return e.diagnostic(),
         })
     }
 }
