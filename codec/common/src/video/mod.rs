@@ -320,7 +320,7 @@ impl VideoConfig {
     pub fn same_decoder_config(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::H264(a), Self::H264(b)) => {
-                use codec_h264::nalu::NalUnit;
+                use parameter_sets::same_avc_bits;
                 fn same<T: WireEncode>(a: Option<&T>, b: Option<&T>) -> bool {
                     match (a, b) {
                         (None, None) => true,
@@ -333,16 +333,9 @@ impl VideoConfig {
                 same(
                     a.avc_decoder_configuration_record.as_ref(),
                     b.avc_decoder_configuration_record.as_ref(),
-                ) && same(
-                    a.sps.as_ref().map(NalUnit::from).as_ref(),
-                    b.sps.as_ref().map(NalUnit::from).as_ref(),
-                ) && same(
-                    a.pps.as_ref().map(NalUnit::from).as_ref(),
-                    b.pps.as_ref().map(NalUnit::from).as_ref(),
-                ) && same(
-                    a.sps_ext.as_ref().map(NalUnit::from).as_ref(),
-                    b.sps_ext.as_ref().map(NalUnit::from).as_ref(),
-                )
+                ) && same_avc_bits(&a.sps, &b.sps)
+                    && same_avc_bits(&a.pps, &b.pps)
+                    && same_avc_bits(&a.sps_ext, &b.sps_ext)
             }
             (Self::Hevc(a), Self::Hevc(b)) => a == b,
             (Self::Vp8(a), Self::Vp8(b)) => a == b,
@@ -696,6 +689,20 @@ mod tests {
                 avc_decoder_configuration_record: None,
             })
         };
+        let mut malformed = config(30, 0);
+        let VideoConfig::H264(ref mut raw) = malformed else {
+            unreachable!()
+        };
+        raw.pps.as_mut().unwrap().weighted_bipred_idc = 4;
+        assert!(!malformed.same_decoder_config(&malformed));
+        let error = malformed.validate_parameter_sets().unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<wire_codec::WireCodecError>(&error),
+            Some(wire_codec::WireCodecError::LengthOverflow { value: 4, max: 3 })
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.length_overflow");
+        assert!(report.to_string().contains("kind=pps"));
         let original = config(30, 0);
         assert!(original.dimensions().is_some());
         assert!(original.same_decoder_config(&config(30, 0)));

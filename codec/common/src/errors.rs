@@ -21,6 +21,9 @@ pub enum CodecCommonError {
     #[context(from = codec_h264::errors::H264CodecError)]
     #[error("H.264 NAL unit decode failed")]
     ParseH264NaluFailed,
+    #[context]
+    #[error("H.264 parameter set encode failed")]
+    EncodeH264ParameterSet,
     #[context(from = codec_hevc::errors::HevcCodecError)]
     #[error("HEVC decode failed")]
     HevcCodec,
@@ -54,11 +57,13 @@ impl Diagnostic for CodecCommonError {
                 reason!("codec.invalid_sampling_frequency", index = *index)
             }
             Self::WriteAudioConfigFailed(e) => e.diagnostic_or("codec.encode_audio_config"),
-            Self::SplitNalus(_) | Self::ParseH264NaluFailed(_) => {
-                find_source::<WireCodecError>(self)
-                    .and_then(Diagnostic::diagnostic)
-                    .unwrap_or_else(|| reason!("codec.invalid_nalu"))
+            Self::ParseH264NaluFailed(e) | Self::EncodeH264ParameterSet(e) => {
+                return find_source::<codec_h264::errors::H264CodecError>(e)
+                    .and_then(Diagnostic::diagnostic);
             }
+            Self::SplitNalus(_) => find_source::<WireCodecError>(self)
+                .and_then(Diagnostic::diagnostic)
+                .unwrap_or_else(|| reason!("codec.invalid_nalu")),
             Self::Io(e) => return e.diagnostic(),
             Self::Wire(e) => return e.diagnostic(),
             Self::OpusCodec(e) => return e.diagnostic(),

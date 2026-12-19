@@ -83,21 +83,33 @@ pub fn media_frame_to_rtp_packetizer_item(
             VideoConfig::H264(h264_cfg) => {
                 let mut nal_units = Vec::new();
                 if let Some(record) = h264_cfg.avc_decoder_configuration_record {
-                    nal_units.extend(
-                        record
-                            .sequence_parameter_sets
-                            .iter()
-                            .map(|s| codec_h264::nalu::NalUnit::from(&s.parameter_set)),
-                    );
-                    nal_units.extend(
-                        record
-                            .picture_parameter_sets
-                            .iter()
-                            .map(|p| codec_h264::nalu::NalUnit::from(&p.parameter_set)),
-                    );
+                    for set in record.sequence_parameter_sets {
+                        nal_units.push(
+                            set.parameter_set
+                                .try_to_nalu()
+                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                        );
+                    }
+                    for set in record.picture_parameter_sets {
+                        nal_units.push(
+                            set.parameter_set
+                                .try_to_nalu()
+                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                        );
+                    }
                 } else {
-                    nal_units.extend(h264_cfg.sps.as_ref().map(codec_h264::nalu::NalUnit::from));
-                    nal_units.extend(h264_cfg.pps.as_ref().map(codec_h264::nalu::NalUnit::from));
+                    if let Some(sps) = h264_cfg.sps {
+                        nal_units.push(
+                            sps.try_to_nalu()
+                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                        );
+                    }
+                    if let Some(pps) = h264_cfg.pps {
+                        nal_units.push(
+                            pps.try_to_nalu()
+                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                        );
+                    }
                 }
                 Some(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
                     RtpTrivialPacketizerH264Item { nalus: nal_units },

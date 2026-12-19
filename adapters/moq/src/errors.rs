@@ -58,7 +58,7 @@ impl MoqAdapterError {
             Self::UnsupportedCodec(_) => reason!("moq.unsupported_codec"),
             Self::Wire(e) => e.diagnostic_or("moq.wire"),
             Self::CodecCommon(e) => e.diagnostic_or("moq.codec"),
-            Self::H264(_) => reason!("moq.h264"),
+            Self::H264(e) => e.diagnostic_or("moq.h264"),
             Self::Hevc(e) => e.diagnostic_or("moq.hevc"),
             Self::Aac(e) => e.diagnostic_or("moq.aac"),
             Self::Opus(e) => e.diagnostic_or("moq.opus"),

@@ -1,6 +1,6 @@
 use std::io;
 use thiserror::Error;
-use yams_diagnostics::{Diagnostic, Reason, find_source, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -54,9 +54,7 @@ impl Diagnostic for FlvAdapterError {
             | Self::EncodeVideo(e) => e.diagnostic(),
             Self::Io(e) => e.diagnostic(),
             Self::Flv(e) => e.diagnostic(),
-            Self::H264Codec(e) => find_source::<wire_codec::WireCodecError>(e)
-                .and_then(Diagnostic::diagnostic)
-                .or_else(|| Some(reason!("flv.h264"))),
+            Self::H264Codec(e) => e.diagnostic(),
             Self::HevcCodec(e) => e.diagnostic(),
             Self::AacCodec(e) => e.diagnostic(),
             Self::OpusCodec(e) => e.diagnostic(),

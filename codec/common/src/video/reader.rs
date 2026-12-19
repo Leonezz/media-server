@@ -16,12 +16,13 @@ pub fn parse_to_avc_nal_units(
     let mut nal_units = Vec::with_capacity(bytes.len());
     for (nalu_index, nalu_bytes) in bytes.into_iter().enumerate() {
         let size_bytes = nalu_bytes.len();
-        nal_units.push(
-            codec_h264::nalu::NalUnit::decode_exact(nalu_bytes)
-                .ctx(CodecCommonError::ParseH264NaluFailed, |_| {
-                    frame!("codec.decode_nalu", codec = "AVC", nalu_index, size_bytes)
-                })?,
-        );
+        nal_units.push(codec_h264::nalu::NalUnit::decode_exact(nalu_bytes).ctx(
+            CodecCommonError::ParseH264NaluFailed,
+            |error| {
+                frame!("codec.decode_nalu", codec = "AVC", nalu_index, size_bytes)
+                    .with_reason(error.diagnostic())
+            },
+        )?);
     }
     Ok(nal_units)
 }

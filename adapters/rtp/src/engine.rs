@@ -1044,6 +1044,23 @@ mod tests {
         let VideoConfig::H264(mut bad) = config else {
             unreachable!()
         };
+        let mut unencodable = pps.clone();
+        unencodable.weighted_bipred_idc = 4;
+        let invalid = VideoConfig::from(H264VideoConfig {
+            sps: Some(sps),
+            pps: Some(unencodable),
+            sps_ext: None,
+            avc_decoder_configuration_record: None,
+        });
+        let err = packetizer
+            .cache_config(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(invalid.clone()),
+                layer_id: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.diagnostic().unwrap().code(), "wire.length_overflow");
+        assert!(crate::sdp::RtpMediaParameters::from_video_config(&invalid).is_err());
         pps.seq_parameter_set_id = 1;
         bad.pps = Some(pps);
         let bad = VideoConfig::H264(bad);

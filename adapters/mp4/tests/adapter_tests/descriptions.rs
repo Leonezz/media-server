@@ -305,7 +305,8 @@ fn selection_retains_first_failing_description_and_never_logs_a_propagated_error
             Some(H264CodecError::UnknownAvcDecoderConfigurationVersion(7))
         ));
         let report = DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), "mp4.h264");
+        assert_eq!(report.code(), "h264.config_version");
+        assert!(report.to_string().contains("version=7"));
         assert_eq!(report.frames().len(), 2);
         assert!(
             report.frames()[0]
@@ -367,7 +368,7 @@ fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback()
     let output = logs.contents();
     assert_eq!(output.matches("mp4.select_tracks").count(), 1, "{output}");
     assert!(
-        output.contains("mp4.h264") && output.contains("skipped=1"),
+        output.contains("h264.config_version") && output.contains("skipped=1"),
         "{output}"
     );
     assert!(!output.contains("PRIVATE"));

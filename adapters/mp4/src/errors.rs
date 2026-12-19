@@ -98,7 +98,7 @@ impl Diagnostic for Mp4AdapterError {
             Self::Format(ref error) => return error.diagnostic(),
             Self::Wire(ref error) => return error.diagnostic(),
             Self::CodecCommon(ref error) => return error.diagnostic(),
-            Self::H264(_) => reason!("mp4.h264"),
+            Self::H264(ref error) => return error.diagnostic(),
             Self::Hevc(ref error) => return error.diagnostic(),
             Self::Av1(ref error) => return error.diagnostic(),
             Self::Vp8(ref error) => return error.diagnostic(),
