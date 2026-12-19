@@ -3,6 +3,7 @@
 use std::{net::Ipv6Addr, str::FromStr};
 
 use serde::{Deserialize, Serialize};
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 /// ICE operating mode selectable globally or per-session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,17 +23,51 @@ impl IceMode {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("expected ICE mode lite or full")]
+pub struct InvalidIceMode;
+
 impl FromStr for IceMode {
-    type Err = String;
+    type Err = InvalidIceMode;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "lite" | "ice-lite" => Ok(Self::Lite),
             "full" | "ice-full" => Ok(Self::Full),
-            other => Err(format!(
-                "invalid ice_mode '{other}': expected 'lite' or 'full'"
-            )),
+            _ => Err(InvalidIceMode),
         }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IceServerError {
+    #[error("empty ICE server entry")]
+    Empty,
+    #[error("expected a STUN or TURN scheme")]
+    Scheme,
+    #[error("invalid ICE host")]
+    Host,
+    #[error("malformed bracketed ICE address")]
+    Brackets,
+    #[error("invalid IPv6 address")]
+    Ipv6(#[from] std::net::AddrParseError),
+    #[error("invalid ICE port")]
+    Port(#[from] std::num::ParseIntError),
+    #[error("ICE port cannot be zero")]
+    ZeroPort,
+}
+
+impl Diagnostic for IceServerError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Empty => reason!("ice.empty_server"),
+            Self::Scheme => reason!("ice.scheme"),
+            Self::Host => reason!("ice.host"),
+            Self::Brackets => reason!("ice.brackets"),
+            Self::Ipv6(_) => reason!("ice.ipv6"),
+            Self::Port(_) => reason!("ice.port"),
+            Self::ZeroPort => reason!("ice.zero_port"),
+        })
     }
 }
 
@@ -81,23 +116,26 @@ impl IceServerConfig {
     /// - `stun:host:port`
     /// - `turn:user:pass@host:port` (normalized to `url = "turn:host:port"` + `username`/`credential`)
     /// - `turn:host:port`
-    pub fn parse_entry(entry: &str) -> Option<Self> {
+    pub fn parse_entry(entry: &str) -> Result<Self, IceServerError> {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
-            return None;
+            return Err(IceServerError::Empty);
         }
-        if let Some((scheme, rest)) = trimmed.split_once(':')
+        let config = if let Some((scheme, rest)) = trimmed.split_once(':')
             && (scheme.eq_ignore_ascii_case("turn") || scheme.eq_ignore_ascii_case("turns"))
             && let Some((userinfo, hostpart)) = rest.rsplit_once('@')
             && let Some((user, pass)) = userinfo.split_once(':')
         {
-            return Some(Self::turn(
+            Self::turn(
                 format!("{}:{hostpart}", scheme.to_ascii_lowercase()),
                 user,
                 pass,
-            ));
-        }
-        Some(Self::stun(trimmed))
+            )
+        } else {
+            Self::stun(trimmed)
+        };
+        config.host_port()?;
+        Ok(config)
     }
 
     pub fn is_turn(&self) -> bool {
@@ -111,39 +149,50 @@ impl IceServerConfig {
     }
 
     /// Parse the host and port without resolving names or changing the advertised URI.
-    pub fn host_port(&self) -> Option<(&str, u16)> {
-        if !self.is_stun() && !self.is_turn() {
-            return None;
-        }
-        let (scheme, body) = self.url.split_once(':')?;
+    pub fn host_port(&self) -> Result<(&str, u16), IceServerError> {
+        let (scheme, body) = self.url.split_once(':').ok_or(IceServerError::Scheme)?;
         let default_port =
             if scheme.eq_ignore_ascii_case("stuns") || scheme.eq_ignore_ascii_case("turns") {
                 5349
-            } else {
+            } else if scheme.eq_ignore_ascii_case("stun") || scheme.eq_ignore_ascii_case("turn") {
                 3478
+            } else {
+                return Err(IceServerError::Scheme);
             };
-        let authority = body.trim_start_matches("//").split('?').next()?.trim();
+        let authority = body
+            .split_once('?')
+            .map_or(body, |(host, _)| host)
+            .trim_start_matches("//")
+            .trim();
         let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
-            let (host, suffix) = ipv6.split_once(']')?;
-            host.parse::<Ipv6Addr>().ok()?;
+            let (host, suffix) = ipv6.split_once(']').ok_or(IceServerError::Brackets)?;
+            host.parse::<Ipv6Addr>()?;
             let port = if suffix.is_empty() {
                 default_port
             } else {
-                suffix.strip_prefix(':')?.parse().ok()?
+                suffix
+                    .strip_prefix(':')
+                    .ok_or(IceServerError::Brackets)?
+                    .parse()?
             };
             (host, port)
         } else if authority.parse::<Ipv6Addr>().is_ok() {
             (authority, default_port)
         } else if let Some((host, port)) = authority.split_once(':') {
-            (host, port.parse().ok()?)
+            (host, port.parse()?)
         } else {
             (authority, default_port)
         };
-        (!host.is_empty()
-            && port != 0
-            && !host.contains(['/', '@', '#', '[', ']'])
-            && !host.contains(char::is_whitespace))
-        .then_some((host, port))
+        if host.is_empty()
+            || host.contains(['/', '@', '#', '[', ']'])
+            || host.contains(char::is_whitespace)
+        {
+            return Err(IceServerError::Host);
+        }
+        if port == 0 {
+            return Err(IceServerError::ZeroPort);
+        }
+        Ok((host, port))
     }
 
     /// Format as an RFC 9725 §4.3 `Link` header value.
@@ -393,10 +442,39 @@ mod tests {
             ("stun::0", None),
             ("https://unrelated.test", None),
         ] {
-            let config = IceServerConfig::parse_entry(url).unwrap();
-            assert_eq!(config.host_port(), expected);
+            let config = IceServerConfig::stun(url);
+            assert_eq!(config.host_port().ok(), expected);
+            assert_eq!(
+                IceServerConfig::parse_entry(url).is_ok(),
+                expected.is_some()
+            );
             assert_eq!(config.url, url);
         }
+    }
+
+    #[test]
+    fn bad_entries_preserve_parse_errors_without_echoing_authorities_or_modes() {
+        for (raw, code) in [
+            ("", "ice.empty_server"),
+            ("PRIVATE:host", "ice.scheme"),
+            ("turn:PRIVATE:token@host:65536", "ice.port"),
+            ("stun:host:0", "ice.zero_port"),
+            ("stun:[PRIVATE]:5", "ice.ipv6"),
+            ("turn:[::1]PRIVATE", "ice.brackets"),
+            ("turn:PRIVATE@host", "ice.host"),
+        ] {
+            let err = IceServerConfig::parse_entry(raw).unwrap_err();
+            assert_eq!(err.diagnostic().unwrap().code(), code);
+            assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+            if code == "ice.port" {
+                assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&err).is_some());
+            }
+            if code == "ice.ipv6" {
+                assert!(yams_diagnostics::find_source::<std::net::AddrParseError>(&err).is_some());
+            }
+        }
+        let error = "PRIVATE".parse::<IceMode>().unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("PRIVATE"));
     }
 
     #[test]
@@ -439,6 +517,6 @@ mod tests {
         assert_eq!(turn.url, "turn:127.0.0.1:3478");
         assert_eq!(turn.username.as_deref(), Some("alice"));
         assert_eq!(turn.credential.as_deref(), Some("pass123"));
-        assert_eq!(turn.host_port(), Some(("127.0.0.1", 3478)));
+        assert_eq!(turn.host_port().unwrap(), ("127.0.0.1", 3478));
     }
 }

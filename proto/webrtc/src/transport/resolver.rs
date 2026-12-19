@@ -39,6 +39,7 @@ pub async fn resolve_ice_servers(
 #[derive(Debug, thiserror::Error)]
 enum ResolveError {
     #[error("invalid ICE server endpoint")]
+    #[context]
     InvalidEndpoint,
     #[error("ICE lookup budget exhausted")]
     BudgetExhausted,
@@ -55,7 +56,7 @@ enum ResolveError {
 impl ResolveError {
     fn reason(&self) -> yams_diagnostics::Reason {
         match self {
-            Self::InvalidEndpoint => reason!("ice.invalid_endpoint"),
+            Self::InvalidEndpoint(source) => source.diagnostic_or("ice.invalid_endpoint"),
             Self::BudgetExhausted => reason!("ice.dns_budget"),
             Self::Timeout(_) => reason!("ice.dns_timeout"),
             Self::Lookup(_) => reason!("ice.dns_lookup"),
@@ -69,7 +70,11 @@ async fn resolve_one(
     deadline: Instant,
     lookup: &impl AsyncFn(&str, u16) -> io::Result<Vec<SocketAddr>>,
 ) -> Result<Vec<SocketAddr>, ResolveError> {
-    let (host, port) = server.host_port().ok_or(ResolveError::InvalidEndpoint)?;
+    let (host, port) = server
+        .host_port()
+        .ctx(ResolveError::InvalidEndpoint, |error| {
+            frame!("ice.endpoint").with_reason(error.diagnostic())
+        })?;
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
@@ -293,6 +298,23 @@ mod tests {
             assert!(logged.contains(fact), "{logged}");
         }
         assert!(!logged.contains("PRIVATE_"));
+    }
+
+    #[tokio::test]
+    async fn malformed_peer_endpoint_skips_dns_and_preserves_usable_siblings() {
+        let malformed = IceServerConfig::turn("turn:PRIVATE:bad", "PRIVATE", "PRIVATE");
+        let no_lookup =
+            async |_: &str, _: u16| -> io::Result<Vec<SocketAddr>> { panic!("unexpected lookup") };
+        let error = resolve_one(&malformed, Instant::now(), &no_lookup)
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason().code(), "ice.port");
+        assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&error).is_some());
+        assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        let servers = [malformed, IceServerConfig::stun("stun:127.0.0.1")];
+        let resolved = resolve_with(IceMode::Full, &servers, no_lookup).await;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].addr.port(), 3478);
     }
 
     #[tokio::test]

@@ -26,6 +26,9 @@ pub enum ClientError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("invalid --ice-server #{number}")]
+    IceServer { number: usize, source: ContextError },
+
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
@@ -188,6 +191,10 @@ impl ClientError {
             | Self::AssertionFailed(_)
             | Self::SinkClosed
             | Self::DiscoveryStatus { .. } => return self.to_string(),
+            Self::IceServer { .. } => {
+                let report = DiagnosticReport::capture(self).with_fallback(self.reason());
+                return format!("{self} ({report})");
+            }
             Self::TimeoutWithCleanup { cleanup, .. } => {
                 return format!("{self}. Cleanup failed: {}", cleanup.public_message());
             }
@@ -258,6 +265,7 @@ impl ClientError {
             Self::Certificate(_) => reason!("client.ca_certificate"),
             Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
             Self::SinkClosed => reason!("client.sink_closed"),
+            Self::IceServer { source, .. } => source.diagnostic_or("client.ice_server"),
             Self::InvalidArgument(_) => reason!("client.invalid_argument"),
             Self::InvalidUrl(_) => reason!("client.invalid_url"),
             Self::DiscoveryStatus { status } => reason!("http.status", status = *status),

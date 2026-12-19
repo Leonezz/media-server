@@ -1,12 +1,8 @@
 //! Source selection only. Parse domain values after choosing the winning source.
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    str::FromStr,
-};
-use yams_diagnostics::{ContextError, Diagnostic, Reason, ResultExt, frame};
+use std::{collections::BTreeMap, ffi::OsString, path::Path, str::FromStr};
 
 use config::{File, FileFormat, Source};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, ResultExt, frame, reason};
 
 use crate::{
     cli::AppCli,
@@ -42,6 +38,25 @@ fn invalid(field: &str, origin: &'static str, reason: &'static str) -> AppError 
     }
 }
 
+#[track_caller]
+pub(super) fn invalid_source(
+    field: &'static str,
+    origin: &'static str,
+    reason: &'static str,
+    error: impl std::error::Error + Send + Sync + 'static,
+    cause: Reason,
+) -> AppError {
+    AppError::InvalidConfig {
+        field: field.into(),
+        origin,
+        reason,
+        source: Some(ContextError::with_frame(
+            error,
+            frame!("server.config", field, origin).with_reason(cause),
+        )),
+    }
+}
+
 type Sections = BTreeMap<String, config::Map<String, config::Value>>;
 
 fn read_file(path: &Path, origin: &'static str) -> AppResult<Sections> {
@@ -56,13 +71,32 @@ fn read_file(path: &Path, origin: &'static str) -> AppResult<Sections> {
     // Parser errors can include whole lines containing TURN credentials.
     let sections = File::from_str(&contents, format)
         .collect()
-        .map_err(|_| invalid("config", "file", "invalid file syntax"))?;
+        .map_err(|error| {
+            let format = if format == FileFormat::Ini {
+                "ini"
+            } else {
+                "toml"
+            };
+            invalid_source(
+                "config",
+                "file",
+                "invalid file syntax",
+                error,
+                reason!("config.syntax", format, selected_by = origin),
+            )
+        })?;
     sections
         .into_iter()
         .map(|(section, value)| {
-            let table = value
-                .into_table()
-                .map_err(|_| invalid(&section, "file", "expected a configuration section"))?;
+            let table = value.into_table().map_err(|error| {
+                invalid_source(
+                    "config",
+                    "file",
+                    "expected a configuration section",
+                    error,
+                    reason!("config.section"),
+                )
+            })?;
             Ok((section, table))
         })
         .collect()
@@ -78,11 +112,28 @@ fn environment_key(section: &str, name: &str) -> String {
     .to_ascii_uppercase()
 }
 
+// Only project the reviewed category. The parsed value and the parser's
+// message can both contain credentials.
+fn scalar_reason(error: &(dyn std::error::Error + 'static)) -> Reason {
+    if let Some(error) = error.downcast_ref::<webrtc_server::config::WebRtcConfigError>() {
+        error.diagnostic_or("webrtc.config")
+    } else if error.is::<ice_formats::InvalidIceMode>() {
+        reason!("ice.mode")
+    } else if error.is::<std::net::AddrParseError>() {
+        reason!("config.address")
+    } else if error.is::<std::num::ParseIntError>() {
+        reason!("config.integer")
+    } else if error.is::<std::str::ParseBoolError>() {
+        reason!("config.boolean")
+    } else if error.is::<tracing::metadata::ParseLevelError>() {
+        reason!("logger.level")
+    } else {
+        reason!("config.invalid_value")
+    }
+}
+
 impl RawAppConfig {
-    pub(super) fn load(cli: AppCli, env: impl Fn(&str) -> Option<String>) -> AppResult<Self> {
-        let env = |name: &str| {
-            env(name).filter(|value| !name.starts_with("OTEL_") || !value.trim().is_empty())
-        };
+    pub(super) fn load(cli: AppCli, env: impl Fn(&str) -> Option<OsString>) -> AppResult<Self> {
         let mut file = if let Some(path) = cli.config {
             read_file(&path, "CLI")?
         } else if let Some(path) = env("YAM_CONFIG") {
@@ -90,17 +141,52 @@ impl RawAppConfig {
         } else {
             BTreeMap::new()
         };
-        let traces = env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
-        let base = env("OTEL_EXPORTER_OTLP_ENDPOINT");
-        let otlp_base = cli.otlp_endpoint.is_none()
-            && (cli.otlp_base_endpoint.is_some() || (traces.is_none() && base.is_some()));
-        let disabled = env("OTEL_SDK_DISABLED")
-            .filter(|_| cli.otlp_sdk_disabled.is_none())
-            .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" => Some("false".to_owned()),
-                "false" | "0" => None,
-                _ => Some(raw),
-            });
+        let mut otlp_base = cli.otlp_endpoint.is_none() && cli.otlp_base_endpoint.is_some();
+
+        // Skip overridden variables and only decode the selected input.
+        let mut environment =
+            |key: &'static str, section: &str, name: &str| -> AppResult<Option<String>> {
+                let read = |variable: &str| -> AppResult<Option<String>> {
+                    let Some(raw) = env(variable) else {
+                        return Ok(None);
+                    };
+                    let value = raw.into_string().map_err(|value| {
+                        invalid_source(
+                            key,
+                            "environment",
+                            "expected Unicode text",
+                            std::env::VarError::NotUnicode(value),
+                            reason!("config.environment_encoding"),
+                        )
+                    })?;
+                    Ok((!variable.starts_with("OTEL_") || !value.trim().is_empty())
+                        .then_some(value))
+                };
+                match key {
+                    "observability.otlp_endpoint" => {
+                        if let Some(traces) = read("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")? {
+                            return Ok(Some(traces));
+                        }
+                        let base = read("OTEL_EXPORTER_OTLP_ENDPOINT")?;
+                        otlp_base = base.is_some();
+                        Ok(base)
+                    }
+                    "observability.otlp_enable" => {
+                        let explicit = read("YAM_OTLP_ENABLE")?;
+                        if explicit.is_some() || cli.otlp_sdk_disabled.is_some() {
+                            return Ok(explicit);
+                        }
+                        Ok(read("OTEL_SDK_DISABLED")?.and_then(|raw| {
+                            match raw.trim().to_ascii_lowercase().as_str() {
+                                "true" | "1" => Some("false".to_owned()),
+                                "false" | "0" => None,
+                                _ => Some(raw),
+                            }
+                        }))
+                    }
+                    _ => read(&environment_key(section, name)),
+                }
+            };
 
         let mut fields = BTreeMap::new();
         let mut field = |key: &'static str, arg: Option<String>| -> AppResult<()> {
@@ -109,17 +195,12 @@ impl RawAppConfig {
             if file.get(section).is_some_and(|table| table.is_empty()) {
                 file.remove(section);
             }
-            let environment = || match key {
-                "observability.otlp_endpoint" => traces.clone().or_else(|| base.clone()),
-                "observability.otlp_enable" => env("YAM_OTLP_ENABLE").or_else(|| disabled.clone()),
-                _ => env(&environment_key(section, name)),
-            };
             let input = if let Some(value) = arg {
                 Input {
                     origin: "CLI",
                     value,
                 }
-            } else if let Some(value) = environment() {
+            } else if let Some(value) = environment(key, section, name)? {
                 Input {
                     origin: "environment",
                     value,
@@ -127,9 +208,15 @@ impl RawAppConfig {
             } else if let Some(value) = from_file {
                 Input {
                     origin: "file",
-                    value: value
-                        .into_string()
-                        .map_err(|_| invalid(key, "file", "expected a scalar"))?,
+                    value: value.into_string().map_err(|error| {
+                        invalid_source(
+                            key,
+                            "file",
+                            "expected a scalar",
+                            error,
+                            reason!("config.scalar"),
+                        )
+                    })?,
                 }
             } else {
                 return Ok(());
@@ -137,17 +224,32 @@ impl RawAppConfig {
             fields.insert(key, input);
             Ok(())
         };
-        let path = |value: PathBuf| {
-            value
-                .into_os_string()
-                .into_string()
-                .map_err(|_| invalid("path", "CLI", "expected a UTF-8 path"))
-        };
         field("access.mode", None)?;
         field("access.local_browser_origins", cli.local_browser_origins)?;
         field("access.streams", None)?;
         field("logger.level", cli.log_level)?;
-        field("logger.dir", cli.log_dir.map(path).transpose()?)?;
+        for (key, path) in [
+            ("logger.dir", cli.log_dir),
+            ("moq_server.cert_path", cli.moq_cert_path),
+            ("moq_server.key_path", cli.moq_key_path),
+        ] {
+            let value = path
+                .map(|path| {
+                    std::str::from_utf8(path.as_os_str().as_encoded_bytes())
+                        .map(str::to_owned)
+                        .map_err(|error| {
+                            invalid_source(
+                                key,
+                                "CLI",
+                                "expected a UTF-8 path",
+                                error,
+                                reason!("config.path_encoding", offset = error.valid_up_to()),
+                            )
+                        })
+                })
+                .transpose()?;
+            field(key, value)?;
+        }
         field("rtmp_server.enable", None)?;
         field("rtmp_server.address", None)?;
         field("rtmp_server.port", cli.rtmp_port.map(|v| v.to_string()))?;
@@ -194,14 +296,6 @@ impl RawAppConfig {
         field("moq_server.address", cli.moq_address.map(|v| v.to_string()))?;
         field("moq_server.port", cli.moq_port.map(|v| v.to_string()))?;
         field("moq_server.webtransport_path", None)?;
-        field(
-            "moq_server.cert_path",
-            cli.moq_cert_path.map(path).transpose()?,
-        )?;
-        field(
-            "moq_server.key_path",
-            cli.moq_key_path.map(path).transpose()?,
-        )?;
         field(
             "moq_server.max_concurrent_sessions",
             cli.moq_max_concurrent_sessions.map(|v| v.to_string()),
@@ -254,28 +348,27 @@ impl RawAppConfig {
         error: impl std::error::Error + Send + Sync + 'static,
         cause: Reason,
     ) -> AppError {
-        let origin = self.origin(field);
-        AppError::InvalidConfig {
-            field: field.into(),
-            origin,
-            reason,
-            source: Some(ContextError::with_frame(
-                error,
-                frame!("server.config", field, origin).with_reason(cause),
-            )),
-        }
+        invalid_source(field, self.origin(field), reason, error, cause)
     }
 
     pub(super) fn value(&self, key: &str) -> Option<&str> {
         self.fields.get(key).map(|v| v.value.trim())
     }
 
-    pub(super) fn get<T: FromStr>(&self, key: &str, default: T) -> AppResult<T> {
-        match self.value(key) {
-            None => Ok(default),
-            Some(raw) => raw
-                .parse()
-                .map_err(|_| self.error(key, "invalid value or out of range")),
+    #[track_caller]
+    pub(super) fn get<T: FromStr>(&self, key: &'static str, default: T) -> AppResult<T>
+    where
+        T::Err: std::error::Error + Send + Sync + 'static,
+    {
+        let Some(raw) = self.value(key) else {
+            return Ok(default);
+        };
+        match raw.parse::<T>() {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let cause = scalar_reason(&error);
+                Err(self.invalid_value(key, "invalid value or out of range", error, cause))
+            }
         }
     }
 }

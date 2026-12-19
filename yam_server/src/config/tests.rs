@@ -59,7 +59,7 @@ fn load(args: &[&str], env: &[(&str, &str)]) -> AppResult<AppConfig> {
     AppConfig::load_with_env(cli, |name| {
         env.iter()
             .find(|(key, _)| name == *key)
-            .map(|(_, v)| (*v).to_owned())
+            .map(|(_, v)| (*v).into())
     })
 }
 
@@ -208,7 +208,14 @@ fn rejects_unsafe_limits_and_partial_certificate_pairs_in_all_modes() {
     ] {
         let err = rejected(load(&[flag, value], &[]));
         assert!(err.to_string().contains(field));
-        assert!(!format!("{err:?}").contains("sensitive"));
+        if flag.ends_with("-path") {
+            assert!(
+                yams_diagnostics::find_source::<moq_server::config::InvalidCertificatePair>(&err)
+                    .is_some()
+            );
+            assert_eq!(err.reason().code(), "moq.certificate_pair");
+        }
+        assert!(!format!("{err:?} {}", err.public_message()).contains("sensitive"));
     }
     for name in [
         "YAM_MOQ_MAX_PENDING_VIDEO_GROUPS",
@@ -216,7 +223,18 @@ fn rejects_unsafe_limits_and_partial_certificate_pairs_in_all_modes() {
     ] {
         assert!(load(&[], &[(name, "0")]).is_err());
     }
-    assert!(load(&[], &[("YAM_MOQ_IDLE_TIMEOUT_MS", "18446744073709551615")]).is_err());
+    let overflow = rejected(load(
+        &[],
+        &[("YAM_MOQ_IDLE_TIMEOUT_MS", "18446744073709551615")],
+    ));
+    assert_eq!(overflow.reason().code(), "moq.idle_timeout");
+    assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&overflow).is_none());
+    for name in ["YAM_MOQ_IDLE_TIMEOUT_MS", "YAM_MOQ_SETUP_TIMEOUT_MS"] {
+        let malformed = rejected(load(&[], &[(name, "PRIVATE")]));
+        assert_eq!(malformed.reason().code(), "config.integer");
+        assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&malformed).is_some());
+        assert!(!malformed.public_message().contains("PRIVATE"));
+    }
     let cfg = load(
         &[
             "--moq-enable",
@@ -266,6 +284,109 @@ fn invalid_candidates_never_fall_back_to_auto_and_errors_omit_credentials() {
 }
 
 #[test]
+fn invalid_scalars_retain_the_winning_origin_source_and_field_call_site() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let error = rejected(load(
+        &[],
+        &[(
+            "YAM_WEBRTC_ICE_SERVERS",
+            "stun:host,turn:user:PRIVATE@host:bad",
+        )],
+    ));
+    assert!(
+        matches!(&error, AppError::InvalidConfig { field, origin: "environment", .. } if field == "webrtc_server.ice_servers")
+    );
+    assert!(find_source::<webrtc_server::config::WebRtcConfigError>(&error).is_some());
+    assert!(find_source::<ice_formats::IceServerError>(&error).is_some());
+    assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "ice.port");
+    let ops: Vec<_> = report
+        .frames()
+        .iter()
+        .map(|frame| frame.operation())
+        .collect();
+    assert_eq!(ops, ["server.config", "webrtc.ice_server"]);
+    let text = error.public_message();
+    for field in [
+        "number=2",
+        "webrtc_server.ice_servers",
+        "origin=environment",
+        "yam_server/src/config.rs:",
+        "servers/webrtc/src/config.rs:",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    assert!(!format!("{error:?} {text}").contains("PRIVATE"));
+
+    for (flag, value, code) in [
+        ("--webrtc-ice-mode", "PRIVATE", "ice.mode"),
+        ("--webrtc-ice-tcp", "PRIVATE", "webrtc.ice_tcp"),
+        (
+            "--webrtc-announced-ips",
+            "127.0.0.1,PRIVATE",
+            "webrtc.invalid_address",
+        ),
+        (
+            "--webrtc-candidate-ips",
+            "127.0.0.1,0.0.0.0",
+            "webrtc.not_unicast",
+        ),
+        ("--log-level", "PRIVATE", "logger.level"),
+    ] {
+        let err = rejected(load(&[flag, value], &[]));
+        assert_eq!(err.reason().code(), code);
+        assert!(err.public_message().contains("origin=CLI"));
+        assert!(!format!("{err} {err:?} {}", err.public_message()).contains("PRIVATE"));
+    }
+    let bad_port = rejected(load(&[], &[("YAM_HTTP_PORT", "70000")]));
+    assert!(find_source::<std::num::ParseIntError>(&bad_port).is_some());
+    assert_eq!(bad_port.reason().code(), "config.integer");
+    let bad_address = rejected(load(&[], &[("YAM_HTTP_ADDRESS", "not an address")]));
+    assert_eq!(bad_address.reason().code(), "config.address");
+    let bad_bool = rejected(load(&[], &[("YAM_HTTP_ENABLE", "TRUE")]));
+    assert_eq!(bad_bool.reason().code(), "config.boolean");
+    assert!(load(&["--http-port", "0"], &[("YAM_HTTP_PORT", "PRIVATE")]).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_variables_fail_only_when_selected() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let invalid = || OsString::from_vec(b"PRIVATE\xff".to_vec());
+    let error = rejected(AppConfig::load_with_env(Default::default(), |name| {
+        (name == "YAM_HTTP_PORT").then(invalid)
+    }));
+    assert!(matches!(
+        yams_diagnostics::find_source::<std::env::VarError>(&error),
+        Some(std::env::VarError::NotUnicode(_))
+    ));
+    assert_eq!(error.reason().code(), "config.environment_encoding");
+    assert!(!format!("{error:?} {}", error.public_message()).contains("PRIVATE"));
+    let cli = AppCli {
+        moq_key_path: Some(invalid().into()),
+        ..Default::default()
+    };
+    let path = rejected(AppConfig::load_with_env(cli, |_| None));
+    assert!(yams_diagnostics::find_source::<std::str::Utf8Error>(&path).is_some());
+    let message = path.public_message();
+    assert!(message.contains("moq_server.key_path") && message.contains("config.path_encoding"));
+    assert!(!format!("{path:?} {message}").contains("PRIVATE"));
+    let cli = AppCli::try_parse_from(["yam_server", "--http-port", "0"]).unwrap();
+    let cfg = AppConfig::load_with_env(cli, |key| match key {
+        "YAM_HTTP_PORT" | "OTEL_EXPORTER_OTLP_ENDPOINT" | "OTEL_SDK_DISABLED" => Some(invalid()),
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => Some("http://host/custom".into()),
+        "YAM_OTLP_ENABLE" => Some("true".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.http_server.config.port(), 0);
+    assert_eq!(cfg.otlp().endpoint.public_url(), "http://host/custom");
+    assert!(cfg.otlp().enabled);
+}
+
+#[test]
 fn toml_syntax_unknown_fields_and_overridden_values() {
     let path = std::env::temp_dir().join(format!("yam-config-{}.toml", std::process::id()));
     let mut file = std::fs::File::create_new(&path).unwrap();
@@ -281,12 +402,27 @@ fn toml_syntax_unknown_fields_and_overridden_values() {
     };
     let unknown = rejected(read("[http_server]\nworkers=4"));
     let syntax = rejected(read("[webrtc_server]\nice_servers=\"turn:secret"));
+    let section = rejected(read("http_server=\"secret\""));
+    let list = rejected(read("[webrtc_server]\nice_servers=[\"turn:secret\"]"));
     let bad_port = read("[http_server]\nport=\"ignored\"\n[rtsp_server]\nport=0");
     let bad_limit = read("[moq_server]\nmax_pending_video_groups=0");
     let empty_section = read("[typo]");
     std::fs::remove_file(&path).unwrap();
     assert!(unknown.to_string().contains("http_server.workers"));
-    assert!(!format!("{syntax} {syntax:?}").contains("secret"));
+    for (error, code) in [
+        (syntax, "config.syntax"),
+        (section, "config.section"),
+        (list, "config.scalar"),
+    ] {
+        assert!(yams_diagnostics::find_source::<config::ConfigError>(&error).is_some());
+        assert_eq!(error.reason().code(), code);
+        let message = error.public_message();
+        assert!(
+            message.contains("origin=file") && message.contains("config/input.rs:"),
+            "{message}"
+        );
+        assert!(!format!("{error} {error:?} {message}").contains("secret"));
+    }
     assert_eq!(bad_port.unwrap().rtsp_server.config.port(), 0);
     assert!(bad_limit.is_err());
     assert!(empty_section.is_err());
@@ -378,10 +514,56 @@ fn studio_origins_are_exact_and_selected_before_validation() {
         "https://a,,https://b",
     ] {
         let error = rejected(load(&args, &[(key, value)]));
+        assert_eq!(error.reason().code(), "access.browser_origin");
+        assert!(yams_diagnostics::find_source::<server_utils::auth::AuthError>(&error).is_some());
+        assert!(!error.public_message().contains("secret"));
         assert!(matches!(error, AppError::InvalidConfig {
             field, origin: "environment", ..
         } if field == "access.local_browser_origins"));
     }
+}
+
+#[test]
+fn admission_validation_identifies_the_bad_entry_and_listener_without_values() {
+    let error = rejected(load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "public-playback"),
+            ("YAM_ACCESS_STREAMS", "live/ok,private/PRIVATE?token"),
+        ],
+    ));
+    assert!(matches!(
+        yams_diagnostics::find_source::<stream_types::InvalidStreamValue>(&error),
+        Some(stream_types::InvalidStreamValue::Target)
+    ));
+    let message = error.public_message();
+    assert!(
+        message.contains("access.stream") && message.contains("number=2"),
+        "{message}"
+    );
+    assert!(!message.contains("PRIVATE"));
+
+    let config = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_HTTP_ADDRESS", "192.0.2.7"),
+        ],
+    )
+    .unwrap();
+    let error = config.validate().unwrap_err();
+    assert_eq!(
+        yams_diagnostics::find_source::<std::io::Error>(&error)
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let message = error.public_message();
+    assert!(
+        message.contains("protocol=http") && message.contains("io.permission_denied"),
+        "{message}"
+    );
+    assert!(!message.contains("192.0.2.7") && !message.contains("truncated"));
 }
 
 #[test]
@@ -530,7 +712,13 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
     ];
 
     for (args, env, lib_res, expected_err) in cmaf_cases {
-        let cli_err = rejected(load(&args, &env)).to_string();
+        let error = rejected(load(&args, &env));
+        assert_eq!(
+            yams_diagnostics::find_source::<CmafPackagerConfigError>(&error),
+            Some(&expected_err)
+        );
+        assert_eq!(error.reason().code(), "cmaf.config");
+        let cli_err = error.to_string();
         let lib_err = lib_res.expect_err("library constructor must reject invalid CMAF config");
         assert_eq!(lib_err, expected_err);
         assert!(
@@ -572,8 +760,7 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
     let fmp4_cli_err = rejected(load(
         &[],
         &[("YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS", "0")],
-    ))
-    .to_string();
+    ));
     let fmp4_lib_err = HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
         max_fragment_duration_ns: 0,
         flush_on_video_frame: true,
@@ -583,7 +770,16 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
         fmp4_lib_err,
         HttpFmp4SessionConfigError::InvalidMaxFragmentDuration
     );
-    assert!(fmp4_cli_err.contains(fmp4_lib_err.reason()));
+    assert_eq!(
+        yams_diagnostics::find_source::<HttpFmp4SessionConfigError>(&fmp4_cli_err),
+        Some(&fmp4_lib_err)
+    );
+    assert!(
+        fmp4_cli_err
+            .public_message()
+            .contains(fmp4_lib_err.reason())
+    );
+    assert!(fmp4_cli_err.public_message().contains("duration_ms=0"));
 
     // Valid configs preserve exact un-clamped values in both CmafPackagerManager and embedded AppConfig.
     let valid_cmaf = CmafPackagerConfig::builder()
