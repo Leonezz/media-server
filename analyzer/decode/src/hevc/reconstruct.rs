@@ -343,7 +343,11 @@ fn decode_segment(
     Ok(())
 }
 
-fn preview(cur: &CurrentPicture, output: Output) -> rusty_h265::Result<Preview> {
+fn preview(cur: &CurrentPicture, output: Output) -> Result<Preview, VideoIssue> {
+    // Reject inconsistent block metadata before copying or publishing the picture.
+    let blocks = (output == Output::Inspect)
+        .then(|| HevcBlockMap::from_picture(cur))
+        .transpose()?;
     let (left, top, width, height) = cur.pic.crop;
     let bit_depth = cur.pic.bit_depth_luma;
     let planes = std::array::from_fn(|c| {
@@ -359,10 +363,6 @@ fn preview(cur: &CurrentPicture, output: Output) -> rusty_h265::Result<Preview> 
         }
         data
     });
-    let blocks = (output == Output::Inspect)
-        .then(|| HevcBlockMap::from_picture(cur))
-        .transpose()
-        .map_err(Error::invalid)?;
     Ok(Preview {
         width: width as u32,
         height: height as u32,
@@ -370,4 +370,161 @@ fn preview(cur: &CurrentPicture, output: Output) -> rusty_h265::Result<Preview> 
         planes,
         blocks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::TryFromIntError;
+
+    use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat};
+    use rusty_h265::pic::{PRED_INTER, PRED_NONE};
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    use super::*;
+    use crate::{
+        VideoError,
+        hevc::{HevcBlockError, access_unit, permanent_failure},
+    };
+
+    // Start with an actual two-slice IDR. Inject inconsistent decoder metadata
+    // only after both segments have been reconstructed successfully.
+    fn picture() -> (FrameId, CurrentPicture) {
+        let bytes = Bytes::from_static(include_bytes!("../../tests/open_gop.h265"));
+        let source = ByteSource::from_bytes("private.h265", bytes);
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let unit = access_unit(&session, id, session.picture_references(id).unwrap()).unwrap();
+        let mut cur = begin_picture(&unit).unwrap();
+        let mut next_ts = 0;
+        for segment in &unit.segments {
+            decode_segment(&mut cur, segment, RefLists::default(), &mut next_ts, None).unwrap();
+        }
+        assert_eq!(next_ts, cur.tiles.ts_to_rs.len());
+        let blocks = preview(&cur, Output::Inspect).unwrap().blocks.unwrap();
+        let block = blocks.at(0, 32).unwrap();
+        assert_eq!((block.ctu_address, block.slice_index), (3, 1));
+        (id, cur)
+    }
+
+    fn rejected(cur: &CurrentPicture, id: FrameId, code: &str) -> VideoError {
+        let Err(issue) = preview(cur, Output::Inspect) else {
+            panic!("published a picture with inconsistent HEVC blocks");
+        };
+        assert!(matches!(issue, VideoIssue::HevcBlocks(_)));
+        assert!(permanent_failure(&issue));
+        let error = issue.at(id, "hevc.decode");
+        assert!(find_source::<HevcBlockError>(&error).is_some());
+        assert!(find_source::<Error>(&error).is_none());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), code);
+        assert_eq!(report.frames()[0].operation(), "decode.video");
+        assert!(report.frames()[1].location().file().ends_with("blocks.rs"));
+        assert!(!report.truncated());
+        let text = report.to_string();
+        assert!(text.contains(&format!("frame_id={}", id.0)));
+        assert!(text.contains("stage=hevc.decode"));
+        assert!(text.contains("poc=0"));
+        assert!(!format!("{error} {error:?} {text}").contains("private.h265"));
+        error
+    }
+
+    #[test]
+    fn slice_and_window_failures_reach_the_selected_picture() {
+        let (id, mut cur) = picture();
+        cur.headers[1].slice_qp = 256;
+        let error = rejected(&cur, id, "hevc.slice_qp");
+        assert!(find_source::<TryFromIntError>(&error).is_some());
+        assert!(error.to_string().contains("Invalid HEVC slice QP 256"));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.frames()[1].operation(), "hevc.ctu");
+        for field in ["ctu_address=3", "slice_index=1", "qp=256"] {
+            assert!(report.to_string().contains(field));
+        }
+        cur.headers.truncate(1);
+        let error = rejected(&cur, id, "hevc.missing_slice_header");
+        assert!(
+            DiagnosticReport::capture(&error)
+                .to_string()
+                .contains("headers=1")
+        );
+
+        cur.pic.crop.2 = cur.state.width + 1;
+        let error = rejected(&cur, id, "hevc.conformance_window");
+        let text = DiagnosticReport::capture(&error).to_string();
+        assert!(text.contains("width=97"));
+        assert!(text.contains("coded_width=96"));
+    }
+
+    #[test]
+    fn motion_errors_identify_the_cell_and_preserve_the_index_conversion() {
+        let (id, mut cur) = picture();
+        let index = cur.state.idx4(0, 32);
+        cur.state.cell[index].pred_mode = PRED_NONE;
+        rejected(&cur, id, "hevc.undecoded_cu");
+        cur.state.cell[index].pred_mode = PRED_INTER;
+        cur.state.motion[index].pred_flags = 2;
+        cur.state.motion[index].ref_idx[1] = -1;
+        let error = rejected(&cur, id, "hevc.negative_ref_index");
+        assert!(find_source::<TryFromIntError>(&error).is_some());
+
+        cur.state.motion[index].ref_idx[1] = 0;
+        rejected(&cur, id, "hevc.ref_index");
+        cur.ref_lists[1].l1.push(RefPic {
+            pic: Picture::new(8, 8, 1, 8, 8).into(),
+            poc: 4,
+            is_long_term: false,
+        });
+        cur.state.motion[index].ref_poc[1] = -7;
+        let error = rejected(&cur, id, "hevc.reference_poc");
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.frames()[1].operation(), "hevc.cell");
+        let text = report.to_string();
+        for field in [
+            "ctu_address=3",
+            "slice_index=1",
+            "list=1",
+            "index=0",
+            "expected_poc=4",
+            "actual_poc=-7",
+        ] {
+            assert!(text.contains(field), "{text}");
+        }
+        assert!(text.contains(&format!("cell_index={index}")));
+        let replay = crate::PredictionError::from(error);
+        assert_eq!(DiagnosticReport::capture(&replay), report);
+        assert!(matches!(
+            find_source::<HevcBlockError>(&replay),
+            Some(HevcBlockError::ReferencePoc {
+                list: 1,
+                index: 0,
+                ..
+            })
+        ));
+        cur.ref_lists.truncate(1);
+        rejected(&cur, id, "hevc.missing_ref_lists");
+    }
+
+    #[test]
+    fn only_deterministic_reconstruction_failures_are_permanent() {
+        for issue in [
+            VideoIssue::Cancelled,
+            Error::Again.into(),
+            Error::Eof.into(),
+        ] {
+            assert!(!permanent_failure(&issue));
+        }
+        for issue in [
+            VideoIssue::MissingCtu(3),
+            Error::invalid("inconsistent picture").into(),
+            Error::unsupported("unsupported picture").into(),
+            Error::Unimplemented("unimplemented picture").into(),
+        ] {
+            assert!(permanent_failure(&issue));
+        }
+    }
 }

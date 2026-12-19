@@ -13,6 +13,7 @@ use analyzer_core::{
 use codec_hevc::picture::Reference;
 
 use crate::{DecodedVideoFrame, VideoError, errors::VideoIssue};
+pub(crate) use blocks::HevcBlockError;
 pub use blocks::{HevcBlock, HevcBlockMap};
 use reconstruct::{AccessUnit, CodedSegment, Output, Reconstructor};
 
@@ -42,6 +43,15 @@ fn decode_start(picture: &PictureReferences) -> Option<FrameId> {
         PictureDetails::Hevc { decode_start, .. } => decode_start,
         _ => None,
     }
+}
+
+fn permanent_failure(error: &VideoIssue) -> bool {
+    use rusty_h265::Error;
+    matches!(error, VideoIssue::MissingCtu(_) | VideoIssue::HevcBlocks(_))
+        || matches!(
+            yams_diagnostics::find_source::<Error>(error),
+            Some(Error::InvalidData(_) | Error::Unsupported(_) | Error::Unimplemented(_))
+        )
 }
 
 impl HevcDecoder {
@@ -174,16 +184,7 @@ impl HevcDecoder {
                     &mut cancelled,
                 )
                 .map_err(|error| {
-                    if matches!(error, VideoIssue::MissingCtu(_))
-                        || matches!(
-                            yams_diagnostics::find_source::<rusty_h265::Error>(&error),
-                            Some(
-                                rusty_h265::Error::InvalidData(_)
-                                    | rusty_h265::Error::Unsupported(_)
-                                    | rusty_h265::Error::Unimplemented(_)
-                            )
-                        )
-                    {
+                    if permanent_failure(&error) {
                         permanent();
                     }
                     error.at(id, "hevc.decode")

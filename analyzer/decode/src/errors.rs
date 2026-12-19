@@ -33,6 +33,12 @@ impl VideoError {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
             },
+            Some(VideoIssue::HevcBlocks(source)) => {
+                match find_source::<crate::hevc::HevcBlockError>(source) {
+                    Some(error) => error,
+                    None => &"Invalid HEVC block data",
+                }
+            }
             Some(issue) => issue,
             None => &"Video decoding failed",
         }
@@ -87,6 +93,9 @@ pub(crate) enum VideoIssue {
     #[context(from = rusty_h265::Error)]
     #[error("{}", hevc_failure(.0).1)]
     Hevc,
+    #[context]
+    #[error("Invalid HEVC block data")]
+    HevcBlocks,
     #[error("Missing CTU at raster address {0} (incomplete picture)")]
     MissingCtu(u32),
 }
@@ -139,6 +148,7 @@ impl Diagnostic for VideoIssue {
             Self::Allocation(_) => reason!("avc.allocation"),
             Self::OpenH264 { status, .. } => reason!("avc.decoder_status", status = *status),
             Self::Hevc(source) => reason!(hevc_failure(source).0),
+            Self::HevcBlocks(source) => source.diagnostic_or("hevc.blocks"),
             Self::MissingCtu(address) => reason!("hevc.missing_ctu", address = *address),
         })
     }

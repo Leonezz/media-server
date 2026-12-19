@@ -1,6 +1,8 @@
 //! Retain only the selected picture's block metadata. No reconstructed planes,
 //! reference picture handles or decoder scratch buffers escape into this map.
 
+use std::num::TryFromIntError;
+
 use analyzer_core::model::{
     BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, PictureGeometry, Prediction,
     PredictionCell,
@@ -11,8 +13,90 @@ use rusty_h265::{
     pic::{Cell as DecodedCell, Motion, PRED_INTER, PRED_INTRA, PRED_SKIP, SaoParams},
     ps::Sps,
 };
+use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, Reason, frame, reason};
 
-use crate::blocks::{motion_vectors, visible_square};
+use crate::{
+    blocks::{motion_vectors, visible_square},
+    errors::VideoIssue,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HevcBlockError {
+    #[error("Invalid HEVC conformance window")]
+    Window,
+    #[error("Missing HEVC slice header")]
+    MissingHeader,
+    #[error("Invalid HEVC slice QP {qp}")]
+    SliceQp {
+        qp: i32,
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("Undecoded HEVC coding unit")]
+    Undecoded { mode: u8 },
+    #[error("Missing HEVC slice reference lists")]
+    MissingLists,
+    #[error("Negative HEVC reference index L{list}[{index}]")]
+    NegativeIndex {
+        list: usize,
+        index: i8,
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("HEVC reference L{list}[{index}] outside slice list")]
+    MissingIndex {
+        list: usize,
+        index: i8,
+        entries: usize,
+    },
+    #[error("HEVC reference L{list}[{index}] expects POC {expected}, motion uses {actual}")]
+    ReferencePoc {
+        list: usize,
+        index: i8,
+        expected: i32,
+        actual: i32,
+    },
+}
+
+impl Diagnostic for HevcBlockError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Window => reason!("hevc.conformance_window"),
+            Self::MissingHeader => reason!("hevc.missing_slice_header"),
+            Self::SliceQp { qp, .. } => reason!("hevc.slice_qp", qp),
+            Self::Undecoded { mode } => reason!("hevc.undecoded_cu", mode),
+            Self::MissingLists => reason!("hevc.missing_ref_lists"),
+            Self::NegativeIndex { list, index, .. } => {
+                reason!("hevc.negative_ref_index", list, index)
+            }
+            Self::MissingIndex {
+                list,
+                index,
+                entries,
+            } => reason!("hevc.ref_index", list, index, entries),
+            Self::ReferencePoc {
+                list,
+                index,
+                expected,
+                actual,
+            } => reason!(
+                "hevc.reference_poc",
+                list,
+                index,
+                expected_poc = expected,
+                actual_poc = actual
+            ),
+        })
+    }
+}
+
+impl HevcBlockError {
+    #[track_caller]
+    fn at(self, context: ContextFrame) -> VideoIssue {
+        let context = context.with_reason(self.diagnostic());
+        ContextError::with_frame(self, context).into_variant(VideoIssue::HevcBlocks)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HevcBlock {
@@ -156,7 +240,7 @@ pub struct HevcBlockMap {
 }
 
 impl HevcBlockMap {
-    pub(super) fn from_picture(cur: &CurrentPicture) -> Result<Self, String> {
+    pub(super) fn from_picture(cur: &CurrentPicture) -> Result<Self, VideoIssue> {
         let st = &cur.state;
         let (x, y, width, height) = cur.pic.crop;
         if width == 0
@@ -165,19 +249,41 @@ impl HevcBlockMap {
             || y.checked_add(height)
                 .is_none_or(|bottom| bottom > st.height)
         {
-            return Err("Invalid HEVC conformance window".into());
+            return Err(HevcBlockError::Window.at(frame!(
+                "hevc.blocks",
+                poc = cur.poc,
+                x,
+                y,
+                width,
+                height,
+                coded_width = st.width,
+                coded_height = st.height
+            )));
         }
         let mut ctus = Vec::with_capacity(st.ctb_slice.len());
         for (address, &slice_index) in st.ctb_slice.iter().enumerate() {
-            let header = cur
-                .headers
-                .get(usize::from(slice_index))
-                .ok_or("Missing CTU slice header")?;
+            let context = || {
+                frame!(
+                    "hevc.ctu",
+                    poc = cur.poc,
+                    ctu_address = address,
+                    slice_index
+                )
+            };
+            let header = cur.headers.get(usize::from(slice_index)).ok_or_else(|| {
+                HevcBlockError::MissingHeader.at(context().field("headers", cur.headers.len()))
+            })?;
             let filter = st.ctb_filter[address];
             ctus.push(Ctu {
                 tile_id: st.tile_id[address],
                 slice_index,
-                slice_qp_y: i8::try_from(header.slice_qp).map_err(|_| "Invalid HEVC slice QP")?,
+                slice_qp_y: i8::try_from(header.slice_qp).map_err(|source| {
+                    HevcBlockError::SliceQp {
+                        qp: header.slice_qp,
+                        source,
+                    }
+                    .at(context())
+                })?,
                 deblock_offsets_div2: (!filter.deblock_disabled)
                     .then_some([filter.beta_offset_div2, filter.tc_offset_div2]),
                 sao: st.sao[address].map(sao),
@@ -185,23 +291,32 @@ impl HevcBlockMap {
         }
         let mut cells = Vec::with_capacity(st.cell.len());
         for (i, cell) in st.cell.iter().enumerate() {
-            let mode = match cell.pred_mode {
-                PRED_INTRA => Prediction::Intra,
-                PRED_INTER => Prediction::Inter,
-                PRED_SKIP => Prediction::Skip,
-                _ => return Err("Undecoded HEVC coding unit".into()),
-            };
             let motion = &st.motion[i];
-            let ref_idx = if mode == Prediction::Intra {
-                [-1; 2]
+            let (mode, ref_idx) = if cell.pred_mode == PRED_INTRA {
+                (Prediction::Intra, [-1; 2])
             } else {
                 let address = st.ctb_of((i % st.w4) * 4, (i / st.w4) * 4);
                 let slice = usize::from(ctus[address].slice_index);
-                let lists = cur
-                    .ref_lists
-                    .get(slice)
-                    .ok_or("Missing HEVC slice reference lists")?;
-                reference_indices(motion, lists)?
+                let context = || {
+                    frame!(
+                        "hevc.cell",
+                        poc = cur.poc,
+                        ctu_address = address,
+                        slice_index = slice,
+                        cell_index = i
+                    )
+                };
+                let mode = match cell.pred_mode {
+                    PRED_INTER => Prediction::Inter,
+                    PRED_SKIP => Prediction::Skip,
+                    mode => return Err(HevcBlockError::Undecoded { mode }.at(context())),
+                };
+                let lists = cur.ref_lists.get(slice).ok_or_else(|| {
+                    HevcBlockError::MissingLists.at(context().field("lists", cur.ref_lists.len()))
+                })?;
+                let indices =
+                    reference_indices(motion, lists).map_err(|error| error.at(context()))?;
+                (mode, indices)
             };
             cells.push(Cell {
                 cu_size: (cur.sps.ctb_size >> cell.ct_depth) as u8,
@@ -296,21 +411,34 @@ impl HevcBlockMap {
     }
 }
 
-fn reference_indices(motion: &Motion, lists: &RefLists) -> Result<[i8; 2], String> {
+fn reference_indices(motion: &Motion, lists: &RefLists) -> Result<[i8; 2], HevcBlockError> {
     let mut out = [-1; 2];
     for (i, list) in [&lists.l0, &lists.l1].into_iter().enumerate() {
         if motion.pred_flags & (1 << i) == 0 {
             continue;
         }
-        let ref_idx =
-            usize::try_from(motion.ref_idx[i]).map_err(|_| "Negative HEVC reference index")?;
-        let reference = list
-            .get(ref_idx)
-            .ok_or("HEVC reference index outside slice list")?;
+        let index = motion.ref_idx[i];
+        let slot = usize::try_from(index).map_err(|source| HevcBlockError::NegativeIndex {
+            list: i,
+            index,
+            source,
+        })?;
+        let Some(reference) = list.get(slot) else {
+            return Err(HevcBlockError::MissingIndex {
+                list: i,
+                index,
+                entries: list.len(),
+            });
+        };
         if reference.poc != motion.ref_poc[i] {
-            return Err("Motion reference POC differs from slice list".into());
+            return Err(HevcBlockError::ReferencePoc {
+                list: i,
+                index,
+                expected: reference.poc,
+                actual: motion.ref_poc[i],
+            });
         }
-        out[i] = motion.ref_idx[i];
+        out[i] = index;
     }
     Ok(out)
 }
@@ -532,10 +660,34 @@ mod tests {
         };
         assert_eq!(reference_indices(&m, &lists).unwrap(), [1, 0]);
         m.ref_poc[0] = 0;
-        assert!(reference_indices(&m, &lists).is_err());
+        assert!(matches!(
+            reference_indices(&m, &lists),
+            Err(HevcBlockError::ReferencePoc {
+                list: 0,
+                index: 1,
+                expected: 2,
+                actual: 0
+            })
+        ));
         m.ref_idx[0] = -1;
-        assert!(reference_indices(&m, &lists).is_err());
+        assert!(matches!(
+            reference_indices(&m, &lists),
+            Err(HevcBlockError::NegativeIndex {
+                list: 0,
+                index: -1,
+                ..
+            })
+        ));
         m.pred_flags = 2;
         assert_eq!(reference_indices(&m, &lists).unwrap(), [-1, 0]);
+        m.ref_idx[1] = 1;
+        assert!(matches!(
+            reference_indices(&m, &lists),
+            Err(HevcBlockError::MissingIndex {
+                list: 1,
+                index: 1,
+                entries: 1
+            })
+        ));
     }
 }
