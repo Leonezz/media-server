@@ -2,6 +2,10 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -51,6 +55,8 @@ pub(super) struct Tcp {
     closing: Option<u64>,
     fallback: bool,
     write_timeout: Duration,
+    bytes_received: Arc<AtomicU64>,
+    bytes_sent: Arc<AtomicU64>,
 }
 
 impl Tcp {
@@ -67,7 +73,17 @@ impl Tcp {
             closing: None,
             fallback: false,
             write_timeout,
+            bytes_received: Arc::new(AtomicU64::new(0)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(super) fn bytes_received(&self) -> u64 {
+        self.bytes_received.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn bytes_sent(&self) -> u64 {
+        self.bytes_sent.load(Ordering::Relaxed)
     }
 
     /// Replacing the stream cancels in-flight attempts from the previous ICE
@@ -218,6 +234,8 @@ impl Tcp {
             self.tx.clone(),
             rx,
             self.write_timeout,
+            self.bytes_received.clone(),
+            self.bytes_sent.clone(),
         )));
         self.connections.insert(
             id,
@@ -270,6 +288,8 @@ async fn forward(
     tx: mpsc::Sender<Incoming>,
     mut outbound: mpsc::Receiver<Bytes>,
     write_timeout: Duration,
+    bytes_received: Arc<AtomicU64>,
+    bytes_sent: Arc<AtomicU64>,
 ) -> Result<(), WriteError> {
     use tokio::io::AsyncWriteExt;
     let mut codec = Rfc4571Framed::default();
@@ -286,6 +306,7 @@ async fn forward(
                             tokio::task::yield_now().await;
                             continue;
                         }
+                        bytes_received.fetch_add((frame.len() + 2) as u64, Ordering::Relaxed);
                         // The owner closes the receive half before draining writes.
                         if !tx.is_closed() && tx.send(Incoming::Frame(id, frame.freeze())).await.is_err() {
                             read_eof = true;
@@ -319,7 +340,7 @@ async fn forward(
                     error = cause;
                     break;
                 }
-                if let Err(e) = write_packet(framed.get_mut(), &mut buffer, write_timeout).await {
+                if let Err(e) = write_packet(framed.get_mut(), &mut buffer, write_timeout, &bytes_sent).await {
                     error = e;
                     break;
                 }
@@ -336,6 +357,7 @@ async fn write_packet(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     bytes: &mut BytesMut,
     idle: Duration,
+    bytes_sent: &AtomicU64,
 ) -> Result<(), WriteError> {
     use tokio::io::AsyncWriteExt;
     let total = bytes.len();
@@ -355,6 +377,7 @@ async fn write_packet(
                     frame!("webrtc.tcp.write", total, written).with_reason(e.diagnostic())
                 });
         }
+        bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -368,8 +391,9 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let (mut writer, mut peer) = tokio::io::duplex(1);
         let mut bytes = BytesMut::from(&b"abcd"[..]);
+        let sent = AtomicU64::new(0);
         let (result, ()) = tokio::join!(
-            write_packet(&mut writer, &mut bytes, Duration::from_secs(1)),
+            write_packet(&mut writer, &mut bytes, Duration::from_secs(1), &sent),
             async {
                 for expected in b"ab" {
                     time::sleep(Duration::from_millis(700)).await;
@@ -387,6 +411,7 @@ mod tests {
         );
         assert_eq!(&bytes[..], b"d");
         assert_eq!(peer.read_u8().await.unwrap(), b'c');
+        assert_eq!(sent.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

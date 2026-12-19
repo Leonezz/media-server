@@ -39,6 +39,8 @@ pub(super) struct Session<'a, T: WireTap> {
     udp: UdpSocket,
     rx: Vec<u8>,
     tx: Vec<u8>,
+    bytes_received: u64,
+    bytes_sent: u64,
 }
 
 impl<T: WireTap> MoqClient<T> {
@@ -143,6 +145,8 @@ impl<T: WireTap> MoqClient<T> {
             rx: vec![0; DATAGRAM_CAPACITY],
             config: &self.config,
             setup_deadline,
+            bytes_received: 0,
+            bytes_sent: 0,
         })
     }
 }
@@ -178,6 +182,7 @@ impl<T: WireTap> Session<'_, T> {
             })?;
         for i in 0..32 {
             let (len, from) = packet;
+            self.bytes_received = self.bytes_received.saturating_add(len as u64);
             let now = clock_now();
             self.check_setup(now)?;
             self.engine
@@ -229,6 +234,7 @@ impl<T: WireTap> Session<'_, T> {
                 other => other,
             };
             check_datagram(sent, size)?;
+            self.bytes_sent = self.bytes_sent.saturating_add(size as u64);
         }
         Ok(Some(clock_now()))
     }

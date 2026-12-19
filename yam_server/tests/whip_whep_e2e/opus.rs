@@ -67,7 +67,7 @@ impl WireTap for HandshakeTap {
 struct Peer {
     events: MemoryTap,
     control: mpsc::Sender<ClientControl>,
-    task: JoinHandle<WebRtcClientResult<()>>,
+    task: JoinHandle<WebRtcClientResult<webrtc_client::WebRtcSessionReport>>,
 }
 
 impl Peer {
@@ -76,7 +76,7 @@ impl Peer {
         run: impl FnOnce(HandshakeTap, mpsc::Receiver<ClientControl>) -> F,
     ) -> Self
     where
-        F: Future<Output = WebRtcClientResult<()>> + Send + 'static,
+        F: Future<Output = WebRtcClientResult<webrtc_client::WebRtcSessionReport>> + Send + 'static,
     {
         let events = MemoryTap::new();
         let (ready, established) = oneshot::channel();

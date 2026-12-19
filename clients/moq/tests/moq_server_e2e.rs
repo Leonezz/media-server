@@ -494,18 +494,24 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
         assert!(!got_audio.is_empty(), "missing Audio frame for {acodec:?}");
 
         sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
-        timeout(Duration::from_secs(3), pull_task)
+        let pull_report = timeout(Duration::from_secs(3), pull_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(pull_report.frames_delivered > 0);
+        assert!(pull_report.bytes_received > 0);
+        assert!(pull_report.bytes_sent > 0);
         pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
         drop(pub_frame_tx);
-        timeout(Duration::from_secs(3), push_task)
+        let push_report = timeout(Duration::from_secs(3), push_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(push_report.frames_published > 0);
+        assert!(push_report.bytes_sent > 0);
+        assert!(push_report.bytes_received > 0);
 
         // Verify publisher & subscriber WireTap events
         let pub_events = pub_tap.snapshot();
@@ -902,6 +908,8 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
     .unwrap();
 
     assert!(batch.decode_result.is_ok());
+    assert!(batch.bytes_received > 0);
+    assert!(batch.bytes_sent > 0);
     assert!(
         !batch.objects.is_empty(),
         "expected standalone FETCH to return cached GOP video objects"
@@ -1095,11 +1103,16 @@ async fn pull_until_upstream_eof(
     })
     .await
     .unwrap();
-    published.unwrap().unwrap();
+    let pub_report = published.unwrap().unwrap();
+    assert!(pub_report.frames_published > 0);
+    assert!(pub_report.bytes_sent > 0);
     close_rx
         .try_recv()
         .expect("an owned sink must be closed on EOF");
-    pulled
+    let pull_report = pulled?;
+    assert!(pull_report.frames_delivered > 0);
+    assert!(pull_report.bytes_received > 0);
+    Ok(())
 }
 
 #[tokio::test]
