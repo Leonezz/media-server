@@ -626,16 +626,12 @@ fn process_decoded_flv_tag(
                 codec.clone(),
                 &format!("Audio ({})", codec.short_name()),
             );
-            {
+            // Legacy FLV AAC rate and channel flags are placeholders. Only
+            // the ASC can establish either value, even on later raw packets.
+            if codec != CodecKind::Aac {
                 let track = &mut draft.tracks[track_id.0 as usize];
-                if track.sample_rate.is_none() {
-                    track.sample_rate = sample_rate;
-                }
-                // Legacy FLV AAC flags are placeholders, including on the
-                // raw packets following an ASC with an unknown layout.
-                if track.channels.is_none() && codec != CodecKind::Aac {
-                    track.channels = channels;
-                }
+                track.sample_rate = track.sample_rate.or(sample_rate);
+                track.channels = track.channels.or(channels);
             }
 
             let payload_range = subslice_file_range(tag_range.start, base_ptr, body, tag_range.end);
@@ -1060,11 +1056,16 @@ mod tests {
     }
 
     #[test]
-    fn aac_uses_the_asc_without_inventing_a_layout_for_raw_tags() {
-        for (asc, expected) in [
-            (&[0x11, 0x80, 4, 0xc4, 0, 0, 0, 0][..], Some(1)),
-            (&[0x11, 0xb8], Some(8)),
-            (&[0x11, 0x80, 4, 0xc0, 0, 0, 0, 0], None),
+    fn aac_uses_only_the_asc_for_sample_rate_and_channels() {
+        for (asc, rate, channels) in [
+            (
+                &[0x11, 0x80, 4, 0xc4, 0, 0, 0, 0][..],
+                Some(48_000),
+                Some(1),
+            ),
+            (&[0x11, 0xb8], Some(48_000), Some(8)),
+            (&[0x11, 0x80, 4, 0xc0, 0, 0, 0, 0], Some(48_000), None),
+            (&[0x16, 0x90], None, Some(2)), // Reserved sampling frequency index 13.
         ] {
             let header = audio_tag(&[b"\xaf\x00".as_slice(), asc].concat());
             let data = audio_tag(b"\xaf\x01\x42");
@@ -1075,11 +1076,32 @@ mod tests {
             }
             let session = crate::AnalysisSession::from_bytes("aac.flv", file.into(), None).unwrap();
             let track = &session.tracks[0];
-            assert_eq!(track.channels, expected);
-            assert_eq!(track.sample_rate, Some(48_000));
+            assert_eq!(track.channels, channels);
+            assert_eq!(track.sample_rate, rate);
             assert_eq!(track.decoder_config.as_deref(), Some(asc));
             assert_eq!(session.frames[0].kind, FrameKind::Config);
             assert_eq!(session.frames[1].kind, FrameKind::Audio);
+        }
+    }
+
+    #[test]
+    fn aac_raw_and_empty_tags_preserve_the_last_known_format() {
+        let mut draft = IngestDraft::default();
+        let mut indexer = FlvTagIndexer::default();
+        let mut offset = 13;
+        for (body, expected) in [
+            (b"\xaf\x01\x42".as_slice(), (None, None)),
+            (b"\xaf\x00", (None, None)),
+            (b"\xaf\x00\xf8", (None, None)),
+            (b"\xaf\x00\x11\x88", (Some(48_000), Some(1))),
+            (b"\xaf\x00", (Some(48_000), Some(1))),
+            (b"\xaf\x01\x42", (Some(48_000), Some(1))),
+        ] {
+            let tag = audio_tag(body);
+            indexer.push_tag(&mut draft, &tag, offset).unwrap();
+            offset += tag.len() + 4;
+            let track = &draft.tracks[0];
+            assert_eq!((track.sample_rate, track.channels), expected);
         }
     }
 
