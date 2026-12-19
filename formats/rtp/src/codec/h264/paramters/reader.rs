@@ -1,7 +1,5 @@
-use crate::codec::h264::paramters::{
-    errors::{FmtpNumberError, H264SDPError},
-    rfc6184::{RtpH264Fmtp, SpropParameterSets},
-};
+use std::str::FromStr;
+
 use base64::Engine;
 use codec_h264::{
     nalu::NalUnit,
@@ -10,91 +8,145 @@ use codec_h264::{
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use itertools::Itertools;
-use std::str::FromStr;
-use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireDecode};
+use tokio_util::bytes::Bytes;
+use wire_codec::{
+    DelimitedFields, FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect, WireDecode,
+    WireInspect,
+};
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame, reason};
 
-use yams_diagnostics::{ResultExt, frame, reason};
-
-fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N], FmtpNumberError> {
-    if !value.is_ascii() || value.len() != N * 2 {
-        return Err(FmtpNumberError::HexLength {
-            expected: N * 2,
-            actual: value.len(),
-        });
-    }
-    let mut result = [0; N];
-    for (i, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16)?;
-    }
-    Ok(result)
-}
-
-fn parse_profile_level_id(value: &str) -> Result<[u8; 3], H264SDPError> {
-    parse_hex(value).map_err(H264SDPError::InvalidProfileLevelId)
-}
-
-fn parse_max_recv_level(value: &str) -> Result<[u8; 2], H264SDPError> {
-    parse_hex(value).map_err(H264SDPError::InvalidMaxRecvLevel)
-}
+use super::{
+    errors::{FmtpRangeError, H264SDPError},
+    packetization_mode::PacketizationMode,
+    rfc6184::{RtpH264Fmtp, SpropParameterSets},
+};
+use crate::codec::fmtp;
 
 struct ParsedValue<T>(T);
 impl<T> InspectLabel for ParsedValue<T> {}
 
-fn parse_u32_in_u64_str<'a, C: TextCursor<'a>, F>(
-    cursor: &mut C,
-    field: wire_codec::FieldSpec,
-    value: &'a str,
-    make_err: F,
-) -> Result<u64, H264SDPError>
-where
-    F: Fn(FmtpNumberError) -> H264SDPError,
-{
-    cursor.try_map_uint_str(field, value, |s| {
-        let v = s.parse::<u64>().map_err(|err| make_err(err.into()))?;
-        if v > u32::MAX as u64 {
-            return Err(make_err(FmtpNumberError::OutOfRange {
-                value: v,
-                max: u64::from(u32::MAX),
-            }));
-        }
-        Ok((v, v))
-    })
+type Wrap = fn(ContextError) -> H264SDPError;
+
+#[track_caller]
+fn hex<const N: usize>(
+    root: &str,
+    field: FieldSpec,
+    value: &str,
+    wrap: Wrap,
+) -> Result<[u8; N], H264SDPError> {
+    let mut bytes = [0; N];
+    fmtp::hex(field, root, value, &mut bytes).ctx(wrap, |e| {
+        frame!(
+            "h264.fmtp_hex",
+            expected_bytes = N * 2,
+            encoded_bytes = value.len()
+        )
+        .with_reason(e.diagnostic())
+    })?;
+    Ok(bytes)
 }
 
-fn parse_u16_max_32767_str<'a, C: TextCursor<'a>, F>(
-    cursor: &mut C,
-    field: wire_codec::FieldSpec,
+#[track_caller]
+fn number<'a, N>(
+    cursor: &mut impl TextCursor<'a>,
+    field: FieldSpec,
     value: &'a str,
-    make_err: F,
-) -> Result<u16, H264SDPError>
+    max: u64,
+    wrap: Wrap,
+) -> Result<N, H264SDPError>
 where
-    F: Fn(FmtpNumberError) -> H264SDPError,
+    N: FromStr<Err = std::num::ParseIntError> + Copy + Into<u64> + InspectLabel,
 {
-    cursor.try_map_uint_str(field, value, |s| {
-        let v = s.parse::<u16>().map_err(|err| make_err(err.into()))?;
-        if v > 32767 {
-            return Err(make_err(FmtpNumberError::OutOfRange {
-                value: u64::from(v),
-                max: 32767,
-            }));
-        }
-        Ok((u64::from(v), v))
-    })
+    let root = cursor.root_str();
+    cursor
+        .try_map_uint_str(field, value, |s| {
+            let raw: N = fmtp::decimal(field, root, s)
+                .ctx(wrap, |e| frame!("h264.fmtp").with_reason(e.diagnostic()))?;
+            let value = raw.into();
+            if value > max {
+                return Err(FmtpRangeError { value, max }).ctx(wrap, |_| {
+                    let mut r = reason!(
+                        "h264.fmtp_range",
+                        field = field.descriptor().name,
+                        value,
+                        max
+                    );
+                    if let Some(range) =
+                        wire_codec::subslice_byte_range(root.as_bytes(), s.as_bytes())
+                    {
+                        r = r
+                            .field("byte_offset", range.start)
+                            .field("bytes", range.len());
+                    }
+                    frame!("h264.fmtp").with_reason(r)
+                });
+            }
+            Ok((value, raw))
+        })
+        .here()
 }
 
-fn parse_u8_bool_str<'a, C: TextCursor<'a>, F>(
-    cursor: &mut C,
-    field: wire_codec::FieldSpec,
-    value: &'a str,
-    make_err: F,
-) -> Result<bool, H264SDPError>
-where
-    F: Fn(FmtpNumberError) -> H264SDPError,
-{
-    cursor.try_map_uint_str(field, value, |s| {
-        let v = s.parse::<u8>().map_err(|err| make_err(err.into()))?;
-        Ok((u64::from(v), v != 0))
-    })
+fn parameter_sets<'a, C: TextCursor<'a>>(c: &mut C) -> Result<SpropParameterSets, H264SDPError> {
+    let f = &RtpH264Fmtp::F;
+    let root = c.root_str();
+    let mut entries = DelimitedFields::new(c.remaining_str(), ',', f.set_separator);
+    let mut sets = SpropParameterSets::default();
+    while let Some(item) = entries.next(c) {
+        let index = sets.raw.len();
+        let decoded = c.try_map_str_indexed(f.parameter_set, index as u32, item, |item| {
+            let bytes = base64::prelude::BASE64_STANDARD
+                .decode(item)
+                .map(Bytes::from)
+                .ctx(H264SDPError::DecodeBase64, |_| {
+                    let mut frame = frame!("h264.decode_sprop", index, encoded_bytes = item.len());
+                    if let Some(range) =
+                        wire_codec::subslice_byte_range(root.as_bytes(), item.as_bytes())
+                    {
+                        frame = frame.field("byte_offset", range.start);
+                    }
+                    frame.with_reason(reason!("h264.invalid_base64"))
+                })?;
+            let nalu = NalUnit::decode_exact(bytes.clone()).ctx(H264SDPError::DecodeNalu, |e| {
+                frame!("h264.decode_nalu", index, bytes = bytes.len())
+                    .with_reason(e.diagnostic_or("h264.invalid_nalu"))
+            })?;
+            match nalu.header.nal_unit_type {
+                NALUType::SPS => {
+                    sets.sps = Some(Sps::try_from(&nalu).ctx(H264SDPError::DecodeSps, |e| {
+                        frame!("h264.decode_sps", index)
+                            .with_reason(e.diagnostic_or("h264.invalid_sps"))
+                    })?);
+                }
+                NALUType::PPS => {
+                    let chroma = sets
+                        .sps
+                        .as_ref()
+                        .and_then(Sps::get_chroma_format_idc)
+                        .unwrap_or(ChromaFormatIdc::Chroma420);
+                    sets.pps = Some(Pps::try_from((chroma, &nalu)).ctx(
+                        H264SDPError::DecodePps,
+                        |e| {
+                            frame!("h264.decode_pps", index)
+                                .with_reason(e.diagnostic_or("h264.invalid_pps"))
+                        },
+                    )?);
+                }
+                kind => {
+                    return Err(H264SDPError::UnexpectedParameterSet {
+                        index,
+                        kind: kind.into(),
+                    });
+                }
+            }
+            Ok(bytes)
+        })?;
+        if C::TRACING {
+            let tree = NalUnit::inspect_bytes(decoded.clone()).tree;
+            c.attach_decoded_to_last("base64_h264_nalu", decoded, tree);
+        }
+        sets.raw.push(item.to_owned());
+    }
+    Ok(sets)
 }
 
 impl TextInspect for RtpH264Fmtp {
@@ -104,222 +156,119 @@ impl TextInspect for RtpH264Fmtp {
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut result = Self::default();
-        crate::codec::fmtp::pairs(cursor, |cursor, pair| {
+        let root = cursor.root_str();
+        fmtp::pairs(cursor, |cursor, pair| {
             if !pair.has_equals {
                 return Err(H264SDPError::InvalidFormat);
             }
             let value = pair.value;
+            // Keep the typed destination, inspection field and error variant together.
+            macro_rules! read {
+                ($field:ident, $variant:ident, flag) => {
+                    result.$field =
+                        Some(number::<u8>(cursor, f.$field, value, 1, H264SDPError::$variant)? != 0)
+                };
+                ($field:ident, $variant:ident, $max:expr) => {
+                    result.$field = Some(number(
+                        cursor,
+                        f.$field,
+                        value,
+                        $max,
+                        H264SDPError::$variant,
+                    )?)
+                };
+                ($field:ident, $variant:ident) => {
+                    read!($field, $variant, u64::MAX)
+                };
+            }
             match pair.key {
                 "profile-level-id" => {
                     result.profile_level_id = Some(
                         cursor
-                            .try_map_str(f.profile_level_id, value, parse_profile_level_id)?
+                            .try_map_str(f.profile_level_id, value, |v| {
+                                hex::<3>(
+                                    root,
+                                    f.profile_level_id,
+                                    v,
+                                    H264SDPError::InvalidProfileLevelId,
+                                )
+                            })?
                             .into(),
                     );
                 }
                 "max-recv-level" => {
                     result.max_recv_level =
-                        Some(cursor.try_map_str(f.max_recv_level, value, parse_max_recv_level)?);
+                        Some(cursor.try_map_str(f.max_recv_level, value, |v| {
+                            hex::<2>(root, f.max_recv_level, v, H264SDPError::InvalidMaxRecvLevel)
+                        })?);
                 }
                 "packetization-mode" => {
                     result.packetization_mode =
                         Some(cursor.try_map_str(f.packetization_mode, value, |v| {
-                            v.parse().at(H264SDPError::InvalidPacketizationMode)
+                            v.parse::<PacketizationMode>().ctx(
+                                H264SDPError::InvalidPacketizationMode,
+                                |e| {
+                                    let mut frame = frame!(
+                                        "h264.fmtp",
+                                        field = "packetization_mode",
+                                        bytes = v.len()
+                                    );
+                                    if let Some(range) = wire_codec::subslice_byte_range(
+                                        root.as_bytes(),
+                                        v.as_bytes(),
+                                    ) {
+                                        frame = frame.field("byte_offset", range.start);
+                                    }
+                                    frame.with_reason(e.diagnostic())
+                                },
+                            )
                         })?);
                 }
-                "sprop-deint-buf-req" => {
-                    let v = parse_u32_in_u64_str(
-                        cursor,
-                        f.sprop_deint_buf_req,
-                        value,
-                        H264SDPError::InvalidSpropDeintBufReq,
-                    )?;
-                    result.sprop_deint_buf_req = Some(v);
-                }
-                "sprop-interleaving-depth" => {
-                    let value = parse_u16_max_32767_str(
-                        cursor,
-                        f.sprop_interleaving_depth,
-                        value,
-                        H264SDPError::InvalidSpropInterleavingDepth,
-                    )?;
-                    result.sprop_interleaving_depth = Some(value);
-                }
-                "sprop-max-don-diff" => {
-                    let value = parse_u16_max_32767_str(
-                        cursor,
-                        f.sprop_max_don_diff,
-                        value,
-                        H264SDPError::InvalidSpropMaxDonDiff,
-                    )?;
-                    result.sprop_max_don_diff = Some(value);
-                }
-                "sprop-init-buf-time" => {
-                    let value = parse_u32_in_u64_str(
-                        cursor,
-                        f.sprop_init_buf_time,
-                        value,
-                        H264SDPError::InvalidSpropInitBufTime,
-                    )?;
-                    result.sprop_init_buf_time = Some(value);
-                }
-                "max-mbps" => {
-                    result.max_mbps = Some(cursor.parse_uint_str(f.max_mbps, value, |err| {
-                        H264SDPError::InvalidMaxMbps(FmtpNumberError::Integer(err))
-                    })?);
-                }
-                "max-smbps" => {
-                    result.max_smbps = Some(cursor.parse_uint_str(f.max_smbps, value, |err| {
-                        H264SDPError::InvalidMaxSmbps(FmtpNumberError::Integer(err))
-                    })?);
-                }
-                "max-fs" => {
-                    result.max_fs = Some(cursor.parse_uint_str(f.max_fs, value, |err| {
-                        H264SDPError::InvalidMaxFs(FmtpNumberError::Integer(err))
-                    })?);
-                }
-                "max-cpb" => {
-                    result.max_cpb = Some(cursor.parse_uint_str(f.max_cpb, value, |err| {
-                        H264SDPError::InvalidMaxCpb(FmtpNumberError::Integer(err))
-                    })?);
-                }
-                "max-dpb" => {
-                    result.max_dpb = Some(cursor.parse_uint_str(f.max_dpb, value, |err| {
-                        H264SDPError::InvalidMaxDpb(FmtpNumberError::Integer(err))
-                    })?);
-                }
-                "max-br" => {
-                    result.max_br = Some(cursor.parse_uint_str(f.max_br, value, |err| {
-                        H264SDPError::InvalidMaxBr(FmtpNumberError::Integer(err))
-                    })?);
-                }
-                "redundant-pic-cap" => {
-                    result.redundant_pic_cap = Some(parse_u8_bool_str(
-                        cursor,
-                        f.redundant_pic_cap,
-                        value,
-                        H264SDPError::InvalidRedundantPicCap,
-                    )?);
-                }
-                "deint-buf-cap" => {
-                    let value = parse_u32_in_u64_str(
-                        cursor,
-                        f.deint_buf_cap,
-                        value,
-                        H264SDPError::InvalidDeintBufCap,
-                    )?;
-                    result.deint_buf_cap = Some(value);
-                }
-                "max-rcmd-nalu-size" => {
-                    let value = parse_u32_in_u64_str(
-                        cursor,
-                        f.max_rcmd_nalu_size,
-                        value,
-                        H264SDPError::InvalidMaxRcmdNaluSize,
-                    )?;
-                    result.max_rcmd_nalu_size = Some(value);
-                }
-                "sar-understood" => {
-                    result.sar_understood =
-                        Some(cursor.parse_uint_str(f.sar_understood, value, |err| {
-                            H264SDPError::InvalidSarUnderstood(FmtpNumberError::Integer(err))
-                        })?);
-                }
-                "sar-supported" => {
-                    result.sar_supported =
-                        Some(cursor.parse_uint_str(f.sar_supported, value, |err| {
-                            H264SDPError::InvalidSarSupported(FmtpNumberError::Integer(err))
-                        })?);
-                }
+                "sprop-deint-buf-req" => read!(
+                    sprop_deint_buf_req,
+                    InvalidSpropDeintBufReq,
+                    u64::from(u32::MAX)
+                ),
+                "sprop-interleaving-depth" => read!(
+                    sprop_interleaving_depth,
+                    InvalidSpropInterleavingDepth,
+                    32767
+                ),
+                "sprop-max-don-diff" => read!(sprop_max_don_diff, InvalidSpropMaxDonDiff, 32767),
+                "sprop-init-buf-time" => read!(
+                    sprop_init_buf_time,
+                    InvalidSpropInitBufTime,
+                    u64::from(u32::MAX)
+                ),
+                "max-mbps" => read!(max_mbps, InvalidMaxMbps),
+                "max-smbps" => read!(max_smbps, InvalidMaxSmbps),
+                "max-fs" => read!(max_fs, InvalidMaxFs),
+                "max-cpb" => read!(max_cpb, InvalidMaxCpb),
+                "max-dpb" => read!(max_dpb, InvalidMaxDpb),
+                "max-br" => read!(max_br, InvalidMaxBr),
+                "redundant-pic-cap" => read!(redundant_pic_cap, InvalidRedundantPicCap, flag),
+                "deint-buf-cap" => read!(deint_buf_cap, InvalidDeintBufCap, u64::from(u32::MAX)),
+                "max-rcmd-nalu-size" => read!(
+                    max_rcmd_nalu_size,
+                    InvalidMaxRcmdNaluSize,
+                    u64::from(u32::MAX)
+                ),
+                "sar-understood" => read!(sar_understood, InvalidSarUnderstood),
+                "sar-supported" => read!(sar_supported, InvalidSarSupported),
                 "in-band-parameter-sets" => {
-                    result.in_band_parameter_sets = Some(parse_u8_bool_str(
-                        cursor,
-                        f.in_band_parameter_sets,
-                        value,
-                        H264SDPError::InvalidInBandParameterSets,
-                    )?);
+                    read!(in_band_parameter_sets, InvalidInBandParameterSets, flag)
                 }
-                "use-level-src-parameter-sets" => {
-                    result.use_level_src_parameter_sets = Some(parse_u8_bool_str(
-                        cursor,
-                        f.use_level_src_parameter_sets,
-                        value,
-                        H264SDPError::InvalidUseLevelSrcParameterSets,
-                    )?);
-                }
+                "use-level-src-parameter-sets" => read!(
+                    use_level_src_parameter_sets,
+                    InvalidUseLevelSrcParameterSets,
+                    flag
+                ),
                 "level-asymmetry-allowed" => {
-                    result.level_asymmetry_allowed = Some(parse_u8_bool_str(
-                        cursor,
-                        f.level_asymmetry_allowed,
-                        value,
-                        H264SDPError::InvalidLevelAsymmetryAllowed,
-                    )?);
+                    read!(level_asymmetry_allowed, InvalidLevelAsymmetryAllowed, flag)
                 }
                 "sprop-parameter-sets" => {
-                    let parsed_sprop = cursor
-                        .try_map_str(f.sprop_parameter_sets, value, |v| {
-                            let raw: Vec<_> = v.split(',').map(|s| s.to_owned()).collect();
-                            let mut sps_opt = None;
-                            let mut pps_opt = None;
-                            for (index, item) in raw.iter().enumerate() {
-                                let bytes = base64::prelude::BASE64_STANDARD
-                                    .decode(item.as_bytes())
-                                    .ctx(H264SDPError::DecodeBase64, |_| {
-                                        frame!(
-                                            "h264.decode_sprop",
-                                            index,
-                                            encoded_bytes = item.len()
-                                        )
-                                        .with_reason(reason!("h264.invalid_base64"))
-                                    })?;
-                                let nalu = NalUnit::decode_exact(&bytes[..]).ctx(
-                                    H264SDPError::DecodeNalu,
-                                    |_| {
-                                        frame!("h264.decode_nalu", index, bytes = bytes.len())
-                                            .with_reason(reason!("h264.invalid_nalu"))
-                                    },
-                                )?;
-                                match nalu.header.nal_unit_type {
-                                    NALUType::SPS => {
-                                        let sps = Sps::try_from(&nalu).ctx(
-                                            H264SDPError::DecodeSps,
-                                            |_| {
-                                                frame!("h264.decode_sps", index)
-                                                    .with_reason(reason!("h264.invalid_sps"))
-                                            },
-                                        )?;
-                                        sps_opt = Some(sps);
-                                    }
-                                    NALUType::PPS => {
-                                        let chroma = sps_opt
-                                            .as_ref()
-                                            .and_then(|sps| sps.get_chroma_format_idc())
-                                            .unwrap_or(ChromaFormatIdc::Chroma420);
-                                        let pps = Pps::try_from((chroma, &nalu)).ctx(
-                                            H264SDPError::DecodePps,
-                                            |_| {
-                                                frame!("h264.decode_pps", index)
-                                                    .with_reason(reason!("h264.invalid_pps"))
-                                            },
-                                        )?;
-                                        pps_opt = Some(pps);
-                                    }
-                                    kind => {
-                                        return Err(H264SDPError::UnexpectedParameterSet {
-                                            index,
-                                            kind: kind.into(),
-                                        });
-                                    }
-                                }
-                            }
-                            Ok::<_, H264SDPError>(ParsedValue(SpropParameterSets {
-                                raw,
-                                sps: sps_opt,
-                                pps: pps_opt,
-                            }))
-                        })?
-                        .0;
-                    result.sprop_parameter_sets = Some(parsed_sprop);
+                    result.sprop_parameter_sets =
+                        Some(cursor.scope_str(f.sprop_parameter_sets, value, parameter_sets)?);
                 }
                 "sprop-level-parameter-sets" => {
                     let entries = cursor
@@ -330,7 +279,12 @@ impl TextInspect for RtpH264Fmtp {
                             }
                             let mut parsed_entries = Vec::new();
                             for (plid, psls) in split.iter().tuples() {
-                                let plid = parse_profile_level_id(plid)?;
+                                let plid = hex::<3>(
+                                    root,
+                                    f.sprop_level_parameter_sets,
+                                    plid,
+                                    H264SDPError::InvalidProfileLevelId,
+                                )?;
                                 let psls = psls.split(',').map(|s| s.to_owned()).collect();
                                 parsed_entries.push((plid, psls));
                             }

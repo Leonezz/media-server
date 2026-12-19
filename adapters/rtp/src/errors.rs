@@ -45,7 +45,7 @@ impl Diagnostic for RtpAdapterError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Rtp(e) => return e.diagnostic(),
-            Self::H264Sdp(_) => reason!("rtp.fmtp", codec = "h264"),
+            Self::H264Sdp(e) => return e.diagnostic(),
             Self::Mpeg4Sdp(e) => return e.diagnostic(),
             Self::Sdp(e) => return e.diagnostic(),
             Self::CodecCommon(e) => return e.diagnostic(),
