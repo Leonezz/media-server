@@ -439,6 +439,11 @@ async fn expired_fetch_cannot_be_revived_by_late_response_or_final_data() {
     }
 }
 
+fn is_credit_error(event: &MoqClientEngineEvent) -> bool {
+    matches!(event, MoqClientEngineEvent::ProtocolError(cause)
+        if matches!(cause.as_ref(), MoqProtoError::RequestUnavailable))
+}
+
 #[tokio::test]
 async fn pull_subscribe_and_fetch_fail_on_missing_credit() {
     // 1. PullSubscribe with 0 request credit fails immediately on SETUP.
@@ -453,11 +458,7 @@ async fn pull_subscribe_and_fetch_fail_on_missing_credit() {
     assert!(!sub_zero.client.can_accept_clean_upstream_eof());
     sub_zero.complete_setup(RequestId(0));
     let evs = sub_zero.client.poll_events();
-    assert!(
-        evs.iter()
-            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
-        "{evs:?}"
-    );
+    assert!(evs.iter().any(is_credit_error), "{evs:?}");
 
     // 2. PullFetch with 0 request credit fails immediately on SETUP.
     let mut fetch_zero = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
@@ -472,19 +473,12 @@ async fn pull_subscribe_and_fetch_fail_on_missing_credit() {
     .await;
     fetch_zero.complete_setup(RequestId(0));
     let fetch_evs = fetch_zero.client.poll_events();
-    assert!(
-        fetch_evs
-            .iter()
-            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
-        "{fetch_evs:?}"
-    );
+    assert!(fetch_evs.iter().any(is_credit_error), "{fetch_evs:?}");
 
     let mut link = QuicLink::with_video_catalog(RequestId(2)).await;
     let credit_evs = link.client.poll_events();
     assert!(
-        credit_evs
-            .iter()
-            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+        credit_evs.iter().any(is_credit_error),
         "exhausted credit on post-catalog track SUBSCRIBE must fail explicitly: {credit_evs:?}"
     );
 
@@ -527,12 +521,7 @@ async fn exhausted_credit_for_in_session_fetch_is_explicit() {
     link.exchange();
     assert!(link.peer.streams().accept(Dir::Bi).is_none());
     let events = link.client.poll_events();
-    assert!(
-        events
-            .iter()
-            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
-        "{events:?}"
-    );
+    assert!(events.iter().any(is_credit_error), "{events:?}");
     assert!(!link.client.can_accept_clean_upstream_eof());
 }
 

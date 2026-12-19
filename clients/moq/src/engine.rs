@@ -37,6 +37,7 @@ use moq_formats::{
 };
 use moq_proto::{
     connection_driver::{ConnectionClose, QuicMoqConnectionDriver},
+    errors::MoqProtoError,
     moqt_engine::{MoqtEngineConfig, MoqtSessionEvent},
     underlay_engine::MoqUnderlayKind,
 };
@@ -340,12 +341,22 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     pub(super) fn fail_protocol(&mut self, reason: &'static str) {
+        self.fail_protocol_error(MoqProtoError::Protocol(reason));
+    }
+
+    fn fail_protocol_error(&mut self, error: MoqProtoError) {
         if self.protocol_failure.is_none() {
-            self.protocol_failure = Some(reason);
+            self.protocol_failure = Some(match &error {
+                MoqProtoError::Protocol(reason) => *reason,
+                MoqProtoError::RequestUnavailable => "request credit unavailable",
+                MoqProtoError::EncodeRequest(_) => "request encoding failed",
+                MoqProtoError::Decode(_) | MoqProtoError::ConnectRejected(_) => {
+                    "transport framing failed"
+                }
+                _ => "MOQT protocol failure",
+            });
             self.pending_events
-                .push(MoqClientEngineEvent::ProtocolError(Arc::new(
-                    moq_proto::errors::MoqProtoError::Protocol(reason),
-                )));
+                .push(MoqClientEngineEvent::ProtocolError(Arc::new(error)));
         }
     }
 
@@ -575,9 +586,12 @@ impl<T: WireTap> MoqClientEngine<T> {
             if let Some(error) = poll.failure
                 && self.protocol_failure.is_none()
             {
-                self.protocol_failure = Some("transport framing failed");
-                self.pending_events
-                    .push(MoqClientEngineEvent::ProtocolError(Arc::new(error)));
+                match error {
+                    MoqProtoError::WrapDatagram(_) | MoqProtoError::SendDatagram(_) => {
+                        self.fail_publish(PublishFailure::Datagram(error.into()));
+                    }
+                    _ => self.fail_protocol_error(error),
+                }
             }
             if !self.subscribe_setup_completed
                 && matches!(self.mode, MoqSessionMode::PullSubscribe { .. })
@@ -798,13 +812,13 @@ impl<T: WireTap> MoqClientEngine<T> {
     fn on_setup_completed(&mut self, now: Instant) {
         match self.mode {
             MoqSessionMode::PullSubscribe { .. } => {
-                if let Err(reason) = self.subscribe_catalog(now) {
-                    self.fail_protocol(reason);
+                if let Err(error) = self.subscribe_catalog(now) {
+                    self.fail_protocol_error(error);
                 }
             }
             MoqSessionMode::PullFetch { .. } => {
-                if let Err(reason) = self.start_fetch(now) {
-                    self.fail_protocol(reason);
+                if let Err(error) = self.start_fetch(now) {
+                    self.fail_protocol_error(error);
                 }
             }
             MoqSessionMode::Push { publish_mode, .. } => {

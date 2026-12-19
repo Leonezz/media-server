@@ -80,6 +80,85 @@ fn keyframe(timestamp_ms: u64, size: usize) -> MediaFrame {
 }
 
 #[tokio::test]
+async fn local_datagram_rejection_stops_publication_and_preserves_the_quic_cause() {
+    use moq_formats::transport::{data_streams::ObjectDatagram, error_codes::SessionErrorCode};
+    use quinn_proto::SendDatagramError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let mut link = QuicLink::before_setup_mode(MoqSessionMode::Push {
+        publish_mode: MoqPublishMode::PublishTracks,
+        audio_over_datagram: true,
+    })
+    .await;
+    link.complete_setup(RequestId(256));
+    let audio = |timestamp, payload| MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::CodedFrames,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            timestamp,
+        ),
+        payload,
+    };
+    let first = Bytes::from_static(&[0x84, 1]);
+    link.client
+        .push_frame(link.now, &audio(0, first.clone()))
+        .unwrap();
+    link.accept_publish(); // Catalog
+    link.accept_publish(); // Audio
+    let accepted = ObjectDatagram::decode_exact(link.peer.datagrams().recv().unwrap()).unwrap();
+    assert_eq!(accepted.payload, first);
+    let _ = link.client.poll_events();
+
+    // The peer supports DATAGRAM, but this object cannot fit on the local path.
+    let oversized = audio(20_000_000, Bytes::from("PRIVATE_PAYLOAD".repeat(256)));
+    let error = link.client.push_frame(link.now, &oversized).unwrap_err();
+    let MoqClientError::PublishFailed(PublishFailure::Datagram(cause)) = &error else {
+        panic!("expected a publication datagram failure, got {error:?}");
+    };
+    assert_eq!(
+        find_source::<SendDatagramError>(&error),
+        Some(&SendDatagramError::TooLarge)
+    );
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "quic.datagram_too_large");
+    assert_eq!(report.frames()[0].operation(), "moq.send_datagram");
+    assert!(
+        report.frames()[0]
+            .location()
+            .file()
+            .ends_with("connection_driver.rs")
+    );
+    let text = report.to_string();
+    assert!(text.contains(&format!("alias={}", accepted.track_alias.0)));
+    assert!(text.contains("group_id=0 object_id=1"));
+    assert!(text.contains("max_bytes=") && text.contains(" bytes="));
+    assert!(!format!("{text} {error} {error:?}").contains("PRIVATE_PAYLOAD"));
+    assert!(!link.client.can_accept_push_frame());
+    assert!(matches!(
+        link.client.push_frame(link.now, &oversized),
+        Err(MoqClientError::PublishFailed(PublishFailure::Datagram(repeated)))
+            if Arc::ptr_eq(cause, &repeated)
+    ));
+    link.client.begin_graceful_push_drain(link.now);
+    assert!(!link.client.is_push_drain_complete());
+    let events = link.client.poll_events();
+    let [
+        MoqClientEngineEvent::PublishFailed(failure),
+        MoqClientEngineEvent::Closed(ConnectionClose::Local(code)),
+    ] = events.as_slice()
+    else {
+        panic!("expected one publication failure followed by close, got {events:?}");
+    };
+    assert_eq!(*code, SessionErrorCode::InternalError.to_code());
+    assert_eq!(DiagnosticReport::capture(failure), report);
+    link.client.drive(link.now);
+    assert!(link.client.poll_events().is_empty());
+}
+
+#[tokio::test]
 async fn delayed_publish_ok_does_not_evict_queued_complete_gops() {
     let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     link.complete_setup(RequestId(256));

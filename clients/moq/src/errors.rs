@@ -38,17 +38,30 @@ pub enum PublishFailure {
     QueueFull,
     #[error("MoQ publish request could not be queued")]
     RequestUnavailable,
+    #[error("MoQ publish request failed")]
+    Request(#[source] Arc<moq_proto::errors::MoqProtoError>),
     #[error("MoQ object could not be queued for transmission")]
     ObjectUnavailable,
     // Both the terminal event and subsequent push attempts observe the first
     // error. Share the actual source without copying the object payload.
     #[error("MoQ object encoding failed")]
     Encoding(#[source] Arc<moq_proto::errors::MoqProtoError>),
+    #[error("MoQ publication datagram could not be sent")]
+    Datagram(#[source] Arc<moq_proto::errors::MoqProtoError>),
     #[error("MoQ publication subgroup {key:?} stopped ({code:?})")]
     StreamStopped {
         key: OutboundSubgroupKey,
         code: StreamResetErrorCode,
     },
+}
+
+impl PublishFailure {
+    pub(crate) fn request(error: moq_proto::errors::MoqProtoError) -> Self {
+        match error {
+            moq_proto::errors::MoqProtoError::RequestUnavailable => Self::RequestUnavailable,
+            error => Self::Request(error.into()),
+        }
+    }
 }
 
 #[with_context]
@@ -162,7 +175,9 @@ impl Diagnostic for MoqClientError {
             }
             Self::Timeout(stage) => reason!("client.timeout", stage = stage.label()),
             Self::PublishFailed(error) => match error {
-                PublishFailure::Encoding(error) => return error.diagnostic(),
+                PublishFailure::Encoding(error)
+                | PublishFailure::Request(error)
+                | PublishFailure::Datagram(error) => return error.diagnostic(),
                 PublishFailure::StreamStopped { code, .. } => {
                     reason!("moq.publish_stopped", status = code.to_code())
                 }

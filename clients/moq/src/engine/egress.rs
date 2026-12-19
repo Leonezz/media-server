@@ -200,8 +200,9 @@ impl<T: WireTap> MoqClientEngine<T> {
             let ns = self.namespace.clone();
             self.driver
                 .moqt_mut()
-                .and_then(|moqt| moqt.send_publish_namespace(ns, auth))
-                .ok_or(PublishFailure::RequestUnavailable)?;
+                .ok_or(PublishFailure::RequestUnavailable)?
+                .send_publish_namespace(ns, auth)
+                .map_err(PublishFailure::request)?;
             self.publisher.namespace = Namespace::Pending(now);
         }
         self.publisher.queued_bytes = 0;
@@ -467,7 +468,6 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
 
                 let alias = TrackAlias(self.publisher.next_alias);
-                self.publisher.next_alias += 1;
                 let full_track =
                     FullTrackName::new(self.namespace.clone(), track_kind.track_name());
                 let largest = self.publisher.packager.largest_location(track_kind);
@@ -475,18 +475,18 @@ impl<T: WireTap> MoqClientEngine<T> {
 
                 self.driver
                     .moqt_mut()
-                    .and_then(|moqt| {
-                        moqt.send_publish(
-                            full_track,
-                            alias,
-                            GroupOrder::Ascending,
-                            largest,
-                            true,
-                            auth_params,
-                        )
-                    })
-                    .ok_or(PublishFailure::RequestUnavailable)?;
+                    .ok_or(PublishFailure::RequestUnavailable)?
+                    .send_publish(
+                        full_track,
+                        alias,
+                        GroupOrder::Ascending,
+                        largest,
+                        true,
+                        auth_params,
+                    )
+                    .map_err(PublishFailure::request)?;
 
+                self.publisher.next_alias += 1;
                 let mut queue = VecDeque::with_capacity(8);
                 queue.push_back(ev);
                 self.publisher.tracks.insert(

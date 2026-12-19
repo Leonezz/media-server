@@ -185,6 +185,60 @@ fn publish(id: u64, stream: &str) -> Message {
 }
 
 #[tokio::test]
+async fn unavailable_catalog_credit_is_reported_without_pinning_the_failed_subscription() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut session = Session::with_auth(
+        AdmissionService::local_development(),
+        vec![SetupOption::MaxRequestId(RequestId(0))],
+    )
+    .await;
+    let (reply, actions) = session.request(announce(0, "PRIVATE_STREAM")).await;
+    assert!(matches!(reply, Message::RequestOk(_)));
+    assert!(actions.is_empty());
+
+    let ingest = session.bindings.receivers().0.unwrap();
+    for _ in 1..7 {
+        ingest.subscribe_catalog(&mut session.engine);
+    }
+    assert_eq!(session.engine.requests_tx(), 0);
+    let output = logs.contents();
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.contains("moq.ingest.subscribe"))
+            .count(),
+        3
+    );
+    assert!(output.contains("moq.request_unavailable"));
+    assert!(output.contains("failures=4"));
+    assert!(!output.contains("PRIVATE_STREAM"));
+
+    let credit = ControlStreamMessage::MaxRequestId(RequestId(3));
+    session.engine.handle_bi_stream_data(
+        StreamId::new(Side::Client, Dir::Bi, 0),
+        &credit.encode_to_bytes().unwrap(),
+        false,
+    );
+    ingest.subscribe_catalog(&mut session.engine);
+    ingest.subscribe_catalog(&mut session.engine);
+    assert!(matches!(
+        session.engine.poll().actions.as_slice(),
+        [Action::OpenBiRequestStream {
+            request_id: RequestId::SERVER_INITIAL,
+            ..
+        }]
+    ));
+    session.bindings.close().await;
+}
+
+#[tokio::test]
 async fn first_success_pins_the_connection_for_both_directions() {
     let mut session = Session::new().await;
     // A failed request must not pin the session to "missing".
