@@ -254,7 +254,7 @@ impl RtspClientEngine {
             }
             RtspClientPhase::WaitingPlay => {
                 self.phase = RtspClientPhase::Playing;
-                self.keepalive_deadline = Some(now + self.keepalive_interval());
+                self.keepalive_deadline = now.checked_add(self.keepalive_interval());
                 self.events.push_back(RtspClientEvent::PlayStarted {
                     session_established: self.session_established(),
                     tracks_count: self.tracks.len(),
@@ -263,7 +263,7 @@ impl RtspClientEngine {
             }
             RtspClientPhase::WaitingRecord => {
                 self.phase = RtspClientPhase::Recording;
-                self.keepalive_deadline = Some(now + self.keepalive_interval());
+                self.keepalive_deadline = now.checked_add(self.keepalive_interval());
                 self.events.push_back(RtspClientEvent::PublishStarted {
                     session_established: self.session_established(),
                     tracks_count: self.tracks.len(),

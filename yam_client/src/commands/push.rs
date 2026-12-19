@@ -72,7 +72,7 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
         keyframe_tx: source.keyframe_tx.clone(),
     };
 
-    let sink = spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone());
+    let sink = spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone())?;
     let pipeline = run_with_tap(source, vec![sink], args.duration, None, cancel.clone(), tap);
     with_ctrl_c(&cancel, pipeline).await
 }

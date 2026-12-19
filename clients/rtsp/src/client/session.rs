@@ -262,7 +262,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             && self.engine.rtp_packets_received() == 0
         {
             self.play_started
-                .map(|t| t + config.udp_media_fallback_timeout)
+                .and_then(|t| t.checked_add(config.udp_media_fallback_timeout))
         } else {
             None
         }

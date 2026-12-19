@@ -16,6 +16,14 @@ use crate::{
     errors::{ClientError, ClientResult},
     tap::ClientTap,
 };
+
+pub(crate) fn validate_timeout(name: &str, duration: Duration) -> ClientResult<()> {
+    media_core::delivery::validate_duration(duration).map_err(|_| {
+        ClientError::InvalidArgument(format!(
+            "{name} must be positive and within representable clock range"
+        ))
+    })
+}
 use sinks::{
     recording::{PreparedRecording, publish_recordings},
     stats::StatsSnapshot,

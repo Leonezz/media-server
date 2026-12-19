@@ -116,6 +116,8 @@ pub enum ClientUtilsError {
     DeliveryTimeout,
     #[error("media sink closed")]
     SinkClosed,
+    #[error("timeout exceeds representable clock range")]
+    InvalidTimeout,
     #[error("dial timed out during {0:?}")]
     DialTimeout(crate::dial::DialStage),
     #[error("dial failed during {stage:?}: {source}")]
@@ -184,6 +186,7 @@ impl ClientUtilsError {
             Self::Cancelled => reason!("client.cancelled"),
             Self::DeliveryTimeout => reason!("client.delivery_timeout"),
             Self::SinkClosed => reason!("client.sink_closed"),
+            Self::InvalidTimeout => reason!("client.invalid_timeout"),
             Self::DialTimeout(at) => reason!("client.dial_timeout", stage = stage(at)),
             Self::Dial { stage: at, .. } => reason!("client.dial", stage = stage(at)),
         }

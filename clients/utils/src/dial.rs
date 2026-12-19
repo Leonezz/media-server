@@ -57,7 +57,7 @@ impl<'a> Dialer<'a> {
         let start = Instant::now();
         let deadline = tokio::time::Instant::now()
             .checked_add(self.timeout)
-            .ok_or(ClientUtilsError::DialTimeout(DialStage::Resolve))?;
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let addresses: Vec<_> = stage(deadline, DialStage::Resolve, lookup_host((host, port)))
             .await?
             .collect();
@@ -273,5 +273,13 @@ mod tests {
             err,
             Err(ClientUtilsError::DialTimeout(DialStage::Resolve))
         ));
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_timeout_returns_invalid_timeout_not_dns_timeout() {
+        let err = Dialer::new(Duration::MAX, None)
+            .connect("127.0.0.1", 1, &mut NoopTap)
+            .await;
+        assert!(matches!(err, Err(ClientUtilsError::InvalidTimeout)));
     }
 }

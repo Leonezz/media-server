@@ -195,7 +195,9 @@ impl<T: WireTap> StunClient<T> {
                 })?;
         }
         let connect_t0 = Instant::now();
-        let deadline = tokio::time::Instant::now() + self.tx_config.reliable_timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.tx_config.reliable_timeout)
+            .ok_or(StunClientError::InvalidTimeout)?;
         let stream = tokio::time::timeout_at(deadline, tcp_socket.connect(server_addr))
             .await
             .ctx(StunClientError::Timeout, |_| frame!("stun.tcp.connect"))?
