@@ -1,6 +1,9 @@
 //! Outbound packet ownership and completion. A queued packet is not a send receipt.
-use super::{RtspServerEngine, RtspUdpDatagram};
-use crate::errors::{RtspServerError, RtspServerResult};
+use super::{RtspServerEngine, RtspUdpDatagram, RtspUdpSendOutcome};
+use crate::{
+    errors::{RtspServerError, RtspServerResult},
+    obs::RtspUdpDropSample,
+};
 use rtp_formats::{packet::RtpTrivialPacket, rtcp::RtcpPacket};
 use rtp_session::rtcp_context::PreparedReport;
 use rtsp_formats::{RtspMessage, interleaved::RtspInterleavedPacket};
@@ -106,6 +109,8 @@ impl RtspServerEngine {
                 payload,
                 completion,
                 deadline: now + Duration::from_millis(250),
+                enqueued_at: now,
+                queued_depth: self.udp_out.len() + 1,
             };
             if is_rtcp {
                 self.udp_out.push_front(packet)
@@ -143,45 +148,128 @@ impl RtspServerEngine {
         &mut self,
         now: Instant,
         packet: RtspUdpDatagram,
-        result: std::io::Result<usize>,
+        outcome: RtspUdpSendOutcome,
     ) {
         if self.generation != packet.generation {
             return;
         }
-        let sent = matches!(result,Ok(n) if n==packet.payload.len());
+        let sent = matches!(outcome, RtspUdpSendOutcome::Sent(n) if n == packet.payload.len());
         if !sent {
-            let reason = match &result {
-                Ok(_) => "short",
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "expired",
-                Err(_) => "failed",
+            let reason = match &outcome {
+                RtspUdpSendOutcome::Sent(_) => "short",
+                RtspUdpSendOutcome::QueueExpired => "queue_expired",
+                RtspUdpSendOutcome::SendTimedOut => "send_timeout",
+                RtspUdpSendOutcome::Io(_) => "failed",
             };
-            observability::counter!("yams_rtsp_udp_dropped_total","reason"=>reason).increment(1);
-            if let Some(count) = self.udp_drops.record() {
+            let media_type = self.tracks[packet.track_index].track_obs.media_type.clone();
+            let media_label = match media_type.as_str() {
+                "video" => "video",
+                "audio" => "audio",
+                _ => "other",
+            };
+            let kind_label = if packet.is_rtcp { "rtcp" } else { "rtp" };
+            observability::counter!(
+                "yams_rtsp_udp_dropped_total",
+                "reason" => reason,
+                "media" => media_label,
+                "kind" => kind_label
+            )
+            .increment(1);
+            let (ssrc, sequence_number, rtp_timestamp) = match &packet.completion {
+                Completion::Rtp { packet, .. } | Completion::Retransmit(packet) => (
+                    Some(packet.header.ssrc),
+                    Some(packet.header.sequence_number),
+                    Some(packet.header.timestamp),
+                ),
+                Completion::Rtcp(_) => (None, None, None),
+            };
+            let queue_age_ms = now
+                .saturating_duration_since(packet.enqueued_at)
+                .as_millis() as u64;
+            let sample = RtspUdpDropSample {
+                reason: reason.to_owned(),
+                is_rtcp: packet.is_rtcp,
+                ssrc,
+                sequence_number,
+                rtp_timestamp,
+                queue_age_ms,
+                queue_depth: packet.queued_depth,
+            };
+            let sampled = self.udp_drops.record();
+            self.tracks[packet.track_index].track_obs.on_udp_drop(
+                self.session_id.as_deref(),
+                reason,
+                sample,
+                sampled.is_some(),
+            );
+            if let Some(count) = sampled {
+                let session_id = self.session_id.as_deref().unwrap_or("-");
                 let track_index = packet.track_index;
                 let bytes = packet.payload.len();
                 let rtcp = packet.is_rtcp;
-                match result {
-                    Err(error) => log_failure!(
+                let queue_depth = packet.queued_depth;
+                match outcome {
+                    RtspUdpSendOutcome::Io(error) => log_failure!(
                         WARN,
                         "rtsp.udp_send",
                         &error,
                         error.diagnostic_or("rtsp.udp_io"),
                         "RTSP UDP packet dropped",
+                        session_id = session_id,
                         track_index = track_index,
+                        media_type = media_label,
                         rtcp = rtcp,
+                        reason = reason,
+                        ssrc = ssrc,
+                        seq = sequence_number,
+                        rtp_ts = rtp_timestamp,
+                        queue_age_ms = queue_age_ms,
+                        queue_depth = queue_depth,
                         bytes = bytes,
                         count = count
                     ),
-                    Ok(written) => tracing::warn!(
+                    RtspUdpSendOutcome::Sent(written) => tracing::warn!(
                         operation = "rtsp.udp_send",
                         code = "rtsp.udp_short",
+                        session_id,
                         track_index,
+                        media_type = media_label,
                         rtcp,
+                        reason,
+                        ssrc,
+                        seq = sequence_number,
+                        rtp_ts = rtp_timestamp,
+                        queue_age_ms,
+                        queue_depth,
                         bytes,
                         written,
                         count,
                         "Incomplete RTSP UDP send"
                     ),
+                    RtspUdpSendOutcome::QueueExpired | RtspUdpSendOutcome::SendTimedOut => {
+                        let code = if matches!(outcome, RtspUdpSendOutcome::QueueExpired) {
+                            "rtsp.udp_queue_expired"
+                        } else {
+                            "rtsp.udp_send_timeout"
+                        };
+                        tracing::warn!(
+                            operation = "rtsp.udp_send",
+                            code,
+                            session_id,
+                            track_index,
+                            media_type = media_label,
+                            rtcp,
+                            reason,
+                            ssrc,
+                            seq = sequence_number,
+                            rtp_ts = rtp_timestamp,
+                            queue_age_ms,
+                            queue_depth,
+                            bytes,
+                            count,
+                            "RTSP UDP packet expired"
+                        );
+                    }
                 }
             }
         }

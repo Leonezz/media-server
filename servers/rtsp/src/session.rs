@@ -248,8 +248,22 @@ where
                     write_deadline=None;
                     self.engine.on_outbound_written(engine_now(),n);
                 }
-                result=self.udp_tracks.send(self.engine.next_udp())=>{
-                    if let Some(packet)=self.engine.pop_outbound_udp(){self.engine.finish_udp(engine_now(),packet,result);}
+                outcome = self.udp_tracks.send(self.engine.next_udp()) => {
+                    if let Some(packet) = self.engine.pop_outbound_udp() {
+                        self.engine.finish_udp(engine_now(), packet, outcome);
+                    }
+                    // Drain up to 15 additional ready datagrams without starving TCP control.
+                    for _ in 0..15 {
+                        let Some(next) = self.engine.next_udp() else {
+                            break;
+                        };
+                        let Some(outcome) = self.udp_tracks.try_send(next) else {
+                            break;
+                        };
+                        if let Some(packet) = self.engine.pop_outbound_udp() {
+                            self.engine.finish_udp(engine_now(), packet, outcome);
+                        }
+                    }
                 }
                 res = self.udp_tracks.receive(udp_scratch) => {
                     let (track_index, is_rtcp, len) = res?;
@@ -369,9 +383,9 @@ where
 
     async fn flush_outbound(&mut self) -> io::Result<()> {
         while self.engine.has_pending_udp() {
-            let result = self.udp_tracks.send(self.engine.next_udp()).await;
+            let outcome = self.udp_tracks.send(self.engine.next_udp()).await;
             if let Some(packet) = self.engine.pop_outbound_udp() {
-                self.engine.finish_udp(engine_now(), packet, result);
+                self.engine.finish_udp(engine_now(), packet, outcome);
             }
         }
         self.flush_tcp().await

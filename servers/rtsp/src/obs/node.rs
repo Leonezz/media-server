@@ -12,7 +12,7 @@ use stream_center::gop::CodedVideoTiming;
 
 use super::models::{
     RtspMethodCountersSnapshot, RtspSessionSnapshot, RtspStandardState, RtspTrackDirectionSnapshot,
-    RtspTrackSnapshot, RtspTrackTransportSnapshot,
+    RtspTrackSnapshot, RtspTrackTransportSnapshot, RtspUdpDropSample, RtspUdpDropStats,
 };
 
 pub struct RtspTrackObs {
@@ -27,6 +27,11 @@ pub struct RtspTrackObs {
     pub inband_config_updates: Counter,
     pub pipeline_latency: LatencyWindow,
     pub delivery_stall: StallTracker,
+    pub udp_queue_expired: Counter,
+    pub udp_send_timeout: Counter,
+    pub udp_short_drops: Counter,
+    pub udp_io_drops: Counter,
+    pub last_udp_drop: StateCell<RtspUdpDropSample>,
 }
 
 impl std::fmt::Debug for RtspTrackObs {
@@ -60,6 +65,44 @@ impl RtspTrackObs {
             inband_config_updates: Counter::new(),
             pipeline_latency: LatencyWindow::new(),
             delivery_stall: StallTracker::new(),
+            udp_queue_expired: Counter::new(),
+            udp_send_timeout: Counter::new(),
+            udp_short_drops: Counter::new(),
+            udp_io_drops: Counter::new(),
+            last_udp_drop: StateCell::new(),
+        }
+    }
+
+    pub fn on_udp_drop(
+        &self,
+        session_id: Option<&str>,
+        reason: &'static str,
+        sample: RtspUdpDropSample,
+        emit_event: bool,
+    ) {
+        match reason {
+            "queue_expired" => self.udp_queue_expired.inc(),
+            "send_timeout" => self.udp_send_timeout.inc(),
+            "short" => self.udp_short_drops.inc(),
+            _ => self.udp_io_drops.inc(),
+        }
+        self.last_udp_drop.set(sample.clone());
+        if emit_event && let Some(events) = self.events.get_cloned() {
+            observability::obs_event!(
+                events,
+                Warn,
+                "rtsp",
+                "rtsp.udp_dropped",
+                session_id = session_id.unwrap_or("-").to_owned(),
+                media_type = self.media_type.clone(),
+                reason = reason,
+                is_rtcp = sample.is_rtcp,
+                ssrc = sample.ssrc.unwrap_or(0) as u64,
+                seq = sample.sequence_number.unwrap_or(0) as u64,
+                rtp_ts = sample.rtp_timestamp.unwrap_or(0) as u64,
+                queue_age_ms = sample.queue_age_ms,
+                queue_depth = sample.queue_depth as u64,
+            );
         }
     }
 
@@ -124,10 +167,23 @@ impl RtspTrackObs {
                 inband_config_updates: self.inband_config_updates.get(),
             }
         } else {
+            let queue_expired = self.udp_queue_expired.get();
+            let send_timeout = self.udp_send_timeout.get();
+            let short = self.udp_short_drops.get();
+            let failed = self.udp_io_drops.get();
+            let udp_drops = (queue_expired > 0 || send_timeout > 0 || short > 0 || failed > 0)
+                .then(|| RtspUdpDropStats {
+                    queue_expired,
+                    send_timeout,
+                    short,
+                    failed,
+                    last_drop: self.last_udp_drop.get_cloned(),
+                });
             RtspTrackDirectionSnapshot::Play {
                 rtp: self.outbound_rtp.get_cloned(),
                 pipeline_latency: self.pipeline_latency.snapshot(),
                 delivery_stall: self.delivery_stall.snapshot_if_started(now),
+                udp_drops,
             }
         };
 

@@ -74,14 +74,48 @@ impl Presentation {
 }
 
 #[derive(Debug)]
+pub enum RtspUdpSendOutcome {
+    Sent(usize),
+    QueueExpired,
+    SendTimedOut,
+    Io(std::io::Error),
+}
+
+#[derive(Debug)]
 #[must_use = "confirm UDP delivery through finish_udp"]
 pub struct RtspUdpDatagram {
     pub deadline: Instant,
+    pub enqueued_at: Instant,
+    pub queued_depth: usize,
     generation: u64,
     completion: egress::Completion,
     pub track_index: usize,
     pub is_rtcp: bool,
     pub payload: Bytes,
+}
+
+#[cfg(test)]
+impl RtspUdpDatagram {
+    pub(crate) fn test_dummy(
+        track_index: usize,
+        is_rtcp: bool,
+        deadline: Instant,
+        payload: &'static [u8],
+    ) -> Self {
+        Self {
+            deadline,
+            enqueued_at: deadline,
+            queued_depth: 1,
+            generation: 0,
+            completion: egress::Completion::Retransmit(rtp_formats::packet::RtpTrivialPacket::new(
+                rtp_formats::header::RtpHeaderBuilder::new(96u8.try_into().unwrap()).build(),
+                Bytes::from_static(payload),
+            )),
+            track_index,
+            is_rtcp,
+            payload: Bytes::from_static(payload),
+        }
+    }
 }
 
 #[derive(Debug)]

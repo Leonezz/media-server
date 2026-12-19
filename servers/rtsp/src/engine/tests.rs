@@ -469,7 +469,7 @@ fn large_udp_sample_yields_between_batches_and_reset_discards_the_cursor() {
             }
             last = Some(seq);
             let n = packet.payload.len();
-            engine.finish_udp(now, packet, Ok(n));
+            engine.finish_udp(now, packet, crate::engine::RtspUdpSendOutcome::Sent(n));
             count += 1;
         }
         assert!((1..=32).contains(&count));
@@ -530,7 +530,11 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
     let failed = engine.pop_outbound_udp().unwrap();
-    engine.finish_udp(t0 + Duration::from_millis(32), failed, Ok(1));
+    engine.finish_udp(
+        t0 + Duration::from_millis(32),
+        failed,
+        crate::engine::RtspUdpSendOutcome::Sent(1),
+    );
     assert_eq!(
         engine.tracks[0].rtp_engine.inspect_outbound(t0).packets_tx,
         0
@@ -546,7 +550,11 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
         0
     );
     let sent = dgram.payload.len();
-    engine.finish_udp(t0 + Duration::from_millis(33), dgram, Ok(sent));
+    engine.finish_udp(
+        t0 + Duration::from_millis(33),
+        dgram,
+        crate::engine::RtspUdpSendOutcome::Sent(sent),
+    );
     assert_eq!(
         engine.tracks[0]
             .rtp_engine
@@ -577,7 +585,11 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
         Some(t0 + SESSION_TIMEOUT),
         "sending media and reports must not postpone peer inactivity"
     );
-    engine.finish_udp(now, rtcp_dgram, Err(std::io::ErrorKind::TimedOut.into()));
+    engine.finish_udp(
+        now,
+        rtcp_dgram,
+        crate::engine::RtspUdpSendOutcome::QueueExpired,
+    );
     assert_eq!(
         engine.tracks[0]
             .rtp_engine
@@ -590,7 +602,11 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
     engine.handle_timeout(retry, 1.0).unwrap();
     let report = engine.pop_outbound_udp().unwrap();
     let bytes = report.payload.len();
-    engine.finish_udp(retry, report, Ok(bytes));
+    engine.finish_udp(
+        retry,
+        report,
+        crate::engine::RtspUdpSendOutcome::Sent(bytes),
+    );
     let output = logs.contents();
     assert_eq!(output.matches("rtsp.udp_send").count(), 2, "{output}");
     assert!(output.contains("rtsp.udp_short"), "{output}");
@@ -603,5 +619,125 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
             .inspect_outbound(retry)
             .sr_tx_count,
         1
+    );
+}
+
+#[test]
+fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_delivery() {
+    use crate::obs::RtspTrackDirectionSnapshot;
+
+    let t0 = Instant::now();
+    let mut engine = udp_player(t0);
+    engine.session_id = Some("sess-153".into());
+    let kf = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(40),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(&[
+                0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00,
+            ]),
+        },
+    };
+    engine.push_egress_frame(t0, kf.clone()).unwrap();
+    let dropped = engine.pop_outbound_udp().unwrap();
+    let expected_seq = u16::from_be_bytes([dropped.payload[2], dropped.payload[3]]);
+    let expected_ts = u32::from_be_bytes(dropped.payload[4..8].try_into().unwrap());
+    let expected_ssrc = u32::from_be_bytes(dropped.payload[8..12].try_into().unwrap());
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let expire_at = t0 + Duration::from_millis(260);
+    engine.finish_udp(
+        expire_at,
+        dropped,
+        crate::engine::RtspUdpSendOutcome::QueueExpired,
+    );
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_outbound(expire_at)
+            .packets_tx,
+        0
+    );
+
+    let RtspTrackDirectionSnapshot::Play { udp_drops, .. } =
+        engine.tracks[0].track_obs.inspect(expire_at).media
+    else {
+        unreachable!();
+    };
+    let stats = udp_drops.expect("drop stats recorded");
+    assert_eq!(stats.queue_expired, 1);
+    assert_eq!(stats.send_timeout, 0);
+    assert_eq!(stats.short, 0);
+    assert_eq!(stats.failed, 0);
+    let last = stats.last_drop.expect("last_drop populated");
+    assert_eq!(last.reason, "queue_expired");
+    assert!(!last.is_rtcp);
+    assert_eq!(last.ssrc, Some(expected_ssrc));
+    assert_eq!(last.sequence_number, Some(expected_seq));
+    assert_eq!(last.rtp_timestamp, Some(expected_ts));
+    assert_eq!(last.queue_age_ms, 260);
+    assert_eq!(last.queue_depth, 1);
+
+    let text = logs.contents();
+    assert!(text.contains("sess-153"), "{text}");
+    assert!(text.contains("rtsp.udp_queue_expired"), "{text}");
+    assert!(text.contains(&format!("seq={expected_seq}")), "{text}");
+    assert!(text.contains(&format!("ssrc={expected_ssrc}")), "{text}");
+    assert!(text.contains("queue_age_ms=260"), "{text}");
+
+    // Subsequent RTP delivery, SendTimedOut accounting, and RTSP control continue cleanly.
+    let next_time = t0 + Duration::from_millis(300);
+    engine.push_egress_frame(next_time, kf.clone()).unwrap();
+    let timed_out_dgram = engine.pop_outbound_udp().unwrap();
+    engine.finish_udp(
+        next_time + Duration::from_millis(251),
+        timed_out_dgram,
+        crate::engine::RtspUdpSendOutcome::SendTimedOut,
+    );
+    let RtspTrackDirectionSnapshot::Play { udp_drops, .. } = engine.tracks[0]
+        .track_obs
+        .inspect(next_time + Duration::from_millis(251))
+        .media
+    else {
+        unreachable!();
+    };
+    let stats = udp_drops.unwrap();
+    assert_eq!(stats.queue_expired, 1);
+    assert_eq!(stats.send_timeout, 1);
+    assert_eq!(stats.last_drop.unwrap().reason, "send_timeout");
+
+    engine.push_egress_frame(next_time, kf).unwrap();
+    let ok_dgram = engine.pop_outbound_udp().unwrap();
+    let ok_len = ok_dgram.payload.len();
+    engine.finish_udp(
+        next_time,
+        ok_dgram,
+        crate::engine::RtspUdpSendOutcome::Sent(ok_len),
+    );
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_outbound(next_time)
+            .packets_tx,
+        1
+    );
+    engine.feed_inbound(
+        b"GET_PARAMETER rtsp://127.0.0.1/live/test RTSP/1.0\r\nCSeq: 2\r\nSession: sess-153\r\n\r\n",
+    );
+    assert!(engine.step(next_time).unwrap().is_none());
+    let resp = std::str::from_utf8(engine.out_buf()).unwrap();
+    assert!(
+        resp.contains("200 OK") && resp.contains("CSeq: 2"),
+        "{resp}"
     );
 }

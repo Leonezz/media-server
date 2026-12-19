@@ -11,7 +11,7 @@ use tokio::{io::ReadBuf, net::UdpSocket};
 use utils::random::random_u16;
 
 use crate::{
-    engine::RtspUdpDatagram,
+    engine::{RtspUdpDatagram, RtspUdpSendOutcome},
     errors::{RtspServerError, RtspServerResult},
 };
 
@@ -81,15 +81,13 @@ impl UdpTracks {
         self.pairs.clear();
     }
 
-    pub(super) async fn send(&self, packet: Option<&RtspUdpDatagram>) -> io::Result<usize> {
+    pub(super) async fn send(&self, packet: Option<&RtspUdpDatagram>) -> RtspUdpSendOutcome {
         let Some(packet) = packet else {
             return std::future::pending().await;
         };
-        let (_, pair) = self
-            .pairs
-            .iter()
-            .find(|(i, _)| *i == packet.track_index)
-            .ok_or_else(|| io::Error::other("UDP track released"))?;
+        let Some((_, pair)) = self.pairs.iter().find(|(i, _)| *i == packet.track_index) else {
+            return RtspUdpSendOutcome::Io(io::Error::other("UDP track released"));
+        };
         let socket = if packet.is_rtcp {
             &pair.rtcp_sock
         } else {
@@ -97,11 +95,34 @@ impl UdpTracks {
         };
         let deadline = tokio::time::Instant::from_std(packet.deadline);
         if deadline <= tokio::time::Instant::now() {
-            return Err(io::ErrorKind::TimedOut.into());
+            return RtspUdpSendOutcome::QueueExpired;
         }
-        tokio::time::timeout_at(deadline, socket.send(&packet.payload))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?
+        match tokio::time::timeout_at(deadline, socket.send(&packet.payload)).await {
+            Ok(Ok(n)) => RtspUdpSendOutcome::Sent(n),
+            Ok(Err(err)) => RtspUdpSendOutcome::Io(err),
+            Err(_) => RtspUdpSendOutcome::SendTimedOut,
+        }
+    }
+
+    pub(super) fn try_send(&self, packet: &RtspUdpDatagram) -> Option<RtspUdpSendOutcome> {
+        let Some((_, pair)) = self.pairs.iter().find(|(i, _)| *i == packet.track_index) else {
+            return Some(RtspUdpSendOutcome::Io(io::Error::other(
+                "UDP track released",
+            )));
+        };
+        let socket = if packet.is_rtcp {
+            &pair.rtcp_sock
+        } else {
+            &pair.rtp_sock
+        };
+        if tokio::time::Instant::from_std(packet.deadline) <= tokio::time::Instant::now() {
+            return Some(RtspUdpSendOutcome::QueueExpired);
+        }
+        match socket.try_send(&packet.payload) {
+            Ok(n) => Some(RtspUdpSendOutcome::Sent(n)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
+            Err(err) => Some(RtspUdpSendOutcome::Io(err)),
+        }
     }
 
     pub(super) async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, bool, usize)> {
@@ -127,5 +148,56 @@ impl UdpTracks {
             Poll::Pending
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn udp_tracks_distinguish_queue_expiry_from_sent_and_burst_try_send() {
+        let peer_rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_rtcp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pair = UdpPair::bind(
+            "127.0.0.1".parse().unwrap(),
+            (
+                peer_rtp.local_addr().unwrap().port(),
+                peer_rtcp.local_addr().unwrap().port(),
+            ),
+        )
+        .await
+        .unwrap();
+        let mut tracks = UdpTracks::default();
+        tracks.add(0, pair);
+
+        let now = Instant::now();
+        let expired = RtspUdpDatagram::test_dummy(0, false, now - Duration::from_millis(1), b"old");
+        assert!(matches!(
+            tracks.send(Some(&expired)).await,
+            RtspUdpSendOutcome::QueueExpired
+        ));
+        assert!(matches!(
+            tracks.try_send(&expired),
+            Some(RtspUdpSendOutcome::QueueExpired)
+        ));
+
+        let fresh_a = RtspUdpDatagram::test_dummy(0, false, now + Duration::from_secs(1), b"pkt-a");
+        let fresh_b = RtspUdpDatagram::test_dummy(0, false, now + Duration::from_secs(1), b"pkt-b");
+        assert!(matches!(
+            tracks.send(Some(&fresh_a)).await,
+            RtspUdpSendOutcome::Sent(5)
+        ));
+        assert!(matches!(
+            tracks.try_send(&fresh_b),
+            Some(RtspUdpSendOutcome::Sent(5))
+        ));
+
+        let mut buf = [0u8; 32];
+        let (len_a, _) = peer_rtp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len_a], b"pkt-a");
+        let (len_b, _) = peer_rtp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len_b], b"pkt-b");
     }
 }
