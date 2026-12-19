@@ -6,7 +6,7 @@ use sdp_formats::attributes::extension::SdpAttributeExtension;
 use tokio_util::bytes::Bytes;
 use wire_codec::WireSchema;
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Clone, WireSchema)]
 #[wire(name = "rtp_mpeg4_fmtp")]
 pub struct RtpMpeg4Fmtp {
     #[wire(skip)]
@@ -28,6 +28,16 @@ pub struct RtpMpeg4Fmtp {
     pub random_access_indication: Option<bool>, // default to false
     pub stream_state_indication: Option<u64>, // SHALL NOT be present for MPEG-4 audio and MPEG-4 video streams
     pub auxiliary_data_size_length: Option<u64>,
+}
+
+impl std::fmt::Debug for RtpMpeg4Fmtp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtpMpeg4Fmtp")
+            .field("fmt", &self.fmt)
+            .field("mode", &self.mode)
+            .field("config_bytes", &self.config.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for RtpMpeg4Fmtp {

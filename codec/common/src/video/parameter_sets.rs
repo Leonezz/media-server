@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use codec_h264::{errors::H264CodecError, slice::AvcParameterSets};
 use codec_hevc::{
+    errors::{HevcCodecError, HevcCodecResult},
+    hvcc::HevcDecoderConfigurationRecord,
     nalu::{HevcNalUnit, HevcNaluType},
     params::{HevcPps, HevcSps, HevcVps},
     slice::HevcParameterSets,
@@ -15,7 +17,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{H264VideoConfig, HevcVideoConfig, VideoConfig, VideoFrameUnit};
 use crate::errors::{
-    CodecCommonError::{EncodeH264ParameterSet, InvalidParameterSets},
+    CodecCommonError::{EncodeH264ParameterSet, HevcCodec, InvalidParameterSets},
     CodecCommonResult,
 };
 
@@ -183,75 +185,146 @@ impl HevcVideoConfig {
         let Some(record) = &self.hvcc else {
             return Ok(());
         };
-        let mut vps = HashMap::new();
-        let mut sps = HashMap::new();
-        let mut pps = HashMap::new();
-        let mut seen = HashMap::new();
-        for array in &record.arrays {
-            for raw in &array.nalus {
+        read_hevc_parameters(
+            record
+                .arrays
+                .iter()
+                .map(|a| (a.nal_unit_type, a.nalus.as_slice())),
+            Some(self),
+        )?;
+        Ok(())
+    }
+
+    /// Build an out-of-band decoder configuration. A missing SPS permits
+    /// in-band discovery, but every supplied NAL must still be valid.
+    pub fn from_parameter_sets(
+        vps: &[Bytes],
+        sps: &[Bytes],
+        pps: &[Bytes],
+    ) -> CodecCommonResult<Option<Self>> {
+        let mut parsed = read_hevc_parameters(
+            [
+                (HevcNaluType::VpsNut, vps),
+                (HevcNaluType::SpsNut, sps),
+                (HevcNaluType::PpsNut, pps),
+            ],
+            None,
+        )?;
+        let Some(selected) = &parsed.sps else {
+            return Ok(None);
+        };
+        parsed.hvcc = Some(HevcDecoderConfigurationRecord::from_parameter_sets(
+            vps.to_vec(),
+            sps.to_vec(),
+            pps.to_vec(),
+            selected,
+        ));
+        Ok(Some(parsed))
+    }
+}
+
+/// Check all entries, including parameter sets other than the selected chain.
+/// Preserve wire order when picking the first PPS and follow its references.
+fn read_hevc_parameters<'a>(
+    arrays: impl IntoIterator<Item = (HevcNaluType, &'a [Bytes])>,
+    expected: Option<&HevcVideoConfig>,
+) -> CodecCommonResult<HevcVideoConfig> {
+    let mut vps = HashMap::new();
+    let mut sps = HashMap::new();
+    let mut pps = HashMap::new();
+    let mut first = HevcVideoConfig::default();
+    let mut seen = HashMap::new();
+    for (array, (kind, nalus)) in arrays.into_iter().enumerate() {
+        for (index, raw) in nalus.iter().enumerate() {
+            let mut decode = || -> HevcCodecResult<Option<u8>> {
                 let unit = HevcNalUnit::decode_exact(raw.clone())?;
-                let kind = unit.header.nal_unit_type;
-                if kind != array.nal_unit_type {
-                    return Err(InvalidParameterSets(
-                        "HEVC array type does not match its NAL",
-                    ));
+                if unit.header.nal_unit_type != kind {
+                    return Err(HevcCodecError::UnexpectedNaluType {
+                        expected: kind,
+                        actual: unit.header.nal_unit_type,
+                    });
                 }
-                let id = match kind {
+                Ok(Some(match kind {
                     HevcNaluType::VpsNut => {
                         let v = HevcVps::from_nalu(&unit)?;
-                        let id = v.vps_id;
-                        vps.insert(id, v);
-                        id.get()
+                        first.vps.get_or_insert(v);
+                        vps.insert(v.vps_id, v);
+                        v.vps_id.get()
                     }
                     HevcNaluType::SpsNut => {
                         let s = HevcSps::from_nalu(&unit)?;
-                        let id = s.sps_id;
-                        sps.insert(id, s);
-                        id.get()
+                        first.sps.get_or_insert(s);
+                        sps.insert(s.sps_id, s);
+                        s.sps_id.get()
                     }
                     HevcNaluType::PpsNut => {
                         let p = HevcPps::from_nalu(&unit)?;
-                        let id = p.pps_id;
-                        pps.insert(id, p);
-                        id.get()
+                        first.pps.get_or_insert(p);
+                        pps.insert(p.pps_id, p);
+                        p.pps_id.get()
                     }
-                    _ => continue,
+                    _ => return Ok(None),
+                }))
+            };
+            let Some(id) = decode().ctx(HevcCodec, |error| {
+                let kind = match kind {
+                    HevcNaluType::VpsNut => "vps",
+                    HevcNaluType::SpsNut => "sps",
+                    HevcNaluType::PpsNut => "pps",
+                    _ => "other",
                 };
-                // Parsed HEVC structs intentionally model only part of the RBSP.
-                // Keep raw bytes authoritative for duplicate-ID comparisons.
-                if let Some(old) = seen.insert((kind, id), raw)
-                    && old != raw
-                {
-                    return Err(InvalidParameterSets(
-                        "conflicting HEVC parameter sets with the same ID",
-                    ));
-                }
+                frame!(
+                    "codec.hevc_parameter",
+                    kind,
+                    array,
+                    index,
+                    bytes = raw.len()
+                )
+                .with_reason(error.diagnostic())
+            })?
+            else {
+                continue;
+            };
+            // The parsed struct may cover only part of the RBSP.
+            if let Some(old) = seen.insert((kind, id), raw)
+                && old != raw
+            {
+                return Err(InvalidParameterSets(
+                    "conflicting HEVC parameter sets with the same ID",
+                ));
             }
         }
-        if self
+    }
+    if let Some(parsed) = expected
+        && (parsed
             .vps
             .as_ref()
             .is_some_and(|v| vps.get(&v.vps_id) != Some(v))
-            || self
+            || parsed
                 .sps
                 .as_ref()
                 .is_some_and(|s| sps.get(&s.sps_id) != Some(s))
-            || self
+            || parsed
                 .pps
                 .as_ref()
-                .is_some_and(|p| pps.get(&p.pps_id) != Some(p))
-        {
-            return Err(InvalidParameterSets(
-                "parsed HEVC parameters disagree with hvcC",
-            ));
-        }
-        if (!vps.is_empty() && sps.values().any(|s| !vps.contains_key(&s.vps_id)))
-            || (!sps.is_empty() && pps.values().any(|p| !sps.contains_key(&p.sps_id)))
-        {
-            return Err(InvalidParameterSets("unknown HEVC parameter set reference"));
-        }
-        Ok(())
+                .is_some_and(|p| pps.get(&p.pps_id) != Some(p)))
+    {
+        return Err(InvalidParameterSets(
+            "parsed HEVC parameters disagree with hvcC",
+        ));
     }
+    if (!vps.is_empty() && sps.values().any(|s| !vps.contains_key(&s.vps_id)))
+        || (!sps.is_empty() && pps.values().any(|p| !sps.contains_key(&p.sps_id)))
+    {
+        return Err(InvalidParameterSets("unknown HEVC parameter set reference"));
+    }
+    if let Some(p) = first.pps {
+        first.sps = sps.get(&p.sps_id).copied();
+    }
+    if let Some(s) = first.sps {
+        first.vps = vps.get(&s.vps_id).copied();
+    }
+    Ok(first)
 }
 
 /// Per-description decoder state for streams that permit parameter NALs in

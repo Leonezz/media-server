@@ -14,6 +14,20 @@ mod tests {
             params: "sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,PRIVATE_PARAM"
                 .into(),
         };
+        use wire_codec::{NodeStatus, TextInspect};
+        let inspected = RtpH264Fmtp::inspect_text(&field.params);
+        let first = inspected
+            .tree
+            .find_by_path("sprop_parameter_sets.parameter_set[0]")
+            .unwrap();
+        assert_eq!(inspected.tree.attachments_for(first.id).count(), 1);
+        let bad = inspected
+            .tree
+            .find_by_path("sprop_parameter_sets.parameter_set[1]")
+            .unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(&field.params[bad.span.byte_range()], "PRIVATE_PARAM");
+        assert_eq!(inspected.tree.diagnostics[0].node_id, bad.id);
         let err = RtpH264Fmtp::try_from(&field).unwrap_err();
         assert!(find_source::<base64::DecodeError>(&err).is_some());
         let report = DiagnosticReport::capture(&err);
@@ -28,6 +42,67 @@ mod tests {
             assert!(output.contains(part), "{output}");
         }
         assert!(!output.contains("PRIVATE_"));
+        assert!(output.contains(&format!("byte_offset={}", bad.span.byte_range().start)));
+    }
+
+    #[test]
+    fn sdp_extension_preserves_field_kind_and_the_second_token_offset() {
+        use super::super::errors::{FmtpRangeError, H264SDPError};
+        use sdp_formats::attributes::fmtp::FormatParameters;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let field = FormatParameters {
+            fmt: 99,
+            params: "其他=PRIVATE_FIELD;max-fs=PRIVATE_FIELD".into(),
+        };
+        let error = RtpH264Fmtp::try_from(&field).unwrap_err();
+        assert!(matches!(
+            find_source::<H264SDPError>(&error),
+            Some(H264SDPError::InvalidMaxFs(_))
+        ));
+        assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        let text = report.to_string();
+        assert_eq!(report.code(), "wire.invalid_integer");
+        for part in ["pt=99", "field=max_fs", "h264.fmtp", "InvalidMaxFs"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(text.contains(&format!(
+            "byte_offset={}",
+            field.params.rfind("PRIVATE").unwrap()
+        )));
+        assert!(!format!("{field:?} {text} {error:?}").contains("PRIVATE"));
+
+        for key in [
+            "in-band-parameter-sets",
+            "level-asymmetry-allowed",
+            "redundant-pic-cap",
+            "use-level-src-parameter-sets",
+        ] {
+            for n in 0..=1 {
+                let params = format!("{key}={n}");
+                assert_eq!(params.parse::<RtpH264Fmtp>().unwrap().to_string(), params);
+            }
+            let err = format!("{key}=2").parse::<RtpH264Fmtp>().unwrap_err();
+            assert!(matches!(
+                find_source::<FmtpRangeError>(&err),
+                Some(FmtpRangeError { value: 2, max: 1 })
+            ));
+            assert_eq!(DiagnosticReport::capture(&err).code(), "h264.fmtp_range");
+        }
+        let err = "profile-level-id=42zz01"
+            .parse::<RtpH264Fmtp>()
+            .unwrap_err();
+        let token = find_source::<wire_codec::TextFieldError>(&err).unwrap();
+        assert_eq!(
+            (token.byte_offset, token.bytes),
+            (Some("profile-level-id=42".len()), 2)
+        );
+        let parsed = "extension=PRIVATE_VALUE;max-fs=88"
+            .parse::<RtpH264Fmtp>()
+            .unwrap();
+        assert!(parsed.to_string().contains("PRIVATE_VALUE"));
+        assert!(!format!("{parsed:?}").contains("PRIVATE_VALUE"));
     }
 
     #[test]
@@ -65,6 +140,49 @@ mod tests {
         assert_eq!(parsed.deint_buf_cap, Some(128000));
         assert_eq!(parsed.sprop_init_buf_time, Some(102478));
         assert_eq!(parsed.max_mbps, None);
+    }
+
+    #[test]
+    fn a_failed_parameter_set_does_not_produce_partial_sdp() {
+        use super::super::{builder::RtpH264FmtpBuilder, errors::H264SDPError};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let field: RtpH264Fmtp =
+            "sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw=="
+                .parse()
+                .unwrap();
+        let mut field = field;
+        field
+            .sprop_parameter_sets
+            .as_mut()
+            .unwrap()
+            .pps
+            .as_mut()
+            .unwrap()
+            .weighted_bipred_idc = 4;
+        let Err(seed_error) =
+            crate::codec::h264::packet::sequencer::RtpH264Sequencer::try_from(&field)
+        else {
+            panic!("invalid initial PPS accepted");
+        };
+        assert!(matches!(seed_error, H264SDPError::EncodeParameterSet(_)));
+        assert!(
+            DiagnosticReport::capture(&seed_error)
+                .to_string()
+                .contains("h264.seed_sequencer")
+        );
+        let sets = field.sprop_parameter_sets.unwrap();
+        let pps = sets.pps.unwrap();
+        let builder = RtpH264FmtpBuilder::new().sps(sets.sps.unwrap()).unwrap();
+        let Err(error) = builder.pps(pps) else {
+            panic!("invalid PPS accepted");
+        };
+        assert!(matches!(error, H264SDPError::EncodeParameterSet(_)));
+        assert!(find_source::<codec_h264::errors::H264CodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error).to_string();
+        for part in ["h264.encode_sprop", "kind=pps", "index=1"] {
+            assert!(report.contains(part), "{report}");
+        }
     }
 
     #[test]

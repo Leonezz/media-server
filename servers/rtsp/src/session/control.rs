@@ -106,7 +106,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             E::Authorization(AuthError::Forbidden { .. }) => RtspStatus::Forbidden,
             E::Authorization(AuthError::Unavailable)
             | E::StreamCenterError(StreamCenterError::Busy) => RtspStatus::ServiceUnavailable,
-            E::Parameters(_)
+            E::SetupRejected(status) => *status,
+            E::SelectTrack(_) => RtspStatus::UnsupportedMediaType,
+            E::ConflictingPayloads(_)
+            | E::Parameters(_)
             | E::InvalidAnnouncement(_)
             | E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => RtspStatus::BadRequest,
             E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => RtspStatus::NotFound,
@@ -339,10 +342,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     }
 
     async fn handle_setup(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
-        let plan = match self.engine.prepare_setup(request) {
-            Ok(p) => p,
-            Err(resp) => return Ok(resp),
-        };
+        let plan = self.engine.prepare_setup(request)?;
         let pair = match plan.client_ports() {
             Some(ports) => Some(UdpPair::bind(self.peer_addr.ip(), ports).await?),
             None => None,

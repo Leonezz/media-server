@@ -9,7 +9,7 @@ use codec_av1::{
 };
 use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::errors::RtpError;
+use crate::{codec::fmtp, errors::RtpError};
 
 /// Normative RTP Payload Format for AV1 §7.2.2 SDP `a=fmtp` parameters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -67,56 +67,31 @@ impl TextInspect for RtpAv1Fmtp {
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let mut out = Self::new();
-        for raw_pair in cursor.remaining_str().split(';') {
-            let pair = raw_pair.trim();
-            if pair.is_empty() {
-                continue;
+        let mut out = Self::default();
+        fmtp::decode(cursor, RtpError::Av1FmtpError, |cursor, p| {
+            if p.is("profile") {
+                out.profile = Some(p.number(cursor, f.profile, Av1Profile::try_from_u8)?);
+            } else if p.is("level-idx") {
+                out.level_idx = Some(p.number(cursor, f.level_idx, |raw| {
+                    let level = Av1Level::try_new(raw)?;
+                    if let Some(tier) = out.tier {
+                        level.validate_tier(tier)?;
+                    }
+                    Ok::<_, codec_av1::errors::Av1CodecError>(level)
+                })?);
+            } else if p.is("tier") {
+                out.tier = Some(p.flag(cursor, f.tier, |high| {
+                    let tier = Av1Tier::from_bool(high);
+                    if let Some(level) = out.level_idx {
+                        level.validate_tier(tier)?;
+                    }
+                    Ok::<_, codec_av1::errors::Av1CodecError>(tier)
+                })?);
+            } else {
+                p.unknown(cursor);
             }
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            match key.as_str() {
-                "profile" => {
-                    let prof = cursor.try_map_uint_str(f.profile, val, |s| {
-                        let p = s.parse::<u8>().map_err(|_| {
-                            RtpError::Av1FmtpError(format!("invalid profile: {val}"))
-                        })?;
-                        let prof = Av1Profile::try_from_u8(p)
-                            .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
-                        Ok::<_, RtpError>((u64::from(p), prof))
-                    })?;
-                    out.profile = Some(prof);
-                }
-                "level-idx" => {
-                    let lvl = cursor.try_map_uint_str(f.level_idx, val, |s| {
-                        let l = s.parse::<u8>().map_err(|_| {
-                            RtpError::Av1FmtpError(format!("invalid level-idx: {val}"))
-                        })?;
-                        let lvl = Av1Level::try_new(l)
-                            .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
-                        Ok::<_, RtpError>((u64::from(l), lvl))
-                    })?;
-                    out.level_idx = Some(lvl);
-                }
-                "tier" => {
-                    out.tier = Some(cursor.try_map_str(f.tier, val, |s| match s {
-                        "0" => Ok(Av1Tier::Main),
-                        "1" => Ok(Av1Tier::High),
-                        _ => Err(RtpError::Av1FmtpError(format!(
-                            "invalid tier: {s} (expected 0 or 1)"
-                        ))),
-                    })?);
-                }
-                _ => {}
-            }
-        }
-        if let (Some(lvl), Some(t)) = (out.level_idx, out.tier) {
-            lvl.validate_tier(t)
-                .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 }

@@ -561,6 +561,76 @@ async fn bad_announce_is_sampled_and_cannot_commit_a_presentation() {
 }
 
 #[tokio::test]
+async fn setup_reports_one_sampled_cause_without_committing_or_echoing_parameters() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let center = spawn_stream_center();
+    for (extra, expected, reason) in [
+        (
+            ";max-fs=PRIVATE_VALUE",
+            RtspStatus::UnsupportedMediaType,
+            "wire.invalid_integer",
+        ),
+        (
+            "\r\na=rtpmap:96 PRIVATE_CODEC/90000",
+            RtspStatus::BadRequest,
+            "sdp.payload_conflict",
+        ),
+    ] {
+        let mut client = spawn_rtsp_session(center.clone());
+        let sdp = TEST_SDP.replace("aM48gA==", &format!("aM48gA=={extra}"));
+        let announce = control(RtspMethod::Announce, "source")
+            .body(rtsp_formats::header::ContentType::Sdp, sdp)
+            .build()
+            .unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut client, announce).await.status(),
+            RtspStatus::OK
+        );
+        let start = logs.contents().len();
+        for _ in 0..7 {
+            let setup = control(RtspMethod::Setup, "source/streamid=0")
+                .header(RtspHeader::Transport, RECORD_TRANSPORT)
+                .unwrap()
+                .build()
+                .unwrap();
+            let response = send_and_recv_response(&mut client, setup).await;
+            assert_eq!(response.status(), expected);
+            assert!(response.body().is_none());
+            assert!(response.headers().get_unique(RtspHeader::Session).is_none());
+        }
+        assert!(matches!(
+            center.describe(&test_id()).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+        let output = logs.contents();
+        let events = &output[start..];
+        assert_eq!(events.matches("rtsp.control").count(), 3, "{events}");
+        for fact in ["rtsp.setup_track", "media_index=0", "count=4", reason] {
+            assert!(events.contains(fact), "{events}");
+        }
+        if expected == RtspStatus::UnsupportedMediaType {
+            for fact in [
+                "field=max_fs",
+                "rtp.validate_payload",
+                "pt=96",
+                "status=415",
+            ] {
+                assert!(events.contains(fact), "{events}");
+            }
+        }
+        assert!(!output.contains("PRIVATE_"));
+        assert!(!output.contains("Z0IAKeNQ"));
+    }
+}
+
+#[tokio::test]
 async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     let center = spawn_stream_center();
     let mut client = spawn_rtsp_session(center.clone());

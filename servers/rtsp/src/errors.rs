@@ -1,4 +1,5 @@
 use rtp_formats::errors::RtpError;
+use rtsp_formats::consts::status::RtspStatus;
 use thiserror::Error;
 use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, Reason, reason, with_context};
 
@@ -22,6 +23,17 @@ pub enum RtspServerError {
     #[context]
     #[error("invalid RTSP ANNOUNCE description")]
     InvalidAnnouncement,
+    #[error("RTSP SETUP rejected ({0:?})")]
+    SetupRejected(RtspStatus),
+    #[context]
+    #[error("ambiguous RTSP track attributes")]
+    ConflictingPayloads,
+    #[context]
+    #[error("unusable RTSP track parameters")]
+    SelectTrack,
+    #[context]
+    #[error("cannot construct the RTSP session description")]
+    BuildDescription,
     #[error("sdp error: {0}")]
     SdpError(#[from] sdp_formats::errors::SDPError),
     #[error("rtp session error: {0}")]
@@ -68,6 +80,12 @@ impl RtspServerError {
             },
             Self::RtspMessageError(e) => e.diagnostic_or("rtsp.invalid_message"),
             Self::InvalidAnnouncement(_) => reason!("rtsp.invalid_announcement"),
+            Self::SetupRejected(status) => {
+                reason!("rtsp.setup_rejected", status = u16::from(*status))
+            }
+            Self::ConflictingPayloads(e) => e.diagnostic_or("rtsp.payload_conflict"),
+            Self::SelectTrack(e) => e.diagnostic_or("rtsp.select_track"),
+            Self::BuildDescription(e) => e.diagnostic_or("rtsp.build_description"),
             Self::Parameters(_) => reason!("rtsp.invalid_parameters"),
             Self::Authorization(_) => reason!("rtsp.authorization"),
             Self::StreamCenterError(error) => error.reason(),

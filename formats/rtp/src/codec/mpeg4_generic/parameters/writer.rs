@@ -6,10 +6,12 @@ impl From<&RtpMpeg4Fmtp> for String {
         let mut params = Vec::new();
 
         params.push(format!("profile-level-id={}", value.profile_level_id));
-        params.push(format!(
-            "config={}",
-            utils::bytes::bytes_to_hex(&value.config)
-        ));
+        if !value.config.is_empty() {
+            params.push(format!(
+                "config={}",
+                utils::bytes::bytes_to_hex(&value.config)
+            ));
+        }
         params.push(format!("mode={}", <&str>::from(&value.mode)));
 
         if let Some(object_type) = value.object_type {
@@ -48,7 +50,7 @@ impl From<&RtpMpeg4Fmtp> for String {
         if let Some(random_access_indication) = value.random_access_indication {
             params.push(format!(
                 "randomAccessIndication={}",
-                random_access_indication
+                u8::from(random_access_indication)
             ));
         }
         if let Some(stream_state_indication) = value.stream_state_indication {

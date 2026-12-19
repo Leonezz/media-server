@@ -7,17 +7,29 @@ use codec_h264::{
 };
 use sdp_formats::{attributes::extension::SdpAttributeExtension, errors::SDPError};
 use wire_codec::WireSchema;
-use yams_diagnostics::{ResultExt, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-#[derive(Debug, Clone)]
+#[derive(Default, Clone)]
 pub struct SpropParameterSets {
     pub raw: Vec<String>,
     pub sps: Option<Sps>,
     pub pps: Option<Pps>,
 }
 
-#[derive(Debug, Clone, Default, WireSchema)]
+impl std::fmt::Debug for SpropParameterSets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpropParameterSets")
+            .field("count", &self.raw.len())
+            .field("has_sps", &self.sps.is_some())
+            .field("has_pps", &self.pps.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, WireSchema)]
 #[wire(name = "rtp_h264_fmtp")]
+#[wire_transient(parameter_set)]
+#[wire_transient(set_separator)]
 pub struct RtpH264Fmtp {
     #[wire(skip)]
     pub fmt: u8, // compatibility only
@@ -42,9 +54,22 @@ pub struct RtpH264Fmtp {
     pub in_band_parameter_sets: Option<bool>,
     pub use_level_src_parameter_sets: Option<bool>, // default to 0
     pub level_asymmetry_allowed: Option<bool>,      // default to 0
-    pub sprop_parameter_sets: Option<SpropParameterSets>,
+    pub sprop_parameter_sets: Option<Box<SpropParameterSets>>,
     pub sprop_level_parameter_sets: Vec<([u8; 3], Vec<String>)>,
     pub unknown: Vec<String>,
+}
+
+impl std::fmt::Debug for RtpH264Fmtp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtpH264Fmtp")
+            .field("fmt", &self.fmt)
+            .field("profile_level_id", &self.profile_level_id)
+            .field("packetization_mode", &self.packetization_mode)
+            .field("sprop_parameter_sets", &self.sprop_parameter_sets)
+            .field("level_set_count", &self.sprop_level_parameter_sets.len())
+            .field("extension_count", &self.unknown.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
@@ -63,8 +88,8 @@ impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
             params.and_then(|p| p.sps.as_ref()),
             params.and_then(|p| p.pps.as_ref()),
         )
-        .ctx(H264SDPError::BuildDecoderConfig, |_| {
-            frame!("h264.build_avcc", payload_type = value.fmt)
+        .ctx(H264SDPError::BuildDecoderConfig, |e| {
+            frame!("h264.build_avcc", payload_type = value.fmt).with_reason(e.diagnostic())
         })
     }
 }
@@ -145,8 +170,15 @@ impl TryFrom<&sdp_formats::attributes::fmtp::FormatParameters> for RtpH264Fmtp {
     ) -> Result<Self, Self::Error> {
         let mut result: Self = value
             .params
-            .parse()
-            .map_err(|err| sdp_formats::errors::SDPError::extension("h264.fmtp", err))?;
+            .parse::<Self>()
+            .ctx(SDPError::ParseExtension, |e| {
+                frame!(
+                    "sdp.parse_extension",
+                    attribute = "h264.fmtp",
+                    pt = value.fmt
+                )
+                .with_reason(e.diagnostic())
+            })?;
         result.fmt = value.fmt;
         Ok(result)
     }
