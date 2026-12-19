@@ -261,28 +261,39 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     fn observe(&mut self, item: T, at: Instant) -> Result<Entry<T>, DeliveryError> {
         let frame = item.as_ref();
         let bytes = frame.retained_bytes();
-        if bytes > self.limits.max_bytes() {
-            return Err(DeliveryError::FrameTooLarge);
-        }
-        let header = match frame {
+        let header: Option<usize> = match frame {
             MediaFrame::Metadata { .. } => Some(0),
             MediaFrame::AudioConfig { .. } => Some(1),
-            MediaFrame::VideoConfig {
-                config, layer_id, ..
-            } => {
-                let changed = self.headers[2].as_ref().is_none_or(|old| {
-                    !matches!(old.item.as_ref().as_ref(),MediaFrame::VideoConfig{config: prior,layer_id:rid,..} if rid==layer_id && prior.same_decoder_config(config))
-                });
-                if changed {
-                    self.pending_video_config = self.headers[2].is_some() || self.decodable;
-                    self.generation += 1;
-                    self.decodable = false;
-                    self.wait_for_keyframe(at);
-                }
-                Some(2)
-            }
+            MediaFrame::VideoConfig { .. } => Some(2),
             _ => None,
         };
+        // A decoder batch needs every retained header and this item. Check
+        // it before changing the generation, ending a wait or releasing a
+        // pending header. A replaced header counts only in the old prefix.
+        let replaced = header.and_then(|slot| self.headers[slot].as_ref());
+        let kept_bytes = self.header_bytes() - replaced.map_or(0, |entry| entry.bytes);
+        let kept_frames = self.headers.iter().flatten().count() - usize::from(replaced.is_some());
+        if kept_frames >= self.limits.max_frames() || bytes > self.limits.max_bytes() - kept_bytes {
+            return Err(DeliveryError::FrameTooLarge);
+        }
+        if let MediaFrame::VideoConfig {
+            config, layer_id, ..
+        } = frame
+        {
+            let changed = self.headers[2].as_ref().is_none_or(|old| {
+                !matches!(
+                    old.item.as_ref().as_ref(),
+                    MediaFrame::VideoConfig { config: prior, layer_id: rid, .. }
+                        if rid == layer_id && prior.same_decoder_config(config)
+                )
+            });
+            if changed {
+                self.pending_video_config = self.headers[2].is_some() || self.decodable;
+                self.generation += 1;
+                self.decodable = false;
+                self.wait_for_keyframe(at);
+            }
+        }
         if frame.is_video_key_frame() {
             self.decodable = true;
             self.waiting_until = None;
@@ -300,11 +311,6 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 self.bytes -= old.bytes;
             }
             self.bytes += bytes;
-            if self.header_bytes() > self.limits.max_bytes()
-                || self.headers.iter().flatten().count() > self.limits.max_frames()
-            {
-                return Err(DeliveryError::FrameTooLarge);
-            }
         }
         Ok(entry)
     }
@@ -381,12 +387,6 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
             });
         }
         if !self.is_header_ref(&entry) {
-            if self.headers.iter().flatten().count() >= self.limits.max_frames() {
-                return Err(DeliveryError::FrameTooLarge);
-            }
-            if self.header_bytes().saturating_add(entry.bytes) > self.limits.max_bytes() {
-                return Err(DeliveryError::FrameTooLarge);
-            }
             self.bytes += entry.bytes;
         }
         self.queue.push_back(entry);
@@ -674,6 +674,96 @@ mod tests {
         q.offer(video(2, true, "low"), now).unwrap();
         assert!(q.pop_front().unwrap().is_sequence_header());
         assert!(q.pop_front().unwrap().is_video_key_frame());
+    }
+
+    #[test]
+    fn rejected_keyframe_keeps_the_prefix_and_pending_config_until_a_pair_fits() {
+        let now = Instant::now();
+        let config = header(640, "low");
+        let key = video(2, true, "low");
+        let budget = config.retained_bytes() + key.retained_bytes();
+        let mut oversized_pair = key.clone();
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::Vp8 { frame },
+            ..
+        } = &mut oversized_pair
+        else {
+            unreachable!()
+        };
+        *frame = Bytes::from_static(b"payload!");
+        assert!(oversized_pair.retained_bytes() <= budget);
+
+        let limits = QueueLimits::new(2, budget, Duration::from_secs(5)).unwrap();
+        let mut q = LiveBacklog::new(limits, Duration::from_secs(3), true).unwrap();
+        q.seed(header(320, "low"), now).unwrap();
+        q.offer(video(1, true, "low"), now).unwrap();
+        q.offer(config, now).unwrap();
+        let deadline = q.deadline().unwrap();
+        assert_eq!(
+            q.offer(oversized_pair, now),
+            Err(DeliveryError::FrameTooLarge)
+        );
+        assert_eq!(q.retained_bytes(), budget);
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 1);
+        assert!(q.is_empty());
+        assert_eq!(q.deadline(), Some(deadline));
+        assert!(q.waiting_for_keyframe());
+
+        assert_eq!(q.offer(key, now), Ok(Offer::Accepted));
+        assert!(q.pop_front().unwrap().is_sequence_header());
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 2);
+        assert!(q.is_empty());
+        assert_eq!(q.deadline(), None);
+    }
+
+    #[test]
+    fn a_one_frame_limit_cannot_publish_half_a_decoder_batch_or_reset_recovery() {
+        let now = Instant::now();
+        let mut q = queue(1, true);
+        q.seed(header(320, "low"), now).unwrap();
+        q.seed(video(1, true, "low"), now).unwrap();
+        q.offer(header(640, "low"), now).unwrap();
+        let deadline = q.deadline().unwrap();
+        let bytes = q.retained_bytes();
+        assert_eq!(
+            q.offer(video(2, true, "low"), now),
+            Err(DeliveryError::FrameTooLarge)
+        );
+        assert!(q.is_empty());
+        assert_eq!(q.retained_bytes(), bytes);
+        assert_eq!(q.deadline(), Some(deadline));
+        assert_eq!(
+            q.offer(video(3, true, "low"), deadline),
+            Err(DeliveryError::RecoveryTimeout)
+        );
+    }
+
+    #[test]
+    fn rejected_replacement_leaves_the_pending_layer_and_cached_headers_intact() {
+        let now = Instant::now();
+        let metadata = MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::default(),
+        };
+        let key = video(2, true, "low");
+        let config = header(640, "low");
+        let pair_bytes = config.retained_bytes() + key.retained_bytes();
+        let budget = metadata.retained_bytes() + pair_bytes;
+        let limits = QueueLimits::new(3, budget, Duration::from_secs(5)).unwrap();
+        let mut q = LiveBacklog::new(limits, Duration::from_secs(3), true).unwrap();
+        q.seed(metadata, now).unwrap();
+        q.seed(header(320, "low"), now).unwrap();
+        q.seed(video(1, true, "low"), now).unwrap();
+        q.offer(config, now).unwrap();
+        let prior_bytes = q.retained_bytes();
+        let replacement = header(1280, &"x".repeat("low".len() + key.retained_bytes() + 1));
+        assert_eq!(replacement.retained_bytes(), pair_bytes + 1);
+        assert_eq!(q.offer(replacement, now), Err(DeliveryError::FrameTooLarge));
+        assert_eq!(q.retained_bytes(), prior_bytes);
+        assert_eq!(q.offer(key, now), Ok(Offer::Accepted));
+        assert_eq!(q.pop_front().unwrap().video_layer(), Some("low"));
+        assert!(q.pop_front().unwrap().is_video_key_frame());
+        assert!(q.is_empty());
     }
 
     #[test]
