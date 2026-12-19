@@ -80,8 +80,6 @@ fn create_webrtc_video_sequencer(
         RtpVideoCodec::H264 => Box::new(RtpH264Sequencer::new(
             PacketizationMode::NonInterleaved,
             Default::default(),
-            None,
-            None,
         )),
         RtpVideoCodec::H265 => Box::new(RtpHevcSequencer::new_passthru()),
         RtpVideoCodec::Av1 => Box::new(RtpAv1Sequencer::new_passthru()),

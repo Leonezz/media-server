@@ -10,14 +10,16 @@ use crate::{
         aggregation::AggregationNalUnits,
         errors::{RtpH264Error, RtpH264Result},
         fragmented::FragmentedUnit,
-        paramters::packetization_mode::PacketizationMode,
+        paramters::{
+            errors::H264SDPError, packetization_mode::PacketizationMode, rfc6184::RtpH264Fmtp,
+        },
         single_nalu::SingleNalUnit,
     },
     errors::RtpError,
     header::RtpHeader,
     packet::sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer},
 };
-use codec_h264::{nalu::NalUnit, nalu_type::NALUType, pps::Pps, sps::Sps};
+use codec_h264::{nalu::NalUnit, nalu_type::NALUType};
 use de_interleaving::{DeInterleavingBuffer, RtpH264DeInterleavingParameters};
 use fragments::RtpH264FragmentsBuffer;
 use std::collections::VecDeque;
@@ -99,12 +101,39 @@ pub struct RtpH264Sequencer {
     pps: Option<NalUnit>,
 }
 
+impl TryFrom<&RtpH264Fmtp> for RtpH264Sequencer {
+    type Error = H264SDPError;
+
+    fn try_from(params: &RtpH264Fmtp) -> Result<Self, Self::Error> {
+        let mut seq = Self::new(params.packetization_mode.unwrap_or_default(), params.into());
+        if let Some(sets) = &params.sprop_parameter_sets {
+            if let Some(sps) = &sets.sps {
+                seq.sps = Some(
+                    sps.try_to_nalu()
+                        .ctx(H264SDPError::EncodeParameterSet, |e| {
+                            frame!("h264.seed_sequencer", kind = "sps", pt = params.fmt)
+                                .with_reason(e.diagnostic())
+                        })?,
+                );
+            }
+            if let Some(pps) = &sets.pps {
+                seq.pps = Some(
+                    pps.try_to_nalu()
+                        .ctx(H264SDPError::EncodeParameterSet, |e| {
+                            frame!("h264.seed_sequencer", kind = "pps", pt = params.fmt)
+                                .with_reason(e.diagnostic())
+                        })?,
+                );
+            }
+        }
+        Ok(seq)
+    }
+}
+
 impl RtpH264Sequencer {
     pub fn new(
         packetization_mode: PacketizationMode,
         de_interleaving_parameters: RtpH264DeInterleavingParameters,
-        initial_sps: Option<Sps>,
-        initial_pps: Option<Pps>,
     ) -> Self {
         Self {
             budget: Default::default(),
@@ -124,8 +153,8 @@ impl RtpH264Sequencer {
                 None
             },
             timestamp_grouper: Some(TimestampGrouper::new()),
-            sps: initial_sps.map(|v| (&v).into()),
-            pps: initial_pps.map(|v| (&v).into()),
+            sps: None,
+            pps: None,
         }
     }
 
@@ -384,12 +413,7 @@ fn fu_gaps_and_source_changes_cannot_splice_frames() {
         };
         RtpTrivialPacket::new(hdr, Bytes::copy_from_slice(body))
     };
-    let mut seq = RtpH264Sequencer::new(
-        PacketizationMode::NonInterleaved,
-        Default::default(),
-        None,
-        None,
-    );
+    let mut seq = RtpH264Sequencer::new(PacketizationMode::NonInterleaved, Default::default());
     seq.enqueue(packet(1, 1, false)).unwrap();
     let gap = seq.enqueue(packet(1, 3, true)).unwrap_err();
     assert_eq!(gap.diagnostic().unwrap().code(), "rtp.sequence_gap");

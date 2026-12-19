@@ -151,9 +151,28 @@ mod tests {
             "sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw=="
                 .parse()
                 .unwrap();
+        let mut field = field;
+        field
+            .sprop_parameter_sets
+            .as_mut()
+            .unwrap()
+            .pps
+            .as_mut()
+            .unwrap()
+            .weighted_bipred_idc = 4;
+        let Err(seed_error) =
+            crate::codec::h264::packet::sequencer::RtpH264Sequencer::try_from(&field)
+        else {
+            panic!("invalid initial PPS accepted");
+        };
+        assert!(matches!(seed_error, H264SDPError::EncodeParameterSet(_)));
+        assert!(
+            DiagnosticReport::capture(&seed_error)
+                .to_string()
+                .contains("h264.seed_sequencer")
+        );
         let sets = field.sprop_parameter_sets.unwrap();
-        let mut pps = sets.pps.unwrap();
-        pps.weighted_bipred_idc = 4;
+        let pps = sets.pps.unwrap();
         let builder = RtpH264FmtpBuilder::new().sps(sets.sps.unwrap()).unwrap();
         let Err(error) = builder.pps(pps) else {
             panic!("invalid PPS accepted");

@@ -3,26 +3,19 @@
 
 use std::time::{Duration, Instant};
 
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_common::audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat};
+use codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig;
+use codec_common::audio::{AudioConfig, AudioFormat, ChannelLayout, SampleFormat};
 use codec_common::errors::CodecCommonError;
-use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use media_core::MediaFrame;
 use rtp_formats::{
     codec::{
         av1::{RtpAv1Packetizer, RtpAv1Sequencer},
-        h264::{
-            packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
-            paramters::rfc6184::RtpH264Fmtp,
+        h264::packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
+        hevc::{RtpHevcPacketizer, RtpHevcSequencer},
+        mpeg4_generic::packet::{
+            packetizer::RtpMpeg4GenericPacketPacketizer, sequencer::RtpMpeg4GenericSequencer,
         },
-        hevc::{RtpHevcFmtp, RtpHevcPacketizer, RtpHevcSequencer},
-        mpeg4_generic::{
-            packet::{
-                packetizer::RtpMpeg4GenericPacketPacketizer, sequencer::RtpMpeg4GenericSequencer,
-            },
-            parameters::rfc3640::RtpMpeg4Fmtp,
-        },
-        opus::{RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
+        opus::{RtpOpusPacketizer, RtpOpusSequencer},
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
         vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
     },
@@ -31,7 +24,6 @@ use rtp_formats::{
         packetizer::RtpTrivialPacketPacketizer,
         sequencer::{RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog},
     },
-    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec},
 };
 use sdp_formats::{
     attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
@@ -43,6 +35,7 @@ use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},
     extract_inband_video_config, frame_from_rtp, media_frame_to_rtp_packetizer_item,
+    sdp::{PreparedPayload, RtpTrackSpec},
 };
 
 #[derive(Debug)]
@@ -109,10 +102,10 @@ impl RtpIngestTrackEngine {
         reorder_capacity: usize,
         max_gap_wait: Duration,
     ) -> RtpAdapterResult<Self> {
-        crate::sdp::RtpTrackSpec::validate(Some(&media_type), rtpmap, fmtp)?;
+        let payload = RtpTrackSpec::validate(Some(&media_type), rtpmap, fmtp)?;
         let clock_rate = rtpmap.clock_rate;
         let (depacketizer, pending_initial_config) =
-            Self::build_depacketizer_and_initial_config(media_type.clone(), rtpmap, fmtp)?;
+            Self::build_depacketizer_and_initial_config(payload)?;
 
         let aac_channels = match &pending_initial_config {
             Some(MediaFrame::AudioConfig { audio_format, .. }) => audio_format.channels,
@@ -362,154 +355,61 @@ impl RtpIngestTrackEngine {
     }
 
     fn build_depacketizer_and_initial_config(
-        media_type: SDPMediaType,
-        rtpmap: &RtpMap,
-        fmtp: Option<&FormatParameters>,
+        payload: PreparedPayload,
     ) -> RtpAdapterResult<(Box<dyn RtpBufferedSequencer + Send>, Option<MediaFrame>)> {
-        let codec = rtpmap.encoding_name.parse::<RtpCodec>()?;
-        match codec {
-            RtpCodec::Video(RtpVideoCodec::H264) => {
-                if !matches!(media_type, SDPMediaType::Video) {
-                    return Err(RtpAdapterError::InvalidMediaConfiguration(format!(
-                        "got H264 encoding on non-video media: {}",
-                        media_type
-                    )));
+        let video = |config| MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config,
+            layer_id: None,
+        };
+        let audio = |audio_format, config| {
+            Some(MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format,
+                config: Box::new(config),
+            })
+        };
+        match payload {
+            PreparedPayload::H264 { params, config } => Ok((
+                Box::new(RtpH264Sequencer::try_from(params.as_ref())?),
+                config.map(video),
+            )),
+            PreparedPayload::Hevc(config) => Ok((
+                Box::new(RtpHevcSequencer::new_passthru()),
+                config.map(video),
+            )),
+            PreparedPayload::Vp8 => Ok((Box::new(RtpVp8Sequencer::new_passthru()), None)),
+            PreparedPayload::Vp9 => Ok((Box::new(RtpVp9Sequencer::new_passthru()), None)),
+            PreparedPayload::Av1 => Ok((Box::new(RtpAv1Sequencer::new_passthru()), None)),
+            PreparedPayload::Aac {
+                mut params,
+                asc,
+                format,
+            } => {
+                if let SpecificConfig::Ga(ga) = &asc.specific_config {
+                    params
+                        .constant_duration
+                        .get_or_insert(if ga.frame_length_flag { 960 } else { 1024 });
                 }
-                let h264_fmtp = match fmtp {
-                    Some(f) => RtpH264Fmtp::try_from(f)?,
-                    None => RtpH264Fmtp::default(),
-                };
-                let mode = h264_fmtp.packetization_mode.unwrap_or_default();
-                let sps = h264_fmtp
-                    .sprop_parameter_sets
-                    .as_ref()
-                    .and_then(|v| v.sps.clone());
-                let pps = h264_fmtp
-                    .sprop_parameter_sets
-                    .as_ref()
-                    .and_then(|v| v.pps.clone());
-                let initial_cfg = if sps.is_some() && pps.is_some() {
-                    AvcDecoderConfigurationRecord::try_from(&h264_fmtp)
-                        .ok()
-                        .map(|avcc| MediaFrame::VideoConfig {
-                            timestamp_nano: 0,
-                            config: Box::new(avcc.into()),
-                            layer_id: None,
-                        })
-                } else {
-                    None
-                };
-                let unpacker = RtpH264Sequencer::new(mode, (&h264_fmtp).into(), sps, pps);
-                Ok((Box::new(unpacker), initial_cfg))
-            }
-            RtpCodec::Video(RtpVideoCodec::H265) => {
-                if !matches!(media_type, SDPMediaType::Video) {
-                    return Err(RtpAdapterError::InvalidMediaConfiguration(format!(
-                        "got HEVC encoding on non-video media: {}",
-                        media_type
-                    )));
-                }
-                let initial_cfg = if let Some(f) = fmtp {
-                    let parsed: RtpHevcFmtp = f.params.parse()?;
-                    parsed
-                        .to_video_config()?
-                        .map(|cfg| MediaFrame::VideoConfig {
-                            timestamp_nano: 0,
-                            config: Box::new(cfg.into()),
-                            layer_id: None,
-                        })
-                } else {
-                    None
-                };
-                Ok((Box::new(RtpHevcSequencer::new_passthru()), initial_cfg))
-            }
-            RtpCodec::Video(RtpVideoCodec::Vp8) => {
-                if !matches!(media_type, SDPMediaType::Video) {
-                    return Err(RtpAdapterError::InvalidMediaConfiguration(format!(
-                        "got VP8 encoding on non-video media: {}",
-                        media_type
-                    )));
-                }
-                Ok((Box::new(RtpVp8Sequencer::new_passthru()), None))
-            }
-            RtpCodec::Video(RtpVideoCodec::Vp9) => {
-                if !matches!(media_type, SDPMediaType::Video) {
-                    return Err(RtpAdapterError::InvalidMediaConfiguration(format!(
-                        "got VP9 encoding on non-video media: {}",
-                        media_type
-                    )));
-                }
-                Ok((Box::new(RtpVp9Sequencer::new_passthru()), None))
-            }
-            RtpCodec::Video(RtpVideoCodec::Av1) => {
-                if !matches!(media_type, SDPMediaType::Video) {
-                    return Err(RtpAdapterError::InvalidMediaConfiguration(format!(
-                        "got AV1 encoding on non-video media: {}",
-                        media_type
-                    )));
-                }
-                Ok((Box::new(RtpAv1Sequencer::new_passthru()), None))
-            }
-            RtpCodec::Audio(RtpAudioCodec::Mpeg4Generic) => {
-                if !matches!(media_type, SDPMediaType::Audio) {
-                    return Err(RtpAdapterError::InvalidMediaConfiguration(format!(
-                        "got mpeg4-generic encoding on non-audio media: {}",
-                        media_type
-                    )));
-                }
-                let (params, initial_cfg) = if let Some(f) = fmtp {
-                    let mut params: RtpMpeg4Fmtp = f.params.parse()?;
-                    let cfg = if !params.config.is_empty() {
-                        let asc = AudioSpecificConfig::try_from(&params)?;
-                        if let codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig::Ga(ga)=&asc.specific_config {
-                            params.constant_duration.get_or_insert(if ga.frame_length_flag {960} else {1024});
-                        }
-                        let audio_format = AudioFormat::try_from(&asc)?;
-                        Some(MediaFrame::AudioConfig {
-                            timestamp_nano: 0,
-                            audio_format,
-                            config: Box::new(asc.into()),
-                        })
-                    } else {
-                        None
-                    };
-                    (params, cfg)
-                } else {
-                    (RtpMpeg4Fmtp::default(), None)
-                };
                 let initial_buf = if params.max_displacement.unwrap_or(0) > 0 {
                     10
                 } else {
                     1
                 };
                 Ok((
-                    Box::new(RtpMpeg4GenericSequencer::new(params, 10_000, initial_buf)),
-                    initial_cfg,
+                    Box::new(RtpMpeg4GenericSequencer::new(*params, 10_000, initial_buf)),
+                    audio(format, AudioConfig::AAC(asc)),
                 ))
             }
-            RtpCodec::Audio(RtpAudioCodec::Opus) => {
-                if !matches!(media_type, SDPMediaType::Audio) {
-                    return Err(RtpAdapterError::InvalidMediaConfiguration(format!(
-                        "got Opus encoding on non-audio media: {}",
-                        media_type
-                    )));
-                }
-                let opus_cfg = match fmtp {
-                    Some(f) => f.params.parse::<RtpOpusFmtp>()?.to_opus_config(),
-                    None => OpusConfig::default(),
-                };
-                let initial_cfg = MediaFrame::AudioConfig {
-                    timestamp_nano: 0,
-                    audio_format: AudioFormat {
-                        sample_rate: opus_cfg.sample_rate,
-                        sample_format: SampleFormat::S16,
-                        channels: opus_cfg.channels,
-                    },
-                    config: Box::new(AudioConfig::Opus(opus_cfg)),
+            PreparedPayload::Opus(cfg) => {
+                let format = AudioFormat {
+                    sample_rate: cfg.sample_rate,
+                    sample_format: SampleFormat::S16,
+                    channels: cfg.channels,
                 };
                 Ok((
                     Box::new(RtpOpusSequencer::new_passthru()),
-                    Some(initial_cfg),
+                    audio(format, AudioConfig::Opus(cfg)),
                 ))
             }
         }
@@ -555,46 +455,28 @@ impl RtpEgressTrackEngine {
         let mtu = mtu & !3; // generated RTP packets are word-aligned
         let payload_type = rtp_formats::header::PayloadType::try_from(rtpmap.payload_type)?;
         let clock_rate = rtpmap.clock_rate;
-        let codec = crate::sdp::RtpTrackSpec::validate(None, rtpmap, fmtp)?;
-        let packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync> = match codec {
-            RtpCodec::Video(RtpVideoCodec::H264) => {
-                let mode = match fmtp {
-                    Some(f) => RtpH264Fmtp::try_from(f)?
-                        .packetization_mode
-                        .unwrap_or_default(),
-                    None => Default::default(),
-                };
+        let payload = RtpTrackSpec::validate(None, rtpmap, fmtp)?;
+        let packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync> = match payload {
+            PreparedPayload::H264 { params, .. } => {
+                let mode = params.packetization_mode.unwrap_or_default();
                 let mut p = RtpH264PacketPacketizer::new(mtu, mode, ssrc);
                 let mut hdr = p.rtp_header().clone();
                 hdr.set_payload_type(payload_type);
                 p.set_rtp_header(hdr);
                 Box::new(p)
             }
-            RtpCodec::Video(RtpVideoCodec::H265) => {
-                Box::new(RtpHevcPacketizer::new(mtu, ssrc, payload_type))
-            }
-            RtpCodec::Video(RtpVideoCodec::Vp8) => {
-                Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type))
-            }
-            RtpCodec::Video(RtpVideoCodec::Vp9) => {
-                Box::new(RtpVp9Packetizer::new(mtu, ssrc, payload_type))
-            }
-            RtpCodec::Video(RtpVideoCodec::Av1) => {
-                Box::new(RtpAv1Packetizer::new(mtu, ssrc, payload_type))
-            }
-            RtpCodec::Audio(RtpAudioCodec::Mpeg4Generic) => {
-                let aac_fmtp = match fmtp {
-                    Some(f) => f.params.parse::<RtpMpeg4Fmtp>()?,
-                    None => RtpMpeg4Fmtp::default(),
-                };
-                Box::new(
-                    RtpMpeg4GenericPacketPacketizer::new(mtu, aac_fmtp, ssrc)
-                        .with_payload_type_and_clockrate(payload_type, clock_rate),
-                )
-            }
-            RtpCodec::Audio(RtpAudioCodec::Opus) => Box::new(
-                RtpOpusPacketizer::with_ssrc_and_payload_type(ssrc, payload_type),
+            PreparedPayload::Hevc(_) => Box::new(RtpHevcPacketizer::new(mtu, ssrc, payload_type)),
+            PreparedPayload::Vp8 => Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type)),
+            PreparedPayload::Vp9 => Box::new(RtpVp9Packetizer::new(mtu, ssrc, payload_type)),
+            PreparedPayload::Av1 => Box::new(RtpAv1Packetizer::new(mtu, ssrc, payload_type)),
+            PreparedPayload::Aac { params, .. } => Box::new(
+                RtpMpeg4GenericPacketPacketizer::new(mtu, *params, ssrc)
+                    .with_payload_type_and_clockrate(payload_type, clock_rate),
             ),
+            PreparedPayload::Opus(_) => Box::new(RtpOpusPacketizer::with_ssrc_and_payload_type(
+                ssrc,
+                payload_type,
+            )),
         };
 
         Ok(Self {
@@ -633,9 +515,7 @@ impl RtpEgressTrackEngine {
             return Err(RtpAdapterError::PendingSample);
         }
         if !frame.is_sequence_header() {
-            return Err(RtpAdapterError::InvalidMediaConfiguration(
-                "expected codec configuration".into(),
-            ));
+            return Err(RtpAdapterError::ExpectedConfiguration);
         }
         if frame.retained_bytes() > MAX_SAMPLE_BYTES {
             return Err(RtpAdapterError::SampleTooLarge);
@@ -854,6 +734,7 @@ mod tests {
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
         video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
     };
+    use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
     use tokio_util::bytes::Bytes;
 
     use super::*;
@@ -923,6 +804,57 @@ mod tests {
             next.frames[0].frame.get_presentation_timestamp_ns(),
             40_000_000
         );
+    }
+
+    #[test]
+    fn a_broken_out_of_band_pair_fails_both_engines_before_delivery() {
+        use codec_h264::errors::H264CodecError;
+        use rtp_formats::codec::h264::paramters::errors::H264SDPError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let map = RtpMap {
+            payload_type: 100,
+            encoding_name: "H264".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        // High-profile fields are absent from this baseline SPS.
+        let mut f = FormatParameters {
+            fmt: 100, params: "profile-level-id=64001e;sprop-parameter-sets=Z0LAHtkBAfsBEAAAAwAQAAADA8DxQplg,aMuDyyA=".into(),
+        };
+        for error in [
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, Some(&f), 64, Duration::ZERO)
+                .err()
+                .unwrap(),
+            RtpEgressTrackEngine::from_sdp(5, &map, Some(&f), 1200)
+                .err()
+                .unwrap(),
+        ] {
+            assert!(matches!(error, RtpAdapterError::InvalidPayload(_)));
+            assert!(matches!(
+                find_source::<H264SDPError>(&error),
+                Some(H264SDPError::BuildDecoderConfig(_))
+            ));
+            assert!(find_source::<H264CodecError>(&error).is_some());
+            let report = DiagnosticReport::capture(&error).to_string();
+            for part in ["rtp.validate_payload", "pt=100", "h264.build_avcc"] {
+                assert!(report.contains(part), "{report}");
+            }
+            assert!(!report.contains("Z0LAHtkB"));
+        }
+        f.params = f.params.replace("64001e", "42c01e");
+        let engine =
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, Some(&f), 64, Duration::ZERO)
+                .unwrap();
+        assert!(matches!(
+            engine.pending_initial_config,
+            Some(MediaFrame::VideoConfig { .. })
+        ));
+        f.params.truncate(f.params.find(',').unwrap());
+        let engine =
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, Some(&f), 64, Duration::ZERO)
+                .unwrap();
+        assert!(engine.pending_initial_config.is_none());
     }
 
     #[test]
