@@ -1,14 +1,15 @@
 use std::time::Instant;
 use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier};
 
-use crate::delivery::MediaSender;
-use codec_common::video::VideoCodecCommon;
-
 use crate::{
+    delivery::{MediaSender, SubscriberRetention},
+    errors::StreamCenterError,
     events::SubscriptionId,
     gop::MediaFrame,
     obs::{StreamSourceObs, play_protocol_label},
 };
+
+use codec_common::video::VideoCodecCommon;
 
 use super::PlayProtocol;
 
@@ -87,20 +88,27 @@ impl SubscribeHandler {
         stream_key: &StreamIdentifier,
         frame: &MediaFrame,
         now: Instant,
-    ) -> bool {
+    ) -> SubscriberRetention {
         // A new viewer cannot decode deltas, even if another viewer of the same
         // publication can. Evicting a cached GOP never resets a live decoder.
         if matches!(frame, MediaFrame::Video { .. })
             && !frame.is_video_key_frame()
             && !self.stat.first_key_frame_sent
         {
-            return true;
+            return SubscriberRetention::Keep;
         }
-        let result = self.data_sender.offer(self.sequence, &[frame], now);
-        if matches!(result, Ok(media_core::delivery::Offer::WaitingForKeyframe)) {
-            return true;
+        match self.data_sender.offer(self.sequence, &[frame], now) {
+            Ok(media_core::delivery::Offer::WaitingForKeyframe) => SubscriberRetention::Keep,
+            Ok(_) => {
+                self.record(stream_key, frame, now, false);
+                SubscriberRetention::Keep
+            }
+            Err(StreamCenterError::Delivery(err)) => {
+                self.record(stream_key, frame, now, true);
+                SubscriberRetention::Evicted(err)
+            }
+            Err(_) => SubscriberRetention::Disconnected,
         }
-        self.record(stream_key, frame, now, result.is_err())
     }
 
     pub(super) fn record(
@@ -109,7 +117,7 @@ impl SubscribeHandler {
         frame: &MediaFrame,
         now: Instant,
         fail: bool,
-    ) -> bool {
+    ) {
         if !fail {
             self.stat.first_key_frame_sent |= frame.is_video_key_frame();
             self.stat.video_sh_sent |= frame.is_video() && frame.is_sequence_header();
@@ -172,7 +180,5 @@ impl SubscribeHandler {
             stat.script_frame_send_fail_cnt += <bool as Into<u64>>::into(fail);
             stat.script_frames_sent += <bool as Into<u64>>::into(!fail);
         }
-
-        !fail
     }
 }

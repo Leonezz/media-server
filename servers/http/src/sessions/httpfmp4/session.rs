@@ -11,7 +11,7 @@ use futures::Stream;
 use thiserror::Error;
 use tokio_util::bytes::Bytes;
 use uuid::Uuid;
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame, reason};
 
 use mp4_adapter::live::{
     Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode,
@@ -29,6 +29,7 @@ use stream_center::{
 use stream_types::EndpointInfo;
 
 use crate::sessions::{
+    BoundedControl, STREAM_CENTER_CONTROL_TIMEOUT,
     cmaf_packager::MAX_CMAF_INIT_TIMEOUT,
     lookahead::{InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks},
 };
@@ -181,13 +182,25 @@ impl HttpFmp4Session {
         request.endpoint = EndpointInfo::new(Some(self.session_id), meta.peer_addr);
         request.attributes = attributes;
 
-        let Some(result) = expiry.run(self.center.subscribe(request)).await else {
-            self.obs.close("grant_expired");
-            return Err(HttpFmp4SessionError::Forbidden);
-        };
-        let mut subscription = match result {
-            Ok(sub) => sub,
-            Err(err) => {
+        let mut subscription = match expiry.run_control(self.center.subscribe(request)).await {
+            BoundedControl::GrantExpired => {
+                self.obs.close("grant_expired");
+                return Err(HttpFmp4SessionError::Forbidden);
+            }
+            BoundedControl::Timeout(elapsed) => {
+                self.obs.close("subscribe_timeout");
+                return Err(ContextError::with_frame(
+                    elapsed,
+                    frame!(
+                        "http.fmp4.subscribe",
+                        timeout_s = STREAM_CENTER_CONTROL_TIMEOUT.as_secs()
+                    )
+                    .with_reason(reason!("http.fmp4.subscribe_timeout")),
+                )
+                .into_variant(HttpFmp4SessionError::ControlTimeout));
+            }
+            BoundedControl::Ready(Ok(sub)) => sub,
+            BoundedControl::Ready(Err(err)) => {
                 self.obs.close("subscribe_failed");
                 return Err(err.into());
             }

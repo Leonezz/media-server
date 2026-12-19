@@ -18,6 +18,8 @@ use stream_center::{
 };
 use stream_types::EndpointInfo;
 
+use crate::sessions::{BoundedControl, STREAM_CENTER_CONTROL_TIMEOUT};
+
 use super::{
     errors::{CmafIngestSessionError, CmafIngestSessionResult},
     obs::{CmafIngestSessionObs, PublishedFrameMeta},
@@ -166,13 +168,25 @@ impl CmafIngestSession {
             ..Default::default()
         };
 
-        let Some(result) = expiry.run(self.center.publish(req)).await else {
-            obs.close("grant_expired");
-            return Err(CmafIngestSessionError::Forbidden);
-        };
-        let mut publication = match result {
-            Ok(pub_handle) => pub_handle,
-            Err(err) => {
+        let mut publication = match expiry.run_control(self.center.publish(req)).await {
+            BoundedControl::GrantExpired => {
+                obs.close("grant_expired");
+                return Err(CmafIngestSessionError::Forbidden);
+            }
+            BoundedControl::Timeout(elapsed) => {
+                obs.close("publish_timeout");
+                return Err(ContextError::with_frame(
+                    elapsed,
+                    frame!(
+                        "cmaf.publish",
+                        timeout_s = STREAM_CENTER_CONTROL_TIMEOUT.as_secs()
+                    )
+                    .with_reason(reason!("cmaf.publish_timeout")),
+                )
+                .into_variant(CmafIngestSessionError::ControlTimeout));
+            }
+            BoundedControl::Ready(Ok(pub_handle)) => pub_handle,
+            BoundedControl::Ready(Err(err)) => {
                 obs.close("publish_rejected");
                 return Err(err.into());
             }

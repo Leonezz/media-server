@@ -14,6 +14,7 @@ use futures::Stream;
 use observability::ObservabilityHub;
 use tokio_util::bytes::Bytes;
 use uuid::Uuid;
+use yams_diagnostics::{ContextError, frame, reason};
 
 use server_utils::{
     auth::{AuthProtocol, AuthorizedRequest, Grant, PlayIntent},
@@ -27,7 +28,10 @@ use stream_center::{
 };
 use stream_types::EndpointInfo;
 
-use crate::sessions::lookahead::{CodecLookahead, LookaheadError};
+use crate::sessions::{
+    BoundedControl, STREAM_CENTER_CONTROL_TIMEOUT,
+    lookahead::{CodecLookahead, LookaheadError},
+};
 
 use super::{
     engine::{FlvStreamMuxConfig, FlvStreamMuxEngine, supports_audio, supports_video},
@@ -107,13 +111,25 @@ impl HttpFlvSession {
             SubscribeRequest::current(PlayProtocol::HTTPFLV, intent.stream, options.clone());
         request.endpoint = EndpointInfo::new(Some(self.session_id), meta.peer_addr);
         request.attributes = attributes;
-        let Some(result) = expiry.run(self.center.subscribe(request)).await else {
-            self.obs.close("grant_expired");
-            return Err(HttpFlvSessionError::Forbidden);
-        };
-        let mut subscription = match result {
-            Ok(sub) => sub,
-            Err(err) => {
+        let mut subscription = match expiry.run_control(self.center.subscribe(request)).await {
+            BoundedControl::GrantExpired => {
+                self.obs.close("grant_expired");
+                return Err(HttpFlvSessionError::Forbidden);
+            }
+            BoundedControl::Timeout(elapsed) => {
+                self.obs.close("subscribe_timeout");
+                return Err(ContextError::with_frame(
+                    elapsed,
+                    frame!(
+                        "http.flv.subscribe",
+                        timeout_s = STREAM_CENTER_CONTROL_TIMEOUT.as_secs()
+                    )
+                    .with_reason(reason!("http.flv.subscribe_timeout")),
+                )
+                .into_variant(HttpFlvSessionError::ControlTimeout));
+            }
+            BoundedControl::Ready(Ok(sub)) => sub,
+            BoundedControl::Ready(Err(err)) => {
                 self.obs.close("subscribe_failed");
                 return Err(err.into());
             }
@@ -616,5 +632,102 @@ mod tests {
             }
         }
         task.abort();
+    }
+
+    #[derive(Debug)]
+    struct ExpiringGrant(Duration);
+    impl server_utils::auth::Authenticator for ExpiringGrant {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a server_utils::auth::AuthRequest<'_>,
+        ) -> server_utils::auth::AuthFuture<'a> {
+            let ttl = self.0;
+            Box::pin(async move {
+                Ok(server_utils::auth::Identity {
+                    subject: server_utils::auth::Subject::Authenticated {
+                        issuer: "test".into(),
+                        id: "u".into(),
+                    },
+                    expires_at: Some(tokio::time::Instant::now() + ttl),
+                })
+            })
+        }
+    }
+    impl server_utils::auth::AccessPolicy for ExpiringGrant {
+        fn evaluate(
+            &self,
+            _: server_utils::auth::PolicyInput<'_>,
+        ) -> Result<server_utils::auth::Decision, server_utils::auth::AuthError> {
+            Ok(server_utils::auth::Decision::Allow(Default::default()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_center_times_out_with_503_and_respects_shorter_grant() {
+        use axum::response::IntoResponse;
+        use std::sync::Arc;
+        use yams_diagnostics::find_source;
+
+        let _center = StreamCenter::new();
+        let id = StreamIdentifier::new("live".into(), "stalled".into()).unwrap();
+
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let err = session(&_center.handle(), &id, None)
+            .into_body_stream()
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, HttpFlvSessionError::ControlTimeout(_)));
+        assert!(find_source::<tokio::time::error::Elapsed>(&err).is_some());
+        let http = crate::errors::HttpServerError::from(err);
+        assert_eq!(http.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(http.reason().code(), "http.flv.subscribe_timeout");
+        assert_eq!(
+            http.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let output = logs.contents();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(
+            output.contains("WARN") && output.contains("http.flv.subscribe_timeout"),
+            "{output}"
+        );
+
+        let short_auth = server_utils::auth::AdmissionService::new(
+            Arc::new(ExpiringGrant(Duration::from_secs(1))),
+            Arc::new(ExpiringGrant(Duration::from_secs(1))),
+        );
+        let auth = authorize(
+            &short_auth,
+            RequestMeta::new(AuthProtocol::HttpFlv, None, None),
+            PlayIntent {
+                stream: id,
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        let err = HttpFlvSession::new(
+            HttpFlvSessionConfig {
+                chunk_size: 4096,
+                mode: FlvMode::Enhanced,
+            },
+            _center.handle(),
+            auth,
+        )
+        .into_body_stream()
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, HttpFlvSessionError::Forbidden));
     }
 }
