@@ -1,14 +1,27 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{ContextError, Diagnostic, DiagnosticReport, Reason, reason, with_context};
 
 /// Unified error type for `analyzer-core` stream ingestion, inspection, filtering, and export.
+#[with_context]
 #[derive(Debug, Error)]
 pub enum AnalyzerError {
     #[error("Indexing cancelled")]
     Cancelled,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+
+    #[context]
+    #[error("could not start the recording reader")]
+    RecordingRuntime,
+
+    #[context]
+    #[error("local HLS recording failed ({})", recording_hint(.0))]
+    LocalHls,
+    #[context]
+    #[error("local DASH recording failed ({})", recording_hint(.0))]
+    LocalDash,
 
     #[error("ISO BMFF: {0}")]
     Mp4(#[from] mp4_adapter::errors::Mp4AdapterError),
@@ -30,3 +43,56 @@ pub enum AnalyzerError {
 }
 
 pub type AnalyzerResult<T> = Result<T, AnalyzerError>;
+
+impl Diagnostic for AnalyzerError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Cancelled => reason!("analyzer.cancelled"),
+            Self::Io(error) => return error.diagnostic(),
+            Self::Mp4(error) => return error.diagnostic(),
+            Self::RecordingRuntime(_) => reason!("analyzer.runtime"),
+            Self::LocalHls(source) | Self::LocalDash(source) => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("analyzer.recording")),
+            Self::UnsupportedFormat(_) => reason!("analyzer.unsupported_format"),
+            Self::ParseFailed { .. } => reason!("analyzer.parse"),
+            Self::InvalidRange(_) => reason!("analyzer.invalid_range"),
+            Self::FilterSyntax(_) => reason!("analyzer.filter"),
+            Self::InspectionUnavailable(_) => reason!("analyzer.inspection"),
+        })
+    }
+}
+
+impl AnalyzerError {
+    /// Render operator guidance separately from untrusted file and peer text.
+    pub fn public_message(&self) -> String {
+        let report =
+            DiagnosticReport::capture(self).with_fallback(self.diagnostic_or("analyzer.failed"));
+        match self {
+            Self::Io(_) => format!("file operation failed ({report})"),
+            Self::Mp4(_) => format!("ISO BMFF operation failed ({report})"),
+            Self::FilterSyntax(_) => format!("invalid filter expression ({report})"),
+            _ => format!("{self} ({report})"),
+        }
+    }
+}
+
+fn recording_hint(source: &ContextError) -> &'static str {
+    match source.context().reason().map(Reason::code) {
+        Some("hls.missing_end_list") => "missing EXT-X-ENDLIST, open the live URL instead",
+        Some("dash.dynamic_recording") => "a dynamic MPD requires a live URL",
+        Some("recording.external") => "local manifests require local files",
+        Some("recording.outside_root") => "resource is outside the selected manifest directory",
+        Some("recording.invalid_uri") => "invalid local file URI",
+        Some("recording.not_file") => "expected a regular file",
+        Some("recording.cycle") => "cyclic or repeated local playlist",
+        Some("recording.range") => "byte range exceeds the local resource",
+        Some("recording.empty") => "empty local resource",
+        Some("recording.byte_limit") => "recording exceeds the local byte limit",
+        Some("io.not_found") => "cannot open a referenced resource",
+        Some("io.permission_denied") => "permission denied opening a referenced resource",
+        _ => "check the manifest and its media resources",
+    }
+}

@@ -48,6 +48,9 @@ pub enum LiveCaptureError {
     #[context(from = url::ParseError)]
     #[error("invalid stream URL")]
     InvalidUrl,
+    #[context]
+    #[error("could not start the capture runtime")]
+    Runtime,
     #[error("missing stream host")]
     MissingHost,
     #[error("Strip transport requires HTTP-FLV, HTTP-fMP4, HLS or DASH")]
@@ -78,6 +81,7 @@ impl Diagnostic for LiveCaptureError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::InvalidUrl(_) => reason!("capture.invalid_url"),
+            Self::Runtime(_) => reason!("capture.runtime"),
             Self::MissingHost => reason!("capture.missing_host"),
             Self::StripTransportUnsupported => reason!("capture.strip_unsupported"),
             Self::ControlFull(_) => reason!("capture.control_full"),

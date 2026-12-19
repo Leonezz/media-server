@@ -1,6 +1,6 @@
 use std::{
     ops::Range,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -571,17 +571,20 @@ pub struct LiveCaptureHandle {
 
 const STOP_GRACE: Duration = Duration::from_millis(500);
 
-static LIVE_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-fn runtime() -> &'static tokio::runtime::Runtime {
-    LIVE_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("yams-analyzer-live")
-            .build()
-            .expect("create analyzer-live tokio runtime")
-    })
+fn runtime() -> std::io::Result<tokio::runtime::Handle> {
+    // Open is infrequent. Serialize initialization and keep only a successfully
+    // constructed runtime so a transient resource failure remains retryable.
+    static RUNTIME: Mutex<Option<tokio::runtime::Runtime>> = Mutex::new(None);
+    let mut runtime = RUNTIME.lock().unwrap();
+    if let Some(rt) = runtime.as_ref() {
+        return Ok(rt.handle().clone());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("yams-analyzer-live")
+        .build()?;
+    Ok(runtime.insert(rt).handle().clone())
 }
 
 impl LiveCaptureHandle {
@@ -629,7 +632,9 @@ impl LiveCaptureHandle {
                 cached: None,
             }),
         });
-        let rt = runtime();
+        let rt = runtime().ctx(LiveCaptureError::Runtime, |error| {
+            frame!("capture.runtime").with_reason(error.diagnostic())
+        })?;
         let worker = rt.spawn(pull_stream(
             protocol,
             url,

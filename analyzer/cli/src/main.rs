@@ -119,6 +119,7 @@ enum ProbeError {
 impl ProbeError {
     fn public_message(&self) -> String {
         match self {
+            Self::Analyze(error) => error.public_message(),
             Self::Output(_) => {
                 let reason = find_source::<io::Error>(self)
                     .and_then(Diagnostic::diagnostic)
