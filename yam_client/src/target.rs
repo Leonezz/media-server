@@ -4,7 +4,7 @@ use client_utils::{
     auth::ClientAuth,
     http::{
         DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMediaRoute,
-        HttpMethod, redact_url_for_debug,
+        HttpMethod,
     },
     tap::NoopTap,
     tls::ClientTlsConfig,
@@ -65,33 +65,6 @@ impl From<ProtocolChoice> for ProtocolKind {
 pub enum Direction {
     Push,
     Pull,
-}
-
-/// Redact userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`) from a URL string
-/// for safe inclusion in CLI JSON/text reports and diagnostic error messages.
-pub fn redact_url_str(raw: &str) -> String {
-    if let Ok(parsed) = Url::parse(raw) {
-        return redact_url_for_debug(&parsed);
-    }
-    let without_frag = raw.split('#').next().unwrap_or(raw);
-    let (base, had_query) = match without_frag.split_once('?') {
-        Some((b, _)) => (b, true),
-        None => (without_frag, false),
-    };
-    let stripped = if let Some((scheme, rest)) = base.split_once("://") {
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        let tail = &rest[authority_end..];
-        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-        format!("{scheme}://{host_port}{tail}")
-    } else {
-        base.to_owned()
-    };
-    if had_query {
-        format!("{stripped}?[REDACTED]")
-    } else {
-        stripped
-    }
 }
 
 pub fn validate_protocol_direction(

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    http::{DefaultHttpBackend, redact_url_for_debug},
+    http::{DefaultHttpBackend, redact_url, redact_url_for_debug},
     sink::{ClientControl, SessionOptions},
 };
 use cmaf_client::client::{CmafClient, CmafClientConfig};
@@ -32,7 +32,7 @@ use crate::{
     target::{
         ProtocolKind, build_client_auth, build_http_config, build_moq_cert_verification,
         build_tls_config, discover_moq_hashes, map_ice_policy, map_moq_underlay,
-        map_rtsp_transport, parse_headers, parse_ice_servers, redact_url_str,
+        map_rtsp_transport, parse_headers, parse_ice_servers,
     },
 };
 
@@ -95,7 +95,7 @@ pub fn spawn_protocol_push_sink(
                     .await?;
                 Ok(SinkReport {
                     kind: "rtmp-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.total_tx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -126,7 +126,7 @@ pub fn spawn_protocol_push_sink(
                     .await?;
                 Ok(SinkReport {
                     kind: "rtsp-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.total_tx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -201,7 +201,7 @@ pub fn spawn_protocol_push_sink(
                 }
                 Ok(SinkReport {
                     kind: "whip-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: 0,
                     bytes_sent: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -262,7 +262,7 @@ pub fn spawn_protocol_push_sink(
                         ProtocolKind::MoqWebTransport => "moq-wt-push".into(),
                         _ => "moq-quic-push".into(),
                     },
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: 0,
                     bytes_sent: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -290,7 +290,7 @@ pub fn spawn_protocol_push_sink(
                     .await?;
                 Ok(SinkReport {
                     kind: "cmaf-push".into(),
-                    target: Some(redact_url_str(&cfg.url)),
+                    target: Some(redact_url(&cfg.url)),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
