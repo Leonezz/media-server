@@ -331,6 +331,11 @@ mod tests {
         ])
         .unwrap_err();
         assert!(matches!(error, ClientError::FlvAdapter(_)));
+        assert!(matches!(
+            yams_diagnostics::find_source::<FlvAdapterError>(&error),
+            Some(FlvAdapterError::TimestampOutOfRange { .. })
+        ));
+        assert_eq!(error.reason().code(), "flv.timestamp");
         assert!(error.public_message().contains("frames_consumed=1"));
         assert!(logs.contents().is_empty());
 
