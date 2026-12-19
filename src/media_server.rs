@@ -20,7 +20,10 @@ fn main() {
     let config = yam_server::config::AppConfig::load(yam_server::cli::AppCli::parse())
         .and_then(|config| config.validate().map(|()| config))
         .unwrap_or_else(|err| {
-            eprintln!("invalid configuration: {}", err.public_message());
+            crate::logger::stderr(format_args!(
+                "invalid configuration: {}",
+                err.public_message()
+            ));
             process::exit(1);
         });
     let worker_idx = AtomicUsize::new(0);
@@ -34,7 +37,9 @@ fn main() {
         .unwrap_or_else(|error| {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("server.runtime"));
-            eprintln!("failed to build the server runtime ({report})");
+            crate::logger::stderr(format_args!(
+                "failed to build the server runtime ({report})"
+            ));
             process::exit(1);
         });
 
@@ -47,15 +52,22 @@ async fn async_main(config: yam_server::config::AppConfig) {
         .unwrap_or_else(|error| {
             let report =
                 DiagnosticReport::capture(&error).with_fallback(error.diagnostic_or("otlp.start"));
-            eprintln!("telemetry initialization failed: {error} ({report})");
+            crate::logger::stderr(format_args!(
+                "telemetry initialization failed: {error} ({report})"
+            ));
             process::exit(1);
         });
     if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
-        eprintln!("logger initialization failed: {}", err.public_message());
+        crate::logger::stderr(format_args!(
+            "logger initialization failed: {}",
+            err.public_message()
+        ));
         if let Err(error) = otlp.shutdown().await {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("otlp.shutdown"));
-            eprintln!("telemetry rollback failed: {error} ({report})");
+            crate::logger::stderr(format_args!(
+                "telemetry rollback failed: {error} ({report})"
+            ));
         }
         process::exit(1);
     }
@@ -70,7 +82,10 @@ async fn async_main(config: yam_server::config::AppConfig) {
             error.reason(),
             "Media server terminated unexpectedly"
         );
-        eprintln!("media server failed: {}", error.public_message());
+        crate::logger::stderr(format_args!(
+            "media server failed: {}",
+            error.public_message()
+        ));
     }
     if let Err(error) = otlp.shutdown().await {
         log_failure!(

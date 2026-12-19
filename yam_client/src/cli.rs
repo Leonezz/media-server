@@ -691,7 +691,7 @@ pub struct MatrixArgs {
 
 #[derive(Clone, Args)]
 pub struct TurnArgs {
-    /// TURN server address (`host:port` or `turn://host:port`)
+    /// TURN server IP address (`ip:port` or `turn://ip:port`)
     pub server: String,
 
     /// TURN long-term credential username
@@ -710,11 +710,11 @@ pub struct TurnArgs {
     #[arg(long, default_value = "127.0.0.1:0")]
     pub bind: SocketAddr,
 
-    /// Number of UDP relay probe packets to send
+    /// Number of UDP relay probe packets to send (at least 1)
     #[arg(long, default_value_t = 5)]
     pub count: usize,
 
-    /// Payload size in bytes per probe packet
+    /// Payload size in bytes per probe packet (8..=65535, including the sequence number)
     #[arg(long, default_value_t = 64)]
     pub payload_bytes: usize,
 

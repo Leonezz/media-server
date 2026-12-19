@@ -18,7 +18,7 @@ where
             tracing::error!(operation = "server.run", service = name,
                 code = report.code(), truncated = report.truncated(), error = %report,
                 "Server terminated unexpectedly");
-            eprintln!("{name} failed: {report}");
+            crate::logger::stderr(format_args!("{name} failed: {report}"));
             ExitCode::FAILURE
         }
         Err(Failure::Signal(error)) => {
@@ -29,7 +29,7 @@ where
                 code = reason.code(),
                 "Could not receive stop signal"
             );
-            eprintln!("{name} stop signal failed: {}", reason.code());
+            crate::logger::stderr(format_args!("{name} stop signal failed: {}", reason.code()));
             ExitCode::FAILURE
         }
     }

@@ -27,12 +27,13 @@ use openh264::{
     },
     formats::YUVSlices,
 };
+use openh264_sys2::{ENCODER_OPTION_TRACE_LEVEL, WELS_LOG_QUIET, cmResultSuccess};
 use opus::{Application, Bitrate as OpusBitrate, Channels as OpusChannels, Encoder as OpusEncoder};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wire_codec::{WireDecode, nalu::split_annexb_nalus};
 
-use yams_diagnostics::{ResultExt, frame};
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::{
     cli::{SimulcastSpec, SyntheticArgs, SyntheticAudioChoice, SyntheticVideoChoice},
@@ -60,6 +61,30 @@ struct LayerEncoder {
     config_emitted: bool,
 }
 
+// The wrapper applies the trace level only after InitializeExt. Configure
+// it first so native diagnostics (including pointer values) cannot precede
+// a JSON report on stderr. Encoder failures are reported via Result below.
+fn configure_encoder_logging(encoder: &mut H264Encoder) {
+    let mut level = WELS_LOG_QUIET as u32;
+    // SAFETY: OpenH264 accepts this option before initialization. SetOption
+    // synchronously reads one uint32_t and does not retain the pointer.
+    // This changes only the per-encoder trace level, not encoding parameters.
+    let status = unsafe {
+        encoder.raw_api().set_option(
+            ENCODER_OPTION_TRACE_LEVEL,
+            std::ptr::from_mut(&mut level).cast(),
+        )
+    };
+    if status != cmResultSuccess {
+        tracing::warn!(
+            operation = "client.encoder_logging",
+            code = "openh264.trace_level",
+            status,
+            "Could not disable native encoder diagnostics"
+        );
+    }
+}
+
 impl LayerEncoder {
     fn new(
         rid: Option<String>,
@@ -76,9 +101,9 @@ impl LayerEncoder {
             .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
             .profile(Profile::Baseline)
             .skip_frames(false);
-        let encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config).ctx(
+        let mut encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config).ctx(
             ClientError::VideoEncoder,
-            |_| {
+            |error| {
                 frame!(
                     "client.open_h264",
                     width,
@@ -87,8 +112,10 @@ impl LayerEncoder {
                     gop,
                     bitrate = bps_u32
                 )
+                .with_reason(reason!("openh264.open", status = error.native_code()))
             },
         )?;
+        configure_encoder_logging(&mut encoder);
         let w = width as usize;
         let h = height as usize;
         let uv_len = (w / 2) * (h / 2);
@@ -125,7 +152,7 @@ impl LayerEncoder {
         let bs = self
             .encoder
             .encode(&slices)
-            .ctx(ClientError::VideoEncoder, |_| {
+            .ctx(ClientError::VideoEncoder, |error| {
                 frame!(
                     "client.encode_h264",
                     frame_idx,
@@ -133,6 +160,7 @@ impl LayerEncoder {
                     width = self.width,
                     height = self.height
                 )
+                .with_reason(reason!("openh264.encode", status = error.native_code()))
             })?;
         let mut annexb = Vec::with_capacity(4096);
         bs.write_vec(&mut annexb);
@@ -292,12 +320,14 @@ pub fn spawn_synthetic_source(
 
     let mut opus_encoder = if args.audio == SyntheticAudioChoice::Opus {
         let mut enc = OpusEncoder::new(OPUS_SAMPLE_RATE, OpusChannels::Stereo, Application::Audio)
-            .ctx(ClientError::AudioEncoder, |_| {
+            .ctx(ClientError::AudioEncoder, |error| {
                 frame!("client.open_opus", sample_rate = OPUS_SAMPLE_RATE)
+                    .with_reason(reason!("opus.open", status = error.code() as i32))
             })?;
         enc.set_bitrate(OpusBitrate::Bits(64_000))
-            .ctx(ClientError::AudioEncoder, |_| {
+            .ctx(ClientError::AudioEncoder, |error| {
                 frame!("client.configure_opus", bitrate = 64_000)
+                    .with_reason(reason!("opus.configure", status = error.code() as i32))
             })?;
         Some(enc)
     } else {
@@ -407,12 +437,13 @@ pub fn spawn_synthetic_source(
                 }
                 let encoded_len =
                     enc.encode(&pcm, &mut opus_out)
-                        .ctx(ClientError::AudioEncoder, |_| {
+                        .ctx(ClientError::AudioEncoder, |error| {
                             frame!(
                                 "client.encode_opus",
                                 timestamp_ns = next_audio_ns,
                                 samples = OPUS_FRAME_SAMPLES
                             )
+                            .with_reason(reason!("opus.encode", status = error.code() as i32))
                         })?;
                 let frame = MediaFrame::Audio {
                     frame_info: AudioFrameInfo::new(

@@ -13,6 +13,8 @@ fn setup_logger(level: &str) -> Result<(), LoggerError> {
     fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr)
+        // Avoid tracing's eprintln! fallback on a closed stderr pipe.
+        .log_internal_errors(false)
         .finish()
         .try_init()?;
     Ok(())
@@ -21,10 +23,10 @@ fn setup_logger(level: &str) -> Result<(), LoggerError> {
 fn main() {
     let cli = yam_client::cli::ClientCli::parse();
     if let Err(error) = setup_logger(&cli.global.log_level) {
-        eprintln!(
+        crate::logger::stderr(format_args!(
             "yam_client log initialization failed: {}",
             error.public_message()
-        );
+        ));
         process::exit(if matches!(error, LoggerError::Filter(_)) {
             2
         } else {
@@ -39,12 +41,12 @@ fn main() {
         .unwrap_or_else(|error| {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("client.runtime"));
-            eprintln!("failed to build client runtime ({report})");
+            crate::logger::stderr(format_args!("failed to build client runtime ({report})"));
             process::exit(1);
         });
 
     if let Err(err) = runtime.block_on(yam_client::run(cli)) {
-        eprintln!("yam_client failed: {}", err.public_message());
+        crate::logger::stderr(format_args!("yam_client failed: {}", err.public_message()));
         process::exit(1);
     }
 }

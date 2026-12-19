@@ -375,23 +375,65 @@ pub async fn http_get_json(
     url_str: &str,
     cfg: &HttpClientConfig,
 ) -> ClientResult<serde_json::Value> {
-    let url = Url::parse(url_str)?;
-    let client = HttpClient::<DefaultHttpBackend>::new(cfg.clone(), &url)?;
-    let (_final_url, head, mut conn) = client
-        .execute_with_tap(
-            &url,
-            HttpMethod::Get,
-            Vec::new(),
-            bytes::Bytes::new(),
-            Arc::new(std::sync::Mutex::new(NoopTap)),
+    get_discovery_json(&discovery_url(url_str)?, cfg).await
+}
+
+fn discovery_url(input: &str) -> ClientResult<Url> {
+    Url::parse(input).ctx(ClientError::DiscoveryUrl, |_| {
+        frame!("client.parse_discovery_url")
+    })
+}
+
+async fn get_discovery_json(url: &Url, cfg: &HttpClientConfig) -> ClientResult<serde_json::Value> {
+    const BODY_LIMIT: usize = 2 * 1024 * 1024;
+    let client = HttpClient::<DefaultHttpBackend>::new(cfg.clone(), url)
+        .ctx(ClientError::DiscoveryUrl, |e| {
+            frame!("client.discovery_scope").with_reason(e.reason())
+        })?;
+    // Both matrix and MoQ discovery must finish within one setup budget,
+    // including redirects and a peer that stops after sending the headers.
+    let mut stage = "request";
+    let body = tokio::time::timeout(cfg.connect_timeout, async {
+        let (_, head, mut conn) = client
+            .execute_with_tap(
+                url,
+                HttpMethod::Get,
+                Vec::new(),
+                bytes::Bytes::new(),
+                Arc::new(std::sync::Mutex::new(NoopTap)),
+            )
+            .await
+            .ctx(ClientError::DiscoveryRequest, |e| {
+                frame!("client.discovery_request").with_reason(e.reason())
+            })?;
+        // In particular a 404 confirms stream removal. Do not let an error
+        // body, which we never consume, obscure the final HTTP status.
+        if !(200..300).contains(&head.status) {
+            return Err(ClientError::DiscoveryStatus {
+                status: head.status,
+            });
+        }
+        stage = "body";
+        conn.collect_body(BODY_LIMIT)
+            .await
+            .ctx(ClientError::DiscoveryBody, |e| {
+                frame!(
+                    "client.discovery_body",
+                    status = head.status,
+                    limit = BODY_LIMIT
+                )
+                .with_reason(e.reason())
+            })
+    })
+    .await
+    .ctx(ClientError::DiscoveryTimeout, |_| {
+        frame!(
+            "client.discovery_timeout",
+            stage,
+            timeout_ms = u64::try_from(cfg.connect_timeout.as_millis()).unwrap_or(u64::MAX)
         )
-        .await?;
-    let body = conn.collect_body(2 * 1024 * 1024).await?;
-    if head.status < 200 || head.status >= 300 {
-        return Err(ClientError::DiscoveryStatus {
-            status: head.status,
-        });
-    }
+        .with_reason(reason!("client.timeout"))
+    })??;
     serde_json::from_slice(&body).ctx(ClientError::DiscoveryJson, |err| {
         frame!("client.decode_discovery", response_bytes = body.len()).with_reason(reason!(
             "client.invalid_json",
@@ -405,13 +447,18 @@ pub async fn fetch_server_info(
     base_or_endpoint: &str,
     cfg: &HttpClientConfig,
 ) -> ClientResult<ServerInfo> {
-    let trimmed = base_or_endpoint.trim_end_matches('/');
-    let url = if trimmed.ends_with("/rest/v1/server-info") {
-        trimmed.to_owned()
+    const ENDPOINT: &str = "/rest/v1/server-info";
+    let mut url = discovery_url(base_or_endpoint)?;
+    // Retain the exact query (including repeated or signed parameters).
+    // CredentialScope still validates the full URL before network access.
+    let base = url.path().trim_end_matches('/');
+    let path = if base.ends_with(ENDPOINT) {
+        base.to_owned()
     } else {
-        format!("{trimmed}/rest/v1/server-info")
+        format!("{base}{ENDPOINT}")
     };
-    let val = http_get_json(&url, cfg).await?;
+    url.set_path(&path);
+    let val = get_discovery_json(&url, cfg).await?;
     serde_json::from_value(val).ctx(ClientError::DiscoveryJson, |_| {
         frame!("client.parse_server_info")
     })
@@ -429,6 +476,120 @@ pub async fn discover_moq_hashes(global: &GlobalOpts) -> ClientResult<Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_appends_the_path_once_without_changing_the_signed_query() {
+        use client_utils::http::serve_get_responses;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api%2F1", listener.local_addr().unwrap());
+        let query = "?k=%2B%2F&k=test&sig=PRIVATE+/=";
+        let path = format!("/api%2F1/rest/v1/server-info{query}");
+        let reply = br#"{"moq":{"cert_sha256_hashes":["pin"]}}"#;
+        let responses: &[(&str, &[u8])] = &[(&path, reply), (&path, reply)];
+        let run = async {
+            for suffix in ["///", "/rest/v1/server-info/"] {
+                let global = GlobalOpts {
+                    moq_server_info: Some(format!("{base}{suffix}{query}")),
+                    ..Default::default()
+                };
+                assert_eq!(discover_moq_hashes(&global).await.unwrap(), ["pin"]);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(serve_get_responses(listener, responses), run);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_classifies_status_before_the_body_and_retains_stage_and_cause() {
+        use std::time::Duration;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use yams_diagnostics::find_source;
+
+        async fn failed_reply(reply: &[u8], stall: bool) -> ClientError {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/?sig=PRIVATE", listener.local_addr().unwrap());
+            let config = HttpClientConfig {
+                connect_timeout: Duration::from_millis(500),
+                ..Default::default()
+            };
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let mut len = 0;
+                while !request[..len].ends_with(b"\r\n\r\n") {
+                    let read = socket.read(&mut request[len..]).await.unwrap();
+                    assert!(read > 0);
+                    len += read;
+                }
+                socket.write_all(reply).await.unwrap();
+                // Keep the connection alive beyond the reply when requested.
+                if stall { Some(socket) } else { None }
+            };
+            let (_, response) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(server, fetch_server_info(&endpoint, &config))
+            })
+            .await
+            .unwrap();
+            let error = response.unwrap_err();
+            assert!(!format!("{error:?} {}", error.public_message()).contains("PRIVATE"));
+            error
+        }
+
+        let status = failed_reply(
+            b"HTTP/1.1 404 PRIVATE\r\nContent-Length: 9999999\r\n\r\n",
+            true,
+        )
+        .await;
+        assert!(matches!(
+            status,
+            ClientError::DiscoveryStatus { status: 404 }
+        ));
+        let stalled = failed_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{", true).await;
+        assert!(matches!(stalled, ClientError::DiscoveryTimeout(_)));
+        assert!(find_source::<tokio::time::error::Elapsed>(&stalled).is_some());
+        let message = stalled.public_message();
+        for field in ["client.timeout", "stage=body", "timeout_ms=500"] {
+            assert!(message.contains(field), "{message}");
+        }
+        for (reply, operation) in [
+            (&b"PRIVATE\r\n\r\n"[..], "client.discovery_request"),
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{"[..],
+                "client.discovery_body",
+            ),
+        ] {
+            let error = failed_reply(reply, false).await;
+            assert!(find_source::<client_utils::errors::ClientUtilsError>(&error).is_some());
+            let message = error.public_message();
+            assert!(message.contains(operation), "{message}");
+        }
+        let invalid = failed_reply(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nPRIVATE",
+            false,
+        )
+        .await;
+        assert!(matches!(invalid, ClientError::DiscoveryJson(_)));
+        assert!(find_source::<serde_json::Error>(&invalid).is_some());
+        let cfg = HttpClientConfig::default();
+        for raw in [
+            "http://PRIVATE:bad",
+            "http://PRIVATE@localhost/",
+            "http://localhost/#PRIVATE",
+        ] {
+            let err = fetch_server_info(raw, &cfg).await.unwrap_err();
+            assert!(matches!(err, ClientError::DiscoveryUrl(_)));
+            assert!(err.public_message().contains("client.invalid_url"));
+            assert!(!format!("{err:?} {}", err.public_message()).contains("PRIVATE"));
+        }
+    }
 
     #[test]
     fn bad_options_identify_the_entry_without_printing_credentials() {

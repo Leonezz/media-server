@@ -261,6 +261,9 @@ stun_client = { workspace = true }
 stun_server = { workspace = true }
 turn_server = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [features]
 default = []
 # Lightweight real-time process CPU% (user/sys) & RSS telemetry via getrusage (default off)

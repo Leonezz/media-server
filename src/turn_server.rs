@@ -21,10 +21,10 @@ async fn main() -> ExitCode {
         Ok(writer) => writer,
         Err(error) => {
             let error = LoggerError::from(error);
-            eprintln!(
+            crate::logger::stderr(format_args!(
                 "turn_server log initialization failed: {}",
                 error.public_message()
-            );
+            ));
             return ExitCode::FAILURE;
         }
     };
@@ -49,10 +49,10 @@ async fn main() -> ExitCode {
 
     if let Err(error) = registry.try_init() {
         let error = LoggerError::from(error);
-        eprintln!(
+        crate::logger::stderr(format_args!(
             "turn_server log initialization failed: {}",
             error.public_message()
-        );
+        ));
         return ExitCode::FAILURE;
     }
     signal::run("turn_server", turn_server::app_run).await

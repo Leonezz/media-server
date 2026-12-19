@@ -8,7 +8,7 @@ use yams_diagnostics::{ResultExt, frame};
 use crate::{
     cli::{
         AudioCodecExpect, GlobalOpts, IcePolicyChoice, MatrixArgs, MatrixEgress, MatrixIngest,
-        MoqFetchModeChoice, MoqPublishModeChoice, MoqUnderlayChoice, OutputFormat, PullAssertions,
+        MoqFetchModeChoice, MoqPublishModeChoice, MoqUnderlayChoice, PullAssertions,
         RtspTransportMode, SimulcastSpec, SyntheticArgs, TimedLayerSwitch, VideoCodecExpect,
         WhepModeChoice,
     },
@@ -1034,7 +1034,9 @@ impl StreamCheck {
                 let request = http_get_json(url.as_str(), &cfg);
                 let response = tokio::time::timeout_at(deadline, request)
                     .await
-                    .map_err(|_| ClientError::Timeout("checking stream state"))?;
+                    .ctx(ClientError::DiscoveryTimeout, |_| {
+                        frame!("matrix.request_timeout")
+                    })?;
                 // A valid pending snapshot supersedes a transient request error.
                 failure = match self.satisfied(response) {
                     Ok(true) => return Ok(()),
@@ -1153,46 +1155,47 @@ async fn matrix_probe_retries_transient_snapshots_and_bounds_a_stalled_exchange(
 pub async fn run(global: GlobalOpts, args: MatrixArgs) -> ClientResult<()> {
     let format = global.format;
     let report = execute(global, args).await?;
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        OutputFormat::Text => {
-            println!(
-                "YAMS Matrix Report ({}) : {}/{} passed",
-                report.http_url, report.passed, report.total
-            );
-            println!(
+    let output = super::emit_report("matrix", false, format, &report, |out| {
+        writeln!(
+            out,
+            "YAMS Matrix Report ({}) : {}/{} passed",
+            report.http_url, report.passed, report.total
+        )?;
+        writeln!(
+            out,
+            "{:<28} {:<8} {:<7} {:<7} {:<8} {:<8} {:<8}",
+            "CASE", "STATUS", "INTRO", "CLEAN", "TTFF(ms)", "VIDEO", "AUDIO"
+        )?;
+        for case in &report.cases {
+            let status = if case.passed { "PASS" } else { "FAIL" };
+            let ttff = case
+                .stats
+                .as_ref()
+                .and_then(|s| s.ttff_ms)
+                .map_or_else(|| "-".into(), |v| v.to_string());
+            let vf = case
+                .stats
+                .as_ref()
+                .map_or_else(|| "-".into(), |s| s.video_frames.to_string());
+            let af = case
+                .stats
+                .as_ref()
+                .map_or_else(|| "-".into(), |s| s.audio_frames.to_string());
+            writeln!(
+                out,
                 "{:<28} {:<8} {:<7} {:<7} {:<8} {:<8} {:<8}",
-                "CASE", "STATUS", "INTRO", "CLEAN", "TTFF(ms)", "VIDEO", "AUDIO"
-            );
-            for case in &report.cases {
-                let status = if case.passed { "PASS" } else { "FAIL" };
-                let ttff = case
-                    .stats
-                    .as_ref()
-                    .and_then(|s| s.ttff_ms)
-                    .map_or_else(|| "-".into(), |v| v.to_string());
-                let vf = case
-                    .stats
-                    .as_ref()
-                    .map_or_else(|| "-".into(), |s| s.video_frames.to_string());
-                let af = case
-                    .stats
-                    .as_ref()
-                    .map_or_else(|| "-".into(), |s| s.audio_frames.to_string());
-                println!(
-                    "{:<28} {:<8} {:<7} {:<7} {:<8} {:<8} {:<8}",
-                    case.name, status, case.introspected, case.cleaned_up, ttff, vf, af
-                );
-                if let Some(err) = &case.error {
-                    println!("  -> error: {err}");
-                }
+                case.name, status, case.introspected, case.cleaned_up, ttff, vf, af
+            )?;
+            if let Some(err) = &case.error {
+                writeln!(out, "  -> error: {err}")?;
             }
         }
-    }
-    if report.failed > 0 {
-        return Err(ClientError::MatrixFailed(report.failed));
-    }
-    Ok(())
+        Ok(())
+    });
+    let outcome = if report.failed > 0 {
+        Err(ClientError::MatrixFailed(report.failed))
+    } else {
+        Ok(())
+    };
+    super::finish_report(outcome, output)
 }

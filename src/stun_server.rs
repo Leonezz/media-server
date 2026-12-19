@@ -93,10 +93,10 @@ async fn main() -> ExitCode {
 
         if let Err(error) = registry.try_init() {
             let error = LoggerError::from(error);
-            eprintln!(
+            crate::logger::stderr(format_args!(
                 "stun_server log initialization failed: {}",
                 error.public_message()
-            );
+            ));
             return ExitCode::FAILURE;
         }
     }

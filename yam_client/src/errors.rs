@@ -20,6 +20,20 @@ pub enum RollbackFailure {
     Remove(#[source] io::Error),
 }
 
+#[derive(Debug, Error)]
+pub enum TurnConfigError {
+    #[error("only turn:// is supported by the UDP probe")]
+    Scheme,
+    #[error("missing TURN server host")]
+    MissingHost,
+    #[error("TURN --count must be positive")]
+    EmptyProbe,
+    #[error("TURN --payload-bytes must be in 8..=65535, got {0}")]
+    PayloadBytes(usize),
+    #[error("TURN --timeout must be positive")]
+    ZeroTimeout,
+}
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -32,6 +46,24 @@ pub enum ClientError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
+    #[context]
+    #[error("could not stage recording")]
+    RecordingOpen,
+    #[context]
+    #[error("could not flush recording")]
+    RecordingFlush,
+    #[context]
+    #[error("could not sync recording")]
+    RecordingSync,
+    #[context]
+    #[error("could not stage packet capture")]
+    TapOpen,
+    #[context]
+    #[error("could not write packet capture")]
+    TapWrite,
+    #[context]
+    #[error("could not finalize packet capture")]
+    TapFinish,
     #[error("recording publication failed with {} rollback error(s)", .failures.len())]
     RecordingRollback {
         source: io::Error,
@@ -75,6 +107,10 @@ pub enum ClientError {
     #[error("moq client error: {0}")]
     Moq(#[from] moq_client::errors::MoqClientError),
 
+    #[error("{0}")]
+    TurnConfig(#[from] TurnConfigError),
+    #[error("TURN echo lost packets: queued={queued}, received={received}")]
+    TurnLoss { queued: usize, received: usize },
     #[context(from = turn_client::errors::TurnClientError)]
     #[error("TURN transaction failed")]
     Turn,
@@ -130,14 +166,33 @@ pub enum ClientError {
     #[context]
     #[error("invalid --ca-cert")]
     Certificate,
+    #[context]
+    #[error("invalid discovery URL")]
+    DiscoveryUrl,
+    #[context]
+    #[error("server discovery request failed")]
+    DiscoveryRequest,
+    #[context]
+    #[error("could not read server discovery body")]
+    DiscoveryBody,
+    #[context]
+    #[error("server discovery deadline exceeded")]
+    DiscoveryTimeout,
     #[error("server discovery returned HTTP {status}")]
     DiscoveryStatus { status: u16 },
     #[context]
     #[error("invalid discovery response")]
     DiscoveryJson,
 
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
+    #[context]
+    #[error("could not encode command report")]
+    ReportJson,
+    #[context]
+    #[error("could not write command report")]
+    ReportWrite,
+    #[context]
+    #[error("could not flush command report")]
+    ReportFlush,
 
     #[error("pipeline timed out: {0}")]
     Timeout(&'static str),
@@ -191,7 +246,7 @@ impl ClientError {
             | Self::AssertionFailed(_)
             | Self::SinkClosed
             | Self::DiscoveryStatus { .. } => return self.to_string(),
-            Self::IceServer { .. } => {
+            Self::IceServer { .. } | Self::TurnConfig(_) | Self::TurnLoss { .. } => {
                 let report = DiagnosticReport::capture(self).with_fallback(self.reason());
                 return format!("{self} ({report})");
             }
@@ -246,6 +301,18 @@ impl ClientError {
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(error) => error.diagnostic_or("client.moq"),
+            Self::TurnConfig(error) => match error {
+                TurnConfigError::Scheme => reason!("turn.scheme"),
+                TurnConfigError::MissingHost => reason!("turn.missing_host"),
+                TurnConfigError::EmptyProbe => reason!("turn.count"),
+                TurnConfigError::PayloadBytes(bytes) => {
+                    reason!("turn.payload_bytes", bytes = *bytes)
+                }
+                TurnConfigError::ZeroTimeout => reason!("turn.timeout_value"),
+            },
+            Self::TurnLoss { queued, received } => {
+                reason!("turn.echo_loss", queued = *queued, received = *received)
+            }
             Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
                 .and_then(Diagnostic::diagnostic)
                 .unwrap_or_else(|| reason!("client.turn")),
@@ -263,7 +330,10 @@ impl ClientError {
             Self::Mp4Input(_) => reason!("mp4.input"),
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
-            Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
+            Self::DiscoveryUrl(_) => reason!("client.invalid_url"),
+            Self::DiscoveryTimeout(_) => reason!("client.timeout"),
+            Self::DiscoveryJson(_) => reason!("client.invalid_json"),
+            Self::ReportJson(_) => reason!("client.report_json"),
             Self::SinkClosed => reason!("client.sink_closed"),
             Self::IceServer { source, .. } => source.diagnostic_or("client.ice_server"),
             Self::InvalidArgument(_) => reason!("client.invalid_argument"),

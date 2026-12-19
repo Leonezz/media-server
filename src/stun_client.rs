@@ -1,18 +1,27 @@
-use std::{net::IpAddr, process::ExitCode};
+use std::{
+    io::{self, Write},
+    net::IpAddr,
+    process::ExitCode,
+};
 use stun_client::{
     config::AppConfig,
     errors::{AppError, AppResult},
 };
 use time::macros::format_description;
 use tracing_subscriber::{EnvFilter, fmt::time::LocalTime, util::SubscriberInitExt};
-use yams_diagnostics::ResultExt;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("stun_client failed: {}", error.public_message());
+            // No remaining sink if stderr itself is closed. Preserve failure status.
+            let _ = writeln!(
+                io::stderr().lock(),
+                "stun_client failed: {}",
+                error.public_message()
+            );
             ExitCode::FAILURE
         }
     }
@@ -108,16 +117,26 @@ async fn run() -> AppResult<()> {
             )
             .compact()
             .with_ansi(true)
+            .with_writer(io::stderr)
+            .log_internal_errors(false)
             .finish()
             .try_init()
             .at(AppError::Logger)?;
     }
     if let Some(addr) = stun_client::app_run(config, tokio::signal::ctrl_c()).await? {
-        println!(
+        let mut output = io::stdout().lock();
+        writeln!(
+            output,
             "bind test success, mapped address: [{}]:{}",
             addr.ip(),
             addr.port()
-        );
+        )
+        .ctx(AppError::Report, |e| {
+            frame!("stun.write_report").with_reason(e.diagnostic())
+        })?;
+        output.flush().ctx(AppError::Report, |e| {
+            frame!("stun.flush_report").with_reason(e.diagnostic())
+        })?;
     }
     Ok(())
 }

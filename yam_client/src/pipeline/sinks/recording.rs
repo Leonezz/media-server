@@ -13,7 +13,7 @@ use tempfile::{NamedTempFile, TempDir, TempPath};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use yams_diagnostics::{ResultExt, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
@@ -140,17 +140,53 @@ pub(crate) struct PreparedRecording {
     temporary: TempPath,
 }
 
-pub(crate) fn stage_file(target: &Path) -> io::Result<BufWriter<NamedTempFile>> {
-    NamedTempFile::with_prefix_in(".yams-tmp-", parent(target)).map(BufWriter::new)
+// Write to File directly. NamedTempFile wraps write errors with a path
+// and hides the OS error code. TempPath still owns removal on every exit.
+pub(crate) struct StagedRecording {
+    pub(crate) writer: BufWriter<fs::File>,
+    target: PathBuf,
+    temporary: TempPath,
 }
 
-impl PreparedRecording {
-    pub(crate) fn finish(target: PathBuf, writer: BufWriter<NamedTempFile>) -> io::Result<Self> {
-        let file = writer.into_inner().map_err(|e| e.into_error())?;
-        file.as_file().sync_all()?;
+impl StagedRecording {
+    pub(crate) fn open(target: PathBuf) -> io::Result<Self> {
+        let (file, temporary) =
+            NamedTempFile::with_prefix_in(".yams-tmp-", parent(&target))?.into_parts();
         Ok(Self {
+            writer: BufWriter::new(file),
             target,
-            temporary: file.into_temp_path(),
+            temporary,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_read_only(&mut self, capacity: usize) {
+        self.writer = BufWriter::with_capacity(capacity, fs::File::open(&self.temporary).unwrap());
+    }
+
+    pub(crate) fn discard(self) {
+        // Do not retry a failed write on BufWriter::drop.
+        drop(self.writer.into_parts());
+    }
+
+    pub(crate) fn finish(self) -> ClientResult<PreparedRecording> {
+        let file = self
+            .writer
+            .into_inner()
+            .map_err(|error| {
+                let (cause, writer) = error.into_parts();
+                drop(writer.into_parts());
+                cause
+            })
+            .ctx(ClientError::RecordingFlush, |e| {
+                frame!("recording.flush").with_reason(e.diagnostic())
+            })?;
+        file.sync_all().ctx(ClientError::RecordingSync, |e| {
+            frame!("recording.sync").with_reason(e.diagnostic())
+        })?;
+        Ok(PreparedRecording {
+            target: self.target,
+            temporary: self.temporary,
         })
     }
 }
@@ -260,7 +296,7 @@ pub(super) fn spawn_recording(
     target: PathBuf,
     cancel: CancellationToken,
     write: impl FnOnce(
-        &mut BufWriter<NamedTempFile>,
+        &mut BufWriter<fs::File>,
         mpsc::Receiver<MediaFrame>,
         CancellationToken,
     ) -> ClientResult<SinkReport>
@@ -272,14 +308,22 @@ pub(super) fn spawn_recording(
     let worker_stop = stop.clone();
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let mut writer = stage_file(&target)?;
-        let mut report = write(&mut writer, rx, worker_stop)?;
-        report.target = Some(target.display().to_string());
+        let mut staged = StagedRecording::open(target).ctx(ClientError::RecordingOpen, |e| {
+            frame!("recording.stage").with_reason(e.diagnostic())
+        })?;
+        let mut report = match write(&mut staged.writer, rx, worker_stop) {
+            Ok(report) => report,
+            Err(error) => {
+                staged.discard();
+                return Err(error);
+            }
+        };
+        report.target = Some(staged.target.display().to_string());
         if report.bytes_sent == 0 {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(SinkCompletion::Complete(report));
         }
-        let file = PreparedRecording::finish(target, writer)?;
+        let file = staged.finish()?;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(SinkCompletion::Prepared(file, report))
     });
