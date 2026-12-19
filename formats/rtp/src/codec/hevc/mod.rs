@@ -1349,7 +1349,7 @@ mod tests {
         let mut params = RtpHevcFmtp::try_from(&cfg).unwrap();
         params.sprop_vps.clear();
         params.sprop_sps.clear();
-        let prefix = format!("扩展=PRIVATE_VALUE;{params}, ");
+        let prefix = format!("\u{2603}\u{2606}=PRIVATE_VALUE;{params}, ");
         let raw = format!("{prefix}PRIVATE_VALUE");
         let inspected = RtpHevcFmtp::inspect_text(&raw);
         let first = inspected.tree.find_by_path("sprop-pps[0]").unwrap();

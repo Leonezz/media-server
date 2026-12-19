@@ -242,8 +242,7 @@ fn numeric_overflow_retains_the_parse_error_and_the_original_byte_offset() {
     use std::num::{IntErrorKind, ParseIntError};
     use yams_diagnostics::{Diagnostic, Value, find_source};
 
-    let text =
-        "#EXTM3U\r\n# 中文\r\n#EXT-X-STREAM-INF:BANDWIDTH=99999999999999999999999999\r\nv.m3u8\r\n";
+    let text = "#EXTM3U\r\n# \u{2603}\u{2606}\r\n#EXT-X-STREAM-INF:BANDWIDTH=99999999999999999999999999\r\nv.m3u8\r\n";
     let inspected = HlsPlaylist::inspect_text(text);
     let offset = text.find("999").unwrap();
     for error in [

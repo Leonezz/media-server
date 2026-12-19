@@ -53,7 +53,7 @@ mod tests {
 
         let field = FormatParameters {
             fmt: 99,
-            params: "其他=PRIVATE_FIELD;max-fs=PRIVATE_FIELD".into(),
+            params: "\u{2603}\u{2606}=PRIVATE_FIELD;max-fs=PRIVATE_FIELD".into(),
         };
         let error = RtpH264Fmtp::try_from(&field).unwrap_err();
         assert!(matches!(

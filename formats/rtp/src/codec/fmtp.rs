@@ -218,7 +218,7 @@ mod tests {
         field: &str,
         variant: fn(&RtpError) -> bool,
     ) {
-        let prefix = format!("扩展 = PRIVATE_NUMBER ; {key} = ");
+        let prefix = format!("\u{2603}\u{2606} = PRIVATE_NUMBER ; {key} = ");
         let text = format!("{prefix}PRIVATE_NUMBER ; ignored=1");
         let inspected = T::inspect_text(&text);
         let node = inspected.tree.find_by_path(field).unwrap();
@@ -261,7 +261,8 @@ mod tests {
         use wire_codec::TextInspectWith;
 
         let mut sdp =
-            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=演示 PRIVATE_BAD\r\nt=0 0\r\n".to_owned();
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=\u{2603}\u{2606} PRIVATE_BAD\r\nt=0 0\r\n"
+                .to_owned();
         let cases = [
             ("video", "H264/90000", "max-fs", "rtp_h264_fmtp.max_fs"),
             ("video", "HEVC/90000", "profile-id", "hevc_fmtp.profile-id"),
@@ -349,7 +350,7 @@ mod tests {
 
     #[test]
     fn parameters_cover_original_separators_and_keep_unknown_extensions_opaque() {
-        let raw = " 空 = 未知 ; MAX-FR = 30 ;; bare ;max-fs=12; ";
+        let raw = " \u{2602} = \u{2603}\u{2606} ; MAX-FR = 30 ;; bare ;max-fs=12; ";
         let report = RtpVp8Fmtp::inspect_text(raw);
         let value = report.parsed.unwrap();
         assert_eq!(value, raw.parse::<RtpVp8Fmtp>().unwrap());

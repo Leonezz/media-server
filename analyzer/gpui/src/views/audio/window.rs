@@ -381,9 +381,11 @@ pub(super) fn transport(
             )
             .when_some(context.playback_error.as_ref(), |el, error| {
                 el.child(
-                    div()
-                        .text_color(colors::danger())
-                        .child(format!("{error}，仍可查看分析结果")),
+                    div().text_color(colors::danger()).child(
+                        analyzer_app::messages::TEXT
+                            .audio_fallback
+                            .replace("{message}", error.user_message()),
+                    ),
                 )
             }),
     )
