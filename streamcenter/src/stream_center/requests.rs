@@ -14,8 +14,8 @@ use super::{StreamCenterEvent, handle::Dispatch};
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        IngressSender, LayerSelectionResult, PublicationKey, StreamDescription, SubscribeRequest,
-        Subscription, SubscriptionId,
+        IngressSender, LayerSelectionResult, PublicationId, PublicationKey, StreamDescription,
+        SubscribeRequest, Subscription, SubscriptionId,
     },
 };
 
@@ -97,8 +97,22 @@ pub(crate) struct CleanupTicket {
     pub(super) abort: AbortHandle,
 }
 impl CleanupTicket {
-    pub(super) fn invariant_failed(&self) {
-        tracing::error!("reserved cleanup slot unavailable, aborting source");
+    pub(super) fn invariant_failed(
+        &self,
+        queue: &'static str,
+        publication_id: PublicationId,
+        subscribe_id: Option<SubscriptionId>,
+    ) {
+        tracing::error!(
+            operation = "stream.cleanup",
+            code = "stream.cleanup_queue_full",
+            queue,
+            cleanup = if subscribe_id.is_some() { "unsubscribe" } else { "stop" },
+            publication_id = %publication_id,
+            subscribe_id = subscribe_id.map(tracing::field::display),
+            task_id = %self.abort.id(),
+            "Reserved cleanup slot unavailable, aborting source"
+        );
         self.abort.abort();
     }
 }
@@ -182,8 +196,15 @@ impl super::StreamSourceHandles {
         Ok((slot, quota))
     }
     pub(super) fn cleanup(&self, command: SourceCommand) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.signal_sender.try_send(command) {
-            self.ticket.invariant_failed();
+        if let Err(mpsc::error::TrySendError::Full(command)) = self.signal_sender.try_send(command)
+        {
+            // Only Stop and Unsubscribe use reserved slots. Ordinary commands use reserve().
+            let subscribe_id = match &command {
+                SourceCommand::Unsubscribe { id, .. } => Some(*id),
+                _ => None,
+            };
+            self.ticket
+                .invariant_failed("source", self.publication_id, subscribe_id);
         }
     }
     pub(super) fn stop(&mut self, writer: Option<IngressSender>) {

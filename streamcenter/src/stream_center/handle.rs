@@ -180,10 +180,16 @@ impl Dispatch {
     pub(crate) fn cleanup(&self, cleanup: Cleanup, ticket: Arc<CleanupTicket>) {
         match self {
             Self::Registry { tx, .. } => {
-                if let Err(mpsc::error::TrySendError::Full(CenterCommand::Cleanup(_, ticket))) =
-                    tx.try_send(CenterCommand::Cleanup(cleanup, ticket))
+                if let Err(mpsc::error::TrySendError::Full(CenterCommand::Cleanup(
+                    cleanup,
+                    ticket,
+                ))) = tx.try_send(CenterCommand::Cleanup(cleanup, ticket))
                 {
-                    ticket.invariant_failed();
+                    let (publication_id, subscribe_id) = match &cleanup {
+                        Cleanup::Stop(key, _) => (key.id, None),
+                        Cleanup::Unsubscribe(key, id) => (key.id, Some(*id)),
+                    };
+                    ticket.invariant_failed("registry", publication_id, subscribe_id);
                 }
             }
             #[cfg(feature = "test-support")]
