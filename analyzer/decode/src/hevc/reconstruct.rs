@@ -184,10 +184,11 @@ fn begin_picture(unit: &AccessUnit<'_>) -> rusty_h265::Result<CurrentPicture> {
     let pps = Arc::new(parse_pps(&params.pps.rbsp_payload())?);
     // The low-level slice interface leaves activation and resource limits to
     // the caller. Check both before creating tile maps, sample planes or CTUs.
-    if sps.chroma_format_idc != 1
-        || sps.bit_depth_luma != sps.bit_depth_chroma
-        || !matches!(sps.bit_depth_luma, 8 | 10 | 12)
-    {
+    if !analyzer_core::model::supports_hevc_preview_format(
+        sps.chroma_format_idc,
+        sps.bit_depth_luma,
+        sps.bit_depth_chroma,
+    ) {
         return Err(Error::unsupported(
             "preview requires 4:2:0 with 8, 10 or 12 bits per component",
         ));

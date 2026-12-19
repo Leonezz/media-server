@@ -17,7 +17,7 @@ pub use layers::{SyntaxLayer, SyntaxLayers, SyntaxScope, TimingMode};
 mod overview;
 pub use overview::{
     EvidenceAction, OverviewClock, OverviewImages, OverviewList, OverviewProjection,
-    OverviewSource, OverviewTrack,
+    OverviewSource, OverviewTrack, format_track_capability_reason,
 };
 mod prediction;
 mod presentation;

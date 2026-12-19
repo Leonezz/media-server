@@ -32,8 +32,27 @@ fn track_type(track: &MediaTrack) -> (IconName, Cow<'static, str>, String) {
         TrackKind::Audio => (IconName::AudioLines, t!("action_audio")),
         TrackKind::Script => (IconName::FileCode, t!("overview_metadata")),
         TrackKind::Signaling => (IconName::Radio, t!("present_signaling")),
+        TrackKind::Unknown => (IconName::FileCode, t!("overview_unknown_track")),
     };
     let mut details = vec![track.codec.short_name().to_owned()];
+    if let Some(info) = &track.container_info {
+        details.push(info.handler_fourcc.clone());
+        if let Some(entry) = &info.sample_entry_fourcc {
+            details.push(entry.clone());
+        }
+        if let Some(oti) = info.esds_object_type_indication {
+            details.push(format!("OTI 0x{oti:02X}"));
+        }
+        if let Some(lang) = &info.language {
+            details.push(lang.clone());
+        }
+        if info.flags.is_some_and(|flags| !flags.enabled) {
+            details.push(t!("overview_track_disabled").into_owned());
+        }
+        if info.encrypted {
+            details.push(t!("overview_track_encrypted").into_owned());
+        }
+    }
     if let (Some(width), Some(height)) = (track.width, track.height) {
         details.push(format!("{width} × {height}"));
     }
@@ -314,16 +333,28 @@ fn source_strip(
 
 fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoElement + use<> {
     let track = item.track;
+    let display_track = track.source_track_id.unwrap_or(track.id.0);
     let (icon, name, mut details) = track_type(track);
     if let Some(init) = item.initialization {
         details.push_str(&format!("   ·   moov #{}", init.0));
+    }
+    if let Some(reason) = &item.status_reason {
+        details.push_str(&format!("   ·   {reason}"));
     }
     let color = match track.kind {
         TrackKind::Video => colors::field(),
         TrackKind::Audio => colors::audio(),
         _ => colors::text_secondary(),
     };
-    let count = t!("overview_records", count = item.records).into_owned();
+    let count = if track.container_info.is_some() && item.indexed_samples > 0 {
+        t!("overview_indexed_samples", count = item.indexed_samples).into_owned()
+    } else if item.indexed_samples == 0
+        && let Some(declared) = item.declared_samples
+    {
+        t!("overview_declared_samples", count = declared).into_owned()
+    } else {
+        t!("overview_records", count = item.records).into_owned()
+    };
     let command = item.open.clone();
     let target = services.clone();
     action_row(
@@ -333,15 +364,18 @@ fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoEleme
             kind = name,
             codec = details,
             details = count,
-            track = track.id.0
+            track = display_track
         )
         .into_owned(),
     )
     .child(symbol(icon, color))
     .child(label_pair(
-        t!("overview_track", kind = name, track = track.id.0).into_owned(),
+        t!("overview_track", kind = name, track = display_track).into_owned(),
         details,
     ))
+    .when_some(item.status.clone(), |el, status| {
+        el.child(StatusBadge::new(status).tint(colors::warning()))
+    })
     .child(
         div()
             .flex_none()

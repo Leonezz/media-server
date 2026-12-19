@@ -56,6 +56,7 @@ impl StagePresenter for ConfigStagePresenter {
                             TrackKind::Audio => t!("action_audio"),
                             TrackKind::Script => t!("present_script"),
                             TrackKind::Signaling => t!("present_signaling"),
+                            TrackKind::Unknown => t!("overview_unknown_track"),
                         };
                         let params = match (t.width, t.height, t.sample_rate, t.channels) {
                             (Some(w), Some(h), _, _) => format!("{w}×{h}"),

@@ -5,6 +5,7 @@ pub mod cmaf;
 pub mod demux;
 pub mod errors;
 pub mod fragment;
+pub mod inventory;
 pub mod live;
 pub mod mux;
 pub mod stream;

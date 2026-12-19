@@ -183,6 +183,9 @@ pub(super) fn ingest_ivf_observed(
             height: Some(height),
             sample_rate: None,
             channels: None,
+            source_track_id: None,
+            init_packet: None,
+            container_info: None,
         }],
         ..Default::default()
     };
