@@ -147,18 +147,39 @@ fn emit(
 }
 
 #[derive(Serialize)]
+struct DoctorDiagnosticCounts {
+    total_events: usize,
+    group_count: usize,
+    error_count: usize,
+    warning_count: usize,
+    info_count: usize,
+}
+
+#[derive(Serialize)]
 struct DoctorJsonReport<'a> {
     session: &'a str,
     summary: &'a crate::model::SessionSummary,
+    diagnostic_counts: DoctorDiagnosticCounts,
     tracks: &'a [crate::model::MediaTrack],
+    diagnostic_groups: &'a [crate::DiagnosticGroup],
     diagnostics: &'a crate::SnapshotVec<crate::DiagnosticIssue>,
 }
 
 pub fn export_doctor_json(session: &AnalysisSession) -> AnalyzerResult<String> {
+    let diagnostic_groups = session.diagnostic_groups();
+    let diagnostic_counts = DoctorDiagnosticCounts {
+        total_events: session.diagnostics.len(),
+        group_count: diagnostic_groups.len(),
+        error_count: session.summary.error_count,
+        warning_count: session.summary.warning_count,
+        info_count: session.summary.info_count,
+    };
     let report = DoctorJsonReport {
         session: &session.name,
         summary: &session.summary,
+        diagnostic_counts,
         tracks: &session.tracks,
+        diagnostic_groups,
         diagnostics: &session.diagnostics,
     };
     serde_json::to_string_pretty(&report).ctx(AnalyzerError::DoctorJson, |_| {
@@ -172,10 +193,13 @@ pub fn export_doctor_json(session: &AnalysisSession) -> AnalyzerResult<String> {
 
 pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
     let mut out = String::new();
+    let groups = session.diagnostic_groups();
+    let total_events = session.diagnostics.len();
+    let group_word = if groups.len() == 1 { "group" } else { "groups" };
     let _ = writeln!(out, "# YAMS Stream Doctor Report: `{}`\n", session.name);
     let _ = writeln!(
         out,
-        "- **Format**: {}\n- **Size**: {} bytes\n- **Duration**: {} ms\n- **Frames**: {} ({} keyframes)\n- **Issues**: {} errors, {} warnings\n",
+        "- **Format**: {}\n- **Size**: {} bytes\n- **Duration**: {} ms\n- **Frames**: {} ({} keyframes)\n- **Diagnostics**: {} errors, {} warnings, {} observations ({total_events} total events across {} {group_word})\n",
         session.summary.format.short_label(),
         session.summary.total_bytes,
         session.summary.duration_ms,
@@ -183,6 +207,8 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
         session.summary.keyframe_count,
         session.summary.error_count,
         session.summary.warning_count,
+        session.summary.info_count,
+        groups.len(),
     );
 
     let _ = writeln!(out, "## Tracks");
@@ -192,14 +218,28 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
             .track_frames(track.id)
             .len()
             .saturating_sub(session.track_configs(track.id).len());
+        let gop_range = session
+            .track_gop_stats(track.id)
+            .and_then(|s| crate::format_duration_range_ms(s.min_interval_ms, s.max_interval_ms));
         if let Some(info) = &track.container_info {
+            let mut details = info.describe_details(indexed_samples);
+            if let Some(range) = gop_range {
+                let _ = write!(details, "; GOP {range}");
+            }
             let _ = writeln!(
                 out,
-                "- `--track {track_num}` {} ({:?}, {}) — {}",
+                "- `--track {track_num}` {} ({:?}, {}) — {details}",
                 track.label,
                 track.kind,
                 track.codec.short_name(),
-                info.describe_details(indexed_samples)
+            );
+        } else if let Some(range) = gop_range {
+            let _ = writeln!(
+                out,
+                "- `--track {track_num}` {} ({:?}, {}) — GOP {range}",
+                track.label,
+                track.kind,
+                track.codec.short_name(),
             );
         } else {
             let _ = writeln!(
@@ -212,15 +252,59 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
         }
     }
 
-    let _ = writeln!(out, "\n## Diagnostics ({})", session.diagnostics.len());
-    if session.diagnostics.is_empty() {
-        let _ = writeln!(out, "_No anomalies detected._");
+    let _ = writeln!(
+        out,
+        "\n## Diagnostic Groups ({} {group_word}, {total_events} events)",
+        groups.len(),
+    );
+    if groups.is_empty() {
+        let _ = writeln!(out, "_No anomalies or observations detected._");
     } else {
-        for issue in &session.diagnostics {
-            let frame_ref = issue
-                .frame_id
-                .map(|id| format!("frame #{}", id.0))
+        for group in groups {
+            let scope = group
+                .track_id
+                .map(|id| format!("track #{}", id.0))
+                .or_else(|| group.stream_label.clone())
                 .unwrap_or_else(|| "session".to_owned());
+            let worst = match (group.worst_frame_id, group.worst_packet_id) {
+                (Some(frame), _) => format!("frame #{}", frame.0),
+                (None, Some(packet)) => format!("packet #{}", packet.0),
+                (None, None) => "session".to_owned(),
+            };
+            let mut details = vec![format!("{} occurrences", group.count)];
+            if let Some(range) =
+                crate::format_duration_range_ms(group.min_measured_ms, group.max_measured_ms)
+            {
+                details.push(format!("range {range}"));
+            }
+            if let Some(threshold) = group.threshold_ms {
+                details.push(format!("threshold {threshold} ms"));
+            }
+            match group.worst_timestamp_ms {
+                Some(ts) => details.push(format!("worst {worst} @ {ts} ms")),
+                None => details.push(format!("worst {worst}")),
+            }
+            let _ = writeln!(
+                out,
+                "- **[{}] `{}`** ({}; {}): {} — {}",
+                group.severity.label(),
+                group.code,
+                scope,
+                details.join("; "),
+                group.title,
+                group.summary,
+            );
+        }
+    }
+
+    if !session.diagnostics.is_empty() {
+        let _ = writeln!(out, "\n## All Diagnostic Events ({total_events})");
+        for issue in &session.diagnostics {
+            let frame_ref = match (issue.frame_id, issue.packet_id) {
+                (Some(id), _) => format!("frame #{}", id.0),
+                (None, Some(id)) => format!("packet #{}", id.0),
+                (None, None) => "session".to_owned(),
+            };
             let _ = writeln!(
                 out,
                 "- **[{}] `{}`** ({}): {} — {}",

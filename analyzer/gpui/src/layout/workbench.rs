@@ -207,6 +207,8 @@ impl AnalyzerWorkbench {
                     self.services
                         .dispatch(AppCommand::SwitchTab(*id), Some(window), cx);
                 }
+                self.services
+                    .dispatch(AppCommand::ClearProblemGroupFilter, Some(window), cx);
                 self.show_view(AnalysisView::Bitstream, window, cx);
                 self.services.dispatch(
                     AppCommand::SetInspectorTab(analyzer_app::InspectorTab::Problems),

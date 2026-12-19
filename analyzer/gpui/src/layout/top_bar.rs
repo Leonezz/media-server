@@ -104,10 +104,20 @@ impl TopBar {
                 let id = active.id;
                 let problems = owner.clone();
                 let close = services.clone();
-                let total = active.session.diagnostics.len();
+                let actionable = active.session.summary.actionable_count();
+                let infos = active.session.summary.info_count;
+                let item_label = if actionable == 0 && infos > 0 {
+                    t!("top_notes", count = infos).into_owned()
+                } else if actionable > 0 && infos > 0 {
+                    t!("top_issues_with_notes", count = actionable, notes = infos).into_owned()
+                } else if actionable > 0 {
+                    t!("top_issues", count = actionable).into_owned()
+                } else {
+                    t!("top_diagnostics_zero").into_owned()
+                };
                 menu.separator()
                     .item(
-                        PopupMenuItem::new(t!("top_issues", count = total).into_owned())
+                        PopupMenuItem::new(item_label)
                             .icon(IconName::ListChecks)
                             .on_click(move |_, _, cx| {
                                 let _ = problems

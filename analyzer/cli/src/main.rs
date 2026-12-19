@@ -37,6 +37,9 @@ enum Command {
         input: InputArgs,
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
+        /// Include every individual diagnostic event in text output.
+        #[arg(long)]
+        verbose: bool,
     },
     /// Inspect a frame, track, container packet (including MP4 boxes), or signaling message.
     Inspect {
@@ -216,9 +219,13 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
 
 fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     match cli.command {
-        Command::Doctor { input, format } => {
+        Command::Doctor {
+            input,
+            format,
+            verbose,
+        } => {
             let session = load_session(&input)?;
-            let output = render_doctor_report(&session, format)?;
+            let output = render_doctor_report(&session, format, verbose)?;
             writeln!(writer, "{output}")?;
         }
         Command::Inspect {
@@ -292,7 +299,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             }
             handle.stop_and_wait(Duration::from_secs(3))?;
             let session = handle.snapshot();
-            let output = render_doctor_report(&session, format)?;
+            let output = render_doctor_report(&session, format, false)?;
             writeln!(writer, "{output}")?;
         }
     }
@@ -300,7 +307,11 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     Ok(())
 }
 
-fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> AnalyzerResult<String> {
+fn render_doctor_report(
+    session: &AnalysisSession,
+    format: ReportFormat,
+    verbose: bool,
+) -> AnalyzerResult<String> {
     match format {
         ReportFormat::Json => export_doctor_json(session),
         ReportFormat::Markdown => Ok(export_doctor_markdown(session)),
@@ -324,14 +335,28 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
                     .track_frames(t.id)
                     .len()
                     .saturating_sub(session.track_configs(t.id).len());
+                let gop_range = session.track_gop_stats(t.id).and_then(|s| {
+                    analyzer_core::format_duration_range_ms(s.min_interval_ms, s.max_interval_ms)
+                });
                 if let Some(info) = &t.container_info {
+                    let mut details = info.describe_details(indexed_samples);
+                    if let Some(range) = gop_range {
+                        let _ = write!(details, ", GOP {range}");
+                    }
                     let _ = writeln!(
                         out,
-                        "  --track {track_num}  {} [{:?} / {}] ({})",
+                        "  --track {track_num}  {} [{:?} / {}] ({details})",
                         t.label,
                         t.kind,
                         t.codec.short_name(),
-                        info.describe_details(indexed_samples)
+                    );
+                } else if let Some(range) = gop_range {
+                    let _ = writeln!(
+                        out,
+                        "  --track {track_num}  {} [{:?} / {}] (GOP {range})",
+                        t.label,
+                        t.kind,
+                        t.codec.short_name(),
                     );
                 } else {
                     let _ = writeln!(
@@ -343,24 +368,66 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
                     );
                 }
             }
+            let groups = session.diagnostic_groups();
+            let total_events = session.diagnostics.len();
+            let group_word = if groups.len() == 1 { "group" } else { "groups" };
             let _ = writeln!(
                 out,
-                "Diagnostics ({} errors, {} warnings):",
-                session.summary.error_count, session.summary.warning_count
+                "Diagnostics ({} errors, {} warnings, {} notes; {total_events} events across {} {group_word}):",
+                session.summary.error_count,
+                session.summary.warning_count,
+                session.summary.info_count,
+                groups.len(),
             );
-            for issue in &session.diagnostics {
-                let frame_str = issue
-                    .frame_id
-                    .map(|f| format!("frame #{}", f.0))
+            for group in groups {
+                let scope = group
+                    .track_id
+                    .map(|id| format!("track #{}", id.0))
+                    .or_else(|| group.stream_label.clone())
                     .unwrap_or_else(|| "global".to_owned());
+                let worst = match (group.worst_frame_id, group.worst_packet_id) {
+                    (Some(f), _) => format!("frame #{}", f.0),
+                    (None, Some(p)) => format!("packet #{}", p.0),
+                    (None, None) => "global".to_owned(),
+                };
+                let mut meta = vec![format!("{}×", group.count)];
+                if let Some(range) = analyzer_core::format_duration_range_ms(
+                    group.min_measured_ms,
+                    group.max_measured_ms,
+                ) {
+                    meta.push(range);
+                }
+                if let Some(threshold) = group.threshold_ms {
+                    meta.push(format!("threshold {threshold} ms"));
+                }
+                meta.push(format!("worst {worst}"));
                 let _ = writeln!(
                     out,
-                    "  [{}] {} ({}): {}",
-                    issue.severity.label(),
-                    issue.code,
-                    frame_str,
-                    issue.title
+                    "  [{}] {} ({}; {}): {}",
+                    group.severity.label(),
+                    group.code,
+                    scope,
+                    meta.join(", "),
+                    group.title,
                 );
+            }
+            if verbose && !session.diagnostics.is_empty() {
+                let _ = writeln!(out, "Events ({total_events}):");
+                for issue in &session.diagnostics {
+                    let frame_str = match (issue.frame_id, issue.packet_id) {
+                        (Some(f), _) => format!("frame #{}", f.0),
+                        (None, Some(p)) => format!("packet #{}", p.0),
+                        (None, None) => "global".to_owned(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  [{}] {} ({}): {}",
+                        issue.severity.label(),
+                        issue.code,
+                        frame_str,
+                        issue.title
+                    );
+                }
             }
             Ok(out)
         }
@@ -713,12 +780,17 @@ mod tests {
     fn test_cli_parse_and_demo_doctor_inspect() {
         let cli =
             Cli::try_parse_from(["yams-probe", "doctor", "--demo", "--format", "json"]).unwrap();
-        let Command::Doctor { input, format } = cli.command else {
+        let Command::Doctor {
+            input,
+            format,
+            verbose,
+        } = cli.command
+        else {
             panic!("expected Doctor command");
         };
         assert_eq!(format, ReportFormat::Json);
         let session = load_session(&input).unwrap();
-        let json = render_doctor_report(&session, format).unwrap();
+        let json = render_doctor_report(&session, format, verbose).unwrap();
         assert!(json.contains("DTS_ROLLBACK"));
 
         // Inspect frame #1 layer #1 (avcC sequence header) -> verify bit-accurate syntax tree output
@@ -839,19 +911,19 @@ mod tests {
             .is_err()
         );
 
-        let text = render_doctor_report(&session, ReportFormat::Text).unwrap();
+        let text = render_doctor_report(&session, ReportFormat::Text, false).unwrap();
         assert!(
             text.contains("--track 0  AC-3 · Track 3 · moov #1")
                 && text.contains("handler=soun")
                 && text.contains("entry=ac-3"),
             "{text}"
         );
-        let md = render_doctor_report(&session, ReportFormat::Markdown).unwrap();
+        let md = render_doctor_report(&session, ReportFormat::Markdown, false).unwrap();
         assert!(
             md.contains("`--track 0` AC-3 · Track 3 · moov #1") && md.contains("entry=ac-3"),
             "{md}"
         );
-        let json = render_doctor_report(&session, ReportFormat::Json).unwrap();
+        let json = render_doctor_report(&session, ReportFormat::Json, false).unwrap();
         assert!(
             json.contains("\"source_track_id\": 3")
                 && json.contains("\"sample_entry_fourcc\": \"ac-3\""),
@@ -929,11 +1001,144 @@ mod tests {
             )
         };
 
-        let clean_json = render_doctor_report(&make_session(0), ReportFormat::Json).unwrap();
+        let clean_json = render_doctor_report(&make_session(0), ReportFormat::Json, false).unwrap();
         assert!(!clean_json.contains("PTS_DISCONTINUITY"), "{clean_json}");
 
-        let gapped_json = render_doctor_report(&make_session(400), ReportFormat::Json).unwrap();
+        let gapped_json =
+            render_doctor_report(&make_session(400), ReportFormat::Json, false).unwrap();
         assert!(gapped_json.contains("PTS_DISCONTINUITY"), "{gapped_json}");
         assert!(gapped_json.contains("330ms to 730ms"), "{gapped_json}");
+    }
+
+    #[test]
+    fn doctor_reports_neutral_gop_stats_for_healthy_long_gop_and_groups_mixed_issues() {
+        use analyzer_core::{
+            ByteSource, CodecKind, FrameKind, InputFormat, MediaFrame, MediaTrack, SessionBuilder,
+            SessionOrigin, TrackId, TrackKind, ingest::IngestDraft,
+        };
+
+        let make_track = || MediaTrack {
+            id: TrackId(0),
+            kind: TrackKind::Video,
+            codec: CodecKind::H264,
+            label: "Video".to_owned(),
+            timescale: 1000,
+            decoder_config: None,
+            width: Some(1920),
+            height: Some(1080),
+            sample_rate: None,
+            channels: None,
+            source_track_id: None,
+            init_packet: None,
+            container_info: None,
+        };
+        let mk = |id: usize, ts: i64, kind: FrameKind, corrupted: bool| MediaFrame {
+            id: FrameId(id as u32),
+            track_id: TrackId(0),
+            index: id,
+            kind,
+            codec: CodecKind::H264,
+            dts_ms: ts,
+            pts_ms: ts,
+            cts_ms: 0,
+            duration_ms: Some(250),
+            byte_range: 0..0,
+            payload_range: 0..0,
+            gop_index: 0,
+            sub_units: Vec::new(),
+            packet_ids: Vec::new(),
+            is_corrupted: corrupted,
+            is_error_propagated: false,
+            summary: format!("frame {id}"),
+        };
+
+        // Healthy long GOP (4033 ms and 8333 ms intervals) -> zero diagnostics, neutral GOP range.
+        let mut healthy_draft = IngestDraft {
+            tracks: vec![make_track()],
+            ..Default::default()
+        };
+        let mut ts = 0i64;
+        for interval in [0i64, 4_033, 8_333] {
+            if interval > 0 {
+                let target = ts + interval;
+                let mut cur = ts + 250;
+                while cur < target {
+                    let id = healthy_draft.frames.len();
+                    healthy_draft
+                        .frames
+                        .push(mk(id, cur, FrameKind::VideoDelta, false));
+                    cur += 250;
+                }
+                ts = target;
+            }
+            let id = healthy_draft.frames.len();
+            healthy_draft
+                .frames
+                .push(mk(id, ts, FrameKind::VideoKey, false));
+        }
+        let healthy = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(
+            ByteSource::from_bytes("healthy.flv", vec![].into()),
+            healthy_draft,
+        );
+        let json: serde_json::Value = serde_json::from_str(
+            &render_doctor_report(&healthy, ReportFormat::Json, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["diagnostic_counts"]["total_events"], 0);
+        assert_eq!(json["diagnostic_counts"]["group_count"], 0);
+        assert!(json["diagnostics"].as_array().unwrap().is_empty());
+        assert!(json["diagnostic_groups"].as_array().unwrap().is_empty());
+
+        let text = render_doctor_report(&healthy, ReportFormat::Text, false).unwrap();
+        assert!(text.contains("GOP 4033–8333 ms"), "{text}");
+        let md = render_doctor_report(&healthy, ReportFormat::Markdown, false).unwrap();
+        assert!(md.contains("GOP 4033–8333 ms"), "{md}");
+
+        // Mixed stream: 12 repeated PTS_DISCONTINUITY warnings before a late CORRUPTED_FRAME error.
+        let mut mixed_draft = IngestDraft {
+            tracks: vec![make_track()],
+            ..Default::default()
+        };
+        mixed_draft
+            .frames
+            .push(mk(0, 0, FrameKind::VideoKey, false));
+        let mut m_ts = 0i64;
+        for i in 1..=12usize {
+            m_ts += 250 + 500;
+            mixed_draft
+                .frames
+                .push(mk(i, m_ts, FrameKind::VideoDelta, false));
+        }
+        let late_id = mixed_draft.frames.len();
+        mixed_draft
+            .frames
+            .push(mk(late_id, m_ts + 250, FrameKind::VideoDelta, true));
+        let mixed = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(
+            ByteSource::from_bytes("mixed.flv", vec![].into()),
+            mixed_draft,
+        );
+        let mixed_json: serde_json::Value =
+            serde_json::from_str(&render_doctor_report(&mixed, ReportFormat::Json, false).unwrap())
+                .unwrap();
+        assert_eq!(mixed_json["diagnostic_counts"]["total_events"], 13);
+        assert_eq!(mixed_json["diagnostic_counts"]["group_count"], 2);
+        assert_eq!(
+            mixed_json["diagnostic_groups"][0]["code"],
+            "CORRUPTED_FRAME"
+        );
+        assert_eq!(
+            mixed_json["diagnostic_groups"][1]["code"],
+            "PTS_DISCONTINUITY"
+        );
+
+        let compact = render_doctor_report(&mixed, ReportFormat::Text, false).unwrap();
+        assert!(compact.contains("13 events across 2 groups"), "{compact}");
+        let err_pos = compact.find("CORRUPTED_FRAME").unwrap();
+        let warn_pos = compact.find("PTS_DISCONTINUITY").unwrap();
+        assert!(err_pos < warn_pos, "{compact}");
+        assert!(!compact.contains("Events (13):"), "{compact}");
+
+        let verbose = render_doctor_report(&mixed, ReportFormat::Text, true).unwrap();
+        assert!(verbose.contains("Events (13):"), "{verbose}");
     }
 }

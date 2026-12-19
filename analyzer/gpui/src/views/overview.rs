@@ -13,11 +13,9 @@ use crate::{
 };
 use analyzer_app::{
     AnalysisView, AppCommand, InspectorTab, ListViewTab, OverviewClock, OverviewImages,
-    OverviewProjection, OverviewTrack, SessionState, TransportView,
+    OverviewIssueGroup, OverviewProjection, OverviewTrack, SessionState, TransportView,
 };
-use analyzer_core::{
-    DiagnosticIssue, DiagnosticSeverity, EntityAnchor, FrameId, TrackKind, model::MediaTrack,
-};
+use analyzer_core::{DiagnosticSeverity, EntityAnchor, FrameId, TrackKind, model::MediaTrack};
 use gpui::{
     App, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, assets::IconName, div,
@@ -338,6 +336,15 @@ fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoEleme
     if let Some(init) = item.initialization {
         details.push_str(&format!("   ·   moov #{}", init.0));
     }
+    if let Some(range) = item
+        .gop_stats
+        .and_then(|s| analyzer_core::format_duration_range_ms(s.min_interval_ms, s.max_interval_ms))
+    {
+        details.push_str(&format!(
+            "   ·   {}",
+            t!("overview_track_gop", range = range)
+        ));
+    }
     if let Some(reason) = &item.status_reason {
         details.push_str(&format!("   ·   {reason}"));
     }
@@ -470,45 +477,161 @@ fn tracks(services: &AppServices, tab: &SessionState, model: &OverviewProjection
         )
 }
 
-fn problem_row(
+fn shows_keyframe_strip(model: &OverviewProjection<'_>, images: &OverviewImages) -> bool {
+    model.actionable_count == 0 && !images.keyframes.is_empty()
+}
+
+fn observations_heading(model: &OverviewProjection<'_>) -> String {
+    if model.advisory_group_count == 1 && model.advisory_count == 1 {
+        t!("overview_notes_single").into_owned()
+    } else if model.advisory_group_count == 1 {
+        t!("overview_notes_one_group", count = model.advisory_count).into_owned()
+    } else {
+        t!(
+            "overview_notes_many",
+            groups = model.advisory_group_count,
+            count = model.advisory_count
+        )
+        .into_owned()
+    }
+}
+
+fn problems_heading(model: &OverviewProjection<'_>, same_frame: Option<FrameId>) -> String {
+    let groups = model.issue_groups.len();
+    let total = model.total_issue_count;
+    let base = if let Some(id) = same_frame {
+        t!(
+            "overview_record_issues",
+            record = id.0,
+            count = model.actionable_count
+        )
+        .into_owned()
+    } else if model.advisory_count > 0 {
+        t!(
+            "overview_issue_count_with_notes",
+            count = model.actionable_count,
+            notes = model.advisory_count
+        )
+        .into_owned()
+    } else {
+        t!("overview_issue_count", count = model.actionable_count).into_owned()
+    };
+    if groups < total {
+        if groups == 1 {
+            t!("overview_group_ratio_one", base = base, events = total).into_owned()
+        } else {
+            t!(
+                "overview_group_ratio",
+                base = base,
+                groups = groups,
+                events = total
+            )
+            .into_owned()
+        }
+    } else {
+        base
+    }
+}
+
+fn keyframe_strip(
     services: &AppServices,
     tab: &SessionState,
-    issue: &DiagnosticIssue,
+    images: &OverviewImages,
+    cx: &App,
+) -> Div {
+    div()
+        .flex()
+        .gap_2()
+        .mt_2()
+        .children(images.keyframes.iter().map(|&id| {
+            let svc = services.clone();
+            let image = services.previews.read(cx).image(tab, id, cx);
+            let placeholder = if image.is_some() {
+                t!("overview_unavailable")
+            } else {
+                t!("overview_reading")
+            };
+            let caption = tab
+                .session
+                .frame_time(id)
+                .map(|v| analyzer_app::format_micros(v.micros()))
+                .unwrap_or_default();
+            gpui::base::Button::new(("overview-key", id.0 as usize))
+                .tab_stop(true)
+                .accessibility_label(
+                    t!("overview_view_keyframe", label = caption, frame = id.0).into_owned(),
+                )
+                .flex_1()
+                .min_w_0()
+                .max_w(px(144.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .w_full()
+                        .aspect_ratio(16. / 9.)
+                        .rounded(px(5.))
+                        .overflow_hidden()
+                        .child(picture(image.flatten(), placeholder)),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(metrics().small)
+                        .text_color(colors::text_secondary())
+                        .child(t!("overview_keyframe_n", frame = id.0).into_owned()),
+                )
+                .on_click(move |_, w, cx| open_frame(&svc, id, w, cx))
+        }))
+}
+
+fn open_problems_button(
+    services: &AppServices,
+    id: &'static str,
+    label: Cow<'static, str>,
 ) -> impl IntoElement + use<> {
-    let id = issue.id;
-    let (ink, icon) = match issue.severity {
+    let all = services.clone();
+    tool(id)
+        .label(label)
+        .icon(IconName::ArrowUpRight)
+        .text_color(colors::accent())
+        .on_click(move |_, w, cx| {
+            all.dispatch(AppCommand::ClearProblemGroupFilter, Some(w), cx);
+            all.dispatch(
+                AppCommand::SetAnalysisView(AnalysisView::Bitstream),
+                Some(w),
+                cx,
+            );
+            all.dispatch(
+                AppCommand::SetInspectorTab(InspectorTab::Problems),
+                Some(w),
+                cx,
+            );
+        })
+}
+
+fn group_row(
+    services: &AppServices,
+    tab: &SessionState,
+    item: &OverviewIssueGroup,
+) -> impl IntoElement + use<> {
+    let (ink, icon) = match item.group.severity {
         DiagnosticSeverity::Error => (colors::danger(), IconName::CircleAlert),
         DiagnosticSeverity::Warning => (colors::warning(), IconName::TriangleAlert),
         DiagnosticSeverity::Info => (colors::field(), IconName::Info),
     };
-    let position = issue
-        .frame_id
-        .map(|id| format!("#{}", id.0))
-        .or_else(|| {
-            issue
-                .packet_id
-                .map(|id| t!("status_packet", packet = id.0).into_owned())
-        })
-        .unwrap_or_else(|| t!("stage_source").into_owned());
-    let (title, detail) = crate::widgets::evidence::describe(&tab.session, issue);
-    let command = match (issue.code.as_str(), issue.frame_id) {
-        ("DTS_ROLLBACK", Some(frame)) if tab.session.format == analyzer_core::InputFormat::Flv => {
-            AppCommand::TraceDecodeTime(frame)
-        }
-        ("CORRUPTED_FRAME", Some(frame)) => AppCommand::TraceFrame { frame, http: false },
-        _ => AppCommand::OpenInView {
-            view: AnalysisView::Bitstream,
-            anchor: EntityAnchor::Issue(id),
-        },
-    };
+    let (title, detail, badge) = crate::widgets::evidence::describe_group(&tab.session, item);
+    let command = item.open_worst.clone();
     let svc = services.clone();
     action_row(
-        ("overview-issue", id.0 as usize),
-        format!("{position} · {title} · {detail}"),
+        ("overview-group", item.group.worst_issue_id.0 as usize),
+        format!("{badge} · {title} · {detail}"),
     )
     .child(symbol(icon, ink))
-    .child(label_pair(title.into_owned(), detail))
-    .child(StatusBadge::new(position).tint(ink))
+    .child(label_pair(title, detail))
+    .child(StatusBadge::new(badge).tint(ink))
     .child(
         Icon::new(IconName::ChevronRight)
             .xsmall()
@@ -524,7 +647,6 @@ fn summary(
     images: &OverviewImages,
     cx: &App,
 ) -> Div {
-    let count = tab.session.diagnostics.len();
     let block = div()
         .flex_none()
         .flex()
@@ -533,7 +655,7 @@ fn summary(
         .pb_3()
         .border_b_1()
         .border_color(colors::rule());
-    if count == 0 {
+    if model.total_issue_count == 0 {
         let state = if tab.session.frames.is_empty() && tab.session.packets.is_empty() {
             t!("overview_waiting")
         } else if tab.coverage.is_some() {
@@ -549,96 +671,73 @@ fn summary(
                         .text_color(colors::good()),
                 ),
             )
-            .when(!images.keyframes.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .mt_2()
-                        .children(images.keyframes.iter().map(|&id| {
-                            let svc = services.clone();
-                            let image = services.previews.read(cx).image(tab, id, cx);
-                            let placeholder = if image.is_some() {
-                                t!("overview_unavailable")
-                            } else {
-                                t!("overview_reading")
-                            };
-                            let caption = tab
-                                .session
-                                .frame_time(id)
-                                .map(|v| analyzer_app::format_micros(v.micros()))
-                                .unwrap_or_default();
-                            gpui::base::Button::new(("overview-key", id.0 as usize))
-                                .tab_stop(true)
-                                .accessibility_label(
-                                    t!("overview_view_keyframe", label = caption, frame = id.0)
-                                        .into_owned(),
-                                )
-                                .flex_1()
-                                .min_w_0()
-                                .max_w(px(144.))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .aspect_ratio(16. / 9.)
-                                        .rounded(px(5.))
-                                        .overflow_hidden()
-                                        .child(picture(image.flatten(), placeholder)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(metrics().small)
-                                        .text_color(colors::text_secondary())
-                                        .child(
-                                            t!("overview_keyframe_n", frame = id.0).into_owned(),
-                                        ),
-                                )
-                                .on_click(move |_, w, cx| open_frame(&svc, id, w, cx))
-                        })),
-                )
+            .when(shows_keyframe_strip(model, images), |el| {
+                el.child(keyframe_strip(services, tab, images, cx))
             });
     }
-    let all = services.clone();
+    if model.actionable_count == 0 {
+        let state = if tab.coverage.is_some() {
+            t!("overview_no_issues_indexed")
+        } else {
+            t!("overview_no_actionable")
+        };
+        return block
+            .child(
+                section(state).child(
+                    Icon::new(IconName::CircleCheck)
+                        .with_size(metrics().icon)
+                        .text_color(colors::good()),
+                ),
+            )
+            .when(shows_keyframe_strip(model, images), |el| {
+                el.child(keyframe_strip(services, tab, images, cx))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mt_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(colors::rule())
+                    .child(
+                        section(observations_heading(model)).child(open_problems_button(
+                            services,
+                            "overview-observations",
+                            t!("overview_details"),
+                        )),
+                    )
+                    .children(
+                        model
+                            .issue_groups
+                            .iter()
+                            .take(5)
+                            .map(|group| group_row(services, tab, group)),
+                    ),
+            );
+    }
     let same = model.evidence.filter(|id| {
-        count > 1
-            && count == model.issues.len()
-            && model.issues.iter().all(|issue| issue.frame_id == Some(*id))
+        model.actionable_count > 1
+            && model.total_issue_count == model.actionable_count
+            && model
+                .issue_groups
+                .iter()
+                .all(|g| g.group.worst_frame_id == Some(*id) && g.group.count == 1)
     });
-    let label = same.map_or_else(
-        || t!("overview_issue_count", count = count).into_owned(),
-        |id| t!("overview_record_issues", count = count, record = id.0).into_owned(),
-    );
+    let label = problems_heading(model, same);
     block
-        .child(
-            section(label).child(
-                tool("overview-problems")
-                    .label(t!("overview_all"))
-                    .icon(IconName::ArrowUpRight)
-                    .text_color(colors::accent())
-                    .on_click(move |_, w, cx| {
-                        all.dispatch(
-                            AppCommand::SetAnalysisView(AnalysisView::Bitstream),
-                            Some(w),
-                            cx,
-                        );
-                        all.dispatch(
-                            AppCommand::SetInspectorTab(InspectorTab::Problems),
-                            Some(w),
-                            cx,
-                        );
-                    }),
-            ),
-        )
+        .child(section(label).child(open_problems_button(
+            services,
+            "overview-problems",
+            t!("overview_all"),
+        )))
         .children(
             model
-                .issues
+                .issue_groups
                 .iter()
-                .map(|issue| problem_row(services, tab, issue)),
+                .take(5)
+                .map(|group| group_row(services, tab, group)),
         )
         .when_some(model.evidence, |el, frame| {
             el.child(crate::widgets::evidence::frame_issue(services, tab, frame))
@@ -660,7 +759,7 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
         .when(!narrow, |el| el.p_4())
         .child(summary(services, tab, &model, &images, cx))
         .child(tracks(services, tab, &model))
-        .when(tab.session.diagnostics.is_empty(), |el| {
+        .when(model.actionable_count == 0, |el| {
             el.child(
                 div()
                     .pt_3()
@@ -742,5 +841,109 @@ mod tests {
         assert_eq!(duration(3_605_123), "01:00:05.123");
         assert_eq!(bytes(1023), "1023 B");
         assert_eq!(bytes(1024), "1.00 KiB");
+    }
+
+    #[test]
+    fn overview_helpers_distinguish_healthy_long_gop_from_grouped_mixed_issues() {
+        use analyzer_core::{
+            AnalysisSession, ByteSource, FrameKind, InputFormat, MediaFrame, SessionBuilder,
+            SessionOrigin, TrackId, demo, ingest,
+        };
+        let make_tab = |late_error: bool, add_pts_gaps: bool| {
+            let demo = AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
+            let key = demo
+                .frames
+                .iter()
+                .find(|f| f.kind == FrameKind::VideoKey)
+                .unwrap()
+                .clone();
+            let mut video_track = demo.track(key.track_id).unwrap().clone();
+            video_track.id = TrackId(0);
+            let mut draft = ingest::IngestDraft {
+                tracks: vec![video_track],
+                ..Default::default()
+            };
+            let mut push = |ts: i64, kind: FrameKind, is_corrupted: bool| {
+                let idx = draft.frames.len();
+                draft.frames.push(MediaFrame {
+                    id: FrameId(idx as u32),
+                    index: idx,
+                    track_id: TrackId(0),
+                    dts_ms: ts,
+                    pts_ms: ts,
+                    kind,
+                    is_corrupted,
+                    sub_units: Vec::new(),
+                    packet_ids: Vec::new(),
+                    ..key.clone()
+                });
+            };
+            let mut ts = 0i64;
+            for i in 0..=65usize {
+                if i > 0 {
+                    let interval = match i {
+                        1 => 4_033,
+                        65 => 8_333,
+                        n => 4_033 + ((n - 1) as i64) * 4_300 / 64,
+                    };
+                    let target = ts + interval;
+                    let mut cur = ts + 250;
+                    while cur < target {
+                        push(cur, FrameKind::VideoDelta, false);
+                        cur += 250;
+                    }
+                    ts = target;
+                }
+                push(ts, FrameKind::VideoKey, false);
+            }
+            if add_pts_gaps {
+                for _ in 0..10 {
+                    ts += 600;
+                    push(ts, FrameKind::VideoDelta, false);
+                }
+            }
+            if late_error {
+                push(ts + 50, FrameKind::VideoDelta, true);
+            }
+            let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
+                .finish(ByteSource::from_bytes("gop.flv", Vec::new().into()), draft);
+            SessionState::new(
+                analyzer_app::SessionId(1),
+                "rec".into(),
+                None,
+                false,
+                session,
+            )
+            .0
+        };
+
+        let healthy_tab = make_tab(false, false);
+        let healthy_images = healthy_tab.overview_images();
+        let healthy_model = healthy_tab.overview();
+        assert!(shows_keyframe_strip(&healthy_model, &healthy_images));
+        assert_eq!(healthy_model.total_issue_count, 0);
+        assert_eq!(
+            healthy_model.tracks[0].gop_stats.and_then(
+                |s| analyzer_core::format_duration_range_ms(s.min_interval_ms, s.max_interval_ms)
+            ),
+            Some("4033–8333 ms".to_owned())
+        );
+
+        let mixed_tab = make_tab(true, true);
+        let mixed_images = mixed_tab.overview_images();
+        let mixed_model = mixed_tab.overview();
+        assert!(!shows_keyframe_strip(&mixed_model, &mixed_images));
+        assert_eq!(
+            problems_heading(&mixed_model, None),
+            "Issues found: 11 · 2 groups / 11 events"
+        );
+        assert_eq!(mixed_model.issue_groups[0].group.code, "CORRUPTED_FRAME");
+        assert_eq!(mixed_model.issue_groups[1].group.code, "PTS_DISCONTINUITY");
+        assert_eq!(mixed_model.issue_groups[1].group.count, 10);
+        assert_eq!(
+            observations_heading(&mixed_model),
+            "Diagnostic notes · 0 groups (0 records)"
+        );
     }
 }
