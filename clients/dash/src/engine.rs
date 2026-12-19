@@ -199,6 +199,7 @@ pub struct DashPullEngine {
     active_period_idx: usize,
     active_period_id: Option<String>,
     evicted_period_offset_secs: Option<f64>,
+    period_presentation_anchor_ns: Option<i128>,
     join_anchor: Option<plan::JoinAnchor>,
     mpd_remaining_budget: usize,
 
@@ -237,6 +238,7 @@ impl DashPullEngine {
             active_period_idx: 0,
             active_period_id: None,
             evicted_period_offset_secs: Some(0.0),
+            period_presentation_anchor_ns: None,
             join_anchor: None,
             mpd_remaining_budget: MAX_MANIFEST_EXPANDED_SEGMENTS,
             queue: VecDeque::new(),
@@ -278,6 +280,13 @@ impl DashPullEngine {
                 .is_some_and(|a| !a.schedule.missing_attempts.is_empty())
     }
 
+    fn accepted_probe(&self) -> Option<&switch::LayerProbe> {
+        match &self.pending_layer {
+            Some(switch::PendingLayer::Probing(probe)) if probe.is_accepted() => Some(probe),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn segments_skipped(&self) -> u64 {
         self.segments_skipped
@@ -285,12 +294,14 @@ impl DashPullEngine {
 
     #[inline]
     pub fn file_info(&self) -> Option<&Mp4FileInfo> {
-        self.primary.demux.file_info()
+        self.accepted_probe()
+            .and_then(|p| p.demux().file_info())
+            .or_else(|| self.primary.demux.file_info())
     }
 
     pub fn combined_file_info(&self) -> Option<Mp4FileInfo> {
         match (
-            self.primary.demux.file_info(),
+            self.file_info(),
             self.audio.as_ref().and_then(|a| a.demux.file_info()),
         ) {
             (Some(p), Some(a)) => {
@@ -329,23 +340,33 @@ impl DashPullEngine {
     #[inline]
     pub fn chunks_received(&self) -> u64 {
         self.chunks_received
+            .saturating_add(self.accepted_probe().map_or(0, |p| p.chunks_received))
     }
 
     #[inline]
     pub fn boxes_received(&self) -> u64 {
         self.primary.demux.boxes_received()
+            + self
+                .accepted_probe()
+                .map_or(0, |p| p.demux().boxes_received())
             + self.audio.as_ref().map_or(0, |a| a.demux.boxes_received())
     }
 
     #[inline]
     pub fn frames_emitted(&self) -> u64 {
         self.primary.demux.frames_emitted()
+            + self
+                .accepted_probe()
+                .map_or(0, |p| p.demux().frames_emitted())
             + self.audio.as_ref().map_or(0, |a| a.demux.frames_emitted())
     }
 
     #[inline]
     pub fn bytes_received(&self) -> u64 {
         self.primary.demux.bytes_received()
+            + self
+                .accepted_probe()
+                .map_or(0, |p| p.demux().bytes_received())
             + self.audio.as_ref().map_or(0, |a| a.demux.bytes_received())
     }
 
@@ -376,6 +397,8 @@ impl DashPullEngine {
                 ManifestError::DynamicRecording,
             ));
         }
+        let prev_period = (self.active_period_idx, self.active_period_id.clone());
+        let prev_skipped = self.segments_skipped;
         if let switch::LayerUpdate::Retain(rejection) =
             self.try_pending_layer(fetched_url, &mpd, now_unix_ms)?
         {
@@ -393,7 +416,13 @@ impl DashPullEngine {
                 self.layer_failures.record("dash.refresh", &error);
             }
         }
+        let period_changed =
+            (self.active_period_idx, &self.active_period_id) != (prev_period.0, &prev_period.1);
+        let skipped_more = self.segments_skipped > prev_skipped;
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
+        if period_changed || skipped_more {
+            self.retry_layer_after_progress()?;
+        }
         Ok(())
     }
 
@@ -414,6 +443,7 @@ impl DashPullEngine {
             while self.can_advance(mpd.periods.len()) {
                 self.advance_to_period(&mpd, self.active_period_idx + 1, None)?;
                 self.schedule_current_period(&url, &mpd, now_ms)?;
+                self.retry_layer_after_progress()?;
                 if let Some(next) = self.queue.pop_front() {
                     return Ok(next);
                 }
@@ -535,9 +565,15 @@ impl DashPullEngine {
         if self.static_seen {
             if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
                 self.schedule_mpd(&url, &mpd, now_ms)?;
+                if role == DashTrackRole::Primary {
+                    self.retry_layer_after_progress()?;
+                }
                 return Ok(());
             }
             self.queue.clear();
+            if role == DashTrackRole::Primary {
+                self.retry_layer_after_progress()?;
+            }
             return Ok(());
         }
 
@@ -546,6 +582,9 @@ impl DashPullEngine {
         if let Some(url) = self.manifest_url.clone() {
             self.queue
                 .push_front(DashAction::WaitThenReload { delay, url });
+        }
+        if role == DashTrackRole::Primary {
+            self.retry_layer_after_progress()?;
         }
         Ok(())
     }
@@ -557,11 +596,7 @@ impl DashPullEngine {
                 .as_mut()
                 .and_then(switch::PendingLayer::probe)
         {
-            return probe.input(
-                self.require_complete,
-                &mut self.sequencer,
-                chunked.then_some(&mut self.chunks_received),
-            );
+            return probe.input(self.require_complete, &mut self.sequencer, chunked);
         }
         let track = match role {
             DashTrackRole::Primary => &mut self.primary,

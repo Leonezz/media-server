@@ -252,6 +252,12 @@ impl DashPullEngine {
             .find(|track| track.consumed_media_end.is_some() && track.extent.is_some())
         {
             primary.align_output_to(active)?;
+        } else if let (Some(anchor_ns), Some(local)) =
+            (self.period_presentation_anchor_ns, primary.extent)
+        {
+            primary.timestamp_shift_ns = anchor_ns.checked_sub(local.self_origin().as_ns()).ok_or(
+                DashClientError::InvalidManifest(ManifestError::TimeShiftOverflow),
+            )?;
         }
         let audio_plan = if let Some(ref source) = audio_source {
             let track = audio.get_or_insert_with(|| TrackSchedule {
