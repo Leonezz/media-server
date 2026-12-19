@@ -120,6 +120,59 @@ fn peer_command_errors_never_echo_request_fields() {
 }
 
 #[test]
+fn error_level_cannot_complete_playback_or_echo_the_peer_description() {
+    use crate::errors::RtmpClientError;
+    use rtmp_formats::commands::{OnStatusCommand, RtmpS2CCommands};
+    use yams_diagnostics::Diagnostic;
+
+    let now = Instant::now();
+    for code in [
+        "NetStream.Play.Stop",
+        "NetStream.Play.Complete",
+        "NetStream.Play.UnpublishNotify",
+    ] {
+        for level in ["error", "status"] {
+            let mut engine = RtmpClientEngine::new(
+                RtmpTargetUrl::parse("rtmp://localhost/live/cam?token=PRIVATE").unwrap(),
+                RtmpClientMode::play(),
+                Default::default(),
+                now,
+            );
+            engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+            let command = OnStatusCommand {
+                command_name: "onStatus".into(),
+                transaction_id: 0,
+                info_object: [("level", level), ("code", code), ("description", "PRIVATE")]
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), amf_formats::string(v, amf_formats::Version::Amf0)))
+                    .collect(),
+            };
+            let result =
+                engine.handle_s2c_command(now, RtmpS2CCommands::OnStatus(command), &mut NoopTap);
+            if level == "error" {
+                let error = result.unwrap_err();
+                assert_eq!(engine.phase(), RtmpClientPhase::Closed);
+                assert!(engine.events.is_empty());
+                assert!(
+                    matches!(&error, RtmpClientError::CommandRejected { stage: "playing", code: c } if *c == code)
+                );
+                let report = yams_diagnostics::DiagnosticReport::capture(&error)
+                    .with_fallback(error.diagnostic_or("rtmp.command"));
+                let text = format!("{error:?} {report}");
+                assert!(text.contains("stage=playing"), "{text}");
+                assert!(text.contains(&format!("status={code}")), "{text}");
+                assert!(!text.contains("PRIVATE"));
+            } else {
+                result.unwrap();
+                assert!(
+                    matches!(engine.events.pop_front(), Some(RtmpClientEvent::StreamEnded { reason }) if reason == code)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn pull_keeps_enhanced_aac_format_across_tags() {
     let now = Instant::now();
     let mut engine = RtmpClientEngine::new(
