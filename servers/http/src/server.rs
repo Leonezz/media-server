@@ -550,10 +550,12 @@ async fn media_response(
         "http.route" = %route,
         "http.status_code" = tracing::field::Empty,
     );
+    let dash_asset = (protocol == Some(Protocol::Dash))
+        .then(|| routes::media::classify_dash_asset(req.uri().path()));
     let pending = protocol
         .filter(|_| !preflight && ctx.observability.is_active())
         .map(|p| {
-            let request = PendingRequest::new(p, delivery.for_protocol(p));
+            let request = PendingRequest::new(p, delivery.for_protocol(p), dash_asset);
             if let Some(window) = request.window() {
                 req.extensions_mut().insert(window);
             }
@@ -565,7 +567,7 @@ async fn media_response(
         request.on_status(resp.status());
     }
     if let Some(request) = pending {
-        resp = egress::observe_response(resp, request, started, shutdown);
+        resp = span.in_scope(|| egress::observe_response(resp, request, started, shutdown));
     }
     resp
 }

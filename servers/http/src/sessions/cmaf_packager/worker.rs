@@ -224,15 +224,18 @@ pub(super) async fn run_packager_loop(
                     Ok(None) => {
                         match segmenter.finish() {
                             Ok(events) => {
-                                let _ = apply_events(handle, &guard.obs, events);
-                                let (next, has_media_output) = {
+                                let (update, next, has_media_output) = {
                                     let mut win = handle
                                         .window()
                                         .write()
                                         .unwrap_or_else(|e| e.into_inner());
+                                    let update = (!events.is_empty()).then(|| win.apply(events));
                                     win.mark_ended();
-                                    (win.cursor, win.cursor.media_ready())
+                                    (update, win.cursor, win.cursor.media_ready())
                                 };
+                                if let Some(update) = &update {
+                                    guard.obs.on_output(update);
+                                }
                                 guard.exit = PackagerExit::Closed("eos");
                                 guard.obs.on_ended(next);
                                 handle.notify_cursor(next);

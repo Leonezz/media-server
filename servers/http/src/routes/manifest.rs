@@ -132,7 +132,11 @@ pub(super) fn bind_window(
     request: Option<Extension<WindowRequest>>,
 ) -> Arc<CmafPackagerHandle> {
     if let Some(Extension(request)) = request {
-        request.bind(&window.handle.delivery, window.archive);
+        request.bind(
+            &window.handle.delivery,
+            window.handle.instance_id(),
+            window.archive,
+        );
     }
     window.handle
 }
