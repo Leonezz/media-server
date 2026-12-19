@@ -1297,8 +1297,18 @@ mod tests {
             .unwrap();
         assert_eq!(out[0].frame.get_decode_timestamp_ns(), 100_000_000);
 
-        // Explicit `reset_timeline()` clears the committed shift for a new Period/discontinuity.
+        // Explicit `reset_timeline()` clears the committed shift for a new Period/discontinuity,
+        // even if a stale `pending_moof` was buffered without its `mdat`.
+        let mut frag_reader = wire_codec::ByteReader::from_slice(&v_frag);
+        let moof_hdr = mp4_formats::header::BoxHeader::decode(&mut frag_reader).unwrap();
+        let moof_total_len =
+            (v_frag.len() - frag_reader.remaining()) + moof_hdr.payload_size.unwrap() as usize;
+        muxed_single
+            .push_bytes(&v_frag[..moof_total_len], now, &mut tap, &mut out)
+            .unwrap();
+        assert!(!muxed_single.is_at_box_boundary());
         muxed_single.reset_timeline();
+        assert!(muxed_single.is_at_box_boundary());
         assert!(!muxed_single.has_committed_timeline());
         muxed_single
             .push_bytes(&v_init, now, &mut tap, &mut out)

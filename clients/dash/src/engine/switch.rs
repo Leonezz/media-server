@@ -89,12 +89,11 @@ impl LayerProbe {
         active_audio: Option<&HttpFmp4DemuxEngine>,
     ) {
         self.candidate.primary.committed_init_url = Some(url.clone());
-        if let Some(audio) = active_audio
-            && audio.has_committed_timeline()
-        {
+        if active_primary.has_committed_timeline() {
+            self.demux.align_timeline_with(active_primary);
+        } else if let Some(audio) = active_audio {
             self.demux.align_timeline_with(audio);
         }
-        self.demux.align_timeline_with(active_primary);
     }
 
     pub(super) fn input<'a>(

@@ -781,6 +781,7 @@ impl HlsPullEngine {
                     let Some(track) = self.track_mut(role) else {
                         continue;
                     };
+                    track.note_discontinuity_sequence(init.discontinuity_sequence);
                     track.dispatched_init_msn = Some(map_msn);
                     HlsAction::FetchInit { role, init }
                 }

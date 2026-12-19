@@ -302,14 +302,16 @@ impl DemuxTracks {
     /// for both edit lists before either decoder normalizes its first sample.
     /// A replacement inherits the offset already used for delivered media.
     pub(crate) fn align_timeline_with(&mut self, peer: &Self) {
-        if self.timeline_shift_ns.is_some() {
+        if self.timeline_committed {
             return;
         }
-        self.timeline_shift_ns = peer.timeline_shift_ns.or_else(|| {
-            let shift = self.preroll_ns(&[]).max(peer.preroll_ns(&[]));
-            (shift > 0).then_some(shift)
-        });
-        self.timeline_committed |= peer.timeline_committed;
+        if peer.timeline_committed {
+            self.timeline_shift_ns = peer.timeline_shift_ns;
+            self.timeline_committed = true;
+            return;
+        }
+        let shift = self.preroll_ns(&[]).max(peer.preroll_ns(&[]));
+        self.timeline_shift_ns = (shift > 0).then_some(shift);
     }
 
     fn new(

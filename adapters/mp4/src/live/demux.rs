@@ -86,9 +86,9 @@ impl Fmp4StreamDemuxEngine {
     /// Reset the committed presentation timeline across an explicit Period or
     /// discontinuity boundary before initializing the new epoch's `moov`.
     pub fn reset_timeline(&mut self) {
-        if self.pending_moof.is_none() {
-            self.tracks.reset_timeline();
-        }
+        self.pending_moof = None;
+        self.allow_optional_empty_mdat = false;
+        self.tracks.reset_timeline();
     }
 
     /// Pair two initialized renditions on one presentation clock. Before either
