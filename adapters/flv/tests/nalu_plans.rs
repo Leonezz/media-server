@@ -256,16 +256,23 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             let mut properties = obj.properties.clone();
             properties.retain(|p| !matches!(p, LocProperty::VideoConfig(_)));
             properties.push(LocProperty::VideoConfig(Bytes::from(target)));
-            assert!(matches!(
-                receiver.on_media_object(
+            let err = receiver
+                .on_media_object(
                     obj.track.track_name(),
                     obj.group_id,
                     obj.object_id,
                     &properties,
-                    obj.payload.clone()
-                ),
-                Err(moq_adapter::errors::MoqAdapterError::Wire(
-                    wire_codec::WireCodecError::InvalidData("zero-length NAL unit")
+                    obj.payload.clone(),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                moq_adapter::errors::MoqAdapterError::DecodeVideoObject(_)
+            ));
+            assert!(matches!(
+                yams_diagnostics::find_source::<wire_codec::WireCodecError>(&err),
+                Some(wire_codec::WireCodecError::InvalidData(
+                    "zero-length NAL unit"
                 ))
             ));
             properties.pop();

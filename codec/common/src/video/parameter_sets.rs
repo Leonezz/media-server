@@ -23,6 +23,36 @@ use crate::errors::{
 };
 
 impl VideoConfig {
+    /// A complete set produces both a decoder record and its unambiguous
+    /// change key. Validate supplied NALs even when the next set is pending.
+    pub fn from_inband_hevc(
+        vps: &[Bytes],
+        sps: &[Bytes],
+        pps: &[Bytes],
+    ) -> CodecCommonResult<Option<(Vec<u8>, Self)>> {
+        if vps.is_empty() && sps.is_empty() && pps.is_empty() {
+            return Ok(None);
+        }
+        let Some(parsed) = HevcVideoConfig::from_parameter_sets(vps, sps, pps)? else {
+            return Ok(None);
+        };
+        if pps.is_empty() {
+            return Ok(None);
+        }
+        let record = parsed
+            .hvcc
+            .as_ref()
+            .ok_or(InvalidParameterSets("missing hvcC"))?;
+        let signature =
+            record
+                .encode_to_vec()
+                .ctx(CodecCommonError::BuildHevcConfiguration, |e| {
+                    frame!("codec.encode_hvcc", arrays = record.arrays.len())
+                        .with_reason(e.diagnostic())
+                })?;
+        Ok(Some((signature, Self::from(parsed))))
+    }
+
     pub fn validate_parameter_sets(&self) -> CodecCommonResult<()> {
         match self {
             VideoConfig::H264(c) => c.validate_parameter_sets(),

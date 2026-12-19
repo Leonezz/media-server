@@ -14,7 +14,6 @@ use codec_h264::{
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
     nalu::{HevcNalUnit, HevcNaluType},
-    params::HevcSps,
 };
 use codec_opus::head::OpusHead;
 use codec_vp8::vpcc::VpCodecConfigurationRecord;
@@ -26,6 +25,7 @@ use moq_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{MoqAdapterError, MoqAdapterResult};
 
@@ -489,8 +489,10 @@ pub(crate) fn parse_h264_payload(
     let mut found_sps: Option<(NalUnit, Vec<u8>)> = None;
     let mut found_pps: Option<(NalUnit, Vec<u8>)> = None;
 
-    for raw in raw_nalus {
-        let nalu = NalUnit::decode_exact(raw.clone())?;
+    for (index, raw) in raw_nalus.into_iter().enumerate() {
+        let nalu = NalUnit::decode_exact(raw.clone()).ctx(MoqAdapterError::DecodeNalu, |e| {
+            frame!("moq.decode_nalu", index, bytes = raw.len()).with_reason(e.diagnostic())
+        })?;
         match nalu.header.nal_unit_type {
             NALUType::SPS => found_sps = Some((nalu.clone(), raw.to_vec())),
             NALUType::PPS => found_pps = Some((nalu.clone(), raw.to_vec())),
@@ -527,45 +529,19 @@ pub(crate) fn parse_hevc_payload(
 ) -> MoqAdapterResult<ParsedHevcObjectPayload> {
     let raw_nalus = split_nalus(payload, length)?;
     let mut nal_units = Vec::with_capacity(raw_nalus.len());
-    let mut found_vps: Option<Bytes> = None;
-    let mut found_sps: Option<(HevcNalUnit, Bytes)> = None;
-    let mut found_pps: Option<Bytes> = None;
-
-    for raw in raw_nalus {
-        let nalu = HevcNalUnit::decode_exact(raw.clone())?;
+    let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, raw) in raw_nalus.into_iter().enumerate() {
+        let nalu = HevcNalUnit::decode_exact(raw.clone())
+            .ctx(MoqAdapterError::DecodeNalu, |e| {
+                frame!("moq.decode_nalu", index, bytes = raw.len()).with_reason(e.diagnostic())
+            })?;
         match nalu.header.nal_unit_type {
-            HevcNaluType::VpsNut => found_vps = Some(raw),
-            HevcNaluType::SpsNut => found_sps = Some((nalu.clone(), raw)),
-            HevcNaluType::PpsNut => found_pps = Some(raw),
+            HevcNaluType::VpsNut => vps.push(raw),
+            HevcNaluType::SpsNut => sps.push(raw),
+            HevcNaluType::PpsNut => pps.push(raw),
             _ => {}
         }
         nal_units.push(nalu);
     }
-
-    let extracted_cfg = if let (Some((sps_nalu, sps_raw)), Some(pps_raw)) = (found_sps, found_pps) {
-        if let Ok(sps) = HevcSps::try_from(&sps_nalu) {
-            let mut sig = Vec::with_capacity(12 + sps_raw.len() + pps_raw.len());
-            if let Some(ref vps_raw) = found_vps {
-                sig.extend_from_slice(&(vps_raw.len() as u32).to_be_bytes());
-                sig.extend_from_slice(vps_raw);
-            }
-            sig.extend_from_slice(&(sps_raw.len() as u32).to_be_bytes());
-            sig.extend_from_slice(&sps_raw);
-            sig.extend_from_slice(&pps_raw);
-
-            let hvcc = HevcDecoderConfigurationRecord::try_from_parameter_sets(
-                found_vps.into_iter().collect(),
-                vec![sps_raw],
-                vec![pps_raw],
-                &sps,
-            )?;
-            Some((sig, VideoConfig::try_from(hvcc)?))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok((nal_units, extracted_cfg))
+    Ok((nal_units, VideoConfig::from_inband_hevc(&vps, &sps, &pps)?))
 }

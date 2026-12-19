@@ -24,7 +24,7 @@ use moq_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
-use yams_diagnostics::{FailureCount, log_failure};
+use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
     codec_bridge::{
@@ -81,7 +81,7 @@ struct IngestTrackBinding {
 struct TrackProgress {
     last_video_init_bytes: Option<Bytes>,
     last_inband_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
-    last_inband_hevc_sig: Option<Vec<u8>>,
+    last_inband_config: Option<Bytes>,
     last_inband_vp8_dims: Option<(u32, u32)>,
     nalu_width: Option<u8>,
     next_timestamp: Option<(GroupId, ObjectId, u64)>,
@@ -398,8 +398,22 @@ impl MoqIngestEngine {
 
                 let marked_key = loc_view.video_frame_marking.is_some_and(|m| m.independent);
 
+                let bytes = payload.len();
+                let video_context = |codec: &'static str| {
+                    move |e: &MoqAdapterError| {
+                        frame!(
+                            "moq.decode_video",
+                            codec,
+                            group = group_id.0,
+                            object = object_id.0,
+                            bytes
+                        )
+                        .with_reason(Some(e.reason()))
+                    }
+                };
                 if binding.codec.is_h264() {
-                    let (nal_units, inband_cfg) = parse_h264_payload(payload, state.nalu_width)?;
+                    let (nal_units, inband_cfg) = parse_h264_payload(payload, state.nalu_width)
+                        .ctx(MoqAdapterError::DecodeVideoObject, video_context("h264"))?;
 
                     if let Some((sps_raw, pps_raw, vcfg)) = inband_cfg {
                         let pair = (sps_raw, pps_raw);
@@ -431,12 +445,13 @@ impl MoqIngestEngine {
                         payload: unit,
                     });
                 } else if binding.codec.is_hevc() {
-                    let (nal_units, inband_cfg) = parse_hevc_payload(payload, state.nalu_width)?;
+                    let (nal_units, inband_cfg) = parse_hevc_payload(payload, state.nalu_width)
+                        .ctx(MoqAdapterError::DecodeVideoObject, video_context("hevc"))?;
                     if let Some((sig, vcfg)) = inband_cfg
-                        && state.last_inband_hevc_sig.as_ref() != Some(&sig)
+                        && state.last_inband_config.as_deref() != Some(sig.as_slice())
                         && state.last_video_init_bytes.is_none()
                     {
-                        state.last_inband_hevc_sig = Some(sig);
+                        state.last_inband_config = Some(sig.into());
                         out.push(MediaFrame::VideoConfig {
                             timestamp_nano: pts_nano,
                             config: Box::new(vcfg),
@@ -466,10 +481,10 @@ impl MoqIngestEngine {
                             .map(|o| encode_av1_obus(std::slice::from_ref(o)));
                         let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus)?;
                         let sig = av1_cfg.av1c.config_obus.to_vec();
-                        if state.last_inband_hevc_sig.as_ref() != Some(&sig)
+                        if state.last_inband_config.as_deref() != Some(sig.as_slice())
                             && state.last_video_init_bytes.is_none()
                         {
-                            state.last_inband_hevc_sig = Some(sig);
+                            state.last_inband_config = Some(sig.into());
                             out.push(MediaFrame::VideoConfig {
                                 timestamp_nano: pts_nano,
                                 config: Box::new(VideoConfig::from(av1_cfg)),

@@ -833,6 +833,80 @@ mod tests {
         assert_eq!(vids[0].video_codec_id(), Some(VideoCodecCommon::VP9));
     }
 
+    fn annex_b(units: &[&[u8]]) -> Bytes {
+        let mut raw = Vec::new();
+        for unit in units {
+            raw.extend_from_slice(&[0, 0, 0, 1]);
+            raw.extend_from_slice(unit);
+        }
+        raw.into()
+    }
+
+    #[test]
+    fn inband_hevc_rejects_damaged_entries_before_installing_a_track() {
+        use codec_hevc::{
+            errors::HevcCodecError,
+            params::{HevcPps, HevcSps, HevcSpsId},
+        };
+        use std::num::NonZeroU32;
+        use wire_codec::WireEncode;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let size = NonZeroU32::new(128).unwrap();
+        let first = HevcSps::minimal_main(size, size, Default::default());
+        let sps = first.to_nalu().encode_to_bytes().unwrap();
+        let mut second = first;
+        second.sps_id = HevcSpsId::try_new(1).unwrap();
+        second.pic_width_in_luma_samples = NonZeroU32::new(256).unwrap();
+        let other = second.to_nalu().encode_to_bytes().unwrap();
+        let pps = HevcPps::default().to_nalu().encode_to_bytes().unwrap();
+        let name = "private-video?signature=secret";
+        let props = [
+            LocProperty::Timestamp(7000),
+            LocProperty::CodecString(WebCodecsCodec::Hev1(Default::default())),
+        ];
+        let mut ingest = MoqIngestEngine::default();
+        for (bad, field) in [
+            (annex_b(&[&[0x42, 1], &sps, &pps]), "kind=sps"),
+            (annex_b(&[&sps, &[0x44, 1], &pps]), "kind=pps"),
+            (annex_b(&[&[0x40, 1]]), "kind=vps"),
+            (annex_b(&[&sps, &[0x44]]), "index=1"),
+        ] {
+            let err = ingest
+                .on_media_object(name, GroupId(17), ObjectId(4), &props, bad)
+                .unwrap_err();
+            assert!(find_source::<HevcCodecError>(&err).is_some());
+            let report = DiagnosticReport::capture(&err).to_string();
+            for part in [
+                "moq.decode_video",
+                "codec=hevc",
+                "group=17",
+                "object=4",
+                field,
+            ] {
+                assert!(report.contains(part), "{report}");
+            }
+            assert!(!report.contains("secret"));
+            assert!(ingest.declared_media_track_names().is_empty());
+        }
+        let mut receive = |units: &[&[u8]]| {
+            ingest
+                .on_media_object(name, GroupId(17), ObjectId(4), &props, annex_b(units))
+                .unwrap()
+        };
+        assert_eq!(receive(&[&sps]).len(), 1);
+        let first = receive(&[&sps, &other, &pps]);
+        assert_eq!(first.len(), 2);
+        assert!(
+            matches!(&first[0].frame, MediaFrame::VideoConfig {config, ..}
+            if config.dimensions() == Some((128, 128)))
+        );
+        assert_eq!(receive(&[&sps, &other, &pps]).len(), 1);
+        // A change before the final SPS still changes the decoder record.
+        assert_eq!(receive(&[&other, &sps, &pps]).len(), 2);
+        assert_eq!(receive(&[&sps, &pps]).len(), 2);
+    }
+
     #[test]
     fn test_hevc_hvc1_egress_to_ingest_roundtrip() {
         use std::num::NonZeroU32;
