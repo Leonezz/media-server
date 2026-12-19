@@ -9,12 +9,20 @@ use crate::{
 use super::RtspResponse;
 
 #[must_use]
-#[derive(Debug)]
 pub struct RtspResponseBuilder {
     status: RtspStatus,
     version: RtspVersion,
     headers: RtspHeaders,
     body: Option<(ContentType, Bytes)>,
+}
+
+impl std::fmt::Debug for RtspResponseBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspResponseBuilder")
+            .field("status", &self.status)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RtspResponseBuilder {

@@ -18,7 +18,11 @@ mod tests {
         assert_eq!(parsed.request_target(), target);
         assert_ne!(parsed.request_target(), parsed.uri().unwrap().as_str());
         assert_eq!(parsed.to_string(), text);
-        assert!(!format!("{parsed:?}").contains("PRIVATE_"));
+        let debug = format!("{parsed:?} {:?} {:#?}", parsed.target(), parsed.headers());
+        assert!(!debug.contains("PRIVATE_"));
+        let builder = RtspRequest::builder(RtspMethod::Announce, parsed.target().clone())
+            .body(crate::header::ContentType::Sdp, "s=PRIVATE_SESSION\r\n");
+        assert!(!format!("{builder:#?}").contains("PRIVATE_"));
     }
 
     #[test]

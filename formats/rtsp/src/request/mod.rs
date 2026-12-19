@@ -18,7 +18,7 @@ use crate::{
 use builder::RtspRequestBuilder;
 
 /// An absolute RTSP URI, or a server-wide OPTIONS target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RtspTarget {
     Url(Url),
     Asterisk,
@@ -29,6 +29,15 @@ impl wire_codec::InspectLabel for RtspTarget {}
 impl From<Url> for RtspTarget {
     fn from(url: Url) -> Self {
         Self::Url(url)
+    }
+}
+
+impl fmt::Debug for RtspTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Url(_) => "Url(<redacted>)",
+            Self::Asterisk => "Asterisk",
+        })
     }
 }
 

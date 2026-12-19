@@ -305,6 +305,15 @@ a=control:control=video\r\n";
     // 4. Engine emits PLAY (CSeq=5)
     let msgs = drain_client_messages(&mut engine, t0);
     assert_eq!(msgs.len(), 1);
+    let RtspMessage::Request(play) = &msgs[0] else {
+        panic!("expected PLAY request");
+    };
+    assert_eq!(
+        play.headers()
+            .get_unique(RtspHeader::Session)
+            .map(String::as_str),
+        Some("sess-abc")
+    );
     let play_ok = RtspResponse::builder(RtspStatus::OK)
         .header(RtspHeader::CSeq, "5")
         .unwrap()
@@ -314,11 +323,12 @@ a=control:control=video\r\n";
         .unwrap();
     engine.feed_inbound(t0, &encode_server_msg(RtspMessage::Response(play_ok)));
     let ev = engine.step(t0, &mut tap).unwrap();
+    assert!(!format!("{engine:?} {ev:#?}").contains("sess-abc"));
     assert!(matches!(
         ev,
         Some(RtspClientEvent::PlayStarted {
             tracks_count: 1,
-            ..
+            session_established: true,
         })
     ));
 
@@ -541,7 +551,17 @@ fn sans_io_udp_with_tcp_fallback_and_publish_pli_feedback() {
         .unwrap();
     engine.feed_inbound(t0, &encode_server_msg(RtspMessage::Response(setup_ok)));
     let _ = engine.step(t0, &mut tap).unwrap();
-    let _ = drain_client_messages(&mut engine, t0); // RECORD
+    let msgs = drain_client_messages(&mut engine, t0);
+    let [RtspMessage::Request(record)] = msgs.as_slice() else {
+        panic!("expected RECORD request");
+    };
+    assert_eq!(
+        record
+            .headers()
+            .get_unique(RtspHeader::Session)
+            .map(String::as_str),
+        Some("pub-sess")
+    );
 
     let record_ok = RtspResponse::builder(RtspStatus::OK)
         .header(RtspHeader::CSeq, "4")
@@ -552,7 +572,14 @@ fn sans_io_udp_with_tcp_fallback_and_publish_pli_feedback() {
         .unwrap();
     engine.feed_inbound(t0, &encode_server_msg(RtspMessage::Response(record_ok)));
     let ev = engine.step(t0, &mut tap).unwrap();
-    assert!(matches!(ev, Some(RtspClientEvent::PublishStarted { .. })));
+    assert!(!format!("{engine:#?} {ev:?}").contains("pub-sess"));
+    assert!(matches!(
+        ev,
+        Some(RtspClientEvent::PublishStarted {
+            session_established: true,
+            ..
+        })
+    ));
 
     // 3. Push a 700B VP8 keyframe -> splits into 3 interleaved RTP packets + 3-unit FrameLineage
     let mut raw_vp8 = vec![0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];

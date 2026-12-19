@@ -261,7 +261,7 @@ mod tests {
     fn httpfmp4_pull_report_debug_redacts_signed_url() {
         let report = HttpFmp4PullReport {
             final_url: Url::parse(
-                "https://user:s3cr3t@edge.example.com/fmp4/v1/live/s.mp4?sig=top_secret_sig&token=abc#frag",
+                "https://user:s3cr3t@edge.example.com/PRIVATE_PATH/fmp4/v1/live/s.mp4?sig=top_secret_sig&token=abc#frag",
             )
             .unwrap(),
             response_head: HttpResponseHead {
@@ -275,10 +275,18 @@ mod tests {
             frames_emitted: 60,
             bytes_received: 16_384,
         };
-        let formatted = format!("{report:?}");
-        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag"] {
+        assert!(report.final_url.path().contains("PRIVATE_PATH"));
+        let formatted = format!("{report:?} {report:#?}");
+        for secret in [
+            "user",
+            "s3cr3t",
+            "top_secret_sig",
+            "PRIVATE_PATH",
+            "abc",
+            "frag",
+        ] {
             assert!(!formatted.contains(secret), "leaked {secret}: {formatted}");
         }
-        assert!(formatted.contains("https://edge.example.com/fmp4/v1/live/s.mp4?[REDACTED]"));
+        assert!(formatted.contains("https://edge.example.com"));
     }
 }

@@ -32,7 +32,8 @@ mod policy;
 mod tests;
 
 pub use message::{
-    HttpEndpoint, HttpMediaRoute, HttpMethod, HttpRequest, HttpResponseHead, redact_url_for_debug,
+    HttpEndpoint, HttpMediaRoute, HttpMethod, HttpRequest, HttpResponseHead, redact_url,
+    redact_url_for_debug,
 };
 pub use policy::CredentialScope;
 use policy::{Next, RequestPolicy};

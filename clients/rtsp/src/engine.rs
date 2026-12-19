@@ -148,12 +148,12 @@ pub enum RtspClientEvent {
     },
     /// Pull (`PLAY`) dialog completed and media reception is active.
     PlayStarted {
-        session_id: Option<String>,
+        session_established: bool,
         tracks_count: usize,
     },
     /// Push (`RECORD`) dialog completed and media transmission is active.
     PublishStarted {
-        session_id: Option<String>,
+        session_established: bool,
         tracks_count: usize,
     },
     /// A matched keepalive failed without ending the dialog.
@@ -212,7 +212,7 @@ impl std::fmt::Debug for RtspClientEngine {
         f.debug_struct("RtspClientEngine")
             .field("phase", &self.phase)
             .field("role", &self.role)
-            .field("session_id", &self.session_id)
+            .field("session_established", &self.session_established())
             .field("tracks", &self.tracks.len())
             .field("use_udp", &self.use_udp)
             .finish()
@@ -344,8 +344,8 @@ impl RtspClientEngine {
     }
 
     #[inline]
-    pub fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+    pub fn session_established(&self) -> bool {
+        self.session_id.is_some()
     }
 
     #[inline]

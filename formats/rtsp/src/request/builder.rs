@@ -9,13 +9,21 @@ use crate::{
 use super::{RtspRequest, RtspTarget};
 
 #[must_use]
-#[derive(Debug)]
 pub struct RtspRequestBuilder {
     method: RtspMethod,
     target: RtspTarget,
     version: RtspVersion,
     headers: RtspHeaders,
     body: Option<(ContentType, Bytes)>,
+}
+
+impl std::fmt::Debug for RtspRequestBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspRequestBuilder")
+            .field("method", &self.method)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RtspRequestBuilder {

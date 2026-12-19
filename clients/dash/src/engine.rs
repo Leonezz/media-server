@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     time::Duration,
 };
 
@@ -42,7 +43,7 @@ pub enum DashTrackRole {
     Audio,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DashAction {
     FetchManifest(Url),
     FetchInit {
@@ -60,6 +61,34 @@ pub enum DashAction {
         url: Url,
     },
     Finished,
+}
+
+impl fmt::Debug for DashAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FetchManifest(_) => f.debug_struct("FetchManifest").finish_non_exhaustive(),
+            Self::FetchInit { role, .. } => f
+                .debug_struct("FetchInit")
+                .field("role", role)
+                .finish_non_exhaustive(),
+            Self::FetchSegment {
+                role,
+                number,
+                chunked,
+                ..
+            } => f
+                .debug_struct("FetchSegment")
+                .field("role", role)
+                .field("number", number)
+                .field("chunked", chunked)
+                .finish_non_exhaustive(),
+            Self::WaitThenReload { delay, .. } => f
+                .debug_struct("WaitThenReload")
+                .field("delay", delay)
+                .finish_non_exhaustive(),
+            Self::Finished => f.write_str("Finished"),
+        }
+    }
 }
 
 struct DashTrackState {

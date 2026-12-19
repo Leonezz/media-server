@@ -55,7 +55,8 @@ pub struct RtspSessionReport {
     pub target: RtspTargetUrl,
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
-    pub session_id: Option<String>,
+    /// The peer assigned a Session token. Its value stays in the dialog.
+    pub session_established: bool,
     pub negotiated_transports: Vec<RtspNegotiatedTransport>,
     pub udp_fell_back_to_tcp: bool,
     pub frames_received: u64,

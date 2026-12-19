@@ -92,7 +92,7 @@ impl DigestAlgorithm {
 }
 
 /// Parsed `WWW-Authenticate` challenge from a `401 Unauthorized` HTTP or RTSP response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum WwwAuthenticateChallenge {
     Basic {
         realm: Option<String>,
@@ -104,6 +104,23 @@ pub enum WwwAuthenticateChallenge {
         algorithm: DigestAlgorithm,
         qop_auth: bool,
     },
+}
+
+impl std::fmt::Debug for WwwAuthenticateChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic { .. } => f.debug_struct("Basic").finish_non_exhaustive(),
+            Self::Digest {
+                algorithm,
+                qop_auth,
+                ..
+            } => f
+                .debug_struct("Digest")
+                .field("algorithm", algorithm)
+                .field("qop_auth", qop_auth)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl WwwAuthenticateChallenge {
@@ -339,6 +356,19 @@ mod tests {
             },
         ] {
             assert!(!format!("{auth:?}").contains("unique-"));
+        }
+    }
+
+    #[test]
+    fn challenge_debug_omits_peer_parameters() {
+        for header in [
+            r#"Basic realm="PRIVATE_REALM""#,
+            r#"Digest realm="PRIVATE_REALM", nonce="PRIVATE_NONCE", opaque="PRIVATE_OPAQUE", qop="auth""#,
+        ] {
+            let challenge = WwwAuthenticateChallenge::parse(header).unwrap();
+            let debug = format!("{challenge:?} {challenge:#?}");
+            assert!(debug.starts_with(header.split_once(' ').unwrap().0));
+            assert!(!debug.contains("PRIVATE_"));
         }
     }
 

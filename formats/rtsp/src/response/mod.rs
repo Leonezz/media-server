@@ -15,7 +15,7 @@ use crate::{
     header::RtspHeaders,
 };
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Clone, WireSchema)]
 #[wire(name = "rtsp_response")]
 #[wire_scope(status_line)]
 #[wire_scope(header)]
@@ -27,6 +27,17 @@ pub struct RtspResponse {
     version: RtspVersion,
     headers: RtspHeaders,
     body: Option<Bytes>,
+}
+
+impl fmt::Debug for RtspResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtspResponse")
+            .field("status", &self.status)
+            .field("version", &self.version)
+            .field("cseq", &self.headers.cseq())
+            .field("body_len", &self.body().map_or(0, <[u8]>::len))
+            .finish_non_exhaustive()
+    }
 }
 
 impl RtspResponse {

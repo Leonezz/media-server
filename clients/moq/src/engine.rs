@@ -150,7 +150,7 @@ pub enum MoqClientEngineEvent {
     Closed(ConnectionClose),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MoqClientEngineParams {
     pub local_addr: SocketAddr,
     pub remote_addr: SocketAddr,
@@ -161,6 +161,21 @@ pub struct MoqClientEngineParams {
     pub mode: MoqSessionMode,
     pub auth: Option<AuthToken>,
     pub moqt_cfg: MoqtEngineConfig,
+}
+
+impl std::fmt::Debug for MoqClientEngineParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mode = match self.mode {
+            MoqSessionMode::PullSubscribe { .. } => "subscribe",
+            MoqSessionMode::PullFetch { .. } => "fetch",
+            MoqSessionMode::Push { .. } => "push",
+        };
+        f.debug_struct("MoqClientEngineParams")
+            .field("remote_addr", &self.remote_addr)
+            .field("mode", &mode)
+            .field("namespace_segments", &self.namespace.0.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Pure deterministic Sans-I/O Media over QUIC client session engine.

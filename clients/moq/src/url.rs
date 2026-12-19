@@ -15,7 +15,7 @@ pub const DEFAULT_MOQ_WEBTRANSPORT_PORT: u16 = 443;
 
 /// Parsed target endpoint, SNI server name, HTTP/3 `:authority` & `:path`, default underlay,
 /// and canonical YAMS [`TrackNamespace`] extracted from a MoQ URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MoqTargetUrl {
     /// Clean host or IP literal without IPv6 brackets (suitable for DNS lookup and TLS 1.3 SNI).
     pub host: String,
@@ -28,6 +28,16 @@ pub struct MoqTargetUrl {
     pub namespace: TrackNamespace,
     /// Default underlay implied by the URL scheme (`https`/`wt` -> `WebTransport`, `moqt`/`moq`/`quic` -> `RawQuic`).
     pub default_underlay: MoqUnderlayKind,
+}
+
+impl std::fmt::Debug for MoqTargetUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoqTargetUrl")
+            .field("port", &self.port)
+            .field("underlay", &self.default_underlay)
+            .field("namespace_segments", &self.namespace.0.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MoqTargetUrl {
@@ -127,6 +137,9 @@ mod tests {
     fn test_parse_moq_urls_across_schemes_and_ipv6() {
         let wt = MoqTargetUrl::parse("https://127.0.0.1:4443/moq/live/cam01").unwrap();
         assert_eq!(wt.default_underlay, MoqUnderlayKind::WebTransport);
+        let debug = format!("{wt:?} {wt:#?}");
+        assert!(!debug.contains("cam01") && !debug.contains("live"));
+        assert!(debug.contains("WebTransport") && debug.contains("4443"));
         assert_eq!(wt.host, "127.0.0.1");
         assert_eq!(wt.port, 4443);
         assert_eq!(wt.authority, "127.0.0.1:4443");

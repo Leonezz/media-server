@@ -5,6 +5,7 @@ use std::{
 };
 
 mod recording;
+pub use client_utils::http::redact_url;
 pub use recording::{open_recording, open_recording_observed};
 
 use analyzer_core::{AnalysisSession, InputFormat};
@@ -28,7 +29,7 @@ use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::bytes::Bytes;
-use url::{Position, Url};
+use url::Url;
 use wire_codec::WireEncode;
 use yams_diagnostics::{
     ContextError, Diagnostic, ResultExt, find_source, frame, log_failure, reason,
@@ -120,21 +121,6 @@ pub enum LiveStatus {
 impl LiveStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Stopped { .. } | Self::Failed(_))
-    }
-}
-
-/// A display label safe for tabs, reports and error messages. Stream keys can be in
-/// the path just as easily as in the query or the URL's user information.
-pub fn redact_url(raw: &str) -> String {
-    match Url::parse(raw) {
-        Ok(url) if url.has_host() => {
-            format!(
-                "{}://{}",
-                url.scheme(),
-                &url[Position::BeforeHost..Position::AfterPort]
-            )
-        }
-        _ => "[invalid stream URL]".to_owned(),
     }
 }
 
