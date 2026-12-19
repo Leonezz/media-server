@@ -782,4 +782,157 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn route_detection_handles_colliding_names_encodings_and_ambiguity() {
+        // Exact regression from issue #154.
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/whip",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Whep
+        );
+
+        for (url, direction, expected) in [
+            // Structured WHIP / WHEP routes with colliding names and suffixes.
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whep/whip/whip?token=SECRET#frag",
+                Direction::Pull,
+                ProtocolKind::Whep,
+            ),
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whep/hls/cmaf",
+                Direction::Pull,
+                ProtocolKind::Whep,
+            ),
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/camera.mp4",
+                Direction::Pull,
+                ProtocolKind::Whep,
+            ),
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/%77hip",
+                Direction::Pull,
+                ProtocolKind::Whep,
+            ),
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/a%2Fwhip",
+                Direction::Pull,
+                ProtocolKind::Whep,
+            ),
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whip/whep/whep?token=SECRET#frag",
+                Direction::Push,
+                ProtocolKind::Whip,
+            ),
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whip/hls/cmaf",
+                Direction::Push,
+                ProtocolKind::Whip,
+            ),
+            (
+                "http://127.0.0.1:8000/webrtc/v1/whip/live/camera.mp4",
+                Direction::Push,
+                ProtocolKind::Whip,
+            ),
+            // Generic external media URLs.
+            (
+                "http://127.0.0.1:8000/vod/camera.mp4",
+                Direction::Pull,
+                ProtocolKind::Httpfmp4,
+            ),
+            (
+                "http://127.0.0.1:8000/vod/camera.mp4",
+                Direction::Push,
+                ProtocolKind::Cmaf,
+            ),
+            (
+                "http://127.0.0.1:8000/live/stream.flv",
+                Direction::Pull,
+                ProtocolKind::HttpFlv,
+            ),
+            (
+                "http://127.0.0.1:8000/live/index.m3u8",
+                Direction::Pull,
+                ProtocolKind::Hls,
+            ),
+            (
+                "http://127.0.0.1:8000/live/manifest.mpd",
+                Direction::Pull,
+                ProtocolKind::Dash,
+            ),
+            (
+                "http://127.0.0.1:8000/api/whep",
+                Direction::Pull,
+                ProtocolKind::Whep,
+            ),
+            (
+                "http://127.0.0.1:8000/api/whip",
+                Direction::Push,
+                ProtocolKind::Whip,
+            ),
+        ] {
+            assert_eq!(
+                detect_protocol(url, None, direction).unwrap(),
+                expected,
+                "{url}"
+            );
+        }
+
+        // Ambiguous external routes require --protocol and never leak secrets.
+        for (url, direction) in [
+            (
+                "http://user:PRIVATE@127.0.0.1:8000/whep/live/whip?token=PRIVATE",
+                Direction::Pull,
+            ),
+            (
+                "http://user:PRIVATE@127.0.0.1:8000/whip/live/whep?token=PRIVATE",
+                Direction::Push,
+            ),
+            (
+                "http://user:PRIVATE@127.0.0.1:8000/hls/live/whip?token=PRIVATE",
+                Direction::Pull,
+            ),
+        ] {
+            let err = detect_protocol(url, None, direction).unwrap_err();
+            assert!(
+                matches!(err, ClientError::InvalidArgument(_)),
+                "{url}: {err:?}"
+            );
+            assert!(
+                !format!("{err} {err:?}").contains("PRIVATE"),
+                "error leaked secret for {url}"
+            );
+        }
+
+        // Explicit overrides still work on ambiguous routes and honor direction checks.
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/whep/live/whip",
+                Some(ProtocolChoice::Whep),
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Whep
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/whip",
+                Some(ProtocolChoice::Whip),
+                Direction::Pull
+            )
+            .is_err()
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/whip",
+                None,
+                Direction::Push
+            )
+            .is_err()
+        );
+    }
 }

@@ -26,33 +26,60 @@ impl HttpMediaRoute {
             return None;
         }
         let path = url.path().to_ascii_lowercase();
-        if url.scheme() == "https" && (path == "/moq" || path.starts_with("/moq/")) {
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+        // Step A: Structured YAMS route shapes take precedence regardless of
+        // application/stream names or dots embedded in those names.
+        if url.scheme() == "https" && matches!(segments.first(), Some(&"moq")) {
             return Some(Self::MoqWebTransport);
         }
-        if path.starts_with("/webrtc/v1/whip/") {
-            return Some(Self::Whip);
+        match segments.as_slice() {
+            ["webrtc", "v1", "whip", ..] => return Some(Self::Whip),
+            ["webrtc", "v1", "whep", ..] => return Some(Self::Whep),
+            ["live_stream", "v1", _, _] => return Some(Self::Flv),
+            ["fmp4", "v1", _, _] => return Some(Self::Fmp4),
+            ["cmaf", "v1", _, _] => return Some(Self::Cmaf),
+            _ => {}
         }
-        if path.starts_with("/webrtc/v1/whep/") {
-            return Some(Self::Whep);
+
+        // Step B: Concrete media file extension on the final segment wins over
+        // directory names such as /hls/ or /dash/.
+        if let Some(ext) = segments
+            .last()
+            .and_then(|seg| seg.rsplit_once('.'))
+            .map(|(_, ext)| ext)
+        {
+            match ext {
+                "flv" => return Some(Self::Flv),
+                "m3u8" => return Some(Self::Hls),
+                "mpd" => return Some(Self::Dash),
+                "mp4" | "m4s" | "fmp4" | "cmfa" | "cmfv" | "cmfs" | "cmf" | "m4a" | "m4v"
+                | "mov" => return Some(Self::Cmaf),
+                _ => {}
+            }
         }
-        // A concrete resource wins over directory names such as /hls/ or
-        // /dash/. The YAMS /fmp4/ endpoint is always egress-only.
-        Some(match path.rsplit_once('.').map(|(_, ext)| ext) {
-            Some("flv") => Self::Flv,
-            Some("m3u8") => Self::Hls,
-            Some("mpd") => Self::Dash,
-            _ if path.contains("/fmp4/") => Self::Fmp4,
-            Some(
-                "mp4" | "m4s" | "fmp4" | "cmfa" | "cmfv" | "cmfs" | "cmf" | "m4a" | "m4v" | "mov",
-            ) => Self::Cmaf,
-            _ if path.contains("/live_stream/") => Self::Flv,
-            _ if path.contains("/hls/") || path.ends_with("/hls") => Self::Hls,
-            _ if path.contains("/dash/") || path.ends_with("/dash") => Self::Dash,
-            _ if path.contains("/cmaf/") || path.ends_with("/cmaf") => Self::Cmaf,
-            _ if path.contains("/whip/") || path.ends_with("/whip") => Self::Whip,
-            _ if path.contains("/whep/") || path.ends_with("/whep") => Self::Whep,
-            _ => return None,
-        })
+
+        // Step C: Generic external routes match only when a single distinct
+        // route keyword appears among the path segments.
+        let mut matched: Option<Self> = None;
+        for segment in &segments {
+            let candidate = match *segment {
+                "fmp4" => Self::Fmp4,
+                "live_stream" => Self::Flv,
+                "hls" => Self::Hls,
+                "dash" => Self::Dash,
+                "cmaf" => Self::Cmaf,
+                "whip" => Self::Whip,
+                "whep" => Self::Whep,
+                _ => continue,
+            };
+            match matched {
+                None => matched = Some(candidate),
+                Some(prev) if prev == candidate => {}
+                Some(_) => return None,
+            }
+        }
+        matched
     }
 }
 
@@ -326,8 +353,46 @@ mod tests {
         for url in [
             "https://example.test/file?x=foo.mpd",
             "rtsp://host/hls/s.mp4",
+            "http://example.test/whep/live/whip",
+            "http://example.test/whip/live/whep",
+            "http://example.test/hls/live/whip",
+            "http://example.test/cmaf/live/hls",
         ] {
-            assert_eq!(HttpMediaRoute::from_url(&Url::parse(url).unwrap()), None);
+            assert_eq!(
+                HttpMediaRoute::from_url(&Url::parse(url).unwrap()),
+                None,
+                "{url}"
+            );
+        }
+
+        // Structured YAMS routes stay invariant under colliding app/stream
+        // names, extensions, query parameters, fragments, and percent-encoding.
+        for (path, expected) in [
+            ("/webrtc/v1/whep/live/whip", Whep),
+            ("/webrtc/v1/whep/whip/whep", Whep),
+            ("/webrtc/v1/whep/hls/cmaf", Whep),
+            ("/webrtc/v1/whep/live/camera.mp4", Whep),
+            ("/webrtc/v1/whep/live/%77hip", Whep),
+            ("/webrtc/v1/whep/live/a%2Fwhip", Whep),
+            ("/webrtc/v1/whip/live/whep", Whip),
+            ("/webrtc/v1/whip/whep/whip", Whip),
+            ("/webrtc/v1/whip/hls/cmaf", Whip),
+            ("/webrtc/v1/whip/live/camera.mp4", Whip),
+            ("/webrtc/v1/whip/live/%77hep", Whip),
+            ("/live_stream/v1/whep/whip", Flv),
+            ("/fmp4/v1/whip/hls", Fmp4),
+            ("/cmaf/v1/whep/dash", Cmaf),
+            ("/vod/camera.mp4", Cmaf),
+            ("/live/stream.flv", Flv),
+            ("/live/index.m3u8", Hls),
+            ("/live/manifest.mpd", Dash),
+            ("/api/whep", Whep),
+            ("/api/whip", Whip),
+            ("/v1.mp4/whep", Whep),
+        ] {
+            let url =
+                Url::parse(&format!("http://127.0.0.1:8000{path}?token=secret#/whip/")).unwrap();
+            assert_eq!(HttpMediaRoute::from_url(&url), Some(expected), "{path}");
         }
     }
 
