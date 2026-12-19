@@ -327,12 +327,12 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
         &mut self,
         _entry_target: Sc,
         count: usize,
-        mut decode_entry: F,
+        decode_entry: F,
     ) -> Result<Vec<T>, E>
     where
         Sc: ScopeTarget,
         E: fmt::Display,
-        F: FnMut(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
     {
         let mut out = Vec::with_capacity(count.min(self.remaining()));
         for idx in 0..count {

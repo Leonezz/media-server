@@ -1,16 +1,27 @@
-//! Library-level bounded MP4 box inspection and lazy `OmittedRange` expansion helpers.
+//! Bounded MP4 box inspection and lazy expansion of omitted sample-table ranges.
+//!
+//! Expansion is split into a pure plan and a commit. [`can_expand_omitted_range`] and
+//! [`expand_omitted_range`] share the same plan, so a range is only offered as expandable when
+//! the commit can run. Every write goes through [`SyntaxTree::try_graft`], which enforces the
+//! same output budgets as the initial inspection.
+//!
+//! Path queries (`"ctts.entries[16242]"`, `"tracks[1]...stsz.entry_size[10..20].x"`) are
+//! resolved by one resolver, [`resolve_table_query`], shared by expansion and by callers that
+//! need to know whether a target is already materialized.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, num::NonZeroUsize, ops::Range};
 
 use bytes::Bytes;
 use wire_codec::{
-    BitCoding, BitSpan, InspectOptions, InspectReport, NodeId, NodeStatus, SyntaxNode, SyntaxTree,
-    SyntaxValue, TableSelection, TableWindow, WireInspect, WireInspectWith,
+    BitCoding, BitSpan, DEFAULT_TABLE_INLINE_LIMIT, FieldDescriptor, Graft, GraftError,
+    InspectOptions, InspectReport, NodeId, NodeStatus, PendingNode, SyntaxTree, SyntaxValue,
+    TableSelection, TableWindow, WireInspect, WireInspectWith,
 };
 
 use crate::{
     boxes::{
         ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox, EditListBox,
+        SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
         SampleDependencyTypeBox, SampleSizeBox, SampleToChunkBox, SampleToGroupBox,
         SegmentIndexBox, SyncSampleBox, TimeToSampleBox, TrackFragmentRandomAccessBox, TrackRunBox,
     },
@@ -18,9 +29,16 @@ use crate::{
     mp4_box::Mp4Box,
 };
 
-const MAX_BYTE_DRILL_DEPTH: usize = 8;
-const MAX_PATH_EXPANSIONS: usize = 32;
-const MAX_LEAF_EXPANSIONS: usize = 16;
+/// Default lazy expansion page, equal to the number of entries shown inline initially.
+pub const DEFAULT_PAGE_SIZE: NonZeroUsize = match NonZeroUsize::new(DEFAULT_TABLE_INLINE_LIMIT) {
+    Some(page) => page,
+    None => panic!("DEFAULT_TABLE_INLINE_LIMIT must be non-zero"),
+};
+
+/// Leaf pages one path query may materialize. Larger ranges are rejected up front.
+const MAX_QUERY_PAGES: usize = 16;
+/// Upper bound on split and materialize steps for one byte or path drill-down.
+const MAX_DRILL_STEPS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mp4TableKind {
@@ -37,6 +55,14 @@ enum Mp4TableKind {
     Elst,
     Sidx,
     Tfra,
+    Saiz,
+    Saio,
+}
+
+type SliceInspection = (SyntaxTree, Result<(), Mp4FormatError>);
+
+fn split_report<T>(report: InspectReport<T, Mp4FormatError>) -> SliceInspection {
+    (report.tree, report.parsed.map(drop))
 }
 
 impl Mp4TableKind {
@@ -55,69 +81,54 @@ impl Mp4TableKind {
             "elst" => Self::Elst,
             "sidx" => Self::Sidx,
             "tfra" | "tfras" => Self::Tfra,
+            "saiz" => Self::Saiz,
+            "saio" => Self::Saio,
             _ => return None,
         })
     }
 
+    /// Re-inspect one table box. The tree is returned even when parsing fails, so a valid
+    /// prefix before a malformed tail can still be materialized.
     fn inspect_slice(
         self,
         slice: Bytes,
         options: InspectOptions,
         is_co64: bool,
-    ) -> Option<SyntaxTree> {
+    ) -> SliceInspection {
         match self {
-            Self::Stts => {
-                let rep = TimeToSampleBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::Ctts => {
-                let rep = CompositionOffsetBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
+            Self::Stts => split_report(TimeToSampleBox::inspect_bytes_with_options(slice, options)),
+            Self::Ctts => split_report(CompositionOffsetBox::inspect_bytes_with_options(
+                slice, options,
+            )),
             Self::Stsc => {
-                let rep = SampleToChunkBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
+                split_report(SampleToChunkBox::inspect_bytes_with_options(slice, options))
             }
-            Self::Stsz => {
-                let rep = SampleSizeBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::Stz2 => {
-                let rep = CompactSampleSizeBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::ChunkOffset => {
-                let rep = ChunkOffsetBox::inspect_bytes_with_options(slice, is_co64, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::Stss => {
-                let rep = SyncSampleBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::Sdtp => {
-                let rep = SampleDependencyTypeBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
+            Self::Stsz => split_report(SampleSizeBox::inspect_bytes_with_options(slice, options)),
+            Self::Stz2 => split_report(CompactSampleSizeBox::inspect_bytes_with_options(
+                slice, options,
+            )),
+            Self::ChunkOffset => split_report(ChunkOffsetBox::inspect_bytes_with_options(
+                slice, is_co64, options,
+            )),
+            Self::Stss => split_report(SyncSampleBox::inspect_bytes_with_options(slice, options)),
+            Self::Sdtp => split_report(SampleDependencyTypeBox::inspect_bytes_with_options(
+                slice, options,
+            )),
             Self::Sbgp => {
-                let rep = SampleToGroupBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
+                split_report(SampleToGroupBox::inspect_bytes_with_options(slice, options))
             }
-            Self::Trun => {
-                let rep = TrackRunBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::Elst => {
-                let rep = EditListBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::Sidx => {
-                let rep = SegmentIndexBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
-            Self::Tfra => {
-                let rep = TrackFragmentRandomAccessBox::inspect_bytes_with_options(slice, options);
-                rep.parsed.is_ok().then_some(rep.tree)
-            }
+            Self::Trun => split_report(TrackRunBox::inspect_bytes_with_options(slice, options)),
+            Self::Elst => split_report(EditListBox::inspect_bytes_with_options(slice, options)),
+            Self::Sidx => split_report(SegmentIndexBox::inspect_bytes_with_options(slice, options)),
+            Self::Tfra => split_report(TrackFragmentRandomAccessBox::inspect_bytes_with_options(
+                slice, options,
+            )),
+            Self::Saiz => split_report(
+                SampleAuxiliaryInformationSizesBox::inspect_bytes_with_options(slice, options),
+            ),
+            Self::Saio => split_report(
+                SampleAuxiliaryInformationOffsetsBox::inspect_bytes_with_options(slice, options),
+            ),
         }
     }
 }
@@ -134,10 +145,12 @@ pub fn inspect_box_with_options(
 pub fn inspect_box_for_byte(
     bytes: Bytes,
     byte_offset: usize,
-    page_size: usize,
+    page_size: NonZeroUsize,
 ) -> InspectReport<Mp4Box, Mp4FormatError> {
-    let options = InspectOptions::default()
-        .with_table_selection(TableSelection::containing_byte(byte_offset, page_size));
+    let options = InspectOptions::default().with_table_selection(TableSelection::containing_byte(
+        byte_offset,
+        page_size.get(),
+    ));
     inspect_box_with_options(bytes, options)
 }
 
@@ -150,6 +163,64 @@ pub fn inspect_box_table_window(
     let options = InspectOptions::default()
         .with_table_selection(TableSelection::window_at(table_start_byte, window));
     inspect_box_with_options(bytes, options)
+}
+
+/// Why an omitted range could not be expanded. The tree is unchanged in every case.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpandError {
+    #[error("node is not an unexpanded omitted table range")]
+    NotExpandable,
+    #[error("omitted range lies outside the inspected bytes")]
+    OutOfBounds,
+    #[error("omitted range span is not a whole multiple of its entry count")]
+    IrregularStride,
+    #[error("omitted range is not inside a known MP4 sample table")]
+    UnknownTable,
+    #[error("re-inspecting the table did not materialize entries {start}..{end}")]
+    WindowIncomplete {
+        start: u32,
+        end: u32,
+        #[source]
+        source: Option<Mp4FormatError>,
+    },
+    #[error("expansion rejected by the syntax tree budget")]
+    Graft(#[from] GraftError),
+}
+
+/// What one successful expansion step added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandOutcome {
+    /// The range was split into smaller omitted groups.
+    Split { groups: usize },
+    /// The entries of a leaf range were materialized.
+    Materialized { entries: usize },
+}
+
+struct Materialize {
+    kind: Mp4TableKind,
+    desc: &'static FieldDescriptor,
+    table: Range<usize>,
+    entries_start_rel: usize,
+    is_co64: bool,
+    start: u32,
+    end: u32,
+}
+
+enum Plan {
+    Split(Vec<PendingNode>),
+    Materialize(Materialize),
+}
+
+fn child_index(tree: &SyntaxTree) -> Vec<Vec<NodeId>> {
+    let mut children = vec![Vec::new(); tree.nodes.len()];
+    for n in &tree.nodes {
+        if let Some(p) = n.parent
+            && let Some(list) = children.get_mut(p.index())
+        {
+            list.push(n.id);
+        }
+    }
+    children
 }
 
 fn has_children(tree: &SyntaxTree, node_id: NodeId) -> bool {
@@ -168,107 +239,138 @@ fn enclosing_table_scope(tree: &SyntaxTree, node_id: NodeId) -> Option<(NodeId, 
     None
 }
 
-fn is_co64_scope(tree: &SyntaxTree, table_scope_id: NodeId, stride: usize) -> bool {
-    let mut cur = tree.get(table_scope_id).and_then(|n| n.parent);
-    while let Some(node) = cur.and_then(|id| tree.get(id)) {
-        if node.name() == "child_box" {
-            if let Some(meaning) = node.meaning.as_deref() {
-                return meaning == "co64";
-            }
-            break;
-        }
-        if node.name() == "box_payload" {
-            cur = node.parent;
-            continue;
-        }
-        break;
+/// The table box scope (`ctts`, `stsz`, `truns[1]`, ...) owning `node_id`, skipping
+/// omitted-range wrappers. Useful for qualified navigation hints.
+pub fn table_scope_of(tree: &SyntaxTree, node_id: NodeId) -> Option<NodeId> {
+    enclosing_table_scope(tree, node_id).map(|(id, _)| id)
+}
+
+fn child_named<'t>(
+    tree: &'t SyntaxTree,
+    parent: NodeId,
+    name: &str,
+) -> Option<&'t wire_codec::SyntaxNode> {
+    tree.nodes
+        .iter()
+        .find(|n| n.parent == Some(parent) && n.name() == name)
+}
+
+fn uint_child(tree: &SyntaxTree, parent: NodeId, name: &str) -> Option<u64> {
+    match child_named(tree, parent, name)?.value {
+        SyntaxValue::UInt(v) => Some(v),
+        _ => None,
     }
-    stride == 8
 }
 
-/// Return true if `node_id` is an unexpanded [`SyntaxValue::OmittedRange`] inside a recognized MP4 table box.
-pub fn can_expand_omitted_range(tree: &SyntaxTree, node_id: NodeId) -> bool {
-    let Some(node) = tree.get(node_id) else {
-        return false;
-    };
-    let SyntaxValue::OmittedRange {
-        start_index,
-        end_index,
-        ..
-    } = node.value
-    else {
-        return false;
-    };
-    start_index < end_index
-        && !has_children(tree, node_id)
-        && enclosing_table_scope(tree, node_id).is_some()
+/// The child box that contains a table scope: `child_box > box_payload > <table>`.
+fn enclosing_child_box(tree: &SyntaxTree, table_scope: NodeId) -> Option<NodeId> {
+    let payload = tree
+        .get(tree.get(table_scope)?.parent?)
+        .filter(|n| n.name() == "box_payload")?;
+    tree.get(payload.parent?)
+        .filter(|n| n.name() == "child_box")
+        .map(|n| n.id)
 }
 
-/// Lazily expand one unexpanded MP4 [`SyntaxValue::OmittedRange`] node in-place.
+/// Byte range of the whole table payload as declared by its box header.
 ///
-/// Ranges larger than `page_size` are split into at most `page_size` balanced child
-/// `OmittedRange` groups using exact byte spans without re-parsing. Ranges of at most
-/// `page_size` entries re-inspect only the enclosing table box slice and splice the
-/// materialized entries (with shifted `BitSpan`s and original indices) beneath `node_id`.
-pub fn expand_omitted_range(
-    tree: &mut SyntaxTree,
-    raw_bytes: &Bytes,
-    node_id: NodeId,
-    page_size: usize,
-) -> bool {
-    if !can_expand_omitted_range(tree, node_id) {
-        return false;
+/// A failed table scope only extends to its first bad entry, while the table parser checks
+/// `count * stride` against the declared payload before reading entries. Re-inspection must
+/// therefore use the declared size, read back from the same `box_header` fields the parser
+/// used, clamped to the inspected bytes.
+fn declared_table_range(tree: &SyntaxTree, table_scope: NodeId, raw_len: usize) -> Range<usize> {
+    let scope = &tree.nodes[table_scope.index()];
+    let span = scope.span.byte_range();
+    if scope.parent.is_none() {
+        return span.start..raw_len;
     }
-    let Some(node) = tree.get(node_id) else {
-        return false;
+    let Some(child_box) = enclosing_child_box(tree, table_scope) else {
+        return span.start..span.end.min(raw_len);
     };
+    let box_start = tree.nodes[child_box.index()].span.byte_range().start;
+    let end = child_named(tree, child_box, "box_header").and_then(|header| {
+        let total = match uint_child(tree, header.id, "size")? {
+            0 => return Some(raw_len),
+            1 => uint_child(tree, header.id, "largesize")?,
+            n => n,
+        };
+        Some(box_start.saturating_add(usize::try_from(total).unwrap_or(usize::MAX)))
+    });
+    span.start..end.unwrap_or(span.end).min(raw_len)
+}
+
+fn is_co64_scope(tree: &SyntaxTree, table_scope: NodeId, stride: usize) -> bool {
+    enclosing_child_box(tree, table_scope)
+        .and_then(|id| {
+            tree.nodes[id.index()]
+                .meaning
+                .as_deref()
+                .map(|m| m == "co64")
+        })
+        .unwrap_or(stride == 8)
+}
+
+fn plan_expansion(
+    tree: &SyntaxTree,
+    raw_len: usize,
+    node_id: NodeId,
+    page: NonZeroUsize,
+) -> Result<Plan, ExpandError> {
+    let node = tree.get(node_id).ok_or(ExpandError::NotExpandable)?;
     let SyntaxValue::OmittedRange {
         start_index,
         end_index,
         total,
     } = node.value
     else {
-        return false;
+        return Err(ExpandError::NotExpandable);
     };
-    let desc = node.desc;
-    let parent_depth = node.depth;
+    if start_index >= end_index || has_children(tree, node_id) {
+        return Err(ExpandError::NotExpandable);
+    }
     let range = node.span.byte_range();
-    let count = end_index.saturating_sub(start_index) as usize;
-    let page = page_size.max(1);
-    if count == 0 || range.end > raw_bytes.len() || !range.len().is_multiple_of(count) {
-        return false;
+    if range.end > raw_len {
+        return Err(ExpandError::OutOfBounds);
+    }
+    let count = (end_index - start_index) as usize;
+    if range.is_empty() || !range.len().is_multiple_of(count) {
+        return Err(ExpandError::IrregularStride);
     }
     let stride = range.len() / count;
-    if stride == 0 {
-        return false;
-    }
-    let Some((table_scope_id, kind)) = enclosing_table_scope(tree, node_id) else {
-        return false;
-    };
+    let (table_scope, kind) =
+        enclosing_table_scope(tree, node_id).ok_or(ExpandError::UnknownTable)?;
 
-    if count > page {
-        let mut group_size = page;
-        while count.div_ceil(group_size) > page {
-            let next = group_size.saturating_mul(page);
-            if next == group_size {
-                break;
-            }
-            group_size = next;
+    // Validate the leaf preconditions for every range, so splitting is only offered when
+    // the resulting leaves can be materialized as well.
+    let table = declared_table_range(tree, table_scope, raw_len);
+    if table.start > range.start || range.end > table.end {
+        return Err(ExpandError::OutOfBounds);
+    }
+    let entries_start_rel = (start_index as usize)
+        .checked_mul(stride)
+        .and_then(|prefix| range.start.checked_sub(prefix))
+        .and_then(|abs| abs.checked_sub(table.start))
+        .ok_or(ExpandError::IrregularStride)?;
+    u32::try_from(table.start).map_err(|_| ExpandError::OutOfBounds)?;
+
+    if count > page.get() {
+        // A fan-out of at least two keeps `page == 1` from emitting every entry at once.
+        let fan_out = page.get().max(2);
+        let mut group = page.get();
+        while count.div_ceil(group) > fan_out {
+            group = group.saturating_mul(fan_out);
         }
+        let mut groups = Vec::with_capacity(count.div_ceil(group));
         let mut offset = 0usize;
         while offset < count {
-            let group_len = group_size.min(count - offset);
-            let g_start = start_index.saturating_add(offset as u32);
-            let g_end = g_start.saturating_add(group_len as u32);
+            let len = group.min(count - offset);
+            let g_start = start_index + offset as u32;
+            let g_end = g_start + len as u32;
             let byte_start = range.start + offset * stride;
-            let byte_end = byte_start + group_len * stride;
-            tree.nodes.push(SyntaxNode {
-                id: NodeId(tree.nodes.len() as u32),
-                parent: Some(node_id),
-                depth: parent_depth.saturating_add(1),
-                desc,
+            groups.push(PendingNode {
+                desc: node.desc,
                 index: None,
-                span: BitSpan::from_byte_range(byte_start, byte_end),
+                span: BitSpan::from_byte_range(byte_start, byte_start + len * stride),
                 coding: BitCoding::Group,
                 value: SyntaxValue::OmittedRange {
                     start_index: g_start,
@@ -276,186 +378,193 @@ pub fn expand_omitted_range(
                     total,
                 },
                 meaning: Some(Cow::Owned(format!(
-                    "{group_len} entries ({g_start}..{g_end} of {total})"
+                    "{len} entries ({g_start}..{g_end} of {total})"
                 ))),
                 status: NodeStatus::Ok,
             });
-            offset += group_len;
+            offset += len;
         }
-        return true;
+        return Ok(Plan::Split(groups));
     }
 
-    let Some(table_node) = tree.get(table_scope_id) else {
-        return false;
-    };
-    let table_range = table_node.span.byte_range();
-    if table_range.end > raw_bytes.len()
-        || table_range.start > range.start
-        || range.end > table_range.end
-    {
-        return false;
-    }
-    let Some(prefix_bytes) = (start_index as usize).checked_mul(stride) else {
-        return false;
-    };
-    let Some(entries_start_abs) = range.start.checked_sub(prefix_bytes) else {
-        return false;
-    };
-    let Some(entries_start_rel) = entries_start_abs.checked_sub(table_range.start) else {
-        return false;
-    };
-
-    let is_co64 = kind == Mp4TableKind::ChunkOffset && is_co64_scope(tree, table_scope_id, stride);
-    let table_slice = raw_bytes.slice(table_range.clone());
-    let options = InspectOptions::default().with_table_selection(TableSelection::window_at(
+    Ok(Plan::Materialize(Materialize {
+        kind,
+        desc: node.desc,
+        is_co64: kind == Mp4TableKind::ChunkOffset && is_co64_scope(tree, table_scope, stride),
+        table,
         entries_start_rel,
-        TableWindow::new(start_index as usize, end_index as usize),
-    ));
-    let Some(sub_tree) = kind.inspect_slice(table_slice, options, is_co64) else {
-        return false;
-    };
-    splice_entry_subtrees(
-        tree,
-        node_id,
-        parent_depth,
-        desc,
-        start_index,
-        end_index,
-        table_range.start as u32,
-        sub_tree,
-    )
+        start: start_index,
+        end: end_index,
+    }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn splice_entry_subtrees(
-    tree: &mut SyntaxTree,
-    parent: NodeId,
-    parent_depth: u16,
-    desc: &'static wire_codec::FieldDescriptor,
-    start_index: u32,
-    end_index: u32,
-    base_shift: u32,
-    sub_tree: SyntaxTree,
-) -> bool {
-    let mut children: Vec<Vec<NodeId>> = vec![Vec::new(); sub_tree.nodes.len()];
-    for node in &sub_tree.nodes {
-        if let Some(pid) = node.parent
-            && let Some(list) = children.get_mut(pid.index())
+/// Entry roots for `[start, end)` in a re-inspected table tree, one per index, all valid.
+fn window_roots(
+    sub: &SyntaxTree,
+    desc: &'static FieldDescriptor,
+    start: u32,
+    end: u32,
+) -> Vec<NodeId> {
+    let mut seen = vec![false; (end - start) as usize];
+    let mut roots = Vec::with_capacity(seen.len());
+    for n in &sub.nodes {
+        if n.parent != Some(NodeId(0))
+            || !std::ptr::eq(n.desc, desc)
+            || matches!(n.value, SyntaxValue::OmittedRange { .. })
+            || n.status != NodeStatus::Ok
         {
-            list.push(node.id);
+            continue;
         }
-    }
-    let roots: Vec<NodeId> = sub_tree
-        .nodes
-        .iter()
-        .filter(|n| {
-            n.parent == Some(NodeId(0))
-                && std::ptr::eq(n.desc, desc)
-                && !matches!(n.value, SyntaxValue::OmittedRange { .. })
-                && n.index
-                    .is_some_and(|idx| idx >= start_index && idx < end_index)
-        })
-        .map(|n| n.id)
-        .collect();
-    if roots.is_empty() {
-        return false;
-    }
-
-    let mut id_map: Vec<Option<NodeId>> = vec![None; sub_tree.nodes.len()];
-    let mut stack: Vec<NodeId> = roots.into_iter().rev().collect();
-    let mut spliced = 0usize;
-    while let Some(old_id) = stack.pop() {
-        let Some(old_node) = sub_tree.get(old_id) else {
+        let Some(idx) = n.index.filter(|i| (start..end).contains(i)) else {
             continue;
         };
-        let new_parent = if old_node.parent == Some(NodeId(0)) {
-            parent
-        } else {
-            let Some(pid) = old_node.parent.and_then(|p| id_map[p.index()]) else {
-                continue;
-            };
-            pid
-        };
-        let new_id = NodeId(tree.nodes.len() as u32);
-        id_map[old_id.index()] = Some(new_id);
-        let mut node = old_node.clone();
-        node.id = new_id;
-        node.parent = Some(new_parent);
-        node.depth = parent_depth.saturating_add(old_node.depth);
-        node.span = node.span.shifted_bytes(base_shift);
-        if let SyntaxValue::BytesRange { start, len } = node.value {
-            node.value = SyntaxValue::BytesRange {
-                start: start.saturating_add(base_shift),
-                len,
-            };
-        }
-        tree.nodes.push(node);
-        spliced += 1;
-        if let Some(ch) = children.get(old_id.index()) {
-            for &cid in ch.iter().rev() {
-                stack.push(cid);
-            }
+        let slot = &mut seen[(idx - start) as usize];
+        if !std::mem::replace(slot, true) {
+            roots.push(n.id);
         }
     }
-
-    for mut diag in sub_tree.diagnostics {
-        if let Some(new_id) = id_map.get(diag.node_id.index()).copied().flatten() {
-            diag.node_id = new_id;
-            diag.span = diag.span.shifted_bytes(base_shift);
-            tree.diagnostics.push(diag);
-        }
-    }
-    for mut att in sub_tree.attachments {
-        if let Some(new_id) = id_map.get(att.parent_node.index()).copied().flatten() {
-            att.parent_node = new_id;
-            tree.attachments.push(att);
-        }
-    }
-    tree.output_budget_exhausted |= sub_tree.output_budget_exhausted;
-    spliced > 0
+    roots
 }
 
-/// Return true if an unexpanded MP4 [`SyntaxValue::OmittedRange`] covers `byte_offset`.
-pub fn can_expand_omitted_ranges_for_byte(tree: &SyntaxTree, byte_offset: usize) -> bool {
+/// True if `node_id` is an unexpanded omitted range whose expansion can be planned.
+pub fn can_expand_omitted_range(tree: &SyntaxTree, raw_bytes: &Bytes, node_id: NodeId) -> bool {
+    plan_expansion(tree, raw_bytes.len(), node_id, DEFAULT_PAGE_SIZE).is_ok()
+}
+
+/// Expand one omitted range in place by one step.
+///
+/// Ranges larger than `page` are split into at most `max(page, 2)` balanced groups without
+/// re-parsing. Smaller ranges re-inspect their table box and graft the materialized entries,
+/// with original indices and shifted spans, beneath `node_id`.
+pub fn expand_omitted_range(
+    tree: &mut SyntaxTree,
+    raw_bytes: &Bytes,
+    node_id: NodeId,
+    page: NonZeroUsize,
+) -> Result<ExpandOutcome, ExpandError> {
+    match plan_expansion(tree, raw_bytes.len(), node_id, page)? {
+        Plan::Split(groups) => {
+            tree.try_graft(node_id, Graft::Nodes(&groups))?;
+            Ok(ExpandOutcome::Split {
+                groups: groups.len(),
+            })
+        }
+        Plan::Materialize(m) => {
+            let window = TableWindow::new(m.start as usize, m.end as usize);
+            let options = InspectOptions::default()
+                .with_table_selection(TableSelection::window_at(m.entries_start_rel, window));
+            let (sub, parsed) =
+                m.kind
+                    .inspect_slice(raw_bytes.slice(m.table.clone()), options, m.is_co64);
+            let roots = window_roots(&sub, m.desc, m.start, m.end);
+            if roots.len() != window.len() {
+                return Err(ExpandError::WindowIncomplete {
+                    start: m.start,
+                    end: m.end,
+                    source: parsed.err(),
+                });
+            }
+            // Checked by `plan_expansion`.
+            let byte_shift = m.table.start as u32;
+            tree.try_graft(
+                node_id,
+                Graft::Selected {
+                    tree: &sub,
+                    roots: &roots,
+                    byte_shift,
+                },
+            )?;
+            Ok(ExpandOutcome::Materialized {
+                entries: roots.len(),
+            })
+        }
+    }
+}
+
+fn deepest_expandable_at(tree: &SyntaxTree, raw_len: usize, byte_offset: usize) -> Option<NodeId> {
     tree.omitted_ranges()
         .into_iter()
-        .any(|n| n.span.byte_range().contains(&byte_offset) && can_expand_omitted_range(tree, n.id))
+        .filter(|n| {
+            n.span.byte_range().contains(&byte_offset)
+                && plan_expansion(tree, raw_len, n.id, DEFAULT_PAGE_SIZE).is_ok()
+        })
+        .max_by_key(|n| (n.depth, n.id.0))
+        .map(|n| n.id)
 }
 
-/// Repeatedly expand nested MP4 [`SyntaxValue::OmittedRange`] nodes covering `byte_offset`.
+/// True if an expandable omitted range covers `byte_offset`.
+pub fn can_expand_omitted_ranges_for_byte(
+    tree: &SyntaxTree,
+    raw_bytes: &Bytes,
+    byte_offset: usize,
+) -> bool {
+    deepest_expandable_at(tree, raw_bytes.len(), byte_offset).is_some()
+}
+
+/// Drill through nested omitted ranges until the entry covering `byte_offset` is materialized.
+///
+/// Returns `Ok(false)` when no omitted range covers the byte.
 pub fn expand_omitted_ranges_for_byte(
     tree: &mut SyntaxTree,
     raw_bytes: &Bytes,
     byte_offset: usize,
-    page_size: usize,
-) -> bool {
-    let mut expanded_any = false;
-    for _ in 0..MAX_BYTE_DRILL_DEPTH {
-        let target = tree
-            .omitted_ranges()
-            .into_iter()
-            .filter(|n| {
-                n.span.byte_range().contains(&byte_offset) && can_expand_omitted_range(tree, n.id)
-            })
-            .max_by_key(|n| (n.depth, n.id.0))
-            .map(|n| n.id);
-        let Some(node_id) = target else {
+    page: NonZeroUsize,
+) -> Result<bool, ExpandError> {
+    let mut expanded = false;
+    for _ in 0..MAX_DRILL_STEPS {
+        let Some(node_id) = deepest_expandable_at(tree, raw_bytes.len(), byte_offset) else {
             break;
         };
-        if !expand_omitted_range(tree, raw_bytes, node_id, page_size) {
-            break;
-        }
-        expanded_any = true;
+        expand_omitted_range(tree, raw_bytes, node_id, page)?;
+        expanded = true;
     }
-    expanded_any
+    Ok(expanded)
 }
 
+/// A path query resolved against exactly one table scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedRangeQuery<'a> {
-    prefix: Vec<&'a str>,
-    field_name: &'a str,
-    start: u32,
-    end: u32,
+pub struct TableQuery {
+    /// The table box scope that owns the entries.
+    pub scope: NodeId,
+    /// Requested entry indices.
+    pub entries: Range<u32>,
+    /// Unexpanded omitted ranges overlapping `entries`. Empty when the target is materialized.
+    pub pending: Vec<NodeId>,
+}
+
+impl TableQuery {
+    #[inline]
+    pub fn is_materialized(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// Why a path does not resolve to table entries.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TableQueryError {
+    #[error("path does not name an entry of an MP4 sample table")]
+    NotATableQuery,
+    #[error("path matches several sample tables; qualify it with one of: {}", candidates.join(", "))]
+    Ambiguous { candidates: Vec<String> },
+    #[error("entries {start}..{end} exceed the table length {total}")]
+    OutOfRange { start: u32, end: u32, total: u32 },
+    #[error("entry {index} was not decoded because the table failed before it")]
+    Unavailable { index: u32 },
+    #[error("entry {index} has no field '{field}'")]
+    MissingField { index: u32, field: String },
+}
+
+/// Why a path query could not be fully materialized.
+#[derive(Debug, thiserror::Error)]
+pub enum PathExpandError {
+    #[error(transparent)]
+    Query(#[from] TableQueryError),
+    #[error("requested {requested} entries; at most {max} can be expanded at once")]
+    RangeTooLarge { requested: usize, max: usize },
+    #[error(transparent)]
+    Expand(#[from] ExpandError),
+    #[error("path expansion did not converge")]
+    StepLimit,
 }
 
 fn strip_root_prefix<'a>(tree: &SyntaxTree, query: &'a str) -> &'a str {
@@ -481,9 +590,13 @@ fn parse_bracket_segment(seg: &str) -> Option<(&str, u32, u32)> {
         (start < end).then_some((name, start, end))
     } else {
         let idx = inner.parse::<u32>().ok()?;
-        let end = idx.checked_add(1)?;
-        Some((name, idx, end))
+        Some((name, idx, idx.checked_add(1)?))
     }
+}
+
+/// Lazy expansion wrappers appear as `name[a..b]` in canonical paths but not logical ones.
+fn is_range_wrapper(seg: &str) -> bool {
+    seg.contains("..") && parse_bracket_segment(seg).is_some()
 }
 
 fn split_path_segments(path: &str) -> Vec<&str> {
@@ -509,43 +622,21 @@ fn split_path_segments(path: &str) -> Vec<&str> {
     out
 }
 
-fn parse_range_queries(stripped: &str) -> Vec<ParsedRangeQuery<'_>> {
-    let segments = split_path_segments(stripped);
-    let mut out = Vec::new();
-    for (pos, seg) in segments.iter().enumerate().rev() {
-        if let Some((field_name, start, end)) = parse_bracket_segment(seg) {
-            out.push(ParsedRangeQuery {
-                prefix: segments[..pos].to_vec(),
-                field_name,
-                start,
-                end,
-            });
-        }
-    }
-    out
-}
-
+/// `prefix` must end at the scope and appear, in order, along its logical path.
 fn prefix_matches_scope(scope_logical_path: &str, prefix: &[&str]) -> bool {
-    if prefix.is_empty() {
-        return true;
-    }
-    let scope_segs: Vec<&str> = scope_logical_path
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let Some(last_prefix) = prefix.last() else {
+    let Some((last_prefix, rest)) = prefix.split_last() else {
         return true;
     };
-    let Some(last_scope) = scope_segs.last() else {
+    let scope_segs = split_path_segments(scope_logical_path);
+    let Some((last_scope, haystack)) = scope_segs.split_last() else {
         return false;
     };
     if last_prefix != last_scope {
         return false;
     }
     let mut cursor = 0usize;
-    let haystack = &scope_segs[..scope_segs.len() - 1];
-    for &needle in &prefix[..prefix.len() - 1] {
-        let Some(offset) = haystack[cursor..].iter().position(|seg| *seg == needle) else {
+    for needle in rest {
+        let Some(offset) = haystack[cursor..].iter().position(|seg| seg == needle) else {
             return false;
         };
         cursor += offset + 1;
@@ -553,175 +644,210 @@ fn prefix_matches_scope(scope_logical_path: &str, prefix: &[&str]) -> bool {
     true
 }
 
-fn find_direct_path_omitted_node(tree: &SyntaxTree, stripped: &str) -> Option<NodeId> {
-    tree.omitted_ranges()
-        .into_iter()
-        .filter(|n| {
-            let full = tree.node_path(n.id);
-            stripped
-                .strip_prefix(&full)
-                .is_some_and(|rest| rest.starts_with('.'))
-                && can_expand_omitted_range(tree, n.id)
-        })
-        .max_by_key(|n| (n.depth, n.id.0))
-        .map(|n| n.id)
+fn is_entry_like(n: &wire_codec::SyntaxNode) -> bool {
+    n.index.is_some() || matches!(n.value, SyntaxValue::OmittedRange { .. })
 }
 
-fn find_range_query_candidate(
+fn matching_scopes(tree: &SyntaxTree, field: &str, prefix: &[&str]) -> Vec<NodeId> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for n in &tree.nodes {
+        if n.name() != field || !is_entry_like(n) {
+            continue;
+        }
+        let Some((scope, _)) = enclosing_table_scope(tree, n.id) else {
+            continue;
+        };
+        if seen.contains(&scope) {
+            continue;
+        }
+        seen.push(scope);
+        if prefix_matches_scope(&tree.logical_node_path(scope), prefix) {
+            out.push(scope);
+        }
+    }
+    out
+}
+
+/// Declared entry count of `field` in `scope`: the omitted-range total, or one past the
+/// highest materialized index when the table is fully inline.
+fn table_len(tree: &SyntaxTree, scope: NodeId, field: &str) -> u32 {
+    let mut len = 0u32;
+    for n in &tree.nodes {
+        if n.name() != field || !is_entry_like(n) {
+            continue;
+        }
+        if enclosing_table_scope(tree, n.id).map(|(s, _)| s) != Some(scope) {
+            continue;
+        }
+        match n.value {
+            SyntaxValue::OmittedRange { total, .. } => return total,
+            _ => len = len.max(n.index.map_or(0, |i| i.saturating_add(1))),
+        }
+    }
+    len
+}
+
+fn descend(
     tree: &SyntaxTree,
-    stripped: &str,
-    locked_scope: Option<NodeId>,
-) -> Option<(NodeId, NodeId)> {
-    let candidates = parse_range_queries(stripped);
-    let omitted = tree.omitted_ranges();
-    for query in candidates {
-        for node in &omitted {
-            if node.name() != query.field_name || !can_expand_omitted_range(tree, node.id) {
-                continue;
-            }
-            let SyntaxValue::OmittedRange {
+    children: &[Vec<NodeId>],
+    from: NodeId,
+    tail: &[&str],
+) -> Option<NodeId> {
+    let mut cur = from;
+    for seg in tail {
+        cur = *children
+            .get(cur.index())?
+            .iter()
+            .find(|&&c| tree.nodes[c.index()].display_name() == *seg)?;
+    }
+    (!matches!(
+        tree.nodes[cur.index()].value,
+        SyntaxValue::OmittedRange { .. }
+    ))
+    .then_some(cur)
+}
+
+fn check_query(
+    tree: &SyntaxTree,
+    scope: NodeId,
+    field: &str,
+    entries: Range<u32>,
+    tail: &[&str],
+) -> Result<TableQuery, TableQueryError> {
+    let children = child_index(tree);
+    let len = entries.len();
+    let mut found: Vec<Option<NodeId>> = vec![None; len];
+    let mut pending = Vec::new();
+    for n in &tree.nodes {
+        if n.name() != field || !is_entry_like(n) {
+            continue;
+        }
+        if enclosing_table_scope(tree, n.id).map(|(s, _)| s) != Some(scope) {
+            continue;
+        }
+        match n.value {
+            SyntaxValue::OmittedRange {
                 start_index,
                 end_index,
                 ..
-            } = node.value
-            else {
-                continue;
-            };
-            if start_index >= query.end || query.start >= end_index {
-                continue;
+            } => {
+                if children[n.id.index()].is_empty()
+                    && start_index < entries.end
+                    && entries.start < end_index
+                {
+                    pending.push(n.id);
+                }
             }
-            let Some((scope_id, _)) = enclosing_table_scope(tree, node.id) else {
-                continue;
-            };
-            if locked_scope.is_some_and(|locked| locked != scope_id) {
-                continue;
-            }
-            let scope_path = tree.logical_node_path(scope_id);
-            if prefix_matches_scope(&scope_path, &query.prefix) {
-                return Some((scope_id, node.id));
+            _ => {
+                let Some(idx) = n.index else { continue };
+                if entries.contains(&idx) {
+                    found[(idx - entries.start) as usize] = Some(n.id);
+                }
             }
         }
     }
-    None
-}
-
-/// Return true if `query` refers to an entry or range inside an unexpanded MP4 [`SyntaxValue::OmittedRange`].
-pub fn can_expand_omitted_ranges_for_path(tree: &SyntaxTree, query: &str) -> bool {
-    let stripped = strip_root_prefix(tree, query);
-    if stripped.is_empty() {
-        return false;
+    let total = table_len(tree, scope, field);
+    if entries.end > total {
+        return Err(TableQueryError::OutOfRange {
+            start: entries.start,
+            end: entries.end,
+            total,
+        });
     }
-    find_direct_path_omitted_node(tree, stripped).is_some()
-        || find_range_query_candidate(tree, stripped, None).is_some()
+    if pending.is_empty() {
+        for (offset, slot) in found.iter().enumerate() {
+            let index = entries.start + offset as u32;
+            let Some(entry) = *slot else {
+                return Err(TableQueryError::Unavailable { index });
+            };
+            if !tail.is_empty() && descend(tree, &children, entry, tail).is_none() {
+                return Err(TableQueryError::MissingField {
+                    index,
+                    field: tail.join("."),
+                });
+            }
+        }
+    }
+    Ok(TableQuery {
+        scope,
+        entries,
+        pending,
+    })
 }
 
-/// Expand unexpanded MP4 [`SyntaxValue::OmittedRange`] nodes matching either a full tree path
-/// prefix or a logical entry index / range query (e.g. `"ctts.entries[16242]"` or
-/// `"ctts.entries[16192..16243]"`).
+/// Resolve a logical or canonical path naming table entries to exactly one table scope.
+///
+/// Accepts single indices (`ctts.entries[16242]`), half-open ranges
+/// (`ctts.entries[16192..16243]`) and trailing fields (`ctts.entries[7].sample_offset`).
+/// Prefix segments only need to appear in order along the table's logical path, and
+/// lazy-expansion wrapper segments (`entries[64..16243]`) are ignored. A query matching more
+/// than one table is rejected rather than guessed.
+pub fn resolve_table_query(tree: &SyntaxTree, query: &str) -> Result<TableQuery, TableQueryError> {
+    let stripped = strip_root_prefix(tree, query);
+    let segments = split_path_segments(stripped);
+    for (pos, seg) in segments.iter().enumerate().rev() {
+        let Some((field, start, end)) = parse_bracket_segment(seg) else {
+            continue;
+        };
+        let prefix: Vec<&str> = segments[..pos]
+            .iter()
+            .copied()
+            .filter(|s| !is_range_wrapper(s))
+            .collect();
+        let mut scopes = matching_scopes(tree, field, &prefix);
+        if scopes.len() > 1 {
+            // Only a table long enough to hold the requested entries can be meant. This keeps
+            // `stco.offsets[199]` unambiguous when other tracks have short `stco` tables.
+            let fitting: Vec<NodeId> = scopes
+                .iter()
+                .copied()
+                .filter(|&s| table_len(tree, s, field) >= end)
+                .collect();
+            if fitting.len() == 1 {
+                scopes = fitting;
+            }
+        }
+        match scopes.as_slice() {
+            [] => continue,
+            [scope] => return check_query(tree, *scope, field, start..end, &segments[pos + 1..]),
+            many => {
+                return Err(TableQueryError::Ambiguous {
+                    candidates: many.iter().map(|s| tree.logical_node_path(*s)).collect(),
+                });
+            }
+        }
+    }
+    Err(TableQueryError::NotATableQuery)
+}
+
+/// True if `query` resolves to table entries that still need lazy expansion.
+pub fn can_expand_omitted_ranges_for_path(tree: &SyntaxTree, query: &str) -> bool {
+    resolve_table_query(tree, query).is_ok_and(|q| !q.is_materialized())
+}
+
+/// Expand omitted ranges until every entry named by `query` is materialized.
+///
+/// Returns the resolved query on success, so callers never treat a partially expanded target
+/// as complete.
 pub fn expand_omitted_ranges_for_path(
     tree: &mut SyntaxTree,
     raw_bytes: &Bytes,
     query: &str,
-    page_size: usize,
-) -> bool {
-    let stripped = strip_root_prefix(tree, query).to_owned();
-    if stripped.is_empty() {
-        return false;
+    page: NonZeroUsize,
+) -> Result<TableQuery, PathExpandError> {
+    let max = page.get().saturating_mul(MAX_QUERY_PAGES);
+    let mut resolved = resolve_table_query(tree, query)?;
+    let requested = resolved.entries.len();
+    if requested > max {
+        return Err(PathExpandError::RangeTooLarge { requested, max });
     }
-    let page = page_size.max(1);
-    let mut expanded_any = false;
-    let mut leaf_expansions = 0usize;
-    let mut locked_scope: Option<NodeId> = None;
-
-    for _ in 0..MAX_PATH_EXPANSIONS {
-        let next = if let Some(node_id) = find_direct_path_omitted_node(tree, &stripped) {
-            Some(node_id)
-        } else if let Some((scope_id, node_id)) =
-            find_range_query_candidate(tree, &stripped, locked_scope)
-        {
-            locked_scope = Some(scope_id);
-            Some(node_id)
-        } else {
-            None
+    for _ in 0..MAX_DRILL_STEPS {
+        let Some(&next) = resolved.pending.first() else {
+            return Ok(resolved);
         };
-        let Some(node_id) = next else {
-            break;
-        };
-        let is_leaf = match tree.get(node_id).map(|n| n.value.clone()) {
-            Some(SyntaxValue::OmittedRange {
-                start_index,
-                end_index,
-                ..
-            }) => end_index.saturating_sub(start_index) as usize <= page,
-            _ => false,
-        };
-        if is_leaf {
-            if leaf_expansions >= MAX_LEAF_EXPANSIONS {
-                break;
-            }
-            leaf_expansions += 1;
-        }
-        if !expand_omitted_range(tree, raw_bytes, node_id, page) {
-            break;
-        }
-        expanded_any = true;
+        expand_omitted_range(tree, raw_bytes, next, page)?;
+        resolved = resolve_table_query(tree, query)?;
     }
-    expanded_any
-}
-
-/// Return true if a logical entry or range query refers to entries that are already materialized
-/// in `tree` (with no overlapping unexpanded omitted ranges left in the matching table scope).
-pub fn omitted_range_target_already_materialized(tree: &SyntaxTree, query: &str) -> bool {
-    let stripped = strip_root_prefix(tree, query);
-    if stripped.is_empty() {
-        return false;
-    }
-    if tree.find_by_path(stripped).is_some() {
-        return true;
-    }
-    let omitted = tree.omitted_ranges();
-    for cand in parse_range_queries(stripped) {
-        let mut matched_scope: Option<NodeId> = None;
-        let mut found_in_range = false;
-        for node in &tree.nodes {
-            if node.name() != cand.field_name
-                || matches!(node.value, SyntaxValue::OmittedRange { .. })
-            {
-                continue;
-            }
-            let Some(idx) = node.index else {
-                continue;
-            };
-            if idx < cand.start || idx >= cand.end {
-                continue;
-            }
-            let Some((scope_id, _)) = enclosing_table_scope(tree, node.id) else {
-                continue;
-            };
-            let scope_path = tree.logical_node_path(scope_id);
-            if prefix_matches_scope(&scope_path, &cand.prefix) {
-                matched_scope = Some(scope_id);
-                found_in_range = true;
-                break;
-            }
-        }
-        if found_in_range && let Some(scope_id) = matched_scope {
-            let has_overlap = omitted.iter().any(|n| {
-                n.name() == cand.field_name
-                    && enclosing_table_scope(tree, n.id).is_some_and(|(sid, _)| sid == scope_id)
-                    && matches!(
-                        n.value,
-                        SyntaxValue::OmittedRange {
-                            start_index,
-                            end_index,
-                            ..
-                        } if start_index < cand.end && cand.start < end_index
-                    )
-            });
-            if !has_overlap {
-                return true;
-            }
-        }
-    }
-    false
+    Err(PathExpandError::StepLimit)
 }

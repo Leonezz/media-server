@@ -416,10 +416,10 @@ impl InspectByteReader {
     fn resolve_table_window<T, E, F>(
         &mut self,
         count: usize,
-        decode_entry: &mut F,
+        decode_entry: &F,
     ) -> Option<TableWindow>
     where
-        F: FnMut(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
     {
         let start_pos = self.pos;
         let options = Arc::clone(&self.options);
@@ -489,6 +489,9 @@ impl InspectByteReader {
         start_byte: usize,
         end_byte: usize,
     ) {
+        if self.builder.output_omitted() {
+            return;
+        }
         let start_index = u32::try_from(start_index).unwrap_or(u32::MAX);
         let end_index = u32::try_from(end_index).unwrap_or(u32::MAX);
         let count = end_index.saturating_sub(start_index);
@@ -516,10 +519,10 @@ impl InspectByteReader {
         range_end: usize,
         total: u32,
         out: &mut Vec<T>,
-        decode_entry: &mut F,
+        decode_entry: &F,
     ) -> Result<(), E>
     where
-        F: FnMut(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
     {
         let mut omitted_start = range_start;
         let mut omitted_start_byte = self.pos;

@@ -160,21 +160,40 @@ impl BitstreamView {
             })
             .or_else(|| view.error_message.clone())
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
-        let partial_msg = view.tree.is_partial().then(|| {
-            let entries = view.tree.omitted_entry_count();
-            let ranges = view.tree.omitted_ranges().len();
-            if ranges > 0 && view.tree.output_budget_exhausted {
-                t!("bitstream_partial_both", entries = entries, ranges = ranges).into_owned()
-            } else if ranges > 0 {
-                t!(
-                    "bitstream_partial_omitted",
-                    entries = entries,
-                    ranges = ranges
-                )
-                .into_owned()
-            } else {
-                t!("bitstream_partial_budget").into_owned()
+        // One coverage summary drives every view. A failed parse never claims validation.
+        let partial_msg = view.coverage_summary().map(|summary| {
+            let entries = summary.coverage.omitted_entries;
+            let ranges = summary.coverage.omitted_ranges;
+            let failed = summary.decode == analyzer_core::DecodeState::Failed;
+            match (ranges > 0, summary.coverage.budget_exhausted, failed) {
+                (true, true, false) => {
+                    t!("bitstream_partial_both", entries = entries, ranges = ranges)
+                }
+                (true, true, true) => {
+                    t!(
+                        "bitstream_partial_both_failed",
+                        entries = entries,
+                        ranges = ranges
+                    )
+                }
+                (true, false, false) => {
+                    t!(
+                        "bitstream_partial_omitted",
+                        entries = entries,
+                        ranges = ranges
+                    )
+                }
+                (true, false, true) => {
+                    t!(
+                        "bitstream_partial_omitted_failed",
+                        entries = entries,
+                        ranges = ranges
+                    )
+                }
+                (false, _, false) => t!("bitstream_partial_budget"),
+                (false, _, true) => t!("bitstream_partial_budget_failed"),
             }
+            .into_owned()
         });
 
         let min_body = if self.compact {

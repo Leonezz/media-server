@@ -9,6 +9,7 @@ wire-codec.workspace = true
 rust-i18n.workspace = true
 serde.workspace = true
 tracing.workspace = true
+yams-diagnostics.workspace = true
 
 [dev-dependencies]
 mp4-formats.workspace = true

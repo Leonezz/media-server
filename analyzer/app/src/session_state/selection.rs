@@ -412,14 +412,22 @@ impl SessionState {
         let Some(view) = &mut self.inspect_view else {
             return;
         };
-        if let Some(path) = path {
-            if view.can_expand_mp4_path(path) {
-                Arc::make_mut(view).expand_mp4_path(&self.session, path);
+        let result = if let Some(path) = path {
+            if !view.can_expand_mp4_path(path) {
+                return;
             }
+            Arc::make_mut(view).expand_mp4_path(&self.session, path)
         } else if let Some(byte) = byte
             && view.can_expand_mp4_byte(byte)
         {
-            Arc::make_mut(view).expand_mp4_byte(&self.session, byte);
+            Arc::make_mut(view)
+                .expand_mp4_byte(&self.session, byte)
+                .map(drop)
+        } else {
+            return;
+        };
+        if let Err(err) = result {
+            super::inspection::report_mp4_expand_failure("inspect.reveal_mp4", &err);
         }
     }
 
@@ -441,6 +449,7 @@ impl SessionState {
             && (view.tree.node_path(node.id) == field.path
                 || view.tree.logical_node_path(node.id) == field.path
                 || (field.path.contains('[')
+                    && view.mp4_path_unambiguous(&field.path)
                     && view
                         .tree
                         .logical_node_path(node.id)

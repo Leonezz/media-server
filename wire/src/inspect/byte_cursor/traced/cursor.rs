@@ -541,12 +541,12 @@ impl ByteCursor for InspectByteReader {
         &mut self,
         entry_target: Sc,
         count: usize,
-        mut decode_entry: F,
+        decode_entry: F,
     ) -> Result<Vec<T>, E>
     where
         Sc: ScopeTarget,
         E: fmt::Display,
-        F: FnMut(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
     {
         if count == 0 {
             return Ok(Vec::new());
@@ -558,7 +558,7 @@ impl ByteCursor for InspectByteReader {
             }
             return Ok(out);
         }
-        let Some(window) = self.resolve_table_window(count, &mut decode_entry) else {
+        let Some(window) = self.resolve_table_window(count, &decode_entry) else {
             let mut out = Vec::with_capacity(count.min(self.remaining()));
             for idx in 0..count {
                 out.push(decode_entry(self, idx as u32)?);
@@ -569,18 +569,11 @@ impl ByteCursor for InspectByteReader {
         let total = u32::try_from(count).unwrap_or(u32::MAX);
         let mut out = Vec::with_capacity(count.min(self.remaining()));
         if window.is_empty() {
-            self.decode_silent_table_range(desc, 0, count, total, &mut out, &mut decode_entry)?;
+            self.decode_silent_table_range(desc, 0, count, total, &mut out, &decode_entry)?;
             return Ok(out);
         }
         if window.start > 0 {
-            self.decode_silent_table_range(
-                desc,
-                0,
-                window.start,
-                total,
-                &mut out,
-                &mut decode_entry,
-            )?;
+            self.decode_silent_table_range(desc, 0, window.start, total, &mut out, &decode_entry)?;
         }
         for idx in window.start..window.end {
             out.push(decode_entry(self, idx as u32)?);
@@ -592,7 +585,7 @@ impl ByteCursor for InspectByteReader {
                 count,
                 total,
                 &mut out,
-                &mut decode_entry,
+                &decode_entry,
             )?;
         }
         Ok(out)

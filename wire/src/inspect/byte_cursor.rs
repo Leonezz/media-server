@@ -163,6 +163,10 @@ pub trait ByteCursor {
     /// a bounded window and represent skipped valid ranges as [`SyntaxValue::OmittedRange`] nodes.
     ///
     /// Every entry is always decoded and validated identically to plain `WireDecode`.
+    ///
+    /// Traced cursors may call `decode_entry` more than once for the same index (locating a
+    /// byte offset, or re-running a failing entry with tracing enabled). The closure must be
+    /// idempotent and free of external side effects.
     fn table_entries<Sc, T, E, F>(
         &mut self,
         entry_target: Sc,
@@ -172,7 +176,7 @@ pub trait ByteCursor {
     where
         Sc: ScopeTarget,
         E: fmt::Display,
-        F: FnMut(&mut Self, u32) -> Result<T, E>;
+        F: Fn(&mut Self, u32) -> Result<T, E>;
 
     /// Slice out a bounded `byte_len`-byte child scope preventing nested structures from over-reading.
     fn sub_bytes<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>

@@ -1,5 +1,6 @@
 //! Syntax nodes, tree navigation and inspection reports.
 mod builder;
+mod graft;
 mod schema;
 mod span;
 #[cfg(test)]
@@ -10,6 +11,7 @@ use std::{borrow::Cow, fmt};
 use bytes::Bytes;
 
 pub(crate) use builder::SyntaxTreeBuilder;
+pub use graft::{Graft, GraftError, PendingNode};
 pub use schema::{
     ComputedSpec, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, InspectLabel, ScopeSpec,
     ScopeTarget, StructSchema,
@@ -226,6 +228,31 @@ pub struct SyntaxAttachment {
     pub tree: SyntaxTree,
 }
 
+/// Diagnostic message recorded once on the root when output hits a safety budget.
+pub(crate) const BUDGET_EXHAUSTED_MESSAGE: &str = "inspection output budget exhausted";
+
+/// Facts about how much of the decoded input a [`SyntaxTree`] currently shows.
+///
+/// This carries no wording: presentation layers decide what to claim from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Coverage {
+    /// Table entries covered by unexpanded [`SyntaxValue::OmittedRange`] nodes.
+    pub omitted_entries: u64,
+    /// Number of unexpanded [`SyntaxValue::OmittedRange`] nodes.
+    pub omitted_ranges: usize,
+    /// Output hit a syntax tree safety budget.
+    pub budget_exhausted: bool,
+    /// The root node reports [`NodeStatus::Ok`], i.e. the record decoded without error.
+    pub root_ok: bool,
+}
+
+impl Coverage {
+    #[inline]
+    pub const fn is_partial(&self) -> bool {
+        self.budget_exhausted || self.omitted_ranges > 0
+    }
+}
+
 /// Arena-allocated syntax tree produced by on-demand wire/bitstream/text inspection.
 #[derive(Debug, Default, Clone)]
 pub struct SyntaxTree {
@@ -279,19 +306,26 @@ impl SyntaxTree {
         !self.omitted_ranges().is_empty()
     }
 
+    /// Summarize omitted ranges, budget state and root decode status in one pass.
+    pub fn coverage(&self) -> Coverage {
+        let omitted = self.omitted_ranges();
+        Coverage {
+            omitted_entries: omitted.iter().map(|n| omitted_len(n)).sum(),
+            omitted_ranges: omitted.len(),
+            budget_exhausted: self.output_budget_exhausted,
+            root_ok: self.root().is_some_and(|r| r.status == NodeStatus::Ok),
+        }
+    }
+
+    pub(crate) fn has_budget_diagnostic(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.node_id == NodeId(0) && d.message == BUDGET_EXHAUSTED_MESSAGE)
+    }
+
     /// Total number of repeated table entries covered by unexpanded omitted ranges.
     pub fn omitted_entry_count(&self) -> u64 {
-        self.omitted_ranges()
-            .into_iter()
-            .filter_map(|node| match node.value {
-                SyntaxValue::OmittedRange {
-                    start_index,
-                    end_index,
-                    ..
-                } => Some(u64::from(end_index.saturating_sub(start_index))),
-                _ => None,
-            })
-            .sum()
+        self.omitted_ranges().into_iter().map(omitted_len).sum()
     }
 
     /// True when this tree omits content due to either table pagination or an output budget.
@@ -615,4 +649,15 @@ pub(crate) fn record_escape_sorted(escapes: &mut Vec<u32>, wire_byte: u32) -> bo
         return true;
     }
     false
+}
+
+fn omitted_len(node: &SyntaxNode) -> u64 {
+    match node.value {
+        SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } => u64::from(end_index.saturating_sub(start_index)),
+        _ => 0,
+    }
 }

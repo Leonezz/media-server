@@ -3,7 +3,10 @@
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use codec_opus::packet::OpusPacket;
-use mp4_formats::mp4_box::Mp4Box;
+use mp4_formats::{
+    inspect::{self as mp4_inspect, PathExpandError, TableQueryError},
+    mp4_box::Mp4Box,
+};
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     BitCoding, BitSpan, ByteCursor, NodeId, NodeStatus, StructSchema, SyntaxNode, SyntaxTree,
@@ -238,31 +241,43 @@ impl InspectView {
             return false;
         };
         if matches!(n.value, SyntaxValue::OmittedRange { .. }) {
-            return mp4_formats::inspect::can_expand_omitted_range(&self.tree, node);
+            return mp4_inspect::can_expand_omitted_range(&self.tree, &self.raw_bytes, node);
         }
         n.coding == BitCoding::Group
             && (n.desc == Samples::F.sample.descriptor()
                 || n.desc == Samples::F.sample_group.descriptor())
     }
 
-    /// Never parse the entire mdat as one access unit. The index and the
-    /// enclosing field must identify exactly the same bytes before mounting.
-    pub fn expand_mp4(&mut self, session: &AnalysisSession, node: NodeId) -> bool {
-        if self.source != session.source_id || !self.expandable_mp4(node) {
-            return false;
+    /// Expand one omitted table range or `mdat` sample node.
+    ///
+    /// Returns `Ok(false)` when the node is not expandable here. Never parse the entire mdat
+    /// as one access unit: the index and the enclosing field must identify the same bytes.
+    pub fn expand_mp4(
+        &mut self,
+        session: &AnalysisSession,
+        node: NodeId,
+    ) -> Result<bool, Mp4ExpandError> {
+        if self.source != session.source_id {
+            return Err(Mp4ExpandError::SourceMismatch);
         }
-        if matches!(
-            self.tree.nodes[node.index()].value,
-            SyntaxValue::OmittedRange { .. }
-        ) {
-            return mp4_formats::inspect::expand_omitted_range(
+        if self
+            .tree
+            .get(node)
+            .is_some_and(|n| matches!(n.value, SyntaxValue::OmittedRange { .. }))
+        {
+            mp4_inspect::expand_omitted_range(
                 &mut self.tree,
                 &self.raw_bytes,
                 node,
-                wire_codec::DEFAULT_TABLE_INLINE_LIMIT,
-            );
+                mp4_inspect::DEFAULT_PAGE_SIZE,
+            )?;
+            return Ok(true);
         }
-        if self.tree.nodes.iter().any(|n| n.parent == Some(node)) {
+        Ok(self.expand_mp4_sample(session, node))
+    }
+
+    fn expand_mp4_sample(&mut self, session: &AnalysisSession, node: NodeId) -> bool {
+        if !self.expandable_mp4(node) || self.tree.nodes.iter().any(|n| n.parent == Some(node)) {
             return false;
         }
         let local = self.tree.nodes[node.index()].span.byte_range();
@@ -298,107 +313,134 @@ impl InspectView {
         }
     }
 
-    /// Return true if `byte_offset` falls inside an unexpanded MP4 table range or sample group.
+    /// Unexpanded `mdat` sample groups or samples matching `matches`, deepest last.
+    fn pending_sample_node(&self, matches: impl Fn(&SyntaxNode) -> bool) -> Option<NodeId> {
+        self.tree
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| {
+                !matches!(n.value, SyntaxValue::OmittedRange { .. })
+                    && self.expandable_mp4(n.id)
+                    && !self.tree.nodes.iter().any(|c| c.parent == Some(n.id))
+                    && matches(n)
+            })
+            .map(|n| n.id)
+    }
+
+    fn sample_path_matches(&self, n: &SyntaxNode, path: &str) -> bool {
+        path.strip_prefix(&self.tree.node_path(n.id))
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    /// True if `byte_offset` falls inside an unexpanded MP4 table range or sample group.
     pub fn can_expand_mp4_byte(&self, byte_offset: usize) -> bool {
-        mp4_formats::inspect::can_expand_omitted_ranges_for_byte(&self.tree, byte_offset)
-            || self.tree.nodes.iter().any(|n| {
-                !matches!(n.value, SyntaxValue::OmittedRange { .. })
-                    && self.expandable_mp4(n.id)
-                    && !self.tree.nodes.iter().any(|c| c.parent == Some(n.id))
-                    && n.span.byte_range().contains(&byte_offset)
-            })
+        mp4_inspect::can_expand_omitted_ranges_for_byte(&self.tree, &self.raw_bytes, byte_offset)
+            || self
+                .pending_sample_node(|n| n.span.byte_range().contains(&byte_offset))
+                .is_some()
     }
 
-    /// Return true if `path` refers to an entry inside an unexpanded MP4 table range or sample group.
+    /// True if `path` names table entries or a sample that still need expansion.
     pub fn can_expand_mp4_path(&self, path: &str) -> bool {
-        mp4_formats::inspect::can_expand_omitted_ranges_for_path(&self.tree, path)
-            || self.tree.nodes.iter().any(|n| {
-                !matches!(n.value, SyntaxValue::OmittedRange { .. })
-                    && self.expandable_mp4(n.id)
-                    && !self.tree.nodes.iter().any(|c| c.parent == Some(n.id))
-                    && path
-                        .strip_prefix(&self.tree.node_path(n.id))
-                        .is_some_and(|rest| rest.starts_with('.'))
-            })
+        mp4_inspect::can_expand_omitted_ranges_for_path(&self.tree, path)
+            || self
+                .pending_sample_node(|n| self.sample_path_matches(n, path))
+                .is_some()
     }
 
-    /// Drill down through nested MP4 table ranges or `mdat` sample groups covering `byte_offset`.
-    pub fn expand_mp4_byte(&mut self, session: &AnalysisSession, byte_offset: usize) -> bool {
+    /// The MP4 table box scope owning `node`, skipping omitted-range wrappers.
+    pub fn mp4_table_scope(&self, node: NodeId) -> Option<NodeId> {
+        mp4_inspect::table_scope_of(&self.tree, node)
+    }
+
+    /// False when `path` names entries of more than one table (e.g. omits `tracks[k]`), so a
+    /// suffix match on it would pick an arbitrary track.
+    pub fn mp4_path_unambiguous(&self, path: &str) -> bool {
+        !matches!(
+            mp4_inspect::resolve_table_query(&self.tree, path),
+            Err(TableQueryError::Ambiguous { .. })
+        )
+    }
+
+    /// Drill through nested table ranges or `mdat` sample groups covering `byte_offset`.
+    pub fn expand_mp4_byte(
+        &mut self,
+        session: &AnalysisSession,
+        byte_offset: usize,
+    ) -> Result<bool, Mp4ExpandError> {
         if self.source != session.source_id {
-            return false;
+            return Err(Mp4ExpandError::SourceMismatch);
         }
-        let mut expanded = mp4_formats::inspect::expand_omitted_ranges_for_byte(
+        let mut expanded = mp4_inspect::expand_omitted_ranges_for_byte(
             &mut self.tree,
             &self.raw_bytes,
             byte_offset,
-            wire_codec::DEFAULT_TABLE_INLINE_LIMIT,
-        );
+            mp4_inspect::DEFAULT_PAGE_SIZE,
+        )?;
         for _ in 0..8 {
-            let target = self
-                .tree
-                .nodes
-                .iter()
-                .rev()
-                .find(|n| {
-                    !matches!(n.value, SyntaxValue::OmittedRange { .. })
-                        && self.expandable_mp4(n.id)
-                        && !self.tree.nodes.iter().any(|c| c.parent == Some(n.id))
-                        && n.span.byte_range().contains(&byte_offset)
-                })
-                .map(|n| n.id);
-            let Some(node) = target else {
+            let Some(node) =
+                self.pending_sample_node(|n| n.span.byte_range().contains(&byte_offset))
+            else {
                 break;
             };
-            if !self.expand_mp4(session, node) {
+            if !self.expand_mp4_sample(session, node) {
                 break;
             }
             expanded = true;
         }
-        expanded
+        Ok(expanded)
     }
 
-    /// Drill down through nested MP4 table ranges or `mdat` sample groups matching `path`.
-    pub fn expand_mp4_path(&mut self, session: &AnalysisSession, path: &str) -> bool {
+    /// Materialize everything `path` names, then confirm it exists.
+    ///
+    /// Table entry queries must resolve to exactly one table and every requested entry
+    /// (and trailing field) must be materialized afterwards. Other paths are materialized by
+    /// expanding `mdat` samples and must then resolve to a concrete node.
+    pub fn expand_mp4_path(
+        &mut self,
+        session: &AnalysisSession,
+        path: &str,
+    ) -> Result<(), Mp4ExpandError> {
         if self.source != session.source_id {
-            return false;
+            return Err(Mp4ExpandError::SourceMismatch);
         }
-        let mut expanded = mp4_formats::inspect::expand_omitted_ranges_for_path(
+        match mp4_inspect::expand_omitted_ranges_for_path(
             &mut self.tree,
             &self.raw_bytes,
             path,
-            wire_codec::DEFAULT_TABLE_INLINE_LIMIT,
-        );
+            mp4_inspect::DEFAULT_PAGE_SIZE,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(PathExpandError::Query(TableQueryError::NotATableQuery)) => {}
+            Err(err) => return Err(err.into()),
+        }
         for _ in 0..8 {
-            let target = self
-                .tree
-                .nodes
-                .iter()
-                .rev()
-                .find(|n| {
-                    !matches!(n.value, SyntaxValue::OmittedRange { .. })
-                        && self.expandable_mp4(n.id)
-                        && !self.tree.nodes.iter().any(|c| c.parent == Some(n.id))
-                        && path
-                            .strip_prefix(&self.tree.node_path(n.id))
-                            .is_some_and(|rest| rest.starts_with('.'))
-                })
-                .map(|n| n.id);
-            let Some(node) = target else {
+            let Some(node) = self.pending_sample_node(|n| self.sample_path_matches(n, path)) else {
                 break;
             };
-            if !self.expand_mp4(session, node) {
+            if !self.expand_mp4_sample(session, node) {
                 break;
             }
-            expanded = true;
         }
-        expanded
+        match self.tree.find_by_path(path) {
+            Some(n) if !matches!(n.value, SyntaxValue::OmittedRange { .. }) => Ok(()),
+            _ => Err(Mp4ExpandError::NoMatch),
+        }
     }
+}
 
-    /// True if `path` (or the table entry/range it names) is already materialized in `self.tree`.
-    pub fn mp4_path_materialized(&self, path: &str) -> bool {
-        self.tree.find_by_path(path).is_some()
-            || mp4_formats::inspect::omitted_range_target_already_materialized(&self.tree, path)
-    }
+/// Why an MP4 inspection view could not materialize a requested node, byte or path.
+#[derive(Debug, thiserror::Error)]
+pub enum Mp4ExpandError {
+    #[error("inspection view belongs to another source")]
+    SourceMismatch,
+    #[error("could not expand the omitted table range")]
+    Range(#[from] mp4_inspect::ExpandError),
+    #[error("could not expand the table entries named by the path")]
+    Path(#[from] PathExpandError),
+    #[error("path does not name a field in this box")]
+    NoMatch,
 }
 
 #[cfg(test)]
@@ -649,7 +691,8 @@ mod tests {
         assert!(!text.contains("media corruption"), "{text}");
 
         // Expand final entry via logical path.
-        assert!(view.expand_mp4_path(&session, "ctts.entries[16242]"));
+        view.expand_mp4_path(&session, "ctts.entries[16242]")
+            .unwrap();
         let entry = view
             .tree
             .find_by_path("ctts.entries[16242].sample_offset")
@@ -659,7 +702,7 @@ mod tests {
 
         // Fresh view: expand via byte offset drill-down.
         let mut by_byte = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
-        assert!(by_byte.expand_mp4_byte(&session, last_offset_byte));
+        assert!(by_byte.expand_mp4_byte(&session, last_offset_byte).unwrap());
         let BitHit::Node(hit_id) = by_byte
             .tree
             .node_at_bit(BitPos::from_byte(last_offset_byte))

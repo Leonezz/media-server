@@ -73,12 +73,12 @@ pub(super) fn render_syntax_row(
     } else if let Some((_, false)) = packet {
         t!("bitstream_spans").into_owned()
     } else if let Some((start_index, end_index, total)) = omitted_range {
-        t!(
-            "bitstream_omitted_entries",
-            count = end_index.saturating_sub(start_index),
-            total = total
-        )
-        .into_owned()
+        let count = end_index.saturating_sub(start_index);
+        if row.has_children {
+            t!("bitstream_omitted_expanded", count = count, total = total).into_owned()
+        } else {
+            t!("bitstream_omitted_entries", count = count, total = total).into_owned()
+        }
     } else if is_scope {
         String::new()
     } else {

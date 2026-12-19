@@ -264,6 +264,29 @@ impl SessionState {
                     end_index,
                     total,
                 },
+            ) if self
+                .inspect_view
+                .as_ref()
+                .is_some_and(|v| v.tree.nodes.iter().any(|n| n.parent == Some(node.id))) =>
+            {
+                guide(
+                    t!("guide_omitted_range_expanded"),
+                    t!(
+                        "guide_omitted_range_expanded_help",
+                        start = start_index,
+                        end = end_index,
+                        total = total
+                    )
+                    .into_owned(),
+                )
+            }
+            (
+                _,
+                SyntaxValue::OmittedRange {
+                    start_index,
+                    end_index,
+                    total,
+                },
             ) => guide(
                 t!("guide_omitted_range"),
                 t!(

@@ -26,10 +26,10 @@ pub use byte_cursor::{ByteCursor, InspectByteReader};
 pub use options::{DEFAULT_TABLE_INLINE_LIMIT, InspectOptions, TableSelection, TableWindow};
 pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
-    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, DisplayHint, FieldDescriptor,
-    FieldRole, FieldSpec, InspectLabel, InspectReport, NodeId, NodeStatus, ScopeSpec, ScopeTarget,
-    StructSchema, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
-    subslice_byte_range,
+    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, DisplayHint,
+    FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError, InspectLabel, InspectReport, NodeId,
+    NodeStatus, PendingNode, ScopeSpec, ScopeTarget, StructSchema, SyntaxAttachment,
+    SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, subslice_byte_range,
 };
 
 /// Unified byte-framed decode & on-demand syntax-tree inspection contract.

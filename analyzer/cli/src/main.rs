@@ -7,8 +7,8 @@ use std::{
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    FrameId, PacketId, SignalingId, demo, export_doctor_json, export_doctor_markdown,
-    format_syntax_tree_text, inspect_lineage_node,
+    FrameId, Mp4ExpandError, PacketId, SignalingId, demo, export_doctor_json,
+    export_doctor_markdown, format_view_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -379,16 +379,13 @@ fn render_inspect_report(
                 view.raw_bytes.len()
             )));
         }
-        view.expand_mp4_byte(session, offset);
+        view.expand_mp4_byte(session, offset)
+            .map_err(|err| expand_error(&format!("--byte {offset}"), &err))?;
     }
     for path in expand {
-        let expanded = view.expand_mp4_path(session, path);
-        if !expanded && !view.mp4_path_materialized(path) {
-            return Err(AnalyzerError::InvalidRange(format!(
-                "expand path '{path}' did not match an omitted or materialized MP4 table entry in {}",
-                view.label
-            )));
-        }
+        // Expansion succeeds only once every named entry and trailing field exists.
+        view.expand_mp4_path(session, path)
+            .map_err(|err| expand_error(&format!("--expand '{path}'"), &err))?;
     }
 
     let location = match &view.backing {
@@ -438,65 +435,69 @@ fn render_inspect_report(
             );
         }
     }
-    if view.tree.is_partial() {
-        let omitted_ranges = view.tree.omitted_ranges();
-        let range_count = omitted_ranges.len();
-        let omitted_entries = view.tree.omitted_entry_count();
-        match (range_count > 0, view.tree.output_budget_exhausted) {
-            (true, true) => {
-                let _ = writeln!(
-                    out,
-                    "Coverage: partial ({omitted_entries} table entries omitted across {range_count} range(s); inspection output budget exhausted; all bytes decoded and validated — not media corruption)"
-                );
-            }
-            (true, false) => {
-                let _ = writeln!(
-                    out,
-                    "Coverage: partial ({omitted_entries} table entries omitted across {range_count} range(s); all entries decoded and validated)"
-                );
-            }
-            (false, true) => {
-                let _ = writeln!(
-                    out,
-                    "Coverage: partial (inspection output budget exhausted; trailing syntax nodes omitted — valid decode, not media corruption)"
-                );
-            }
-            (false, false) => {}
-        }
-        if let Some(first) = omitted_ranges.first()
-            && let SyntaxValue::OmittedRange {
-                start_index,
-                end_index,
-                ..
-            } = first.value
-        {
-            let mut table_name = None;
-            let mut cur = first.parent;
-            while let Some(node) = cur.and_then(|id| view.tree.get(id)) {
-                if !matches!(node.value, SyntaxValue::OmittedRange { .. }) {
-                    table_name = Some(node.display_name().into_owned());
-                    break;
-                }
-                cur = node.parent;
-            }
-            let prefix = table_name
-                .map(|t| format!("{t}.{}", first.name()))
-                .unwrap_or_else(|| first.name().to_owned());
-            let last_idx = end_index.saturating_sub(1);
-            let page_end =
-                end_index.min(start_index.saturating_add(DEFAULT_TABLE_INLINE_LIMIT as u32));
-            let sample_byte = first.span.start.byte;
-            let _ = writeln!(
-                out,
-                "Hint: pass --expand \"{prefix}[{last_idx}]\", --expand \"{prefix}[{start_index}..{page_end}]\", or --byte {sample_byte}"
-            );
+    if view.coverage_summary().is_some() {
+        for hint in navigation_hints(&view) {
+            let _ = writeln!(out, "{hint}");
         }
     }
     if let EntityAnchor::Frame(frame_id) = selection {
         append_frame_context(&mut out, session, frame_id);
     }
-    out.push_str(&format_syntax_tree_text(&view.tree));
+    out.push_str(&format_view_text(&view));
     Ok(out)
+}
+
+/// Render an expansion failure, keeping its typed source chain in the safe report.
+fn expand_error(what: &str, err: &Mp4ExpandError) -> AnalyzerError {
+    let report = DiagnosticReport::capture(err);
+    AnalyzerError::InvalidRange(format!("{what}: {err} ({report})"))
+}
+
+/// At most this many qualified `--expand` / `--byte` hints are printed.
+const MAX_HINTS: usize = 3;
+
+/// One hint per table with omitted entries, using the table's full logical path so the
+/// suggested command is unambiguous when several tracks carry large tables.
+fn navigation_hints(view: &analyzer_core::InspectView) -> Vec<String> {
+    let tree = &view.tree;
+    let mut seen = Vec::new();
+    let mut hints = Vec::new();
+    for range in tree.omitted_ranges() {
+        let SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } = range.value
+        else {
+            continue;
+        };
+        let Some(scope) = view.mp4_table_scope(range.id) else {
+            continue;
+        };
+        if seen.contains(&scope) {
+            continue;
+        }
+        seen.push(scope);
+        if hints.len() == MAX_HINTS {
+            hints.push(
+                "Hint: more tables have omitted entries; see the Coverage line below".to_owned(),
+            );
+            break;
+        }
+        let scope_path = tree.logical_node_path(scope);
+        let prefix = if scope_path.is_empty() {
+            range.name().to_owned()
+        } else {
+            format!("{scope_path}.{}", range.name())
+        };
+        let last = end_index.saturating_sub(1);
+        let page_end = end_index.min(start_index.saturating_add(DEFAULT_TABLE_INLINE_LIMIT as u32));
+        hints.push(format!(
+            "Hint: --expand \"{prefix}[{last}]\", --expand \"{prefix}[{start_index}..{page_end}]\", or --byte {} (offset inside this box)",
+            range.span.start.byte
+        ));
+    }
+    hints
 }
 
 fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: FrameId) {
@@ -1056,5 +1057,36 @@ mod tests {
                 && by_byte.contains("entries[16242].sample_offset = -777"),
             "{by_byte}"
         );
+
+        // Coverage is reported once and hints carry the qualified table path.
+        assert_eq!(
+            default_txt.matches("Coverage: partial").count(),
+            1,
+            "{default_txt}"
+        );
+        assert!(
+            default_txt.lines().any(|l| l.starts_with("Hint:")
+                && l.contains("tracks[0]")
+                && l.contains("ctts.entries[")),
+            "{default_txt}"
+        );
+
+        // A nonexistent trailing field or an out-of-range entry is an error, not silent success.
+        for bad in [
+            "ctts.entries[16242].nonexistent",
+            "ctts.entries[16243]",
+            "ctts.entries[0..5000]",
+        ] {
+            let err = render_inspect_report(
+                &session,
+                EntityAnchor::Packet(moov_packet),
+                None,
+                None,
+                &[bad.to_owned()],
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("--expand"), "{bad}: {err}");
+        }
     }
 }
