@@ -20,6 +20,20 @@ pub enum RollbackFailure {
     Remove(#[source] io::Error),
 }
 
+#[derive(Debug, Error)]
+pub enum TurnConfigError {
+    #[error("only turn:// is supported by the UDP probe")]
+    Scheme,
+    #[error("missing TURN server host")]
+    MissingHost,
+    #[error("TURN --count must be positive")]
+    EmptyProbe,
+    #[error("TURN --payload-bytes must be in 8..=65535, got {0}")]
+    PayloadBytes(usize),
+    #[error("TURN --timeout must be positive")]
+    ZeroTimeout,
+}
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -75,6 +89,10 @@ pub enum ClientError {
     #[error("moq client error: {0}")]
     Moq(#[from] moq_client::errors::MoqClientError),
 
+    #[error("{0}")]
+    TurnConfig(#[from] TurnConfigError),
+    #[error("TURN echo lost packets: queued={queued}, received={received}")]
+    TurnLoss { queued: usize, received: usize },
     #[context(from = turn_client::errors::TurnClientError)]
     #[error("TURN transaction failed")]
     Turn,
@@ -210,7 +228,7 @@ impl ClientError {
             | Self::AssertionFailed(_)
             | Self::SinkClosed
             | Self::DiscoveryStatus { .. } => return self.to_string(),
-            Self::IceServer { .. } => {
+            Self::IceServer { .. } | Self::TurnConfig(_) | Self::TurnLoss { .. } => {
                 let report = DiagnosticReport::capture(self).with_fallback(self.reason());
                 return format!("{self} ({report})");
             }
@@ -265,6 +283,18 @@ impl ClientError {
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(error) => error.diagnostic_or("client.moq"),
+            Self::TurnConfig(error) => match error {
+                TurnConfigError::Scheme => reason!("turn.scheme"),
+                TurnConfigError::MissingHost => reason!("turn.missing_host"),
+                TurnConfigError::EmptyProbe => reason!("turn.count"),
+                TurnConfigError::PayloadBytes(bytes) => {
+                    reason!("turn.payload_bytes", bytes = *bytes)
+                }
+                TurnConfigError::ZeroTimeout => reason!("turn.timeout_value"),
+            },
+            Self::TurnLoss { queued, received } => {
+                reason!("turn.echo_loss", queued = *queued, received = *received)
+            }
             Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
                 .and_then(Diagnostic::diagnostic)
                 .unwrap_or_else(|| reason!("client.turn")),

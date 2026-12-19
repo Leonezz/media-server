@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -10,7 +13,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use crate::{
     cli::{GlobalOpts, TurnArgs},
-    errors::{ClientError, ClientResult},
+    errors::{ClientError, ClientResult, TurnConfigError},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,10 +34,11 @@ fn parse_turn_addr(raw: &str) -> ClientResult<SocketAddr> {
             .parse::<SocketAddr>()
             .ctx(ClientError::TurnAddress, |_| frame!("turn.parse_address"));
     }
-    let url = Url::parse(raw)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| ClientError::InvalidArgument("missing TURN server host".into()))?;
+    let url = Url::parse(raw).ctx(ClientError::TurnAddress, |_| frame!("turn.parse_url"))?;
+    if url.scheme() != "turn" {
+        return Err(TurnConfigError::Scheme.into());
+    }
+    let host = url.host_str().ok_or(TurnConfigError::MissingHost)?;
     let port = url.port().unwrap_or(3478);
     format!("{host}:{port}")
         .parse::<SocketAddr>()
@@ -82,7 +86,7 @@ fn finish_probe(probe: ClientResult<()>, release: ClientResult<()>) -> ClientRes
                 WARN,
                 "turn.release",
                 &secondary,
-                reason!("turn.cleanup"),
+                secondary.reason(),
                 "TURN release also failed after the probe failed"
             );
             Err(first)
@@ -91,13 +95,52 @@ fn finish_probe(probe: ClientResult<()>, release: ClientResult<()>) -> ClientRes
     }
 }
 
+// One budget covers admission to the driver and waiting for the echo.
+// Only a queued packet can be counted as missing from the replies.
+async fn probe_packet(
+    seq: usize,
+    budget: Duration,
+    enqueue: impl Future<Output = Result<(), TurnClientError>>,
+    receive: impl Future<Output = Result<(), TurnClientError>>,
+) -> ClientResult<Option<Duration>> {
+    let mut queued = false;
+    let result = timeout(budget, async {
+        enqueue.await.ctx(ClientError::Turn, |e| {
+            frame!("turn.enqueue", seq).with_reason(e.diagnostic())
+        })?;
+        queued = true;
+        let start = Instant::now();
+        receive.await.ctx(ClientError::Turn, |e| {
+            frame!("turn.receive", seq).with_reason(e.diagnostic())
+        })?;
+        Ok(Some(start.elapsed()))
+    })
+    .await;
+    match result {
+        Ok(probe) => probe,
+        Err(_) if queued => Ok(None),
+        Err(error) => Err(error).ctx(ClientError::TurnDeadline, |_| {
+            frame!(
+                "turn.enqueue",
+                seq,
+                timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)
+            )
+            .with_reason(reason!("turn.deadline"))
+        }),
+    }
+}
+
 pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
     let started = Instant::now();
     let server_addr = parse_turn_addr(&args.server)?;
-    if args.payload_bytes > u16::MAX as usize {
-        return Err(ClientError::InvalidArgument(
-            "TURN payload exceeds 65535 bytes".into(),
-        ));
+    if args.count == 0 {
+        return Err(TurnConfigError::EmptyProbe.into());
+    }
+    if !(8..=usize::from(u16::MAX)).contains(&args.payload_bytes) {
+        return Err(TurnConfigError::PayloadBytes(args.payload_bytes).into());
+    }
+    if args.timeout.is_zero() {
+        return Err(TurnConfigError::ZeroTimeout.into());
     }
     let (echo_peer, socket) = if let Some(peer) = args.peer {
         (peer, None)
@@ -127,34 +170,28 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
     let mut total_rtt_ms = 0.0;
     let probe = async {
         for seq in 0..args.count {
-            let mut packet = vec![0xA5u8; args.payload_bytes.max(8)];
+            let mut packet = vec![0xA5u8; args.payload_bytes];
             packet[..8].copy_from_slice(&(seq as u64).to_be_bytes());
             let packet = Bytes::from(packet);
-            let sent_at = Instant::now();
-            let response = timeout(args.timeout, async {
-                handle.send_to_peer(echo_peer, packet.clone()).await?;
+            let send = handle.send_to_peer(echo_peer, packet.clone());
+            let receive = async {
                 loop {
                     let msg = inbound_rx.recv().await.ok_or(TurnClientError::Closed)?;
                     if msg.peer_addr == echo_peer && msg.payload == packet {
-                        return Ok::<(), TurnClientError>(());
+                        return Ok(());
                     }
                 }
-            })
-            .await;
-            // A missing echo is counted as loss. A closed session is a driver failure.
-            if let Ok(result) = response {
-                result.ctx(ClientError::Turn, |e| {
-                    frame!("turn.probe", seq).with_reason(e.diagnostic())
-                })?;
+            };
+            if let Some(rtt) = probe_packet(seq, args.timeout, send, receive).await? {
                 received += 1;
-                total_rtt_ms += sent_at.elapsed().as_secs_f64() * 1_000.0;
+                total_rtt_ms += rtt.as_secs_f64() * 1_000.0;
             }
         }
         if received < args.count {
-            return Err(ClientError::AssertionFailed(vec![format!(
-                "TURN echo lost packets: sent={}, received={received}",
-                args.count
-            )]));
+            return Err(ClientError::TurnLoss {
+                queued: args.count,
+                received,
+            });
         }
         Ok(())
     };
@@ -226,6 +263,109 @@ pub async fn run(global: GlobalOpts, args: TurnArgs) -> ClientResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_only_counts_timeouts_after_enqueue_as_echo_loss() {
+        use std::future::{pending, ready};
+
+        let budget = Duration::from_millis(20);
+        let error = probe_packet(3, budget, pending(), ready(Ok(())))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::TurnDeadline(_)));
+        assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&error).is_some());
+        let message = error.public_message();
+        for field in ["turn.deadline", "turn.enqueue", "seq=3", "timeout_ms=20"] {
+            assert!(message.contains(field), "{message}");
+        }
+        let start = tokio::time::Instant::now();
+        let enqueue = async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            Ok(())
+        };
+        assert_eq!(
+            probe_packet(4, budget, enqueue, pending()).await.unwrap(),
+            None
+        );
+        assert_eq!(start.elapsed(), budget);
+        let error = probe_packet(
+            5,
+            budget,
+            ready(Ok(())),
+            ready(Err(TurnClientError::Closed)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ClientError::Turn(_)));
+        let message = error.public_message();
+        assert!(
+            message.contains("turn.receive") && message.contains("turn.closed"),
+            "{message}"
+        );
+        assert!(message.contains("seq=5"));
+    }
+
+    #[tokio::test]
+    async fn invalid_probe_options_fail_before_socket_allocation() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let valid = TurnArgs {
+            server: "turn://127.0.0.1:3478".into(),
+            username: "PRIVATE_USER".into(),
+            password: "PRIVATE_PASS".into(),
+            bind: occupied.local_addr().unwrap(),
+            peer: None,
+            count: 1,
+            payload_bytes: 8,
+            timeout: Duration::from_secs(1),
+        };
+        assert_eq!(
+            parse_turn_addr("turn://[::1]").unwrap(),
+            "[::1]:3478".parse().unwrap()
+        );
+        for (args, code) in [
+            (
+                TurnArgs {
+                    server: "https://PRIVATE@127.0.0.1/?sig=PRIVATE".into(),
+                    ..valid.clone()
+                },
+                "turn.scheme",
+            ),
+            (
+                TurnArgs {
+                    count: 0,
+                    ..valid.clone()
+                },
+                "turn.count",
+            ),
+            (
+                TurnArgs {
+                    timeout: Duration::ZERO,
+                    ..valid.clone()
+                },
+                "turn.timeout_value",
+            ),
+            (
+                TurnArgs {
+                    payload_bytes: 7,
+                    ..valid.clone()
+                },
+                "turn.payload_bytes",
+            ),
+            (
+                TurnArgs {
+                    payload_bytes: 65536,
+                    ..valid
+                },
+                "turn.payload_bytes",
+            ),
+        ] {
+            let err = execute(args).await.unwrap_err();
+            assert!(matches!(err, ClientError::TurnConfig(_)));
+            assert_eq!(err.reason().code(), code);
+            assert!(err.public_message().contains(code));
+            assert!(!format!("{err:?} {}", err.public_message()).contains("PRIVATE"));
+        }
+    }
 
     #[test]
     fn failed_release_is_secondary_only_when_the_probe_already_failed() {
