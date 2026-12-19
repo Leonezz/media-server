@@ -1185,7 +1185,7 @@ mod tests {
         use rtsp_formats::response::RtspResponse;
         use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, TextInspectWith};
 
-        use super::parameters::HevcFmtpSdpInspector;
+        use crate::codec::RtpFmtpSdpInspector;
 
         let (_, _, _, cfg) = sample_hevc_config();
         let fmtp = RtpHevcFmtp::from(&cfg);
@@ -1208,7 +1208,7 @@ mod tests {
             sdp_body.len()
         );
 
-        let report = RtspResponse::inspect_text_with(&raw_rtsp, &HevcFmtpSdpInspector);
+        let report = RtspResponse::inspect_text_with(&raw_rtsp, &RtpFmtpSdpInspector);
         assert!(report.is_ok(), "tree:\n{}", report.tree);
 
         // 1. RTSP status line token span
@@ -1232,7 +1232,7 @@ mod tests {
             BitHit::Node(clock_node.id)
         );
 
-        // 3. Decoupled `HevcFmtpSdpInspector` expansion of `a=fmtp:96 ...`
+        // 3. Decoupled `RtpFmtpSdpInspector` expansion of `a=fmtp:96 ...`
         let prof_node = report
             .tree
             .find_by_path("body.media_description[0].attributes[1].fmtp.hevc_fmtp.profile-id")
@@ -1277,7 +1277,7 @@ mod tests {
             &format!("Content-Length: {}", sdp_body.len()),
             &format!("Content-Length: {bad_len}"),
         );
-        let bad_rep = RtspResponse::inspect_text_with(&bad_rtsp, &HevcFmtpSdpInspector);
+        let bad_rep = RtspResponse::inspect_text_with(&bad_rtsp, &RtpFmtpSdpInspector);
         let bad_prof = bad_rep
             .tree
             .find_by_path("body.media_description[0].attributes[1].fmtp.hevc_fmtp.profile-id")

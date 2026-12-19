@@ -12,6 +12,50 @@ use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame};
 
 use crate::errors::{RtpError, RtpResult};
 
+/// Expand media-local SDP format parameters through the same readers used
+/// for negotiation. Unknown encodings stay opaque. A codec error annotates
+/// the original field without changing the enclosing SDP parse result.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RtpFmtpSdpInspector;
+
+impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpInspector {
+    fn inspect_fmtp_params<'a>(
+        &self,
+        _fmt: u8,
+        encoding_name: Option<&str>,
+        params: &'a str,
+        c: &mut wire_codec::InspectTextReader<'a>,
+    ) -> bool {
+        use super::{
+            av1::RtpAv1Fmtp, h264::paramters::rfc6184::RtpH264Fmtp, hevc::RtpHevcFmtp,
+            mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp, opus::RtpOpusFmtp, vp8::RtpVp8Fmtp,
+            vp9::RtpVp9Fmtp,
+        };
+        use crate::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
+
+        fn expand<'a, T: wire_codec::TextInspect>(
+            c: &mut wire_codec::InspectTextReader<'a>,
+            params: &'a str,
+        ) {
+            // scope_str retains failed nodes and diagnostics on the cursor.
+            let _ = c.scope_str(T::SCHEMA.root, params, T::decode_text);
+        }
+        let Some(Ok(codec)) = encoding_name.map(str::parse::<RtpCodec>) else {
+            return false;
+        };
+        match codec {
+            RtpCodec::Video(RtpVideoCodec::H264) => expand::<RtpH264Fmtp>(c, params),
+            RtpCodec::Video(RtpVideoCodec::H265) => expand::<RtpHevcFmtp>(c, params),
+            RtpCodec::Video(RtpVideoCodec::Vp8) => expand::<RtpVp8Fmtp>(c, params),
+            RtpCodec::Video(RtpVideoCodec::Vp9) => expand::<RtpVp9Fmtp>(c, params),
+            RtpCodec::Video(RtpVideoCodec::Av1) => expand::<RtpAv1Fmtp>(c, params),
+            RtpCodec::Audio(RtpAudioCodec::Mpeg4Generic) => expand::<RtpMpeg4Fmtp>(c, params),
+            RtpCodec::Audio(RtpAudioCodec::Opus) => expand::<RtpOpusFmtp>(c, params),
+        }
+        true
+    }
+}
+
 #[derive(WireSchema)]
 #[wire(name = "fmtp_syntax")]
 #[wire_transient(name)]
@@ -276,6 +320,75 @@ mod tests {
             );
             assert!(!output.contains("PRIVATE_"));
         }
+    }
+
+    #[test]
+    fn sdp_expansion_uses_late_media_local_mappings_and_one_owner_per_field() {
+        use sdp_formats::session::Sdp;
+        use wire_codec::TextInspectWith;
+
+        let mut sdp =
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=演示 PRIVATE_BAD\r\nt=0 0\r\n".to_owned();
+        let cases = [
+            ("video", "H264/90000", "max-fs", "rtp_h264_fmtp.max_fs"),
+            ("video", "HEVC/90000", "profile-id", "hevc_fmtp.profile-id"),
+            ("video", "VP8/90000", "max-fr", "rtp_vp8_fmtp.max_fr"),
+            (
+                "video",
+                "vp9/90000",
+                "profile-id",
+                "rtp_vp9_fmtp.profile_id",
+            ),
+            ("video", "AV1/90000", "profile", "rtp_av1_fmtp.profile"),
+            (
+                "audio",
+                "opus/48000/2",
+                "minptime",
+                "rtp_opus_fmtp.minptime",
+            ),
+            (
+                "audio",
+                "mpeg4-generic/48000/2",
+                "sizeLength",
+                "rtp_mpeg4_fmtp.size_length",
+            ),
+        ];
+        let mut starts = Vec::new();
+        for (kind, map, key, _) in cases {
+            sdp.push_str(&format!("m={kind} 0 RTP/AVP 96\r\na=fmtp:96 {key}="));
+            starts.push(sdp.len());
+            sdp.push_str(&format!("PRIVATE_BAD\r\na=rtpmap:96 {map}\r\n"));
+        }
+        sdp.push_str(
+            "m=video 0 RTP/AVP 96\r\na=fmtp:96 x=PRIVATE_BAD\r\na=rtpmap:96 vendor/90000\r\n",
+        );
+        let report = Sdp::inspect_text_with(&sdp, &RtpFmtpSdpInspector);
+        assert_eq!(
+            report.parsed.unwrap().to_string(),
+            Sdp::parse(&sdp).unwrap().to_string()
+        );
+        let tree = report.tree;
+        assert_eq!(tree.diagnostics.len(), cases.len(), "{tree}");
+        for (i, (_, _, _, field)) in cases.into_iter().enumerate() {
+            let parent = format!("media_description[{i}].attributes[0].fmtp");
+            assert!(tree.find_by_path(&format!("{parent}.params")).is_none());
+            let node = tree.find_by_path(&format!("{parent}.{field}")).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(
+                node.span.byte_range(),
+                starts[i]..starts[i] + "PRIVATE_BAD".len()
+            );
+            assert_eq!(
+                tree.node_at_bit(BitPos::from_byte(starts[i])),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(tree.diagnostics[i].node_id, node.id);
+        }
+        let raw = tree
+            .find_by_path("media_description[7].attributes[0].fmtp.params")
+            .unwrap();
+        assert_eq!(&sdp[raw.span.byte_range()], "x=PRIVATE_BAD");
+        assert!(!format!("{:?}", tree.diagnostics).contains("PRIVATE_"));
     }
 
     #[test]

@@ -10,11 +10,9 @@ use codec_hevc::{
     params::{HevcPps, HevcSps, HevcVps},
     ptl::{HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcTier},
 };
-use sdp_formats::attributes::extension::SdpExtensionInspector;
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    DelimitedFields, InspectTextReader, StructSchema, TextCursor, TextFieldError, TextInspect,
-    WireInspect, WireSchema,
+    DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireInspect, WireSchema,
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
@@ -248,30 +246,6 @@ impl TextInspect for RtpHevcFmtp {
             Ok(())
         })?;
         Ok(out)
-    }
-}
-
-/// Pluggable [`SdpExtensionInspector`] expanding `a=fmtp:<pt> ...` lines for `H265` / `HEVC` tracks
-/// and attaching Base64-decoded VPS, SPS and PPS bit-level syntax trees.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HevcFmtpSdpInspector;
-
-impl SdpExtensionInspector for HevcFmtpSdpInspector {
-    fn inspect_fmtp_params<'a>(
-        &self,
-        _fmt: u8,
-        encoding_name: Option<&str>,
-        params: &'a str,
-        c: &mut InspectTextReader<'a>,
-    ) -> bool {
-        if encoding_name
-            .is_some_and(|enc| enc.eq_ignore_ascii_case("H265") || enc.eq_ignore_ascii_case("HEVC"))
-        {
-            // The cursor keeps the failed field and its diagnostic on error.
-            let _ = c.scope_str(RtpHevcFmtp::SCHEMA.root, params, RtpHevcFmtp::decode_text);
-            return true;
-        }
-        false
     }
 }
 
