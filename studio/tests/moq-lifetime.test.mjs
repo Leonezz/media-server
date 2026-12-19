@@ -189,6 +189,46 @@ test('peer track and decoder details never reach a live MoQ hint', async t => {
   assert.equal(calls.closes, 1);
 });
 
+for (const [tracks, codec, code] of [
+  ['video', 'vp8', 'moqVideoConfig'],
+  ['audio', 'opus', 'moqAudioConfig'],
+]) {
+  test(`invalid Base64 on the selected ${tracks} track fails configuration immediately`, async t => {
+    const { calls, profile, catalog } = fixture(t);
+    const player = await startMoqPlay({ ...profile, tracks });
+    t.after(player.stop);
+    catalog([{ role: tracks, codec, initData: 'PRIVATE!' }]);
+    await setImmediate();
+    assert.equal(calls.errors.length, 1);
+    const [error] = calls.errors;
+    assert.equal(error.code, code);
+    assert.equal(error.cause.name, 'InvalidCharacterError');
+    assert.equal(MediaFailure.text(error), messages[code]);
+    assert.equal(calls.closes, 1);
+    await player.stop();
+    assert.equal(calls.closes, 1);
+    assert.equal(calls.errors.length, 1);
+  });
+}
+
+test('invalid Base64 on optional audio leaves video active and cancellation silent', async t => {
+  const { calls, profile, catalog, videoReady } = fixture(t);
+  const decoded = [];
+  const controller = new AbortController();
+  const player = await startMoqPlay({ ...profile, tracks: 'auto', signal: controller.signal,
+    onDecoded: kind => decoded.push(kind) });
+  t.after(player.stop);
+  catalog(['video', { role: 'audio', codec: 'opus', initData: 'PRIVATE!' }]);
+  const video = await videoReady.promise;
+  await setImmediate();
+  video.output({ displayWidth: 320, displayHeight: 180, close() {} });
+  assert.deepEqual(decoded, ['video']);
+  assert.equal(calls.closes, 0);
+  controller.abort();
+  assert.equal(calls.closes, 1);
+  assert.deepEqual(calls.errors, []);
+});
+
 test('auto waits for decoded video even if audio starts first, and ignores stale callbacks', async t => {
   const { calls, profile, catalog, audioReady, videoReady } = fixture(t);
   const decoded = [];

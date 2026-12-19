@@ -6,6 +6,11 @@ use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, Reason, reason, w
 #[derive(Debug, Error)]
 pub enum MoqProtoError {
     #[context]
+    #[error("could not encode MoQ request")]
+    EncodeRequest,
+    #[error("MoQ request credit unavailable")]
+    RequestUnavailable,
+    #[context]
     #[error("could not encode MoQ subgroup header")]
     EncodeSubgroupHeader,
     #[context]
@@ -36,6 +41,12 @@ pub enum MoqProtoError {
     Decode,
     #[error("WebTransport CONNECT rejected with HTTP {0}")]
     ConnectRejected(u16),
+    #[context]
+    #[error("could not frame the outbound MoQ datagram")]
+    WrapDatagram,
+    #[context]
+    #[error("QUIC rejected the outbound MoQ datagram")]
+    SendDatagram,
 }
 
 impl MoqProtoError {
@@ -49,6 +60,8 @@ impl MoqProtoError {
 impl Diagnostic for MoqProtoError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
+            Self::EncodeRequest(cause) => cause.diagnostic_or("moq.encode_request"),
+            Self::RequestUnavailable => reason!("moq.request_unavailable"),
             Self::EncodeSubgroupHeader(_) => reason!("moq.encode_subgroup_header"),
             Self::EncodeObject(_) => reason!("moq.encode_object"),
             Self::EncodeDatagram(_) => reason!("moq.encode_datagram"),
@@ -61,6 +74,8 @@ impl Diagnostic for MoqProtoError {
             Self::Protocol(_) => reason!("moq.protocol"),
             Self::Decode(cause) => cause.diagnostic_or("moq.decode"),
             Self::ConnectRejected(status) => reason!("moq.connect_rejected", status = *status),
+            Self::WrapDatagram(cause) => cause.diagnostic_or("moq.wrap_datagram"),
+            Self::SendDatagram(cause) => cause.diagnostic_or("moq.send_datagram"),
         })
     }
 }

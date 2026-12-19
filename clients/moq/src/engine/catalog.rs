@@ -16,7 +16,10 @@ use moq_formats::{
     },
     transport::params::{GroupOrder, MessageParameter, SubscriptionFilter},
 };
-use moq_proto::moqt_engine::MoqtSessionEngine;
+use moq_proto::{
+    errors::{MoqProtoError, MoqProtoResult},
+    moqt_engine::MoqtSessionEngine,
+};
 
 use super::{MoqClientEngine, MoqClientEngineEvent, MoqSessionMode};
 
@@ -197,7 +200,7 @@ impl CatalogSelection {
         cat: &MsfCatalog,
         auth: Vec<MessageParameter>,
         moqt: &mut MoqtSessionEngine,
-    ) -> Result<(), &'static str> {
+    ) -> MoqProtoResult<()> {
         let MoqSessionMode::PullSubscribe {
             want_video,
             want_audio,
@@ -240,14 +243,13 @@ impl CatalogSelection {
                 MsfTrackRole::Audio if want_audio => (false, SubscriberPriority(32)),
                 _ => continue,
             };
-            let response_by = now
-                .checked_add(self.response_timeout)
-                .ok_or("SUBSCRIBE response timeout overflow")?;
+            let response_by =
+                now.checked_add(self.response_timeout)
+                    .ok_or(MoqProtoError::Protocol(
+                        "SUBSCRIBE response timeout overflow",
+                    ))?;
             let full = FullTrackName::new(namespace.clone(), track.name.clone());
-            let Some(id) = moqt.send_subscribe(full, priority, group_order, filter, auth.clone())
-            else {
-                return Err("media SUBSCRIBE request credit unavailable");
-            };
+            let id = moqt.send_subscribe(full, priority, group_order, filter, auth.clone())?;
             self.subscriptions.insert(
                 track.name.clone(),
                 SelectedTrack {
@@ -266,10 +268,9 @@ impl CatalogSelection {
             || (want_video && self.preferred_video.is_some() && !has_video);
         if missing {
             if self.missing_selection_by.is_none() {
-                self.missing_selection_by = Some(
-                    now.checked_add(self.response_timeout)
-                        .ok_or("SUBSCRIBE selection timeout overflow")?,
-                );
+                self.missing_selection_by = Some(now.checked_add(self.response_timeout).ok_or(
+                    MoqProtoError::Protocol("SUBSCRIBE selection timeout overflow"),
+                )?);
             }
         } else {
             self.missing_selection_by = None;
@@ -351,24 +352,24 @@ impl CatalogSelection {
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn subscribe_catalog(&mut self, now: Instant) -> Result<(), &'static str> {
-        let response_by = now
-            .checked_add(self.catalog.response_timeout)
-            .ok_or("catalog SUBSCRIBE timeout overflow")?;
+    pub(super) fn subscribe_catalog(&mut self, now: Instant) -> MoqProtoResult<()> {
+        let response_by =
+            now.checked_add(self.catalog.response_timeout)
+                .ok_or(MoqProtoError::Protocol(
+                    "catalog SUBSCRIBE timeout overflow",
+                ))?;
         let auth = self.auth_params();
         let id = self
             .driver
             .moqt_mut()
-            .and_then(|moqt| {
-                moqt.send_subscribe(
-                    FullTrackName::new(self.namespace.clone(), FullTrackName::CATALOG_TRACK_NAME),
-                    SubscriberPriority(0),
-                    GroupOrder::Ascending,
-                    SubscriptionFilter::LatestObject,
-                    auth,
-                )
-            })
-            .ok_or("catalog SUBSCRIBE request credit unavailable")?;
+            .ok_or(MoqProtoError::Protocol("MOQT session unavailable"))?
+            .send_subscribe(
+                FullTrackName::new(self.namespace.clone(), FullTrackName::CATALOG_TRACK_NAME),
+                SubscriberPriority(0),
+                GroupOrder::Ascending,
+                SubscriptionFilter::LatestObject,
+                auth,
+            )?;
         self.catalog.request_id = Some(id);
         self.catalog.catalog_response_by = Some(response_by);
         Ok(())
@@ -379,12 +380,20 @@ impl<T: WireTap> MoqClientEngine<T> {
         if !self.check_pull_deadlines(now) {
             return false;
         }
-        let mut sent = false;
-        if let Some(moqt) = self.driver.moqt_mut() {
-            for id in self.catalog.video_requests() {
-                sent |= moqt.send_request_update(id, vec![MessageParameter::NewGroupRequest(1)]);
+        let Some(moqt) = self.driver.moqt_mut() else {
+            return false;
+        };
+        let result = self.catalog.video_requests().try_fold(false, |sent, id| {
+            moqt.send_request_update(id, vec![MessageParameter::NewGroupRequest(1)])
+                .map(|updated| sent || updated)
+        });
+        let sent = match result {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.fail_protocol_error(error);
+                return false;
             }
-        }
+        };
         if sent {
             self.drive(now);
         }
@@ -418,10 +427,10 @@ impl<T: WireTap> MoqClientEngine<T> {
             Some(moqt) => self
                 .catalog
                 .reconcile(now, &self.mode, &self.namespace, cat, auth, moqt),
-            None => Err("MOQT session unavailable"),
+            None => Err(MoqProtoError::Protocol("MOQT session unavailable")),
         };
-        if let Err(reason) = reconcile_res {
-            self.fail_protocol(reason);
+        if let Err(error) = reconcile_res {
+            self.fail_protocol_error(error);
             return;
         }
         if video.is_some() && video != self.video_subscribe_request_id() {

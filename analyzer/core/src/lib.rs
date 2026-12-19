@@ -323,6 +323,66 @@ mod tests {
         flv.extend_from_slice(&(11 + u32::from(size)).to_be_bytes());
     }
 
+    #[test]
+    fn empty_flv_video_config_is_reported_at_the_end_of_its_tag() {
+        use wire_codec::NodeStatus;
+
+        for header in [b"\x17\0\0\0\0", b"\x90avc1", b"\x90hvc1", b"\x90av01"] {
+            let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+            push_video_tag(&mut file, 0, header, &[]);
+            let session = AnalysisSession::from_bytes("empty.flv", file.into(), None).unwrap();
+            let frame = &session.frames[0];
+            assert_eq!(frame.kind, FrameKind::Config);
+            assert!(frame.is_corrupted, "{header:?}");
+            assert_eq!(frame.payload_range, 29..29);
+            assert!(session.diagnostics.iter().any(|issue| {
+                issue.code == "CORRUPTED_FRAME"
+                    && issue.frame_id == Some(frame.id)
+                    && issue.detail.contains("missing decoder configuration")
+            }));
+            let stack = session.resolve_lineage(EntityAnchor::Packet(frame.packet_ids[0]));
+            let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            assert!(view.error_message.is_some(), "{header:?}");
+            assert!(view.tree.diagnostics.iter().any(|diagnostic| {
+                diagnostic.span.byte_range() == (16..16)
+                    && view.tree.get(diagnostic.node_id).unwrap().status == NodeStatus::Truncated
+            }));
+            if frame.codec == CodecKind::H264 {
+                let version = view.tree.find_by_path("configuration_version").unwrap();
+                assert_eq!(version.status, NodeStatus::Truncated);
+                assert_eq!(version.span.byte_range(), 16..16);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_flv_placeholders_signaling_and_filtered_payloads_are_not_config_errors() {
+        let mut file = b"FLV\x01\x05\0\0\0\x09\0\0\0\0".to_vec();
+        // Empty AAC sequence header, AVC end of sequence and both seek command forms.
+        file.extend_from_slice(b"\x08\0\0\x02\0\0\0\0\0\0\0\xaf\0\0\0\0\x0d");
+        push_video_tag(&mut file, 1, b"\x17\x02\0\0\0", &[]);
+        push_video_tag(&mut file, 2, b"\xd0\0", &[]);
+        push_video_tag(&mut file, 3, b"\x57\0\0\0\0\0", &[]);
+        // One selective encryption filter followed by an AVC sequence header.
+        let filtered = file.len();
+        push_video_tag(&mut file, 4, b"\x01\x02\0\x02SE\0\0\x01\0\x17\0\0\0\0", &[]);
+        file[filtered] |= 0x20;
+        let session = AnalysisSession::from_bytes("other.flv", file.into(), None).unwrap();
+        assert_eq!(session.frames.len(), 5);
+        assert_eq!(session.frames[0].codec, CodecKind::Aac);
+        assert_eq!(session.frames[1].kind, FrameKind::Signaling);
+        assert_eq!(session.frames[2].kind, FrameKind::Signaling);
+        assert_eq!(session.frames[3].kind, FrameKind::Signaling);
+        assert!(session.frames[3].summary.contains("StartSeek"));
+        assert_eq!(session.frames[4].kind, FrameKind::Config);
+        for frame in &session.frames {
+            assert!(!frame.is_corrupted);
+            let stack = session.resolve_lineage(EntityAnchor::Packet(frame.packet_ids[0]));
+            let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            assert_eq!(view.error_message, None);
+        }
+    }
+
     fn push_avc_nalus(file: &mut Vec<u8>, units: &[&[u8]]) {
         let mut payload = Vec::new();
         for unit in units {

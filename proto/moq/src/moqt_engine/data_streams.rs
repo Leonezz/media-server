@@ -5,7 +5,7 @@ use crate::errors::{MoqProtoError, MoqProtoResult};
 use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::errors::MoqFormatError;
 use moq_formats::{
-    primitives::{FullTrackName, GroupId, ObjectId, SubgroupId, TrackAlias},
+    primitives::{FullTrackName, GroupId, Location, ObjectId, SubgroupId, TrackAlias},
     transport::{
         data_streams::{
             FetchObjectRecord, ObjectDatagram, ObjectStatus, SubgroupHeader, SubgroupIdMode,
@@ -415,7 +415,14 @@ impl MoqtSessionEngine {
                 object_failure("moq.encode_datagram", track_alias, obj, err)
             })?;
         self.pending_actions
-            .push(MoqtTransportAction::SendDatagram { bytes });
+            .push(MoqtTransportAction::SendDatagram {
+                track_alias,
+                location: Location {
+                    group: obj.group_id,
+                    object: obj.object_id,
+                },
+                bytes,
+            });
         Ok(true)
     }
 

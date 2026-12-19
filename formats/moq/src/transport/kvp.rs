@@ -130,6 +130,7 @@ fn decode_single_delta_kvp<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
     prev_key: &mut u64,
     ctx: &'static str,
+    block_len: usize,
 ) -> MoqFormatResult<RawKeyValuePair> {
     let delta = read_varint_u64(reader, ctx).map_err(|e| match e {
         MoqFormatError::UnexpectedEof { field, source } => {
@@ -149,16 +150,19 @@ fn decode_single_delta_kvp<B: Buf + Clone>(
     *prev_key = key;
 
     let value = if key & 1 == 0 {
-        let v = read_varint_u64(reader, ctx).map_err(|_| {
-            MoqFormatError::KeyValueFormatting(format!("truncated varint value for {key:#x}"))
-        })?;
-        RawParamValue::VarInt(v)
+        read_varint_u64(reader, ctx).map(RawParamValue::VarInt)
     } else {
-        let b = read_varint_bytes(reader, ctx).map_err(|_| {
-            MoqFormatError::KeyValueFormatting(format!("truncated bytes value for {key:#x}"))
-        })?;
-        RawParamValue::Bytes(b)
-    };
+        read_varint_bytes(reader, ctx).map(RawParamValue::Bytes)
+    }
+    .map_err(|error| match error {
+        MoqFormatError::UnexpectedEof { field, source } => MoqFormatError::TruncatedKeyValue {
+            field,
+            key,
+            block_offset: block_len - reader.remaining(),
+            source,
+        },
+        other => other,
+    })?;
 
     Ok(RawKeyValuePair { key, value })
 }
@@ -183,6 +187,7 @@ pub fn decode_counted_kvps<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
+    let block_len = reader.remaining();
     let count = read_varint_u64(reader, ctx)? as usize;
     if count > MAX_KVP_COUNT {
         return Err(MoqFormatError::KeyValueFormatting(format!(
@@ -192,7 +197,8 @@ pub fn decode_counted_kvps<B: Buf + Clone>(
     let mut out = Vec::with_capacity(count);
     let mut prev_key = 0u64;
     for _ in 0..count {
-        out.push(decode_single_delta_kvp(reader, &mut prev_key, ctx)?);
+        let pair = decode_single_delta_kvp(reader, &mut prev_key, ctx, block_len)?;
+        out.push(pair);
     }
     Ok(out)
 }
@@ -246,6 +252,7 @@ pub fn decode_single_stream_kvps<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
+    let block_len = reader.remaining();
     let mut out = Vec::new();
     let mut prev_key = 0u64;
     while reader.has_remaining() {
@@ -254,7 +261,8 @@ pub fn decode_single_stream_kvps<B: Buf + Clone>(
                 "property count exceeds limit {MAX_KVP_COUNT} in {ctx}"
             )));
         }
-        out.push(decode_single_delta_kvp(reader, &mut prev_key, ctx)?);
+        let pair = decode_single_delta_kvp(reader, &mut prev_key, ctx, block_len)?;
+        out.push(pair);
     }
     Ok(out)
 }

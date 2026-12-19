@@ -19,7 +19,7 @@ pub(super) struct QuicLink {
 
 impl QuicLink {
     pub(super) async fn before_setup_mode(mode: MoqSessionMode) -> Self {
-        Self::connect(mode, false).await
+        Self::connect(mode, false, None).await
     }
 
     pub(super) async fn blocked_publisher() -> Self {
@@ -29,11 +29,16 @@ impl QuicLink {
                 audio_over_datagram: false,
             },
             true,
+            None,
         )
         .await
     }
 
-    async fn connect(mode: MoqSessionMode, block_uni: bool) -> Self {
+    pub(super) async fn connect(
+        mode: MoqSessionMode,
+        block_uni: bool,
+        auth: Option<AuthToken>,
+    ) -> Self {
         let srv_cfg_raw = MoqServerConfig::default();
         let (mut quic_server_cfg, cert_resolver) =
             build_quic_server_config(&srv_cfg_raw).await.unwrap();
@@ -70,7 +75,7 @@ impl QuicLink {
                 transport_path: "/moq".to_owned(),
                 namespace: TrackNamespace::from_yams_stream("live", "drain_test"),
                 mode,
-                auth: None,
+                auth,
                 moqt_cfg: MoqtEngineConfig::default(),
             },
             MemoryTap::new(),

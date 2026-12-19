@@ -557,6 +557,42 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
 }
 
 #[tokio::test]
+async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
+    let env = TestMoqEnv::start(None).await;
+    let mut config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    config.audio_over_datagram = true;
+    let client = MoqClient::new(config);
+    for (underlay, url) in [
+        ("raw_quic", env.raw_quic_url("live", "oversized_quic")),
+        ("webtransport", env.webtransport_url("live", "oversized_wt")),
+    ] {
+        let (config, make_audio) = build_audio_generator(AudioCodecCommon::OPUS);
+        let mut audio = make_audio(0, 1);
+        let MediaFrame::Audio { payload, .. } = &mut audio else {
+            unreachable!()
+        };
+        *payload = Bytes::from(vec![0x84; 4096]);
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(config).await.unwrap();
+        tx.send(audio).await.unwrap();
+        drop(tx);
+        // EOF may arrive before PUBLISH_OK releases the queued object.
+        let error = timeout(Duration::from_secs(10), client.push(&url, rx, None))
+            .await
+            .expect("publication did not terminate")
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::find_source::<quinn_proto::SendDatagramError>(&error),
+            Some(&quinn_proto::SendDatagramError::TooLarge)
+        );
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "quic.datagram_too_large");
+        assert!(report.to_string().contains(&format!("underlay={underlay}")));
+    }
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     let env = TestMoqEnv::start(None).await;
     let push_url = env.raw_quic_url("live", "pub_ns_dgram");

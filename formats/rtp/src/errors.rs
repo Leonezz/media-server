@@ -127,6 +127,12 @@ pub enum RtpError {
     InvalidHeaderExtension(String),
     #[error("invalid rtcp feedback packet: {0}")]
     InvalidRtcpFeedback(String),
+    #[error("truncated {field} at FCI byte {fci_offset}")]
+    TruncatedTwcc {
+        field: &'static str,
+        fci_offset: usize,
+        source: WireCodecError,
+    },
     #[cfg(feature = "codecs")]
     #[context]
     #[error("Opus RTP packetization failed")]
@@ -286,6 +292,14 @@ impl Diagnostic for RtpError {
             Self::PayloadTooLarge(bytes) => reason!("rtp.payload_length", bytes),
             Self::InvalidHeaderExtension(_) => reason!("rtp.header_extension"),
             Self::InvalidRtcpFeedback(_) => reason!("rtcp.feedback"),
+            Self::TruncatedTwcc {
+                field,
+                fci_offset,
+                ref source,
+            } => source
+                .diagnostic_or("rtcp.feedback")
+                .field("field", field)
+                .field("fci_offset", fci_offset),
             #[cfg(feature = "codecs")]
             Self::H264SequenceFailed(ref e) => e
                 .diagnostic()

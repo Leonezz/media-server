@@ -186,10 +186,10 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       codec,
       optimizeForLatency: true,
     };
-    if (initDataB64) {
-      cfg.description = base64ToBytes(initDataB64) as BufferSource;
-    }
     try {
+      if (initDataB64) {
+        cfg.description = base64ToBytes(initDataB64) as BufferSource;
+      }
       decoders.video.configure(cfg);
       activeVideoSig = sig;
       waitingForVideoKey = true;
@@ -246,10 +246,10 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       sampleRate: sampleRate || 48000,
       numberOfChannels: channels || 2,
     };
-    if (initDataB64) {
-      acfg.description = base64ToBytes(initDataB64) as BufferSource;
-    }
     try {
+      if (initDataB64) {
+        acfg.description = base64ToBytes(initDataB64) as BufferSource;
+      }
       decoders.audio.configure(acfg);
       activeAudioSig = sig;
     } catch (cause) {

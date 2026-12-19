@@ -24,6 +24,14 @@ pub enum MoqFormatError {
         field: &'static str,
         source: WireCodecError,
     },
+    #[error("truncated value for key {key:#x} in {field} at block byte {block_offset}")]
+    TruncatedKeyValue {
+        field: &'static str,
+        key: u64,
+        /// Byte offset from the start of this block, including its count when present.
+        block_offset: usize,
+        source: WireCodecError,
+    },
     #[error("control message payload exceeds 16-bit length limit: {0} bytes")]
     MessageTooLarge(usize),
     #[error("invalid utf-8 in {field}: {source}")]
@@ -79,6 +87,16 @@ impl Diagnostic for MoqFormatError {
             Self::UnexpectedEof { field, source } | Self::TruncatedDeltaKey { field, source } => {
                 source.diagnostic_or("moq.eof").field("field", *field)
             }
+            Self::TruncatedKeyValue {
+                field,
+                key,
+                block_offset,
+                source,
+            } => source
+                .diagnostic_or("moq.key_value")
+                .field("field", *field)
+                .field("key", *key)
+                .field("block_offset", *block_offset),
             Self::MessageTooLarge(bytes) => reason!("moq.message_too_large", bytes = *bytes),
             Self::InvalidUtf8 { field, source } => reason!(
                 "moq.invalid_utf8",
@@ -127,9 +145,9 @@ impl MoqFormatError {
     /// Map wire-format decoding failures to the normative MOQT [`SessionErrorCode`].
     pub fn session_error_code(&self) -> SessionErrorCode {
         match self {
-            Self::KeyValueFormatting(_) | Self::TruncatedDeltaKey { .. } => {
-                SessionErrorCode::KeyValueFormattingError
-            }
+            Self::KeyValueFormatting(_)
+            | Self::TruncatedDeltaKey { .. }
+            | Self::TruncatedKeyValue { .. } => SessionErrorCode::KeyValueFormattingError,
             Self::MalformedPath(_) | Self::PathEncoding(_) => SessionErrorCode::MalformedPath,
             Self::MalformedAuthority(_) | Self::AuthorityEncoding(_) => {
                 SessionErrorCode::MalformedAuthority

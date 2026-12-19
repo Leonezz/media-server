@@ -672,6 +672,106 @@ mod publish_transport;
 mod pull_transport;
 mod transport;
 
+#[tokio::test]
+async fn oversized_request_token_keeps_the_encoding_error_with_available_credit() {
+    use moq_formats::errors::MoqFormatError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let config = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::Vp8(Default::default())),
+        layer_id: None,
+    };
+    for (kind, mode) in [
+        (
+            "SUBSCRIBE",
+            MoqSessionMode::PullSubscribe {
+                want_video: true,
+                want_audio: false,
+                filter: SubscriptionFilter::LatestObject,
+                group_order: GroupOrder::Ascending,
+            },
+        ),
+        (
+            "FETCH",
+            MoqSessionMode::PullFetch {
+                track_name: FullTrackName::CATALOG_TRACK_NAME.into(),
+                start: Location::ZERO,
+                end: Location::ZERO,
+                group_order: GroupOrder::Ascending,
+            },
+        ),
+        (
+            "PUBLISH_NAMESPACE",
+            MoqSessionMode::Push {
+                publish_mode: MoqPublishMode::PublishNamespace,
+                audio_over_datagram: false,
+            },
+        ),
+        (
+            "PUBLISH",
+            MoqSessionMode::Push {
+                publish_mode: MoqPublishMode::PublishTracks,
+                audio_over_datagram: false,
+            },
+        ),
+    ] {
+        let auth = AuthToken::UseValue {
+            token_type: 0,
+            token_value: Bytes::from("PRIVATE_CREDENTIAL".repeat(4096)),
+        };
+        let mut link = transport::QuicLink::connect(mode, false, Some(auth)).await;
+        link.complete_setup(RequestId(256));
+        let error = if kind == "PUBLISH" {
+            link.client.push_frame(link.now, &config).unwrap_err()
+        } else {
+            let events = link.client.poll_events();
+            match events.as_slice() {
+                [
+                    MoqClientEngineEvent::SetupCompleted { .. },
+                    MoqClientEngineEvent::ProtocolError(cause),
+                ] => MoqClientError::Proto(cause.clone()),
+                [
+                    MoqClientEngineEvent::SetupCompleted { .. },
+                    MoqClientEngineEvent::PublishFailed(cause),
+                ] => MoqClientError::PublishFailed(cause.clone()),
+                _ => panic!("expected one terminal request failure for {kind}"),
+            }
+        };
+        match &error {
+            MoqClientError::PublishFailed(PublishFailure::Request(first)) => {
+                assert!(!link.client.can_accept_push_frame());
+                assert!(matches!(
+                    link.client.push_frame(link.now, &config),
+                    Err(MoqClientError::PublishFailed(PublishFailure::Request(again)))
+                        if Arc::ptr_eq(first, &again)
+                ));
+            }
+            MoqClientError::Proto(cause) => {
+                assert!(matches!(cause.as_ref(), MoqProtoError::EncodeRequest(_)));
+                link.client.drive(link.now);
+                assert!(link.client.poll_events().is_empty());
+            }
+            _ => panic!("wrong error class for {kind}"),
+        }
+        assert!(
+            matches!(find_source::<MoqFormatError>(&error),
+                Some(MoqFormatError::MessageTooLarge(bytes)) if *bytes > usize::from(u16::MAX)
+            ),
+            "{kind} lost its original encoding failure"
+        );
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "moq.message_too_large");
+        assert_eq!(report.frames()[0].operation(), "moq.encode_request");
+        assert!(report.to_string().contains(&format!("method={kind}")));
+        assert!(!format!("{error:?} {error} {report}").contains("PRIVATE_CREDENTIAL"));
+        assert_eq!(link.client.driver.moqt().unwrap().requests_tx(), 0);
+        assert!(link.peer.streams().accept(quinn_proto::Dir::Bi).is_none());
+        assert!(!link.client.is_push_drain_complete());
+        assert!(!link.client.can_accept_clean_upstream_eof());
+    }
+}
+
 async fn publisher_and_server<T: WireTap>(
     publish_mode: MoqPublishMode,
     keep_alive: Option<Duration>,

@@ -105,7 +105,11 @@ pub enum MoqtTransportAction {
         code: StreamResetErrorCode,
     },
     /// Send an unreliable MOQT datagram.
-    SendDatagram { bytes: Bytes },
+    SendDatagram {
+        track_alias: TrackAlias,
+        location: Location,
+        bytes: Bytes,
+    },
     /// Terminate the entire MOQT session with a normative [`SessionErrorCode`].
     CloseSession {
         code: SessionErrorCode,

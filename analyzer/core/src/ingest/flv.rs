@@ -394,7 +394,8 @@ fn process_decoded_flv_tag(
 
     match &tag.body_with_filter.body {
         FLVTagBody::Video { header, body } => {
-            let (codec, frame_kind, cts_ms, is_seq_hdr, summary) = classify_video_header(header);
+            let (codec, frame_kind, cts_ms, is_seq_hdr, mut summary) =
+                classify_video_header(header);
             let track_id = ensure_track(
                 &mut draft.tracks,
                 video_track_idx,
@@ -420,7 +421,8 @@ fn process_decoded_flv_tag(
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
 
-            if !body.is_empty()
+            // An empty sequence header still needs its codec's configuration record.
+            if (is_seq_hdr || !body.is_empty())
                 && frame_kind != FrameKind::Signaling
                 && !tag.tag_header.filter_enabled
             {
@@ -516,6 +518,9 @@ fn process_decoded_flv_tag(
                             }
                         }
                         _ => {}
+                    }
+                    if body.is_empty() && frame_corrupted {
+                        summary.push_str(" (missing decoder configuration)");
                     }
                 } else if let Some(width) = config.nalu_length_size(&codec) {
                     split_length_prefixed_sub_units(
@@ -886,12 +891,20 @@ pub(crate) fn classify_video_header(
                 other => CodecKind::Unknown(format!("{other:?}")),
             };
             let cts_ms = i64::from(leg.composition_time.unwrap_or(0));
+            // Legacy AVC seek commands can carry a zero packet type too.
+            if let Some(command) = leg.video_command {
+                return (
+                    codec,
+                    FrameKind::Signaling,
+                    cts_ms,
+                    false,
+                    format!("Video Command {command:?}"),
+                );
+            }
             let is_seq_hdr = matches!(leg.avc_packet_type, Some(AVCPacketType::SequenceHeader));
             let kind = if is_seq_hdr {
                 FrameKind::Config
-            } else if leg.frame_type == FrameTypeFLV::CommandFrame
-                || matches!(leg.avc_packet_type, Some(AVCPacketType::EndOfSequence))
-            {
+            } else if matches!(leg.avc_packet_type, Some(AVCPacketType::EndOfSequence)) {
                 FrameKind::Signaling
             } else if leg.frame_type == FrameTypeFLV::KeyFrame {
                 FrameKind::VideoKey

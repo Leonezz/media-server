@@ -68,6 +68,73 @@ fn malformed_bounded_payloads_keep_stream_and_field_context() {
 }
 
 #[test]
+fn truncated_parameter_values_keep_wire_cause_and_session_code() {
+    use wire_codec::{WireCodecError, WireInspect};
+    use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
+
+    use crate::transport::error_codes::SessionErrorCode;
+
+    // Complete REQUEST_UPDATE frames, with a short value, varint or length inside the block.
+    for (raw, key, offset, needed, remaining) in [
+        (&[2, 0, 5, 0, 1, 1, 3, b'a'][..], 1, 3, 3, 1),
+        (&[2, 0, 4, 0, 1, 2, 0x40], 2, 2, 2, 1),
+        (&[2, 0, 6, 0, 2, 2, 7, 1, 0x40], 3, 4, 2, 1),
+        (b"\x02\0\x0b\0\x01\x01\x08PRIVATE", 1, 3, 8, 7),
+    ] {
+        let inspected = RequestStreamMessage::inspect_slice(raw);
+        assert!(
+            inspected
+                .tree
+                .find_by_path("message_payload.parameters")
+                .is_some()
+        );
+        for err in [
+            RequestStreamMessage::decode_exact(raw).unwrap_err(),
+            inspected.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(err, MoqFormatError::TruncatedKeyValue { .. }));
+            assert_eq!(
+                err.session_error_code(),
+                SessionErrorCode::KeyValueFormattingError
+            );
+            let source = find_source::<WireCodecError>(&err).expect("parameter wire cause");
+            assert!(matches!(source, WireCodecError::UnexpectedEof {
+                needed: n, remaining: r, unit: "bytes", ..
+            } if (*n, *r) == (needed, remaining)));
+            let reason = err.diagnostic().unwrap();
+            assert_eq!(reason.origin(), source.diagnostic().unwrap().origin());
+            let report = DiagnosticReport::capture(&err).with_fallback(reason);
+            assert_eq!(report.code(), "wire.unexpected_eof");
+            assert!(!report.truncated());
+            let text = report.to_string();
+            assert!(text.contains(&format!("needed={needed} remaining={remaining} unit=bytes")));
+            assert!(text.contains("field=message_parameters"));
+            assert!(text.contains(&format!("key={key}")));
+            assert!(text.contains(&format!("block_offset={offset}")));
+            assert!(!format!("{text} {err} {err:?}").contains("PRIVATE"));
+        }
+    }
+}
+
+#[test]
+fn truncated_setup_value_counts_from_the_first_delta_key() {
+    let raw = [0x6f, 0, 0, 2, 2, 0x40];
+    assert!(matches!(
+        ControlStreamMessage::decode_exact(&raw[..]),
+        Err(MoqFormatError::TruncatedKeyValue {
+            field: "setup.options",
+            key: 2,
+            block_offset: 1,
+            source: wire_codec::WireCodecError::UnexpectedEof {
+                needed: 2,
+                remaining: 1,
+                ..
+            },
+        })
+    ));
+}
+
+#[test]
 fn joining_fetch_and_publish_responses_keep_wire_types_and_request_ids() {
     let request_id = RequestId(80);
     let joining_request_id = RequestId(13);

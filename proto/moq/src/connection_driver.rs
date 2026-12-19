@@ -4,21 +4,21 @@ use std::{
 };
 
 use moq_formats::{
-    primitives::MoqtVersion,
+    primitives::{Location, MoqtVersion, TrackAlias},
     transport::{
         error_codes::{SessionErrorCode, StreamResetErrorCode},
         params::AuthToken,
     },
 };
 use quinn_proto::{
-    Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError, StreamEvent,
-    StreamId, Transmit, VarInt, WriteError,
+    Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError,
+    SendDatagramError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
 };
 use tokio_util::bytes::{Bytes, BytesMut};
 use utils::net::BrowserOrigins;
-use yams_diagnostics::Reason;
+use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame};
 
-use crate::errors::MoqProtoError;
+use crate::errors::{MoqProtoError, MoqProtoResult};
 
 mod subgroups;
 use subgroups::SubgroupWrites;
@@ -162,7 +162,7 @@ impl ConnectionClose {
 
 #[derive(Debug, Default)]
 pub struct DriverPoll {
-    /// The first local framing failure is transferred once, alongside its close.
+    /// The first local protocol or transport failure is transferred once, alongside its close.
     pub failure: Option<MoqProtoError>,
     pub endpoint_events: Vec<EndpointEvent>,
     pub moqt_events: Vec<MoqtSessionEvent>,
@@ -960,11 +960,25 @@ impl QuicMoqConnectionDriver {
                             moqt.notify_inbound_stopped(stream_id);
                         }
                     }
-                    MoqtTransportAction::SendDatagram { bytes } => {
-                        if let Some(ul) = &self.underlay
-                            && let Ok(framed) = ul.wrap_outgoing_datagram(bytes)
+                    MoqtTransportAction::SendDatagram {
+                        track_alias,
+                        location,
+                        bytes,
+                    } => {
+                        // A terminal read may have queued a close behind this object.
+                        if self.close_reason.is_some()
+                            || self.moqt.as_ref().is_some_and(MoqtSessionEngine::is_closed)
                         {
-                            let _ = self.conn.datagrams().send(framed, true);
+                            continue;
+                        }
+                        if let Err(error) = self.send_datagram(track_alias, location, bytes) {
+                            self.failure = Some(error);
+                            self.close(
+                                now,
+                                SessionErrorCode::InternalError.to_code(),
+                                "MoQ datagram send failed",
+                            );
+                            return;
                         }
                     }
                     MoqtTransportAction::CloseSession { code, reason } => {
@@ -987,6 +1001,57 @@ impl QuicMoqConnectionDriver {
                 break;
             }
         }
+    }
+
+    fn send_datagram(
+        &mut self,
+        alias: TrackAlias,
+        location: Location,
+        bytes: Bytes,
+    ) -> MoqProtoResult<()> {
+        let underlay = self.underlay.as_ref();
+        let context = |operation, bytes: usize| {
+            frame!(
+                operation,
+                underlay = underlay.map_or("none", |ul| ul.kind().as_str()),
+                alias = alias.0,
+                group_id = location.group.0,
+                object_id = location.object.0,
+                bytes,
+            )
+        };
+        let encoded_len = bytes.len();
+        let framed = underlay
+            .ok_or(MoqProtoError::Protocol(
+                "datagram before MoQ transport setup",
+            ))
+            .and_then(|ul| {
+                ul.wrap_outgoing_datagram(bytes)
+                    .map_err(MoqProtoError::Format)
+            })
+            .ctx(MoqProtoError::WrapDatagram, |error| {
+                context("moq.wrap_datagram", encoded_len).with_reason(error.diagnostic())
+            })?;
+
+        // Keep the live queue's eviction policy. A local rejection means this
+        // object never entered QUIC and cannot count towards a successful drain.
+        let framed_len = framed.len();
+        let mut datagrams = self.conn.datagrams();
+        datagrams
+            .send(framed, true)
+            .ctx(MoqProtoError::SendDatagram, |error| {
+                let code = match error {
+                    SendDatagramError::TooLarge => "quic.datagram_too_large",
+                    SendDatagramError::Disabled => "quic.datagrams_disabled",
+                    SendDatagramError::UnsupportedByPeer => "quic.datagrams_unsupported",
+                    SendDatagramError::Blocked(_) => "quic.datagram_blocked",
+                };
+                let mut reason = Reason::new(code);
+                if let Some(limit) = datagrams.max_size() {
+                    reason = reason.field("max_bytes", limit);
+                }
+                context("moq.send_datagram", framed_len).with_reason(reason)
+            })
     }
 
     fn within_send_budget(&self) -> bool {
@@ -1171,6 +1236,57 @@ impl QuicMoqConnectionDriver {
 mod read_tests {
     use super::*;
     use quinn_proto::Side;
+
+    #[test]
+    fn datagram_before_webtransport_connect_keeps_the_framing_cause() {
+        use moq_formats::{errors::MoqFormatError, primitives::ALPN_H3};
+        use quinn_proto::{Endpoint, EndpointConfig};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        use crate::tls::{MoqCertVerification, build_quic_client_config};
+
+        let now = Instant::now();
+        let config = build_quic_client_config(
+            &[ALPN_H3.to_vec()],
+            MoqCertVerification::RootStore(rustls::RootCertStore::empty().into()),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let mut endpoint = Endpoint::new(EndpointConfig::default().into(), None, true, None);
+        let (_, conn) = endpoint
+            .connect(now, config, "127.0.0.1:443".parse().unwrap(), "localhost")
+            .unwrap();
+        let mut driver = QuicMoqConnectionDriver::new_client(
+            now,
+            conn,
+            "localhost",
+            "/moq",
+            None,
+            false,
+            Default::default(),
+        );
+        driver.underlay = Some(
+            UnderlayFramingEngine::new_client_from_alpn(ALPN_H3, "localhost", "/moq").unwrap(),
+        );
+        let error = driver
+            .send_datagram(
+                TrackAlias(7),
+                Location::ZERO,
+                Bytes::from_static(b"PRIVATE"),
+            )
+            .unwrap_err();
+        assert!(matches!(error, MoqProtoError::WrapDatagram(_)));
+        assert!(matches!(
+            find_source::<MoqFormatError>(&error),
+            Some(MoqFormatError::WebTransportFraming(_))
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "moq.webtransport");
+        assert_eq!(report.frames()[0].operation(), "moq.wrap_datagram");
+        assert!(report.to_string().contains("underlay=webtransport alias=7"));
+        assert!(!report.to_string().contains("PRIVATE"));
+    }
 
     #[test]
     fn clean_subscription_eof_requires_both_the_exact_reason_and_success_code() {

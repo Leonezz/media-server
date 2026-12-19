@@ -14,6 +14,7 @@ use moq_formats::{
         data_streams::ObjectStatus, kvp::RawParamValue, messages::FetchMode, params::GroupOrder,
     },
 };
+use moq_proto::errors::{MoqProtoError, MoqProtoResult};
 use tokio_util::bytes::Bytes;
 use yams_diagnostics::{ResultExt, frame};
 
@@ -103,7 +104,7 @@ impl Fetches {
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn start_fetch(&mut self, now: Instant) -> Result<(), &'static str> {
+    pub(super) fn start_fetch(&mut self, now: Instant) -> MoqProtoResult<()> {
         let MoqSessionMode::PullFetch {
             track_name,
             start,
@@ -137,19 +138,21 @@ impl<T: WireTap> MoqClientEngine<T> {
         mode: FetchMode,
         order: GroupOrder,
         needs_catalog: bool,
-    ) -> Result<RequestId, &'static str> {
+    ) -> MoqProtoResult<RequestId> {
         if self.fetches.requests.len() >= super::MAX_PENDING_FETCHES {
-            return Err("too many outstanding FETCH requests");
+            return Err(MoqProtoError::Protocol(
+                "too many outstanding FETCH requests",
+            ));
         }
         let response_by = now
             .checked_add(self.fetches.response_timeout)
-            .ok_or("FETCH response timeout overflow")?;
+            .ok_or(MoqProtoError::Protocol("FETCH response timeout overflow"))?;
         let params = self.auth_params();
         let id = self
             .driver
             .moqt_mut()
-            .and_then(|moqt| moqt.send_fetch(mode, SubscriberPriority(128), order, params))
-            .ok_or("FETCH request credit unavailable")?;
+            .ok_or(MoqProtoError::Protocol("MOQT session unavailable"))?
+            .send_fetch(mode, SubscriberPriority(128), order, params)?;
         self.fetches.requests.insert(
             id,
             FetchRequest {
@@ -189,8 +192,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                 self.drive(now);
                 Some(id)
             }
-            Err(reason) => {
-                self.fail_protocol(reason);
+            Err(error) => {
+                self.fail_protocol_error(error);
                 None
             }
         }

@@ -17,12 +17,28 @@ use moq_formats::{
     },
 };
 use wire_codec::WireEncode;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{
     INITIAL_MAX_PEER_REQUEST_ID, MoqtControlTrace, MoqtSessionEngine, MoqtSessionEvent,
     MoqtTransportAction, decode_request_messages, request_msg_kind,
 };
-use crate::underlay_engine::MoqEndpointRole;
+use crate::{
+    errors::{MoqProtoError, MoqProtoResult},
+    underlay_engine::MoqEndpointRole,
+};
+
+fn encode_request(msg: &RequestStreamMessage) -> MoqProtoResult<Bytes> {
+    msg.encode_to_bytes()
+        .ctx(MoqProtoError::EncodeRequest, |error| {
+            frame!(
+                "moq.encode_request",
+                method = request_msg_kind(msg),
+                request_id = msg.request_id().0
+            )
+            .with_reason(error.diagnostic())
+        })
+}
 
 /// The request ID is available immediately. QUIC assigns a stream only when
 /// credit is available, so a pending open must itself be cancellable.
@@ -82,8 +98,10 @@ impl LocalRequests {
         }
     }
 
-    fn next_id(&self) -> Option<RequestId> {
-        (self.next < self.limit).then_some(self.next)
+    fn next_id(&self) -> MoqProtoResult<RequestId> {
+        (self.next < self.limit)
+            .then_some(self.next)
+            .ok_or(MoqProtoError::RequestUnavailable)
     }
 
     fn subscription(&self, id: RequestId) -> Option<&FullTrackName> {
@@ -129,14 +147,14 @@ impl LocalRequests {
 }
 
 impl MoqtSessionEngine {
-    fn queue_local_bi_request(&mut self, msg: RequestStreamMessage) -> Option<RequestId> {
+    fn queue_local_bi_request(&mut self, msg: RequestStreamMessage) -> MoqProtoResult<RequestId> {
         if self.closed {
-            return None;
+            return Err(MoqProtoError::Protocol("MOQT session closed"));
         }
         // Commit the ID, request state and trace only after successful encoding.
-        let initial_bytes = msg.encode_to_bytes().ok()?;
+        let initial_bytes = encode_request(&msg)?;
         let id = msg.request_id();
-        let next = id.next_id()?;
+        let next = id.next_id().ok_or(MoqProtoError::RequestUnavailable)?;
         let trace = self
             .record_wire_traces
             .then(|| (request_msg_kind(&msg), initial_bytes.clone()));
@@ -162,7 +180,7 @@ impl MoqtSessionEngine {
                 self.inbound_fetches.insert(id, track);
                 RequestState::Fetching
             }
-            _ => return None,
+            _ => return Err(MoqProtoError::Protocol("invalid local request type")),
         };
         self.local.by_id.insert(
             id,
@@ -180,7 +198,7 @@ impl MoqtSessionEngine {
                 request_id: id,
                 initial_bytes,
             });
-        Some(id)
+        Ok(id)
     }
 
     /// Used by the driver to discard cancelled opens before consuming QUIC credit.
@@ -237,7 +255,7 @@ impl MoqtSessionEngine {
         group_order: GroupOrder,
         filter: SubscriptionFilter,
         mut extra_params: Vec<MessageParameter>,
-    ) -> Option<RequestId> {
+    ) -> MoqProtoResult<RequestId> {
         let req_id = self.local.next_id()?;
 
         let mut parameters = Vec::with_capacity(3 + extra_params.len());
@@ -261,7 +279,7 @@ impl MoqtSessionEngine {
         &mut self,
         track: FullTrackName,
         priority: SubscriberPriority,
-    ) -> Option<RequestId> {
+    ) -> MoqProtoResult<RequestId> {
         self.send_subscribe(
             track,
             priority,
@@ -276,24 +294,22 @@ impl MoqtSessionEngine {
         &mut self,
         request_id: RequestId,
         parameters: Vec<MessageParameter>,
-    ) -> bool {
+    ) -> MoqProtoResult<bool> {
         let Some(stream_id) = self.local.stream(request_id) else {
-            return false;
+            return Ok(false);
         };
         let msg = RequestStreamMessage::RequestUpdate(RequestUpdateMessage {
             request_id,
             parameters,
         });
-        let Ok(bytes) = msg.encode_to_bytes() else {
-            return false;
-        };
+        let bytes = encode_request(&msg)?;
         self.record_tx_trace(stream_id, "REQUEST_UPDATE", &bytes);
         self.pending_actions.push(MoqtTransportAction::WriteStream {
             stream_id,
             bytes,
             fin: false,
         });
-        true
+        Ok(true)
     }
 
     /// Initiate a `FETCH` request (`Standalone`, `RelativeJoining`, or `AbsoluteJoining`).
@@ -303,7 +319,7 @@ impl MoqtSessionEngine {
         priority: SubscriberPriority,
         group_order: GroupOrder,
         parameters: Vec<MessageParameter>,
-    ) -> Option<RequestId> {
+    ) -> MoqProtoResult<RequestId> {
         let req_id = self.local.next_id()?;
         let req = RequestStreamMessage::Fetch(FetchRequest {
             request_id: req_id,
@@ -320,7 +336,7 @@ impl MoqtSessionEngine {
         &mut self,
         namespace: TrackNamespace,
         parameters: Vec<MessageParameter>,
-    ) -> Option<RequestId> {
+    ) -> MoqProtoResult<RequestId> {
         let req_id = self.local.next_id()?;
         let req = RequestStreamMessage::PublishNamespace(PublishNamespaceRequest {
             request_id: req_id,
@@ -339,7 +355,7 @@ impl MoqtSessionEngine {
         largest_location: Option<Location>,
         forward: bool,
         parameters: Vec<MessageParameter>,
-    ) -> Option<RequestId> {
+    ) -> MoqProtoResult<RequestId> {
         let req_id = self.local.next_id()?;
         let req = RequestStreamMessage::Publish(PublishRequest {
             request_id: req_id,

@@ -158,12 +158,17 @@ impl RtcpTwccPacket {
         let packet_status_count = reader.read_u16_be()? as usize;
         let reference_time = reader.read_i24_be()?;
         let feedback_packet_count = reader.read_u8()?;
+        let truncated = |field, remaining, source| RtpError::TruncatedTwcc {
+            field,
+            fci_offset: fci_bytes.len() - remaining,
+            source,
+        };
 
         let mut symbols = Vec::with_capacity(packet_status_count);
         while symbols.len() < packet_status_count {
-            let chunk = reader.read_u16_be().map_err(|_| {
-                RtpError::InvalidRtcpFeedback("truncated twcc packet status chunk".into())
-            })?;
+            let chunk = reader
+                .read_u16_be()
+                .map_err(|e| truncated("twcc.status_chunk", reader.remaining(), e))?;
             let remaining = packet_status_count - symbols.len();
             if (chunk & 0x8000) == 0 {
                 // Run Length Chunk
@@ -193,15 +198,15 @@ impl RtcpTwccPacket {
             match sym {
                 0 => statuses.push(TwccPacketStatus::NotReceived),
                 1 => {
-                    let d = reader.read_u8().map_err(|_| {
-                        RtpError::InvalidRtcpFeedback("truncated twcc small delta".into())
-                    })?;
+                    let d = reader
+                        .read_u8()
+                        .map_err(|e| truncated("twcc.small_delta", reader.remaining(), e))?;
                     statuses.push(TwccPacketStatus::ReceivedSmallDelta(d));
                 }
                 2 => {
-                    let d = reader.read_i16_be().map_err(|_| {
-                        RtpError::InvalidRtcpFeedback("truncated twcc large delta".into())
-                    })?;
+                    let d = reader
+                        .read_i16_be()
+                        .map_err(|e| truncated("twcc.large_delta", reader.remaining(), e))?;
                     statuses.push(TwccPacketStatus::ReceivedLargeOrNegativeDelta(d));
                 }
                 other => {

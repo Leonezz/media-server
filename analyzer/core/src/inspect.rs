@@ -253,16 +253,17 @@ fn inspect_flv_tag_tree(
         Ok(tag) => tag,
         Err(err) => return (slice.clone(), tree, Some(err.to_string())),
     };
-    let payload = match &tag.body_with_filter.body {
-        FLVTagBody::Video { body, .. } | FLVTagBody::Audio { body, .. }
-            if !tag.tag_header.filter_enabled && !body.is_empty() =>
-        {
-            body
+    // Empty Bytes need not retain a pointer into the input. Video payloads
+    // occupy the remainder of the tag, even after optional ModEx headers.
+    let range = match &tag.body_with_filter.body {
+        _ if tag.tag_header.filter_enabled => None,
+        FLVTagBody::Video { body, .. } if body.is_empty() => Some(slice.len()..slice.len()),
+        FLVTagBody::Video { body, .. } | FLVTagBody::Audio { body, .. } if !body.is_empty() => {
+            wire_codec::subslice_byte_range(slice, body)
         }
-        _ => return (slice.clone(), tree, None),
+        _ => None,
     };
-    // Match the exact recorded slice, including optional ModEx header bytes.
-    let Some(range) = wire_codec::subslice_byte_range(slice, payload) else {
+    let Some(range) = range else {
         return (slice.clone(), tree, None);
     };
     let Some(node) = tree
@@ -316,7 +317,7 @@ fn inspect_flv_payload(
     Some(match body {
         FLVTagBody::Video { header, body } => {
             let (codec, kind, _, sequence, _) = classify_video_header(&header);
-            if kind == FrameKind::Signaling {
+            if kind == FrameKind::Signaling || (!sequence && body.is_empty()) {
                 return None;
             }
             if !sequence {

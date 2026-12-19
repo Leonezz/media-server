@@ -15,7 +15,7 @@ use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
 use stream_center::events::Publication;
 use tokio_util::bytes::Bytes;
-use yams_diagnostics::{FailureCount, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use crate::obs::MoqTrackSnapshot;
 
@@ -36,6 +36,7 @@ pub(super) struct Ingest {
     pub(super) publication: Publication,
     depackager: MoqIngestEngine,
     subscribed_track_names: HashSet<String>,
+    failed_subscriptions: FailureCount,
     track_stats: HashMap<String, IngestTrackStats>,
 }
 
@@ -47,6 +48,7 @@ impl Ingest {
             publication,
             depackager: MoqIngestEngine::new(),
             subscribed_track_names: HashSet::new(),
+            failed_subscriptions: FailureCount::default(),
             track_stats: HashMap::new(),
         }
     }
@@ -71,15 +73,30 @@ impl Ingest {
         name: String,
         priority: SubscriberPriority,
     ) {
-        if !self.subscribed_track_names.contains(&name)
-            && moqt
-                .send_server_subscribe(
-                    FullTrackName::new(self.namespace.clone(), name.clone()),
-                    priority,
-                )
-                .is_some()
-        {
-            self.subscribed_track_names.insert(name);
+        if self.subscribed_track_names.contains(&name) {
+            return;
+        }
+        match moqt.send_server_subscribe(
+            FullTrackName::new(self.namespace.clone(), name.clone()),
+            priority,
+        ) {
+            Ok(_) => {
+                self.subscribed_track_names.insert(name);
+            }
+            Err(error) => {
+                if let Some(count) = self.failed_subscriptions.record() {
+                    log_failure!(
+                        WARN,
+                        "moq.ingest.subscribe",
+                        &error,
+                        error.diagnostic_or("moq.subscribe"),
+                        "MoQ upstream subscription could not be queued",
+                        publication_id = tracing::field::display(self.publication.id()),
+                        catalog = name == FullTrackName::CATALOG_TRACK_NAME,
+                        failures = count
+                    );
+                }
+            }
         }
     }
 

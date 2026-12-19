@@ -70,6 +70,86 @@ fn open(client: &mut MoqtSessionEngine, server: &mut MoqtSessionEngine, id: Requ
 }
 
 #[test]
+fn failed_request_encoding_preserves_credit_state_and_the_active_stream() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let (mut client, mut server) = pair();
+    let id = client.local.next;
+    client.local.limit = id.next_id().unwrap();
+    let oversized = || {
+        vec![MessageParameter::AuthorizationToken(AuthToken::UseValue {
+            token_type: 0,
+            token_value: Bytes::from("PRIVATE_CREDENTIAL".repeat(4096)),
+        })]
+    };
+    let error = client
+        .send_fetch(
+            FetchMode::Standalone {
+                track: track(),
+                start: Location::ZERO,
+                end: Location::ZERO,
+            },
+            Default::default(),
+            GroupOrder::Ascending,
+            oversized(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, MoqProtoError::EncodeRequest(_)));
+    assert!(matches!(
+        find_source::<MoqFormatError>(&error),
+        Some(MoqFormatError::MessageTooLarge(_))
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "moq.message_too_large");
+    assert_eq!(report.frames()[0].operation(), "moq.encode_request");
+    assert!(
+        report.frames()[0]
+            .location()
+            .file()
+            .ends_with("local_requests.rs")
+    );
+    assert!(report.to_string().contains("request_id=0"));
+    assert!(!format!("{error:?} {error} {report}").contains("PRIVATE_CREDENTIAL"));
+    assert_eq!(client.local.next, id);
+    assert_eq!(client.requests_tx(), 0);
+    assert!(!client.awaiting_request_stream(id));
+    assert!(!client.has_unsettled_pull_streams());
+    assert!(client.poll().actions.is_empty());
+    assert!(client.drain_wire_traces().is_empty());
+
+    assert_eq!(
+        client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap(),
+        id
+    );
+    open(&mut client, &mut server, id);
+    client.drain_wire_traces();
+    let error = client.send_request_update(id, oversized()).unwrap_err();
+    assert!(matches!(
+        find_source::<MoqFormatError>(&error),
+        Some(MoqFormatError::MessageTooLarge(_))
+    ));
+    assert!(
+        DiagnosticReport::capture(&error)
+            .to_string()
+            .contains("method=REQUEST_UPDATE")
+    );
+    assert!(client.poll().actions.is_empty());
+    assert!(client.drain_wire_traces().is_empty());
+    assert!(
+        client
+            .send_request_update(id, vec![MessageParameter::NewGroupRequest(1)])
+            .unwrap()
+    );
+    assert!(matches!(
+        client.send_publish_namespace(track().namespace, oversized()),
+        Err(MoqProtoError::RequestUnavailable)
+    ));
+    assert_eq!(client.requests_tx(), 1);
+}
+
+#[test]
 fn peer_fin_before_poll_suppresses_requests_and_late_publish_side_effects() {
     let (mut client, mut server) = pair();
     let mut cancel = |client: &mut MoqtSessionEngine, id| {
@@ -197,7 +277,7 @@ fn rejected_request_cannot_be_updated_or_revived_by_a_late_fin() {
         assert!(
             matches!(poll.events.as_slice(), [MoqtSessionEvent::RequestRejected{request_id, ..}] if *request_id == id)
         );
-        assert!(!client.send_request_update(id, vec![]));
+        assert!(!client.send_request_update(id, vec![]).unwrap());
         if split_fin {
             client.handle_bi_stream_data(sid, &[], true);
         }
@@ -224,7 +304,11 @@ fn accepted_subscription_supports_updates_until_fin() {
         client.poll().events.as_slice(),
         [MoqtSessionEvent::ServerSubscribeAccepted { .. }]
     ));
-    assert!(client.send_request_update(id, vec![MessageParameter::NewGroupRequest(1)]));
+    assert!(
+        client
+            .send_request_update(id, vec![MessageParameter::NewGroupRequest(1)])
+            .unwrap()
+    );
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = client.poll().actions.pop().unwrap()
     else {
         panic!("missing update")
@@ -234,7 +318,7 @@ fn accepted_subscription_supports_updates_until_fin() {
         matches!(server.poll().events.as_slice(), [MoqtSessionEvent::SubscriberRequestedNewGroup{request_id}] if *request_id == id)
     );
     client.handle_bi_stream_data(sid, &[], true);
-    assert!(!client.send_request_update(id, vec![]));
+    assert!(!client.send_request_update(id, vec![]).unwrap());
 }
 
 #[test]
@@ -258,7 +342,7 @@ fn cancel_before_stream_credit_drops_pending_opens_and_traces() {
     let _queued_by_driver = client.poll();
     client.cancel_request(id);
     client.register_opened_bi_stream(id, StreamId::new(Side::Client, Dir::Bi, 1));
-    assert!(!client.send_request_update(id, vec![]));
+    assert!(!client.send_request_update(id, vec![]).unwrap());
     assert!(client.drain_wire_traces().is_empty());
 }
 
@@ -298,7 +382,7 @@ fn fetch_data_and_request_fin_can_arrive_in_either_order() {
                     assert!(
                         matches!(client.poll().events.as_slice(), [MoqtSessionEvent::FetchAccepted { request_id, .. }] if *request_id == id)
                     );
-                    assert!(!client.send_request_update(id, vec![]));
+                    assert!(!client.send_request_update(id, vec![]).unwrap());
                 }
                 MoqtTransportAction::OpenUniDataStream {
                     initial_bytes, fin, ..
@@ -354,7 +438,7 @@ fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
     let late = client.poll();
     assert!(late.actions.is_empty() && late.events.is_empty());
     assert!(!client.egress_track_aliases.contains_key(&track()));
-    assert!(!client.send_request_update(id, vec![]));
+    assert!(!client.send_request_update(id, vec![]).unwrap());
 }
 
 #[test]
