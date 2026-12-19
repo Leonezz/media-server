@@ -49,23 +49,22 @@ impl Protocol {
     }
 
     pub(super) fn on_status(self, status: StatusCode, dash: Option<(&'static str, &'static str)>) {
-        if self == Self::Dash {
-            let (asset, stage) = dash.unwrap_or(("other", "pre_bind"));
-            observability::counter!(
-                "yams.dash.requests_total",
-                "asset" => asset,
-                "stage" => stage,
-                "status" => status.as_str().to_owned(),
-            )
-            .increment(1);
-            return;
-        }
         let name = match self {
             Self::Flv => "yams.httpflv.requests_total",
             Self::Fmp4 => "yams.httpfmp4.requests_total",
             Self::Hls => "yams.hls.requests_total",
             Self::CmafIngest => "yams.cmaf_ingest.requests_total",
-            Self::Dash => unreachable!(),
+            Self::Dash => {
+                let (asset, stage) = dash.unwrap_or(("other", "pre_bind"));
+                observability::counter!(
+                    "yams.dash.requests_total",
+                    "asset" => asset,
+                    "stage" => stage,
+                    "status" => status.as_str().to_owned(),
+                )
+                .increment(1);
+                return;
+            }
         };
         observability::counter!(name, "status" => status.as_str().to_owned()).increment(1);
     }

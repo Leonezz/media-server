@@ -59,6 +59,10 @@ impl CmafPackagerHandle {
                     return Err(CmafPackagerError::Forbidden);
                 }
                 if let Some(bytes) = win.get_segment_bytes(msn) {
+                    drop(win);
+                    if waited_rollover {
+                        self.touch();
+                    }
                     return Ok(DashSegmentStream::Complete(bytes));
                 }
                 let c = win.cursor;

@@ -1464,13 +1464,17 @@ async fn dash_segment_wait_handles_eos_timeout_and_refreshes_deadline_on_rollove
         packager.shutdown_and_wait().await;
         center_task.abort();
     }
+}
 
-    // 3. Sealing `seg_0` refreshes the CTE chunk deadline for `seg_1`.
+#[tokio::test(start_paused = true)]
+async fn dash_rollover_refreshes_cte_deadline_and_idle_closed_handle_returns_not_found() {
+    // Part A: Sealing `seg_0` refreshes the CTE chunk deadline for `seg_1`.
     {
         let (handle, center_task) = spawn_center();
         let packager = CmafPackagerManager::new(
             CmafPackagerConfig::builder()
-                .block_timeout(Duration::from_millis(350))
+                .idle_timeout(Duration::from_secs(30))
+                .block_timeout(Duration::from_secs(2))
                 .segmenter(CmafSegmenterConfig {
                     min_segment_duration_ns: 300_000_000,
                     target_segment_duration_ns: 1_000_000_000,
@@ -1505,6 +1509,7 @@ async fn dash_segment_wait_handles_eos_timeout_and_refreshes_deadline_on_rollove
             ))
             .await
             .unwrap();
+        assert_eq!(mpd_resp.status(), StatusCode::OK);
         let mpd_xml = String::from_utf8(
             to_bytes(mpd_resp.into_body(), 64 * 1024)
                 .await
@@ -1544,13 +1549,30 @@ async fn dash_segment_wait_handles_eos_timeout_and_refreshes_deadline_on_rollove
                 to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()
             }
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
         assert!(!seg1_wait.is_finished());
 
         // Seal seg_0 (`current_msn` -> 1) without emitting seg_1 part 0 yet.
         push_vp8_aac_pair(&mut pub_handle, 500_000_000, true).await;
-        // Total elapsed (400ms) now exceeds block_timeout (350ms), but time since rollover is ~200ms.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // Total virtual elapsed (3.04s) now exceeds block_timeout (2s), while time since rollover is 1.5s.
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
         push_vp8_aac_pair(&mut pub_handle, 700_000_000, false).await;
         push_vp8_aac_pair(&mut pub_handle, 1_100_000_000, true).await;
         push_vp8_aac_pair(&mut pub_handle, 1_300_000_000, false).await;
@@ -1565,6 +1587,114 @@ async fn dash_segment_wait_handles_eos_timeout_and_refreshes_deadline_on_rollove
         demux.push_bytes(&seg1_bytes, &mut frames).unwrap();
         demux.finish_eof().unwrap();
         assert!(frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
+        assert!(frames.iter().any(|f| matches!(f, MediaFrame::Audio { .. })));
+
+        pub_handle.close().await.unwrap();
+        packager.shutdown_and_wait().await;
+        center_task.abort();
+    }
+
+    // Part B: Genuine `!ended && closed` handle (closed via idle_timeout while publisher is live).
+    {
+        let (handle, center_task) = spawn_center();
+        let packager = CmafPackagerManager::new(
+            CmafPackagerConfig::builder()
+                .idle_timeout(Duration::from_secs(3))
+                .block_timeout(Duration::from_secs(2))
+                .segmenter(CmafSegmenterConfig {
+                    min_segment_duration_ns: 300_000_000,
+                    target_segment_duration_ns: 1_000_000_000,
+                    part_target_duration_ns: 150_000_000,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap(),
+        );
+        let app = cmaf_router(
+            &handle,
+            packager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+        );
+        let sid = StreamIdentifier::new("live".into(), "dash_idle_closed".into()).unwrap();
+        let mut pub_handle = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+            .await
+            .unwrap();
+        pub_handle.ignore_control();
+        publish_vp8_aac_configs(&mut pub_handle).await;
+        push_vp8_aac_pair(&mut pub_handle, 0, true).await;
+        push_vp8_aac_pair(&mut pub_handle, 200_000_000, false).await;
+
+        let mpd_resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/dash_idle_closed/manifest.mpd",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(mpd_resp.status(), StatusCode::OK);
+        let mpd_xml = String::from_utf8(
+            to_bytes(mpd_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
+        let base_url = mpd.periods[0].adaptation_sets[0].representations[0]
+            .base_url
+            .clone()
+            .unwrap();
+        let id = base_url.trim_end_matches('/').rsplit('/').next().unwrap();
+        let auth_req = authorize(
+            &AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::Dash,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
+            PlayIntent {
+                stream: sid,
+                options: PlaybackOptions::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        let idle_handle = packager.get_by_instance(&auth_req, id).unwrap();
+
+        for _ in 0..6 {
+            if idle_handle.is_closed_or_failed() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(
+            idle_handle.is_closed_or_failed(),
+            "expected packager handle to close after idle_timeout"
+        );
+        assert!(
+            !idle_handle.is_ended(),
+            "expected publisher to remain live so window is !ended && closed"
+        );
+
+        let t0 = tokio::time::Instant::now();
+        for msn in [0, 1] {
+            assert!(
+                matches!(
+                    idle_handle.open_dash_segment(msn, auth_req.grant()).await,
+                    Err(crate::sessions::cmaf_packager::errors::CmafPackagerError::NotFound)
+                ),
+                "expected immediate NotFound on !ended && closed handle for msn={msn}"
+            );
+        }
+        assert!(t0.elapsed().is_zero());
 
         pub_handle.close().await.unwrap();
         packager.shutdown_and_wait().await;

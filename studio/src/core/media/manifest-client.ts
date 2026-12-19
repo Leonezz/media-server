@@ -83,7 +83,8 @@ export function classifyDashError(event: unknown, aborted: boolean): MediaFailur
   const code = typeof errObj?.code === 'number' && Number.isFinite(errObj.code) ? errObj.code : undefined;
   if (code !== undefined && DASH_ABORTED_CODES.has(code)) return null;
   const status = validHttpStatus(asRecord(asRecord(errObj?.data)?.response)?.status)
-    ?? validHttpStatus(asRecord(ev?.request)?.status);
+    ?? validHttpStatus(asRecord(ev?.request)?.status)
+    ?? validHttpStatus(asRecord(asRecord(ev?.event)?.request)?.status);
   const options: ErrorOptions = { cause: event };
 
   if (code !== undefined && DASH_MANIFEST_DOWNLOAD_CODES.has(code)) {
@@ -116,6 +117,8 @@ export async function startDash(
   try {
     player.updateSettings({
       debug: { logLevel: 0 },
+      // Anchor DVR range to <SegmentTimeline> across encoder clock drift and <2s startup windows.
+      // Note: dash.js 5.3 sums S@d from S[0]@t, so timeline gaps under-report range.end until evicted.
       streaming: {
         timeShiftBuffer: {
           calcFromSegmentTimeline: true,

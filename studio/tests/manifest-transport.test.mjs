@@ -4,6 +4,7 @@ import { dashTransport, directClock } from '../src/core/media/dash-transport.ts'
 import { assetRequest } from '../src/core/media/media-request.ts';
 
 import { classifyDashError, dashStartupRecovery, startDash } from '../src/core/media/manifest-client.ts';
+import { createPlayerSession, startPersistentSession, stopPersistentSession } from '../src/components/player/player-registry.ts';
 import { MediaFailure } from '../src/core/media/media-error.ts';
 import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 
@@ -175,6 +176,7 @@ test('classifyDashError maps dash.js errors to reviewed messages without leaking
     { error: { code: 27, data: { response: { status: 404 } } } },
     { error: { code: 28 }, request: { status: 404 } },
     { error: 'download', request: { status: 404 } },
+    { error: 'download', event: { request: { status: 404 } } },
   ]) {
     const failure = classifyDashError(event, false);
     assert.equal(failure.code, 'dashTransport');
@@ -298,4 +300,84 @@ test('startDash configures SegmentTimeline timeShiftBuffer and routes non-aborte
 
   handle.stop();
   assert.equal(destroyed, 1);
+});
+
+test('startPersistentSession lets dash.js recover or classify native video MediaErrors while keeping non-DASH decode fallback', async (t) => {
+  const prevMediaSource = globalThis.MediaSource;
+  globalThis.MediaSource = class {};
+  t.after(() => {
+    if (prevMediaSource === undefined) delete globalThis.MediaSource;
+    else globalThis.MediaSource = prevMediaSource;
+  });
+
+  const fakeVideo = () => Object.assign(new EventTarget(), {
+    autoplay: false, playsInline: false, muted: false, paused: true,
+    videoWidth: 320, videoHeight: 180, currentTime: 0, readyState: 0,
+    buffered: { length: 0, start: () => 0, end: () => 0 },
+    srcObject: null, error: null,
+    pause() {}, removeAttribute() {}, load() {},
+  });
+
+  const makeDashPlayer = (onVideoError) => {
+    const listeners = new Map();
+    const mockPlayer = {
+      updateSettings() {},
+      extend() {},
+      on(event, handler) { listeners.set(event, handler); },
+      initialize(video) {
+        video.addEventListener('error', () => onVideoError(video.error, listeners.get('error')));
+      },
+      clearDefaultUTCTimingSources() {},
+      attachSource() {},
+      destroy() {},
+    };
+    return Object.assign(
+      () => ({ create: () => mockPlayer }),
+      { events: { ERROR: 'error', BUFFER_LEVEL_UPDATED: 'bufferLevelUpdated' } },
+    );
+  };
+
+  let decodeAttempts = 0;
+  const dashVideo1 = fakeVideo();
+  const dashSess1 = createPlayerSession('https://media.example', 'dash', 'live', 'cam', dashVideo1);
+  const MediaPlayer1 = makeDashPlayer((err, emitError) => {
+    if (err.code === 3 && ++decodeAttempts === 1) return;
+    emitError({ error: { code: err.code } });
+  });
+  await startPersistentSession(dashSess1, {}, (_, ctx) => startDash(manifest, ctx, async () => ({ MediaPlayer: MediaPlayer1 })));
+
+  dashVideo1.error = { code: 3 };
+  dashVideo1.dispatchEvent(new Event('error'));
+  assert.notEqual(dashSess1.attempt, null, 'dash.js must get to recover the first MEDIA_ERR_DECODE');
+  assert.equal(dashSess1.state.error, null);
+
+  dashVideo1.error = { code: 1 };
+  dashVideo1.dispatchEvent(new Event('error'));
+  assert.notEqual(dashSess1.attempt, null, 'MEDIA_ERR_ABORTED must be suppressed');
+  assert.equal(dashSess1.state.error, null);
+
+  dashVideo1.error = { code: 3 };
+  dashVideo1.dispatchEvent(new Event('error'));
+  assert.equal(dashSess1.state.error, messages.dashDecode);
+  assert.equal(dashSess1.attempt, null);
+  await stopPersistentSession(dashSess1);
+
+  const dashVideo2 = fakeVideo();
+  const dashSess2 = createPlayerSession('https://media.example', 'dash', 'live', 'cam', dashVideo2);
+  const MediaPlayer2 = makeDashPlayer((err, emitError) => emitError({ error: { code: err.code } }));
+  await startPersistentSession(dashSess2, {}, (_, ctx) => startDash(manifest, ctx, async () => ({ MediaPlayer: MediaPlayer2 })));
+  dashVideo2.error = { code: 4 };
+  dashVideo2.dispatchEvent(new Event('error'));
+  assert.equal(dashSess2.state.error, messages.dashUnsupported);
+  assert.equal(dashSess2.attempt, null);
+  await stopPersistentSession(dashSess2);
+
+  const fmp4Video = fakeVideo();
+  const fmp4Sess = createPlayerSession('https://media.example', 'httpfmp4', 'live', 'cam', fmp4Video);
+  await startPersistentSession(fmp4Sess, {}, async () => ({ stop() {} }));
+  fmp4Video.error = { code: 3 };
+  fmp4Video.dispatchEvent(new Event('error'));
+  assert.equal(fmp4Sess.state.error, messages.decode);
+  assert.equal(fmp4Sess.attempt, null);
+  await stopPersistentSession(fmp4Sess);
 });

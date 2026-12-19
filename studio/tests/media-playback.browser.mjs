@@ -198,8 +198,12 @@ try {
     assert.ok(servedInstances.has(`${key}/${window.instance_id}`), `${key} served the active window`);
   }
   const firstInstanceId = window.instance_id;
-  for (const asset of ['manifest', 'init', 'segment']) {
-    assert.ok(dashStatuses.some(s => s.asset === asset && s.status === 200), `expected DASH 200 for ${asset}`);
+  assert.ok(dashStatuses.some(s => s.asset === 'init' && s.status === 200), 'expected DASH 200 for init');
+  for (const asset of ['manifest', 'segment']) {
+    assert.ok(
+      dashStatuses.filter(s => s.asset === asset && s.status === 200).length >= 2,
+      `expected at least two DASH 200 responses for ${asset}`,
+    );
   }
   assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'steady live playback must not emit DASH HTTP errors');
   const assets = await page.evaluate(() => window.mediaRequests);
@@ -255,8 +259,12 @@ try {
   const staleLiveRes = await fetch(`${base}/dash/v1/live/browser/instances/${firstInstanceId}/seg_0.m4s`);
   assert.equal(staleLiveRes.status, 404, 'stale DASH instance_id must still return HTTP 404 after recreation');
   await staleLiveRes.body?.cancel();
-  for (const asset of ['manifest', 'init', 'segment']) {
-    assert.ok(dashStatuses.some(s => s.asset === asset && s.status === 200), `expected comparison DASH 200 for ${asset}`);
+  assert.ok(dashStatuses.some(s => s.asset === 'init' && s.status === 200), 'expected comparison DASH 200 for init');
+  for (const asset of ['manifest', 'segment']) {
+    assert.ok(
+      dashStatuses.filter(s => s.asset === asset && s.status === 200).length >= 2,
+      `expected at least two comparison DASH 200 responses for ${asset}`,
+    );
   }
   assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'comparison DASH playback must not emit HTTP errors');
   const metricsText = await (await fetch(`${base}/metrics`)).text();
@@ -279,6 +287,7 @@ try {
   for (const line of dashMetricLines) {
     assert.ok(!line.includes('browser'), 'DASH metric labels must stay bounded without stream names');
     assert.ok(!line.includes(firstInstanceId), 'DASH metric labels must not include instance IDs');
+    assert.ok(!line.includes(recreatedId), 'DASH metric labels must not include recreated instance IDs');
   }
   await page.getByRole('button', { name: '停止', exact: true }).click();
   await sleepUntil(async () => !(await playback()).length, 'all slots stopped');

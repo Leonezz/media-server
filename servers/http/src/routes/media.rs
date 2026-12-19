@@ -370,14 +370,20 @@ pub(crate) fn classify_dash_asset(path: &str) -> &'static str {
     let Some(tail) = path.strip_prefix("/dash/v1/") else {
         return "other";
     };
-    let segs: Vec<&str> = tail.split('/').collect();
-    let (has_layer, has_instance, raw_file) = match segs.as_slice() {
-        [_, _, file] => (false, false, *file),
-        [_, _, "layers", _, file] => (true, false, *file),
-        [_, _, "instances", _, file] => (false, true, *file),
-        [_, _, "layers", _, "instances", _, file] => (true, true, *file),
-        _ => return "other",
+    let mut it = tail.split('/');
+    let (Some(_app), Some(_stream), Some(third)) = (it.next(), it.next(), it.next()) else {
+        return "other";
     };
+    let (has_layer, has_instance, raw_file) =
+        match (third, it.next(), it.next(), it.next(), it.next()) {
+            (file, None, None, None, None) => (false, false, file),
+            ("layers", Some(_), Some(file), None, None) => (true, false, file),
+            ("instances", Some(_), Some(file), None, None) => (false, true, file),
+            ("layers", Some(_), Some("instances"), Some(_), Some(file)) if it.next().is_none() => {
+                (true, true, file)
+            }
+            _ => return "other",
+        };
     let Ok(file) = decode_segment(raw_file) else {
         return "other";
     };
