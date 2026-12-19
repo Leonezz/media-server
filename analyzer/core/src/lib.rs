@@ -27,7 +27,10 @@ pub mod source;
 pub use snapshot::SnapshotVec;
 
 pub use detect::{InputFormat, detect_format};
-pub use doctor::{DiagnosticIssue, DiagnosticSeverity, DoctorConfig, StreamDoctor};
+pub use doctor::{
+    DiagnosticGroup, DiagnosticIssue, DiagnosticSeverity, DoctorConfig, DoctorProfile,
+    StreamDoctor, group_diagnostics,
+};
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
     ExportCapability, ExportPlan, ExportRange, export_doctor_json, export_doctor_markdown,

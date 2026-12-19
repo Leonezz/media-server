@@ -224,30 +224,34 @@ impl BitstreamView {
         let svc = self.services.clone();
         let mut bar = toolbar("bitstream-tools");
         if problems {
-            bar = bar
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(t!("bitstream_issue_count", count = count).into_owned()),
-                )
-                .when_some(tab.selection.selected_issue, |el, id| {
-                    el.child(format!("{} / {count}", id.0 + 1))
-                })
-                .when(count > 0, |el| {
-                    el.children([false, true].map(|forward| {
-                        let svc = self.services.clone();
-                        let (icon, label) = if forward {
-                            (IconName::ChevronDown, t!("bitstream_next_issue"))
-                        } else {
-                            (IconName::ChevronUp, t!("bitstream_prev_issue"))
-                        };
-                        icon_button(("problem-step", usize::from(forward)), icon, label).on_click(
-                            move |_, w, cx| {
-                                svc.dispatch(AppCommand::StepProblem { forward }, Some(w), cx)
-                            },
-                        )
-                    }))
-                });
+            let actionable = tab.session.summary.actionable_count();
+            let infos = tab.session.summary.info_count;
+            let heading = if actionable == 0 && infos > 0 {
+                t!("bitstream_notes_count", count = count).into_owned()
+            } else if actionable > 0 && infos > 0 {
+                t!("bitstream_diagnostics_count", count = count).into_owned()
+            } else {
+                t!("bitstream_issue_count", count = count).into_owned()
+            };
+            bar =
+                bar.child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(heading))
+                    .when_some(tab.selection.selected_issue, |el, id| {
+                        el.child(format!("{} / {count}", id.0 + 1))
+                    })
+                    .when(count > 0, |el| {
+                        el.children([false, true].map(|forward| {
+                            let svc = self.services.clone();
+                            let (icon, label) = if forward {
+                                (IconName::ChevronDown, t!("bitstream_next_issue"))
+                            } else {
+                                (IconName::ChevronUp, t!("bitstream_prev_issue"))
+                            };
+                            icon_button(("problem-step", usize::from(forward)), icon, label)
+                                .on_click(move |_, w, cx| {
+                                    svc.dispatch(AppCommand::StepProblem { forward }, Some(w), cx)
+                                })
+                        }))
+                    });
         } else if tab.inspect_view.is_some() {
             bar = bar.child(
                 div()

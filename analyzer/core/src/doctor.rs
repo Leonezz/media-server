@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,20 +28,74 @@ impl DiagnosticSeverity {
     }
 }
 
+/// Delivery context that determines whether threshold crossings are descriptive
+/// observations or contextual delivery warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorProfile {
+    /// Local recording / VOD: long keyframe intervals are descriptive seekability observations (`Info`).
+    #[default]
+    Recording,
+    /// Live stream or explicit delivery target: exceeding the keyframe interval target is a `Warning`.
+    LiveDelivery,
+}
+
+impl DoctorProfile {
+    #[inline]
+    pub const fn for_origin(origin: crate::SessionOrigin) -> Self {
+        match origin {
+            crate::SessionOrigin::Recording => Self::Recording,
+            crate::SessionOrigin::LiveTransport | crate::SessionOrigin::ReconstructedFlv => {
+                Self::LiveDelivery
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Recording => "recording",
+            Self::LiveDelivery => "live_delivery",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorConfig {
+    pub profile: DoctorProfile,
     pub max_gop_ms: i64,
     pub pts_gap_ms: i64,
     pub av_drift_ms: i64,
 }
 
-impl Default for DoctorConfig {
-    fn default() -> Self {
+impl DoctorConfig {
+    pub const fn for_profile(profile: DoctorProfile) -> Self {
         Self {
+            profile,
             max_gop_ms: 4_000,
             pts_gap_ms: 250,
             av_drift_ms: 150,
         }
+    }
+
+    pub const fn for_origin(origin: crate::SessionOrigin) -> Self {
+        Self::for_profile(DoctorProfile::for_origin(origin))
+    }
+
+    pub const fn with_profile(mut self, profile: DoctorProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    pub const fn with_max_gop_ms(mut self, max_gop_ms: i64) -> Self {
+        self.max_gop_ms = max_gop_ms;
+        self
+    }
+}
+
+impl Default for DoctorConfig {
+    fn default() -> Self {
+        Self::for_profile(DoctorProfile::Recording)
     }
 }
 
@@ -55,6 +109,296 @@ pub struct DiagnosticIssue {
     pub frame_id: Option<FrameId>,
     pub packet_id: Option<PacketId>,
     pub timestamp_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_ms: Option<i64>,
+}
+
+/// Repeated diagnostics collapsed by stable finding code and track while
+/// preserving counts, measured ranges, threshold, worst example, and links to
+/// every individual record and timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticGroup {
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<crate::TrackId>,
+    pub count: usize,
+    pub title: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_measured_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_measured_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_ms: Option<i64>,
+    pub worst_issue_id: DiagnosticId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_frame_id: Option<FrameId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_packet_id: Option<PacketId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_timestamp_ms: Option<i64>,
+    pub issue_ids: Vec<DiagnosticId>,
+    pub timestamps_ms: Vec<i64>,
+}
+
+fn issue_location(frame_id: Option<FrameId>, packet_id: Option<PacketId>) -> String {
+    match (frame_id, packet_id) {
+        (Some(frame), _) => format!("frame #{}", frame.0),
+        (None, Some(packet)) => format!("packet #{}", packet.0),
+        (None, None) => "session".to_owned(),
+    }
+}
+
+fn format_range_ms(min_ms: Option<i64>, max_ms: Option<i64>) -> Option<String> {
+    match (min_ms, max_ms) {
+        (Some(min), Some(max)) if min == max => Some(format!("{max} ms")),
+        (Some(min), Some(max)) => Some(format!("{min}–{max} ms")),
+        _ => None,
+    }
+}
+
+fn describe_group(
+    code: &str,
+    severity: DiagnosticSeverity,
+    count: usize,
+    min_measured_ms: Option<i64>,
+    max_measured_ms: Option<i64>,
+    threshold_ms: Option<i64>,
+    worst: &DiagnosticIssue,
+) -> (String, String) {
+    if count <= 1 {
+        return (worst.title.clone(), worst.detail.clone());
+    }
+    let worst_loc = issue_location(worst.frame_id, worst.packet_id);
+    let range = format_range_ms(min_measured_ms, max_measured_ms);
+    match (code, severity) {
+        ("LONG_GOP", DiagnosticSeverity::Info) => {
+            let title = "Long keyframe intervals — higher seek cost".to_owned();
+            let summary = match (range, max_measured_ms, threshold_ms) {
+                (Some(range), Some(max), Some(threshold)) => format!(
+                    "{count} keyframe intervals exceed {threshold} ms reference ({range}; longest {max} ms at {worst_loc}) — higher random-access seek cost."
+                ),
+                (Some(range), Some(max), None) => format!(
+                    "{count} long keyframe intervals ({range}; longest {max} ms at {worst_loc}) — higher random-access seek cost."
+                ),
+                (_, _, Some(threshold)) => format!(
+                    "{count} keyframe intervals exceed {threshold} ms reference (longest at {worst_loc}) — higher random-access seek cost."
+                ),
+                _ => format!(
+                    "{count} long keyframe intervals (longest at {worst_loc}) — higher random-access seek cost."
+                ),
+            };
+            (title, summary)
+        }
+        ("LONG_GOP", DiagnosticSeverity::Warning) => {
+            let title = match threshold_ms {
+                Some(threshold) => {
+                    format!("Keyframe intervals exceed {threshold} ms delivery target")
+                }
+                None => "Long keyframe intervals exceed delivery target".to_owned(),
+            };
+            let summary = match (range, max_measured_ms, threshold_ms) {
+                (Some(range), Some(max), Some(threshold)) => format!(
+                    "{count} keyframe intervals exceed {threshold} ms live delivery target ({range}; worst {max} ms at {worst_loc}) — increases live join latency, startup delay, and segment switching latency."
+                ),
+                (Some(range), Some(max), None) => format!(
+                    "{count} keyframe intervals exceed live delivery target ({range}; worst {max} ms at {worst_loc}) — increases live join latency, startup delay, and segment switching latency."
+                ),
+                (_, _, Some(threshold)) => format!(
+                    "{count} keyframe intervals exceed {threshold} ms live delivery target (worst at {worst_loc}) — increases live join latency, startup delay, and segment switching latency."
+                ),
+                _ => format!(
+                    "{count} keyframe intervals exceed live delivery target (worst at {worst_loc}) — increases live join latency, startup delay, and segment switching latency."
+                ),
+            };
+            (title, summary)
+        }
+        ("CORRUPTED_FRAME", _) => (
+            format!("{count} corrupted frames"),
+            format!("{count} frames failed syntax or payload checks (worst at {worst_loc})."),
+        ),
+        ("DTS_ROLLBACK", _) => {
+            let title = format!("{count} DTS rollbacks");
+            let summary = match (range, max_measured_ms) {
+                (Some(range), Some(max)) => format!(
+                    "{count} non-monotonic decoding timestamp rollbacks ({range}; worst {max} ms at {worst_loc})."
+                ),
+                _ => format!(
+                    "{count} non-monotonic decoding timestamp rollbacks (worst at {worst_loc})."
+                ),
+            };
+            (title, summary)
+        }
+        ("PTS_DISCONTINUITY", _) => {
+            let title = format!("{count} PTS discontinuities");
+            let summary = match (range, max_measured_ms, threshold_ms) {
+                (Some(range), Some(max), Some(threshold)) => format!(
+                    "{count} presentation timestamp gaps exceed {threshold} ms ({range}; worst {max} ms at {worst_loc})."
+                ),
+                (Some(range), Some(max), None) => format!(
+                    "{count} presentation timestamp gaps ({range}; worst {max} ms at {worst_loc})."
+                ),
+                _ => format!("{count} presentation timestamp gaps (worst at {worst_loc})."),
+            };
+            (title, summary)
+        }
+        ("MISSING_DECODER_CONFIG", _) => (
+            format!("{count} frames missing decoder config or keyframe"),
+            format!(
+                "{count} inter frames appeared before a sequence header or keyframe (worst at {worst_loc})."
+            ),
+        ),
+        ("MISSING_REFERENCE", _) => (
+            format!("{count} frames missing reference pictures"),
+            format!(
+                "{count} pictures have unresolved active reference candidates (worst at {worst_loc})."
+            ),
+        ),
+        ("AV_SYNC_DRIFT", _) => {
+            let title = format!("{count} initial A/V PTS offsets");
+            let summary = match (range, max_measured_ms, threshold_ms) {
+                (Some(range), Some(max), Some(threshold)) => format!(
+                    "{count} initial A/V PTS offsets exceed {threshold} ms ({range}; worst {max} ms at {worst_loc})."
+                ),
+                _ => format!("{count} initial A/V PTS offsets (worst at {worst_loc})."),
+            };
+            (title, summary)
+        }
+        ("RTP_SEQ_GAP", _) => (
+            format!("{count} RTP sequence gaps"),
+            format!("{count} RTP packet-loss gaps detected (worst at {worst_loc})."),
+        ),
+        ("RTP_OUT_OF_ORDER", _) => (
+            format!("{count} out-of-order RTP packets"),
+            format!(
+                "{count} RTP packets arrived behind the latest sequence number (worst at {worst_loc})."
+            ),
+        ),
+        ("RTP_DUP_SEQ", _) => (
+            format!("{count} duplicate RTP packets"),
+            format!(
+                "{count} RTP packets repeated an already seen sequence number (worst at {worst_loc})."
+            ),
+        ),
+        _ => {
+            let title = format!("{count}× {}", worst.title);
+            let mut summary = format!("{count} occurrences of {code} (worst at {worst_loc})");
+            if let Some(range) = range {
+                summary.push_str(&format!("; measured {range}"));
+            }
+            if let Some(threshold) = threshold_ms {
+                summary.push_str(&format!("; threshold {threshold} ms"));
+            }
+            summary.push('.');
+            (title, summary)
+        }
+    }
+}
+
+/// Group diagnostics by `(code, track_id)`, ordered strictly by highest
+/// severity (`Error > Warning > Info`), then count descending, then earliest
+/// occurrence.
+pub fn group_diagnostics<'a>(
+    diagnostics: impl IntoIterator<Item = &'a DiagnosticIssue>,
+    resolve_track: impl Fn(FrameId) -> Option<crate::TrackId>,
+) -> Vec<DiagnosticGroup> {
+    struct Accumulator<'a> {
+        severity: DiagnosticSeverity,
+        min_measured_ms: Option<i64>,
+        max_measured_ms: Option<i64>,
+        threshold_ms: Option<i64>,
+        worst: &'a DiagnosticIssue,
+        issue_ids: Vec<DiagnosticId>,
+        timestamps_ms: Vec<i64>,
+    }
+
+    let mut grouped: BTreeMap<(&'a str, Option<crate::TrackId>), Accumulator<'a>> = BTreeMap::new();
+    for issue in diagnostics {
+        let track_id = issue.frame_id.and_then(&resolve_track);
+        let entry = grouped
+            .entry((issue.code.as_str(), track_id))
+            .or_insert_with(|| Accumulator {
+                severity: issue.severity,
+                min_measured_ms: None,
+                max_measured_ms: None,
+                threshold_ms: None,
+                worst: issue,
+                issue_ids: Vec::new(),
+                timestamps_ms: Vec::new(),
+            });
+        // DiagnosticSeverity derives Ord as Error < Warning < Info, so min() is highest severity.
+        entry.severity = entry.severity.min(issue.severity);
+        if let Some(measured) = issue.measured_ms {
+            entry.min_measured_ms =
+                Some(entry.min_measured_ms.map_or(measured, |m| m.min(measured)));
+            entry.max_measured_ms =
+                Some(entry.max_measured_ms.map_or(measured, |m| m.max(measured)));
+        }
+        if entry.threshold_ms.is_none() {
+            entry.threshold_ms = issue.threshold_ms;
+        }
+        if (
+            issue.severity,
+            std::cmp::Reverse(issue.measured_ms),
+            issue.id,
+        ) < (
+            entry.worst.severity,
+            std::cmp::Reverse(entry.worst.measured_ms),
+            entry.worst.id,
+        ) {
+            entry.worst = issue;
+        }
+        entry.issue_ids.push(issue.id);
+        if let Some(ts) = issue.timestamp_ms {
+            entry.timestamps_ms.push(ts);
+        }
+    }
+
+    let mut groups: Vec<DiagnosticGroup> = grouped
+        .into_iter()
+        .map(|((code, track_id), acc)| {
+            let count = acc.issue_ids.len();
+            let threshold_ms = acc.worst.threshold_ms.or(acc.threshold_ms);
+            let (title, summary) = describe_group(
+                code,
+                acc.severity,
+                count,
+                acc.min_measured_ms,
+                acc.max_measured_ms,
+                threshold_ms,
+                acc.worst,
+            );
+            DiagnosticGroup {
+                code: code.to_owned(),
+                severity: acc.severity,
+                track_id,
+                count,
+                title,
+                summary,
+                min_measured_ms: acc.min_measured_ms,
+                max_measured_ms: acc.max_measured_ms,
+                threshold_ms,
+                worst_issue_id: acc.worst.id,
+                worst_frame_id: acc.worst.frame_id,
+                worst_packet_id: acc.worst.packet_id,
+                worst_timestamp_ms: acc.worst.timestamp_ms,
+                issue_ids: acc.issue_ids,
+                timestamps_ms: acc.timestamps_ms,
+            }
+        })
+        .collect();
+
+    groups.sort_by_key(|g| {
+        (
+            g.severity,
+            std::cmp::Reverse(g.count),
+            g.issue_ids.first().copied(),
+        )
+    });
+    groups
 }
 
 /// State is scoped to one capture, with independent clocks and prediction chains per track.
@@ -133,18 +477,40 @@ impl StreamDoctor {
                         if let Some(prev_key_dts) = state.last_keyframe_dts {
                             let gop_ms = frame.dts_ms.saturating_sub(prev_key_dts);
                             if gop_ms > config.max_gop_ms {
+                                let (severity, title, detail) = match config.profile {
+                                    DoctorProfile::Recording => (
+                                        DiagnosticSeverity::Info,
+                                        format!(
+                                            "Long keyframe interval ({gop_ms} ms) — higher seek cost"
+                                        ),
+                                        format!(
+                                            "Keyframe interval {gop_ms} ms exceeds {} ms seekability reference at frame #{} — increases random-access seek cost.",
+                                            config.max_gop_ms, frame.index
+                                        ),
+                                    ),
+                                    DoctorProfile::LiveDelivery => (
+                                        DiagnosticSeverity::Warning,
+                                        format!(
+                                            "Keyframe interval ({gop_ms} ms) exceeds {} ms delivery target",
+                                            config.max_gop_ms
+                                        ),
+                                        format!(
+                                            "Keyframe interval {gop_ms} ms exceeds {} ms live delivery target at frame #{} — increases live join latency, startup delay, and segment switching latency.",
+                                            config.max_gop_ms, frame.index
+                                        ),
+                                    ),
+                                };
                                 issues.push(DiagnosticIssue {
                                     id: DiagnosticId(issues.len() as u32),
                                     code: "LONG_GOP".to_owned(),
-                                    severity: DiagnosticSeverity::Warning,
-                                    title: format!("Oversized GOP ({gop_ms} ms)"),
-                                    detail: format!(
-                                        "Keyframe interval {gop_ms}ms exceeds configured threshold {}ms at frame #{}",
-                                        config.max_gop_ms, frame.index
-                                    ),
+                                    severity,
+                                    title,
+                                    detail,
                                     frame_id: Some(frame.id),
                                     packet_id,
                                     timestamp_ms: Some(frame.pts_ms),
+                                    measured_ms: Some(gop_ms),
+                                    threshold_ms: Some(config.max_gop_ms),
                                 });
                             }
                         }
@@ -163,6 +529,8 @@ impl StreamDoctor {
                                 frame_id: Some(frame.id),
                                 packet_id,
                                 timestamp_ms: Some(frame.pts_ms),
+                                measured_ms: None,
+                                threshold_ms: None,
                             });
                         } else if state.broken_gop && !frame.is_corrupted {
                             frame.is_error_propagated = true;
@@ -198,6 +566,8 @@ impl StreamDoctor {
                     frame_id: Some(frame.id),
                     packet_id,
                     timestamp_ms: Some(frame.pts_ms),
+                    measured_ms: None,
+                    threshold_ms: None,
                 });
             }
 
@@ -209,6 +579,7 @@ impl StreamDoctor {
                 if let Some(prev_dts) = state.last_dts
                     && frame.dts_ms < prev_dts
                 {
+                    let rollback_ms = prev_dts.saturating_sub(frame.dts_ms);
                     issues.push(DiagnosticIssue {
                         id: DiagnosticId(issues.len() as u32),
                         code: "DTS_ROLLBACK".to_owned(),
@@ -219,12 +590,13 @@ impl StreamDoctor {
                         ),
                         detail: format!(
                             "Track {} decoding timestamp rolled back by {}ms.",
-                            frame.track_id.0,
-                            prev_dts.saturating_sub(frame.dts_ms)
+                            frame.track_id.0, rollback_ms
                         ),
                         frame_id: Some(frame.id),
                         packet_id,
                         timestamp_ms: Some(frame.dts_ms),
+                        measured_ms: Some(rollback_ms),
+                        threshold_ms: None,
                     });
                 }
                 state.last_dts = Some(frame.dts_ms);
@@ -244,6 +616,8 @@ impl StreamDoctor {
                             frame_id: Some(frame.id),
                             packet_id,
                             timestamp_ms: Some(frame.pts_ms),
+                            measured_ms: Some(gap),
+                            threshold_ms: Some(config.pts_gap_ms),
                         });
                     }
                 }
@@ -263,18 +637,20 @@ impl StreamDoctor {
                 let drift = v_pts.saturating_sub(a_pts).saturating_abs();
                 if drift > config.av_drift_ms {
                     issues.push(DiagnosticIssue {
-                    id: DiagnosticId(issues.len() as u32),
-                    code: "AV_SYNC_DRIFT".to_owned(),
-                    severity: DiagnosticSeverity::Warning,
-                    title: format!("Initial A/V PTS offset {drift}ms"),
-                    detail: format!(
-                        "First video PTS ({v_pts}ms) and first audio PTS ({a_pts}ms) differ by {drift}ms (threshold {}ms).",
-                        config.av_drift_ms
-                    ),
-                    frame_id: None,
-                    packet_id: None,
-                    timestamp_ms: Some(v_pts.min(a_pts)),
-                });
+                        id: DiagnosticId(issues.len() as u32),
+                        code: "AV_SYNC_DRIFT".to_owned(),
+                        severity: DiagnosticSeverity::Warning,
+                        title: format!("Initial A/V PTS offset {drift}ms"),
+                        detail: format!(
+                            "First video PTS ({v_pts}ms) and first audio PTS ({a_pts}ms) differ by {drift}ms (threshold {}ms).",
+                            config.av_drift_ms
+                        ),
+                        frame_id: None,
+                        packet_id: None,
+                        timestamp_ms: Some(v_pts.min(a_pts)),
+                        measured_ms: Some(drift),
+                        threshold_ms: Some(config.av_drift_ms),
+                    });
                 }
             }
         }
@@ -323,6 +699,8 @@ impl StreamDoctor {
                     frame_id: Some(frame.id),
                     packet_id,
                     timestamp_ms: Some(frame.pts_ms),
+                    measured_ms: None,
+                    threshold_ms: None,
                 });
                 return;
             }
@@ -354,6 +732,8 @@ impl StreamDoctor {
                         frame_id: pkt.frame_id,
                         packet_id: Some(pkt.id),
                         timestamp_ms: Some(pkt.arrival_us / 1000),
+                        measured_ms: None,
+                        threshold_ms: None,
                     });
                 } else if diff > 1 && diff < 0x8000 {
                     let lost = diff - 1;
@@ -372,6 +752,8 @@ impl StreamDoctor {
                         frame_id: pkt.frame_id,
                         packet_id: Some(pkt.id),
                         timestamp_ms: Some(pkt.arrival_us / 1000),
+                        measured_ms: None,
+                        threshold_ms: None,
                     });
                 } else if diff >= 0x8000 {
                     issues.push(DiagnosticIssue {
@@ -386,6 +768,8 @@ impl StreamDoctor {
                         frame_id: pkt.frame_id,
                         packet_id: Some(pkt.id),
                         timestamp_ms: Some(pkt.arrival_us / 1000),
+                        measured_ms: None,
+                        threshold_ms: None,
                     });
                     // Do not regress highest seen seq on out-of-order arrival.
                     continue;
@@ -581,5 +965,276 @@ mod tests {
         assert!(frames[2].is_error_propagated);
         assert!(!frames[3].is_error_propagated);
         assert!(!frames[5].is_error_propagated);
+    }
+
+    fn build_long_gop_session(
+        origin: crate::SessionOrigin,
+        late_error: bool,
+    ) -> (AnalysisSession, FrameId, Option<FrameId>) {
+        use crate::{ByteSource, SessionBuilder, ingest::IngestDraft};
+
+        let demo =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let key = demo
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .clone();
+        let video_track = demo.track(key.track_id).unwrap().clone();
+        let mut draft = IngestDraft {
+            tracks: vec![video_track],
+            ..Default::default()
+        };
+        let mut push = |ts: i64, kind: FrameKind, is_corrupted: bool| -> FrameId {
+            let idx = draft.frames.len();
+            let id = FrameId(idx as u32);
+            draft.frames.push(MediaFrame {
+                id,
+                index: idx,
+                track_id: TrackId(0),
+                dts_ms: ts,
+                pts_ms: ts,
+                kind,
+                is_corrupted,
+                sub_units: Vec::new(),
+                packet_ids: Vec::new(),
+                ..key.clone()
+            });
+            id
+        };
+        let mut ts = 0i64;
+        let mut last_key = FrameId(0);
+        for i in 0..=65usize {
+            if i > 0 {
+                let interval = match i {
+                    1 => 4_033,
+                    65 => 8_333,
+                    n => 4_033 + ((n - 1) as i64) * 4_300 / 64,
+                };
+                let target = ts + interval;
+                let mut cur = ts + 250;
+                while cur < target {
+                    push(cur, FrameKind::VideoDelta, false);
+                    cur += 250;
+                }
+                ts = target;
+            }
+            last_key = push(ts, FrameKind::VideoKey, false);
+        }
+        let bad_frame = late_error.then(|| push(ts - 50, FrameKind::VideoDelta, true));
+        let source = ByteSource::from_bytes("long-gop.flv", tokio_util::bytes::Bytes::new());
+        let session = SessionBuilder::new(InputFormat::Flv, origin).finish(source, draft);
+        (session, last_key, bad_frame)
+    }
+
+    #[test]
+    fn healthy_long_gop_recording_is_grouped_info_without_corruption_claims() {
+        use crate::{SessionOrigin, export_doctor_json, export_doctor_markdown};
+
+        let (session, last_key, _) = build_long_gop_session(SessionOrigin::Recording, false);
+        assert_eq!(session.doctor_config.profile, DoctorProfile::Recording);
+        assert_eq!(session.summary.error_count, 0);
+        assert_eq!(session.summary.warning_count, 0);
+        assert_eq!(session.summary.info_count, 65);
+        assert_eq!(session.summary.actionable_count(), 0);
+        assert_eq!(session.summary.diagnostic_count(), 65);
+        assert_eq!(session.diagnostics.len(), 65);
+        assert!(
+            session
+                .diagnostics
+                .iter()
+                .all(|d| d.code == "LONG_GOP" && d.severity == DiagnosticSeverity::Info)
+        );
+
+        let groups = session.diagnostic_groups();
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.code, "LONG_GOP");
+        assert_eq!(group.severity, DiagnosticSeverity::Info);
+        assert_eq!(group.track_id, Some(TrackId(0)));
+        assert_eq!(group.count, 65);
+        assert_eq!(group.min_measured_ms, Some(4_033));
+        assert_eq!(group.max_measured_ms, Some(8_333));
+        assert_eq!(group.threshold_ms, Some(4_000));
+        assert_eq!(group.worst_frame_id, Some(last_key));
+        assert_eq!(group.issue_ids.len(), 65);
+        assert_eq!(group.timestamps_ms.len(), 65);
+        assert!(group.summary.to_ascii_lowercase().contains("seek"));
+        for forbidden in ["corrupt", "damage", "problem"] {
+            assert!(!group.title.to_ascii_lowercase().contains(forbidden));
+            assert!(!group.summary.to_ascii_lowercase().contains(forbidden));
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_str(&export_doctor_json(&session).unwrap()).unwrap();
+        assert_eq!(json["doctor_profile"], "recording");
+        assert_eq!(json["diagnostic_counts"]["total_events"], 65);
+        assert_eq!(json["diagnostic_counts"]["group_count"], 1);
+        assert_eq!(json["diagnostic_counts"]["error_count"], 0);
+        assert_eq!(json["diagnostic_counts"]["warning_count"], 0);
+        assert_eq!(json["diagnostic_counts"]["info_count"], 65);
+        assert_eq!(json["diagnostic_groups"].as_array().unwrap().len(), 1);
+        assert_eq!(json["diagnostics"].as_array().unwrap().len(), 65);
+
+        let md = export_doctor_markdown(&session);
+        assert!(
+            md.contains("0 errors, 0 warnings, 65 observations (65 total events across 1 group)")
+        );
+        assert!(md.contains("## Diagnostic Groups (1 group, 65 events)"));
+        assert!(md.contains("## Individual Diagnostics (65)"));
+        assert!(md.contains("4033–8333 ms"));
+        assert!(md.contains("seek"));
+        for forbidden in ["corrupt", "damage"] {
+            assert!(!md.to_ascii_lowercase().contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn live_delivery_and_reanalyze_report_long_gop_as_contextual_warning() {
+        use crate::SessionOrigin;
+
+        let (recording, _, _) = build_long_gop_session(SessionOrigin::Recording, false);
+        let (live_default, _, _) = build_long_gop_session(SessionOrigin::LiveTransport, false);
+        let (reconstructed, _, _) = build_long_gop_session(SessionOrigin::ReconstructedFlv, false);
+        let reanalyzed =
+            recording.reanalyze(DoctorConfig::for_profile(DoctorProfile::LiveDelivery));
+
+        for session in [&live_default, &reconstructed, &reanalyzed] {
+            assert_eq!(session.doctor_config.profile, DoctorProfile::LiveDelivery);
+            assert_eq!(session.summary.error_count, 0);
+            assert_eq!(session.summary.warning_count, 65);
+            assert_eq!(session.summary.info_count, 0);
+            let groups = session.diagnostic_groups();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].severity, DiagnosticSeverity::Warning);
+            assert_eq!(groups[0].threshold_ms, Some(4_000));
+            assert!(groups[0].summary.contains("4000 ms"));
+            assert!(groups[0].summary.contains("join latency"));
+        }
+        assert_eq!(reanalyzed.diagnostics, live_default.diagnostics);
+        assert_eq!(reanalyzed.revision, recording.revision + 1);
+
+        let strict = recording.reanalyze(
+            DoctorConfig::for_profile(DoctorProfile::LiveDelivery).with_max_gop_ms(2_000),
+        );
+        let groups = strict.diagnostic_groups();
+        assert_eq!(groups[0].severity, DiagnosticSeverity::Warning);
+        assert_eq!(groups[0].threshold_ms, Some(2_000));
+        assert!(groups[0].title.contains("2000 ms"));
+        assert!(groups[0].summary.contains("segment switching latency"));
+    }
+
+    #[test]
+    fn grouping_sorts_late_errors_before_early_advisories_and_keeps_tracks_separate() {
+        use crate::SessionOrigin;
+
+        let (mixed, _, bad_frame) = build_long_gop_session(SessionOrigin::Recording, true);
+        let bad_frame = bad_frame.unwrap();
+        assert_eq!(mixed.summary.error_count, 2);
+        assert_eq!(mixed.summary.warning_count, 0);
+        assert_eq!(mixed.summary.info_count, 65);
+        assert_eq!(mixed.diagnostics.len(), 67);
+
+        let groups = mixed.diagnostic_groups();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].code, "CORRUPTED_FRAME");
+        assert_eq!(groups[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(groups[0].worst_frame_id, Some(bad_frame));
+        assert_eq!(groups[1].code, "DTS_ROLLBACK");
+        assert_eq!(groups[1].severity, DiagnosticSeverity::Error);
+        assert_eq!(groups[1].worst_frame_id, Some(bad_frame));
+        assert_eq!(groups[1].min_measured_ms, Some(50));
+        assert_eq!(groups[2].code, "LONG_GOP");
+        assert_eq!(groups[2].severity, DiagnosticSeverity::Info);
+        assert_eq!(groups[2].count, 65);
+        assert_eq!(groups[2].issue_ids.len(), 65);
+
+        // Multi-track tie-breaking: severity > count desc > earliest occurrence.
+        let synthetic = [
+            DiagnosticIssue {
+                id: DiagnosticId(0),
+                code: "LONG_GOP".into(),
+                severity: DiagnosticSeverity::Info,
+                title: "t0".into(),
+                detail: String::new(),
+                frame_id: Some(FrameId(0)),
+                packet_id: None,
+                timestamp_ms: Some(100),
+                measured_ms: Some(5_000),
+                threshold_ms: Some(4_000),
+            },
+            DiagnosticIssue {
+                id: DiagnosticId(1),
+                code: "LONG_GOP".into(),
+                severity: DiagnosticSeverity::Info,
+                title: "t1-a".into(),
+                detail: String::new(),
+                frame_id: Some(FrameId(1)),
+                packet_id: None,
+                timestamp_ms: Some(200),
+                measured_ms: Some(6_000),
+                threshold_ms: Some(4_000),
+            },
+            DiagnosticIssue {
+                id: DiagnosticId(2),
+                code: "LONG_GOP".into(),
+                severity: DiagnosticSeverity::Info,
+                title: "t1-b".into(),
+                detail: String::new(),
+                frame_id: Some(FrameId(1)),
+                packet_id: None,
+                timestamp_ms: Some(300),
+                measured_ms: Some(7_000),
+                threshold_ms: Some(4_000),
+            },
+            DiagnosticIssue {
+                id: DiagnosticId(3),
+                code: "PTS_DISCONTINUITY".into(),
+                severity: DiagnosticSeverity::Warning,
+                title: "warn".into(),
+                detail: String::new(),
+                frame_id: Some(FrameId(0)),
+                packet_id: None,
+                timestamp_ms: Some(400),
+                measured_ms: Some(500),
+                threshold_ms: Some(250),
+            },
+            DiagnosticIssue {
+                id: DiagnosticId(4),
+                code: "CORRUPTED_FRAME".into(),
+                severity: DiagnosticSeverity::Error,
+                title: "err".into(),
+                detail: String::new(),
+                frame_id: Some(FrameId(1)),
+                packet_id: None,
+                timestamp_ms: Some(500),
+                measured_ms: None,
+                threshold_ms: None,
+            },
+        ];
+        let ordered = group_diagnostics(synthetic.iter(), |fid| Some(TrackId(fid.0)));
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|g| (g.code.as_str(), g.track_id, g.count, g.severity))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "CORRUPTED_FRAME",
+                    Some(TrackId(1)),
+                    1,
+                    DiagnosticSeverity::Error
+                ),
+                (
+                    "PTS_DISCONTINUITY",
+                    Some(TrackId(0)),
+                    1,
+                    DiagnosticSeverity::Warning
+                ),
+                ("LONG_GOP", Some(TrackId(1)), 2, DiagnosticSeverity::Info),
+                ("LONG_GOP", Some(TrackId(0)), 1, DiagnosticSeverity::Info),
+            ]
+        );
     }
 }

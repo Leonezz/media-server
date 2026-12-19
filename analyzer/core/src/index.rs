@@ -73,6 +73,7 @@ pub(crate) struct SessionIndex {
     keys: usize,
     errors: usize,
     warnings: usize,
+    infos: usize,
 }
 
 static NO_FRAMES: LazyLock<SnapshotVec<FrameId>> = LazyLock::new(SnapshotVec::default);
@@ -262,9 +263,33 @@ impl SessionIndex {
             match d.severity {
                 DiagnosticSeverity::Error => self.errors += 1,
                 DiagnosticSeverity::Warning => self.warnings += 1,
-                DiagnosticSeverity::Info => {}
+                DiagnosticSeverity::Info => self.infos += 1,
             }
         }
+    }
+
+    pub(crate) fn replace_issues<'a>(&mut self, issues: impl Iterator<Item = &'a DiagnosticIssue>) {
+        self.frame_issues.clear();
+        self.packet_issues.clear();
+        self.errors = 0;
+        self.warnings = 0;
+        self.infos = 0;
+        self.append_issues(issues);
+    }
+
+    #[inline]
+    pub(crate) fn error_count(&self) -> usize {
+        self.errors
+    }
+
+    #[inline]
+    pub(crate) fn warning_count(&self) -> usize {
+        self.warnings
+    }
+
+    #[inline]
+    pub(crate) fn info_count(&self) -> usize {
+        self.infos
     }
 
     fn append_regions(&mut self, mut batch: Vec<Region>) {
@@ -312,6 +337,7 @@ impl SessionIndex {
             keyframe_count: self.keys,
             error_count: self.errors,
             warning_count: self.warnings,
+            info_count: self.infos,
         }
     }
 }
