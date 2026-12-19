@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 use super::{Session, clock_now, sleep_until_optional};
 use crate::{
-    client::control,
+    client::{MoqSessionReport, control},
     engine::{MoqClientEngineEvent, PublishDrain},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
 };
@@ -16,9 +16,10 @@ impl<T: WireTap> Session<'_, T> {
         frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
         keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         let mut active_frame_rx = Some(frame_rx);
         let mut blocked_state = None;
+        let mut frames_published = 0u64;
         let cancel = &self.config.session.cancellation;
         loop {
             self.flush().await?;
@@ -69,7 +70,12 @@ impl<T: WireTap> Session<'_, T> {
                 }
                 if let Some(deadline) = self.engine.drain_deadline(now, self.config.idle_timeout)? {
                     if self.engine.is_push_drain_complete() {
-                        return Ok(());
+                        return Ok(MoqSessionReport {
+                            frames_delivered: 0,
+                            frames_published,
+                            bytes_received: self.bytes_received,
+                            bytes_sent: self.bytes_sent,
+                        });
                     }
                     if now >= deadline {
                         return Err(MoqClientError::Timeout(TimeoutStage::PublishDrain));
@@ -98,7 +104,12 @@ impl<T: WireTap> Session<'_, T> {
                 ctrl = control::receive(&mut control_rx) => {
                     match ctrl {
                         Some(ClientControl::Stop) => {
-                            return Ok(());
+                            return Ok(MoqSessionReport {
+                                frames_delivered: 0,
+                                frames_published,
+                                bytes_received: self.bytes_received,
+                                bytes_sent: self.bytes_sent,
+                            });
                         }
                         Some(ClientControl::RequestKeyFrame | ClientControl::SelectLayer(_)) => {}
                         None => {
@@ -114,13 +125,17 @@ impl<T: WireTap> Session<'_, T> {
                         Some(frame) => {
                             let now = clock_now();
                             self.engine.push_frame(now, &frame)?;
+                            frames_published = frames_published.saturating_add(1);
                             if let Some(rx) = &mut active_frame_rx {
                                 for _ in 0..31 {
                                     if !self.engine.can_accept_push_frame() {
                                         break;
                                     }
                                     match rx.try_recv() {
-                                        Ok(next_f) => self.engine.push_frame(now, &next_f)?,
+                                        Ok(next_f) => {
+                                            self.engine.push_frame(now, &next_f)?;
+                                            frames_published = frames_published.saturating_add(1);
+                                        }
                                         Err(_) => break,
                                     }
                                 }

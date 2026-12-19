@@ -43,6 +43,21 @@ mod tcp;
 mod tests;
 mod transport;
 
+/// Measured I/O summary returned when a WHIP or WHEP session completes.
+///
+/// - `frames_delivered`: frames accepted by the playback `FrameSink` via `DeliveryDriver`.
+/// - `frames_published`: frames accepted by `WebRtcClientEngine::push_media_frame` (excludes
+///   probed-only, queued, or rejected frames).
+/// - `bytes_received` / `bytes_sent`: actual UDP datagram and RFC 4571 framed ICE-TCP wire bytes
+///   read from or written to sockets (excluding dropped packets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WebRtcSessionReport {
+    pub frames_delivered: u64,
+    pub frames_published: u64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+}
+
 /// ICE candidate gathering & transport selection policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum IceTransportPolicy {
@@ -216,7 +231,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         url: &str,
         frame_tx: mpsc::Sender<MediaFrame>,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         let mut sink = TokioMpscMediaSink::new(frame_tx);
         self.pull_into_sink(url, &mut sink, control_rx).await
     }
@@ -227,7 +242,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         url: &str,
         sink: &mut S,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
             playback::new(sink, &self.config.session, self.config.want_video)?,
@@ -242,7 +257,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         url: &str,
         sink: &mut S,
         control_rx: Option<mpsc::Receiver<WebRtcControl>>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
             playback::new(sink, &self.config.session, self.config.want_video)?,
@@ -258,14 +273,14 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         url: &str,
         mut frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         let Some((spec, buffered)) = self
             .config
             .session
             .until_cancelled(publication::probe(&mut frame_rx, &mut control_rx))
             .await?
         else {
-            return Ok(());
+            return Ok(WebRtcSessionReport::default());
         };
         self.run_session(url, Publication::new(spec, buffered, frame_rx), control_rx)
             .await
@@ -279,7 +294,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         spec: WhipPublishSpec,
         frame_rx: mpsc::Receiver<MediaFrame>,
         control_rx: Option<mpsc::Receiver<WebRtcControl>>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
             Publication::new(spec, Vec::new(), frame_rx),

@@ -31,7 +31,7 @@ use webrtc_proto::{
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
-    WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
+    WebRtcClient, WebRtcControl, WebRtcSessionReport, WhepSignalingMode, WhipPublishSpec,
     control::{ControlQueue, Inbox, Request},
     signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource, decode_sdp},
     transport::{Transport, selected_route},
@@ -69,6 +69,13 @@ pub(super) trait Media: Send {
     fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         std::future::ready(Ok(()))
     }
+    fn frames_delivered(&self) -> u64 {
+        0
+    }
+    fn frames_published(&self) -> u64 {
+        0
+    }
+    fn record_published(&mut self) {}
 }
 
 enum DriveEnd {
@@ -134,7 +141,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         url: &str,
         media: M,
         controls: Option<mpsc::Receiver<C>>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         let target = Url::parse(url)?;
         time::Instant::now()
             .checked_add(self.config.ice_timeout)
@@ -155,7 +162,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             )
             .await?
         else {
-            return Ok(());
+            return Ok(WebRtcSessionReport::default());
         };
         let cert = WebRtcCertificate::generate()?;
         let transport = Transport::bind(&self.config)?;
@@ -189,7 +196,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             ))
             .await?
         else {
-            return Ok(());
+            return Ok(WebRtcSessionReport::default());
         };
 
         // All fallible work after POST shares one teardown path, including
@@ -269,7 +276,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 .drive(self, &mut resource)
                 .await
             }
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(WebRtcSessionReport::default()),
             Err(error) => Err(error),
         };
         // Dropping close still schedules the single bounded DELETE in Resource.
@@ -286,9 +293,15 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
         mut self,
         client: &WebRtcClient<B, T>,
         resource: &mut Resource<B, T>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         let input = self.drive_transport(client, resource).await;
-        self.finish(client, input).await
+        self.finish(client, input).await?;
+        Ok(WebRtcSessionReport {
+            frames_delivered: self.media.frames_delivered(),
+            frames_published: self.media.frames_published(),
+            bytes_received: self.transport.bytes_received(),
+            bytes_sent: self.transport.bytes_sent(),
+        })
     }
 
     // End the HTTP exchange and stop accepting packets before draining the
@@ -461,7 +474,10 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                     result = self.media.drive_media(), if ready => match result? {
                         MediaAction::Continue => {},
                         MediaAction::RequestKeyFrame => self.engine.request_keyframe(time::Instant::now().into_std())?,
-                        MediaAction::Frame(frame) => self.engine.push_media_frame(time::Instant::now().into_std(), *frame)?,
+                        MediaAction::Frame(frame) => {
+                            self.engine.push_media_frame(time::Instant::now().into_std(), *frame)?;
+                            self.media.record_published();
+                        }
                         MediaAction::End if playback => return Ok(DriveEnd::Complete),
                         MediaAction::End => {
                             let drain = self.transport.finish(selected_route(&self.engine));

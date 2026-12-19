@@ -118,11 +118,16 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
         assertion_failures: assertion_res.as_ref().err().map(Vec::as_slice),
     };
     let output = super::emit_report("pull", writes_to_stdout, format, &result, |out| {
+        let rx_bytes = report
+            .source
+            .bytes_received
+            .map_or_else(|| "n/a".to_owned(), |v| v.to_string());
         if let Some(s) = stats {
             writeln!(
                 out,
-                "pull complete: source={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
+                "pull complete: source={} rx_bytes={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
                 report.source.kind,
+                rx_bytes,
                 s.ttff_ms,
                 s.video_codec,
                 s.video_frames,

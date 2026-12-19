@@ -22,6 +22,7 @@ pub(super) struct Publication {
     spec: WhipPublishSpec,
     pending: Vec<MediaFrame>,
     input: mpsc::Receiver<MediaFrame>,
+    frames_published: u64,
 }
 
 impl Publication {
@@ -34,6 +35,7 @@ impl Publication {
             spec,
             pending,
             input,
+            frames_published: 0,
         }
     }
 }
@@ -54,6 +56,7 @@ impl Media for Publication {
             .extract_if(.., |frame| matches!(frame, MediaFrame::VideoConfig { .. }))
         {
             engine.push_media_frame(now, frame)?;
+            self.frames_published = self.frames_published.saturating_add(1);
         }
         self.pending.reverse();
         Ok(())
@@ -76,6 +79,14 @@ impl Media for Publication {
             let _ = tx.send(rid);
         }
         Ok(())
+    }
+
+    fn frames_published(&self) -> u64 {
+        self.frames_published
+    }
+
+    fn record_published(&mut self) {
+        self.frames_published = self.frames_published.saturating_add(1);
     }
 }
 

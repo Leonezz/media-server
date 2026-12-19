@@ -126,7 +126,7 @@ pub fn spawn_protocol_pull_source(
                     kind: "httpflv".into(),
                     target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
-                    bytes_received: report.bytes_received,
+                    bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "status": report.response_head.status,
@@ -162,7 +162,7 @@ pub fn spawn_protocol_pull_source(
                     kind: "httpfmp4".into(),
                     target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
-                    bytes_received: report.bytes_received,
+                    bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "status": report.response_head.status,
@@ -203,7 +203,7 @@ pub fn spawn_protocol_pull_source(
                     kind: "hls".into(),
                     target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
-                    bytes_received: report.bytes_received,
+                    bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "playlists_fetched": report.playlists_fetched,
@@ -246,7 +246,7 @@ pub fn spawn_protocol_pull_source(
                     kind: "dash".into(),
                     target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_emitted,
-                    bytes_received: report.bytes_received,
+                    bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "manifests_fetched": report.manifests_fetched,
@@ -281,7 +281,7 @@ pub fn spawn_protocol_pull_source(
                     kind: "rtmp".into(),
                     target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_received,
-                    bytes_received: report.total_rx_bytes,
+                    bytes_received: Some(report.total_rx_bytes),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "peer_addr": report.peer_addr.to_string(),
@@ -324,7 +324,7 @@ pub fn spawn_protocol_pull_source(
                     kind: "rtsp".into(),
                     target: Some(redact_url(&cfg.url)),
                     frames_emitted: report.frames_received,
-                    bytes_received: report.total_rx_bytes,
+                    bytes_received: Some(report.total_rx_bytes),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "peer_addr": report.peer_addr.to_string(),
@@ -355,7 +355,7 @@ pub fn spawn_protocol_pull_source(
                     WebRtcControl::Client(ClientControl::Stop),
                 );
                 let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
-                with_controls(
+                let report = with_controls(
                     client.pull_with_webrtc_control(&cfg.url, &mut sink, Some(ctrl_rx)),
                     ctrl_tx,
                     whep_controls(&cfg),
@@ -364,8 +364,8 @@ pub fn spawn_protocol_pull_source(
                 Ok(SourceReport {
                     kind: "whep".into(),
                     target: Some(redact_url(&cfg.url)),
-                    frames_emitted: 0,
-                    bytes_received: 0,
+                    frames_emitted: report.frames_delivered,
+                    bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: None,
                 })
@@ -423,12 +423,13 @@ pub fn spawn_protocol_pull_source(
                         })?;
                     drop(stopper);
                     let objects_len = batch.objects.len();
+                    let bytes_received = batch.bytes_received;
                     let frames_len = deliver_fetch(batch, &frame_tx, &cancel).await?;
                     return Ok(SourceReport {
                         kind: "moq-fetch".into(),
                         target: Some(redact_url(&cfg.url)),
                         frames_emitted: frames_len,
-                        bytes_received: 0,
+                        bytes_received: Some(bytes_received),
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         detail: Some(serde_json::json!({ "objects_fetched": objects_len })),
                     });
@@ -442,7 +443,7 @@ pub fn spawn_protocol_pull_source(
                     ctrl_tx.clone(),
                     MoqControl::Client(ClientControl::Stop),
                 );
-                with_controls(
+                let report = with_controls(
                     client.pull_with_moq_control(&cfg.url, sink, Some(ctrl_rx)),
                     ctrl_tx,
                     moq_controls(&cfg),
@@ -454,8 +455,8 @@ pub fn spawn_protocol_pull_source(
                         _ => "moq-quic".into(),
                     },
                     target: Some(redact_url(&cfg.url)),
-                    frames_emitted: 0,
-                    bytes_received: 0,
+                    frames_emitted: report.frames_delivered,
+                    bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: None,
                 })
@@ -584,6 +585,8 @@ async fn standalone_fetch_delivers_the_prefix_and_reports_failed_media() {
             objects: vec![],
             frame_prefix: prefix(),
             decode_result: Err(error.into()),
+            bytes_received: 128,
+            bytes_sent: 64,
         },
         &tx,
         &cancel,
@@ -610,6 +613,8 @@ async fn standalone_fetch_delivers_the_prefix_and_reports_failed_media() {
                 objects: vec![],
                 frame_prefix: prefix(),
                 decode_result: Ok(()),
+                bytes_received: 0,
+                bytes_sent: 0,
             },
             &tx,
             &cancel

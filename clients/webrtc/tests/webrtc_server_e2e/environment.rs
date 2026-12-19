@@ -20,6 +20,7 @@ use stream_center::{
 use stream_types::StreamIdentifier;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::sleep};
 use webrtc_client::{
+    WebRtcSessionReport,
     client::WebRtcClient,
     errors::{WebRtcClientError, WebRtcClientResult},
 };
@@ -133,7 +134,7 @@ impl TestWebRtcEnv {
 pub(super) struct Publisher {
     input: mpsc::Sender<MediaFrame>,
     control: mpsc::Sender<ClientControl>,
-    task: JoinHandle<WebRtcClientResult<()>>,
+    task: JoinHandle<WebRtcClientResult<WebRtcSessionReport>>,
     keyframe: Box<dyn Fn(u64) -> MediaFrame + Send>,
 }
 
@@ -164,10 +165,10 @@ impl Publisher {
         let _ = self.input.try_send(make_opus_frame(timestamp_ms, opus_tag));
     }
 
-    pub(super) async fn stop(self) {
+    pub(super) async fn stop(self) -> WebRtcSessionReport {
         let _ = self.control.send(ClientControl::Stop).await;
         drop(self.input);
-        self.task.await.unwrap().unwrap();
+        self.task.await.unwrap().unwrap()
     }
 }
 
@@ -175,7 +176,7 @@ impl Publisher {
 /// commands must go to the sender for the attempt that delivered the frame.
 pub(super) struct Player<C> {
     control: Arc<Mutex<Option<mpsc::Sender<C>>>>,
-    task: JoinHandle<WebRtcClientResult<()>>,
+    task: JoinHandle<WebRtcClientResult<WebRtcSessionReport>>,
 }
 
 impl<C: Send + 'static> Player<C> {
@@ -189,7 +190,7 @@ impl<C: Send + 'static> Player<C> {
             &'a str,
             &'a mut S,
             mpsc::Receiver<C>,
-        ) -> BoxFuture<'a, WebRtcClientResult<()>>
+        ) -> BoxFuture<'a, WebRtcClientResult<WebRtcSessionReport>>
         + Send
         + 'static,
     ) -> Self {
@@ -222,7 +223,7 @@ impl<C: Send + 'static> Player<C> {
             .expect("active WHEP control channel")
     }
 
-    pub(super) async fn join(self) {
-        self.task.await.unwrap().unwrap();
+    pub(super) async fn join(self) -> WebRtcSessionReport {
+        self.task.await.unwrap().unwrap()
     }
 }
