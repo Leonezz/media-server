@@ -1,8 +1,5 @@
 //! Only a dispatcher owns the receiving half. Each operation has its own typed reply.
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
@@ -25,7 +22,7 @@ pub struct Responder<T> {
     pub(crate) request_span: tracing::Span,
     pub(crate) tx: oneshot::Sender<Result<T, WebRtcSignalingError>>,
     pub(crate) deadline: Instant,
-    pub(crate) decided: Arc<AtomicBool>,
+    pub(crate) decision: MutationDecision,
     pub(crate) _lease: Lease,
     pub(crate) replies: Arc<Semaphore>,
 }
@@ -47,7 +44,7 @@ impl<T> Responder<T> {
     /// Call immediately before the first irreversible operation. A caller
     /// that timed out while queued wins this race and prevents the mutation.
     pub fn begin_mutation(&self) -> bool {
-        !self.is_closed() && !self.decided.swap(true, Ordering::AcqRel)
+        !self.is_closed() && self.decision.begin()
     }
 
     pub async fn closed(&mut self) {
@@ -130,7 +127,7 @@ pub fn test_reply<T>() -> (
         Responder {
             request_span: tracing::Span::none(),
             tx,
-            decided: Arc::default(),
+            decision: MutationDecision::default(),
             deadline: Instant::now() + std::time::Duration::from_secs(10),
             _lease: Lane::new(1, 1).acquire(0).unwrap(),
             replies: Arc::new(Semaphore::new(1024)),

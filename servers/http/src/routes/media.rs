@@ -136,7 +136,10 @@ pub(crate) fn format_playback_query_suffix(
 
 pub(crate) struct Whip(pub AuthorizedRequest<PublishIntent>);
 pub(crate) struct Whep(pub AuthorizedRequest<PlayIntent>);
-pub(crate) struct Resource(pub AuthorizedRequest<ResourceIntent>);
+pub(crate) struct Resource(
+    pub AuthorizedRequest<ResourceIntent>,
+    pub webrtc_signaling::MutationDecision,
+);
 
 pub(super) fn single_header(
     headers: &HeaderMap,
@@ -509,6 +512,10 @@ impl FromRequestParts<HttpServerContext> for Resource {
                 ResourceIntent { session_id, action },
             )
             .await?,
+            parts
+                .extensions
+                .remove::<webrtc_signaling::MutationDecision>()
+                .unwrap_or_default(),
         ))
     }
 }

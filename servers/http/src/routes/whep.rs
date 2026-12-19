@@ -5,7 +5,6 @@ use axum::{
     response::Response,
 };
 use iana_formats::media_types::mime_matches;
-use server_utils::auth::{AuthorizedRequest, ResourceIntent};
 use stream_types::{LayerId, LayerSelection};
 use webrtc_signaling::{WebRtcSelectLayerRequest, WebRtcSelectLayerResponse, WhepPlayRequest};
 
@@ -46,13 +45,9 @@ pub(crate) async fn serve(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .play(req)
         .await
-        .map_err(|err| {
-            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
-                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "whep");
-            }
-            let status = signaling_status(&err);
+        .inspect_err(|err| {
+            let status = signaling_status(err);
             WebRtcSignalingObs::on_offer_rejected(&ctx.observability, "whep", &stream_key, status);
-            err
         })?;
     let (response, lease) = handoff.take_reply()?;
     let mut http = build_sdp_created_response(
@@ -97,7 +92,7 @@ struct SelectLayerBody {
 
 pub(crate) async fn select_layer(
     State(ctx): State<HttpServerContext>,
-    Resource(authorization): Resource,
+    resource: Resource,
     req: Request,
 ) -> HttpServerResult<Json<WebRtcSelectLayerResponse>> {
     if !single_header(req.headers(), header::CONTENT_TYPE)?
@@ -119,23 +114,24 @@ pub(crate) async fn select_layer(
     let id = LayerId::new(parsed.layer).ctx(HttpServerError::SignalingBody, |_| {
         frame!("whep.layer").with_reason(reason!("webrtc.invalid_layer"))
     })?;
-    dispatch_layer_selection(ctx, authorization, LayerSelection::Fixed(id)).await
+    dispatch_layer_selection(ctx, resource, LayerSelection::Fixed(id)).await
 }
 
 pub(crate) async fn reset_layer(
     State(ctx): State<HttpServerContext>,
-    Resource(authorization): Resource,
+    resource: Resource,
 ) -> HttpServerResult<Json<WebRtcSelectLayerResponse>> {
-    dispatch_layer_selection(ctx, authorization, LayerSelection::Auto).await
+    dispatch_layer_selection(ctx, resource, LayerSelection::Auto).await
 }
 
 async fn dispatch_layer_selection(
     ctx: HttpServerContext,
-    authorization: AuthorizedRequest<ResourceIntent>,
+    Resource(authorization, decision): Resource,
     layer: LayerSelection,
 ) -> HttpServerResult<Json<WebRtcSelectLayerResponse>> {
     let req = WebRtcSelectLayerRequest {
         authorization,
+        decision,
         layer,
     };
     let response = ctx

@@ -83,6 +83,7 @@ fn resource(id: &str, action: ResourceAction) -> AuthorizedRequest<ResourceInten
 
 fn delete(id: &str) -> WebRtcDeleteSessionRequest {
     WebRtcDeleteSessionRequest {
+        decision: Default::default(),
         authorization: resource(id, ResourceAction::Delete),
     }
 }
@@ -131,6 +132,7 @@ fn answer_request(offer: &WhepPlayResponse, want_video: bool) -> WebRtcPatchSess
     })
     .unwrap();
     WebRtcPatchSessionRequest {
+        decision: Default::default(),
         authorization: resource(&offer.session_id, ResourceAction::Patch),
         if_match: Some(offer.etag.clone()),
         payload: WebRtcPatchPayload::AnswerSdp(answer.local_sdp),
@@ -267,6 +269,7 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
         let session = opened.unwrap();
         assert!(matches!(
             bus.patch(WebRtcPatchSessionRequest {
+                decision: Default::default(),
                 authorization: resource(&session.session_id, ResourceAction::Patch),
                 if_match: Some(session.etag),
                 payload: WebRtcPatchPayload::TrickleIceSdpFrag("a=end-of-candidates\r\n".into()),
@@ -744,6 +747,7 @@ async fn pinned_layer_uses_its_own_codec_and_cannot_switch_to_another_codec() {
         assert!(response.sdp.contains("VP8/90000"));
         assert!(!response.sdp.contains("VP9/90000"));
         let select = |rid: &str| WebRtcSelectLayerRequest {
+            decision: Default::default(),
             authorization: resource(&response.session_id, ResourceAction::SelectLayer),
             layer: LayerSelection::Fixed(LayerId::new(rid.into()).unwrap()),
         };
@@ -822,12 +826,16 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                 .unwrap();
                 for authorization in [anonymous, resource(id, ResourceAction::Patch)] {
                     let err = bus
-                        .delete(WebRtcDeleteSessionRequest { authorization })
+                        .delete(WebRtcDeleteSessionRequest {
+                            decision: Default::default(),
+                            authorization,
+                        })
                         .await
                         .unwrap_err();
                     assert!(matches!(err, WebRtcSignalingError::Forbidden));
                 }
                 let wrong_action = WebRtcSelectLayerRequest {
+                    decision: Default::default(),
                     authorization: resource(id, ResourceAction::SelectLayer),
                     layer: LayerSelection::Auto,
                 };

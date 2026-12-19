@@ -9,7 +9,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -30,7 +30,7 @@ use server_utils::auth::{AuthorizedRequest, PlayIntent, PublishIntent, ResourceI
 pub enum WebRtcSignalingError {
     #[error("signaling service unavailable")]
     Unavailable,
-    #[error("signaling deadline reached after admission")]
+    #[error("signaling mutation outcome unknown")]
     OutcomeUnknown,
     #[error("resource access forbidden")]
     Forbidden,
@@ -92,6 +92,7 @@ pub enum WebRtcPatchPayload {
 
 #[derive(Clone)]
 pub struct WebRtcPatchSessionRequest {
+    pub decision: MutationDecision,
     pub authorization: AuthorizedRequest<ResourceIntent>,
     pub if_match: Option<String>,
     pub payload: WebRtcPatchPayload,
@@ -107,6 +108,7 @@ pub enum WebRtcPatchSessionResponse {
 
 #[derive(Debug, Clone)]
 pub struct WebRtcDeleteSessionRequest {
+    pub decision: MutationDecision,
     pub authorization: AuthorizedRequest<ResourceIntent>,
 }
 
@@ -117,6 +119,7 @@ pub struct WebRtcDeleteSessionResponse {
 
 #[derive(Debug, Clone)]
 pub struct WebRtcSelectLayerRequest {
+    pub decision: MutationDecision,
     pub authorization: AuthorizedRequest<ResourceIntent>,
     pub layer: LayerSelection,
 }
@@ -197,12 +200,39 @@ fn deadline<T>(request: &AuthorizedRequest<T>) -> Instant {
     request.grant().expires_at.map_or(limit, |t| t.min(limit))
 }
 
-// Exactly one side can win the transition out of the queued state.
-fn abandon(decided: &AtomicBool) -> WebRtcSignalingError {
-    if decided.swap(true, Ordering::AcqRel) {
-        WebRtcSignalingError::OutcomeUnknown
-    } else {
-        WebRtcSignalingError::Unavailable
+/// One control operation shares this decision between its caller and responder.
+/// A timeout, caller shutdown or closed reply must all race the same commit.
+#[derive(Clone, Debug, Default)]
+pub struct MutationDecision(Arc<AtomicU8>);
+
+impl MutationDecision {
+    const QUEUED: u8 = 0;
+    const STARTED: u8 = 1;
+    const ABANDONED: u8 = 2;
+
+    fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::QUEUED,
+                Self::STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Stop waiting and prevent a queued mutation. Once the owner has started
+    /// committing, the caller cannot assume that retrying is safe.
+    pub fn abandon(&self) -> WebRtcSignalingError {
+        match self.0.compare_exchange(
+            Self::QUEUED,
+            Self::ABANDONED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Err(Self::STARTED) => WebRtcSignalingError::OutcomeUnknown,
+            _ => WebRtcSignalingError::Unavailable,
+        }
     }
 }
 
@@ -218,16 +248,16 @@ impl WebRtcSignaling {
         request: R,
         bytes: usize,
         command: fn(Call<R, T>) -> Command,
+        decision: MutationDecision,
     ) -> Result<T, WebRtcSignalingError> {
         if deadline <= Instant::now() {
             return Err(WebRtcSignalingError::Unavailable);
         }
         let (tx, rx) = oneshot::channel();
-        let decided = Arc::<AtomicBool>::default();
         let responder = Responder {
             request_span: tracing::Span::current(),
             tx,
-            decided: decided.clone(),
+            decision: decision.clone(),
             deadline,
             _lease: lane.acquire(bytes)?,
             replies: self.replies.clone(),
@@ -237,7 +267,7 @@ impl WebRtcSignaling {
             .map_err(|_| WebRtcSignalingError::Unavailable)?;
         match timeout_at(deadline, rx).await {
             Ok(Ok(reply)) => reply,
-            _ => Err(abandon(&decided)),
+            _ => Err(decision.abandon()),
         }
     }
 
@@ -252,6 +282,7 @@ impl WebRtcSignaling {
             req,
             bytes,
             Command::Publish,
+            MutationDecision::default(),
         )
         .await
     }
@@ -267,6 +298,7 @@ impl WebRtcSignaling {
             req,
             bytes,
             Command::Play,
+            MutationDecision::default(),
         )
         .await
     }
@@ -281,12 +313,14 @@ impl WebRtcSignaling {
             }
         } + req.if_match.as_ref().map_or(0, String::len)
             + req.authorization.payload().session_id.len();
+        let decision = req.decision.clone();
         self.dispatch(
             &self.control,
             deadline(&req.authorization),
             req,
             bytes,
             Command::Patch,
+            decision,
         )
         .await
     }
@@ -300,12 +334,14 @@ impl WebRtcSignaling {
                 LayerSelection::Auto => 0,
                 LayerSelection::Fixed(id) => id.as_str().len(),
             };
+        let decision = req.decision.clone();
         self.dispatch(
             &self.control,
             deadline(&req.authorization),
             req,
             bytes,
             Command::SelectLayer,
+            decision,
         )
         .await
     }
@@ -315,12 +351,14 @@ impl WebRtcSignaling {
         req: WebRtcDeleteSessionRequest,
     ) -> Result<WebRtcDeleteSessionResponse, WebRtcSignalingError> {
         let bytes = req.authorization.payload().session_id.len();
+        let decision = req.decision.clone();
         self.dispatch(
             &self.close,
             deadline(&req.authorization),
             req,
             bytes,
             Command::Delete,
+            decision,
         )
         .await
     }
@@ -334,11 +372,11 @@ mod tests {
     async fn queued_timeout_prevents_commit_and_committed_timeout_is_unknown() {
         for commit_first in [false, true] {
             let (tx, _rx) = oneshot::channel();
-            let decided = Arc::<AtomicBool>::default();
+            let decision = MutationDecision::default();
             let responder = Responder::<()> {
                 request_span: tracing::Span::none(),
                 tx,
-                decided: decided.clone(),
+                decision: decision.clone(),
                 deadline: Instant::now() + Duration::from_secs(1),
                 _lease: Lane::new(1, 1).acquire(0).unwrap(),
                 replies: Arc::new(Semaphore::new(1)),
@@ -346,16 +384,20 @@ mod tests {
             if commit_first {
                 assert!(responder.begin_mutation());
                 assert!(matches!(
-                    abandon(&decided),
+                    decision.abandon(),
                     WebRtcSignalingError::OutcomeUnknown
                 ));
             } else {
                 assert!(matches!(
-                    abandon(&decided),
+                    decision.abandon(),
                     WebRtcSignalingError::Unavailable
                 ));
             }
             assert!(!responder.begin_mutation());
+            assert_eq!(
+                matches!(decision.abandon(), WebRtcSignalingError::OutcomeUnknown),
+                commit_first
+            );
         }
     }
 

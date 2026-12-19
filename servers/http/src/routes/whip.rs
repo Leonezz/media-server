@@ -92,13 +92,9 @@ pub(crate) async fn serve(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .publish(req)
         .await
-        .map_err(|err| {
-            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
-                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "whip");
-            }
-            let status = signaling_status(&err);
+        .inspect_err(|err| {
+            let status = signaling_status(err);
             WebRtcSignalingObs::on_offer_rejected(&ctx.observability, "whip", &stream_key, status);
-            err
         })?;
     let (response, lease) = handoff.take_reply()?;
     let http = build_sdp_created_response(
@@ -123,17 +119,20 @@ pub(crate) async fn serve(
 
 pub(crate) async fn delete_resource(
     State(ctx): State<HttpServerContext>,
-    Resource(authorization): Resource,
+    Resource(authorization, decision): Resource,
 ) -> HttpServerResult<StatusCode> {
     let session_id = authorization.payload().session_id.clone();
     let response = ctx
         .signaling
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-        .delete(WebRtcDeleteSessionRequest { authorization })
+        .delete(WebRtcDeleteSessionRequest {
+            authorization,
+            decision,
+        })
         .await?;
-    WebRtcSignalingObs::on_deleted(&ctx.observability, &session_id, response.deleted);
     Ok(if response.deleted {
+        WebRtcSignalingObs::on_deleted(&ctx.observability, &session_id);
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
@@ -142,7 +141,7 @@ pub(crate) async fn delete_resource(
 
 pub(crate) async fn patch_resource(
     State(ctx): State<HttpServerContext>,
-    Resource(authorization): Resource,
+    Resource(authorization, decision): Resource,
     req: Request,
 ) -> HttpServerResult<Response> {
     let if_match = single_header(req.headers(), header::IF_MATCH)?.map(str::to_owned);
@@ -164,6 +163,7 @@ pub(crate) async fn patch_resource(
     let session_id = authorization.payload().session_id.clone();
     let req = WebRtcPatchSessionRequest {
         authorization,
+        decision,
         if_match,
         payload,
     };
@@ -173,13 +173,9 @@ pub(crate) async fn patch_resource(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .patch(req)
         .await
-        .map_err(|err| {
-            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
-                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "patch");
-            }
-            let status = signaling_status(&err);
+        .inspect_err(|err| {
+            let status = signaling_status(err);
             WebRtcSignalingObs::on_patched(&ctx.observability, &session_id, status, kind);
-            err
         })?;
     match reply {
         WebRtcPatchSessionResponse::NoContent => {

@@ -387,6 +387,120 @@ async fn paths_and_parameters_have_one_unambiguous_representation() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn authorization_outage_is_reported_once_before_any_body_or_dispatch() {
+    #[derive(Debug)]
+    struct Slow;
+    impl Authenticator for Slow {
+        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let (bus, mut dispatcher) = channel();
+    let app = router(
+        AdmissionService::new(Arc::new(Slow), Arc::new(Policy::default())),
+        bus,
+        &StreamCenter::new(),
+    );
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let stream = futures::stream::poll_fn::<Result<Bytes, std::io::Error>, _>(|_| {
+        panic!("read denied body")
+    });
+    let mut req = request(
+        Method::POST,
+        "/webrtc/v1/whip/live/PRIVATE_STREAM",
+        Body::from_stream(stream),
+    );
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer PRIVATE_TOKEN".parse().unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(dispatcher.recv().await.is_none());
+    let text = logs.contents();
+    assert_eq!(
+        text.matches("code=\"auth.unavailable\"").count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("PRIVATE"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn resource_shutdown_cannot_hide_a_committed_mutation_or_start_a_queued_one() {
+    use tokio_util::sync::CancellationToken;
+
+    for (method, suffix) in [
+        (Method::DELETE, ""),
+        (Method::PATCH, ""),
+        (Method::PATCH, "/layer"),
+        (Method::DELETE, "/layer"),
+    ] {
+        for committed in [false, true] {
+            let stop = CancellationToken::new();
+            let (bus, mut dispatcher) = channel();
+            let app = router(
+                AdmissionService::local_development(),
+                bus,
+                &StreamCenter::new(),
+            );
+            let path = format!("/webrtc/v1/resource/session{suffix}");
+            let (content_type, body) = if suffix.is_empty() {
+                ("application/sdp", "v=0\r\n")
+            } else {
+                ("application/json", r#"{"layer":"low"}"#)
+            };
+            let mut req = request(method.clone(), &path, Body::from(body));
+            req.extensions_mut().insert(stop.clone());
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            let mut response = Box::pin(app.oneshot(req));
+            let command = tokio::select! {
+                command = dispatcher.recv() => command.unwrap(),
+                res = &mut response => panic!("early response {res:?}"),
+            };
+            let begin = || match &command {
+                Command::Patch(call) => call.responder.begin_mutation(),
+                Command::Delete(call) => call.responder.begin_mutation(),
+                Command::SelectLayer(call) => call.responder.begin_mutation(),
+                _ => panic!("unexpected open"),
+            };
+            if committed {
+                assert!(begin());
+            }
+            stop.cancel();
+            let res = response.await.unwrap();
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = to_bytes(res.into_body(), 1024).await.unwrap();
+            if committed {
+                assert_eq!(
+                    &body[..],
+                    br#"{"code":"outcome_unknown"}"#,
+                    "{method} {suffix}"
+                );
+            } else {
+                assert!(body.is_empty());
+            }
+            assert!(!begin());
+        }
+    }
+}
+
 #[tokio::test]
 async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization() {
     let policy = Arc::new(Policy::default());
