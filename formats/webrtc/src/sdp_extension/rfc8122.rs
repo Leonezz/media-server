@@ -40,42 +40,28 @@ impl SdpAttributeExtension for Fingerprint {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::TextInspect for Fingerprint {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let s = cursor.remaining_str();
-        let (hash_func, value) = s
-            .trim()
-            .split_once(' ')
-            .ok_or_else(|| format!("invalid fingerprint attribute: {}", s))?;
-        let hash_func = cursor.try_map_str(f.hash_func, hash_func, |h| {
-            Ok::<_, String>(h.to_lowercase())
-        })?;
-        let value =
-            cursor.try_map_str(f.value, value.trim(), |v| Ok::<_, String>(v.to_uppercase()))?;
+        let mut parts = cursor.remaining_str().trim().splitn(2, ' ');
+        let hash =
+            super::required_token(cursor, f.hash_func, parts.next(), "fingerprint.hash_func")?;
+        let value = super::required_token(cursor, f.value, parts.next(), "fingerprint.value")?;
+        let hash_func = cursor.record_str(f.hash_func, hash).to_lowercase();
+        let value = cursor.record_str(f.value, value.trim()).to_uppercase();
         Ok(Self { hash_func, value })
     }
 }
 
 impl FromStr for Fingerprint {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
     }
@@ -107,14 +93,14 @@ impl SetupRole {
 }
 
 impl FromStr for SetupRole {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_lowercase().as_str() {
             "active" => Ok(Self::Active),
             "passive" => Ok(Self::Passive),
             "actpass" => Ok(Self::Actpass),
             "holdconn" => Ok(Self::Holdconn),
-            other => Err(format!("unknown dtls setup role: {}", other)),
+            _ => Err(SDPError::InvalidAttributeExtension("setup.role")),
         }
     }
 }
@@ -139,18 +125,9 @@ impl SdpAttributeExtension for Setup {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse::<SetupRole>()
-                    .map(Self)
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?
+            .parse()
+            .map(Self)
     }
 }
 

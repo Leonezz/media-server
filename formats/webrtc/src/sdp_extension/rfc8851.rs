@@ -40,16 +40,13 @@ impl RidDirection {
 }
 
 impl FromStr for RidDirection {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "send" => Ok(Self::Send),
             "recv" => Ok(Self::Recv),
-            other => Err(format!(
-                "invalid rid direction '{}': expected 'send' or 'recv'",
-                other
-            )),
+            _ => Err(SDPError::InvalidAttributeExtension("rid.direction")),
         }
     }
 }
@@ -142,36 +139,24 @@ impl SdpAttributeExtension for Rid {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::InspectLabel for RidDirection {}
 
 impl wire_codec::TextInspect for Rid {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let s = cursor.remaining_str();
-        let trimmed = s.trim();
-        let (id_tok, rest) = trimmed
-            .split_once(char::is_whitespace)
-            .ok_or_else(|| format!("missing direction in a=rid: '{}'", s))?;
+        let mut parts = cursor.remaining_str().trim().splitn(2, char::is_whitespace);
+        let id_tok = super::required_token(cursor, f.id, parts.next(), "rid.id")?;
+        let rest = super::required_token(cursor, f.direction, parts.next(), "rid.direction")?;
         let id = cursor.try_map_str(f.id, id_tok, |tok| {
             if !is_valid_rid_id(tok) {
-                return Err(format!("invalid rid-id '{}'", tok));
+                return Err(SDPError::InvalidAttributeExtension("rid.id"));
             }
             Ok(tok.to_owned())
         })?;
@@ -184,9 +169,7 @@ impl wire_codec::TextInspect for Rid {
             None => (rest, None),
         };
         let direction: RidDirection = cursor.try_map_str(f.direction, dir_str, |v| v.parse())?;
-        let params = params_str
-            .map(|p| cursor.try_map_str(f.params, p, |v| Ok::<_, String>(v.to_owned())))
-            .transpose()?;
+        let params = params_str.map(|p| cursor.record_str(f.params, p).to_owned());
         Ok(Self {
             id,
             direction,
@@ -196,7 +179,7 @@ impl wire_codec::TextInspect for Rid {
 }
 
 impl FromStr for Rid {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
