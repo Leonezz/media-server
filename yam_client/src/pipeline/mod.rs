@@ -227,10 +227,14 @@ async fn finish_sinks(
         })
         .collect();
     if !files.is_empty() || matches!(tap, ClientTap::Jsonl(_)) {
+        // Dropping a blocking task's join handle only detaches it. Revoke this
+        // batch until publish_recordings passes its final pre-install check.
+        let commit = cancel.child_token();
+        let _cancel_on_drop = commit.clone().drop_guard();
         join_result(
             tokio::task::spawn_blocking(move || {
                 files.extend(tap.finish()?);
-                publish_recordings(files, &cancel)
+                publish_recordings(files, &commit)
             })
             .await,
         )?;
