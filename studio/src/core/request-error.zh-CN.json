@@ -1,0 +1,21 @@
+{
+  "actions": {
+    "snapshot": "无法刷新监控快照",
+    "profile": "CPU 采样失败",
+    "metrics": "无法拉取 /metrics",
+    "prometheus": "Prometheus 查询失败",
+    "jaeger": "无法请求 OpenTelemetry / Jaeger API"
+  },
+  "reasons": {
+    "network": "无法连接服务",
+    "body": "无法读取响应内容",
+    "invalidJson": "响应不是有效的 JSON",
+    "queryRejected": "服务端拒绝了 PromQL 查询",
+    "invalidResponse": "响应结构无效",
+    "eventStreamMissing": "响应缺少事件流",
+    "targetChanged": "服务器目标已变更",
+    "timeout": "请求超时",
+    "unexpected": "无法处理响应"
+  },
+  "noJaegerTraces": "已连接 Jaeger，当前服务暂无 Trace 数据"
+}
