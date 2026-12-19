@@ -8,6 +8,8 @@ use wire_codec::{
     WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     nalu::{HevcNalUnit, HevcNaluType},
@@ -327,7 +329,7 @@ impl From<HevcTemporalLayerCount> for u8 {
 impl InspectLabel for HevcTemporalLayerCount {}
 
 /// NALU array inside `HEVCDecoderConfigurationRecord` (e.g. `VPS`, `SPS`, `PPS`, or `SEI`).
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hevc_parameter_set_array")]
 #[wire_scope(array_header)]
 #[wire_transient(reserved_1bit)]
@@ -339,6 +341,16 @@ pub struct HevcParameterSetArray {
     #[wire(rename = "NAL_unit_type")]
     pub nal_unit_type: HevcNaluType,
     pub nalus: Vec<Bytes>,
+}
+
+impl std::fmt::Debug for HevcParameterSetArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HevcParameterSetArray")
+            .field("array_completeness", &self.array_completeness)
+            .field("nal_unit_type", &self.nal_unit_type)
+            .field("count", &self.nalus.len())
+            .finish()
+    }
 }
 
 /// Normative ISO/IEC 14496-15 §8.3.3.1.2 `HEVCDecoderConfigurationRecord` (`hvcC`).
@@ -426,12 +438,64 @@ impl HevcDecoderConfigurationRecord {
         }
     }
 
-    pub fn first_nalu_of_type(&self, target: HevcNaluType) -> Option<HevcNalUnit> {
-        self.arrays
-            .iter()
-            .filter(|a| a.nal_unit_type == target)
-            .flat_map(|a| a.nalus.iter())
-            .find_map(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
+    /// Check the bounds of the hvcC layout without interpreting the inner
+    /// NAL payloads. Raw records stay available for inspection and repair.
+    pub fn validate_layout(&self) -> HevcCodecResult<()> {
+        fn length(value: usize, max: usize) -> Result<(), WireCodecError> {
+            if value > max {
+                return Err(WireCodecError::LengthOverflow { value, max });
+            }
+            Ok(())
+        }
+        for (field, depth) in [
+            ("bit_depth_luma", self.bit_depth_luma),
+            ("bit_depth_chroma", self.bit_depth_chroma),
+        ] {
+            if depth.minus8() > 7 {
+                return Err(HevcCodecError::HvccBitDepth {
+                    field,
+                    bits: depth.get(),
+                    origin: yams_diagnostics::SourceLocation::caller(),
+                });
+            }
+        }
+        length(self.arrays.len(), u8::MAX as usize).ctx(HevcCodecError::HvccLength, |e| {
+            frame!("hevc.hvcc_length", field = "num_arrays").with_reason(e.diagnostic())
+        })?;
+        for (array, entry) in self.arrays.iter().enumerate() {
+            length(entry.nalus.len(), u16::MAX as usize).ctx(HevcCodecError::HvccLength, |e| {
+                frame!("hevc.hvcc_length", field = "num_nalus", array).with_reason(e.diagnostic())
+            })?;
+            for (index, nalu) in entry.nalus.iter().enumerate() {
+                length(nalu.len(), u16::MAX as usize).ctx(HevcCodecError::HvccLength, |e| {
+                    frame!(
+                        "hevc.hvcc_length",
+                        field = "nal_unit_length",
+                        array,
+                        index,
+                        kind = entry.nal_unit_type.as_u8()
+                    )
+                    .with_reason(e.diagnostic())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the first advertised entry. A damaged first entry cannot be
+    /// substituted by a later one because that would change selection.
+    pub fn first_nalu_of_type(&self, target: HevcNaluType) -> HevcCodecResult<Option<HevcNalUnit>> {
+        let Some(raw) = self.first_raw_of_type(target) else {
+            return Ok(None);
+        };
+        let nalu = HevcNalUnit::decode_exact(raw.clone())?;
+        if nalu.header.nal_unit_type != target {
+            return Err(HevcCodecError::UnexpectedNaluType {
+                expected: target,
+                actual: nalu.header.nal_unit_type,
+            });
+        }
+        Ok(Some(nalu))
     }
 
     pub fn first_raw_of_type(&self, target: HevcNaluType) -> Option<&Bytes> {
@@ -641,6 +705,8 @@ impl WireEncode for HevcDecoderConfigurationRecord {
     type Error = HevcCodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        // Check all widths before appending any part of this record.
+        self.validate_layout()?;
         writer.write_u8(HVCC_CONFIGURATION_VERSION);
         let ptl = &self.profile_tier_level;
         let b1 = (ptl.general_profile_space.as_u8() << 6)
@@ -654,8 +720,8 @@ impl WireEncode for HevcDecoderConfigurationRecord {
         writer.write_u16_be(0xF000 | self.min_spatial_segmentation_idc.get());
         writer.write_u8(0xFC | self.parallelism_type.as_u8());
         writer.write_u8(0xFC | self.chroma_format.as_u8());
-        writer.write_u8(0xF8 | (self.bit_depth_luma.minus8() & 0x07));
-        writer.write_u8(0xF8 | (self.bit_depth_chroma.minus8() & 0x07));
+        writer.write_u8(0xF8 | self.bit_depth_luma.minus8());
+        writer.write_u8(0xF8 | self.bit_depth_chroma.minus8());
         writer.write_u16_be(self.avg_frame_rate);
 
         let b21 = (self.constant_frame_rate.as_u8() << 6)
@@ -664,28 +730,13 @@ impl WireEncode for HevcDecoderConfigurationRecord {
             | (self.length_size.minus_one() & 0x03);
         writer.write_u8(b21);
 
-        let num_arrays =
-            u8::try_from(self.arrays.len()).map_err(|_| WireCodecError::LengthOverflow {
-                value: self.arrays.len(),
-                max: u8::MAX as usize,
-            })?;
-        writer.write_u8(num_arrays);
+        writer.write_u8(self.arrays.len() as u8);
         for arr in &self.arrays {
             let hdr = ((arr.array_completeness as u8) << 7) | (arr.nal_unit_type.as_u8() & 0x3F);
             writer.write_u8(hdr);
-            let num_nalus =
-                u16::try_from(arr.nalus.len()).map_err(|_| WireCodecError::LengthOverflow {
-                    value: arr.nalus.len(),
-                    max: u16::MAX as usize,
-                })?;
-            writer.write_u16_be(num_nalus);
+            writer.write_u16_be(arr.nalus.len() as u16);
             for nalu in &arr.nalus {
-                let nalu_len =
-                    u16::try_from(nalu.len()).map_err(|_| WireCodecError::LengthOverflow {
-                        value: nalu.len(),
-                        max: u16::MAX as usize,
-                    })?;
-                writer.write_u16_be(nalu_len);
+                writer.write_u16_be(nalu.len() as u16);
                 writer.write_slice(nalu);
             }
         }

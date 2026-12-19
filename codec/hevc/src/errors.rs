@@ -1,7 +1,8 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum HevcCodecError {
     #[error("wire codec error: {0}")]
@@ -34,6 +35,15 @@ pub enum HevcCodecError {
         reason: String,
     },
 
+    #[error("HEVC {field} of {bits} bits cannot be represented in hvcC")]
+    HvccBitDepth {
+        field: &'static str,
+        bits: u8,
+        origin: yams_diagnostics::SourceLocation,
+    },
+    #[context]
+    #[error("HEVC decoder record exceeds its wire length field")]
+    HvccLength,
     #[error("unsupported HEVCDecoderConfigurationRecord configurationVersion: {0} (expected 1)")]
     UnsupportedHvccVersion(u8),
 
@@ -72,6 +82,12 @@ impl Diagnostic for HevcCodecError {
                 };
                 reason!("hevc.parameter_set", field)
             }
+            Self::HvccBitDepth {
+                field,
+                bits,
+                origin,
+            } => reason!("hevc.hvcc_bit_depth", field, bits, max = 15u8).with_origin(origin),
+            Self::HvccLength(ref e) => e.diagnostic_or("hevc.hvcc_length"),
             Self::UnsupportedHvccVersion(version) => reason!("hevc.config_version", version),
             Self::InvalidNaluLengthSizeMinusOne(length_minus_one) => {
                 reason!("hevc.length_size", length_minus_one)

@@ -154,17 +154,18 @@ impl HevcParameterSets {
             record: &mut HevcDecoderConfigurationRecord,
             kind: HevcNaluType,
             table: &SetTable<T, N>,
-            id: impl Fn(&HevcNalUnit) -> Option<u8>,
+            id: impl Fn(&HevcNalUnit) -> HevcCodecResult<u8>,
         ) -> HevcCodecResult<()> {
             let Some(table) = table else { return Ok(()) };
             let mut seen = [false; N];
             for array in record.arrays.iter_mut().filter(|a| a.nal_unit_type == kind) {
                 for bytes in &mut array.nalus {
                     let unit = HevcNalUnit::decode_exact(bytes.clone())?;
-                    if unit.header.layer_id == HevcLayerId::BASE
-                        && let Some(i) = id(&unit).map(usize::from)
-                        && let Some(replacement) = &table[i]
-                    {
+                    if unit.header.layer_id != HevcLayerId::BASE {
+                        continue;
+                    }
+                    let i = usize::from(id(&unit)?);
+                    if let Some(replacement) = &table[i] {
                         *bytes = replacement.nalu.encode_to_bytes()?;
                         seen[i] = true;
                     }
@@ -205,20 +206,18 @@ impl HevcParameterSets {
         }
         let mut record = base.clone();
         merge(&mut record, HevcNaluType::VpsNut, &self.vps, |n| {
-            HevcVps::from_nalu(n).ok().map(|p| p.vps_id.get())
+            HevcVps::from_nalu(n).map(|p| p.vps_id.get())
         })?;
         merge(&mut record, HevcNaluType::SpsNut, &self.sps, |n| {
-            HevcSps::from_nalu(n).ok().map(|p| p.sps_id.get())
+            HevcSps::from_nalu(n).map(|p| p.sps_id.get())
         })?;
         merge(&mut record, HevcNaluType::PpsNut, &self.pps, |n| {
-            HevcPps::from_nalu(n).ok().map(|p| p.pps_id.get())
+            HevcPps::from_nalu(n).map(|p| p.pps_id.get())
         })?;
-        let Some(pps) = record
-            .first_nalu_of_type(HevcNaluType::PpsNut)
-            .and_then(|n| HevcPps::from_nalu(&n).ok())
-        else {
+        let Some(pps) = record.first_nalu_of_type(HevcNaluType::PpsNut)? else {
             return Ok(None);
         };
+        let pps = HevcPps::from_nalu(&pps)?;
         let Some(s) = self
             .sps
             .as_ref()
@@ -234,6 +233,7 @@ impl HevcParameterSets {
         record.num_temporal_layers =
             HevcTemporalLayerCount::from_3bits(s.max_sub_layers_minus1.get() + 1);
         record.temporal_id_nested = s.temporal_id_nesting_flag;
+        record.validate_layout()?;
         Ok(Some(record))
     }
 
@@ -841,6 +841,35 @@ mod tests {
             vec![HevcPps::default().to_nalu().encode_to_bytes().unwrap()],
             &sps,
         )
+    }
+
+    #[test]
+    fn broken_first_entry_is_distinct_from_absence_and_does_not_replace_a_snapshot() {
+        let mut base = config();
+        let original = base.clone();
+        let sets = HevcParameterSets::from_hvcc(&base);
+        assert!(
+            base.first_nalu_of_type(HevcNaluType::PrefixSeiNut)
+                .unwrap()
+                .is_none()
+        );
+        let pps = base
+            .arrays
+            .iter_mut()
+            .find(|a| a.nal_unit_type == HevcNaluType::PpsNut)
+            .unwrap();
+        pps.nalus
+            .insert(0, Bytes::from_static(b"\x44\0PRIVATE_NAL"));
+        assert!(!format!("{base:?}").contains("PRIVATE_NAL"));
+        assert!(matches!(
+            base.first_nalu_of_type(HevcNaluType::PpsNut),
+            Err(HevcCodecError::InvalidTemporalIdPlus1(0))
+        ));
+        assert!(matches!(
+            sets.decoder_record(&base),
+            Err(HevcCodecError::InvalidTemporalIdPlus1(0))
+        ));
+        assert_eq!(sets.decoder_record(&original).unwrap().unwrap(), original);
     }
 
     #[test]
