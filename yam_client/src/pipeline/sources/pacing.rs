@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use media_core::MediaFrame;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::PaceMode;
@@ -40,6 +41,7 @@ pub struct LoopPacer {
     first_pts_ns: Option<u64>,
     last_rel_ns: u64,
     base_offset_ns: u64,
+    frames_emitted: u64,
 }
 
 impl LoopPacer {
@@ -49,6 +51,7 @@ impl LoopPacer {
             first_pts_ns: None,
             last_rel_ns: 0,
             base_offset_ns: 0,
+            frames_emitted: 0,
         }
     }
 
@@ -63,9 +66,38 @@ impl LoopPacer {
         self.loop_wall_start = Instant::now();
     }
 
+    pub fn frames_emitted(&self) -> u64 {
+        self.frames_emitted
+    }
+
+    /// A stop can interrupt either pacing or a full channel. Count media only
+    /// after it has been accepted, including across repeated passes.
+    pub async fn send(
+        &mut self,
+        mut frame: MediaFrame,
+        pace: PaceMode,
+        cancel: &CancellationToken,
+        tx: &mpsc::Sender<MediaFrame>,
+    ) -> bool {
+        if !self.pace_and_shift(&mut frame, pace, cancel).await {
+            return false;
+        }
+        let media = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            result = tx.send(frame) => {
+                if result.is_ok() && media {
+                    self.frames_emitted += 1;
+                }
+                result.is_ok()
+            }
+        }
+    }
+
     /// Wait until `frame`'s presentation schedule when `pace == PaceMode::Realtime`,
     /// then shift timestamps cleanly across loop boundaries. Returns `false` if cancelled.
-    pub async fn pace_and_shift(
+    async fn pace_and_shift(
         &mut self,
         frame: &mut MediaFrame,
         pace: PaceMode,

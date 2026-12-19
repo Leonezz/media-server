@@ -55,6 +55,8 @@ webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
+tracing-subscriber = { workspace = true }
 client-utils = { workspace = true, features = ["test-support"] }
 http-server = { workspace = true }
 moq-server = { workspace = true }

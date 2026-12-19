@@ -10,6 +10,7 @@ use media_core::MediaFrame;
 use serde::Serialize;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use yams_diagnostics::{log_failure, log_task_exit};
 
 use crate::{
     errors::{ClientError, ClientResult},
@@ -119,7 +120,18 @@ async fn join_stoppable<T>(
         Ok(result) => join_result(result),
         Err(_) => {
             task.abort();
-            let _ = task.await;
+            match task.await {
+                Err(join) if !join.is_cancelled() => log_task_exit!("client.abort_worker", &join),
+                Ok(Err(err)) if !err.is_cancelled() => log_failure!(
+                    WARN,
+                    "client.abort_worker",
+                    &err,
+                    err.reason(),
+                    "worker failed after shutdown deadline",
+                    phase = phase
+                ),
+                _ => {}
+            }
             Err(ClientError::Timeout(phase))
         }
     }
@@ -133,8 +145,15 @@ fn spawn_cancel_bridge<C: Send + 'static>(
 ) -> AbortOnDropHandle<()> {
     AbortOnDropHandle::new(tokio::spawn(async move {
         cancel.cancelled().await;
-        // A full control channel must not prevent escalation.
-        let _ = tx.try_send(stop_cmd);
+        // A closed control channel can mean the protocol already finished.
+        // A full one must not delay the hard cancellation deadline.
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(stop_cmd) {
+            tracing::debug!(
+                operation = "client.stop",
+                code = "client.control_full",
+                "stop command could not be queued, retaining hard cancellation deadline"
+            );
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
         hard_cancel.cancel();
     }))

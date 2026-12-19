@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::{FileInputFormat, GlobalOpts, OutputFormat, PipeArgs},
-    commands::spawn_ctrl_c_cancel,
+    commands::with_ctrl_c,
     errors::ClientResult,
     pipeline::{
         PipelineReport, run_with_tap,
@@ -110,7 +110,6 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         }
     };
 
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let sinks = outputs
         .into_iter()
         .map(|output| match output {
@@ -136,9 +135,15 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         })
         .collect();
 
-    let report = run_with_tap(source, sinks, args.duration, args.max_frames, cancel, tap).await;
-    ctrl_c.abort();
-    report
+    let pipeline = run_with_tap(
+        source,
+        sinks,
+        args.duration,
+        args.max_frames,
+        cancel.clone(),
+        tap,
+    );
+    with_ctrl_c(&cancel, pipeline).await
 }
 
 pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {

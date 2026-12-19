@@ -7,9 +7,15 @@ use http_server::{
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
 use stream_center::stream_center::StreamCenter;
-use tokio::{net::TcpListener, signal, sync::watch, task::JoinSet, time::timeout};
+use tokio::{
+    net::TcpListener,
+    signal,
+    sync::watch,
+    task::JoinSet,
+    time::{Instant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
-use yams_diagnostics::{ResultExt, log_failure};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 pub mod cli;
 pub mod config;
@@ -19,6 +25,8 @@ use config::AppConfig;
 use errors::{AppError, AppResult};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+// Included in each stage's budget so aborting never grants a fresh deadline.
+const REAP_RESERVE: Duration = Duration::from_millis(100);
 
 pub async fn app_run(config: AppConfig) -> AppResult<()> {
     let obs_hub = ObservabilityHub::with_defaults();
@@ -102,7 +110,7 @@ struct Startup {
     running: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 impl Startup {
-    fn spawn<E: Error + Send + Sync + 'static>(
+    fn spawn<E: Error + Diagnostic + Send + Sync + 'static>(
         &mut self,
         services: &mut Services,
         name: &'static str,
@@ -145,11 +153,18 @@ impl Startup {
         acknowledgements: Vec<tokio::sync::oneshot::Receiver<()>>,
     ) -> AppResult<()> {
         for ack in acknowledgements {
+            let exit = app.next_exit();
+            tokio::pin!(exit);
             tokio::select! {
                 biased;
-                Some(exit)=app.center.join_next()=>return Err(unexpected_exit(exit)),
-                Some(exit)=app.protocols.join_next()=>return Err(unexpected_exit(exit)),
-                result=ack=>result.map_err(|_|AppError::UnexpectedExit("startup"))?,
+                error = &mut exit => return Err(error),
+                result = ack => {
+                    // The only sender belongs to a supervised task. On failure
+                    // it can drop before JoinSet publishes the task's result.
+                    if result.is_err() {
+                        return Err(exit.await);
+                    }
+                }
             }
         }
         Ok(())
@@ -365,27 +380,54 @@ impl Application {
         Ok(app)
     }
 
+    async fn next_exit(&mut self) -> AppError {
+        tokio::select! {
+            Some(exit) = self.protocols.join_next() => unexpected_exit(exit),
+            Some(exit) = self.center.join_next() => unexpected_exit(exit),
+            else => AppError::UnexpectedExit("all services"),
+        }
+    }
+
     async fn run_until(mut self, stop: impl Future<Output = io::Result<()>>) -> AppResult<()> {
         let mut result = tokio::select! {
             signal = stop => signal.at(AppError::Signal),
-            Some(exit) = self.protocols.join_next() => Err(unexpected_exit(exit)),
-            Some(exit) = self.center.join_next() => Err(unexpected_exit(exit)),
+            error = self.next_exit() => Err(error),
         };
 
         self.discovery.send_modify(withdraw);
         // Reserve the final second for the center even when a protocol
         // cannot drain. Never wait unboundedly for a cancelled task to join.
-        let center_budget = SHUTDOWN_TIMEOUT / 5;
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let protocol_deadline = deadline - SHUTDOWN_TIMEOUT / 5;
         self.stop_protocols.cancel();
         drain(
             &mut self.protocols,
-            SHUTDOWN_TIMEOUT - center_budget,
+            protocol_deadline,
             "protocols",
             &mut result,
         )
         .await;
         self.stop_center.cancel();
-        drain(&mut self.center, center_budget, "center", &mut result).await;
+        drain(&mut self.center, deadline, "center", &mut result).await;
+
+        // A protocol may still have been shutting down when the center took
+        // over. Confirm outstanding joins against the original deadline.
+        for (tasks, stage) in [
+            (&mut self.protocols, "protocols"),
+            (&mut self.center, "center"),
+        ] {
+            if !tasks.is_empty()
+                && let Err(error) = join_until(tasks, deadline, stage, &mut result, true).await
+            {
+                log_failure!(
+                    ERROR,
+                    "server.reap",
+                    &error,
+                    error.reason(),
+                    "Service shutdown ended with unconfirmed tasks"
+                );
+            }
+        }
         result
     }
 }
@@ -409,24 +451,54 @@ fn record_shutdown_error(result: &mut AppResult<()>, stage: &'static str, error:
 
 async fn drain(
     tasks: &mut Services,
-    budget: Duration,
+    deadline: Instant,
     stage: &'static str,
     result: &mut AppResult<()>,
 ) {
-    let joined = timeout(budget, async {
-        while let Some(exit) = tasks.join_next().await {
-            if let Err(error) = exit.map_err(AppError::from).and_then(|out| out) {
-                record_shutdown_error(result, stage, error);
-            }
-        }
-    })
-    .await;
-    if joined.is_err() {
+    let graceful = deadline - REAP_RESERVE;
+    if let Err(error) = join_until(tasks, graceful, stage, result, false).await {
+        record_shutdown_error(result, stage, error);
         tasks.abort_all();
-        record_shutdown_error(result, stage, AppError::ShutdownTimeout);
+        // The final pass in run_until retains responsibility for any
+        // unconfirmed tasks while the next stage makes progress.
+        if join_until(tasks, deadline, stage, result, true)
+            .await
+            .is_err()
+        {
+            tracing::debug!(
+                operation = "server.drain",
+                stage,
+                remaining = tasks.len(),
+                "Aborted workers still under supervision"
+            );
+        }
     }
 }
 
+async fn join_until(
+    tasks: &mut Services,
+    deadline: Instant,
+    stage: &'static str,
+    result: &mut AppResult<()>,
+    aborting: bool,
+) -> AppResult<()> {
+    timeout_at(deadline, async {
+        while let Some(exit) = tasks.join_next().await {
+            match exit {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => record_shutdown_error(result, stage, error),
+                Err(join) if aborting && join.is_cancelled() => {}
+                Err(join) => record_shutdown_error(result, stage, join.into()),
+            }
+        }
+    })
+    .await
+    .ctx(AppError::ShutdownTimeout, |_| {
+        frame!("server.drain", stage, aborting, remaining = tasks.len())
+    })
+}
+
+#[track_caller]
 fn unexpected_exit(exit: Result<AppResult<&'static str>, tokio::task::JoinError>) -> AppError {
     match exit {
         Err(err) => AppError::from(err),
@@ -441,6 +513,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpStream, UdpSocket},
+        time::timeout,
     };
 
     const LOCAL: &str = "127.0.0.1";
@@ -513,19 +586,72 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn stalled_last_owner_blocks_discovery_and_driver_work() {
+    fn starting_app() -> (
+        Application,
+        watch::Receiver<ServerProtocolsInfo>,
+        ServerProtocolsInfo,
+    ) {
         let info = ServerProtocolsInfo::from_http_port(1234);
         let mut initial = info.clone();
         withdraw(&mut initial);
         let (discovery, read) = watch::channel(initial);
-        let mut app = Application {
+        let app = Application {
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
             stop_center: CancellationToken::new(),
             discovery,
         };
+        (app, read, info)
+    }
+
+    #[tokio::test]
+    async fn startup_reports_the_service_reason_without_formatting_the_cause() {
+        use stream_center::errors::StreamCenterError;
+
+        let (mut app, read, info) = starting_app();
+        let mut startup = Startup::default();
+        startup.spawn(&mut app.center, "StreamCenter", async {
+            Err(StreamCenterError::InvalidLayer("PRIVATE_RID".into()))
+        });
+        let error = startup.release(&mut app, info).await.unwrap_err();
+        assert!(
+            matches!(yams_diagnostics::find_source::<StreamCenterError>(&error),
+            Some(StreamCenterError::InvalidLayer(rid)) if rid == "PRIVATE_RID")
+        );
+        assert_eq!(error.reason().code(), "stream.invalid_layer");
+        let message = error.public_message();
+        for value in ["stream.invalid_layer", "service=StreamCenter", "stage=run"] {
+            assert!(message.contains(value), "{message}");
+        }
+        assert!(!format!("{error:?} {message}").contains("PRIVATE_"));
+        assert!(!read.borrow().http.enabled);
+    }
+
+    #[tokio::test]
+    async fn panic_before_startup_ack_preserves_the_join_error_without_its_payload() {
+        let (mut app, read, info) = starting_app();
+        let mut startup = Startup::default();
+        startup.spawn(&mut app.center, "test", async {
+            panic!("PRIVATE_STARTUP_PANIC");
+            #[allow(unreachable_code)]
+            Ok::<(), io::Error>(())
+        });
+        let error = startup.release(&mut app, info).await.unwrap_err();
+        assert!(matches!(error, AppError::Task(_)));
+        assert!(
+            yams_diagnostics::find_source::<tokio::task::JoinError>(&error)
+                .unwrap()
+                .is_panic()
+        );
+        let output = error.public_message();
+        assert!(output.contains("task.panicked") && !output.contains("PRIVATE_"));
+        assert!(!read.borrow().http.enabled);
+    }
+
+    #[tokio::test]
+    async fn stalled_last_owner_blocks_discovery_and_driver_work() {
+        let (mut app, read, info) = starting_app();
         let mut startup = Startup::default();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         startup.spawn(&mut app.protocols, "test", async move {
@@ -549,35 +675,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_startup_ack_waits_for_the_owner_error() {
+        // Dropping the sender can wake the supervisor before JoinSet has
+        // published the failed task. Force this ordering for both owners.
+        for center in [false, true] {
+            let (mut app, read, info) = starting_app();
+            let mut startup = Startup::default();
+            let (notify, receiver) = tokio::sync::oneshot::channel();
+            startup.running.push(receiver);
+            let (finish, finishing) = tokio::sync::oneshot::channel();
+            let workers = if center {
+                &mut app.center
+            } else {
+                &mut app.protocols
+            };
+            workers.spawn(async move {
+                finishing.await.unwrap();
+                Err(AppError::service(
+                    "test",
+                    "run",
+                    io::Error::new(io::ErrorKind::PermissionDenied, "PRIVATE_STARTUP"),
+                ))
+            });
+            drop(notify);
+            let release = startup.release(&mut app, info);
+            tokio::pin!(release);
+            assert!(futures::poll!(&mut release).is_pending());
+            assert!(!read.borrow().http.enabled);
+            finish.send(()).unwrap();
+            let error = release.await.unwrap_err();
+            assert!(matches!(error, AppError::Service { name: "test", .. }));
+            let message = error.public_message();
+            assert!(message.contains("io.permission_denied") && !message.contains("PRIVATE_"));
+            assert!(!read.borrow().http.enabled);
+        }
+    }
+
+    #[tokio::test]
     async fn driver_failure_before_first_wait_never_publishes_discovery() {
-        let info = ServerProtocolsInfo::from_http_port(1234);
-        let mut initial = info.clone();
-        withdraw(&mut initial);
-        let (discovery, read) = watch::channel(initial);
-        let mut app = Application {
-            protocols: JoinSet::new(),
-            center: JoinSet::new(),
-            stop_protocols: CancellationToken::new(),
-            stop_center: CancellationToken::new(),
-            discovery,
-        };
+        let (mut app, read, info) = starting_app();
         let mut startup = Startup::default();
         startup.spawn(&mut app.protocols, "failed", async {
             Err(io::Error::other("startup failed"))
         });
-        assert!(startup.release(&mut app, info).await.is_err());
+        let error = startup.release(&mut app, info).await.unwrap_err();
+        assert!(matches!(error, AppError::Service { name: "failed", .. }));
+        assert!(yams_diagnostics::find_source::<io::Error>(&error).is_some());
         assert!(!read.borrow().http.enabled);
+    }
+
+    fn capture_shutdown_logs() -> (
+        yams_diagnostics::testing::LogBuffer,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_blocking_worker_is_reported_only_at_final_deadline() {
+        let (logs, _guard) = capture_shutdown_logs();
+        let (mut app, _, _) = starting_app();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        app.protocols.spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok("blocked")
+        });
+        running.await.unwrap();
+        let run = app.run_until(async { Ok(()) });
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        tokio::time::advance(SHUTDOWN_TIMEOUT - SHUTDOWN_TIMEOUT / 5).await;
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(!logs.contents().contains("server.reap"));
+        tokio::time::advance(SHUTDOWN_TIMEOUT / 5).await;
+        let error = run.await.unwrap_err();
+        release.send(()).unwrap();
+        assert!(matches!(error, AppError::ShutdownTimeout(_)));
+        let output = logs.contents();
+        assert_eq!(output.matches("server.reap").count(), 1, "{output}");
+        for field in ["stage=protocols", "aborting=true", "remaining=1"] {
+            assert!(output.contains(field), "{output}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn failed_signal_survives_a_service_failure_and_a_drain_timeout() {
-        let mut app = Application {
-            protocols: JoinSet::new(),
-            center: JoinSet::new(),
-            stop_protocols: CancellationToken::new(),
-            stop_center: CancellationToken::new(),
-            discovery: watch::channel(ServerProtocolsInfo::from_http_port(1234)).0,
-        };
+        let (logs, _guard) = capture_shutdown_logs();
+        let (mut app, _, _) = starting_app();
         let shutdown = app.stop_protocols.clone();
         app.protocols.spawn(async move {
             shutdown.cancelled().await;
@@ -600,17 +793,38 @@ mod tests {
         assert!(matches!(error, AppError::Signal(_)));
         assert_eq!(error.reason().code(), "io.permission_denied");
         assert!(!format!("{error:?} {}", error.public_message()).contains("PRIVATE_"));
+        let output = logs.contents();
+        assert_eq!(
+            output.matches("operation=\"server.shutdown\"").count(),
+            2,
+            "{output}"
+        );
+        assert!(output.contains("stage=center"), "{output}");
+        for forbidden in [
+            "PRIVATE_",
+            "task.cancelled",
+            "io.permission_denied",
+            "server.reap",
+        ] {
+            assert!(!output.contains(forbidden), "{output}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_protocol_shutdown_leaves_the_rest_of_the_deadline_for_the_center() {
+        let (mut app, _, _) = starting_app();
+        let stop = app.stop_center.clone();
+        app.center.spawn(async move {
+            stop.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok("center")
+        });
+        app.run_until(async { Ok(()) }).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn slow_protocol_cannot_consume_the_centers_deadline() {
-        let mut app = Application {
-            protocols: JoinSet::new(),
-            center: JoinSet::new(),
-            stop_protocols: CancellationToken::new(),
-            stop_center: CancellationToken::new(),
-            discovery: watch::channel(ServerProtocolsInfo::from_http_port(1234)).0,
-        };
+        let (mut app, _, _) = starting_app();
         let stop = app.stop_center.clone();
         let (drained, done) = tokio::sync::oneshot::channel();
         app.center.spawn(async move {
@@ -618,11 +832,17 @@ mod tests {
             drained.send(()).unwrap();
             Ok("center")
         });
-        app.protocols.spawn(std::future::pending());
-        assert!(matches!(
-            app.run_until(async { Ok(()) }).await,
-            Err(AppError::ShutdownTimeout)
-        ));
+        let blocked = app.protocols.spawn(std::future::pending());
+        let started = Instant::now();
+        let error = app.run_until(async { Ok(()) }).await.unwrap_err();
+        assert!(matches!(error, AppError::ShutdownTimeout(_)));
+        assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&error).is_some());
+        let message = error.public_message();
+        for field in ["server.shutdown_timeout", "stage=protocols", "remaining=1"] {
+            assert!(message.contains(field), "{message}");
+        }
+        assert!(blocked.is_finished());
+        assert!(started.elapsed() <= SHUTDOWN_TIMEOUT);
         done.await.unwrap();
     }
 

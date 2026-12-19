@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::{GlobalOpts, OutputFormat, PushArgs, PushSourceKind},
-    commands::spawn_ctrl_c_cancel,
+    commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_with_tap,
@@ -72,11 +72,9 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
         keyframe_tx: source.keyframe_tx.clone(),
     };
 
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let sink = spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone());
-    let report = run_with_tap(source, vec![sink], args.duration, None, cancel, tap).await;
-    ctrl_c.abort();
-    report
+    let pipeline = run_with_tap(source, vec![sink], args.duration, None, cancel.clone(), tap);
+    with_ctrl_c(&cancel, pipeline).await
 }
 
 pub async fn run(global: GlobalOpts, args: PushArgs) -> ClientResult<()> {

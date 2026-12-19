@@ -2,7 +2,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::{GlobalOpts, OutputFormat, PullArgs},
-    commands::spawn_ctrl_c_cancel,
+    commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_with_tap,
@@ -57,7 +57,6 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     if let Some(file) = file {
         sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let pipeline = run_with_tap(
         source,
         sinks,
@@ -66,22 +65,32 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         cancel.clone(),
         tap,
     );
-    tokio::pin!(pipeline);
-    let report = match args.timeout {
-        Some(limit) => match tokio::time::timeout(limit, &mut pipeline).await {
-            Ok(result) => result,
-            Err(_) => {
-                // Keep ownership of the running pipeline until every worker has
-                // stopped and staged files have been discarded.
-                cancel.cancel();
-                let _ = pipeline.await;
-                Err(ClientError::Timeout("overall pull"))
-            }
-        },
-        None => pipeline.await,
+    with_ctrl_c(&cancel, run_until_deadline(pipeline, args.timeout, &cancel)).await
+}
+
+async fn run_until_deadline<T>(
+    pipeline: impl Future<Output = ClientResult<T>>,
+    limit: Option<std::time::Duration>,
+    cancel: &CancellationToken,
+) -> ClientResult<T> {
+    let Some(limit) = limit else {
+        return pipeline.await;
     };
-    ctrl_c.abort();
-    report
+    tokio::pin!(pipeline);
+    if let Ok(result) = tokio::time::timeout(limit, &mut pipeline).await {
+        return result;
+    }
+    // Retain ownership through cleanup. Cancellation is expected here, but a
+    // failed rollback may be the operator's only route to a retained backup.
+    cancel.cancel();
+    let phase = "overall pull";
+    match pipeline.await {
+        Err(cleanup) if !cleanup.is_cancelled() => Err(ClientError::TimeoutWithCleanup {
+            phase,
+            cleanup: Box::new(cleanup),
+        }),
+        _ => Err(ClientError::Timeout(phase)),
+    }
 }
 
 pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
@@ -160,6 +169,39 @@ mod tests {
         FlvOutputMode, IcePolicyChoice, MoqUnderlayChoice, PullAssertions, RtspTransportMode,
         WhepModeChoice,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_deadline_preserves_rollback_failure_and_recovery_path() {
+        use crate::errors::RollbackFailure;
+        use std::io;
+
+        let cancel = CancellationToken::new();
+        let pipeline = async {
+            cancel.cancelled().await;
+            Err::<(), _>(ClientError::RecordingRollback {
+                source: io::Error::other("PRIVATE_INSTALL"),
+                failures: vec![RollbackFailure::Retained {
+                    backup: "kept/original".into(),
+                    source: io::Error::other("PRIVATE_RESTORE"),
+                }],
+            })
+        };
+        let error = run_until_deadline(pipeline, Some(Duration::from_secs(1)), &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::TimeoutWithCleanup { phase: "overall pull", cleanup }
+            if matches!(cleanup.as_ref(), ClientError::RecordingRollback { failures, .. } if failures.len() == 1))
+        );
+        assert!(yams_diagnostics::find_source::<io::Error>(&error).is_some());
+        let message = error.public_message();
+        assert!(
+            message.contains("overall pull") && message.contains("kept/original"),
+            "{message}"
+        );
+        assert!(!message.contains("PRIVATE_"));
+        assert_eq!(error.reason().code(), "client.timeout");
+    }
 
     #[tokio::test]
     async fn pull_timeout_stops_a_stalled_handshake_and_preserves_recordings() {

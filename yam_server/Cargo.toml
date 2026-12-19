@@ -37,6 +37,7 @@ stream-center = { workspace = true }
 
 stream-types = { workspace = true }
 [dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 stream-center = { workspace = true, features = ["test-support"] }
 client-utils = { workspace = true, features = ["test-support"] }

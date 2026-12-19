@@ -2,6 +2,22 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+// New CLI fields are private by default in Debug. In particular a URL can
+// carry secrets in its authority, path, query or fragment, and even parsing
+// it for redaction can fail. Select only operational fields here.
+macro_rules! debug_options {
+    ($name:ident, $($field:ident),+ $(,)?) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    $(.field(stringify!($field), &self.$field))+
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+pub(crate) use debug_options;
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "yam_client",
@@ -16,7 +32,16 @@ pub struct ClientCli {
     pub command: Command,
 }
 
-#[derive(Debug, Clone, Args)]
+debug_options!(
+    GlobalOpts,
+    format,
+    insecure,
+    connect_timeout,
+    idle_timeout,
+    no_low_latency
+);
+
+#[derive(Clone, Args)]
 pub struct GlobalOpts {
     /// Output format for reports
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -290,7 +315,11 @@ impl Default for SyntheticArgs {
     }
 }
 
-#[derive(Debug, Clone, Args)]
+debug_options!(
+    PushArgs, protocol, source, loop_input, pace, duration, ice_policy
+);
+
+#[derive(Clone, Args)]
 pub struct PushArgs {
     /// Target ingest URL (`rtmp://`, `rtsp://`, `http(s)://.../cmaf/...`, `http(s)://.../whip/...`, `moqt://`, `https://.../moq`)
     pub target: String,
@@ -386,7 +415,11 @@ pub struct PullAssertions {
     pub check_monotonic_pts: bool,
 }
 
-#[derive(Debug, Clone, Args)]
+debug_options!(
+    PullArgs, protocol, discard, duration, max_frames, timeout, ice_policy
+);
+
+#[derive(Clone, Args)]
 pub struct PullArgs {
     /// Source playback URL (`http(s)://.../*.{flv,mp4,fmp4,m3u8,mpd}`, `rtmp://`, `rtsp://`, `http(s)://.../whep/...`, `moqt://`, `https://.../moq`)
     pub source: String,
@@ -475,7 +508,11 @@ pub struct PullArgs {
     pub moq_fetch: Option<MoqFetchModeChoice>,
 }
 
-#[derive(Debug, Clone, Args)]
+debug_options!(
+    PipeArgs, in_format, out_format, loop_input, pace, duration, max_frames
+);
+
+#[derive(Clone, Args)]
 pub struct PipeArgs {
     /// Input source (`synthetic`, `file.flv`, `file.mp4`, `-` for stdin, or live pull URL)
     #[arg(short, long, value_name = "INPUT")]
@@ -582,7 +619,9 @@ pub enum MatrixEgress {
     MoqWt,
 }
 
-#[derive(Debug, Clone, Args)]
+debug_options!(MatrixArgs, ingest, egress, include_advanced, case_duration);
+
+#[derive(Clone, Args)]
 pub struct MatrixArgs {
     /// Base HTTP URL of the target yam_server (used for `/rest/v1/server-info`, `/rest/v1/streams`, HTTP-FLV, WHIP/WHEP)
     #[arg(long, default_value = "http://127.0.0.1:8000")]
@@ -820,6 +859,66 @@ pub fn parse_timed_layer(s: &str) -> Result<TimedLayerSwitch, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_only_shows_reviewed_options_across_commands() {
+        let endpoint = "https://PRIVATE_USER:PRIVATE_TOKEN@host/PRIVATE_STREAM?sig=PRIVATE_SIG";
+        let ice = "turn://PRIVATE_ICE@host";
+        for args in [
+            vec!["push", endpoint, "--ice-server", ice],
+            vec!["pull", endpoint, "--ice-server", ice, "-o", "PRIVATE_FILE"],
+            vec![
+                "pipe",
+                "-i",
+                "PRIVATE_INPUT",
+                "-o",
+                endpoint,
+                "--ice-server",
+                ice,
+            ],
+            vec![
+                "matrix",
+                "--http",
+                endpoint,
+                "--stream-prefix",
+                "PRIVATE_PREFIX",
+            ],
+            vec![
+                "turn",
+                "PRIVATE_SERVER",
+                "--username",
+                "PRIVATE_NAME",
+                "--password",
+                "PRIVATE_PASS",
+            ],
+        ] {
+            let cli = ClientCli::try_parse_from(
+                [
+                    "yam_client",
+                    "--bearer",
+                    "PRIVATE_BEARER",
+                    "--basic",
+                    "PRIVATE_BASIC",
+                    "--header",
+                    "Authorization: PRIVATE_AUTH",
+                    "--moq-server-info",
+                    endpoint,
+                    "--tap-out",
+                    "PRIVATE_TAP",
+                    "--ca-cert",
+                    "PRIVATE_CA",
+                    "--cert-sha256",
+                    "PRIVATE_PIN",
+                ]
+                .into_iter()
+                .chain(args),
+            )
+            .unwrap();
+            let debug = format!("{cli:?} {cli:#?}");
+            assert!(!debug.contains("PRIVATE_"), "{debug}");
+            assert!(debug.contains("idle_timeout") && debug.contains("connect_timeout"));
+        }
+    }
 
     #[test]
     fn parses_push_pull_pipe_matrix_turn() {

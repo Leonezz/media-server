@@ -1,7 +1,7 @@
 use std::{
     fs::File,
-    io::BufReader,
-    path::{Path, PathBuf},
+    io::{BufReader, Read},
+    path::Path,
     time::Instant,
 };
 
@@ -13,14 +13,23 @@ use mp4_adapter::{
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     cli::PaceMode,
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSourceHandle, SourceReport, sources::pacing::LoopPacer},
+    pipeline::{MediaSourceHandle, SourceReport, join_result, sources::pacing::LoopPacer},
 };
 
-#[derive(Debug, Clone)]
+crate::cli::debug_options!(
+    Mp4SourceConfig,
+    loop_input,
+    pace,
+    video_track_id,
+    audio_track_id
+);
+
+#[derive(Clone)]
 pub struct Mp4SourceConfig {
     pub input: String,
     pub loop_input: bool,
@@ -39,15 +48,13 @@ pub fn is_mp4_file_path(path: &str) -> bool {
         || File::open(p).is_ok_and(looks_like_mp4)
 }
 
-enum Mp4StreamEvent {
-    Info(Mp4FileInfo),
-    Frame(usize, MediaFrame),
-    BytesRead(u64),
+struct ReadSummary {
+    info: Mp4FileInfo,
+    bytes_received: u64,
 }
 
-fn info_to_detail(info: Option<&Mp4FileInfo>) -> serde_json::Value {
-    match info {
-        Some(info) => serde_json::json!({
+fn info_to_detail(info: &Mp4FileInfo) -> serde_json::Value {
+    serde_json::json!({
             "major_brand": info.major_brand,
             "duration_ms": info.duration_ns / 1_000_000,
             "is_fragmented": info.is_fragmented,
@@ -62,9 +69,7 @@ fn info_to_detail(info: Option<&Mp4FileInfo>) -> serde_json::Value {
             "has_b_frames": info.has_b_frames,
             "total_video_samples": info.total_video_samples,
             "total_audio_samples": info.total_audio_samples,
-        }),
-        None => serde_json::json!({}),
-    }
+    })
 }
 
 pub fn spawn_mp4_source(
@@ -85,165 +90,222 @@ pub fn spawn_mp4_source(
         include_audio: true,
     };
 
-    let (initial_demux, initial_info, initial_bytes) = if !is_stdin {
-        let path = PathBuf::from(&cfg.input);
-        let file = File::open(&path)?;
-        let bytes_received = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let demux = Mp4Demuxer::open(BufReader::new(file), demux_cfg.clone())?;
-        let info = demux.file_info().clone();
-        if info.has_b_frames {
+    let initial_demux = if is_stdin {
+        None
+    } else {
+        let file = File::open(&cfg.input).ctx(ClientError::Mp4Input, |err| {
+            frame!("mp4.open_input").with_reason(err.diagnostic())
+        })?;
+        let demux = Mp4Demuxer::open(BufReader::new(file), demux_cfg.clone())
+            .ctx(ClientError::Mp4Input, |err| {
+                frame!("mp4.open_demux", stdin = false).with_reason(err.diagnostic())
+            })?;
+        if demux.file_info().has_b_frames {
             tracing::info!(
                 target: "mp4_source",
-                input = %cfg.input,
-                "MP4 video track contains B-frames (PTS != DTS); RTMP/RTSP/MoQ support B-frames while WebRTC WHIP usually requires baseline no-B-frames"
+                video_track_id = demux.file_info().video_track_id,
+                "MP4 contains B-frames (PTS != DTS). WHIP playback may require baseline video"
             );
         }
-        (Some(demux), Some(info), bytes_received)
-    } else {
-        (None, None, 0)
+        Some(demux)
     };
 
+    Ok(spawn_reader(
+        cfg.input,
+        cfg.pace,
+        cancel,
+        move |frames, stop| {
+            if let Some(demux) = initial_demux {
+                read_file(demux, cfg.loop_input, frames, stop)
+            } else {
+                let stdin = std::io::stdin();
+                read_stream(BufReader::new(stdin.lock()), demux_cfg, frames, stop)
+            }
+        },
+    ))
+}
+
+type Frames = mpsc::Sender<(usize, MediaFrame)>;
+
+fn read_file(
+    mut demux: Mp4Demuxer<BufReader<File>>,
+    loop_input: bool,
+    frames: Frames,
+    stop: CancellationToken,
+) -> ClientResult<ReadSummary> {
+    let mut pass = 0usize;
+    let mut summary = ReadSummary {
+        info: demux.file_info().clone(),
+        bytes_received: demux.file_len(),
+    };
+    loop {
+        while !stop.is_cancelled() {
+            let Some(frame) = demux.next_frame().ctx(ClientError::Mp4Input, |err| {
+                frame!("mp4.read_frame", stdin = false, pass).with_reason(err.diagnostic())
+            })?
+            else {
+                break;
+            };
+            if frames.blocking_send((pass, frame)).is_err() {
+                return Ok(summary);
+            }
+        }
+        // A fragmented recording learns the final track statistics while
+        // reading. Do not replace a complete first pass with a partial replay.
+        if pass == 0 && summary.info.is_fragmented {
+            summary.info = demux.file_info().clone();
+        }
+        if !loop_input || stop.is_cancelled() {
+            return Ok(summary);
+        }
+        demux.rewind().ctx(ClientError::Mp4Input, |err| {
+            frame!("mp4.rewind", pass).with_reason(err.diagnostic())
+        })?;
+        pass += 1;
+    }
+}
+
+fn read_stream(
+    reader: impl Read,
+    config: Mp4DemuxConfig,
+    frames: Frames,
+    stop: CancellationToken,
+) -> ClientResult<ReadSummary> {
+    let mut stream = Fmp4StreamDemuxer::open(reader, config).ctx(ClientError::Mp4Input, |err| {
+        frame!("mp4.open_demux", stdin = true).with_reason(err.diagnostic())
+    })?;
+    while !stop.is_cancelled() {
+        let Some(frame) = stream.next_frame().ctx(ClientError::Mp4Input, |err| {
+            frame!(
+                "mp4.read_frame",
+                stdin = true,
+                bytes_read = stream.bytes_read()
+            )
+            .with_reason(err.diagnostic())
+        })?
+        else {
+            break;
+        };
+        if frames.blocking_send((0, frame)).is_err() {
+            break;
+        }
+    }
+    Ok(ReadSummary {
+        info: stream.file_info().clone(),
+        bytes_received: stream.bytes_read(),
+    })
+}
+
+fn spawn_reader(
+    input: String,
+    pace: PaceMode,
+    cancel: CancellationToken,
+    read: impl FnOnce(Frames, CancellationToken) -> ClientResult<ReadSummary> + Send + 'static,
+) -> MediaSourceHandle {
     let (tx, rx) = mpsc::channel(64);
     let stop = cancel.child_token();
     let cancel = stop.clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
-        let mut total_emitted = 0u64;
         let mut pacer = LoopPacer::new();
-        let mut info = initial_info;
-        let mut bytes_received = initial_bytes;
-
-        let (raw_tx, mut raw_rx) = mpsc::channel::<ClientResult<Mp4StreamEvent>>(32);
+        let (raw_tx, mut raw_rx) = mpsc::channel(32);
         let reader_cancel = cancel.clone();
-        let loop_input = cfg.loop_input;
-        let reader_handle = tokio::task::spawn_blocking(move || {
-            if let Some(mut demux) = initial_demux {
-                let mut loop_idx = 0usize;
-                loop {
-                    loop {
-                        if reader_cancel.is_cancelled() {
-                            return;
-                        }
-                        match demux.next_frame() {
-                            Ok(Some(frame)) => {
-                                if raw_tx
-                                    .blocking_send(Ok(Mp4StreamEvent::Frame(loop_idx, frame)))
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            Ok(None) => break,
-                            Err(err) => {
-                                let _ = raw_tx.blocking_send(Err(err.into()));
-                                return;
-                            }
-                        }
-                    }
-                    if loop_idx == 0
-                        && demux.file_info().is_fragmented
-                        && raw_tx
-                            .blocking_send(Ok(Mp4StreamEvent::Info(demux.file_info().clone())))
-                            .is_err()
-                    {
-                        return;
-                    }
-                    if !loop_input || reader_cancel.is_cancelled() {
-                        break;
-                    }
-                    if let Err(err) = demux.rewind() {
-                        let _ = raw_tx.blocking_send(Err(err.into()));
-                        return;
-                    }
-                    loop_idx += 1;
-                }
-            } else {
-                let stdin = std::io::stdin();
-                let locked = stdin.lock();
-                let mut stream = match Fmp4StreamDemuxer::open(BufReader::new(locked), demux_cfg) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        let _ = raw_tx.blocking_send(Err(err.into()));
-                        return;
-                    }
-                };
-                if raw_tx
-                    .blocking_send(Ok(Mp4StreamEvent::Info(stream.file_info().clone())))
-                    .is_err()
-                {
-                    return;
-                }
-                loop {
-                    if reader_cancel.is_cancelled() {
-                        break;
-                    }
-                    match stream.next_frame() {
-                        Ok(Some(frame)) => {
-                            if raw_tx
-                                .blocking_send(Ok(Mp4StreamEvent::Frame(0, frame)))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            let _ = raw_tx.blocking_send(Err(err.into()));
-                            return;
-                        }
-                    }
-                }
-                let _ = raw_tx.blocking_send(Ok(Mp4StreamEvent::Info(stream.file_info().clone())));
-                let _ = raw_tx.blocking_send(Ok(Mp4StreamEvent::BytesRead(stream.bytes_read())));
-            }
-        });
-
-        let mut cur_loop_idx = 0usize;
-        while let Some(item) = tokio::select! {
+        let reader = tokio::task::spawn_blocking(move || read(raw_tx, reader_cancel));
+        let mut pass = 0;
+        while let Some((index, frame)) = tokio::select! {
+            biased;
             _ = cancel.cancelled() => None,
             recv = raw_rx.recv() => recv,
         } {
-            match item? {
-                Mp4StreamEvent::Info(opened_info) => {
-                    info = Some(opened_info);
-                }
-                Mp4StreamEvent::BytesRead(bytes) => {
-                    bytes_received = bytes;
-                }
-                Mp4StreamEvent::Frame(loop_idx, mut frame) => {
-                    if loop_idx > cur_loop_idx {
-                        pacer.start_next_loop(33_333_333);
-                        cur_loop_idx = loop_idx;
-                    }
-                    if !pacer.pace_and_shift(&mut frame, cfg.pace, &cancel).await {
-                        break;
-                    }
-                    if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
-                        total_emitted += 1;
-                    }
-                    if tx.send(frame).await.is_err() {
-                        break;
-                    }
-                }
+            if index > pass {
+                pacer.start_next_loop(33_333_333);
+                pass = index;
+            }
+            if !pacer.send(frame, pace, &cancel, &tx).await {
+                break;
             }
         }
-
+        // Closing the receiver releases a blocked producer. Only the join
+        // tells us whether it reached EOF, failed to demux or panicked.
         drop(raw_rx);
-        let _ = reader_handle.await;
+        let summary = join_result(reader.await)?;
         Ok(SourceReport {
             kind: "mp4".into(),
-            target: Some(cfg.input),
-            frames_emitted: total_emitted,
-            bytes_received,
+            target: Some(input),
+            frames_emitted: pacer.frames_emitted(),
+            bytes_received: summary.bytes_received,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            detail: Some(info_to_detail(info.as_ref())),
+            detail: Some(info_to_detail(&summary.info)),
         })
     });
 
-    Ok(MediaSourceHandle {
+    MediaSourceHandle {
         stop,
         rx,
         task,
         keyframe_tx: None,
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mp4_adapter::errors::Mp4AdapterError;
+    use yams_diagnostics::find_source;
+
+    #[tokio::test]
+    async fn mp4_reader_closing_the_channel_does_not_hide_a_worker_panic() {
+        let mut source = spawn_reader(
+            "PRIVATE_INPUT".into(),
+            PaceMode::Asap,
+            CancellationToken::new(),
+            |frames, _| {
+                frames
+                    .blocking_send((
+                        0,
+                        MediaFrame::Metadata {
+                            timestamp_nano: 0,
+                            metadata: Default::default(),
+                        },
+                    ))
+                    .unwrap();
+                drop(frames);
+                panic!("PRIVATE_READER_PANIC");
+            },
+        );
+        assert!(matches!(
+            source.rx.recv().await,
+            Some(MediaFrame::Metadata { .. })
+        ));
+        let error = source.task.await.unwrap().unwrap_err();
+        assert!(matches!(error, ClientError::Task(_)));
+        assert!(
+            find_source::<tokio::task::JoinError>(&error)
+                .unwrap()
+                .is_panic()
+        );
+        let message = error.public_message();
+        assert!(message.contains("panic=true") && message.contains("sources/mp4.rs"));
+        assert!(!format!("{message} {error:?}").contains("PRIVATE_"));
+    }
+
+    #[tokio::test]
+    async fn mp4_reader_returns_typed_errors_even_if_the_consumer_has_stopped() {
+        let source = spawn_reader(
+            "-".into(),
+            PaceMode::Asap,
+            CancellationToken::new(),
+            |frames, stop| read_stream(std::io::empty(), Mp4DemuxConfig::default(), frames, stop),
+        );
+        drop(source.rx);
+        let error = source.task.await.unwrap().unwrap_err();
+        assert!(matches!(
+            find_source::<Mp4AdapterError>(&error),
+            Some(Mp4AdapterError::MissingMoov)
+        ));
+        let message = error.public_message();
+        for fact in ["mp4.open_demux", "stdin=true", "mp4.missing_moov"] {
+            assert!(message.contains(fact), "{message}");
+        }
+    }
 }

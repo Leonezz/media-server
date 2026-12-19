@@ -274,6 +274,11 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         })
     }
 
+    /// Byte length used to bound this recording when the box index was built.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
     /// Track selection and statistics for the current initialization period.
     pub fn file_info(&self) -> &Mp4FileInfo {
         &self.file_info

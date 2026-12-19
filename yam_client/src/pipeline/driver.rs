@@ -6,6 +6,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use media_core::MediaFrame;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::log_failure;
 
 use crate::{
     errors::{ClientError, ClientResult},
@@ -80,7 +81,7 @@ impl Outcomes {
         allow_stopped_source: bool,
         started: Instant,
     ) -> bool {
-        let error = match completion {
+        let (error, output) = match completion {
             Completion::Source(Ok(report)) => {
                 self.source = Some(report);
                 return false;
@@ -97,12 +98,23 @@ impl Outcomes {
                 self.sinks[index] = Some(*report);
                 return false;
             }
-            Completion::Source(Err(err)) | Completion::Sink(_, Err(err)) => err,
+            Completion::Source(Err(err)) => (err, None),
+            Completion::Sink(index, Err(err)) => (err, Some(index + 1)),
         };
         if error.is_cancelled() {
             self.cancelled.get_or_insert(error);
+        } else if self.error.is_some() {
+            log_failure!(
+                WARN,
+                "client.pipeline_cleanup",
+                &error,
+                error.reason(),
+                "additional worker failed during pipeline shutdown",
+                worker = if output.is_some() { "sink" } else { "source" },
+                output = output
+            );
         } else {
-            self.error.get_or_insert(error);
+            self.error = Some(error);
         }
         true
     }

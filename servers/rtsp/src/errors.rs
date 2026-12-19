@@ -84,4 +84,10 @@ impl RtspServerError {
     }
 }
 
+impl Diagnostic for RtspServerError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(self.reason())
+    }
+}
+
 pub type RtspServerResult<T> = Result<T, RtspServerError>;

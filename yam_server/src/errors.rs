@@ -28,6 +28,7 @@ pub enum AppError {
     #[context]
     #[error("shutdown signal failed")]
     Signal,
+    #[context]
     #[error("timed out shutting down services")]
     ShutdownTimeout,
 }
@@ -37,13 +38,14 @@ impl AppError {
     pub(crate) fn service(
         name: &'static str,
         stage: &'static str,
-        source: impl std::error::Error + Send + Sync + 'static,
+        source: impl std::error::Error + Diagnostic + Send + Sync + 'static,
     ) -> Self {
+        let reason = source.diagnostic();
         Self::Service {
             name,
             source: ContextError::with_frame(
                 source,
-                frame!("server.service", service = name, stage),
+                frame!("server.service", service = name, stage).with_reason(reason),
             ),
         }
     }
@@ -55,7 +57,11 @@ impl AppError {
         match self {
             Self::InvalidConfig { .. } => reason!("server.invalid_config"),
             Self::ReadConfig(_) => reason!("server.read_config"),
-            Self::Service { .. } => reason!("server.service"),
+            Self::Service { source, .. } => source
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| reason!("server.service")),
             Self::UnexpectedExit(name) => reason!("server.unexpected_exit", service = *name),
             Self::Task(_) => match find_source::<tokio::task::JoinError>(self) {
                 Some(error) if error.is_cancelled() => reason!("task.cancelled"),
@@ -63,7 +69,7 @@ impl AppError {
                 None => reason!("task.failure"),
             },
             Self::Signal(_) => reason!("server.signal"),
-            Self::ShutdownTimeout => reason!("server.shutdown_timeout"),
+            Self::ShutdownTimeout(_) => reason!("server.shutdown_timeout"),
         }
     }
 
