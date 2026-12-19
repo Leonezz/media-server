@@ -170,7 +170,7 @@ impl<T: WireTap> MoqClientEngine<T> {
     /// True only after publisher admission, media handoff and all reliable
     /// subgroup FINs have been acknowledged by the peer.
     pub fn is_push_drain_complete(&self) -> bool {
-        !self.closed_event_emitted
+        self.close_reason.is_none()
             && self.protocol_failure.is_none()
             && self.publisher.failure.is_none()
             && self.publisher.sealed()

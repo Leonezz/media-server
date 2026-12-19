@@ -47,7 +47,7 @@ use quinn_proto::{
 use smallvec::smallvec;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::ByteWriter;
-use yams_diagnostics::{FailureCount, log_failure};
+use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure, reason};
 
 use self::{catalog::CatalogSelection, egress::Publisher, fetch::Fetches};
 pub use crate::errors::PublishFailure;
@@ -136,7 +136,7 @@ pub enum MoqClientEngineEvent {
         request_id: RequestId,
         code: RequestErrorCode,
     },
-    ProtocolError(String),
+    ProtocolError(Arc<moq_proto::errors::MoqProtoError>),
     PublishFailed(PublishFailure),
     Closed(ConnectionClose),
 }
@@ -179,7 +179,7 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     publish_setup_completed: bool,
     fetch_setup_completed: bool,
     protocol_failure: Option<&'static str>,
-    closed_event_emitted: bool,
+    close_reason: Option<ConnectionClose>,
 
     ep_transmits: VecDeque<(SocketAddr, Vec<u8>)>,
     resp_buf: Vec<u8>,
@@ -199,9 +199,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             return Err(MoqClientError::InvalidCredential);
         }
         if params.transport_path.contains(['?', '#']) {
-            return Err(MoqClientError::InvalidUrl(
-                "invalid transport route".to_owned(),
-            ));
+            return Err(MoqClientError::InvalidUrl("invalid transport route"));
         }
         let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
         let (ch, conn) = ep
@@ -211,10 +209,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 params.remote_addr,
                 &params.server_name,
             )
-            .map_err(|e| {
-                MoqClientError::Proto(moq_proto::errors::MoqProtoError::QuicConfig(format!(
-                    "QUIC connect failed: {e}"
-                )))
+            .ctx(moq_proto::errors::MoqProtoError::Connect, |_| {
+                frame!(
+                    "moq.quic.connect",
+                    ipv6 = params.remote_addr.is_ipv6(),
+                    port = params.remote_addr.port()
+                )
+                .with_reason(reason!("moq.connect"))
             })?;
 
         let setup_timeout = params.moqt_cfg.setup_timeout;
@@ -252,7 +253,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             publish_setup_completed: false,
             fetch_setup_completed: false,
             protocol_failure: None,
-            closed_event_emitted: false,
+            close_reason: None,
             ep_transmits: VecDeque::new(),
             resp_buf: Vec::with_capacity(4096),
             pending_events: Vec::new(),
@@ -287,7 +288,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             MoqSessionMode::PullFetch { .. } => self.fetch_setup_completed,
         };
         (!ready
-            && !self.closed_event_emitted
+            && self.close_reason.is_none()
             && self.protocol_failure.is_none()
             && !self.publisher.has_failure())
         .then_some(&self.mode)
@@ -302,6 +303,9 @@ impl<T: WireTap> MoqClientEngine<T> {
     /// `SUBSCRIBE`/`FETCH` request or inbound data stream is still unfinished).
     pub fn can_accept_clean_upstream_eof(&self) -> bool {
         self.subscribe_setup_completed
+            && self
+                .close_reason
+                .is_none_or(|reason| reason == ConnectionClose::UpstreamEnded)
             && self.protocol_failure.is_none()
             && self.ingest.catalog().is_some()
             && !self.catalog.has_missing_selection()
@@ -317,12 +321,14 @@ impl<T: WireTap> MoqClientEngine<T> {
         if self.protocol_failure.is_none() {
             self.protocol_failure = Some(reason);
             self.pending_events
-                .push(MoqClientEngineEvent::ProtocolError(reason.to_owned()));
+                .push(MoqClientEngineEvent::ProtocolError(Arc::new(
+                    moq_proto::errors::MoqProtoError::Protocol(reason),
+                )));
         }
     }
 
     fn pull_deadline(&self) -> Option<(Instant, &'static str)> {
-        if self.closed_event_emitted || self.protocol_failure.is_some() {
+        if self.close_reason.is_some() || self.protocol_failure.is_some() {
             return None;
         }
         self.catalog
@@ -357,7 +363,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
             self.fail_protocol(reason);
         }
-        !self.closed_event_emitted && self.protocol_failure.is_none()
+        self.close_reason.is_none() && self.protocol_failure.is_none()
     }
 
     pub fn underlay_kind(&self) -> Option<MoqUnderlayKind> {
@@ -416,7 +422,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         buf: &mut Vec<u8>,
     ) -> Option<(SocketAddr, usize)> {
-        if !self.check_pull_deadlines(now) && !self.closed_event_emitted {
+        if !self.check_pull_deadlines(now) && self.close_reason.is_none() {
             return None;
         }
         if let Some((dst, raw)) = self.ep_transmits.pop_front() {
@@ -446,7 +452,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Gracefully close the MOQT session and underlying QUIC connection.
     pub fn close(&mut self, now: Instant, reason: &str) {
-        if self.closed_event_emitted {
+        if self.close_reason.is_some() {
             return;
         }
         self.check_pull_deadlines(now);
@@ -544,6 +550,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
             }
 
+            if let Some(error) = poll.failure
+                && self.protocol_failure.is_none()
+            {
+                self.protocol_failure = Some("transport framing failed");
+                self.pending_events
+                    .push(MoqClientEngineEvent::ProtocolError(Arc::new(error)));
+            }
             if !self.subscribe_setup_completed
                 && matches!(self.mode, MoqSessionMode::PullSubscribe { .. })
                 && self.setup_completed
@@ -584,9 +597,9 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
 
             if let Some(reason) = poll.close_reason
-                && !self.closed_event_emitted
+                && self.close_reason.is_none()
             {
-                self.closed_event_emitted = true;
+                self.close_reason = Some(reason);
                 self.pending_events
                     .push(MoqClientEngineEvent::Closed(reason));
             }

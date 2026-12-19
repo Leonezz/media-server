@@ -16,6 +16,8 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 
+use yams_diagnostics::{ResultExt, frame, reason};
+
 use crate::errors::{MoqProtoError, MoqProtoResult};
 
 /// Server certificate verification policy for outbound QUIC / WebTransport connections.
@@ -186,7 +188,9 @@ pub fn build_quic_client_config(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = RustlsClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| MoqProtoError::Tls(format!("TLS 1.3 config failed: {e}")))?;
+        .ctx(MoqProtoError::Tls, |_| {
+            frame!("moq.tls.configure").with_reason(reason!("moq.tls_config"))
+        })?;
 
     let mut tls_cfg = match verification {
         MoqCertVerification::RootStore(roots) => {
@@ -194,9 +198,7 @@ pub fn build_quic_client_config(
         }
         MoqCertVerification::PinnedSha256Hex(hashes) => {
             if hashes.is_empty() {
-                return Err(MoqProtoError::Tls(
-                    "PinnedSha256Hex requires at least one SHA-256 certificate digest".into(),
-                ));
+                return Err(MoqProtoError::EmptyPins);
             }
             builder
                 .dangerous()
@@ -214,7 +216,9 @@ pub fn build_quic_client_config(
     tls_cfg.alpn_protocols = alpns.to_vec();
 
     let quic_crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg))
-        .map_err(|e| MoqProtoError::QuicConfig(format!("QuicClientConfig failed: {e}")))?;
+        .ctx(MoqProtoError::QuicConfig, |_| {
+            frame!("moq.quic.configure").with_reason(reason!("moq.quic_config"))
+        })?;
 
     let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_crypto));
     let mut transport = TransportConfig::default();

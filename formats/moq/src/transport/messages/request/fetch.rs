@@ -133,7 +133,7 @@ impl FetchRequest {
         let request_id = read_request_id(p, "fetch.request_id")?;
         let subscriber_priority = SubscriberPriority(
             p.u8(f.priority)
-                .map_err(|_| MoqFormatError::UnexpectedEof("fetch.priority"))?,
+                .map_err(|e| MoqFormatError::wire_field("fetch.priority", e))?,
         );
         let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
             p,

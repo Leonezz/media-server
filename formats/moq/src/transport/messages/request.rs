@@ -343,7 +343,7 @@ fn read_bool_u8_cursor<C: ByteCursor>(
 ) -> MoqFormatResult<bool> {
     let b = cursor
         .u8(field_spec)
-        .map_err(|_| MoqFormatError::UnexpectedEof(field))?;
+        .map_err(|e| MoqFormatError::wire_field(field, e))?;
     match b {
         0 => Ok(false),
         1 => Ok(true),

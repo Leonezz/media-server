@@ -84,7 +84,7 @@ pub(super) fn decode_framed_message<C: ByteCursor, T>(
     let msg_type = read_varint_u64_cursor(cursor, kind, kind_ctx)?;
     let len = cursor
         .u16_be(length)
-        .map_err(|_| MoqFormatError::UnexpectedEof(length_ctx))?;
+        .map_err(|e| MoqFormatError::wire_field(length_ctx, e))?;
     cursor
         .sub_bytes(payload, usize::from(len), |body| {
             let msg = decode(msg_type, body)?;
@@ -95,10 +95,5 @@ pub(super) fn decode_framed_message<C: ByteCursor, T>(
             }
             Ok(msg)
         })
-        .map_err(|e| match e {
-            MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
-                MoqFormatError::UnexpectedEof(payload_ctx)
-            }
-            other => other,
-        })
+        .map_err(|e| e.at_field(payload_ctx))
 }

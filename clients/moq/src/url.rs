@@ -3,6 +3,7 @@ use moq_proto::underlay_engine::MoqUnderlayKind;
 use percent_encoding::percent_decode_str;
 use stream_types::validate_segment;
 use url::{Host, Url};
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::errors::{MoqClientError, MoqClientResult};
 
@@ -32,11 +33,11 @@ pub struct MoqTargetUrl {
 impl MoqTargetUrl {
     pub fn parse(raw_url: &str) -> MoqClientResult<Self> {
         let invalid = || {
-            MoqClientError::InvalidUrl(
-                "expected /route/app/stream without credentials or query".to_owned(),
-            )
+            MoqClientError::InvalidUrl("expected /route/app/stream without credentials or query")
         };
-        let parsed = Url::parse(raw_url).map_err(|_| invalid())?;
+        let parsed = Url::parse(raw_url).ctx(MoqClientError::ParseTarget, |_| {
+            frame!("moq.url.parse").with_reason(reason!("moq.invalid_url"))
+        })?;
         if parsed.query().is_some()
             || parsed.fragment().is_some()
             || !parsed.username().is_empty()
@@ -50,10 +51,10 @@ impl MoqTargetUrl {
         let (default_underlay, default_port) = match parsed.scheme() {
             "https" | "wt" => (MoqUnderlayKind::WebTransport, DEFAULT_MOQ_WEBTRANSPORT_PORT),
             "moqt" | "moq" | "quic" => (MoqUnderlayKind::RawQuic, DEFAULT_MOQ_RAW_QUIC_PORT),
-            other => {
-                return Err(MoqClientError::InvalidUrl(format!(
-                    "unsupported scheme '{other}' (expected https, wt, moqt, moq, or quic)"
-                )));
+            _ => {
+                return Err(MoqClientError::InvalidUrl(
+                    "expected https, wt, moqt, moq, or quic",
+                ));
             }
         };
 
@@ -71,7 +72,7 @@ impl MoqTargetUrl {
         let (_, address) = raw_url.split_once("://").ok_or_else(invalid)?;
         let (_, path) = address.split_once('/').ok_or_else(invalid)?;
         let mut segments = path.split('/');
-        let mut next = || {
+        let mut next = |part: &'static str| {
             let raw = segments.next().ok_or_else(invalid)?;
             if raw.as_bytes().iter().enumerate().any(|(i, &b)| {
                 b == b'%'
@@ -82,15 +83,21 @@ impl MoqTargetUrl {
             }) {
                 return Err(invalid());
             }
-            let name = percent_decode_str(raw)
-                .decode_utf8()
-                .map_err(|_| invalid())?;
-            validate_segment(&name).map_err(|_| invalid())?;
+            let name =
+                percent_decode_str(raw)
+                    .decode_utf8()
+                    .ctx(MoqClientError::ParseTarget, |e| {
+                        frame!("moq.url.decode", part, offset = e.valid_up_to())
+                            .with_reason(reason!("moq.url_utf8"))
+                    })?;
+            validate_segment(&name).ctx(MoqClientError::ParseTarget, |_| {
+                frame!("moq.url.validate", part).with_reason(reason!("moq.url_segment"))
+            })?;
             Ok(name)
         };
-        let route = next()?;
-        let app = next()?;
-        let stream = next()?;
+        let route = next("route")?;
+        let app = next("app")?;
+        let stream = next("stream")?;
         if segments.next().is_some() {
             return Err(invalid());
         }
@@ -139,6 +146,32 @@ mod tests {
             raw.namespace,
             TrackNamespace::from_yams_stream("live", "room9")
         );
+    }
+
+    #[test]
+    fn url_errors_retain_coordinates_and_sources_without_the_target() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        let syntax = MoqTargetUrl::parse("PRIVATE").unwrap_err();
+        assert!(find_source::<url::ParseError>(&syntax).is_some());
+        let encoding =
+            MoqTargetUrl::parse("moqt://example.test/route/live/PRIVATE%ff").unwrap_err();
+        assert_eq!(
+            find_source::<std::str::Utf8Error>(&encoding)
+                .unwrap()
+                .valid_up_to(),
+            7
+        );
+        let report = DiagnosticReport::capture(&encoding);
+        assert_eq!(report.code(), "moq.url_utf8");
+        assert!(report.to_string().contains("part=stream"));
+        for error in [
+            syntax,
+            encoding,
+            MoqTargetUrl::parse("private://example.test/a/b/c").unwrap_err(),
+        ] {
+            let text = format!("{error:?} {error} {}", DiagnosticReport::capture(&error));
+            assert!(!text.to_ascii_lowercase().contains("private"), "{text}");
+        }
     }
 
     #[test]

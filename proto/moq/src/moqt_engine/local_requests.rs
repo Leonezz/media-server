@@ -417,7 +417,7 @@ impl MoqtSessionEngine {
         self.pending_events.push(MoqtSessionEvent::RequestRejected {
             request_id: id,
             error_code: moq_formats::transport::error_codes::RequestErrorCode::InternalError,
-            reason: "peer reset stream".into(),
+            reason_bytes: 0,
         });
     }
 
@@ -441,7 +441,7 @@ impl MoqtSessionEngine {
             self.record_wire_traces.then_some(&mut self.wire_traces),
         ) {
             Ok(messages) => messages,
-            Err((code, reason)) => return self.fail_session(code, reason),
+            Err(error) => return self.fail_decode(error, "moq.response"),
         };
         for msg in messages {
             if msg.request_id() != id {
@@ -459,7 +459,7 @@ impl MoqtSessionEngine {
                     self.pending_events.push(MoqtSessionEvent::RequestRejected {
                         request_id: id,
                         error_code: err.error_code,
-                        reason: err.reason_phrase,
+                        reason_bytes: err.reason_phrase.len(),
                     });
                     return;
                 }

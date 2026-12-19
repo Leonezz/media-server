@@ -7,24 +7,29 @@ mod ingest;
 mod tests;
 
 use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
+    net::SocketAddr,
+    ops::ControlFlow::{self, Break, Continue},
     time::{Duration, Instant},
 };
 
 use observability::ObservabilityHub;
-use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent, Transmit};
+use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use server_utils::auth::AdmissionService;
 use stream_center::{
     control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
     stream_center::StreamCenterHandle,
 };
-use tokio::{net::UdpSocket, sync::mpsc, time};
+use tokio::{sync::mpsc, time};
+use yams_diagnostics::{FailureCount, log_failure, log_task_exit};
 
 use self::{binding::SessionBindings, egress::Egress, ingest::Ingest};
 use crate::{
-    engine::{connection_driver::QuicMoqConnectionDriver, moqt_engine::MoqtEngineConfig},
+    engine::{
+        connection_driver::{ConnectionClose, QuicMoqConnectionDriver},
+        moqt_engine::MoqtEngineConfig,
+    },
     obs::MoqSessionObs,
+    server::BoundMoqSockets,
 };
 
 // Bound the final QUIC acknowledgement wait even if unrelated control
@@ -43,8 +48,8 @@ pub struct EndpointFeedback {
 
 pub struct MoqSessionTask {
     handle: ConnectionHandle,
-    udp_v4: Option<Arc<UdpSocket>>,
-    udp_v6: Option<Arc<UdpSocket>>,
+    sockets: BoundMoqSockets,
+    send_failures: FailureCount,
     driver: QuicMoqConnectionDriver,
     rx: mpsc::Receiver<SessionInput>,
     control: mpsc::Receiver<ConnectionEvent>,
@@ -57,15 +62,14 @@ pub struct MoqSessionTask {
 
 impl MoqSessionTask {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         now: Instant,
         handle: ConnectionHandle,
         peer_addr: SocketAddr,
         conn: Connection,
         wt_path_prefix: String,
         moqt_cfg: MoqtEngineConfig,
-        udp_v4: Option<Arc<UdpSocket>>,
-        udp_v6: Option<Arc<UdpSocket>>,
+        sockets: BoundMoqSockets,
         rx: mpsc::Receiver<SessionInput>,
         control: mpsc::Receiver<ConnectionEvent>,
         ep_tx: mpsc::Sender<EndpointFeedback>,
@@ -75,8 +79,8 @@ impl MoqSessionTask {
     ) -> Self {
         Self {
             handle,
-            udp_v4,
-            udp_v6,
+            sockets,
+            send_failures: FailureCount::default(),
             driver: QuicMoqConnectionDriver::new(now, conn, wt_path_prefix, moqt_cfg)
                 .with_browser_origins(auth.browser_origins().clone()),
             rx,
@@ -94,21 +98,18 @@ impl MoqSessionTask {
         let mut stats_tick = time::interval(Duration::from_millis(250));
         stats_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
-        let mut close_reason = "closed";
         let mut handoff_until = None;
 
         // Initial drive for server handshake flight
-        let (terminated, mut next_deadline) = self.step_and_flush(&mut tx_buf).await;
-        if terminated {
-            self.cleanup(close_reason).await;
-            return;
-        }
+        let mut next_deadline = match self.step_and_flush(&mut tx_buf).await {
+            Break(reason) => return self.cleanup(reason.label()).await,
+            Continue(dl) => dl,
+        };
 
-        loop {
+        let close_reason = loop {
             let expiry = self.bindings.expires_at();
             if expiry.is_some_and(|deadline| time::Instant::now() >= deadline) {
-                close_reason = "grant_expired";
-                break;
+                break "grant_expired";
             }
             if let Some(deadline) = self.drain_until {
                 let now = time::Instant::now();
@@ -127,15 +128,15 @@ impl MoqSessionTask {
                             .egress()
                             .is_some_and(Egress::has_unclaimed_media)
                     {
-                        close_reason = "upstream_ended";
-                        break;
+                        break "upstream_ended";
                     }
                     next_deadline =
                         Some(next_deadline.map_or(until.into_std(), |dl| dl.min(until.into_std())));
                 }
                 if now >= deadline {
-                    close_reason = "upstream_failed";
-                    break;
+                    tracing::warn!(operation = "moq.drain", code = "moq.drain_timeout", session = %self.bindings.session_id,
+                        timeout_ms = SUBSCRIPTION_DRAIN_TIMEOUT.as_millis() as u64, "MoQ final delivery was not acknowledged");
+                    break "upstream_failed";
                 }
             }
             let sleep_fut = async {
@@ -148,13 +149,11 @@ impl MoqSessionTask {
             let (ingest, egress) = self.bindings.receivers();
             tokio::select! {
                 _ = async { time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
-                    close_reason = "grant_expired";
-                    break;
+                    break "grant_expired";
                 }
                 event = self.control.recv() => {
                     let Some(event) = event else {
-                        close_reason = "server_shutdown";
-                        break;
+                        break "server_shutdown";
                     };
                     self.driver.handle_connection_event(Instant::now(), event);
                 }
@@ -176,8 +175,7 @@ impl MoqSessionTask {
                             }
                         }
                         None => {
-                            close_reason = "server_shutdown";
-                            break;
+                            break "server_shutdown";
                         }
                     }
                 }
@@ -187,9 +185,8 @@ impl MoqSessionTask {
                             if let Some(moqt) = self.driver.moqt_mut()
                                 && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
                             {
-                                tracing::warn!(%error, "MoQ subscription failed");
-                                close_reason = "upstream_failed";
-                                break;
+                                log_failure!(WARN, "moq.dispatch", &error, error.reason(), "MoQ delivery failed", session = self.bindings.session_id.as_str());
+                                break "upstream_failed";
                             }
                         }
                         Ok(None) => {
@@ -201,9 +198,8 @@ impl MoqSessionTask {
                             self.drain_until = Some(time::Instant::now() + SUBSCRIPTION_DRAIN_TIMEOUT);
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "MoQ subscription failed");
-                            close_reason = "upstream_failed";
-                            break;
+                            log_failure!(WARN, "moq.receive", &error, error.reason(), "MoQ subscription failed", session = self.bindings.session_id.as_str());
+                            break "upstream_failed";
                         }
                     }
                 }
@@ -212,8 +208,7 @@ impl MoqSessionTask {
                         Some(StreamControl::RequestKeyFrame) => tracing::debug!(session = %self.bindings.session_id, "MoQ publisher received a keyframe request"),
                         Some(_) => {}
                         None => {
-                            close_reason = "publication_ended";
-                            break;
+                            break "publication_ended";
                         }
                     }
                 }
@@ -225,15 +220,15 @@ impl MoqSessionTask {
                 }
             }
 
-            let (done, dl) = self.step_and_flush(&mut tx_buf).await;
+            let dl = match self.step_and_flush(&mut tx_buf).await {
+                Break(reason) => return self.cleanup(reason.label()).await,
+                Continue(dl) => dl,
+            };
             next_deadline = dl
                 .into_iter()
                 .chain(self.drain_until.map(time::Instant::into_std))
                 .min();
-            if done {
-                break;
-            }
-        }
+        };
 
         // Local lifecycle exits (grant expiry, publication end, server shutdown)
         // must emit CONNECTION_CLOSE before dropping the endpoint's session.
@@ -244,8 +239,10 @@ impl MoqSessionTask {
     }
 
     /// Drive Sans-I/O engines, process high-level MOQT events, and transmit outgoing UDP datagrams.
-    /// Returns `(terminated, next_timeout)`.
-    async fn step_and_flush(&mut self, tx_buf: &mut Vec<u8>) -> (bool, Option<Instant>) {
+    async fn step_and_flush(
+        &mut self,
+        tx_buf: &mut Vec<u8>,
+    ) -> ControlFlow<ConnectionClose, Option<Instant>> {
         for _ in 0..16 {
             let now = Instant::now();
             let poll = self.driver.drive(now);
@@ -268,6 +265,47 @@ impl MoqSessionTask {
                 ));
             }
 
+            // Drained can accompany ConnectionLost in the same poll. Observe
+            // the cause before handing ownership of the handle back.
+            if let Some(close) = poll.close_reason {
+                let session = self.bindings.session_id.as_str();
+                if let Some(error) = &poll.failure {
+                    log_failure!(
+                        DEBUG,
+                        "moq.session",
+                        error,
+                        close.reason(),
+                        "MoQ framing failed",
+                        session = session,
+                        close = close.label()
+                    );
+                } else if matches!(
+                    close,
+                    ConnectionClose::SendBudget | ConnectionClose::ConnectionIdLimit
+                ) {
+                    log_failure!(
+                        WARN,
+                        "moq.session",
+                        &close,
+                        close.reason(),
+                        "MoQ connection limit reached",
+                        session = session
+                    );
+                } else if !matches!(
+                    close,
+                    ConnectionClose::Local(0) | ConnectionClose::PeerApplication(0)
+                ) {
+                    log_failure!(
+                        DEBUG,
+                        "moq.session",
+                        &close,
+                        close.reason(),
+                        "MoQ connection closed",
+                        session = session
+                    );
+                }
+            }
+
             for ep_ev in poll.endpoint_events {
                 let is_drained = ep_ev.is_drained();
                 let sent = self
@@ -279,7 +317,11 @@ impl MoqSessionTask {
                     })
                     .await;
                 if is_drained || sent.is_err() {
-                    return (true, None);
+                    return Break(poll.close_reason.unwrap_or(if is_drained {
+                        ConnectionClose::Local(0)
+                    } else {
+                        ConnectionClose::ServerShutdown
+                    }));
                 }
             }
 
@@ -296,18 +338,18 @@ impl MoqSessionTask {
 
             let budget_exhausted = self.flush_udp_transmits(Instant::now(), tx_buf).await;
 
-            if poll.close_reason.is_some() {
-                return (true, None);
+            if let Some(reason) = poll.close_reason {
+                return Break(reason);
             }
 
             if budget_exhausted {
-                return (false, Some(Instant::now()));
+                return Continue(Some(Instant::now()));
             }
             if !had_moqt_events {
-                return (false, self.driver.next_timeout());
+                return Continue(self.driver.next_timeout());
             }
         }
-        (false, Some(Instant::now()))
+        Continue(Some(Instant::now()))
     }
 
     async fn flush_udp_transmits(&mut self, now: Instant, tx_buf: &mut Vec<u8>) -> bool {
@@ -315,27 +357,11 @@ impl MoqSessionTask {
             let Some(transmit) = self.driver.poll_transmit(now, 1, tx_buf) else {
                 return false;
             };
-            self.send_udp_transmit(&transmit, tx_buf).await;
+            self.sockets
+                .send(&transmit, tx_buf, &mut self.send_failures)
+                .await;
         }
         true
-    }
-
-    async fn send_udp_transmit(&self, transmit: &Transmit, buf: &[u8]) {
-        let payload = &buf[..transmit.size];
-        match transmit.destination.ip() {
-            IpAddr::V4(_) => {
-                if let Some(sock) = &self.udp_v4 {
-                    let _ = sock.send_to(payload, transmit.destination).await;
-                }
-            }
-            IpAddr::V6(_) => {
-                if let Some(sock) = &self.udp_v6 {
-                    let _ = sock.send_to(payload, transmit.destination).await;
-                } else if let Some(sock) = &self.udp_v4 {
-                    let _ = sock.send_to(payload, transmit.destination).await;
-                }
-            }
-        }
     }
 
     fn sample_telemetry(&mut self, now: Instant, force: bool) {
@@ -387,7 +413,14 @@ impl MoqSessionTask {
     async fn cleanup(mut self, reason: &str) {
         self.sample_telemetry(Instant::now(), true);
         let obs = self.bindings.obs.take();
-        self.admissions.tasks.shutdown().await;
+        self.admissions.tasks.abort_all();
+        while let Some(result) = self.admissions.tasks.join_next().await {
+            if let Err(error) = result
+                && !error.is_cancelled()
+            {
+                log_task_exit!("moq.admission", &error);
+            }
+        }
         self.bindings.close().await;
         if let Some(obs) = obs {
             obs.close(reason);

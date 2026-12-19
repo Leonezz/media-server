@@ -16,6 +16,9 @@ use quinn_proto::{
 };
 use tokio_util::bytes::{Bytes, BytesMut};
 use utils::net::BrowserOrigins;
+use yams_diagnostics::Reason;
+
+use crate::errors::MoqProtoError;
 
 mod subgroups;
 use subgroups::SubgroupWrites;
@@ -75,23 +78,75 @@ struct PendingUniOpen {
 
 /// Only a peer application close with the agreed success code and reason
 /// denotes a completed subscription. Other close paths remain failures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.label())]
 pub enum ConnectionClose {
     UpstreamEnded,
     UpstreamFailed,
     GrantExpired,
     ServerShutdown,
     PeerApplication(u64),
-    Transport,
-    Local,
+    PeerTransport(u64),
+    Transport(u64),
+    VersionMismatch,
+    Reset,
+    IdleTimeout,
+    ConnectionIdLimit,
+    Local(u64),
+    WebTransport(u64),
+    SetupTimeout,
+    SendBudget,
 }
 
 impl ConnectionClose {
-    fn from_error(error: &ConnectionError) -> Self {
-        let ConnectionError::ApplicationClosed(close) = error else {
-            return Self::Transport;
-        };
-        Self::peer_application(close.error_code.into_inner(), &close.reason)
+    /// Keep numeric QUIC codes, never the peer's unrestricted reason bytes.
+    pub fn from_error(error: &ConnectionError) -> Self {
+        match error {
+            ConnectionError::ApplicationClosed(close) => {
+                Self::peer_application(close.error_code.into_inner(), &close.reason)
+            }
+            ConnectionError::ConnectionClosed(close) => {
+                Self::PeerTransport(close.error_code.into())
+            }
+            ConnectionError::TransportError(e) => Self::Transport(e.code.into()),
+            ConnectionError::VersionMismatch => Self::VersionMismatch,
+            ConnectionError::Reset => Self::Reset,
+            ConnectionError::TimedOut => Self::IdleTimeout,
+            ConnectionError::CidsExhausted => Self::ConnectionIdLimit,
+            ConnectionError::LocallyClosed => Self::Local(0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UpstreamEnded => "moq.upstream_ended",
+            Self::UpstreamFailed => "moq.upstream_failed",
+            Self::GrantExpired => "moq.grant_expired",
+            Self::ServerShutdown => "moq.server_shutdown",
+            Self::PeerApplication(_) => "moq.peer_application",
+            Self::PeerTransport(_) => "moq.peer_transport",
+            Self::Transport(_) => "moq.transport",
+            Self::VersionMismatch => "moq.version_mismatch",
+            Self::Reset => "moq.reset",
+            Self::IdleTimeout => "moq.idle_timeout",
+            Self::ConnectionIdLimit => "moq.connection_id_limit",
+            Self::Local(_) => "moq.local_close",
+            Self::WebTransport(_) => "moq.webtransport_close",
+            Self::SetupTimeout => "moq.setup_timeout",
+            Self::SendBudget => "moq.send_budget",
+        }
+    }
+
+    pub fn reason(self) -> Reason {
+        let label = Reason::new(self.label());
+        match self {
+            Self::PeerApplication(code)
+            | Self::PeerTransport(code)
+            | Self::Transport(code)
+            | Self::Local(code)
+            | Self::WebTransport(code) => label.field("status", code),
+            _ => label,
+        }
     }
 
     fn peer_application(code: u64, reason: &[u8]) -> Self {
@@ -107,6 +162,8 @@ impl ConnectionClose {
 
 #[derive(Debug, Default)]
 pub struct DriverPoll {
+    /// The first local framing failure is transferred once, alongside its close.
+    pub failure: Option<MoqProtoError>,
     pub endpoint_events: Vec<EndpointEvent>,
     pub moqt_events: Vec<MoqtSessionEvent>,
     pub control_traces: Vec<MoqtControlTrace>,
@@ -201,6 +258,7 @@ pub struct QuicMoqConnectionDriver {
 
     setup_deadline: Option<Instant>,
     close_reason: Option<ConnectionClose>,
+    failure: Option<MoqProtoError>,
 }
 
 impl QuicMoqConnectionDriver {
@@ -234,6 +292,7 @@ impl QuicMoqConnectionDriver {
             pending_bi_opens: VecDeque::new(),
             pending_uni_opens: VecDeque::new(),
             close_reason: None,
+            failure: None,
         };
         if driver.setup_deadline.is_none() {
             driver.close(
@@ -379,7 +438,7 @@ impl QuicMoqConnectionDriver {
             VarInt::from_u64(code).unwrap_or(VarInt::MAX),
             Bytes::copy_from_slice(reason.as_bytes()),
         );
-        self.close_reason = Some(ConnectionClose::Local);
+        self.close_reason = Some(ConnectionClose::Local(code));
     }
 
     // The absolute clock starts at connection creation and includes TLS and
@@ -395,6 +454,7 @@ impl QuicMoqConnectionDriver {
                     SessionErrorCode::ControlMessageTimeout.to_code(),
                     "MOQT SETUP handshake timed out",
                 );
+                self.close_reason = Some(ConnectionClose::SetupTimeout);
             }
         }
         self.close_reason.is_none()
@@ -435,6 +495,7 @@ impl QuicMoqConnectionDriver {
         if !self.check_setup(now) {
             return DriverPoll {
                 close_reason: self.close_reason,
+                failure: self.failure.take(),
                 endpoint_events: std::iter::from_fn(|| self.conn.poll_endpoint_events()).collect(),
                 ..DriverPoll::default()
             };
@@ -543,6 +604,7 @@ impl QuicMoqConnectionDriver {
                 SessionErrorCode::InternalError.to_code(),
                 "QUIC send queue full",
             );
+            self.close_reason = Some(ConnectionClose::SendBudget);
         }
         if let Some(moqt) = &mut self.moqt {
             out.moqt_events = moqt.drain_events();
@@ -568,6 +630,7 @@ impl QuicMoqConnectionDriver {
         // 5. Compute earliest next timeout across QUIC and MOQT engines
         out.next_timeout = self.next_timeout();
         out.close_reason = self.close_reason;
+        out.failure = self.failure.take();
         out.stopped_subgroups = self.subgroups.take_stopped();
         out
     }
@@ -619,13 +682,8 @@ impl QuicMoqConnectionDriver {
                 self.apply_underlay_poll(now, poll);
             }
             Err(e) => {
-                let reason = e.to_string();
-                self.conn.close(
-                    now,
-                    VarInt::from_u32(0x01),
-                    Bytes::copy_from_slice(reason.as_bytes()),
-                );
-                self.close_reason.get_or_insert(ConnectionClose::Local);
+                self.failure = Some(MoqProtoError::decode(e, "moq.alpn"));
+                self.close(now, 0x01, "unsupported ALPN");
             }
         }
     }
@@ -746,12 +804,11 @@ impl QuicMoqConnectionDriver {
                     self.enqueue_stream_write(stream_id, bytes, fin);
                 }
                 UnderlayAction::CloseConnection { code, reason } => {
-                    self.conn.close(
-                        now,
-                        VarInt::from_u64(code).unwrap_or(VarInt::MAX),
-                        Bytes::copy_from_slice(reason.as_bytes()),
-                    );
-                    self.close_reason.get_or_insert(ConnectionClose::Local);
+                    if self.close_reason.is_none() {
+                        self.failure = poll.failure;
+                        self.close(now, code, &reason);
+                        self.close_reason = Some(ConnectionClose::WebTransport(code));
+                    }
                     return;
                 }
             }
@@ -813,12 +870,10 @@ impl QuicMoqConnectionDriver {
                     }
                 }
                 UnderlayEvent::SessionClosed { reason } => {
-                    self.conn.close(
-                        now,
-                        VarInt::from_u32(0),
-                        Bytes::copy_from_slice(reason.as_bytes()),
-                    );
-                    self.close_reason.get_or_insert(ConnectionClose::Local);
+                    if self.close_reason.is_none() {
+                        self.close(now, 0, &reason);
+                        self.close_reason = Some(ConnectionClose::WebTransport(0));
+                    }
                     return;
                 }
             }
@@ -913,7 +968,11 @@ impl QuicMoqConnectionDriver {
                         }
                     }
                     MoqtTransportAction::CloseSession { code, reason } => {
-                        self.close(now, code.to_code(), &reason);
+                        if self.close_reason.is_none() {
+                            self.failure =
+                                self.moqt.as_mut().and_then(MoqtSessionEngine::take_failure);
+                            self.close(now, code.to_code(), &reason);
+                        }
                         return;
                     }
                 }

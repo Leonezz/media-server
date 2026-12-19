@@ -312,6 +312,69 @@ async fn missing_layer_keeps_one_deadline_across_retries_and_expiry_precedes_con
 }
 
 #[tokio::test]
+async fn malformed_control_reaches_the_client_once_before_the_close() {
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
+    let control = link.peer.streams().accept(Dir::Bi).unwrap();
+    // MAX_REQUEST_ID with a complete but overlong payload.
+    link.write(control, Bytes::from_static(&[0x15, 0, 2, 5, 6]));
+    assert!(link.send_to_client());
+    let events = link.client.poll_events();
+    let [
+        MoqClientEngineEvent::ProtocolError(cause),
+        MoqClientEngineEvent::Closed(ConnectionClose::Local(_)),
+    ] = events.as_slice()
+    else {
+        panic!("expected exactly one failure and the terminal code, got {events:?}");
+    };
+    let error = MoqClientError::Proto(cause.clone());
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "moq.protocol_violation");
+    assert_eq!(report.frames()[0].operation(), "moq.control");
+    assert!(yams_diagnostics::find_source::<moq_formats::errors::MoqFormatError>(&error).is_some());
+    link.client.drive(link.now);
+    assert!(link.client.poll_events().is_empty());
+    assert!(!link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn only_the_agreed_success_close_can_finish_a_ready_stream() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let _ = link.client.poll_events();
+    link.peer.close(
+        link.now,
+        VarInt::from_u32(0),
+        Bytes::from_static(b"upstream_ended"),
+    );
+    assert!(link.send_to_client());
+    assert!(link.client.can_accept_clean_upstream_eof());
+    assert!(matches!(
+        link.client.poll_events().as_slice(),
+        [MoqClientEngineEvent::Closed(ConnectionClose::UpstreamEnded)]
+    ));
+}
+
+#[tokio::test]
+async fn a_peer_close_keeps_the_number_and_discards_the_phrase() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let _ = link.client.poll_events();
+    link.peer.close(
+        link.now,
+        VarInt::from_u32(7),
+        Bytes::from_static(b"PRIVATE"),
+    );
+    assert!(link.send_to_client());
+    let events = link.client.poll_events();
+    assert!(matches!(
+        events.as_slice(),
+        [MoqClientEngineEvent::Closed(
+            ConnectionClose::PeerApplication(7)
+        )]
+    ));
+    assert!(!format!("{events:?}").contains("PRIVATE"));
+    assert!(!link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
 async fn missing_layer_rejects_an_early_upstream_end() {
     let mut link = QuicLink::subscribed_video(RequestId(64)).await;
     link.client.select_video_track(link.now, "missing");

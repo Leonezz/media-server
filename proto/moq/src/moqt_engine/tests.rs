@@ -722,6 +722,25 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
 }
 
 #[test]
+fn malformed_request_keeps_a_typed_wire_cause_only_on_the_local_side() {
+    let (_, mut server) = pair();
+    let request = StreamId::new(Side::Client, Dir::Bi, 1);
+    server.handle_bi_stream_data(request, &[0x16, 0, 0], false);
+    let poll = server.poll();
+    let error = poll.failure.unwrap();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "wire.unexpected_eof");
+    assert!(report.to_string().contains("field=fetch.request_id"));
+    assert!(yams_diagnostics::find_source::<wire_codec::WireCodecError>(&error).is_some());
+    assert!(
+        matches!(poll.actions.as_slice(), [MoqtTransportAction::CloseSession {
+        code: SessionErrorCode::InternalError, reason
+    }] if reason == "malformed MOQT message")
+    );
+    assert!(server.poll().failure.is_none());
+}
+
+#[test]
 fn stop_on_control_stream_is_a_protocol_violation() {
     let (_, mut server) = pair();
     server.notify_stream_stopped(server.control_stream.unwrap());
@@ -773,7 +792,11 @@ fn truncated_inbound_subgroup_or_fetch_fin_is_a_protocol_violation() {
             payload: Bytes::from_static(b"complete-payload"),
             is_keyframe: true,
         };
-        server.fulfill_fetch(id, GroupOrder::Ascending, Location::ZERO, &[object]);
+        let second = PackagedMoqObject {
+            object_id: ObjectId(1),
+            ..object.clone()
+        };
+        server.fulfill_fetch(id, GroupOrder::Ascending, Location::ZERO, &[object, second]);
         let uni_bytes = server
             .poll()
             .actions
@@ -787,6 +810,17 @@ fn truncated_inbound_subgroup_or_fetch_fin_is_a_protocol_violation() {
         let uni = StreamId::new(Side::Server, Dir::Uni, 0);
         client.handle_uni_stream_data(uni, &uni_bytes[..uni_bytes.len() - 3], true);
         let poll = client.poll();
+        assert_eq!(
+            poll.events
+                .iter()
+                .filter(|e| matches!(e, MoqtSessionEvent::InboundFetchObject { .. }))
+                .count(),
+            1,
+            "{poll:?}"
+        );
+        let error = poll.failure.as_ref().expect("truncated tail");
+        assert!(yams_diagnostics::find_source::<MoqFormatError>(error).is_some());
+        assert!(client.poll().failure.is_none());
         assert!(
             !poll
                 .events

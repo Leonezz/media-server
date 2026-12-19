@@ -386,6 +386,79 @@ fn local_publish(center: &mut StreamCenter, id: &StreamIdentifier) -> Publicatio
     rx.try_recv().unwrap().unwrap()
 }
 
+#[tokio::test]
+async fn stream_errors_and_start_event_only_expose_the_publication_id() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut center = StreamCenter::new();
+    let id = source_id("PRIVATE");
+    let publisher = local_publish(&mut center, &id);
+    for error in [
+        StreamCenterError::DuplicateStream(id.clone()),
+        StreamCenterError::StreamNotFound(id),
+        StreamCenterError::InvalidLayer("PRIVATE".into()),
+    ] {
+        assert!(!format!("{error} {error:?}").contains("PRIVATE"));
+    }
+    center.shutdown().await.unwrap();
+    let output = logs.contents();
+    assert!(output.contains(&publisher.id().to_string()), "{output}");
+    assert!(!output.contains("PRIVATE"));
+}
+
+#[test]
+fn mix_queue_reports_the_exhausted_budget_and_preserves_the_prefix() {
+    use crate::mix_queue::MixQueue;
+
+    let now = std::time::Instant::now();
+    let mut queue = MixQueue::new(1, 1);
+    let frame = make_vframe(1, true, "PRIVATE");
+    let retained = frame.retained_bytes();
+    queue.push(frame.clone(), now).unwrap();
+    let err = queue.push(frame.clone(), now).unwrap_err();
+    assert_eq!(err.reason().code(), "stream.mix_frames");
+    assert!(
+        matches!(err, StreamCenterError::MixQueueFull { frames: 1, frame_limit: 1, bytes, incoming, .. } if bytes == retained && incoming == retained)
+    );
+    assert_eq!(queue.flush().len(), 1);
+
+    let mut queue = MixQueue::new(4, 1);
+    let mut big = frame;
+    if let MediaFrame::Video { payload, .. } = &mut big {
+        *payload = VideoFrameUnit::Vp8 {
+            frame: Bytes::from(vec![0; 16 * 1024 * 1024]),
+        };
+    }
+    let retained = big.retained_bytes();
+    queue.push(big.clone(), now).unwrap();
+    let err = queue.push(big, now).unwrap_err();
+    assert_eq!(err.reason().code(), "stream.mix_bytes");
+    assert!(
+        matches!(err, StreamCenterError::MixQueueFull { frames: 1, frame_limit: 4, bytes, incoming, byte_limit, .. } if bytes == retained && incoming == retained && byte_limit == 32 * 1024 * 1024)
+    );
+    assert_eq!(queue.flush().len(), 1);
+}
+
+#[test]
+fn delivery_causes_have_distinct_stable_reasons() {
+    use media_core::delivery::DeliveryError::*;
+    for (cause, code) in [
+        (FrameTooLarge, "stream.frame_too_large"),
+        (Overloaded, "stream.overloaded"),
+        (RecoveryTimeout, "stream.recovery_timeout"),
+    ] {
+        let err = StreamCenterError::from(cause);
+        assert_eq!(err.reason().code(), code);
+        assert_eq!(yams_diagnostics::find_source(&err), Some(&cause));
+    }
+}
+
 fn local_subscribe(
     center: &mut StreamCenter,
     id: &StreamIdentifier,
@@ -536,7 +609,7 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
         Err(StreamCenterError::DuplicateStream(_))
     ));
     let joined = center.sources.join_next_with_id().await.unwrap();
-    center.finish_source(joined, false);
+    center.finish_source(joined, false).unwrap();
     close.await.unwrap();
     let selection = sub.begin_select_layer(None).unwrap();
     let event = center.event_receiver.try_recv().unwrap();
@@ -551,7 +624,7 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
         stale.await,
         Err(StreamCenterError::PublicationChanged)
     ));
-    center.finish_source(Ok((task, Ok(()))), false);
+    center.finish_source(Ok((task, Ok(()))), false).unwrap();
     released.released().await.unwrap();
     assert_eq!(center.streams[&id].publication_id, b.id());
     assert!(!b.is_closed());
@@ -580,7 +653,7 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
     assert!(center.streams.contains_key(&id));
     drop(rx);
     let joined = center.sources.join_next_with_id().await.unwrap();
-    center.finish_source(joined, false);
+    center.finish_source(joined, false).unwrap();
     assert!(center.streams.is_empty());
     let publisher = local_publish(&mut center, &id);
     let mut close = Box::pin(publisher.close());
@@ -589,7 +662,7 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
     center.process_event(event);
     drop(close);
     let joined = center.sources.join_next_with_id().await.unwrap();
-    center.finish_source(joined, false);
+    center.finish_source(joined, false).unwrap();
     let _replacement = local_publish(&mut center, &id);
     center.shutdown().await.unwrap();
 }
@@ -604,7 +677,14 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     center.sources.abort_all();
     let joined = center.sources.join_next_with_id().await.unwrap();
     assert!(joined.is_err());
-    center.finish_source(joined, false);
+    let err = center.finish_source(joined, false).unwrap_err();
+    assert!(matches!(err, StreamCenterError::SourceTask(_)));
+    assert_eq!(err.reason().code(), "task.cancelled");
+    assert!(
+        yams_diagnostics::find_source::<JoinError>(&err)
+            .unwrap()
+            .is_cancelled()
+    );
     assert!(publisher.is_closed());
     assert!(matches!(
         sub.recv().await,
@@ -733,6 +813,58 @@ async fn shutdown_waits_for_preexisting_ingress_permits() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_preserves_the_first_source_failure_and_logs_only_the_secondary_timeout() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut center = StreamCenter::new();
+    center
+        .sources
+        .spawn(async { Err(media_core::delivery::DeliveryError::RecoveryTimeout.into()) });
+    center.sources.spawn(std::future::pending());
+    let error = center.shutdown().await.unwrap_err();
+    assert!(matches!(error, StreamCenterError::Source(_)));
+    assert_eq!(error.reason().code(), "stream.recovery_timeout");
+    assert_eq!(
+        yams_diagnostics::find_source::<media_core::delivery::DeliveryError>(&error),
+        Some(&media_core::delivery::DeliveryError::RecoveryTimeout)
+    );
+    let output = logs.contents();
+    assert_eq!(
+        output
+            .lines()
+            .filter(|s| s.contains("stream.drain_timeout"))
+            .count(),
+        1,
+        "{output}"
+    );
+    assert!(!output.contains("task.cancelled"));
+    assert!(!output.contains("stream.recovery_timeout"));
+    assert!(center.sources.is_empty());
+}
+
+#[tokio::test]
+async fn source_panic_survives_shutdown_without_exporting_the_payload() {
+    let mut center = StreamCenter::new();
+    center.sources.spawn(async { panic!("PRIVATE") });
+    let error = center.shutdown().await.unwrap_err();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "task.panicked");
+    assert!(
+        yams_diagnostics::find_source::<JoinError>(&error)
+            .unwrap()
+            .is_panic()
+    );
+    assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+    assert!(center.sources.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_deadline_aborts_only_the_incomplete_drain() {
     let mut center = StreamCenter::with_limits(
         ObservabilityHub::noop(),
@@ -746,10 +878,12 @@ async fn shutdown_deadline_aborts_only_the_incomplete_drain() {
     let other = local_publish(&mut center, &source_id("other"));
     let frame = make_vframe(17, true, "low");
     let permit = stalled.reserve(&frame).await.unwrap();
-    assert!(matches!(
-        center.shutdown().await,
-        Err(StreamCenterError::SourceFailed)
-    ));
+    let err = center.shutdown().await.unwrap_err();
+    assert!(matches!(err, StreamCenterError::DrainTimeout(_)));
+    assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&err).is_some());
+    let report = yams_diagnostics::DiagnosticReport::capture(&err);
+    assert_eq!(report.code(), "stream.drain_timeout");
+    assert!(report.to_string().contains("remaining=1"));
     assert!(matches!(
         stalled.lifetime().released().await,
         Err(StreamCenterError::SourceFailed)

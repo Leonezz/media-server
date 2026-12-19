@@ -37,6 +37,62 @@ use crate::{
 };
 
 #[test]
+fn field_errors_keep_the_wire_location_and_drop_untrusted_text() {
+    use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
+
+    let mut reader = ByteReader::new(Bytes::from_static(&[3, b'x']));
+    let err = crate::varint::read_varint_string(&mut reader, "track.name").unwrap_err();
+    assert!(matches!(
+        find_source::<wire_codec::WireCodecError>(&err),
+        Some(wire_codec::WireCodecError::UnexpectedEof {
+            needed: 3,
+            remaining: 1,
+            ..
+        })
+    ));
+    let reason = err.diagnostic().unwrap();
+    assert!(reason.origin().is_some());
+    let report = DiagnosticReport::capture(&err).with_fallback(reason);
+    assert!(report.to_string().contains("field=track.name"));
+
+    let mut reader = ByteReader::new(Bytes::from_static(b"\x08PRIVATE\xff"));
+    let err = crate::varint::read_varint_string(&mut reader, "track.name").unwrap_err();
+    assert_eq!(
+        find_source::<std::str::Utf8Error>(&err)
+            .unwrap()
+            .valid_up_to(),
+        7
+    );
+    assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+
+    let error =
+        MsfCatalogDocument::from_json_slice(br#"{"version":"PRIVATE","tracks":[]}"#).unwrap_err();
+    assert!(find_source::<serde_json::Error>(&error).is_some());
+    assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+    let mut snapshot = MsfCatalog::default();
+    let failure = snapshot
+        .apply_delta(&MsfCatalogDelta {
+            delta_update: true,
+            generated_at: None,
+            add_tracks: vec![],
+            remove_tracks: vec![MsfTrackRemoveRef {
+                namespace: None,
+                name: "PRIVATE".into(),
+            }],
+            clone_tracks: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        MoqFormatError::MissingTrack {
+            action: "remove",
+            index: 0
+        }
+    ));
+    assert!(!format!("{failure:?} {failure}").contains("PRIVATE"));
+}
+
+#[test]
 fn test_varint_boundaries_and_overflow() {
     let cases = [
         (0u64, 1usize),

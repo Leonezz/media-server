@@ -28,10 +28,11 @@ use rustls::{
     sign::CertifiedKey,
 };
 use x509_cert::{Certificate, der::Decode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use crate::{
     config::{CertificateSource, MoqServerConfig},
-    errors::{MoqServerError, MoqServerResult},
+    errors::{CertificateIssue, MoqServerError, MoqServerResult},
 };
 
 /// W3C WebTransport `serverCertificateHashes` mandates leaf validity `<= 14 days`.
@@ -41,18 +42,26 @@ const HASH_PROPAGATION: Duration = Duration::from_secs(300);
 const MAX_RECHECK: Duration = Duration::from_secs(3600);
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
-async fn read_pem(path: &Path) -> MoqServerResult<Vec<u8>> {
+async fn read_pem(path: &Path, role: &'static str) -> MoqServerResult<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path)
         .await
-        .map_err(|_| MoqServerError::Tls("cannot open PEM".into()))?;
+        .ctx(MoqServerError::Tls, |e| {
+            frame!("moq.pem.open", role).with_reason(e.diagnostic())
+        })?;
     let mut bytes = Vec::new();
     file.take(MAX_PEM_BYTES + 1)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|_| MoqServerError::Tls("cannot read PEM".into()))?;
+        .ctx(MoqServerError::Tls, |e| {
+            frame!("moq.pem.read", role).with_reason(e.diagnostic())
+        })?;
     if bytes.len() as u64 > MAX_PEM_BYTES {
-        return Err(MoqServerError::Tls("PEM exceeds size limit".into()));
+        return Err(CertificateIssue::Oversized {
+            role,
+            limit: MAX_PEM_BYTES,
+        }
+        .into());
     }
     Ok(bytes)
 }
@@ -82,7 +91,9 @@ impl PureRustP256Key {
         let doc = self
             .signing_key
             .to_pkcs8_der()
-            .map_err(|e| MoqServerError::Tls(format!("pkcs8 encode failed: {e}")))?;
+            .ctx(MoqServerError::Tls, |_| {
+                frame!("moq.tls").with_reason(reason!("moq.key_encode"))
+            })?;
         Ok(doc.as_bytes().to_vec())
     }
 }
@@ -141,10 +152,12 @@ impl MoqCertHashesHandle {
 
 impl ActiveCertBundle {
     fn checked(key: Arc<CertifiedKey>, der: &[u8], sha256_hex: String) -> MoqServerResult<Self> {
-        key.keys_match()
-            .map_err(|_| MoqServerError::Tls("certificate does not match private key".into()))?;
-        let cert = Certificate::from_der(der)
-            .map_err(|_| MoqServerError::Tls("invalid X.509 certificate".into()))?;
+        key.keys_match().ctx(MoqServerError::Tls, |_| {
+            frame!("moq.tls").with_reason(reason!("moq.key_mismatch"))
+        })?;
+        let cert = Certificate::from_der(der).ctx(MoqServerError::Tls, |_| {
+            frame!("moq.tls").with_reason(reason!("moq.invalid_x509"))
+        })?;
         let validity = cert.tbs_certificate().validity();
         let bundle = Self {
             certified_key: key,
@@ -156,14 +169,13 @@ impl ActiveCertBundle {
         Ok(bundle)
     }
     fn remaining(&self, now: SystemTime) -> MoqServerResult<Duration> {
-        if now < self.valid_from || now >= self.expires {
-            return Err(MoqServerError::Tls(
-                "MoQ certificate outside validity period".into(),
-            ));
+        if now < self.valid_from {
+            return Err(CertificateIssue::NotYetValid.into());
         }
-        self.expires
-            .duration_since(now)
-            .map_err(|_| MoqServerError::Tls("expired MoQ certificate".into()))
+        match self.expires.duration_since(now) {
+            Ok(remaining) if !remaining.is_zero() => Ok(remaining),
+            _ => Err(CertificateIssue::Expired.into()),
+        }
     }
 }
 
@@ -208,9 +220,17 @@ impl Rotation {
             }
             Err(error) => {
                 self.failures = self.failures.saturating_add(1);
-                let retry = Duration::from_secs(30 << self.failures.min(6));
-                tracing::warn!(%error,?retry,"MoQ certificate preparation failed");
-                Ok(retry.min(remaining / 2))
+                let retry = Duration::from_secs(30 << self.failures.min(6)).min(remaining / 2);
+                log_failure!(
+                    WARN,
+                    "moq.tls.rotate",
+                    &error,
+                    reason!("moq.tls.rotation"),
+                    "MoQ certificate preparation failed",
+                    retry_ms = retry.as_millis() as u64,
+                    attempt = self.failures
+                );
+                Ok(retry)
             }
         }
     }
@@ -240,22 +260,31 @@ impl DynamicMoqCertResolver {
         key_path: &Path,
         provider: Arc<CryptoProvider>,
     ) -> MoqServerResult<Arc<Self>> {
-        let (cert_pem, key_pem) = tokio::try_join!(read_pem(cert_path), read_pem(key_path))?;
+        let (cert_pem, key_pem) = tokio::try_join!(
+            read_pem(cert_path, "certificate"),
+            read_pem(key_path, "private_key")
+        )?;
 
         let certs = CertificateDer::pem_slice_iter(&cert_pem)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| MoqServerError::Tls("invalid PEM certificate chain".into()))?;
+            .ctx(MoqServerError::Tls, |_| {
+                frame!("moq.tls").with_reason(reason!("moq.invalid_chain"))
+            })?;
         let leaf_der = certs
             .first()
-            .ok_or_else(|| MoqServerError::Tls("empty PEM certificate chain".into()))?
+            .ok_or(CertificateIssue::EmptyChain)?
             .as_ref()
             .to_vec();
         let key_der = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-            .map_err(|_| MoqServerError::Tls("expected a PKCS#8 PEM private key".into()))?;
+            .ctx(MoqServerError::Tls, |_| {
+                frame!("moq.tls").with_reason(reason!("moq.invalid_key_pem"))
+            })?;
         let signing_key = provider
             .key_provider
             .load_private_key(PrivateKeyDer::Pkcs8(key_der))
-            .map_err(|_| MoqServerError::Tls("invalid PKCS#8 private key".into()))?;
+            .ctx(MoqServerError::Tls, |_| {
+                frame!("moq.tls").with_reason(reason!("moq.invalid_key"))
+            })?;
         let sha256_hex = sha256_lower_hex(&leaf_der);
         let certified_key = Arc::new(CertifiedKey::new(certs, signing_key));
         let bundle = ActiveCertBundle::checked(certified_key, &leaf_der, sha256_hex)?;
@@ -293,7 +322,9 @@ impl ResolvesServerCert for DynamicMoqCertResolver {
 fn build_ephemeral_bundle(provider: &CryptoProvider) -> MoqServerResult<ActiveCertBundle> {
     let key = PureRustP256Key::generate();
     let mut params = CertificateParams::new(vec!["localhost".to_owned()])
-        .map_err(|e| MoqServerError::Tls(format!("rcgen params failed: {e}")))?;
+        .ctx(MoqServerError::Tls, |_| {
+            frame!("moq.tls").with_reason(reason!("moq.certificate_params"))
+        })?;
     params
         .subject_alt_names
         .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
@@ -316,9 +347,9 @@ fn build_ephemeral_bundle(provider: &CryptoProvider) -> MoqServerResult<ActiveCe
     serial[0] &= 0x7F;
     params.serial_number = Some(serial.to_vec().into());
 
-    let cert = params
-        .self_signed(&key)
-        .map_err(|e| MoqServerError::Tls(format!("self_signed cert failed: {e}")))?;
+    let cert = params.self_signed(&key).ctx(MoqServerError::Tls, |_| {
+        frame!("moq.tls").with_reason(reason!("moq.certificate_generation"))
+    })?;
     let cert_der = cert.der().to_vec();
     let key_der = key.private_key_pkcs8_der()?;
     let sha256_hex = sha256_lower_hex(&cert_der);
@@ -326,7 +357,9 @@ fn build_ephemeral_bundle(provider: &CryptoProvider) -> MoqServerResult<ActiveCe
     let signing_key = provider
         .key_provider
         .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
-        .map_err(|e| MoqServerError::Tls(format!("rustls load_private_key failed: {e}")))?;
+        .ctx(MoqServerError::Tls, |_| {
+            frame!("moq.tls").with_reason(reason!("moq.key_load"))
+        })?;
 
     let certified_key = Arc::new(CertifiedKey::new(
         vec![CertificateDer::from(cert_der.clone())],
@@ -353,7 +386,9 @@ pub async fn build_quic_server_config(
 
     let mut tls_cfg = RustlsServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| MoqServerError::Tls(format!("TLS 1.3 protocol config failed: {e}")))?
+        .ctx(MoqServerError::Tls, |_| {
+            frame!("moq.tls").with_reason(reason!("moq.tls_config"))
+        })?
         .with_no_client_auth()
         .with_cert_resolver(resolver.clone());
 
@@ -365,7 +400,9 @@ pub async fn build_quic_server_config(
     ];
 
     let quic_crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
-        .map_err(|e| MoqServerError::QuicConfig(format!("QuicServerConfig failed: {e}")))?;
+        .ctx(MoqServerError::QuicConfig, |_| {
+            frame!("moq.quic.configure").with_reason(reason!("moq.quic_config"))
+        })?;
 
     let mut server_cfg = quinn_proto::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = TransportConfig::default();
@@ -419,12 +456,20 @@ fn rotation_publishes_before_switch_and_expires_closed() {
     assert_ne!(both[0], both[1]);
     let serving = resolver.active.load_full();
     assert_eq!(serving.sha256_hex, both[0]);
-    assert!(serving.remaining(expires).is_err());
-    assert!(
-        serving
-            .remaining(serving.valid_from - Duration::from_secs(1))
-            .is_err()
-    );
+    for (now, code) in [
+        (expires, "moq.certificate_expired"),
+        (
+            serving.valid_from - Duration::from_secs(1),
+            "moq.certificate_not_yet_valid",
+        ),
+    ] {
+        let error = serving.remaining(now).unwrap_err();
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&error).code(),
+            code
+        );
+        assert!(yams_diagnostics::find_source::<CertificateIssue>(&error).is_some());
+    }
     rotation.maintain(&resolver, now + delay).unwrap();
     assert_eq!(resolver.active.load().sha256_hex, both[1]);
     assert_eq!(pins.current_sha256_hashes(), [both[1].clone()]);

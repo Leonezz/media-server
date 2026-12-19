@@ -239,7 +239,7 @@ impl SetupOption {
         match (raw.key, raw.value) {
             (Self::KEY_PATH, RawParamValue::Bytes(b)) => {
                 let s = String::from_utf8(b.to_vec())
-                    .map_err(|e| MoqFormatError::MalformedPath(e.to_string()))?;
+                    .map_err(|e| MoqFormatError::PathEncoding(e.utf8_error()))?;
                 if s.is_empty() || s.contains('\0') {
                     return Err(MoqFormatError::MalformedPath(
                         "empty or NUL-containing path".to_owned(),
@@ -258,7 +258,7 @@ impl SetupOption {
             }
             (Self::KEY_AUTHORITY, RawParamValue::Bytes(b)) => {
                 let s = String::from_utf8(b.to_vec())
-                    .map_err(|e| MoqFormatError::MalformedAuthority(e.to_string()))?;
+                    .map_err(|e| MoqFormatError::AuthorityEncoding(e.utf8_error()))?;
                 if s.is_empty() || s.contains('\0') {
                     return Err(MoqFormatError::MalformedAuthority(
                         "empty or NUL-containing authority".to_owned(),
@@ -273,7 +273,7 @@ impl SetupOption {
                 let s = String::from_utf8(b.to_vec()).map_err(|source| {
                     MoqFormatError::InvalidUtf8 {
                         field: "moqt_implementation",
-                        source,
+                        source: source.utf8_error(),
                     }
                 })?;
                 Ok(Self::MoqtImplementation(s))

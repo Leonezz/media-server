@@ -4,22 +4,61 @@
 use std::{net::SocketAddr, time::Instant};
 
 use moq_formats::{
-    primitives::TrackNamespace,
+    primitives::{RequestId, TrackNamespace},
     transport::{error_codes::RequestErrorCode, params::MessageParameter},
 };
 use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent};
-use server_utils::auth::{AdmissionService, Grant};
+use server_utils::auth::{AdmissionService, AuthError, Grant};
 use stream_center::{
-    errors::StreamCenterResult, events::PublicationKey, gop::MediaFrame,
+    errors::{StreamCenterError, StreamCenterResult},
+    events::PublicationKey,
+    gop::MediaFrame,
     stream_center::StreamCenterHandle,
 };
 use stream_types::StreamIdentifier;
 use uuid::Uuid;
+use yams_diagnostics::{ContextError, ContextFrame, FailureCount, frame, log_failure, reason};
 
 use super::{egress::Egress, ingest::Ingest};
 use crate::obs::{MoqSessionObs, MoqSessionRole};
 
-type RequestResult<T> = Result<T, (RequestErrorCode, String)>;
+type RequestResult<T> = Result<T, Rejection>;
+
+// Only the code and a reviewed static phrase cross the wire. A source, if
+// present, is retained until the session owner has decided whether to log.
+#[derive(Debug, thiserror::Error)]
+#[error("{phrase}")]
+pub(super) struct Rejection {
+    code: RequestErrorCode,
+    phrase: &'static str,
+    source: Option<ContextError>,
+}
+
+impl Rejection {
+    fn new(code: RequestErrorCode, phrase: &'static str) -> Self {
+        Self {
+            code,
+            phrase,
+            source: None,
+        }
+    }
+
+    #[track_caller]
+    fn caused_by(
+        mut self,
+        error: impl std::error::Error + Send + Sync + 'static,
+        frame: ContextFrame,
+    ) -> Self {
+        self.source = Some(ContextError::with_frame(error, frame));
+        self
+    }
+
+    #[track_caller]
+    fn center(self, error: StreamCenterError, stage: &'static str) -> Self {
+        let frame = ContextFrame::new(stage).with_reason(error.reason());
+        self.caused_by(error, frame)
+    }
+}
 
 mod admission;
 pub(super) use admission::Admissions;
@@ -48,6 +87,8 @@ pub(super) struct SessionBindings {
     center: StreamCenterHandle,
     auth: AdmissionService,
     bound: Option<BoundStream>,
+    failures: FailureCount,
+    rejections: FailureCount,
 }
 
 impl SessionBindings {
@@ -63,6 +104,8 @@ impl SessionBindings {
             auth,
             obs: None,
             bound: None,
+            failures: FailureCount::default(),
+            rejections: FailureCount::default(),
         }
     }
 
@@ -117,6 +160,45 @@ impl SessionBindings {
         }
     }
 
+    fn reject(&mut self, moqt: &mut MoqtSessionEngine, id: RequestId, error: Rejection) {
+        let status = error.code.to_code();
+        let internal = error.code == RequestErrorCode::InternalError
+            || matches!(
+                yams_diagnostics::find_source::<AuthError>(&error),
+                Some(AuthError::Unavailable)
+            );
+        if internal {
+            if let Some(count) = self.failures.record() {
+                log_failure!(
+                    WARN,
+                    "moq.request",
+                    &error,
+                    reason!("moq.request_failed"),
+                    "MoQ request failed",
+                    session = self.session_id.as_str(),
+                    request_id = id.0,
+                    status = status,
+                    count = count,
+                    reason = error.phrase
+                );
+            }
+        } else if let Some(count) = self.rejections.record() {
+            log_failure!(
+                DEBUG,
+                "moq.request",
+                &error,
+                reason!("moq.request_rejected"),
+                "MoQ request rejected",
+                session = self.session_id.as_str(),
+                request_id = id.0,
+                status = status,
+                count = count,
+                reason = error.phrase
+            );
+        }
+        moqt.reject_request(id, error.code, error.phrase);
+    }
+
     fn notification(
         &mut self,
         moqt: &mut MoqtSessionEngine,
@@ -159,7 +241,7 @@ impl SessionBindings {
             MoqtSessionEvent::SubscriberRequestedNewGroup { request_id } => {
                 // An initial new-group parameter is also emitted before authorization.
                 // Only forward updates for requests that have already been accepted.
-                if let Some(egress) = self.egress()
+                if let Some(egress) = self.bound.as_mut().and_then(|b| b.egress.as_mut())
                     && egress.is_subscribed(request_id)
                 {
                     egress.request_keyframe();
@@ -252,18 +334,18 @@ impl SessionBindings {
                         restrict_expiry(&mut ingest.grant, &grant);
                         Ok(ingest)
                     }
-                    _ => Err((
+                    _ => Err(Rejection::new(
                         RequestErrorCode::NotSupported,
-                        "session already bound to another publication".to_owned(),
+                        "session already bound to another publication",
                     )),
                 };
             }
             slot => slot,
         };
         let Prepared::Published(publication) = resource else {
-            return Err((
+            return Err(Rejection::new(
                 RequestErrorCode::InternalError,
-                "missing publication".into(),
+                "missing publication",
             ));
         };
         if let Some(obs) = &mut self.obs {
@@ -292,19 +374,24 @@ impl SessionBindings {
                 restrict_expiry(&mut egress.grant, &grant);
                 egress
                     .dispatch_pending(moqt, self.obs.as_ref())
-                    .map_err(|err| (RequestErrorCode::InternalError, err.to_string()))?;
+                    .map_err(|err| {
+                        Rejection::new(RequestErrorCode::InternalError, "pending delivery failed")
+                            .center(err, "moq.dispatch_pending")
+                    })?;
                 return Ok(egress);
             }
             slot => slot,
         };
         let Prepared::Subscribed(subscription) = resource else {
-            return Err((
+            return Err(Rejection::new(
                 RequestErrorCode::InternalError,
-                "missing subscription".into(),
+                "missing subscription",
             ));
         };
-        let egress = Egress::new(*subscription, moqt, grant)
-            .map_err(|err| (RequestErrorCode::InternalError, err.to_string()))?;
+        let egress = Egress::new(*subscription, moqt, grant).map_err(|err| {
+            Rejection::new(RequestErrorCode::InternalError, "initial delivery failed")
+                .center(err, "moq.initial_snapshot")
+        })?;
         let stream =
             slot.get_or_insert_with(|| BoundStream::new(egress.subscription.publication().clone()));
         if let Some(obs) = &mut self.obs {
@@ -321,14 +408,19 @@ impl SessionBindings {
         namespace: &TrackNamespace,
         error: RequestErrorCode,
     ) -> RequestResult<StreamIdentifier> {
-        let invalid = || (error, "invalid namespace".to_owned());
+        let invalid = || Rejection::new(error, "invalid namespace");
         let [prefix, app, name] = namespace.0.as_slice() else {
             return Err(invalid());
         };
         if prefix != TrackNamespace::YAMS_PREFIX {
             return Err(invalid());
         }
-        let id = StreamIdentifier::new(app.clone(), name.clone()).map_err(|_| invalid())?;
+        let id = StreamIdentifier::new(app.clone(), name.clone()).map_err(|error| {
+            invalid().caused_by(
+                error,
+                frame!("moq.namespace").with_reason(reason!("moq.invalid_namespace")),
+            )
+        })?;
         if self
             .bound
             .as_ref()
@@ -339,9 +431,9 @@ impl SessionBindings {
             } else {
                 RequestErrorCode::NotSupported
             };
-            return Err((
+            return Err(Rejection::new(
                 code,
-                "only one stream per MoQ session is supported".to_owned(),
+                "only one stream per MoQ session is supported",
             ));
         }
         Ok(id)
@@ -352,12 +444,26 @@ impl SessionBindings {
             if let Some(egress) = bound.egress
                 && let Err(error) = egress.subscription.close().await
             {
-                tracing::debug!(%error, "MoQ subscription close was not confirmed");
+                log_failure!(
+                    DEBUG,
+                    "moq.unsubscribe",
+                    &error,
+                    error.reason(),
+                    "MoQ subscription close was not confirmed",
+                    session = self.session_id.as_str()
+                );
             }
             if let Some(ingest) = bound.ingest
                 && let Err(error) = ingest.publication.close().await
             {
-                tracing::warn!(%error, "MoQ publication close was not confirmed");
+                log_failure!(
+                    WARN,
+                    "moq.unpublish",
+                    &error,
+                    error.reason(),
+                    "MoQ publication close was not confirmed",
+                    session = self.session_id.as_str()
+                );
             }
         }
     }

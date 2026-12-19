@@ -108,7 +108,7 @@ impl PublishOkMessage {
         let forward = read_bool_u8_cursor(p, f.forward, "publish_ok.forward")?;
         let subscriber_priority = SubscriberPriority(
             p.u8(f.priority)
-                .map_err(|_| MoqFormatError::UnexpectedEof("publish_ok.priority"))?,
+                .map_err(|e| MoqFormatError::wire_field("publish_ok.priority", e))?,
         );
         let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
             p,

@@ -7,10 +7,60 @@ use quinn_proto::{ConnectionError, DatagramEvent, Endpoint, EndpointConfig, Even
 use tokio::sync::mpsc;
 
 use super::*;
+use yams_diagnostics::{DiagnosticReport, find_source};
+
+#[tokio::test]
+async fn bind_failure_keeps_the_os_error_but_not_the_media_target() {
+    let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = occupied.local_addr().unwrap();
+    let client = MoqClient::new(MoqClientConfig {
+        bind_address: Some(address),
+        ..Default::default()
+    });
+    let error = client
+        .fetch(
+            "moqt://127.0.0.1/route/live/PRIVATE",
+            "video",
+            Location::ZERO,
+            Location::ZERO,
+        )
+        .await
+        .expect_err("address is already bound");
+    assert_eq!(
+        find_source::<std::io::Error>(&error).unwrap().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "io.address_in_use");
+    assert_eq!(report.frames()[0].operation(), "moq.udp.bind");
+    assert!(
+        report
+            .to_string()
+            .contains(&format!("port={}", address.port()))
+    );
+    assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+}
+
+#[test]
+fn a_short_datagram_is_not_retried_as_a_second_packet() {
+    check_datagram(Ok(5), 5).unwrap();
+    assert!(matches!(
+        check_datagram(Ok(3), 5),
+        Err(MoqClientError::ShortDatagram {
+            written: 3,
+            expected: 5
+        })
+    ));
+    let error = check_datagram(Err(std::io::Error::other("PRIVATE")), 5).unwrap_err();
+    assert!(find_source::<std::io::Error>(&error).is_some());
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.frames()[0].operation(), "moq.udp.send");
+    assert!(!format!("{report} {error:?}").contains("PRIVATE"));
+}
 
 #[tokio::test]
 async fn publication_timeout_closes_quic_while_waiting_for_setup() {
-    assert_setup_timeout("publish setup", async |client, url| {
+    assert_setup_timeout(TimeoutStage::PublishSetup, async |client, url| {
         let (_tx, rx) = mpsc::channel(1);
         client.push(url, rx, None).await
     })
@@ -19,7 +69,7 @@ async fn publication_timeout_closes_quic_while_waiting_for_setup() {
 
 #[tokio::test]
 async fn subscription_timeout_closes_quic_while_waiting_for_setup() {
-    assert_setup_timeout("subscribe setup", async |client, url| {
+    assert_setup_timeout(TimeoutStage::SubscribeSetup, async |client, url| {
         let (tx, _rx) = mpsc::channel(1);
         client.pull(url, tx, None).await
     })
@@ -28,7 +78,7 @@ async fn subscription_timeout_closes_quic_while_waiting_for_setup() {
 
 #[tokio::test]
 async fn fetch_timeout_closes_quic_while_waiting_for_setup() {
-    assert_setup_timeout("fetch setup", async |client, url| {
+    assert_setup_timeout(TimeoutStage::FetchSetup, async |client, url| {
         client
             .fetch(url, "video", Location::ZERO, Location::ZERO)
             .await
@@ -38,7 +88,7 @@ async fn fetch_timeout_closes_quic_while_waiting_for_setup() {
 }
 
 async fn assert_setup_timeout(
-    stage: &'static str,
+    stage: TimeoutStage,
     request: impl AsyncFnOnce(&MoqClient, &str) -> MoqClientResult<()>,
 ) {
     let (server, resolver) = build_quic_server_config(&MoqServerConfig::default())
@@ -141,7 +191,10 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
     use quinn_proto::Dir;
     use wire_codec::WireEncode;
 
-    for (stage, is_fetch) in [("publish setup", false), ("fetch setup", true)] {
+    for (stage, is_fetch) in [
+        (TimeoutStage::PublishSetup, false),
+        (TimeoutStage::FetchSetup, true),
+    ] {
         let (server, resolver) = build_quic_server_config(&MoqServerConfig::default())
             .await
             .unwrap();
@@ -240,7 +293,7 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
                 .expect("setup_deadline must bound post-SETUP admission");
         assert!(
             matches!(result, Err(MoqClientError::Timeout(name)) if name == stage),
-            "{stage}: {result:?}"
+            "{stage:?}: {result:?}"
         );
         assert_eq!(close_reason.as_ref(), b"client timeout");
     }

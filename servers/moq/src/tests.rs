@@ -191,6 +191,21 @@ async fn preparation_owns_the_actual_port_and_releases_it_on_drop_or_cancellatio
     let address = (config.address, prepared.bound_port());
     assert_ne!(address.1, 0);
     assert!(tokio::net::UdpSocket::bind(address).await.is_err());
+    let occupied = MoqServer::new(
+        MoqServerConfig {
+            port: address.1,
+            ..config.clone()
+        },
+        center.handle(),
+        server_utils::auth::AdmissionService::local_development(),
+    )
+    .prepare(&stop)
+    .await
+    .err()
+    .unwrap();
+    let report = yams_diagnostics::DiagnosticReport::capture(&occupied);
+    assert_eq!(report.code(), "io.address_in_use");
+    assert!(report.to_string().contains(&format!("port={}", address.1)));
     drop(prepared);
     let missing = MoqServerConfig {
         port: address.1,
@@ -209,7 +224,21 @@ async fn preparation_owns_the_actual_port_and_releases_it_on_drop_or_cancellatio
     .prepare(&stop)
     .await;
     assert!(matches!(&result, Err(MoqServerError::Tls(_))));
-    assert!(!format!("{:?}", result.err()).contains("SECRET"));
+    let error = result.err().unwrap();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "io.not_found");
+    let open = &report.frames()[0];
+    assert_eq!(open.operation(), "moq.pem.open");
+    assert_eq!(open.variant(), Some("MoqServerError::Tls"));
+    assert!(matches!(
+        open.fields(),
+        [yams_diagnostics::Field {
+            key: "role",
+            value: yams_diagnostics::Value::Label("certificate" | "private_key"),
+        }]
+    ));
+    assert!(yams_diagnostics::find_source::<std::io::Error>(&error).is_some());
+    assert!(!format!("{error} {error:?} {report}").contains("SECRET"));
     stop.cancel();
     assert!(matches!(
         MoqServer::new(
@@ -515,7 +544,7 @@ async fn exercise_dual_underlay(delay_setup: bool) {
                     let poll = drv.drive(late);
                     assert_eq!(
                         poll.close_reason,
-                        Some(crate::engine::connection_driver::ConnectionClose::Local)
+                        Some(crate::engine::connection_driver::ConnectionClose::SetupTimeout)
                     );
                     assert!(poll.moqt_events.is_empty());
                     assert!(!drv.moqt().is_some_and(|moqt| moqt.is_setup_completed()));
@@ -769,7 +798,7 @@ async fn webtransport_h3_client_stalling_before_extended_connect_times_out_at_se
     raw_client_conn.handle_timeout(t);
     server_driver.as_mut().unwrap().1.handle_timeout(t);
     let poll = server_driver.as_mut().unwrap().1.drive(t);
-    assert_eq!(poll.close_reason, Some(ConnectionClose::Local));
+    assert_eq!(poll.close_reason, Some(ConnectionClose::SetupTimeout));
     exchange(
         t,
         &mut raw_client_conn,

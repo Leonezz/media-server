@@ -245,7 +245,7 @@ impl MoqtSessionEngine {
         );
         let messages = match messages {
             Ok(messages) => messages,
-            Err((code, reason)) => return self.fail_session(code, reason),
+            Err(error) => return self.fail_decode(error, "moq.request"),
         };
 
         for msg in messages {
