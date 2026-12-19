@@ -372,7 +372,7 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
     assert!(active.decoder_ebsp(9).is_some());
     assert!(initial.decoder_ebsp(9).is_none());
     let base = avcc(&s, &p);
-    let record = active.decoder_record(&base).unwrap().unwrap();
+    let record = active.decoder_record(Some(&base)).unwrap().unwrap();
     assert_eq!(record.num_of_picture_parameter_sets, 2);
     assert_eq!(
         record.picture_parameter_sets[0]
@@ -408,6 +408,38 @@ fn invalid_crop_cannot_replace_an_active_sps() {
     s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
     assert!(valid_sps(&s));
     assert_eq!(s.get_video_height(), 360);
+}
+
+#[test]
+fn strict_parameters_distinguish_missing_dependencies_from_invalid_bytes() {
+    use crate::errors::H264CodecError;
+    let mut sets = AvcParameterSets::default();
+    let pps = NalUnit::decode_exact(PPS).unwrap();
+    assert!(matches!(
+        sets.try_observe(&pps),
+        Err(H264CodecError::MissingSps { id: 0 })
+    ));
+    assert!(
+        sets.try_observe(&NalUnit::decode_exact(SPS).unwrap())
+            .unwrap()
+    );
+    assert!(sets.try_observe(&pps).unwrap());
+    assert!(!sets.try_observe(&pps).unwrap());
+    let snapshot = sets.annex_b();
+    let no_ref = NalUnit::decode_exact(Bytes::from_static(&[0x08, 0x80])).unwrap();
+    assert!(matches!(
+        sets.try_observe(&no_ref),
+        Err(H264CodecError::ParameterField {
+            field: "nal_ref_idc"
+        })
+    ));
+    let bad_escape = NalUnit::decode_exact(Bytes::from_static(&[0x68, 0, 0, 3, 4])).unwrap();
+    assert!(matches!(
+        sets.try_observe(&bad_escape),
+        Err(H264CodecError::ParameterEscape { .. })
+    ));
+    assert!(!sets.observe(&bad_escape));
+    assert_eq!(sets.annex_b(), snapshot);
 }
 
 #[test]

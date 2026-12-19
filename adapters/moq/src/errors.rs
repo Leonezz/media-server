@@ -7,6 +7,26 @@ use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 #[derive(Debug, Error)]
 pub enum MoqAdapterError {
     #[context]
+    #[error("failed to read the MSF catalog")]
+    ReadCatalog,
+    #[context]
+    #[error("failed to apply an MSF catalog delta")]
+    ApplyDelta,
+    #[context]
+    #[error("failed to configure an MSF track")]
+    ConfigureTrack,
+    #[context]
+    #[error("invalid MSF audio channel count")]
+    ParseChannelCount,
+    #[error("MSF declares {declared} channels but codec initialization provides {actual}")]
+    ChannelMismatch { declared: u8, actual: u8 },
+    #[context]
+    #[error("failed to decode an inline video configuration")]
+    DecodeInlineVideo,
+    #[context]
+    #[error("failed to decode an audio object")]
+    DecodeAudioObject,
+    #[context]
     #[error("failed to decode a video object")]
     DecodeVideoObject,
     #[context]
@@ -35,36 +55,50 @@ pub enum MoqAdapterError {
     #[error("wire codec error: {0}")]
     Wire(#[from] wire_codec::WireCodecError),
     #[error("unsupported or missing codec configuration: {0}")]
-    UnsupportedCodec(String),
-    #[error("unknown ingest track '{0}' (not declared in MSF catalog)")]
-    UnknownTrack(String),
-    #[error("missing or unrepresentable timestamp on track {track} at {group}/{object}")]
-    Timestamp {
-        track: String,
-        group: u64,
-        object: u64,
-    },
+    UnsupportedCodec(&'static str),
+    #[error("unknown ingest track at {group}/{object}")]
+    UnknownTrack { group: u64, object: u64 },
+    #[error("missing or unrepresentable timestamp at {group}/{object}")]
+    Timestamp { group: u64, object: u64 },
     #[error("pre-catalog queue exceeded its object or byte budget")]
     PreCatalogLimit,
-    #[error("invalid catalog: {0}")]
-    Catalog(String),
+    #[error("catalog delta before snapshot")]
+    DeltaBeforeSnapshot,
+    #[error("invalid MSF track at index {index} ({issue})")]
+    InvalidTrack { index: usize, issue: &'static str },
 }
 
 impl MoqAdapterError {
     /// Only export reviewed identifiers and numeric coordinates from untrusted tracks.
     pub fn reason(&self) -> Reason {
         match self {
+            Self::ReadCatalog(e) => e.diagnostic_or("moq.catalog"),
+            Self::ApplyDelta(e) => e.diagnostic_or("moq.catalog_delta"),
+            Self::ConfigureTrack(e) => e.diagnostic_or("moq.configure_track"),
+            Self::ParseChannelCount(_) => reason!("moq.channel_count"),
+            Self::ChannelMismatch { declared, actual } => reason!(
+                "moq.channel_mismatch",
+                declared = *declared,
+                actual = *actual
+            ),
+            Self::DecodeAudioObject(e) => e.diagnostic_or("moq.audio_object"),
+            Self::DecodeInlineVideo(e) => e.diagnostic_or("moq.inline_video"),
             Self::DecodeVideoObject(e) => e.diagnostic_or("moq.video_object"),
             Self::DecodeNalu(e) => e.diagnostic_or("moq.nalu"),
             Self::Io(e) => e.diagnostic_or("moq.io"),
-            Self::Format(_) => reason!("moq.invalid_format"),
-            Self::UnknownTrack(_) => reason!("moq.unknown_track"),
-            Self::Timestamp { group, object, .. } => {
+            Self::Format(e) => e.diagnostic_or("moq.invalid_format"),
+            Self::UnknownTrack { group, object } => {
+                reason!("moq.unknown_track", group = *group, object = *object)
+            }
+            Self::Timestamp { group, object } => {
                 reason!("moq.timestamp", group = *group, object = *object)
             }
             Self::PreCatalogLimit => reason!("moq.pre_catalog_limit"),
-            Self::Catalog(_) => reason!("moq.invalid_catalog"),
-            Self::UnsupportedCodec(_) => reason!("moq.unsupported_codec"),
+            Self::DeltaBeforeSnapshot => reason!("moq.delta_before_snapshot"),
+            Self::InvalidTrack { index, issue } => {
+                reason!("moq.invalid_track", index = *index, issue = *issue)
+            }
+            Self::UnsupportedCodec(issue) => reason!("moq.unsupported_codec", issue = *issue),
             Self::Wire(e) => e.diagnostic_or("moq.wire"),
             Self::CodecCommon(e) => e.diagnostic_or("moq.codec"),
             Self::H264(e) => e.diagnostic_or("moq.h264"),

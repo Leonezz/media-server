@@ -1,5 +1,5 @@
 mod parameter_sets;
-pub use parameter_sets::InbandParameterSets;
+pub use parameter_sets::{InbandAvcParameterSets, InbandParameterSets};
 pub mod reader;
 pub mod writer;
 
@@ -681,8 +681,7 @@ mod tests {
         assert!(report.frames()[0].location().file().ends_with("reader.rs"));
     }
 
-    #[test]
-    fn h264_decoder_equality_checks_inband_sps_and_pps_at_fixed_dimensions() {
+    fn avc_pair() -> (NalUnit, NalUnit) {
         let sps = NalUnit::decode_exact(Bytes::from_static(&[
             0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
             0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
@@ -690,6 +689,42 @@ mod tests {
         .unwrap();
         let pps =
             NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+        (sps, pps)
+    }
+
+    #[test]
+    fn avc_rolls_back_a_broken_batch_and_defers_sets_after_the_first_slice() {
+        let (sps, pps) = avc_pair();
+        let mut updated = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+        updated.pic_init_qp_minus26 += 1;
+        let replacement = updated.try_to_nalu().unwrap();
+        let bad = NalUnit::decode_exact(Bytes::from_static(&[0x68])).unwrap();
+        let picture = NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88])).unwrap();
+        let mut sets = InbandAvcParameterSets::default();
+        assert!(sets.observe(None, &[pps.clone(), sps]).unwrap().is_some());
+        assert!(sets.observe(None, &[replacement.clone(), bad]).is_err());
+        assert!(sets.observe(None, &[pps]).unwrap().is_none());
+        assert!(
+            sets.observe(None, &[picture.clone(), replacement])
+                .unwrap()
+                .is_none()
+        );
+        let next = sets
+            .observe(None, std::slice::from_ref(&picture))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.picture_parameter_sets[0]
+                .parameter_set
+                .pic_init_qp_minus26,
+            updated.pic_init_qp_minus26
+        );
+        assert!(sets.observe(None, &[picture]).unwrap().is_none());
+    }
+
+    #[test]
+    fn h264_decoder_equality_checks_inband_sps_and_pps_at_fixed_dimensions() {
+        let (sps, pps) = avc_pair();
         let config = |level, pps_id| {
             let mut sps = Sps::try_from(&sps).unwrap();
             let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();

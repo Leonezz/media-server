@@ -47,11 +47,11 @@ use quinn_proto::{
 use smallvec::smallvec;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::ByteWriter;
-use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure, reason};
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use self::{catalog::CatalogSelection, egress::Publisher, fetch::Fetches};
-pub use crate::errors::PublishFailure;
 use crate::errors::{MoqClientError, MoqClientResult};
+pub use crate::errors::{ObjectFailure, PublishFailure};
 pub(crate) use egress::PublishDrain;
 
 const MAX_PENDING_ACCEPT_EVENTS: usize = 1024;
@@ -106,7 +106,10 @@ pub struct FetchedMoqObject {
 #[derive(Debug, Clone)]
 pub struct MoqFetchBatch {
     pub objects: Vec<FetchedMoqObject>,
-    pub frames: Vec<SequencedMediaFrame>,
+    /// Contiguous prefix ending before the first undecodable object.
+    pub frame_prefix: Vec<SequencedMediaFrame>,
+    /// Inspect after consuming the prefix. All raw objects remain available.
+    pub decode_result: Result<(), Arc<ObjectFailure>>,
 }
 
 /// High-level events emitted by [`MoqClientEngine`].
@@ -123,6 +126,12 @@ pub enum MoqClientEngineEvent {
     /// Ordered receivers must stop at the gap. Live receivers may recover.
     MediaInterrupted {
         code: StreamResetErrorCode,
+        needs_video_keyframe: bool,
+    },
+    /// Ordered consumers stop after the accepted prefix. Live consumers
+    /// can recover from a media gap at a new independent boundary.
+    ObjectRejected {
+        error: Arc<ObjectFailure>,
         needs_video_keyframe: bool,
     },
     Frame(SequencedMediaFrame),
@@ -166,7 +175,6 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     auth_token: Option<AuthToken>,
 
     ingest: MoqIngestEngine,
-    dropped_objects: FailureCount,
     catalog: CatalogSelection,
     fetches: Fetches,
     publisher: Publisher,
@@ -241,7 +249,6 @@ impl<T: WireTap> MoqClientEngine<T> {
             mode: params.mode,
             auth_token: params.auth,
             ingest: MoqIngestEngine::new(),
-            dropped_objects: FailureCount::default(),
             catalog,
             fetches,
             publisher: Publisher::new(),
@@ -793,10 +800,27 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
+    fn reject_object(&mut self, error: ObjectFailure, name: &str, group: GroupId) {
+        let needs_video_keyframe = self.catalog.interrupt_object(name, group);
+        self.pending_events
+            .push(MoqClientEngineEvent::ObjectRejected {
+                error: Arc::new(error),
+                needs_video_keyframe,
+            });
+    }
+
     fn emit_pull_frame(&mut self, now: Instant, frame: MediaFrame, unit_id: Option<TapUnitId>) {
+        if self
+            .fetches
+            .batch
+            .as_ref()
+            .is_some_and(|b| b.decode_result.is_err())
+        {
+            return;
+        }
         let item = self.emit_sequenced_frame_item(now, frame, unit_id);
         if let Some(batch) = &mut self.fetches.batch {
-            batch.frames.push(item);
+            batch.frame_prefix.push(item);
         } else if !matches!(self.mode, MoqSessionMode::PullFetch { .. }) {
             self.pending_events.push(MoqClientEngineEvent::Frame(item));
         }
@@ -849,10 +873,27 @@ impl<T: WireTap> MoqClientEngine<T> {
             None
         };
 
+        let bytes = payload.len();
+        let wrap = if is_catalog {
+            ObjectFailure::Catalog
+        } else {
+            ObjectFailure::Subscription
+        };
         match self
             .ingest
             .on_media_object(&track.name, group_id, object_id, &properties, payload)
-        {
+            .ctx(wrap, |e| {
+                frame!(
+                    "moq.receive",
+                    alias = track_alias.0,
+                    group = group_id.0,
+                    subgroup = subgroup_id.0,
+                    object = object_id.0,
+                    bytes,
+                    datagram = from_datagram
+                )
+                .with_reason(e.reason())
+            }) {
             Ok(frames) => {
                 if is_catalog {
                     self.catalog_updated(now, unit_id);
@@ -880,21 +921,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     self.fetch_catalog_ready(now);
                 }
             }
-            Err(error) => {
-                if let Some(count) = self.dropped_objects.record() {
-                    log_failure!(
-                        WARN,
-                        "moq.receive",
-                        &error,
-                        error.reason(),
-                        "invalid MoQ object dropped",
-                        alias = track_alias.0,
-                        group_id = group_id.0,
-                        object_id = object_id.0,
-                        dropped = count
-                    );
-                }
-            }
+            Err(error) => self.reject_object(error, &track.name, group_id),
         }
     }
 

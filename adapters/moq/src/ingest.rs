@@ -9,8 +9,8 @@ use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFormat, AudioFrameInfo},
     video::{
-        Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
-        Vp8VideoConfig, Vp9VideoConfig,
+        Av1VideoConfig, InbandAvcParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo,
+        VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig,
     },
 };
 use codec_vp8::frame::Vp8Frame;
@@ -24,7 +24,7 @@ use moq_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
-use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
     codec_bridge::{
@@ -80,11 +80,22 @@ struct IngestTrackBinding {
 #[derive(Debug, Default, Clone)]
 struct TrackProgress {
     last_video_init_bytes: Option<Bytes>,
-    last_inband_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    avc: InbandAvcParameterSets,
     last_inband_config: Option<Bytes>,
     last_inband_vp8_dims: Option<(u32, u32)>,
     nalu_width: Option<u8>,
     next_timestamp: Option<(GroupId, ObjectId, u64)>,
+}
+
+impl TrackProgress {
+    fn configure_video(&mut self, config: &VideoConfig) {
+        self.nalu_width = config.nalu_length_size();
+        if let VideoConfig::H264(avc) = config
+            && let Some(record) = avc.avc_decoder_configuration_record.as_ref()
+        {
+            self.avc = InbandAvcParameterSets::from_avcc(record);
+        }
+    }
 }
 
 /// Per-publication MSF and LOC depackager.
@@ -116,14 +127,26 @@ impl MoqIngestEngine {
     /// Validate and prepare the entire snapshot before changing any live bindings.
     pub fn on_catalog_object(&mut self, payload: &[u8]) -> MoqAdapterResult<Vec<MoqIngestItem>> {
         let mut removed = std::collections::HashSet::new();
-        let snap = match MsfCatalogDocument::from_json_slice(payload)? {
+        let snap = match MsfCatalogDocument::from_json_slice(payload)
+            .ctx(MoqAdapterError::ReadCatalog, |e| {
+                frame!("moq.read_catalog", bytes = payload.len()).with_reason(e.diagnostic())
+            })? {
             MsfCatalogDocument::Snapshot(snap) => snap,
             MsfCatalogDocument::Delta(delta) => {
                 let mut next = self
                     .catalog
                     .clone()
-                    .ok_or_else(|| MoqAdapterError::Catalog("delta before snapshot".into()))?;
-                next.apply_delta(&delta)?;
+                    .ok_or(MoqAdapterError::DeltaBeforeSnapshot)?;
+                next.apply_delta(&delta)
+                    .ctx(MoqAdapterError::ApplyDelta, |e| {
+                        frame!(
+                            "moq.apply_delta",
+                            add = delta.add_tracks.len(),
+                            remove = delta.remove_tracks.len(),
+                            clone = delta.clone_tracks.len()
+                        )
+                        .with_reason(e.diagnostic())
+                    })?;
                 removed.extend(delta.remove_tracks.into_iter().map(|r| r.name));
                 next
             }
@@ -131,10 +154,22 @@ impl MoqIngestEngine {
         let mut candidate = Self::default();
         let mut out = Vec::new();
         let mut meta = StreamMetadata::default();
-        for track in &snap.tracks {
+        for (index, track) in snap.tracks.iter().enumerate() {
+            let invalid = |issue| MoqAdapterError::InvalidTrack { index, issue };
+            let context = |role: &'static str| {
+                move |e: &MoqAdapterError| {
+                    frame!(
+                        "moq.configure_track",
+                        index,
+                        role,
+                        init_data = track.init_data.is_some()
+                    )
+                    .with_reason(e.reason())
+                }
+            };
             let name = &track.name;
             if candidate.tracks.contains_key(name) {
-                return Err(MoqAdapterError::Catalog(format!("duplicate track {name}")));
+                return Err(invalid("duplicate_name"));
             }
             let role = infer_track_role(track);
             if !matches!(role, MsfTrackRole::Video | MsfTrackRole::Audio) {
@@ -143,14 +178,10 @@ impl MoqIngestEngine {
             let codec = track
                 .codec
                 .clone()
-                .ok_or_else(|| MoqAdapterError::Catalog(format!("missing codec on {name}")))?;
+                .ok_or_else(|| invalid("missing_codec"))?;
             let timescale = track
                 .timescale
-                .map(|rate| {
-                    NonZeroU64::new(rate).ok_or_else(|| {
-                        MoqAdapterError::Catalog(format!("zero timescale on {name}"))
-                    })
-                })
+                .map(|rate| NonZeroU64::new(rate).ok_or_else(|| invalid("zero_timescale")))
                 .transpose()?;
             let previous = self
                 .catalog
@@ -184,23 +215,23 @@ impl MoqIngestEngine {
             let config = match role {
                 MsfTrackRole::Video => {
                     if !binding.codec.is_video() {
-                        return Err(MoqAdapterError::Catalog(format!(
-                            "wrong codec on video track {name}"
-                        )));
+                        return Err(invalid("video_codec"));
                     }
-                    decode_video_config_from_track(track)?.map(|cfg| {
-                        binding.progress.nalu_width = cfg.nalu_length_size();
-                        MediaFrame::VideoConfig {
-                            timestamp_nano: 0,
-                            config: Box::new(cfg),
-                            layer_id: None,
-                        }
-                    })
+                    decode_video_config_from_track(track)
+                        .ctx(MoqAdapterError::ConfigureTrack, context("video"))?
+                        .map(|cfg| {
+                            binding.progress.configure_video(&cfg);
+                            MediaFrame::VideoConfig {
+                                timestamp_nano: 0,
+                                config: Box::new(cfg),
+                                layer_id: None,
+                            }
+                        })
                 }
                 MsfTrackRole::Audio => {
-                    let (afmt, acfg) = decode_audio_config_from_track(track)?.ok_or_else(|| {
-                        MoqAdapterError::Catalog(format!("missing audio config on {name}"))
-                    })?;
+                    let (afmt, acfg) = decode_audio_config_from_track(track)
+                        .ctx(MoqAdapterError::ConfigureTrack, context("audio"))?
+                        .ok_or_else(|| invalid("missing_audio_config"))?;
                     binding.audio_format = Some(afmt);
                     Some(MediaFrame::AudioConfig {
                         timestamp_nano: 0,
@@ -366,7 +397,10 @@ impl MoqIngestEngine {
             .tracks
             .get_mut(track_name)
             .or(provisional.as_mut())
-            .ok_or_else(|| MoqAdapterError::UnknownTrack(track_name.to_owned()))?;
+            .ok_or(MoqAdapterError::UnknownTrack {
+                group: group_id.0,
+                object: object_id.0,
+            })?;
         let mut state = binding.progress.clone();
         let previous = state.next_timestamp.take();
         let pts_nano = if loc_view.timestamp.is_some() {
@@ -376,8 +410,7 @@ impl MoqIngestEngine {
                 .filter(|(group, object, _)| (*group, *object) == (group_id, object_id))
                 .map(|(_, _, pts)| pts)
         }
-        .ok_or_else(|| MoqAdapterError::Timestamp {
-            track: track_name.into(),
+        .ok_or(MoqAdapterError::Timestamp {
             group: group_id.0,
             object: object_id.0,
         })?;
@@ -386,9 +419,20 @@ impl MoqIngestEngine {
                 if let Some(inline_vcfg) = &loc_view.video_config
                     && state.last_video_init_bytes.as_deref() != Some(inline_vcfg.as_ref())
                 {
-                    let vcfg = decode_inline_loc_video_config(&binding.codec, inline_vcfg)?;
+                    let vcfg = decode_inline_loc_video_config(&binding.codec, inline_vcfg).ctx(
+                        MoqAdapterError::DecodeInlineVideo,
+                        |e| {
+                            frame!(
+                                "moq.inline_video",
+                                group = group_id.0,
+                                object = object_id.0,
+                                bytes = inline_vcfg.len()
+                            )
+                            .with_reason(e.reason())
+                        },
+                    )?;
                     state.last_video_init_bytes = Some(inline_vcfg.clone());
-                    state.nalu_width = vcfg.nalu_length_size();
+                    state.configure_video(&vcfg);
                     out.push(MediaFrame::VideoConfig {
                         timestamp_nano: pts_nano,
                         config: Box::new(vcfg),
@@ -400,53 +444,37 @@ impl MoqIngestEngine {
 
                 let bytes = payload.len();
                 let video_context = |codec: &'static str| {
-                    move |e: &MoqAdapterError| {
-                        frame!(
-                            "moq.decode_video",
-                            codec,
-                            group = group_id.0,
-                            object = object_id.0,
-                            bytes
-                        )
-                        .with_reason(Some(e.reason()))
-                    }
+                    frame!(
+                        "moq.decode_video",
+                        codec,
+                        group = group_id.0,
+                        object = object_id.0,
+                        bytes
+                    )
                 };
-                if binding.codec.is_h264() {
-                    let (nal_units, inband_cfg) = parse_h264_payload(payload, state.nalu_width)
-                        .ctx(MoqAdapterError::DecodeVideoObject, video_context("h264"))?;
-
-                    if let Some((sps_raw, pps_raw, vcfg)) = inband_cfg {
-                        let pair = (sps_raw, pps_raw);
-                        if state.last_inband_sps_pps.as_ref() != Some(&pair)
-                            && state.last_video_init_bytes.is_none()
-                        {
-                            state.last_inband_sps_pps = Some(pair);
-                            out.push(MediaFrame::VideoConfig {
-                                timestamp_nano: pts_nano,
-                                config: Box::new(vcfg),
-                                layer_id: None,
-                            });
-                        }
-                    }
-
-                    let unit = VideoFrameUnit::H264 { nal_units };
-                    let is_key = marked_key || unit.is_random_access();
-
-                    out.push(MediaFrame::Video {
-                        frame_info: VideoFrameInfo::new(
+                if binding.codec.is_h264() || binding.codec.is_hevc() {
+                    let (unit, codec, inband_cfg) = if binding.codec.is_h264() {
+                        let (nal_units, config) =
+                            parse_h264_payload(payload, state.nalu_width, &mut state.avc)
+                                .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                                    video_context("h264").with_reason(e.reason())
+                                })?;
+                        (
+                            VideoFrameUnit::H264 { nal_units },
                             VideoCodecCommon::AVC,
-                            if is_key {
-                                FrameType::KeyFrame
-                            } else {
-                                FrameType::CodedFrames
-                            },
-                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
-                        ),
-                        payload: unit,
-                    });
-                } else if binding.codec.is_hevc() {
-                    let (nal_units, inband_cfg) = parse_hevc_payload(payload, state.nalu_width)
-                        .ctx(MoqAdapterError::DecodeVideoObject, video_context("hevc"))?;
+                            config,
+                        )
+                    } else {
+                        let (nal_units, config) = parse_hevc_payload(payload, state.nalu_width)
+                            .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                                video_context("hevc").with_reason(e.reason())
+                            })?;
+                        (
+                            VideoFrameUnit::Hevc { nal_units },
+                            VideoCodecCommon::HEVC,
+                            config,
+                        )
+                    };
                     if let Some((sig, vcfg)) = inband_cfg
                         && state.last_inband_config.as_deref() != Some(sig.as_slice())
                         && state.last_video_init_bytes.is_none()
@@ -458,11 +486,10 @@ impl MoqIngestEngine {
                             layer_id: None,
                         });
                     }
-                    let unit = VideoFrameUnit::Hevc { nal_units };
                     let is_key = marked_key || unit.is_random_access();
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
-                            VideoCodecCommon::HEVC,
+                            codec,
                             if is_key {
                                 FrameType::KeyFrame
                             } else {
@@ -473,13 +500,19 @@ impl MoqIngestEngine {
                         payload: unit,
                     });
                 } else if matches!(binding.codec, WebCodecsCodec::Av01(_)) {
-                    let av1_info = inspect_av1_sample(payload.clone())?;
+                    let av1_info = inspect_av1_sample(payload.clone())
+                        .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                            video_context("av1").with_reason(e.diagnostic())
+                        })?;
                     if let Some(ref seq) = av1_info.sequence_header {
                         let raw_obus = av1_info
                             .sequence_header_obu
                             .as_ref()
                             .map(|o| encode_av1_obus(std::slice::from_ref(o)));
-                        let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus)?;
+                        let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus)
+                            .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                                video_context("av1").with_reason(e.diagnostic())
+                            })?;
                         let sig = av1_cfg.av1c.config_obus.to_vec();
                         if state.last_inband_config.as_deref() != Some(sig.as_slice())
                             && state.last_video_init_bytes.is_none()
@@ -506,7 +539,11 @@ impl MoqIngestEngine {
                         payload: VideoFrameUnit::Av1 { frame: payload },
                     });
                 } else if matches!(binding.codec, WebCodecsCodec::Vp8) {
-                    let vp8_hdr = Vp8Frame::decode_exact(payload.clone())?.header;
+                    let vp8_hdr = Vp8Frame::decode_exact(payload.clone())
+                        .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                            video_context("vp8").with_reason(e.diagnostic())
+                        })?
+                        .header;
                     if let Some(kf) = vp8_hdr.keyframe() {
                         let dims = kf.display_dimensions();
                         if state.last_inband_vp8_dims != Some(dims) {
@@ -534,7 +571,10 @@ impl MoqIngestEngine {
                         payload: VideoFrameUnit::Vp8 { frame: payload },
                     });
                 } else if matches!(binding.codec, WebCodecsCodec::Vp09(_)) {
-                    let vp9_hdr = inspect_vp9_sample(&payload)?;
+                    let vp9_hdr = inspect_vp9_sample(&payload)
+                        .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                            video_context("vp9").with_reason(e.diagnostic())
+                        })?;
                     if let Some(info) = vp9_hdr.intra_info() {
                         let dims = (info.render_width.get(), info.render_height.get());
                         if state.last_inband_vp8_dims != Some(dims)
@@ -564,27 +604,32 @@ impl MoqIngestEngine {
                         payload: VideoFrameUnit::Vp9 { frame: payload },
                     });
                 } else {
-                    return Err(MoqAdapterError::UnsupportedCodec(format!(
-                        "video codec '{}' not yet supported in StreamCenter",
-                        binding.codec
-                    )));
+                    return Err(MoqAdapterError::UnsupportedCodec("video_codec"));
                 }
             }
             MsfTrackRole::Audio => {
                 let codec_id = match binding.codec {
                     WebCodecsCodec::Opus => AudioCodecCommon::OPUS,
                     WebCodecsCodec::Mp4a { .. } => AudioCodecCommon::AAC,
-                    ref other => {
-                        return Err(MoqAdapterError::UnsupportedCodec(format!(
-                            "audio codec '{other}' not supported in StreamCenter"
-                        )));
-                    }
+                    _ => return Err(MoqAdapterError::UnsupportedCodec("audio_codec")),
                 };
-                let format = binding.audio_format.ok_or_else(|| {
-                    MoqAdapterError::Catalog(format!("missing audio configuration on {track_name}"))
-                })?;
+                let format = binding
+                    .audio_format
+                    .ok_or(MoqAdapterError::UnsupportedCodec("missing_audio_config"))?;
                 if codec_id == AudioCodecCommon::OPUS {
-                    let summary = codec_opus::packet::OpusPacketSummary::inspect(&payload)?;
+                    let summary = codec_opus::packet::OpusPacketSummary::inspect(&payload).ctx(
+                        MoqAdapterError::DecodeAudioObject,
+                        |e| {
+                            frame!(
+                                "moq.decode_audio",
+                                codec = "opus",
+                                group = group_id.0,
+                                object = object_id.0,
+                                bytes = payload.len()
+                            )
+                            .with_reason(e.diagnostic())
+                        },
+                    )?;
                     let delta = u64::from(summary.total_samples_48k()) * 1_000_000_000 / 48_000;
                     if let Some(next) = object_id.0.checked_add(1)
                         && let Some(pts) = pts_nano.checked_add(delta)

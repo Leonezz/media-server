@@ -480,11 +480,56 @@ fn summarize(frames: &[MediaFrame]) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn avc3_pps_only_update_uses_declared_sps_and_resets_with_description() {
+fn avc3_description_init() -> Vec<u8> {
     let mut wire = description_init(2);
     let at = wire.windows(4).rposition(|tag| tag == b"avc1").unwrap();
     wire[at..at + 4].copy_from_slice(b"avc3");
+    wire
+}
+
+#[test]
+fn damaged_avc3_pps_preserves_sample_and_parameter_coordinates() {
+    use codec_h264::errors::H264CodecError;
+    use mp4_adapter::errors::Mp4AdapterError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let mut wire = avc3_description_init();
+    let mut sample = vec![0, 1, 0x68];
+    sample.extend(two_byte_idr());
+    wire.extend(description_fragment(1, Some(2), &sample, true));
+    let start = wire.windows(4).rposition(|tag| tag == b"mdat").unwrap() + 4;
+    let mut reader = Mp4Demuxer::open(Cursor::new(&wire), Mp4DemuxConfig::default()).unwrap();
+    let error = loop {
+        match reader.next_frame() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("truncated PPS was accepted"),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(error, Mp4AdapterError::DecodeVideoSample(_)),
+        "{error:?}"
+    );
+    assert!(matches!(
+        find_source::<H264CodecError>(&error),
+        Some(H264CodecError::Wire(_))
+    ));
+    let report = DiagnosticReport::capture(&error).to_string();
+    for part in [
+        "mp4.decode_sample",
+        "track_id=1 description_index=2",
+        &format!("file_offset={start}"),
+        "codec.avc_parameter",
+        "kind=pps index=0",
+        "wire.unexpected_eof",
+    ] {
+        assert!(report.contains(part), "{report}");
+    }
+}
+
+#[test]
+fn avc3_pps_only_update_uses_declared_sps_and_resets_with_description() {
+    let mut wire = avc3_description_init();
     let mut pps = higher_level_avcc()
         .picture_parameter_sets
         .remove(0)
