@@ -21,7 +21,7 @@ diagnostics = [
 ]
 
 [dependencies]
-yams-diagnostics = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
 gpui-kit.workspace = true
 arc-swap = { workspace = true, optional = true }
 fxprof-processed-profile = { workspace = true, optional = true }

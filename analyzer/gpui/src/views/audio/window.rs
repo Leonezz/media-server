@@ -383,7 +383,7 @@ pub(super) fn transport(
                 el.child(
                     div()
                         .text_color(colors::danger())
-                        .child(format!("无法启动试听，仍可查看分析结果 · {error}")),
+                        .child(format!("{error}，仍可查看分析结果")),
                 )
             }),
     )
