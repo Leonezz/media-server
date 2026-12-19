@@ -559,6 +559,15 @@ fn test_h3_webtransport_qpack_and_huffman() {
 }
 
 #[test]
+fn malformed_webcodecs_identifiers_roundtrip_as_custom_without_slicing_utf8() {
+    for invalid in ["avc1.中xyz", "avc3.FF中F", "avc1.+2001f", "av01.0.中.08"] {
+        let parsed = WebCodecsCodec::from_str(invalid).unwrap();
+        assert_eq!(parsed, WebCodecsCodec::Custom(invalid.to_owned()));
+        assert_eq!(parsed.to_string(), invalid);
+    }
+}
+
+#[test]
 fn test_webcodecs_codec_concrete_rfc6381_parsing_and_display() {
     for valid in [
         "hvc1.1.6.L120.B0",

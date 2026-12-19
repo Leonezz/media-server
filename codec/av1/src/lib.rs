@@ -32,6 +32,89 @@ mod tests {
     };
 
     #[test]
+    fn av01_fields_have_source_offsets_without_echoing_the_codec_string() {
+        use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
+        use yams_diagnostics::{Diagnostic, find_source};
+        let valid = " av01.0.13H.10.0.112.09.16.09.0 ";
+        let report = Av01CodecStringParams::inspect_text(valid);
+        assert_eq!(report.parsed.unwrap(), valid.parse().unwrap());
+        let mut end = 0;
+        for node in &report.tree.nodes[1..] {
+            let range = node.span.byte_range();
+            assert_eq!(range.start, end);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            end = range.end;
+        }
+        assert_eq!(end, valid.len());
+        for (name, range, value) in [
+            ("level", 8..10, 13),
+            ("chroma_sample_position", 19..20, 2),
+            ("color_primaries", 21..23, 9),
+            ("matrix_coefficients", 27..29, 9),
+        ] {
+            let node = report.tree.find_by_path(name).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.value, SyntaxValue::UInt(value));
+        }
+        for (input, field, range, code) in [
+            ("av01.0.05H.08", "tier", 9..10, "av1.high_tier"),
+            ("av01.0.中.08", "level_tier", 7..10, "wire.invalid_text"),
+            ("0.08M.08.0.中", "chroma", 11..14, "wire.invalid_text"),
+            (
+                "0.08M.08.0.1x2",
+                "subsampling_y",
+                12..13,
+                "wire.invalid_text",
+            ),
+            (
+                "0.08M.08.0.114",
+                "chroma_sample_position",
+                13..14,
+                "av1.sequence_header",
+            ),
+            (
+                "0.08M.08.0.110.PRIVATE",
+                "color_primaries",
+                15..22,
+                "wire.invalid_integer",
+            ),
+            (
+                "0.08M.08.0.110.01.01.01.2",
+                "full_range",
+                24..25,
+                "wire.invalid_text",
+            ),
+            (
+                "0.08M.08.0.110.01.01.01.0.0",
+                "extra",
+                26..27,
+                "wire.invalid_text",
+            ),
+        ] {
+            let report = Av01CodecStringParams::inspect_text(input);
+            for err in [
+                input.parse::<Av01CodecStringParams>().unwrap_err(),
+                report.parsed.unwrap_err(),
+            ] {
+                let reason = err.diagnostic().unwrap();
+                assert_eq!(reason.code(), code);
+                if code == "wire.invalid_integer" {
+                    assert!(find_source::<std::num::ParseIntError>(&err).is_some());
+                    assert!(reason.origin().unwrap().file().ends_with("av1c.rs"));
+                }
+                assert!(!format!("{err:?} {err} {reason:?}").contains("PRIVATE"));
+            }
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        }
+    }
+
+    #[test]
     fn test_av1_obu_framing_extension_and_forbidden_bit_validation() {
         assert!(matches!(
             Av1ObuHeader::decode_exact(&[0x80][..]),
@@ -176,6 +259,14 @@ mod tests {
         assert!(!summary.is_keyframe);
         assert!(!state.is_keyframe(&frame));
         assert!(state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0]))));
+    }
+
+    #[test]
+    fn av01_non_ascii_level_does_not_split_a_utf8_character() {
+        assert!(matches!(
+            "av01.0.中.08".parse::<Av01CodecStringParams>(),
+            Err(Av1CodecError::InvalidCodecString(_))
+        ));
     }
 
     #[test]

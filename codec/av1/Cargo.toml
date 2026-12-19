@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+yams-diagnostics = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 wire-codec = { workspace = true }

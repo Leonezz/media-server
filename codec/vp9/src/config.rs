@@ -8,6 +8,9 @@ pub use codec_vp8::vpcc::{
     VpProfile, VpcCFlags, VpcCFullBox,
 };
 use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
+use wire_codec::{
+    DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireSchema,
+};
 
 use crate::{
     errors::{Vp9CodecError, Vp9CodecResult},
@@ -71,7 +74,11 @@ pub const fn estimate_vp9_level(width: u32, height: u32) -> VpLevel {
 
 /// Strongly-typed RFC 6381 / W3C WebCodecs `vp09.<params>` codec string parameters
 /// (`PP.LL.DD[.CC[.cp[.tc[.mc[.FF]]]]]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "vp09_codec_string")]
+#[wire_transient(prefix)]
+#[wire_transient(separator)]
+#[wire_transient(extra)]
 pub struct Vp09CodecStringParams {
     pub profile: Vp9Profile,
     pub level: VpLevel,
@@ -166,66 +173,66 @@ impl fmt::Display for Vp09CodecStringParams {
 impl FromStr for Vp09CodecStringParams {
     type Err = Vp9CodecError;
 
-    /// Parse the `<params>` suffix after `"vp09."` (`PP.LL.DD` minimum 3 fields, up to 8 fields).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let body = s.strip_prefix("vp09.").unwrap_or(s);
-        let parts: Vec<&str> = body.split('.').collect();
-        if parts.len() < 3 || parts.len() > 8 {
-            return Err(Vp9CodecError::InvalidCodecString(s.to_owned()));
+        Self::parse_text(s)
+    }
+}
+
+impl TextInspect for Vp09CodecStringParams {
+    type Error = Vp9CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let root = c.root_str();
+        let input = c.remaining_str();
+        let mut parts = DelimitedFields::new(input, '.', f.separator);
+        if input.starts_with("vp09.") {
+            let prefix = parts.required(c);
+            c.record_str(f.prefix, prefix);
         }
-        let parse_u8 = |idx: usize| -> Vp9CodecResult<u8> {
-            parts[idx]
-                .parse::<u8>()
-                .map_err(|_| Vp9CodecError::InvalidCodecString(s.to_owned()))
-        };
-
-        let profile = Vp9Profile::try_from_u8(parse_u8(0)?)?;
-        let level_raw = parse_u8(1)?;
-        let level = if level_raw == 0 {
-            DEFAULT_VP9_LEVEL
-        } else {
-            VpLevel::try_from_u8(level_raw)?
-        };
-        let bit_depth = VpBitDepth::try_from_u8(parse_u8(2)?)?;
-        let chroma_subsampling = if parts.len() >= 4 {
-            VpChromaSubsampling::try_from_bits(parse_u8(3)?)?
-        } else {
-            VpChromaSubsampling::Yuv420Vertical
-        };
-        let colour_primaries = if parts.len() >= 5 {
-            CicpColorPrimaries::try_from_u8(parse_u8(4)?)?
-        } else {
-            CicpColorPrimaries::Bt709
-        };
-        let transfer_characteristics = if parts.len() >= 6 {
-            CicpTransferCharacteristics::try_from_u8(parse_u8(5)?)?
-        } else {
-            CicpTransferCharacteristics::Bt709
-        };
-        let matrix_coefficients = if parts.len() >= 7 {
-            CicpMatrixCoefficients::try_from_u8(parse_u8(6)?)?
-        } else {
-            CicpMatrixCoefficients::Bt709
-        };
-        let video_full_range_flag = if parts.len() >= 8 {
-            match parse_u8(7)? {
-                0 => false,
-                1 => true,
-                _ => return Err(Vp9CodecError::InvalidCodecString(s.to_owned())),
+        let profile = parts.required(c);
+        let profile = c.map_decimal_byte(f.profile, profile, Vp9Profile::try_from_u8)?;
+        let level = parts.required(c);
+        let level = c.map_decimal_byte(f.level, level, |v| {
+            if v == 0 {
+                Ok(DEFAULT_VP9_LEVEL)
+            } else {
+                VpLevel::try_from_u8(v).map_err(Vp9CodecError::from)
             }
-        } else {
-            false
-        };
-
-        Ok(Self {
+        })?;
+        let depth = parts.required(c);
+        let bit_depth = c.decimal_byte::<_, Self::Error>(f.bit_depth, depth)?;
+        let mut out = Self {
             profile,
             level,
             bit_depth,
-            chroma_subsampling,
-            colour_primaries,
-            transfer_characteristics,
-            matrix_coefficients,
-            video_full_range_flag,
-        })
+            ..Self::default()
+        };
+        if let Some(token) = parts.next(c) {
+            out.chroma_subsampling =
+                c.decimal_byte::<_, Self::Error>(f.chroma_subsampling, token)?;
+        }
+        if let Some(token) = parts.next(c) {
+            out.colour_primaries = c.decimal_byte::<_, Self::Error>(f.colour_primaries, token)?;
+        }
+        if let Some(token) = parts.next(c) {
+            out.transfer_characteristics =
+                c.decimal_byte::<_, Self::Error>(f.transfer_characteristics, token)?;
+        }
+        if let Some(token) = parts.next(c) {
+            out.matrix_coefficients =
+                c.decimal_byte::<_, Self::Error>(f.matrix_coefficients, token)?;
+        }
+        if let Some(token) = parts.next(c) {
+            let field = f.video_full_range_flag;
+            out.video_full_range_flag = c.map_decimal_byte(field, token, |v| match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(TextFieldError::invalid(field, root, token)),
+            })?;
+        }
+        parts.finish(c, f.extra)?;
+        Ok(out)
     }
 }

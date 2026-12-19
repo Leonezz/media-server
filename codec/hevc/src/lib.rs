@@ -31,6 +31,76 @@ mod tests {
     };
 
     #[test]
+    fn hevc_suffix_tracks_repeated_constraint_bytes_and_preserves_parse_errors() {
+        use wire_codec::{BitHit, SyntaxValue, TextInspect};
+        use yams_diagnostics::{Diagnostic, find_source};
+        let valid = " hev1.A1.6.L120.B0.B0 ";
+        let report = HevcProfileTierLevel::inspect_text(valid);
+        let ptl = report.parsed.unwrap();
+        assert_eq!(ptl, valid.parse().unwrap());
+        assert_eq!(ptl.general_profile_compatibility_flags, 6u32.reverse_bits());
+        let mut end = 0;
+        for node in &report.tree.nodes[1..] {
+            assert_eq!(node.span.byte_range().start, end);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            end = node.span.byte_range().end;
+        }
+        assert_eq!(end, valid.len());
+        let first = report
+            .tree
+            .find_by_path("general_constraint_indicator_flags[0]")
+            .unwrap();
+        let second = report
+            .tree
+            .find_by_path("general_constraint_indicator_flags[1]")
+            .unwrap();
+        assert_eq!(first.span.byte_range(), 16..18);
+        assert_eq!(second.span.byte_range(), 19..21);
+        assert_eq!(second.value, SyntaxValue::UInt(0xB0));
+        for (text, path, range, code) in [
+            (
+                "hvc1.1.6.L120.B0.PRIVATE",
+                "general_constraint_indicator_flags[1]",
+                17..24,
+                "wire.invalid_integer",
+            ),
+            ("1.6.中120", "general_tier_flag", 4..7, "wire.invalid_text"),
+            ("1.6.L", "general_level_idc", 5..5, "wire.invalid_integer"),
+            (
+                "1.6.L120.0.0.0.0.0.0.0",
+                "extra",
+                21..22,
+                "wire.invalid_text",
+            ),
+            (
+                "32.6.H120",
+                "general_profile_idc",
+                0..2,
+                "hevc.parameter_set",
+            ),
+        ] {
+            let report = HevcProfileTierLevel::inspect_text(text);
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            for err in [
+                report.parsed.unwrap_err(),
+                text.parse::<HevcProfileTierLevel>().unwrap_err(),
+            ] {
+                assert_eq!(err.diagnostic().unwrap().code(), code);
+                assert_eq!(
+                    find_source::<std::num::ParseIntError>(&err).is_some(),
+                    code == "wire.invalid_integer"
+                );
+                assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+            }
+        }
+    }
+
+    #[test]
     fn test_hevc_nalu_header_and_forbidden_zero_and_temporal_id_validation() {
         let hdr = HevcNaluHeader::try_from([0x40, 0x01]).unwrap();
         assert_eq!(hdr.nal_unit_type, HevcNaluType::VpsNut);

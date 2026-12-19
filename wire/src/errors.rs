@@ -19,13 +19,22 @@ pub struct TextFieldError {
 impl TextFieldError {
     #[track_caller]
     pub fn invalid(field: crate::FieldSpec, root: &str, token: &str) -> Self {
+        Self::invalid_at(field, root, token, SourceLocation::caller())
+    }
+
+    pub(crate) fn invalid_at(
+        field: crate::FieldSpec,
+        root: &str,
+        token: &str,
+        origin: SourceLocation,
+    ) -> Self {
         Self {
             field: field.descriptor().name,
             byte_offset: crate::subslice_byte_range(root.as_bytes(), token.as_bytes())
                 .map(|r| r.start),
             bytes: token.len(),
             source: None,
-            origin: SourceLocation::caller(),
+            origin,
         }
     }
 
