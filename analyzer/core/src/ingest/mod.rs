@@ -30,7 +30,7 @@ pub mod signaling;
 /// Each format owns its accessors and the meaning of configuration offsets.
 #[derive(Debug, Clone, Default)]
 pub struct ContainerConfigs {
-    flv: flv::FlvConfigs,
+    pub(crate) flv: flv::FlvConfigs,
     pub(crate) mp4: mp4::Mp4Records,
 }
 

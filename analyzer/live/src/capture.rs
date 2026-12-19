@@ -545,6 +545,7 @@ impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
 struct Publisher {
     accumulator: LiveSessionAccumulator,
     cached: Option<Arc<AnalysisSession>>,
+    finalized: bool,
 }
 
 pub struct LiveCaptureHandle {
@@ -616,6 +617,7 @@ impl LiveCaptureHandle {
             publisher: Mutex::new(Publisher {
                 accumulator,
                 cached: None,
+                finalized: false,
             }),
         });
         let rt = runtime().ctx(LiveCaptureError::Runtime, |error| {
@@ -695,6 +697,20 @@ impl LiveCaptureHandle {
         // terminal status arrives, including a stop or capture limit.
         if terminal {
             changed |= publisher.accumulator.finish_http();
+            if !publisher.finalized {
+                publisher.finalized = true;
+                let session = if changed || publisher.cached.is_none() {
+                    Some(publisher.accumulator.snapshot_final())
+                } else {
+                    publisher.accumulator.finish_if_changed()
+                };
+                if let Some(session) = session {
+                    let session = Arc::new(session);
+                    publisher.cached = Some(session.clone());
+                    return Some(session);
+                }
+                return publisher.cached.clone();
+            }
         }
         if !changed && let Some(session) = &publisher.cached {
             return Some(session.clone());
@@ -935,6 +951,7 @@ mod tests {
             publisher: Mutex::new(Publisher {
                 accumulator: LiveSessionAccumulator::new("test", InputFormat::Flv),
                 cached: None,
+                finalized: false,
             }),
             control_tx,
         };
@@ -1179,6 +1196,7 @@ mod tests {
                 publisher: Mutex::new(Publisher {
                     accumulator: LiveSessionAccumulator::new("budget", InputFormat::Flv),
                     cached: None,
+                    finalized: false,
                 }),
                 control_tx: mpsc::channel(1).0,
             };
@@ -1287,5 +1305,70 @@ mod tests {
                 !strip
             );
         }
+    }
+
+    #[test]
+    fn terminal_publish_flushes_pending_pts_discontinuity_once_without_duplicates() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+        };
+
+        let feed = Arc::new(Feed::new(InputFormat::Rtsp, CaptureLimits::default(), 0));
+        let mut acc = LiveSessionAccumulator::new("live-gap", InputFormat::Rtsp);
+        for (seq, ts_ms) in [(0u64, 0u64), (1, 600)] {
+            acc.push_media_frame(SequencedMediaFrame {
+                frame_seq: seq,
+                received_at: Instant::now(),
+                frame: MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::VP8,
+                        if seq == 0 {
+                            FrameType::KeyFrame
+                        } else {
+                            FrameType::CodedFrames
+                        },
+                        MediaFrameTimestamp::new(ts_ms * 1_000_000, ts_ms * 1_000_000),
+                    ),
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: Bytes::from_static(&[1, 2, 3]),
+                    },
+                },
+            });
+        }
+        let handle = LiveCaptureHandle {
+            display_name: "live-gap".to_owned(),
+            protocol: LiveProtocol::Rtsp,
+            feed: feed.clone(),
+            publisher: Mutex::new(Publisher {
+                accumulator: acc,
+                cached: None,
+                finalized: false,
+            }),
+            control_tx: mpsc::channel(1).0,
+        };
+        let prefix = handle.snapshot();
+        assert!(
+            prefix
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "PTS_DISCONTINUITY"),
+            "buffered video frames must wait for reorder window or terminal flush"
+        );
+        feed.finish(Ok(()));
+        let (revision, terminal) = handle
+            .snapshot_if_changed(prefix.revision)
+            .expect("terminal flush must publish a new revision");
+        assert_eq!(
+            terminal
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "PTS_DISCONTINUITY")
+                .count(),
+            1
+        );
+        assert!(handle.snapshot_if_changed(revision).is_none());
+        let repeated = handle.snapshot();
+        assert_eq!(repeated.diagnostics, terminal.diagnostics);
     }
 }
