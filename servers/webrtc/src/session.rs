@@ -516,7 +516,7 @@ impl WebRtcSession {
                         authorization
                             .authorize_restart()
                             .map_err(|error| match error {
-                                AuthError::Unavailable => WebRtcSignalingError::Unavailable,
+                                AuthError::Unavailable { .. } => WebRtcSignalingError::Unavailable,
                                 _ => WebRtcSignalingError::Forbidden,
                             })
                     });

@@ -98,7 +98,7 @@ pub(crate) fn record_session_result(
         return "graceful";
     };
     match &err {
-        RtmpServerError::AuthDenied(server_utils::auth::AuthError::Unavailable) => {
+        RtmpServerError::AuthDenied(server_utils::auth::AuthError::Unavailable { .. }) => {
             log_failure!(
                 WARN,
                 "rtmp.session",

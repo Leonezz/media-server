@@ -147,6 +147,42 @@ async fn backend_timeout_releases_request_capacity() {
         }
     }
     let service = AdmissionService::new(Arc::new(Slow), std::sync::Arc::new(RequireIdentity));
+    // Fill the reserved delete lane while the authenticator is still pending.
+    // Ordinary requests keep their own permits and reach the backend.
+    let pending_delete = || {
+        Box::pin(authorize(
+            &service,
+            RequestMeta::new(AuthProtocol::WebRtcResource, None, None),
+            ResourceIntent {
+                session_id: "PRIVATE".into(),
+                action: ResourceAction::Delete,
+            },
+            &AuthCredential::None,
+        ))
+    };
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        let mut item = pending_delete();
+        assert!(
+            item.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        held.push(item);
+    }
+    let full = pending_delete().await.unwrap_err();
+    assert!(matches!(
+        yams_diagnostics::find_source::<tokio::sync::TryAcquireError>(&full),
+        Some(tokio::sync::TryAcquireError::NoPermits)
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&full)
+        .with_fallback(full.reason())
+        .to_string();
+    assert!(
+        report.contains("cause=capacity") && report.contains("close=true"),
+        "{report}"
+    );
+    assert!(!report.contains("PRIVATE"));
     for _ in 0..2 {
         let before = Instant::now();
         let result = authorize(
@@ -159,7 +195,9 @@ async fn backend_timeout_releases_request_capacity() {
             &AuthCredential::None,
         )
         .await;
-        assert!(matches!(result, Err(AuthError::Unavailable)));
+        let error = result.unwrap_err();
+        assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&error).is_some());
+        assert_eq!(error.reason().code(), "auth.unavailable");
         assert_eq!(before.elapsed(), std::time::Duration::from_secs(3));
     }
 }
@@ -263,7 +301,7 @@ fn missing_all_of_branch_preserves_alternatives_and_backend_failures() {
     struct Outage;
     impl AccessPolicy for Outage {
         fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, AuthError> {
-            Err(AuthError::Unavailable)
+            Err(AuthError::unavailable())
         }
     }
     let input = PolicyInput {
@@ -279,7 +317,10 @@ fn missing_all_of_branch_preserves_alternatives_and_backend_failures() {
     let failed = Rules::all_of(vec![miss(), Arc::new(Outage)]).unwrap();
     assert!(matches!(
         failed.evaluate(input),
-        Err(AuthError::Unavailable)
+        Err(AuthError::Unavailable {
+            source: AuthUnavailable::Provider,
+            ..
+        })
     ));
 }
 

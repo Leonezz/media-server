@@ -438,6 +438,9 @@ async fn authorization_outage_is_reported_once_before_any_body_or_dispatch() {
         1,
         "{text}"
     );
+    for field in ["cause=timeout", "timeout_ms=3000", "admission.rs:"] {
+        assert!(text.contains(field), "{text}");
+    }
     assert!(!text.contains("PRIVATE"));
 }
 

@@ -163,7 +163,7 @@ impl HttpServerError {
         match self {
             Self::Authorization(AuthError::Unauthorized { .. }) => StatusCode::UNAUTHORIZED,
             Self::Authorization(AuthError::Forbidden { .. }) => StatusCode::FORBIDDEN,
-            Self::Authorization(AuthError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Authorization(AuthError::Unavailable { .. }) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Parameters(_) => StatusCode::BAD_REQUEST,
             Self::Serve(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Request(status) => *status,
@@ -236,7 +236,7 @@ impl IntoResponse for HttpServerError {
     fn into_response(self) -> Response {
         let status = self.status();
         match self {
-            Self::Authorization(AuthError::Unavailable) => {
+            Self::Authorization(AuthError::Unavailable { .. }) => {
                 log_failure!(
                     WARN,
                     "http.authorize",
@@ -321,7 +321,7 @@ mod tests {
                 "auth.forbidden",
             ),
             (
-                AuthError::Unavailable,
+                AuthError::unavailable(),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth.unavailable",
             ),

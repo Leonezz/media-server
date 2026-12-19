@@ -165,7 +165,7 @@ impl SessionBindings {
         let internal = error.code == RequestErrorCode::InternalError
             || matches!(
                 yams_diagnostics::find_source::<AuthError>(&error),
-                Some(AuthError::Unavailable)
+                Some(AuthError::Unavailable { .. })
             );
         if internal {
             if let Some(count) = self.failures.record() {

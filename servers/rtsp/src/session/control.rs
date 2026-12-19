@@ -104,7 +104,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         let status = match error {
             E::Authorization(AuthError::Unauthorized { .. }) => RtspStatus::Unauthorized,
             E::Authorization(AuthError::Forbidden { .. }) => RtspStatus::Forbidden,
-            E::Authorization(AuthError::Unavailable)
+            E::Authorization(AuthError::Unavailable { .. })
             | E::StreamCenterError(StreamCenterError::Busy) => RtspStatus::ServiceUnavailable,
             E::SetupRejected(status) => *status,
             E::SelectTrack(_) => RtspStatus::UnsupportedMediaType,
