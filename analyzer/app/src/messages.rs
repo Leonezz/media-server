@@ -12,6 +12,13 @@ pub static TEXT: LazyLock<Messages<'static>> = LazyLock::new(|| {
 #[serde(deny_unknown_fields)]
 pub struct Messages<'a> {
     pub metadata_only: &'a str,
+    pub update_network: &'a str,
+    pub update_request: &'a str,
+    pub update_metadata: &'a str,
+    pub update_untrusted: &'a str,
+    pub update_manual: &'a str,
+    pub update_package: &'a str,
+    pub update_file: &'a str,
     pub profile_duration_parse: &'a str,
     pub profile_duration_range: &'a str,
     pub profile_spawn: &'a str,
@@ -75,6 +82,7 @@ mod tests {
             (TEXT.preview_invalid, &["{field}"]),
             (TEXT.file_number, &["{number}"]),
             (TEXT.capture_status, &["{status}"]),
+            (TEXT.update_request, &["{status}"]),
             (TEXT.audio_fallback, &["{message}"]),
         ] {
             for field in fields {

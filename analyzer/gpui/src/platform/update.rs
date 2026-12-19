@@ -15,6 +15,10 @@ use reqwest::{StatusCode, blocking::Client, redirect};
 use ring::signature;
 use semver::Version;
 use serde::Deserialize;
+use yams_diagnostics::{
+    ContextFrame, Diagnostic, Reason, ResultExt, SourceLocation, find_source, frame, reason,
+    with_context,
+};
 
 pub const VERSION: &str = match option_env!("YAMS_ANALYZER_VERSION") {
     Some(version) => version,
@@ -26,24 +30,130 @@ const TAG: &str = "v";
 const CHECKSUMS: &str = "SHA256SUMS";
 const SIGNATURE: &str = "SHA256SUMS.sig";
 
+#[with_context]
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
-    #[error("无法连接 GitHub，请检查网络后重试")]
+    #[context]
+    #[error("Could not transfer update data")]
     Network,
-    #[error("GitHub 请求失败（HTTP {0}）")]
-    Request(StatusCode),
-    #[error("版本信息无效或不完整")]
+    #[error("GitHub update request failed (HTTP {status})")]
+    Request {
+        status: StatusCode,
+        resource: &'static str,
+        origin: SourceLocation,
+    },
+    #[context]
+    #[error("Invalid or incomplete release metadata")]
     Metadata,
-    #[error("安装包签名或校验值不匹配，已取消安装")]
+    #[context]
+    #[error("Update verification failed")]
     Untrusted,
-    #[error("此版本不支持就地更新，请从发布页下载安装")]
+    #[context]
+    #[error("The update requires manual installation")]
     Manual,
-    #[error("安装包内容或版本不正确，已取消安装")]
+    #[context]
+    #[error("Invalid update archive or application version")]
     Package,
-    #[error("无法写入应用目录，请检查权限和磁盘空间（{0}）")]
-    File(#[from] io::Error),
+    #[context]
+    #[error("Could not access the application or staging files")]
+    File,
 }
 type Result<T> = std::result::Result<T, UpdateError>;
+
+impl UpdateError {
+    pub(crate) fn user_message(&self) -> String {
+        use analyzer_app::messages::TEXT;
+
+        match self {
+            Self::Network(_) => TEXT.update_network,
+            Self::Request { status, .. } => {
+                return TEXT.update_request.replace("{status}", status.as_str());
+            }
+            Self::Metadata(_) => TEXT.update_metadata,
+            Self::Untrusted(_) => TEXT.update_untrusted,
+            Self::Manual(_) => TEXT.update_manual,
+            Self::Package(_) => TEXT.update_package,
+            Self::File(_) => TEXT.update_file,
+        }
+        .to_owned()
+    }
+}
+
+impl Diagnostic for UpdateError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::Request {
+                status,
+                resource,
+                origin,
+            } => Some(
+                reason!(
+                    "update.http_status",
+                    resource = *resource,
+                    status = status.as_u16()
+                )
+                .with_origin(*origin),
+            ),
+            Self::Network(source)
+            | Self::Metadata(source)
+            | Self::Untrusted(source)
+            | Self::Manual(source)
+            | Self::Package(source)
+            | Self::File(source) => source.diagnostic(),
+        }
+    }
+}
+
+// Validation failures carry only facts derived from trusted policy and counts.
+// Lower-level I/O and parser failures retain their own types instead.
+#[derive(Debug, thiserror::Error)]
+#[error("Update validation failed")]
+enum ValidationError {
+    UnstableVersion,
+    UnsupportedInstall,
+    KeyLength(usize),
+    Limit {
+        resource: &'static str,
+        bytes: u64,
+        limit: u64,
+    },
+    Signature(ring::error::Unspecified),
+    ChecksumEntry,
+    Checksum,
+    #[cfg(target_os = "macos")]
+    CodeSignature,
+    BinaryVersion,
+    ArchiveEntry,
+    EntrySize {
+        expected: u64,
+        written: u64,
+    },
+}
+
+impl Diagnostic for ValidationError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::UnstableVersion => reason!("update.unstable_version"),
+            Self::UnsupportedInstall => reason!("update.manual"),
+            Self::KeyLength(bytes) => reason!("update.key_length", bytes),
+            Self::Limit {
+                resource,
+                bytes,
+                limit,
+            } => reason!("update.size_limit", resource, bytes, limit),
+            Self::Signature(ring::error::Unspecified) => reason!("update.signature"),
+            Self::ChecksumEntry => reason!("update.checksum_entry"),
+            Self::Checksum => reason!("update.checksum"),
+            #[cfg(target_os = "macos")]
+            Self::CodeSignature => reason!("update.code_signature"),
+            Self::BinaryVersion => reason!("update.binary_version"),
+            Self::ArchiveEntry => reason!("update.archive_entry"),
+            Self::EntrySize { expected, written } => {
+                reason!("update.entry_size", expected, written)
+            }
+        })
+    }
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -108,15 +218,15 @@ impl Update {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn install(&self, progress: &Progress) -> Result<std::path::PathBuf> {
         if !self.installable || self.version <= version(VERSION)? {
-            return Err(UpdateError::Manual);
+            return Err(ValidationError::UnsupportedInstall).diagnose(UpdateError::Manual);
         }
-        let key = public_key().ok_or(UpdateError::Manual)?;
+        let key = public_key()?;
         let client = client()?;
-        let checksums = read(&client, &self.asset(CHECKSUMS), 8192)?;
-        let sig = read(&client, &self.asset(SIGNATURE), 64)?;
+        let checksums = read(&client, &self.asset(CHECKSUMS), "checksums", 8192)?;
+        let sig = read(&client, &self.asset(SIGNATURE), "signature", 64)?;
         let name = archive_name(&self.version);
         let expected = verify(&key, &checksums, &sig, &name)?;
-        let stream = get(&client, &self.asset(&name), 180)?;
+        let stream = get(&client, &self.asset(&name), "archive", 180)?;
         progress.total.store(
             stream.content_length().unwrap_or_default(),
             Ordering::Relaxed,
@@ -133,18 +243,27 @@ impl Update {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn install(&self, _: &Progress) -> Result<std::path::PathBuf> {
-        Err(UpdateError::Manual)
+        Err(ValidationError::UnsupportedInstall).diagnose(UpdateError::Manual)
     }
 }
 
-fn public_key() -> Option<[u8; 32]> {
-    let encoded = option_env!("YAMS_ANALYZER_UPDATE_KEY")?;
-    STANDARD.decode(encoded).ok()?.try_into().ok()
+fn public_key() -> Result<[u8; 32]> {
+    let encoded = option_env!("YAMS_ANALYZER_UPDATE_KEY")
+        .ok_or(ValidationError::UnsupportedInstall)
+        .diagnose(UpdateError::Manual)?;
+    STANDARD
+        .decode(encoded)
+        .ctx(UpdateError::Manual, |_| {
+            frame!("update.key").with_reason(reason!("update.key_encoding"))
+        })?
+        .try_into()
+        .map_err(|bytes: Vec<u8>| ValidationError::KeyLength(bytes.len()))
+        .diagnose(UpdateError::Manual)
 }
 
 /// Local and preview builds never contact GitHub until explicitly requested.
 pub fn automatic() -> bool {
-    option_env!("YAMS_ANALYZER_VERSION").is_some() && public_key().is_some()
+    option_env!("YAMS_ANALYZER_VERSION").is_some() && public_key().is_ok()
 }
 
 fn archive_name(version: &Version) -> String {
@@ -152,10 +271,13 @@ fn archive_name(version: &Version) -> String {
 }
 
 fn version(text: &str) -> Result<Version> {
-    Version::parse(text)
-        .ok()
-        .filter(|v| v.pre.is_empty() && v.build.is_empty())
-        .ok_or(UpdateError::Metadata)
+    let parsed = Version::parse(text).ctx(UpdateError::Metadata, |_| {
+        frame!("update.version").with_reason(reason!("update.invalid_version"))
+    })?;
+    if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+        return Err(ValidationError::UnstableVersion).diagnose(UpdateError::Metadata);
+    }
+    Ok(parsed)
 }
 
 fn newest(releases: Vec<Release>, current: &Version, trusted: bool) -> Option<Update> {
@@ -165,6 +287,7 @@ fn newest(releases: Vec<Release>, current: &Version, trusted: bool) -> Option<Up
             if release.draft || release.prerelease {
                 return None;
             }
+            // Unrelated tags and preview versions are not release candidates.
             let candidate = version(release.tag_name.strip_prefix(TAG)?).ok()?;
             if &candidate <= current {
                 return None;
@@ -190,9 +313,8 @@ pub fn check() -> Result<Option<Update>> {
     // Do not use /latest: the repository also publishes other binaries.
     for page in 1..=4 {
         let url = format!("{API}?per_page=25&page={page}");
-        let data = read(&client, &url, 4 * 1024 * 1024)?;
-        let items: Vec<Release> =
-            serde_json::from_slice(&data).map_err(|_| UpdateError::Metadata)?;
+        let data = read(&client, &url, "releases", 4 * 1024 * 1024)?;
+        let items = release_page(&data, page)?;
         let last = items.len() < 25;
         releases.extend(items);
         if last {
@@ -200,6 +322,35 @@ pub fn check() -> Result<Option<Update>> {
         }
     }
     Ok(newest(releases, &current, automatic()))
+}
+
+fn release_page(data: &[u8], page: u8) -> Result<Vec<Release>> {
+    serde_json::from_slice(data).ctx(UpdateError::Metadata, |error| {
+        use serde_json::error::Category;
+        let code = match error.classify() {
+            Category::Io => "update.json_io",
+            Category::Syntax => "update.json_syntax",
+            Category::Data => "update.json_data",
+            Category::Eof => "update.json_eof",
+        };
+        frame!("update.releases", page, bytes = data.len()).with_reason(reason!(
+            code,
+            line = error.line(),
+            column = error.column()
+        ))
+    })
+}
+
+fn network_reason(error: &reqwest::Error) -> Reason {
+    Reason::new(if error.is_timeout() {
+        "update.timeout"
+    } else if error.is_connect() {
+        "update.connect"
+    } else if error.is_builder() {
+        "update.request_builder"
+    } else {
+        "update.transport"
+    })
 }
 
 fn client() -> Result<Client> {
@@ -227,29 +378,64 @@ fn client() -> Result<Client> {
             }
         }))
         .build()
-        .map_err(|_| UpdateError::Network)
+        .map_err(reqwest::Error::without_url)
+        .ctx(UpdateError::Network, |error| {
+            frame!("update.client").with_reason(network_reason(error))
+        })
 }
 
-fn get(client: &Client, url: &str, seconds: u64) -> Result<reqwest::blocking::Response> {
+fn get(
+    client: &Client,
+    url: &str,
+    resource: &'static str,
+    seconds: u64,
+) -> Result<reqwest::blocking::Response> {
     let response = client
         .get(url)
         .timeout(Duration::from_secs(seconds))
         .send()
-        .map_err(|_| UpdateError::Network)?;
+        .map_err(reqwest::Error::without_url)
+        .ctx(UpdateError::Network, |error| {
+            frame!("update.request", resource, timeout_s = seconds)
+                .with_reason(network_reason(error))
+        })?;
     if response.status() != StatusCode::OK {
-        return Err(UpdateError::Request(response.status()));
+        return Err(UpdateError::Request {
+            status: response.status(),
+            resource,
+            origin: SourceLocation::caller(),
+        });
     }
     Ok(response)
 }
 
-fn read(client: &Client, url: &str, max: u64) -> Result<Vec<u8>> {
+fn read_context(error: &io::Error, resource: &'static str, received: u64) -> ContextFrame {
+    // Blocking body reads can carry a reqwest timeout inside io::Error.
+    let reason = find_source::<reqwest::Error>(error)
+        .map(network_reason)
+        .or_else(|| error.diagnostic());
+    frame!("update.read", resource, received).with_reason(reason)
+}
+
+fn read(client: &Client, url: &str, resource: &'static str, max: u64) -> Result<Vec<u8>> {
+    read_metadata(get(client, url, resource, 15)?, resource, max)
+}
+
+fn read_metadata(reader: impl Read, resource: &'static str, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    get(client, url, 15)?
+    reader
         .take(max + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| UpdateError::Network)?;
+        .ctx(UpdateError::Network, |error| {
+            read_context(error, resource, bytes.len() as u64)
+        })?;
     if bytes.len() as u64 > max {
-        return Err(UpdateError::Metadata);
+        return Err(ValidationError::Limit {
+            resource,
+            bytes: bytes.len() as u64,
+            limit: max,
+        })
+        .diagnose(UpdateError::Metadata);
     }
     Ok(bytes)
 }
@@ -257,16 +443,25 @@ fn read(client: &Client, url: &str, max: u64) -> Result<Vec<u8>> {
 fn verify(key: &[u8; 32], manifest: &[u8], sig: &[u8], name: &str) -> Result<String> {
     signature::UnparsedPublicKey::new(&signature::ED25519, key)
         .verify(manifest, sig)
-        .map_err(|_| UpdateError::Untrusted)?;
+        .map_err(ValidationError::Signature)
+        .diagnose(UpdateError::Untrusted)?;
     let mut hashes = std::str::from_utf8(manifest)
-        .map_err(|_| UpdateError::Metadata)?
+        .ctx(UpdateError::Metadata, |error| {
+            frame!("update.checksums").with_reason(reason!(
+                "update.manifest_utf8",
+                valid_up_to = error.valid_up_to()
+            ))
+        })?
         .lines()
         .filter_map(|line| line.split_once("  "))
         .filter(|(_, path)| *path == name)
         .map(|(hash, _)| hash);
-    let hash = hashes.next().ok_or(UpdateError::Untrusted)?;
+    let hash = hashes
+        .next()
+        .ok_or(ValidationError::ChecksumEntry)
+        .diagnose(UpdateError::Untrusted)?;
     if hashes.next().is_some() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(UpdateError::Untrusted);
+        return Err(ValidationError::ChecksumEntry).diagnose(UpdateError::Untrusted);
     }
     Ok(hash.to_owned())
 }

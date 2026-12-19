@@ -1,5 +1,7 @@
 use super::*;
+use analyzer_app::messages::TEXT;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use yams_diagnostics::DiagnosticReport;
 
 fn release(number: &str) -> Release {
     Release {
@@ -125,4 +127,106 @@ fn download_counts_only_bytes_delivered_to_the_verifier() {
     assert_eq!(reader.read(&mut buffer).unwrap(), 1);
     assert_eq!(reader.read(&mut buffer).unwrap(), 0);
     assert_eq!(progress.bytes(), (3, 0));
+}
+
+fn checked_report(error: &UpdateError, code: &str) -> DiagnosticReport {
+    let report = DiagnosticReport::capture(error);
+    assert_eq!(report.code(), code);
+    assert!(!report.truncated());
+    let location = report.frames()[0].location();
+    assert!(location.file().ends_with("update.rs") && location.line() > 0);
+    assert!(!format!("{error} {error:?} {report} {}", error.user_message()).contains("PRIVATE"));
+    report
+}
+
+#[test]
+fn invalid_release_metadata_retains_the_parser_and_page_without_peer_text() {
+    let data = br#"[{"tag_name":"v1.2.3","draft":"PRIVATE_VALUE"}]"#;
+    let Err(error) = release_page(data, 3) else {
+        panic!("expected an invalid release");
+    };
+    assert!(matches!(error, UpdateError::Metadata(_)));
+    let cause = find_source::<serde_json::Error>(&error).unwrap();
+    assert!(cause.is_data());
+    let report = checked_report(&error, "update.json_data").to_string();
+    for field in ["page=3", "line=1", &format!("column={}", cause.column())] {
+        assert!(report.contains(field), "{report}");
+    }
+    assert_eq!(error.user_message(), TEXT.update_metadata);
+    let invalid = version("PRIVATE_VERSION").unwrap_err();
+    assert!(find_source::<semver::Error>(&invalid).is_some());
+    checked_report(&invalid, "update.invalid_version");
+    let preview = version("3.0.0-rc.1").unwrap_err();
+    assert!(matches!(
+        find_source::<ValidationError>(&preview),
+        Some(ValidationError::UnstableVersion)
+    ));
+    checked_report(&preview, "update.unstable_version");
+}
+
+#[test]
+fn request_failure_retains_reqwest_without_the_url() {
+    // Unsupported URL schemes fail locally, before any request is sent.
+    let url = "file:///PRIVATE_PATH?sig=PRIVATE_TOKEN";
+    let client = client().unwrap();
+    let error = get(&client, url, "signature", 15).unwrap_err();
+    assert!(matches!(error, UpdateError::Network(_)));
+    let cause = find_source::<reqwest::Error>(&error).unwrap();
+    assert!(cause.is_builder());
+    assert!(cause.url().is_none());
+    let report = checked_report(&error, "update.request_builder").to_string();
+    assert!(report.contains("resource=signature") && report.contains("timeout_s=15"));
+    assert_eq!(error.user_message(), TEXT.update_network);
+
+    let nested = io::Error::other(client.get(url).send().unwrap_err());
+    let context = read_context(&nested, "archive", 7);
+    assert_eq!(context.reason().unwrap().code(), "update.request_builder");
+    assert!(!format!("{context:?}").contains("PRIVATE"));
+}
+
+#[test]
+fn metadata_limit_and_read_failure_keep_the_committed_prefix() {
+    struct InterruptedBody;
+    impl Read for InterruptedBody {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "PRIVATE_BODY",
+            ))
+        }
+    }
+    let body = &b"abc"[..];
+    let error = read_metadata(body.chain(InterruptedBody), "checksums", 8).unwrap_err();
+    assert!(matches!(error, UpdateError::Network(_)));
+    assert_eq!(
+        find_source::<io::Error>(&error).unwrap().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    let report = checked_report(&error, "io.connection_reset").to_string();
+    assert!(report.contains("resource=checksums") && report.contains("received=3"));
+
+    assert_eq!(read_metadata(body, "signature", 3).unwrap(), body);
+    let mut input = &b"abcdef"[..];
+    let error = read_metadata(&mut input, "signature", 3).unwrap_err();
+    assert!(matches!(error, UpdateError::Metadata(_)));
+    assert_eq!(input, b"ef");
+    let report = checked_report(&error, "update.size_limit").to_string();
+    assert!(report.contains("limit=3") && report.contains("bytes=4"));
+}
+
+#[test]
+fn signature_failure_precedes_manifest_text_validation() {
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+    let key = pair.public_key().as_ref().try_into().unwrap();
+    let manifest = b"PRIVATE\xff";
+    let rejected = verify(key, manifest, &[], "archive").unwrap_err();
+    assert!(matches!(rejected, UpdateError::Untrusted(_)));
+    checked_report(&rejected, "update.signature");
+
+    let error = verify(key, manifest, pair.sign(manifest).as_ref(), "archive").unwrap_err();
+    assert!(matches!(error, UpdateError::Metadata(_)));
+    let source = find_source::<std::str::Utf8Error>(&error).unwrap();
+    assert_eq!(source.valid_up_to(), 7);
+    let report = checked_report(&error, "update.manifest_utf8");
+    assert!(report.to_string().contains("valid_up_to=7"));
 }
