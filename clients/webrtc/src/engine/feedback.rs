@@ -12,6 +12,24 @@ use super::{WebRtcClientEngine, WebRtcClientEvent, tracks::ClientMedia};
 use crate::errors::WebRtcClientResult;
 
 impl<T: WireTap> WebRtcClientEngine<T> {
+    fn build_feedback_packet(
+        &mut self,
+        now: Instant,
+        sender_ssrc: u32,
+        feedback: RtcpPacket,
+    ) -> WebRtcClientResult<Option<RtcpCompoundPacket>> {
+        if self.negotiated.rtcp_rsize {
+            return Ok(Some(
+                RtcpCompoundPacket::builder()
+                    .packet(feedback)
+                    .build_reduced()?,
+            ));
+        }
+        Ok(self
+            .mux_engine
+            .build_rtcp_report(sender_ssrc, now, vec![feedback])?)
+    }
+
     /// Send an encrypted SRTCP `PLI` requesting an immediate video keyframe from the WHEP server.
     pub fn request_keyframe(&mut self, now: Instant) -> WebRtcClientResult<()> {
         let ClientMedia::Play(rx) = &self.media else {
@@ -39,10 +57,14 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             );
         }
         let pli = RtpMuxedEngine::build_pli(local_v_ssrc, media_ssrc);
-        let compound = RtcpCompoundPacket::builder()
-            .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
-            .build_reduced()?;
-        self.send_rtcp_compound(now, &compound)
+        if let Some(compound) = self.build_feedback_packet(
+            now,
+            local_v_ssrc,
+            RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)),
+        )? {
+            self.send_rtcp_compound(now, &compound)?;
+        }
+        Ok(())
     }
 
     pub(super) fn handle_rtcp_feedback(
@@ -150,12 +172,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     }),
                 );
             }
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
-                    nack,
-                )))
-                .build_reduced()?;
-            self.send_rtcp_compound(now, &compound)?;
+            if let Some(compound) = self.build_feedback_packet(
+                now,
+                local_v_ssrc,
+                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)),
+            )? {
+                self.send_rtcp_compound(now, &compound)?;
+            }
         }
         Ok(())
     }
@@ -194,12 +217,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     }),
                 );
             }
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
-                    twcc,
-                )))
-                .build_reduced()?;
-            self.send_rtcp_compound(now, &compound)?;
+            if let Some(compound) = self.build_feedback_packet(
+                now,
+                sender_ssrc,
+                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc)),
+            )? {
+                self.send_rtcp_compound(now, &compound)?;
+            }
         }
         Ok(())
     }

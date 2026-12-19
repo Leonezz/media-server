@@ -13,7 +13,7 @@ use rtp_formats::{
     packet::RtpTrivialPacket,
     rtcp::{
         RtcpPacket,
-        compound_packet::RtcpCompoundPacket,
+        compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
         feedback::{RtcpNackPacket, RtcpPliPacket, RtcpRembPacket},
     },
 };
@@ -78,6 +78,7 @@ pub enum InboundRtxResult {
 pub struct RtpMuxedEngine {
     anchor: ClockAnchor,
     tracks: HashMap<u32, RtpTrackEngine>,
+    rtcp_rsize: bool,
 }
 
 impl Default for RtpMuxedEngine {
@@ -95,7 +96,20 @@ impl RtpMuxedEngine {
         Self {
             anchor,
             tracks: HashMap::new(),
+            rtcp_rsize: false,
         }
+    }
+
+    pub fn set_rtcp_rsize(&mut self, enabled: bool) {
+        self.rtcp_rsize = enabled;
+        for track in self.tracks.values_mut() {
+            track.set_rtcp_rsize(enabled);
+        }
+    }
+
+    #[inline]
+    pub fn rtcp_rsize(&self) -> bool {
+        self.rtcp_rsize
     }
 
     #[inline]
@@ -111,7 +125,7 @@ impl RtpMuxedEngine {
         cname: Option<String>,
         history_capacity: usize,
     ) {
-        let track = RtpTrackEngine::new_with_jitter(
+        let mut track = RtpTrackEngine::new_with_jitter(
             ssrc,
             clock_rate,
             session_bandwidth,
@@ -120,6 +134,7 @@ impl RtpMuxedEngine {
             self.anchor,
             uniform_random_f64(0.5, 1.5),
         );
+        track.set_rtcp_rsize(self.rtcp_rsize);
         self.tracks.insert(ssrc, track);
     }
 
@@ -277,7 +292,12 @@ impl RtpMuxedEngine {
         data: &[u8],
         now: Instant,
     ) -> RtpSessionResult<MuxedPacketOutput> {
-        Tracks::Muxed(&mut self.tracks).receive(now, data)
+        let mode = if self.rtcp_rsize {
+            RtcpValidationMode::ReducedSize
+        } else {
+            RtcpValidationMode::Compound
+        };
+        Tracks::Muxed(&mut self.tracks).receive(now, data, mode)
     }
 
     /// Build a rate-limited NACK packet at `now`, scaling per-sequence cooldown with measured RTT.

@@ -27,11 +27,27 @@ impl WebRtcPeerEngine {
         Some(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(remb)))
     }
 
+    pub(super) fn build_feedback_packet(
+        &mut self,
+        now: Instant,
+        sender_ssrc: u32,
+        feedback: RtcpPacket,
+    ) -> WebRtcServerResult<Option<RtcpCompoundPacket>> {
+        if self.negotiated.rtcp_rsize {
+            return Ok(Some(
+                RtcpCompoundPacket::builder()
+                    .packet(feedback)
+                    .build_reduced()?,
+            ));
+        }
+        Ok(self
+            .mux_engine
+            .build_rtcp_report(sender_ssrc, now, vec![feedback])?)
+    }
+
     pub(super) fn send_initial_remb(&mut self, now: Instant, local_v_ssrc: u32) {
         if let Some(feedback) = self.remb_feedback(local_v_ssrc)
-            && let Ok(compound) = RtcpCompoundPacket::builder()
-                .packet(feedback)
-                .build_reduced()
+            && let Ok(Some(compound)) = self.build_feedback_packet(now, local_v_ssrc, feedback)
         {
             self.mux_engine
                 .record_remb_sent(local_v_ssrc, DEFAULT_WHIP_REMB_BITRATE_BPS);
@@ -59,10 +75,13 @@ impl WebRtcPeerEngine {
             self.mux_engine.record_pli_sent(sender_ssrc);
             self.obs.on_pli_tx(media_ssrc);
             let pli = RtpMuxedEngine::build_pli(sender_ssrc, media_ssrc);
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
-                .build_reduced()?;
-            self.send_rtcp_compound(now, &compound)?;
+            if let Some(compound) = self.build_feedback_packet(
+                now,
+                sender_ssrc,
+                RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)),
+            )? {
+                self.send_rtcp_compound(now, &compound)?;
+            }
         }
         Ok(())
     }
@@ -97,12 +116,13 @@ impl WebRtcPeerEngine {
             .build_feedback(sender_ssrc, media_ssrc)
         {
             self.obs.on_twcc_feedback_tx();
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
-                    twcc,
-                )))
-                .build_reduced()?;
-            self.send_rtcp_compound(now, &compound)?;
+            if let Some(compound) = self.build_feedback_packet(
+                now,
+                sender_ssrc,
+                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc)),
+            )? {
+                self.send_rtcp_compound(now, &compound)?;
+            }
         }
         Ok(())
     }
@@ -141,12 +161,13 @@ impl WebRtcPeerEngine {
         }
         if let Some(nack) = maybe_nack {
             self.obs.on_nack_tx();
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
-                    nack,
-                )))
-                .build_reduced()?;
-            self.send_rtcp_compound(now, &compound)?;
+            if let Some(compound) = self.build_feedback_packet(
+                now,
+                local_rx_ssrc,
+                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)),
+            )? {
+                self.send_rtcp_compound(now, &compound)?;
+            }
         }
         Ok(())
     }

@@ -127,6 +127,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         };
 
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
+        mux_engine.set_rtcp_rsize(negotiated.rtcp_rsize);
         let cname = format!("yams-cli-{}", ice.local_ufrag());
 
         let media = ClientMedia::new(now, &negotiated, &mut mux_engine, &cname, mtu)?;

@@ -21,7 +21,7 @@ use webrtc_proto::peer::{
     CloseReason, ReceivedMedia, TransportEngine, TransportEvent, TransportInput,
 };
 use wire_codec::WireEncode;
-use yams_diagnostics::{ResultExt, frame, reason};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{
     dtls::DtlsSession,
@@ -154,6 +154,7 @@ impl WebRtcPeerEngine {
         }
 
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
+        mux_engine.set_rtcp_rsize(negotiated.rtcp_rsize);
 
         let mut events = VecDeque::new();
         tracks::register_local_tracks(
@@ -419,7 +420,18 @@ impl WebRtcPeerEngine {
             }
         };
 
-        let out = self.mux_engine.on_incoming_packet(&plaintext, now)?;
+        let out = match self.mux_engine.on_incoming_packet(&plaintext, now) {
+            Ok(out) => out,
+            Err(err) => {
+                if is_rtcp {
+                    let code = err.diagnostic().map_or("rtcp.parse_error", |r| r.code());
+                    let packet_types = RtcpCompoundPacket::summarize_raw_packet_types(&plaintext);
+                    self.obs
+                        .on_rtcp_parse_err(self.negotiated.rtcp_rsize, code, &packet_types);
+                }
+                return Err(err.into());
+            }
+        };
 
         match out {
             MuxedPacketOutput::Rtp(rtp_pkt) => {
