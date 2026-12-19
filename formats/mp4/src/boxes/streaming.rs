@@ -44,14 +44,15 @@ fn read_nul_utf8<C: ByteCursor>(
             reason: "unterminated NUL string".to_owned(),
         });
     };
-    let raw = c.bytes(field, nul_pos + 1)?;
-    let s = std::str::from_utf8(&raw[..nul_pos])
-        .map_err(|e| Mp4FormatError::InvalidField {
-            box_type,
-            field: field_name,
-            reason: format!("invalid UTF-8 NUL string: {e}"),
-        })?
-        .to_owned();
+    let s = c.try_map_bytes(field, nul_pos + 1, |raw| {
+        std::str::from_utf8(&raw[..nul_pos])
+            .map(str::to_owned)
+            .map_err(|source| Mp4FormatError::InvalidUtf8 {
+                box_type,
+                field: field_name,
+                source,
+            })
+    })?;
     c.annotate_field(field, || (SyntaxValue::Text(Cow::Owned(s.clone())), None));
     Ok(s)
 }

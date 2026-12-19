@@ -13,6 +13,7 @@ use media_core::{
 };
 use mp4_formats::boxes::{HandlerType, MovieBox, MovieFragmentBox, TrackBox, TrackExtendsBox};
 use wire_codec::NaluPackaging;
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use super::{Mp4DemuxConfig, Mp4FileInfo};
 use crate::{
@@ -281,11 +282,12 @@ impl DemuxTracks {
         config: &Mp4DemuxConfig,
         read_sample_tables: bool,
     ) -> Mp4AdapterResult<Self> {
-        let select = |include, handler, id, label| {
+        let mut failures = TrackFailures::default();
+        let mut select = |include, handler, id, label| {
             if !include {
                 return Ok(None);
             }
-            select_track(&moov.tracks, handler, id, label)?
+            select_track(&moov.tracks, handler, id, label, &mut failures)?
                 .map(|(track, desc)| SelectedTrack::new(moov, track, desc, read_sample_tables))
                 .transpose()
         };
@@ -302,7 +304,19 @@ impl DemuxTracks {
             "audio",
         )?;
         if video.is_none() && audio.is_none() {
-            return Err(Mp4AdapterError::NoSupportedTracks);
+            return Err(failures.first.unwrap_or(Mp4AdapterError::NoSupportedTracks));
+        }
+        if let Some(error) = failures.first {
+            log_failure!(
+                WARN,
+                "mp4.select_tracks",
+                &error,
+                error.diagnostic_or("mp4.decode_track"),
+                "skipped undecodable MP4 tracks",
+                skipped = failures.count,
+                has_video = video.is_some(),
+                has_audio = audio.is_some()
+            );
         }
         Ok(Self {
             video,
@@ -678,8 +692,11 @@ fn decode_track_stsd_entries(
         )));
     }
     let mut decoded_entries = Vec::with_capacity(trak.mdia.minf.stbl.stsd.entries.len());
-    for entry in &trak.mdia.minf.stbl.stsd.entries {
-        let decoded = decode_sample_entry(entry)?;
+    for (slot, entry) in trak.mdia.minf.stbl.stsd.entries.iter().enumerate() {
+        let decoded = decode_sample_entry(entry).ctx(Mp4AdapterError::DecodeDescription, |e| {
+            frame!("mp4.decode_description", description_index = slot + 1)
+                .with_reason(e.diagnostic())
+        })?;
         let matches_handler = matches!(
             (&desired_handler, &decoded),
             (HandlerType::Video, DecodedTrackConfig::Video { .. })
@@ -696,56 +713,58 @@ fn decode_track_stsd_entries(
     Ok(decoded_entries)
 }
 
+#[derive(Default)]
+struct TrackFailures {
+    first: Option<Mp4AdapterError>,
+    count: usize,
+}
+
 fn select_track<'a>(
     tracks: &'a [TrackBox],
     desired_handler: HandlerType,
     explicit_id: Option<u32>,
     label: &'static str,
+    failures: &mut TrackFailures,
 ) -> Mp4AdapterResult<Option<(&'a TrackBox, Vec<DecodedTrackConfig>)>> {
+    let decode = |trak: &TrackBox| {
+        decode_track_stsd_entries(trak, desired_handler).ctx(Mp4AdapterError::DecodeTrack, |e| {
+            frame!(
+                "mp4.decode_track",
+                track_id = trak.tkhd.track_id,
+                handler = label,
+                explicit = explicit_id.is_some()
+            )
+            .with_reason(e.diagnostic())
+        })
+    };
     if let Some(id) = explicit_id {
         let trak = tracks
             .iter()
             .find(|t| t.tkhd.track_id == id)
             .ok_or(Mp4AdapterError::TrackNotFound(id))?;
         if trak.mdia.hdlr.handler_type != desired_handler {
-            return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                "requested {label} track {id} has handler {:?}",
-                trak.mdia.hdlr.handler_type
-            )));
+            return Err(Mp4AdapterError::TrackHandlerMismatch {
+                track_id: id,
+                expected: label,
+            });
         }
-        let decoded = decode_track_stsd_entries(trak, desired_handler)?;
-        return Ok(Some((trak, decoded)));
+        return Ok(Some((trak, decode(trak)?)));
     }
 
-    let mut last_err: Option<Mp4AdapterError> = None;
-    // Prefer enabled tracks first, then fall back to disabled tracks of the same handler.
-    for prefer_enabled in [true, false] {
+    // Enabled tracks have priority, but each matching candidate gets one attempt.
+    for enabled in [true, false] {
         for trak in tracks {
-            if trak.mdia.hdlr.handler_type != desired_handler {
+            if trak.mdia.hdlr.handler_type != desired_handler || trak.tkhd.is_enabled() != enabled {
                 continue;
             }
-            if prefer_enabled && !trak.tkhd.is_enabled() {
-                continue;
-            }
-            if trak.mdia.minf.stbl.stsd.entries.is_empty() {
-                continue;
-            }
-            match decode_track_stsd_entries(trak, desired_handler) {
+            match decode(trak) {
                 Ok(decoded) => return Ok(Some((trak, decoded))),
-                Err(err) => {
-                    tracing::debug!(
-                        track_id = trak.tkhd.track_id,
-                        %err,
-                        "skipping unsupported MP4 track"
-                    );
-                    last_err = Some(err);
+                Err(error) => {
+                    failures.first.get_or_insert(error);
+                    failures.count += 1;
                 }
             }
         }
-    }
-
-    if let Some(err) = last_err {
-        tracing::warn!(%err, "no supported {label} track could be decoded");
     }
     Ok(None)
 }

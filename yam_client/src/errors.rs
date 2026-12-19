@@ -201,29 +201,15 @@ impl ClientError {
     }
 
     fn reason(&self) -> Reason {
-        use cmaf_client::errors::CmafClientError;
-        use dash_client::errors::DashClientError;
-        use hls_client::errors::HlsClientError;
-        use httpfmp4_client::errors::HttpFmp4ClientError;
-
         match self {
-            Self::HttpFmp4(HttpFmp4ClientError::UnexpectedHttpStatus { status })
-            | Self::Cmaf(CmafClientError::UnexpectedHttpStatus { status })
-            | Self::Hls(HlsClientError::UnexpectedHttpStatus { status })
-            | Self::Dash(DashClientError::UnexpectedHttpStatus { status }) => {
-                reason!("http.status", status = *status)
-            }
-            Self::HttpFmp4(HttpFmp4ClientError::ReadIdleTimeout(_))
-            | Self::Hls(HlsClientError::ReadIdleTimeout(_))
-            | Self::Dash(DashClientError::ReadIdleTimeout(_))
-            | Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
+            Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }
             Self::HttpFlv(error) => error.diagnostic_or("client.httpflv"),
-            Self::HttpFmp4(_) => reason!("client.httpfmp4"),
-            Self::Cmaf(_) => reason!("client.cmaf"),
-            Self::Hls(_) => reason!("client.hls"),
-            Self::Dash(_) => reason!("client.dash"),
+            Self::HttpFmp4(error) => error.diagnostic_or("client.httpfmp4"),
+            Self::Cmaf(error) => error.diagnostic_or("client.cmaf"),
+            Self::Hls(error) => error.diagnostic_or("client.hls"),
+            Self::Dash(error) => error.diagnostic_or("client.dash"),
             Self::Rtsp(error) => error.diagnostic_or("client.rtsp"),
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
@@ -242,7 +228,7 @@ impl ClientError {
             | Self::VideoEncoder(_)
             | Self::AudioEncoder(_) => reason!("client.codec"),
             Self::FlvAdapter(_) | Self::FlvFormat(_) => reason!("client.flv"),
-            Self::Mp4Adapter(_) => reason!("client.mp4"),
+            Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
             Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
             _ => reason!("client.failure"),
@@ -273,6 +259,103 @@ mod tests {
             moq_client::errors::TimeoutStage::PublishDrain,
         ));
         assert_eq!(err.public_message(), "client.timeout stage=publish_drain");
+    }
+
+    #[test]
+    fn segmented_manifest_failures_reach_the_cli_without_signed_urls_or_xml_tokens() {
+        use dash_client::engine::{DashPullEngine, DashPullMode};
+        use hls_client::engine::{HlsPullEngine, HlsPullMode, HlsTrackRole};
+
+        let url = url::Url::parse("https://user:PRIVATE@example.org/play?sig=PRIVATE").unwrap();
+        let mut hls = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default());
+        let playlist =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=999999999999999999999999\nseg?sig=PRIVATE\n";
+        for (fetch, role) in [(1, HlsTrackRole::Primary), (2, HlsTrackRole::Audio)] {
+            let error =
+                ClientError::from(hls.schedule_playlist_for(role, &url, playlist).unwrap_err());
+            assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+            let text = error.public_message();
+            let role = if fetch == 1 { "primary" } else { "audio" };
+            assert!(
+                text.contains("hls.invalid_number field=BANDWIDTH"),
+                "{text}"
+            );
+            assert!(text.contains(&format!("byte_offset={}", playlist.find("999").unwrap())));
+            assert!(
+                text.contains(&format!("role={role} fetch={fetch}")),
+                "{text}"
+            );
+            assert!(text.contains("clients/hls/src/engine.rs:"));
+            assert!(!text.contains("PRIVATE"));
+        }
+        let mut dash = DashPullEngine::new(DashPullMode::AutoLowLatency, None, Default::default());
+        let mpd = "<MPD profiles='p' minBufferTime='PT1S'><Period></PRIVATE></MPD>";
+        let error = ClientError::from(dash.schedule_manifest_at(&url, mpd, 0).unwrap_err());
+        let text = error.public_message();
+        assert!(text.contains("xml.mismatched_closing_tag"), "{text}");
+        assert!(text.contains("dash.parse_mpd") && text.contains("fetch=1"));
+        assert!(text.contains("xml.read") && text.contains("wire/src/xml.rs:"));
+        assert!(!text.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn template_and_url_failures_keep_their_site_but_never_render_the_target() {
+        use dash_client::engine::{DashPullEngine, DashPullMode};
+        use hls_client::engine::resolve_hls_url;
+
+        let url = url::Url::parse("https://example.org/manifest?sig=PRIVATE").unwrap();
+        let error =
+            ClientError::from(resolve_hls_url(&url, "https://PRIVATE:invalid/foo").unwrap_err());
+        assert!(find_source::<url::ParseError>(&error).is_some());
+        let text = error.public_message();
+        assert!(
+            text.contains("hls.invalid_url") && text.contains("yam_client/src/errors.rs:"),
+            "{text}"
+        );
+        assert!(!text.contains("PRIVATE"));
+
+        let mut engine =
+            DashPullEngine::new(DashPullMode::AutoLowLatency, None, Default::default());
+        let mpd = r#"<MPD profiles="p" minBufferTime="PT1S" mediaPresentationDuration="PT1S">
+          <Period><AdaptationSet contentType="video">
+            <SegmentTemplate initialization="init-$PRIVATE$.mp4?sig=PRIVATE" duration="1" media="$Number$.m4s"/>
+            <Representation id="PRIVATE" bandwidth="2048"/>
+          </AdaptationSet></Period>
+        </MPD>"#;
+        let error = ClientError::from(engine.schedule_manifest_at(&url, mpd, 0).unwrap_err());
+        let text = error.public_message();
+        assert!(text.contains("dash.template_identifier"), "{text}");
+        assert!(text.contains("dash.initialization_url") && text.contains("bandwidth=2048"));
+        assert!(text.contains("dash.expand_template") && text.contains("byte_offset=5"));
+        assert!(!text.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn cmaf_progress_and_mp4_field_classifications_survive_the_protocol_boundary() {
+        use cmaf_client::errors::CmafClientError;
+        use httpfmp4_client::errors::HttpFmp4ClientError;
+        use mp4_formats::{errors::Mp4FormatError, fourcc::FourCC};
+
+        let error = ClientError::Cmaf(CmafClientError::EarlyServerResponse {
+            status: 413,
+            bytes_sent: 289,
+        });
+        assert_eq!(
+            error.public_message(),
+            "cmaf.early_response status=413 bytes_sent=289"
+        );
+        let mp4 = Mp4FormatError::InvalidField {
+            box_type: FourCC::MDHD,
+            field: "timescale",
+            reason: "PRIVATE".into(),
+        };
+        let error = ClientError::HttpFmp4(HttpFmp4ClientError::Mp4Format(mp4));
+        let text = error.public_message();
+        assert!(
+            text.contains("mp4.invalid_field") && text.contains("field=timescale"),
+            "{text}"
+        );
+        assert!(!text.contains("PRIVATE"));
     }
 
     #[test]

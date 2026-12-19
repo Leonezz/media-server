@@ -5,7 +5,7 @@ use std::fmt::Write;
 use wire_codec::xml::{is_valid_xml_char, write_escaped};
 
 use crate::{
-    errors::{DashFormatError, DashFormatResult},
+    errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::Mpd,
     types::{
         AdaptationSet, Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
@@ -15,23 +15,18 @@ use crate::{
 
 fn check_xml_str(context: &'static str, s: &str) -> DashFormatResult<()> {
     if !s.chars().all(is_valid_xml_char) {
-        return Err(DashFormatError::InvalidXml(format!(
-            "illegal XML 1.0 control character in `{context}`"
-        )));
+        return Err(DashFormatError::InvalidXmlValue { context });
     }
     Ok(())
 }
 
-fn check_non_empty_xml_str(
-    element: &'static str,
-    attr: &'static str,
-    s: &str,
-) -> DashFormatResult<()> {
-    check_xml_str(attr, s)?;
-    if s.trim().is_empty() {
+fn check_non_empty_xml_str(name: &'static str, value: &str) -> DashFormatResult<()> {
+    check_xml_str(name, value)?;
+    if value.trim().is_empty() {
         return Err(DashFormatError::InvalidAttribute {
-            name: format!("{element}@{attr}"),
-            detail: "attribute must not be empty".to_owned(),
+            name,
+            detail: "attribute must not be empty",
+            byte_offset: None,
         });
     }
     Ok(())
@@ -39,18 +34,18 @@ fn check_non_empty_xml_str(
 
 fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
     if tpl.timescale == 0 {
-        return Err(DashFormatError::InvalidNumber {
-            context: "SegmentTemplate@timescale",
-            detail: "SegmentTemplate timescale must be > 0".to_owned(),
-        });
+        return Err(DashFormatError::number(
+            "SegmentTemplate@timescale",
+            NumberError::Positive,
+        ));
     }
     if let Some(ato) = tpl.availability_time_offset
         && (!ato.is_finite() || ato < 0.0)
     {
-        return Err(DashFormatError::InvalidNumber {
-            context: "SegmentTemplate@availabilityTimeOffset",
-            detail: format!("expected finite float >= 0.0, got `{ato}`"),
-        });
+        return Err(DashFormatError::number(
+            "SegmentTemplate@availabilityTimeOffset",
+            NumberError::NonNegative,
+        ));
     }
     if let Some(ref init) = tpl.initialization {
         check_xml_str("SegmentTemplate@initialization", init)?;
@@ -63,10 +58,10 @@ fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
 
 fn validate_rates(frame_rate: Option<&str>, sampling_rate: Option<u32>) -> DashFormatResult<()> {
     if sampling_rate == Some(0) {
-        return Err(DashFormatError::InvalidNumber {
-            context: "audioSamplingRate",
-            detail: "audioSamplingRate must be > 0".to_owned(),
-        });
+        return Err(DashFormatError::number(
+            "audioSamplingRate",
+            NumberError::Positive,
+        ));
     }
     if let Some(fps) = frame_rate {
         check_xml_str("frameRate", fps)?;
@@ -75,7 +70,7 @@ fn validate_rates(frame_rate: Option<&str>, sampling_rate: Option<u32>) -> DashF
 }
 
 pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
-    check_non_empty_xml_str("MPD", "profiles", &mpd.profiles)?;
+    check_non_empty_xml_str("MPD@profiles", &mpd.profiles)?;
     if let Some(ref ast) = mpd.availability_start_time {
         check_xml_str("MPD@availabilityStartTime", ast)?;
     }
@@ -91,7 +86,7 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
         }
     }
     for utc in &mpd.utc_timings {
-        check_non_empty_xml_str("UTCTiming", "schemeIdUri", &utc.scheme_id_uri)?;
+        check_non_empty_xml_str("UTCTiming@schemeIdUri", &utc.scheme_id_uri)?;
         if let Some(ref v) = utc.value {
             check_xml_str("UTCTiming@value", v)?;
         }
@@ -127,7 +122,7 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
                 validate_segment_template(tpl)?;
             }
             for rep in &aset.representations {
-                check_non_empty_xml_str("Representation", "id", &rep.id)?;
+                check_non_empty_xml_str("Representation@id", &rep.id)?;
                 validate_rates(rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
                 if let Some(ref codecs) = rep.codecs {
                     check_xml_str("Representation@codecs", codecs)?;

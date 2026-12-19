@@ -12,6 +12,7 @@ use media_core::{
     sample::{SampleClock, SamplePayload, SampleSource, SourceSpan},
 };
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
 use super::{
     IngestDraft, av1::Av1Index, extract_avcc_ps_subunits, split_length_prefixed_sub_units,
@@ -267,9 +268,18 @@ pub(super) fn ingest_observed(
     };
     let mut demux = match file.demux(Default::default()) {
         Ok(demux) => demux,
-        Err(e @ (Mp4AdapterError::NoSupportedTracks | Mp4AdapterError::UnsupportedCodec(_))) => {
-            draft.container_configs.mp4.box_only =
-                Some((init, "MP4_UNSUPPORTED_TRACKS", e.to_string()));
+        Err(
+            e @ (Mp4AdapterError::NoSupportedTracks
+            | Mp4AdapterError::UnsupportedCodec(_)
+            | Mp4AdapterError::DecodeTrack(_)),
+        ) => {
+            let report = DiagnosticReport::capture(&e)
+                .with_fallback(e.diagnostic_or("mp4.no_supported_tracks"));
+            draft.container_configs.mp4.box_only = Some((
+                init,
+                "MP4_UNSUPPORTED_TRACKS",
+                format!("No supported MP4 tracks. {report}"),
+            ));
             return Ok(draft);
         }
         Err(e) => return Err(e.into()),

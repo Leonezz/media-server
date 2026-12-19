@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     engine::selection::Selection,
-    errors::{DashClientError, DashClientResult},
+    errors::{DashClientError, DashClientResult, ManifestError},
 };
 
 #[derive(Clone, Copy)]
@@ -208,7 +208,7 @@ impl TrackExtent {
         self,
         duration_secs: f64,
     ) -> DashClientResult<Option<u64>> {
-        let overflow = || DashClientError::InvalidManifest("Period segment number overflow");
+        let overflow = || DashClientError::InvalidManifest(ManifestError::PeriodNumberOverflow);
         let last = match self.tail {
             Tail::Fixed { duration, .. } => {
                 let ticks = checked_secs_to_ticks_ceil(duration_secs, self.timescale)?;
@@ -229,7 +229,7 @@ impl TrackExtent {
                 let bound = base
                     .checked_add(ticks)
                     .ok_or(DashClientError::InvalidManifest(
-                        "<SegmentTimeline> Period duration ticks overflow",
+                        ManifestError::PeriodDurationOverflow,
                     ))?;
                 let remainder = bound.saturating_sub(end);
                 if remainder == 0 || (repeat.is_none() && remainder < frame_ticks) {

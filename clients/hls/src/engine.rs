@@ -11,11 +11,15 @@ use hls_formats::{
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::ByteRange,
 };
-use httpfmp4_client::{engine::HttpFmp4DemuxEngine, segmented::MediaProgress};
+use httpfmp4_client::{
+    engine::HttpFmp4DemuxEngine,
+    segmented::{LayerFailures, MediaProgress},
+};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::errors::{HlsClientError, HlsClientResult};
+use crate::errors::{HlsClientError, HlsClientResult, PlaylistError};
 
 mod playlist;
 mod response;
@@ -457,6 +461,7 @@ pub struct HlsPullEngine {
     audio: Option<HlsTrackState>,
     last_reloaded_role: Option<HlsTrackRole>,
     pending_variant: Option<PendingVariant>,
+    layer_failures: LayerFailures,
     queue: VecDeque<Step>,
 
     playlists_fetched: u64,
@@ -485,6 +490,7 @@ impl HlsPullEngine {
             audio: None,
             last_reloaded_role: None,
             pending_variant: None,
+            layer_failures: LayerFailures::default(),
             queue: VecDeque::new(),
             playlists_fetched: 0,
             segments_fetched: 0,
@@ -632,12 +638,25 @@ impl HlsPullEngine {
         body: &str,
     ) -> HlsClientResult<()> {
         self.playlists_fetched += 1;
-        match parse_playlist(body)? {
+        let parsed = parse_playlist(body).ctx(HlsClientError::HlsFormat, |e| {
+            let role = match role {
+                HlsTrackRole::Primary => "primary",
+                HlsTrackRole::Audio => "audio",
+            };
+            frame!(
+                "hls.parse_playlist",
+                role,
+                fetch = self.playlists_fetched,
+                bytes = body.len()
+            )
+            .with_reason(e.diagnostic())
+        })?;
+        match parsed {
             HlsPlaylist::Master(_) if self.abandon_variant_probe(role) => Ok(()),
             HlsPlaylist::Master(master) => {
                 if role != HlsTrackRole::Primary {
                     return Err(HlsClientError::InvalidPlaylist(
-                        "unexpected master playlist on audio rendition URI",
+                        PlaylistError::MasterOnAudio,
                     ));
                 }
                 let (primary_url, audio_url) =
@@ -667,7 +686,7 @@ impl HlsPullEngine {
             HlsPlaylist::Media(media) => {
                 if self.static_manifest_required && !media.end_list {
                     return Err(HlsClientError::InvalidPlaylist(
-                        "missing EXT-X-ENDLIST. Open a live URL for a playlist still being updated",
+                        PlaylistError::MissingEndList,
                     ));
                 }
                 if self.is_variant_probe(role) {

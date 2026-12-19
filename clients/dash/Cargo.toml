@@ -14,6 +14,7 @@ default = ["hyper-client"]
 hyper-client = ["client-utils/hyper-client"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
@@ -27,6 +28,9 @@ media-core = { workspace = true }
 mp4-adapter = { workspace = true }
 
 [dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
+tracing-subscriber = { workspace = true }
+tracing = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 client-utils = { workspace = true, features = ["test-support"] }
 codec-common = { workspace = true }

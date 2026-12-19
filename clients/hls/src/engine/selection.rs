@@ -79,6 +79,7 @@ fn select_audio_rendition<'a>(
 
 /// Resolve a relative HLS URI against `base` while preserving non-`_HLS_*` query parameters
 /// (e.g. `?token=...`, `?tracks=...`) on same-origin targets when not already present.
+#[track_caller]
 pub fn resolve_hls_url(base: &Url, uri_ref: &str) -> HlsClientResult<Url> {
     let mut resolved = base.join(uri_ref)?;
     if resolved.origin() == base.origin() && base.query().is_some() {

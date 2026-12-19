@@ -4,7 +4,9 @@ use std::{fmt, str::FromStr};
 
 use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::errors::{DashFormatError, DashFormatResult};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::errors::{DashFormatError, DashFormatResult, DurationError, TemplateError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum MpdType {
@@ -26,9 +28,10 @@ impl MpdType {
         match raw.trim() {
             "static" => Ok(Self::Static),
             "dynamic" => Ok(Self::Dynamic),
-            other => Err(DashFormatError::InvalidAttribute {
-                name: "type".to_owned(),
-                detail: format!("expected `static` or `dynamic`, got `{other}`"),
+            _ => Err(DashFormatError::InvalidAttribute {
+                name: "type",
+                detail: "expected static or dynamic",
+                byte_offset: None,
             }),
         }
     }
@@ -80,7 +83,9 @@ pub struct IsoDuration {
 impl IsoDuration {
     pub fn try_from_secs_f64(seconds: f64) -> DashFormatResult<Self> {
         if !seconds.is_finite() || seconds < 0.0 {
-            return Err(DashFormatError::InvalidDuration(seconds.to_string()));
+            return Err(DurationError::OutOfRange).ctx(DashFormatError::InvalidDuration, |error| {
+                frame!("dash.duration").with_reason(error.diagnostic())
+            });
         }
         Ok(Self {
             seconds: if seconds == 0.0 { 0.0 } else { seconds },
@@ -102,10 +107,17 @@ impl IsoDuration {
         raw: &'a str,
         value: &str,
     ) -> DashFormatResult<Self> {
-        let secs = c.try_map_float_str(Self::F.seconds, raw, |_| {
-            let parsed = Self::try_from_secs_f64(parse_iso8601_duration(value)?)?;
-            Ok::<_, DashFormatError>((parsed.seconds, parsed.seconds))
-        })?;
+        let secs = c
+            .try_map_float_str(Self::F.seconds, raw, |_| {
+                parse_iso8601_duration(value).map(|seconds| (seconds, seconds))
+            })
+            .ctx(DashFormatError::InvalidDuration, |e| {
+                let frame = frame!("dash.duration").with_reason(e.diagnostic());
+                match c.byte_offset_of(raw) {
+                    Some(byte_offset) => frame.field("byte_offset", byte_offset),
+                    None => frame,
+                }
+            })?;
         Ok(Self { seconds: secs })
     }
 
@@ -148,9 +160,9 @@ pub(crate) fn format_decimal(val: f64) -> String {
     }
 }
 
-fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Option<f64> {
+fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Result<f64, DurationError> {
     if num_str.is_empty() {
-        return None;
+        return Err(DurationError::Component);
     }
     if let Some((int_part, frac_part)) = num_str.split_once('.') {
         if !allow_fraction
@@ -159,28 +171,31 @@ fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Option<f64>
             || !int_part.bytes().all(|b| b.is_ascii_digit())
             || !frac_part.bytes().all(|b| b.is_ascii_digit())
         {
-            return None;
+            return Err(DurationError::Component);
         }
     } else if !num_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Err(DurationError::Component);
     }
-    let val = num_str.parse::<f64>().ok()?;
-    (val.is_finite() && val >= 0.0).then_some(val)
+    let val = num_str.parse::<f64>()?;
+    if !val.is_finite() {
+        return Err(DurationError::OutOfRange);
+    }
+    Ok(val)
 }
 
-fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
+fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
     let s = raw.trim();
     let Some(rest) = s.strip_prefix('P') else {
-        return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+        return Err(DurationError::Syntax);
     };
     if rest.is_empty() {
-        return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+        return Err(DurationError::Syntax);
     }
 
     let (date_part, time_part) = match rest.split_once('T') {
         Some((d, t)) => {
             if t.is_empty() {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+                return Err(DurationError::Syntax);
             }
             (d, Some(t))
         }
@@ -201,20 +216,19 @@ fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
                 'Y' => (1u8, 365.0 * 86_400.0),
                 'M' => (2u8, 30.0 * 86_400.0),
                 'D' => (3u8, 86_400.0),
-                _ => return Err(DashFormatError::InvalidDuration(raw.to_owned())),
+                _ => return Err(DurationError::Syntax),
             };
             if rank <= last_rank {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+                return Err(DurationError::Syntax);
             }
-            let val = parse_unsigned_digits_f64(&date_part[num_start..i], false)
-                .ok_or_else(|| DashFormatError::InvalidDuration(raw.to_owned()))?;
+            let val = parse_unsigned_digits_f64(&date_part[num_start..i], false)?;
             last_rank = rank;
             total_secs += val * factor;
             saw_component = true;
             num_start = i + ch.len_utf8();
         }
         if num_start != date_part.len() {
-            return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+            return Err(DurationError::Syntax);
         }
     }
 
@@ -229,25 +243,27 @@ fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
                 'H' => (1u8, 3_600.0, false),
                 'M' => (2u8, 60.0, false),
                 'S' => (3u8, 1.0, true),
-                _ => return Err(DashFormatError::InvalidDuration(raw.to_owned())),
+                _ => return Err(DurationError::Syntax),
             };
             if rank <= last_rank {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+                return Err(DurationError::Syntax);
             }
-            let val = parse_unsigned_digits_f64(&t[num_start..i], allow_frac)
-                .ok_or_else(|| DashFormatError::InvalidDuration(raw.to_owned()))?;
+            let val = parse_unsigned_digits_f64(&t[num_start..i], allow_frac)?;
             last_rank = rank;
             total_secs += val * factor;
             saw_component = true;
             num_start = i + ch.len_utf8();
         }
         if num_start != t.len() {
-            return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+            return Err(DurationError::Syntax);
         }
     }
 
-    if !saw_component || !total_secs.is_finite() {
-        return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+    if !total_secs.is_finite() {
+        return Err(DurationError::OutOfRange);
+    }
+    if !saw_component {
+        return Err(DurationError::Syntax);
     }
     Ok(total_secs)
 }
@@ -447,60 +463,34 @@ pub fn expand_segment_template(
     let mut rest = template;
 
     while let Some(dollar) = rest.find('$') {
+        let byte_offset = template.len() - rest.len() + dollar;
+        let context = |error: &TemplateError| {
+            frame!("dash.expand_template", byte_offset).with_reason(error.diagnostic())
+        };
         out.push_str(&rest[..dollar]);
         let after = &rest[dollar + 1..];
-        let Some(end) = after.find('$') else {
-            return Err(DashFormatError::InvalidTemplate(format!(
-                "unclosed `$` in `{template}`"
-            )));
-        };
+        let end = after
+            .find('$')
+            .ok_or(TemplateError::Unclosed)
+            .ctx(DashFormatError::InvalidTemplate, context)?;
         let token = &after[..end];
         rest = &after[end + 1..];
-
-        if token.is_empty() {
-            out.push('$');
-            continue;
+        match token {
+            "" => out.push('$'),
+            "RepresentationID" => out.push_str(rep_id),
+            _ => {
+                let (name, spec) = token.split_at(token.find('%').unwrap_or(token.len()));
+                let value = match name {
+                    "Bandwidth" => bandwidth.ok_or(TemplateError::MissingValue("Bandwidth")),
+                    "Number" => number.ok_or(TemplateError::MissingValue("Number")),
+                    "Time" => time.ok_or(TemplateError::MissingValue("Time")),
+                    _ => Err(TemplateError::Identifier),
+                };
+                value
+                    .and_then(|v| format_template_u64(&mut out, v, spec))
+                    .ctx(DashFormatError::InvalidTemplate, context)?;
+            }
         }
-        if token == "RepresentationID" {
-            out.push_str(rep_id);
-            continue;
-        }
-        if let Some(fmt_spec) = token.strip_prefix("Bandwidth")
-            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
-        {
-            let bw = bandwidth.ok_or_else(|| {
-                DashFormatError::InvalidTemplate(format!(
-                    "`$Bandwidth$` requested without representation bandwidth in `{template}`"
-                ))
-            })?;
-            format_template_u64(&mut out, bw, fmt_spec, template)?;
-            continue;
-        }
-        if let Some(fmt_spec) = token.strip_prefix("Number")
-            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
-        {
-            let num = number.ok_or_else(|| {
-                DashFormatError::InvalidTemplate(format!(
-                    "`$Number$` requested without segment number in `{template}`"
-                ))
-            })?;
-            format_template_u64(&mut out, num, fmt_spec, template)?;
-            continue;
-        }
-        if let Some(fmt_spec) = token.strip_prefix("Time")
-            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
-        {
-            let t = time.ok_or_else(|| {
-                DashFormatError::InvalidTemplate(format!(
-                    "`$Time$` requested without segment time in `{template}`"
-                ))
-            })?;
-            format_template_u64(&mut out, t, fmt_spec, template)?;
-            continue;
-        }
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "unsupported template identifier `${token}$` in `{template}`"
-        )));
     }
     out.push_str(rest);
     Ok(out)
@@ -508,67 +498,39 @@ pub fn expand_segment_template(
 
 const MAX_TEMPLATE_FORMAT_WIDTH: usize = 64;
 
-fn format_template_u64(
-    out: &mut String,
-    val: u64,
-    fmt_spec: &str,
-    template: &str,
-) -> DashFormatResult<()> {
+fn format_template_u64(out: &mut String, val: u64, spec: &str) -> Result<(), TemplateError> {
     use std::fmt::Write;
-    if fmt_spec.is_empty() {
-        let _ = write!(out, "{val}");
+
+    if spec.is_empty() {
+        write!(out, "{val}")?;
         return Ok(());
     }
-    let Some(after_pct) = fmt_spec.strip_prefix('%') else {
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "unsupported format specifier `{fmt_spec}` in `{template}`"
-        )));
-    };
-    if after_pct.is_empty() {
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "incomplete format specifier `{fmt_spec}` in `{template}`"
-        )));
-    }
-    let conv = after_pct.as_bytes()[after_pct.len() - 1] as char;
+    let format = spec.strip_prefix('%').ok_or(TemplateError::Format)?;
+    let mut chars = format.chars();
+    let conv = chars.next_back().ok_or(TemplateError::Format)?;
     if !matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X' | 'o') {
-        return Err(DashFormatError::InvalidTemplate(format!(
-            "unsupported format specifier `{fmt_spec}` in `{template}`"
-        )));
+        return Err(TemplateError::Format);
     }
-    let width_part = &after_pct[..after_pct.len() - 1];
-    let width = if width_part.is_empty() {
-        0usize
+    let digits = chars.as_str();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TemplateError::Width);
+    }
+    let width = if digits.is_empty() {
+        0
     } else {
-        if !width_part.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DashFormatError::InvalidTemplate(format!(
-                "invalid format width `{fmt_spec}` in `{template}`"
-            )));
-        }
-        let parsed = width_part.parse::<usize>().map_err(|_| {
-            DashFormatError::InvalidTemplate(format!(
-                "format width overflow `{fmt_spec}` in `{template}`"
-            ))
-        })?;
-        if parsed > MAX_TEMPLATE_FORMAT_WIDTH {
-            return Err(DashFormatError::InvalidTemplate(format!(
-                "format width {parsed} exceeds max {MAX_TEMPLATE_FORMAT_WIDTH} in `{template}`"
-            )));
-        }
-        parsed
+        digits.parse::<usize>()?
     };
+    if width > MAX_TEMPLATE_FORMAT_WIDTH {
+        return Err(TemplateError::WidthLimit {
+            width,
+            max: MAX_TEMPLATE_FORMAT_WIDTH,
+        });
+    }
     match conv {
-        'd' | 'i' | 'u' => {
-            let _ = write!(out, "{val:0width$}");
-        }
-        'x' => {
-            let _ = write!(out, "{val:0width$x}");
-        }
-        'X' => {
-            let _ = write!(out, "{val:0width$X}");
-        }
-        'o' => {
-            let _ = write!(out, "{val:0width$o}");
-        }
+        'd' | 'i' | 'u' => write!(out, "{val:0width$}")?,
+        'x' => write!(out, "{val:0width$x}")?,
+        'X' => write!(out, "{val:0width$X}")?,
+        'o' => write!(out, "{val:0width$o}")?,
         _ => unreachable!(),
     }
     Ok(())

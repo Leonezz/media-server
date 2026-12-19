@@ -46,6 +46,64 @@ use wire_codec::{
 };
 
 #[test]
+fn invalid_utf8_is_attached_to_the_consumed_mp4_field_without_copying_it_into_errors() {
+    use wire_codec::{BitHit, BitPos};
+    use yams_diagnostics::{Diagnostic, Value, find_source};
+
+    fn check<T: WireInspect<Error = Mp4FormatError>>(
+        data: &'static [u8],
+        field: &'static str,
+        end: usize,
+    ) {
+        let mut plain = ByteReader::from_slice(data);
+        let Err(error) = T::decode_wire(&mut plain) else {
+            panic!("invalid UTF-8 accepted")
+        };
+        let (report, tail) = T::inspect_prefix(Bytes::from_static(data));
+        let Err(traced) = report.parsed else {
+            panic!("invalid UTF-8 accepted by inspect")
+        };
+        assert_eq!(plain.remaining(), tail.len());
+        assert_eq!(tail.as_ref(), &data[end..]);
+        for error in [error, traced] {
+            assert_eq!(
+                find_source::<std::str::Utf8Error>(&error)
+                    .unwrap()
+                    .valid_up_to(),
+                7
+            );
+            let reason = error.diagnostic().unwrap();
+            assert_eq!(reason.code(), "mp4.invalid_utf8");
+            assert!(
+                reason
+                    .fields()
+                    .iter()
+                    .any(|f| f.key == "field" && f.value == Value::Label(field))
+            );
+            assert!(!format!("{error} {error:?} {reason:?}").contains("PRIVATE"));
+        }
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), 4..end);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::from_byte(11)),
+            BitHit::Node(node.id)
+        );
+        assert!(
+            report
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == node.id && d.span == node.span)
+        );
+        assert!(!format!("{:?}", report.tree.diagnostics).contains("PRIVATE"));
+    }
+
+    check::<EventMessageBox>(b"\0\0\0\0PRIVATE\xff\0tail", "scheme_id_uri", 13);
+    check::<EsDescriptor>(b"\0\x01\x40\x08PRIVATE\xfftail", "url", 12);
+}
+
+#[test]
 fn box_header_compact_largesize_eof_uuid_and_invalid() {
     // 1. Compact box header
     let hdr = BoxHeader {

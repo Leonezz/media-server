@@ -118,3 +118,17 @@ fn eof_captures_its_origin_without_exporting_input() {
     let malformed = WireCodecError::Malformed("AUTH_PRIVATE".into());
     assert!(!format!("{:?}", malformed.diagnostic()).contains("AUTH_PRIVATE"));
 }
+
+#[test]
+fn invalid_utf8_exposes_only_the_offset_and_the_utf8_cause() {
+    let input = b"PRIVATE\xff";
+    let mut reader = ByteReader::new(&input[..]);
+    let error = reader.read_utf8(input.len()).unwrap_err();
+    let utf8 = yams_diagnostics::find_source::<std::str::Utf8Error>(&error).unwrap();
+    assert_eq!(utf8.valid_up_to(), 7);
+    let reason = error.diagnostic().unwrap();
+    assert_eq!(reason.code(), "wire.invalid_utf8");
+    assert_eq!(reason.fields()[0].value, Value::Unsigned(7));
+    let detail = format!("{error} {error:?} {reason:?}");
+    assert!(!detail.contains("PRIVATE") && !detail.contains("80, 82, 73"));
+}

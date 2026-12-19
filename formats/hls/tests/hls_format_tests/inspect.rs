@@ -200,6 +200,81 @@ fn incomplete_uri_records_report_the_original_tag_or_invalid_value() {
 }
 
 #[test]
+fn private_playlist_tokens_stay_in_the_input_and_out_of_errors() {
+    use yams_diagnostics::Diagnostic;
+
+    for record in [
+        "https://user:PRIVATE@example.org/a.ts?sig=PRIVATE",
+        "#EXT-X-MAP:URI=\"https://example.org/?sig=PRIVATE",
+        "#EXT-X-MAP:URI=PRIVATE",
+        "#EXT-X-MAP:PRIVATE",
+        "#EXT-X-MAP:PRIVATE=x,PRIVATE=y",
+        "#EXT-X-MAP:URI=\"PRIVATE\"\"x\"",
+        "#EXT-X-PLAYLIST-TYPE:PRIVATE",
+        "#EXT-X-MEDIA:TYPE=PRIVATE",
+        "#EXT-X-PRELOAD-HINT:TYPE=PRIVATE",
+        "#EXT-X-STREAM-INF:BANDWIDTH=PRIVATE\nv.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=PRIVATE\nv.m3u8",
+        "#EXTINF:PRIVATE,\nv.m4s",
+    ] {
+        let text = format!("#EXTM3U\n{record}\n");
+        let plain = parse_playlist(&text).unwrap_err();
+        let inspected = HlsPlaylist::inspect_text(&text);
+        let error = inspected.parsed.unwrap_err();
+        assert_eq!(plain.diagnostic(), error.diagnostic(), "{record}");
+        assert!(!inspected.tree.diagnostics.is_empty());
+        let rendered = format!(
+            "{plain} {plain:?} {error} {error:?} {:?}",
+            inspected.tree.diagnostics
+        );
+        assert!(!rendered.contains("PRIVATE"), "{rendered}");
+        let reason = plain.diagnostic().unwrap();
+        assert!(!reason.truncated(), "{record} {reason:?}");
+        assert!(
+            reason.fields().iter().any(|f| f.key == "byte_offset"),
+            "{record} {reason:?}"
+        );
+    }
+}
+
+#[test]
+fn numeric_overflow_retains_the_parse_error_and_the_original_byte_offset() {
+    use std::num::{IntErrorKind, ParseIntError};
+    use yams_diagnostics::{Diagnostic, Value, find_source};
+
+    let text =
+        "#EXTM3U\r\n# 中文\r\n#EXT-X-STREAM-INF:BANDWIDTH=99999999999999999999999999\r\nv.m3u8\r\n";
+    let inspected = HlsPlaylist::inspect_text(text);
+    let offset = text.find("999").unwrap();
+    for error in [
+        parse_playlist(text).unwrap_err(),
+        inspected.parsed.unwrap_err(),
+    ] {
+        assert_eq!(
+            find_source::<ParseIntError>(&error).unwrap().kind(),
+            &IntErrorKind::PosOverflow
+        );
+        let reason = error.diagnostic().unwrap();
+        assert_eq!(reason.code(), "hls.invalid_number");
+        assert!(
+            reason
+                .fields()
+                .iter()
+                .any(|f| f.key == "byte_offset" && f.value == Value::from(offset))
+        );
+        assert!(
+            reason
+                .fields()
+                .iter()
+                .any(|f| f.key == "field" && f.value == Value::Label("BANDWIDTH"))
+        );
+    }
+    let field = inspected.tree.find_by_path("variant[0].bandwidth").unwrap();
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(field.span.byte_range().start, offset);
+}
+
+#[test]
 fn text_inspect_diagnostics_pin_exact_invalid_nodes() {
     let missing_header = HlsPlaylist::inspect_text("#EXT-X-VERSION:7\n");
     assert!(matches!(

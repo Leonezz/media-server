@@ -440,6 +440,24 @@ impl ByteCursor for InspectByteReader {
         })
     }
 
+    fn try_map_bytes<T, E, F>(&mut self, field: FieldSpec, len: usize, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(Bytes) -> Result<T, E>,
+    {
+        let start = self.slice_raw(field.descriptor(), None, BitCoding::Blob, len)?;
+        self.logical_bits += (len * 8) as u32;
+        let span = BitSpan::from_byte_range(start, self.pos);
+        let raw = SyntaxValue::BytesRange {
+            start: start as u32,
+            len: len as u32,
+        };
+        let result = map(self.root.slice(start..self.pos));
+        self.builder
+            .push_mapped(field, span, BitCoding::Blob, raw, result)
+    }
+
     fn scope<Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
     where
         Sc: ScopeTarget,

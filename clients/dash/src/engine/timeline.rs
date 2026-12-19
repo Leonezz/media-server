@@ -9,7 +9,7 @@ use super::{
     MAX_DYNAMIC_WINDOW_SEGMENTS, MAX_MANIFEST_EXPANDED_SEGMENTS, TrackSchedule,
     selection::{Selection, select_representations_for},
 };
-use crate::errors::{DashClientError, DashClientResult};
+use crate::errors::{DashClientError, DashClientResult, ManifestError};
 
 mod boundary;
 pub(super) use boundary::TrackExtent;
@@ -342,7 +342,7 @@ fn checked_secs_to_ticks_floor(secs: f64, timescale: u64) -> DashClientResult<u6
     let prod = (secs * (timescale as f64)).floor();
     if !prod.is_finite() || prod >= TWO_POW_64_F64 {
         return Err(DashClientError::InvalidManifest(
-            "DASH segment timeline tick conversion overflow",
+            ManifestError::TickOverflow,
         ));
     }
     Ok(prod as u64)
@@ -355,7 +355,7 @@ fn checked_secs_to_ticks_ceil(secs: f64, timescale: u64) -> DashClientResult<u64
     let prod = (secs * (timescale as f64)).ceil();
     if !prod.is_finite() || prod >= TWO_POW_64_F64 {
         return Err(DashClientError::InvalidManifest(
-            "DASH segment timeline tick conversion overflow",
+            ManifestError::TickOverflow,
         ));
     }
     Ok(prod as u64)
@@ -368,7 +368,7 @@ fn checked_secs_to_ticks_round(secs: f64, timescale: u64) -> DashClientResult<u6
     let prod = (secs * (timescale as f64)).round();
     if !prod.is_finite() || prod >= TWO_POW_64_F64 {
         return Err(DashClientError::InvalidManifest(
-            "DASH segment timeline tick conversion overflow",
+            ManifestError::TickOverflow,
         ));
     }
     Ok(prod as u64)
@@ -404,7 +404,7 @@ fn resolve_timeline_entry_count(
     let entry = &tpl.timeline[idx];
     if entry.d == 0 {
         return Err(DashClientError::InvalidManifest(
-            "<SegmentTimeline> <S> entry has zero duration `d`",
+            ManifestError::ZeroEntryDuration,
         ));
     }
     match entry.r {
@@ -412,7 +412,7 @@ fn resolve_timeline_entry_count(
         Some(r) if r > 0 => (r as u64)
             .checked_add(1)
             .ok_or(DashClientError::InvalidManifest(
-                "<SegmentTimeline> @r repeat count overflow",
+                ManifestError::RepeatOverflow,
             )),
         Some(_) => {
             // ISO/IEC 23009-1 §5.3.9.6.1: negative `@r` (typically `r="-1"`) repeats `d`
@@ -422,7 +422,7 @@ fn resolve_timeline_entry_count(
             let end_ticks = if let Some(nt) = next_t {
                 if nt < t0 {
                     return Err(DashClientError::InvalidManifest(
-                        "<SegmentTimeline> negative @r followed by decreasing @t",
+                        ManifestError::DecreasingStart,
                     ));
                 }
                 Some(nt)
@@ -431,7 +431,7 @@ fn resolve_timeline_entry_count(
                 match ctx.period_end {
                     Some(pe) => Some(pe),
                     None => Some(t0.checked_add(entry.d).ok_or(
-                        DashClientError::InvalidManifest("<SegmentTimeline> @t + @d overflow"),
+                        DashClientError::InvalidManifest(ManifestError::EntryEndOverflow),
                     )?),
                 }
             } else if let Some(le) = ctx.live_end {
@@ -446,7 +446,7 @@ fn resolve_timeline_entry_count(
                 Some(
                     t0.checked_add(entry.d)
                         .ok_or(DashClientError::InvalidManifest(
-                            "<SegmentTimeline> @t + @d overflow",
+                            ManifestError::EntryEndOverflow,
                         ))?,
                 )
             };
@@ -482,7 +482,7 @@ pub(super) fn expand_available_segments(
     let tpl = &source.template;
     if tpl.timescale == 0 {
         return Err(DashClientError::InvalidManifest(
-            "<SegmentTemplate> timescale must be non-zero",
+            ManifestError::ZeroTimescale,
         ));
     }
     let prior = previous.and_then(|track| track.extent);
@@ -520,7 +520,7 @@ pub(super) fn expand_available_segments(
                 base_t
                     .checked_add(ticks)
                     .ok_or(DashClientError::InvalidManifest(
-                        "<SegmentTimeline> Period duration ticks overflow",
+                        ManifestError::PeriodDurationOverflow,
                     ))
             })
             .transpose()?;
@@ -529,7 +529,7 @@ pub(super) fn expand_available_segments(
                 base_t
                     .checked_add(ticks)
                     .ok_or(DashClientError::InvalidManifest(
-                        "<SegmentTimeline> live elapsed ticks overflow",
+                        ManifestError::ElapsedOverflow,
                     ))
             })
             .transpose()?;
@@ -556,17 +556,17 @@ pub(super) fn expand_available_segments(
             let span = count
                 .checked_mul(entry.d)
                 .ok_or(DashClientError::InvalidManifest(
-                    "<SegmentTimeline> segment duration multiplication overflow",
+                    ManifestError::TimelineDurationOverflow,
                 ))?;
             let next_cur_t = t0
                 .checked_add(span)
                 .ok_or(DashClientError::InvalidManifest(
-                    "<SegmentTimeline> segment timestamp overflow",
+                    ManifestError::TimelineTimestampOverflow,
                 ))?;
             scan_num = scan_num
                 .checked_add(count)
                 .ok_or(DashClientError::InvalidManifest(
-                    "<SegmentTimeline> segment number overflow",
+                    ManifestError::TimelineNumberOverflow,
                 ))?;
             scan_cur_t = Some(next_cur_t);
             timeline_end_ticks = timeline_end_ticks.max(next_cur_t);
@@ -702,7 +702,7 @@ pub(super) fn expand_available_segments(
 
     if tpl.duration == Some(0) {
         return Err(DashClientError::InvalidManifest(
-            "<SegmentTemplate> duration must be non-zero",
+            ManifestError::ZeroDuration,
         ));
     }
     let Some(dur) = tpl.duration else {
@@ -776,17 +776,17 @@ pub(super) fn expand_available_segments(
                 tpl.start_number
                     .checked_add(latest_k)
                     .ok_or(DashClientError::InvalidManifest(
-                        "<SegmentTemplate> segment number overflow",
+                        ManifestError::TemplateNumberOverflow,
                     ))?;
             let last_span = latest_k
                 .checked_mul(dur)
                 .ok_or(DashClientError::InvalidManifest(
-                    "<SegmentTemplate> segment timestamp overflow",
+                    ManifestError::TemplateTimestampOverflow,
                 ))?;
             let _ = pto
                 .checked_add(last_span)
                 .ok_or(DashClientError::InvalidManifest(
-                    "<SegmentTemplate> segment timestamp overflow",
+                    ManifestError::TemplateTimestampOverflow,
                 ))?;
 
             let emit_count = latest_k - first_k + 1;
@@ -849,17 +849,17 @@ pub(super) fn expand_available_segments(
         .start_number
         .checked_add(count)
         .ok_or(DashClientError::InvalidManifest(
-            "<SegmentTemplate> segment number overflow",
+            ManifestError::TemplateNumberOverflow,
         ))?;
     let total_span = count
         .checked_mul(dur)
         .ok_or(DashClientError::InvalidManifest(
-            "<SegmentTemplate> segment duration overflow",
+            ManifestError::TemplateDurationOverflow,
         ))?;
     let _ = pto
         .checked_add(total_span)
         .ok_or(DashClientError::InvalidManifest(
-            "<SegmentTemplate> segment timestamp overflow",
+            ManifestError::TemplateTimestampOverflow,
         ))?;
 
     let cap = consume_expansion_budget(remaining_budget, count)?;

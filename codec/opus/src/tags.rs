@@ -208,8 +208,9 @@ impl WireInspect for OpusTags {
             })?;
         let vendor_len = c.u32_le(f.vendor_length)? as usize;
         let vendor_bytes = c.bytes(f.vendor, vendor_len)?;
-        let vendor = String::from_utf8(vendor_bytes.to_vec())
-            .map_err(|e| OpusCodecError::Wire(WireCodecError::InvalidUtf8(e)))?;
+        let vendor = std::str::from_utf8(&vendor_bytes)
+            .map_err(WireCodecError::InvalidUtf8)?
+            .to_owned();
 
         let count = c.try_map_u32_le(f.user_comment_list_length, |cnt| {
             let count = cnt as usize;
@@ -226,8 +227,7 @@ impl WireInspect for OpusTags {
             let comment = c.scope_indexed(f.comments, idx as u32, |cc| {
                 let len = cc.u32_le(f.comment_length)? as usize;
                 let raw_bytes = cc.bytes(f.comment_data, len)?;
-                let raw = String::from_utf8(raw_bytes.to_vec())
-                    .map_err(|e| OpusCodecError::Wire(WireCodecError::InvalidUtf8(e)))?;
+                let raw = std::str::from_utf8(&raw_bytes).map_err(WireCodecError::InvalidUtf8)?;
                 raw.parse::<OpusCommentTag>()
             })?;
             comments.push(comment);

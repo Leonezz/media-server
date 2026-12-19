@@ -8,6 +8,7 @@ use std::{
 
 use tokio::sync::mpsc;
 use url::Url;
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use client_utils::{
     http::{
@@ -193,9 +194,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         let result: DashClientResult<()> = async {
             while driver.running()? {
                 if let Some(layer) = driver.take_pending_layer() {
-                    // SelectLayer is a best-effort control with no reply channel.
-                    // Its candidate is isolated; rejection leaves this session playable.
-                    let _ = engine.set_preferred_layer(layer);
+                    engine.apply_layer_control(layer)?;
                 }
                 let (role, url, number, chunked) = match engine.next_action()? {
                     DashAction::Finished => {
@@ -252,8 +251,8 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                     .await?;
                 match (number, response) {
                     (_, SegmentStreamOutcome::Stopped) => break,
-                    (_, SegmentStreamOutcome::ProbeRejected) => {
-                        engine.reject_uncommitted_probe()?;
+                    (_, SegmentStreamOutcome::ProbeRejected(error)) => {
+                        engine.reject_probe_response(kind, error)?;
                     }
                     (Some(n), SegmentStreamOutcome::Completed) => {
                         engine.note_segment_fetched(role, n)?
@@ -296,13 +295,27 @@ fn now_unix_ms() -> i64 {
 }
 
 fn manifest_text(body: &[u8]) -> DashClientResult<&str> {
-    std::str::from_utf8(body)
-        .map_err(|_| DashClientError::InvalidManifest("MPD response is not valid UTF-8"))
+    std::str::from_utf8(body).ctx(DashClientError::InvalidUtf8, |e| {
+        frame!("dash.decode_manifest", bytes = body.len())
+            .with_reason(reason!("dash.invalid_utf8", byte_offset = e.valid_up_to()))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_manifest_encoding_keeps_utf8_offset_without_the_response() {
+        let error = manifest_text(b"PRIVATE\xff").unwrap_err();
+        assert!(matches!(error, DashClientError::InvalidUtf8(_)));
+        let cause = yams_diagnostics::find_source::<std::str::Utf8Error>(&error).unwrap();
+        assert_eq!(cause.valid_up_to(), 7);
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "dash.invalid_utf8");
+        assert!(report.to_string().contains("byte_offset=7"));
+        assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+    }
 
     #[test]
     fn dash_pull_report_debug_redacts_signed_and_credentialed_url() {

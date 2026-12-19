@@ -17,8 +17,32 @@ fn a_live_candidate_is_rechecked_against_the_reloaded_manifest() {
         </Representation>
       </AdaptationSet></Period>
     </MPD>"#;
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let invalid = mpd.replace("high-$Number$", "http://[/PRIVATE/$Number$");
+    // There is no fallback to report if the retained queue cannot be rebuilt.
+    let mut broken = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    broken.schedule_manifest_at(&url, mpd, 2500).unwrap();
+    assert!(broken.set_preferred_layer(Some("high".into())).unwrap());
+    let both_invalid = invalid.replace("low-", "http://[/");
+    assert!(matches!(
+        broken.schedule_manifest_at(&url, &both_invalid, 2600),
+        Err(DashClientError::Url(_))
+    ));
+    assert!(!logs.contents().contains("segmented.layer_fallback"));
+
     for stale in [
-        mpd.replace("high-$Number$", "http://[/$Number$"),
+        invalid,
         mpd.replace(
             r#"startNumber="1">
             <SegmentTimeline><S t="0" d="1" r="1"/>"#,
@@ -52,6 +76,15 @@ fn a_live_candidate_is_rechecked_against_the_reloaded_manifest() {
         take_segment(&mut e, "/low-2.m4s");
         assert_eq!(e.segments_skipped(), 0);
     }
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("segmented.layer_fallback").count(),
+        3,
+        "{output}"
+    );
+    assert_eq!(output.matches("code=\"dash.missing_segment\"").count(), 2);
+    assert!(output.contains("dash.refresh") && output.contains("dash.invalid_url"));
+    assert!(!output.contains("PRIVATE"));
 }
 
 #[test]

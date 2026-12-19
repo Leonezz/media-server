@@ -17,14 +17,14 @@ impl ByteRange {
         raw: &'a str,
     ) -> HlsFormatResult<Self> {
         if let Some((len_str, off_str)) = raw.split_once('@') {
-            let length = crate::parser::uint(c, Self::F.length, len_str, "BYTERANGE length")?;
-            let offset = crate::parser::uint(c, Self::F.offset, off_str, "BYTERANGE offset")?;
+            let length = crate::parser::uint(c, Self::F.length, len_str, "BYTERANGE.length")?;
+            let offset = crate::parser::uint(c, Self::F.offset, off_str, "BYTERANGE.offset")?;
             Ok(Self {
                 length,
                 offset: Some(offset),
             })
         } else {
-            let length = crate::parser::uint(c, Self::F.length, raw, "BYTERANGE length")?;
+            let length = crate::parser::uint(c, Self::F.length, raw, "BYTERANGE.length")?;
             Ok(Self {
                 length,
                 offset: None,
@@ -69,16 +69,18 @@ impl Resolution {
         raw: &'a str,
     ) -> HlsFormatResult<Self> {
         let Some((w, h)) = raw.split_once('x').or_else(|| raw.split_once('X')) else {
-            c.try_map_str::<(), _, _>(Self::F.width, raw, |s| {
+            c.try_map_str::<(), _, _>(Self::F.width, raw, |_| {
                 Err(HlsFormatError::InvalidAttribute {
-                    name: "RESOLUTION".to_owned(),
-                    detail: format!("expected WIDTHxHEIGHT, got `{s}`"),
+                    name: "RESOLUTION",
+                    byte_offset: None,
+                    detail: "expected WIDTHxHEIGHT",
                 })
-            })?;
+            })
+            .map_err(|e| e.at_byte(c.byte_offset_of(raw)))?;
             unreachable!()
         };
-        let width = crate::parser::uint(c, Self::F.width, w, "RESOLUTION width")?;
-        let height = crate::parser::uint(c, Self::F.height, h, "RESOLUTION height")?;
+        let width = crate::parser::uint(c, Self::F.width, w, "RESOLUTION.width")?;
+        let height = crate::parser::uint(c, Self::F.height, h, "RESOLUTION.height")?;
         Ok(Self { width, height })
     }
 
@@ -123,9 +125,10 @@ impl PlaylistType {
         match raw.trim() {
             "EVENT" => Ok(Self::Event),
             "VOD" => Ok(Self::Vod),
-            other => Err(HlsFormatError::InvalidTag {
+            _ => Err(HlsFormatError::InvalidTag {
                 tag: "#EXT-X-PLAYLIST-TYPE",
-                detail: format!("expected EVENT or VOD, got `{other}`"),
+                detail: "expected EVENT or VOD",
+                byte_offset: None,
             }),
         }
     }
@@ -159,9 +162,10 @@ impl MediaType {
             "VIDEO" => Ok(Self::Video),
             "SUBTITLES" => Ok(Self::Subtitles),
             "CLOSED-CAPTIONS" => Ok(Self::ClosedCaptions),
-            other => Err(HlsFormatError::InvalidAttribute {
-                name: "TYPE".to_owned(),
-                detail: format!("unknown EXT-X-MEDIA TYPE `{other}`"),
+            _ => Err(HlsFormatError::InvalidAttribute {
+                name: "TYPE",
+                byte_offset: None,
+                detail: "unknown EXT-X-MEDIA TYPE",
             }),
         }
     }
@@ -257,9 +261,10 @@ impl PreloadHintType {
         match raw {
             "PART" => Ok(Self::Part),
             "MAP" => Ok(Self::Map),
-            other => Err(HlsFormatError::InvalidAttribute {
-                name: "TYPE".to_owned(),
-                detail: format!("unknown PRELOAD-HINT TYPE `{other}`"),
+            _ => Err(HlsFormatError::InvalidAttribute {
+                name: "TYPE",
+                byte_offset: None,
+                detail: "unknown PRELOAD-HINT TYPE",
             }),
         }
     }

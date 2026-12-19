@@ -62,9 +62,12 @@ impl HlsPullEngine {
             self.preferred_layer = layer;
             return false;
         };
-        let Ok((primary, audio)) = resolve_master_targets(layer.as_deref(), master_url, master)
-        else {
-            return false;
+        let (primary, audio) = match resolve_master_targets(layer.as_deref(), master_url, master) {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.layer_failures.record("hls.resolve", &error);
+                return false;
+            }
         };
         if self.primary.media_url.as_ref() == Some(&primary) && !self.changes_audio(audio.as_ref())
         {

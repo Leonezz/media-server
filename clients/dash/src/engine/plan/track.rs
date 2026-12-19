@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     engine::timeline::{ExpandedSegment, MediaTime},
-    errors::{DashClientError, DashClientResult},
+    errors::{DashClientError, DashClientResult, ManifestError},
 };
 
 impl PeriodPlan<'_> {
@@ -59,17 +59,16 @@ impl PeriodPlan<'_> {
             track.declared_through = None;
             switch_state = Some((cursor, old_next_expected));
         }
-        let init_url =
-            if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
-                let resolved = join_preserving_query(&base, &init_rel)?;
-                if !pre_period_start && track.committed_init_url.as_ref() != Some(&resolved) {
-                    Some(resolved)
-                } else {
-                    None
-                }
+        let init_url = if let Some(init_rel) = selected.initialization()? {
+            let resolved = join_preserving_query(&base, &init_rel)?;
+            if !pre_period_start && track.committed_init_url.as_ref() != Some(&resolved) {
+                Some(resolved)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         let ll_cte = selected.chunked(mode, is_live);
 
@@ -185,7 +184,7 @@ impl TrackSchedule {
         if let (Some(anchor), Some(local)) = (reference.extent, self.extent) {
             let delta = anchor.self_origin().as_ns() - local.self_origin().as_ns();
             self.timestamp_shift_ns = reference.timestamp_shift_ns.checked_add(delta).ok_or(
-                DashClientError::InvalidManifest("Representation time shift overflow"),
+                DashClientError::InvalidManifest(ManifestError::TimeShiftOverflow),
             )?;
         }
         Ok(())

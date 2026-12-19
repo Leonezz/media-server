@@ -3,7 +3,8 @@ use client_utils::tap::TapSequencer;
 use dash_formats::{mpd::Mpd, types::MpdType};
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
-    segmented::{AccessPointProbe, SegmentContinuation, TrackInput},
+    errors::HttpFmp4ClientError,
+    segmented::{AccessPointProbe, SegmentContinuation, SegmentKind, TrackInput},
 };
 use url::Url;
 
@@ -13,10 +14,20 @@ use super::{
 };
 use crate::errors::{DashClientError, DashClientResult};
 
+enum LayerRequest {
+    Direct,
+    Control,
+}
+
 enum SwitchCandidate {
     SameRepresentation,
     Ready(Box<PreparedPeriod>),
     NoContinuation,
+}
+
+pub(super) enum LayerUpdate {
+    Applied,
+    Retain(Option<DashClientError>),
 }
 
 pub(super) enum PendingLayer {
@@ -103,6 +114,21 @@ impl DashPullEngine {
     /// Request a Representation. A rejected request leaves playback unchanged.
     /// Returns whether the current Period needs new requests.
     pub fn set_preferred_layer(&mut self, layer: Option<String>) -> DashClientResult<bool> {
+        self.select_layer(layer, LayerRequest::Direct)
+    }
+
+    /// SelectLayer and implicit retries have no reply channel. Only rejecting
+    /// the candidate is recoverable. Failure to restore the active queue
+    /// while superseding a probe still terminates the session.
+    pub(crate) fn apply_layer_control(&mut self, layer: Option<String>) -> DashClientResult<()> {
+        self.select_layer(layer, LayerRequest::Control).map(drop)
+    }
+
+    fn select_layer(
+        &mut self,
+        layer: Option<String>,
+        request: LayerRequest,
+    ) -> DashClientResult<bool> {
         let layer = layer.filter(|s| !s.is_empty());
         if self
             .pending_layer
@@ -122,7 +148,13 @@ impl DashPullEngine {
             return Ok(false);
         };
         let url = url.clone();
-        let (_, candidate) = self.prepare_switch(&url, mpd, *now_ms, layer.as_deref())?;
+        let (_, candidate) = match self.prepare_switch(&url, mpd, *now_ms, layer.as_deref()) {
+            Err(error) if matches!(request, LayerRequest::Control) => {
+                self.layer_failures.record("dash.select", &error);
+                return Ok(false);
+            }
+            result => result?,
+        };
         match candidate {
             SwitchCandidate::SameRepresentation => {
                 // A different preference can still select the same current layer.
@@ -180,7 +212,7 @@ impl DashPullEngine {
 
     /// A missing or dependent probe is not a gap in the active track. Retry
     /// only after playing through this boundary on the retained decoder.
-    pub(crate) fn reject_uncommitted_probe(&mut self) -> DashClientResult<bool> {
+    pub(super) fn reject_uncommitted_probe(&mut self) -> DashClientResult<bool> {
         let Some(PendingLayer::Probing(probe)) = self.pending_layer.as_ref() else {
             return Ok(false);
         };
@@ -199,6 +231,22 @@ impl DashPullEngine {
         Ok(true)
     }
 
+    pub(crate) fn reject_probe_response(
+        &mut self,
+        kind: SegmentKind,
+        failure: Option<HttpFmp4ClientError>,
+    ) -> DashClientResult<()> {
+        self.reject_uncommitted_probe()?;
+        if let Some(error) = failure {
+            let stage = match kind {
+                SegmentKind::Initialization => "probe.init",
+                SegmentKind::Media => "probe.media",
+            };
+            self.layer_failures.record(stage, &error);
+        }
+        Ok(())
+    }
+
     pub(super) fn commit_accepted_probe(&mut self, number: u64) {
         if let Some(PendingLayer::Probing(probe)) = self.pending_layer.take_if(
             |pending| matches!(pending, PendingLayer::Probing(probe) if probe.access.is_accepted()),
@@ -214,13 +262,14 @@ impl DashPullEngine {
         }
     }
 
-    pub(super) fn retry_layer_after_progress(&mut self) {
+    pub(super) fn retry_layer_after_progress(&mut self) -> DashClientResult<()> {
         if let Some(PendingLayer::AfterPrimary(layer)) = &self.pending_layer {
             let layer = layer.clone();
             self.pending_layer = None;
             // Recheck the best-effort request against the new media cursor.
-            let _ = self.set_preferred_layer(layer);
+            self.apply_layer_control(layer)?;
         }
+        Ok(())
     }
 
     fn next_queued_primary_number(&self) -> Option<u64> {
@@ -292,22 +341,22 @@ impl DashPullEngine {
         url: &Url,
         mpd: &Mpd,
         now_ms: i64,
-    ) -> DashClientResult<bool> {
+    ) -> DashClientResult<LayerUpdate> {
         let Some(PendingLayer::AwaitManifest(layer)) = &self.pending_layer else {
-            return Ok(false);
+            return Ok(LayerUpdate::Retain(None));
         };
         let layer = layer.clone();
         self.pending_layer = None;
-        let Ok((refresh, candidate)) = self.prepare_switch(url, mpd, now_ms, layer.as_deref())
-        else {
-            return Ok(false);
+        let (refresh, candidate) = match self.prepare_switch(url, mpd, now_ms, layer.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(LayerUpdate::Retain(Some(error))),
         };
         match candidate {
             SwitchCandidate::NoContinuation => {
                 if mpd.mpd_type == MpdType::Dynamic {
                     self.pending_layer = Some(PendingLayer::AwaitManifest(layer));
                 }
-                Ok(false)
+                Ok(LayerUpdate::Retain(None))
             }
             SwitchCandidate::Ready(candidate) => {
                 self.apply_period_refresh(mpd, refresh)?;
@@ -316,7 +365,7 @@ impl DashPullEngine {
                 }
                 self.static_seen = mpd.mpd_type != MpdType::Dynamic;
                 self.commit_or_probe(layer, *candidate, ProbeFallback::ReplanFromReload);
-                Ok(true)
+                Ok(LayerUpdate::Applied)
             }
             SwitchCandidate::SameRepresentation => {
                 self.apply_period_refresh(mpd, refresh)?;
@@ -325,7 +374,7 @@ impl DashPullEngine {
                 }
                 self.preferred_layer = layer;
                 self.schedule_mpd(url, mpd, now_ms)?;
-                Ok(true)
+                Ok(LayerUpdate::Applied)
             }
         }
     }

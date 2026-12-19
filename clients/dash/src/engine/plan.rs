@@ -17,7 +17,7 @@ use super::{
         resolve_period_origin,
     },
 };
-use crate::errors::{DashClientError, DashClientResult};
+use crate::errors::{DashClientError, DashClientResult, ManifestError};
 
 mod track;
 
@@ -105,12 +105,8 @@ impl DashPullEngine {
                 } else {
                     self.audio.as_ref().map(|track| &track.schedule)
                 };
-                let Selection {
-                    rep,
-                    template: ref tpl,
-                    ..
-                } = *selected;
-                tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))?;
+                let tpl = &selected.template;
+                selected.initialization()?;
                 let ll = selected.chunked(self.mode, is_live);
                 let window = expand_available_segments(
                     clock,
@@ -168,7 +164,7 @@ impl DashPullEngine {
                     template: ref tpl,
                 } = *selected;
                 let base = resolve_representation_base_url(fetched_url, mpd, period, aset, rep)?;
-                if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
+                if let Some(init_rel) = selected.initialization()? {
                     check_target(&base, &init_rel)?;
                 }
                 if tpl.duration.is_some() || !tpl.timeline.is_empty() {
@@ -397,7 +393,7 @@ impl DashPullEngine {
 
 fn reload_delay(seconds: f64) -> DashClientResult<Duration> {
     httpfmp4_client::segmented::reload_duration(seconds).ok_or(DashClientError::InvalidManifest(
-        "reload delay exceeds the timer range",
+        ManifestError::ReloadOverflow,
     ))
 }
 
@@ -450,6 +446,7 @@ fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+#[track_caller]
 fn join_preserving_query(base: &Url, rel: &str) -> DashClientResult<Url> {
     let mut joined = base.join(rel)?;
     if base.query().is_none() || !same_origin(base, &joined) {

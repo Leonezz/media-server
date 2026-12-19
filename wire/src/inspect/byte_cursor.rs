@@ -119,6 +119,18 @@ pub trait ByteCursor {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce([u8; N]) -> Result<T, E>;
 
+    /// Decode a variable-length field, keeping its raw byte range on validation
+    /// failure. A short read consumes nothing and never calls the mapper.
+    #[inline]
+    fn try_map_bytes<T, E, F>(&mut self, field: FieldSpec, len: usize, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(Bytes) -> Result<T, E>,
+    {
+        map(self.bytes(field, len)?)
+    }
+
     fn scope<Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
     where
         Sc: ScopeTarget,
@@ -212,6 +224,75 @@ mod tests {
     #[wire_transient(other)]
     #[wire_scope(group)]
     struct Packet;
+
+    #[test]
+    fn mapped_bytes_preserve_the_attempted_span_and_commit_only_complete_input() {
+        use crate::{BitHit, BitPos, NodeStatus};
+
+        fn parse(c: &mut impl ByteCursor) -> Result<String, WireCodecError> {
+            c.u8(Packet::F.byte)?;
+            c.try_map_bytes(Packet::F.other, 2, |raw| {
+                assert_eq!(raw.len(), 2);
+                Ok(std::str::from_utf8(&raw)?.to_owned())
+            })
+        }
+
+        for (data, status, consumed) in [
+            (&[1, b'a', b'b', 2][..], NodeStatus::Ok, 3),
+            (&[1, b'a', 0xff, 2][..], NodeStatus::Invalid, 3),
+            (&[1, b'a'][..], NodeStatus::Truncated, 1),
+        ] {
+            let mut plain = ByteReader::new(crate::tests::split_buffer(data, 2));
+            let result = parse(&mut plain);
+            let mut traced =
+                InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::copy_from_slice(data));
+            let parsed = parse(&mut traced);
+            let (report, tail) = traced.finish_prefix(parsed);
+            assert_eq!(tail.as_ref(), &data[consumed..]);
+            assert_eq!(plain.remaining(), tail.len());
+            match status {
+                NodeStatus::Ok => {
+                    assert_eq!(result.unwrap(), "ab");
+                    assert_eq!(report.parsed.unwrap(), "ab");
+                }
+                NodeStatus::Invalid => {
+                    for error in [result.unwrap_err(), report.parsed.unwrap_err()] {
+                        assert!(
+                            matches!(error, WireCodecError::InvalidUtf8(e) if e.valid_up_to() == 1)
+                        );
+                    }
+                }
+                NodeStatus::Truncated => {
+                    for error in [result.unwrap_err(), report.parsed.unwrap_err()] {
+                        assert!(matches!(
+                            error,
+                            WireCodecError::UnexpectedEof {
+                                needed: 2,
+                                remaining: 1,
+                                ..
+                            }
+                        ));
+                    }
+                }
+            }
+            let node = report.tree.find_by_path("other").unwrap();
+            assert_eq!(node.status, status);
+            assert_eq!(node.span.byte_range(), 1..data.len().min(3));
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(1)),
+                BitHit::Node(node.id)
+            );
+            if status != NodeStatus::Ok {
+                assert!(
+                    report
+                        .tree
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.node_id == node.id && d.span == node.span)
+                );
+            }
+        }
+    }
 
     #[test]
     fn annotations_are_lazy_and_scoped_to_a_successful_read() {

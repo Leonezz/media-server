@@ -8,7 +8,7 @@ use super::{
     next_line, record_span, reject, singleton, unexpected_uri,
 };
 use crate::{
-    errors::{HlsFormatError, HlsFormatResult},
+    errors::{HlsFormatError, HlsFormatResult, NumberError},
     playlist::{HlsPlaylist, MediaPlaylist},
     types::{
         ByteRange, InitMap, MediaSegment, PartInf, PartialSegment, PlaylistType, PreloadHint,
@@ -225,7 +225,8 @@ impl MediaBuilder {
                         raw,
                         HlsFormatError::InvalidTag {
                             tag: "#EXT-X-MEDIA-SEQUENCE",
-                            detail: "#EXT-X-MEDIA-SEQUENCE must appear at most once and before any media segments, #EXT-X-PART, #EXT-X-DISCONTINUITY, or #EXT-X-SKIP".to_owned(),
+                            detail: "#EXT-X-MEDIA-SEQUENCE must appear at most once and before any media segments, #EXT-X-PART, #EXT-X-DISCONTINUITY, or #EXT-X-SKIP",
+                            byte_offset: None,
                         },
                     );
                 }
@@ -240,7 +241,8 @@ impl MediaBuilder {
                         raw,
                         HlsFormatError::InvalidTag {
                             tag: "#EXT-X-DISCONTINUITY-SEQUENCE",
-                            detail: "#EXT-X-DISCONTINUITY-SEQUENCE must appear at most once and before any media segments, #EXT-X-PART, #EXT-X-DISCONTINUITY, or #EXT-X-SKIP".to_owned(),
+                            detail: "#EXT-X-DISCONTINUITY-SEQUENCE must appear at most once and before any media segments, #EXT-X-PART, #EXT-X-DISCONTINUITY, or #EXT-X-SKIP",
+                            byte_offset: None,
                         },
                     );
                 }
@@ -253,8 +255,10 @@ impl MediaBuilder {
             }
             Tag::PlaylistType(value) => {
                 singleton(c, raw, "#EXT-X-PLAYLIST-TYPE", self.playlist_type.is_some())?;
-                self.playlist_type =
-                    Some(c.try_map_str(f.playlist_type, value, PlaylistType::parse)?)
+                self.playlist_type = Some(
+                    c.try_map_str(f.playlist_type, value, PlaylistType::parse)
+                        .map_err(|e| e.at_byte(c.byte_offset_of(value)))?,
+                )
             }
             Tag::ServerControl => {
                 singleton(
@@ -287,9 +291,8 @@ impl MediaBuilder {
                         raw,
                         HlsFormatError::InvalidTag {
                             tag: "#EXT-X-SKIP",
-                            detail:
-                                "#EXT-X-SKIP must appear before media segments and segment tags"
-                                    .to_owned(),
+                            detail: "#EXT-X-SKIP must appear before media segments and segment tags",
+                            byte_offset: None,
                         },
                     );
                 }
@@ -300,9 +303,9 @@ impl MediaBuilder {
                 self.next_sequence = self
                     .next_sequence
                     .checked_add(skip.skipped_segments)
-                    .ok_or_else(|| HlsFormatError::InvalidNumber {
-                        context: "SKIPPED-SEGMENTS",
-                        detail: "media sequence number overflow in #EXT-X-SKIP".to_owned(),
+                    .ok_or_else(|| {
+                        HlsFormatError::number("SKIPPED-SEGMENTS", NumberError::SequenceOverflow)
+                            .at_byte(c.byte_offset_of(raw))
                     })?;
                 self.skip = Some(skip);
             }
@@ -343,7 +346,8 @@ impl MediaBuilder {
                     raw,
                     HlsFormatError::InvalidTag {
                         tag: "#EXT-X-GAP",
-                        detail: "#EXT-X-GAP must not have attributes or arguments".to_owned(),
+                        detail: "#EXT-X-GAP must not have attributes or arguments",
+                        byte_offset: None,
                     },
                 );
             }
@@ -355,7 +359,8 @@ impl MediaBuilder {
                         raw,
                         HlsFormatError::InvalidTag {
                             tag: "#EXT-X-GAP",
-                            detail: "duplicate #EXT-X-GAP tag on media segment".to_owned(),
+                            detail: "duplicate #EXT-X-GAP tag on media segment",
+                            byte_offset: None,
                         },
                     );
                 }
@@ -471,13 +476,10 @@ impl MediaBuilder {
             }
             let uri = uri.ok_or(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })?;
             let uri = sc.record_str(fields.uri, uri).to_owned();
-            self.next_sequence =
-                sequence
-                    .checked_add(1)
-                    .ok_or_else(|| HlsFormatError::InvalidNumber {
-                        context: "#EXT-X-MEDIA-SEQUENCE",
-                        detail: "media sequence number overflow".to_owned(),
-                    })?;
+            self.next_sequence = sequence.checked_add(1).ok_or_else(|| {
+                HlsFormatError::number("#EXT-X-MEDIA-SEQUENCE", NumberError::SequenceOverflow)
+                    .at_byte(sc.byte_offset_of(extinf_line))
+            })?;
             let pending = std::mem::take(&mut self.pending);
             Ok::<_, HlsFormatError>(MediaSegment {
                 sequence,
@@ -505,12 +507,11 @@ impl MediaBuilder {
         if self.pending.gap {
             return Err(HlsFormatError::UnexpectedEof { tag: "#EXT-X-GAP" });
         }
-        let target_duration = self
-            .target_duration
-            .ok_or_else(|| HlsFormatError::InvalidTag {
-                tag: "#EXT-X-TARGETDURATION",
-                detail: "media playlist missing #EXT-X-TARGETDURATION".to_owned(),
-            })?;
+        let target_duration = self.target_duration.ok_or(HlsFormatError::InvalidTag {
+            tag: "#EXT-X-TARGETDURATION",
+            detail: "media playlist missing #EXT-X-TARGETDURATION",
+            byte_offset: None,
+        })?;
         let (init_map, trailing_init_map) = if self.header_map_allowed() {
             (
                 self.pending.init_map.or(self.header_init_map),

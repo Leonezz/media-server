@@ -12,7 +12,7 @@ crate-type = ["lib"]
 [features]
 default = []
 framed = ["dep:tokio-util"]
-xml = ["dep:quick-xml"]
+xml = ["dep:quick-xml", "yams-diagnostics/macros"]
 
 [dependencies]
 yams-diagnostics = { workspace = true }

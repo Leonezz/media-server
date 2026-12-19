@@ -7,8 +7,31 @@ async fn e2e_dash_select_layer_during_inflight_segment_does_not_skip_new_layer_i
 
 #[tokio::test]
 async fn e2e_dash_rejected_live_layer_keeps_the_playable_queue() {
-    pull_during_switch("dynamic", "http://[/", "low").await;
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    pull_during_switch("dynamic", "http://[/PRIVATE", "low").await;
+    let first = logs.contents();
+    assert_eq!(
+        first.matches("segmented.layer_fallback").count(),
+        1,
+        "{first}"
+    );
+    assert!(first.contains("dash.select") && first.contains("dash.invalid_url"));
+    assert!(!first.contains("PRIVATE"));
     pull_during_switch("dynamic", "http://outside.invalid/", "low").await;
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("segmented.layer_fallback").count(),
+        2,
+        "{output}"
+    );
+    assert!(!output.contains("outside.invalid"));
 }
 
 async fn pull_layer_script<B: HttpClientBackend>(
@@ -168,13 +191,23 @@ async fn exercise_layer_probe<B: HttpClientBackend>() {
         };
     // If the 100ms IDR was trimmed, resume low for [200, 300) and retry at
     // the next common boundary. Missing or invalid probes take the same path.
-    for (body, immediate) in [
-        (Some(random_access.as_slice()), true),
-        (Some(high[1].as_ref()), false),
-        (Some(&[][..]), false),
-        (Some(&b"\0\0\0\x04moof"[..]), false),
-        (None, false),
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let fallbacks = || logs.contents().matches("segmented.layer_fallback").count();
+    for (body, immediate, failed_stage) in [
+        (Some(random_access.as_slice()), true, None),
+        (Some(high[1].as_ref()), false, None),
+        (Some(&[][..]), false, None),
+        (Some(&b"\0\0\0\x04moof"[..]), false, Some("probe.media")),
+        (None, false, Some("probe.init")),
     ] {
+        let before = fallbacks();
         let mut responses = prefix.to_vec();
         if let Some(body) = body {
             responses.push(("/h-11.m4s", body));
@@ -190,6 +223,15 @@ async fn exercise_layer_probe<B: HttpClientBackend>() {
         let (report, frames) =
             pull_layer_script::<B>(&responses, &[("/l-1.m4s", "high")], None).await;
         check_output(report, &frames, 2);
+        assert_eq!(
+            fallbacks() - before,
+            usize::from(failed_stage.is_some()),
+            "{}",
+            logs.contents()
+        );
+        if let Some(stage) = failed_stage {
+            assert!(logs.contents().contains(stage));
+        }
     }
     // A newer command cancels either speculative request, even when the
     // response would have contained a decodable continuation.
@@ -207,6 +249,7 @@ async fn exercise_layer_probe<B: HttpClientBackend>() {
         )
         .await;
         check_output(report, &frames, 1);
+        assert_eq!(fallbacks(), 2, "{}", logs.contents());
     }
 }
 

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum HttpFmp4ClientError {
@@ -19,3 +20,18 @@ pub enum HttpFmp4ClientError {
 }
 
 pub type HttpFmp4ClientResult<T> = Result<T, HttpFmp4ClientError>;
+
+impl Diagnostic for HttpFmp4ClientError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::ClientUtils(error) => error.reason(),
+            Self::Mp4Format(error) => return error.diagnostic(),
+            Self::Mp4Adapter(error) => return error.diagnostic(),
+            Self::UnexpectedHttpStatus { status } => reason!("http.status", status = *status),
+            Self::ReadIdleTimeout(timeout) => reason!(
+                "client.read_timeout",
+                timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+            ),
+        })
+    }
+}

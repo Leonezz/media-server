@@ -6,7 +6,7 @@ use wire_codec::{
 };
 
 use crate::{
-    errors::{DashFormatError, DashFormatResult},
+    errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::Mpd,
     types::{
         AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
@@ -41,10 +41,11 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
         return Err(DashFormatError::MissingRootMpd);
     };
     if root_tag.local_name() != "MPD" {
+        let byte_offset = c.byte_offset_of(root_tag.name);
         c.try_map_str::<(), _, _>(Mpd::F.mpd_type, root_tag.name, |_| {
             Err(DashFormatError::UnexpectedTag {
                 expected: "MPD",
-                found: root_tag.name.to_owned(),
+                byte_offset,
             })
         })?;
         unreachable!()
@@ -66,8 +67,10 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
             "xmlns" => {}
             _ if attr.name.starts_with("xmlns:") => {}
             "type" => {
-                mpd_type =
-                    Some(c.try_map_str(Mpd::F.mpd_type, attr.raw, |_| MpdType::parse(&attr.value))?)
+                mpd_type = Some(
+                    c.try_map_str(Mpd::F.mpd_type, attr.raw, |_| MpdType::parse(&attr.value))
+                        .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+                )
             }
             "profiles" => {
                 profiles = Some(record_non_empty_attribute(
@@ -404,7 +407,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "id" => id = Some(parse_uint_cursor(c, f.id, attr, "AdaptationSet id")?),
+            "id" => id = Some(parse_uint_cursor(c, f.id, attr, "AdaptationSet@id")?),
             "contentType" => {
                 content_type = Some(c.try_map_str(f.content_type, attr.raw, |_| {
                     Ok::<_, DashFormatError>(ContentType::parse(&attr.value))
@@ -614,22 +617,21 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "timescale" => {
-                timescale = c.try_map_uint_str(f.timescale, attr.raw, |_| {
-                    let v =
-                        attr.value
+                timescale = c
+                    .try_map_uint_str(f.timescale, attr.raw, |_| {
+                        let v = attr
+                            .value
                             .parse::<u64>()
-                            .map_err(|e| DashFormatError::InvalidNumber {
-                                context: "timescale",
-                                detail: e.to_string(),
-                            })?;
-                    if v == 0 {
-                        return Err(DashFormatError::InvalidNumber {
-                            context: "timescale",
-                            detail: "SegmentTemplate timescale must be > 0".to_owned(),
-                        });
-                    }
-                    Ok((v, v))
-                })?;
+                            .map_err(|e| DashFormatError::number("timescale", e))?;
+                        if v == 0 {
+                            return Err(DashFormatError::number(
+                                "timescale",
+                                NumberError::Positive,
+                            ));
+                        }
+                        Ok((v, v))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?;
                 has_timescale = true;
             }
             "duration" => duration = Some(parse_uint_cursor(c, f.duration, attr, "duration")?),
@@ -733,16 +735,16 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
             "t" => t = Some(parse_uint_cursor(c, f.t, attr, "S@t")?),
             "d" => d = Some(parse_uint_cursor(c, f.d, attr, "S@d")?),
             "r" => {
-                r = Some(c.try_map_int_str(f.r, attr.raw, |_| {
-                    let value =
-                        attr.value
+                r = Some(
+                    c.try_map_int_str(f.r, attr.raw, |_| {
+                        let value = attr
+                            .value
                             .parse::<i64>()
-                            .map_err(|e| DashFormatError::InvalidNumber {
-                                context: "S@r",
-                                detail: e.to_string(),
-                            })?;
-                    Ok::<_, DashFormatError>((value, value))
-                })?);
+                            .map_err(|e| DashFormatError::number("S@r", e))?;
+                        Ok::<_, DashFormatError>((value, value))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+                );
             }
             _ => {
                 c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
@@ -817,15 +819,18 @@ fn record_non_empty_attribute<'a, C: TextCursor<'a>>(
     attr: &Attribute<'a>,
     name: &'static str,
 ) -> DashFormatResult<String> {
-    let TextLabel(s) = c.try_map_str(field, attr.raw, |_| {
-        if attr.value.trim().is_empty() {
-            return Err(DashFormatError::InvalidAttribute {
-                name: name.to_owned(),
-                detail: "attribute must not be empty".to_owned(),
-            });
-        }
-        Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
-    })?;
+    let TextLabel(s) = c
+        .try_map_str(field, attr.raw, |_| {
+            if attr.value.trim().is_empty() {
+                return Err(DashFormatError::InvalidAttribute {
+                    name,
+                    detail: "attribute must not be empty",
+                    byte_offset: None,
+                });
+            }
+            Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
+        })
+        .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?;
     Ok(s)
 }
 
@@ -834,32 +839,30 @@ fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
     field: FieldSpec,
     attr: &Attribute<'a>,
 ) -> DashFormatResult<u32> {
-    c.try_map_uint_str(field, attr.raw, |s| {
-        let tokens: Vec<&str> = attr.value.split_ascii_whitespace().collect();
-        if tokens.is_empty() || tokens.len() > 2 {
-            return Err(DashFormatError::InvalidNumber {
-                context: "audioSamplingRate",
-                detail: format!("expected 1 or 2 positive sample rates, got `{s}`"),
-            });
+    c.try_map_uint_str(field, attr.raw, |_| {
+        let mut tokens = attr.value.split_ascii_whitespace();
+        let invalid_count = || DashFormatError::number("audioSamplingRate", NumberError::RateCount);
+        let first = tokens.next().ok_or_else(invalid_count)?;
+        let second = tokens.next();
+        if tokens.next().is_some() {
+            return Err(invalid_count());
         }
         let mut max_rate = 0u32;
-        for tok in tokens {
-            let rate = tok
+        for token in std::iter::once(first).chain(second) {
+            let rate = token
                 .parse::<u32>()
-                .map_err(|e| DashFormatError::InvalidNumber {
-                    context: "audioSamplingRate",
-                    detail: e.to_string(),
-                })?;
+                .map_err(|e| DashFormatError::number("audioSamplingRate", e))?;
             if rate == 0 {
-                return Err(DashFormatError::InvalidNumber {
-                    context: "audioSamplingRate",
-                    detail: "audioSamplingRate must be > 0".to_owned(),
-                });
+                return Err(DashFormatError::number(
+                    "audioSamplingRate",
+                    NumberError::Positive,
+                ));
             }
             max_rate = max_rate.max(rate);
         }
         Ok((u64::from(max_rate), max_rate))
     })
+    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
 }
 
 fn parse_uint_cursor<'a, C, N>(
@@ -876,12 +879,10 @@ where
         let value = attr
             .value
             .parse::<N>()
-            .map_err(|e| DashFormatError::InvalidNumber {
-                context,
-                detail: e.to_string(),
-            })?;
-        Ok((value.into(), value))
+            .map_err(|e| DashFormatError::number(context, e))?;
+        Ok::<_, DashFormatError>((value.into(), value))
     })
+    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
 }
 
 fn parse_f64_cursor<'a, C: TextCursor<'a>>(
@@ -890,36 +891,33 @@ fn parse_f64_cursor<'a, C: TextCursor<'a>>(
     attr: &Attribute<'a>,
     context: &'static str,
 ) -> DashFormatResult<f64> {
-    c.try_map_float_str(field, attr.raw, |s| {
+    c.try_map_float_str(field, attr.raw, |_| {
         let val = attr
             .value
             .parse::<f64>()
-            .map_err(|e| DashFormatError::InvalidNumber {
-                context,
-                detail: e.to_string(),
-            })?;
+            .map_err(|e| DashFormatError::number(context, e))?;
         if !val.is_finite() || val < 0.0 {
-            return Err(DashFormatError::InvalidNumber {
-                context,
-                detail: format!("non-finite or negative float `{s}`"),
-            });
+            return Err(DashFormatError::number(context, NumberError::NonNegative));
         }
         Ok((val, val))
     })
+    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
 }
 
 fn parse_bool_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
     attr: &Attribute<'a>,
-    name: &str,
+    name: &'static str,
 ) -> DashFormatResult<bool> {
     c.try_map_str(field, attr.raw, |_| match attr.value.trim() {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
-        other => Err(DashFormatError::InvalidAttribute {
-            name: name.to_owned(),
-            detail: format!("expected boolean `true`/`false`, got `{other}`"),
+        _ => Err(DashFormatError::InvalidAttribute {
+            name,
+            detail: "expected true or false",
+            byte_offset: None,
         }),
     })
+    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
 }

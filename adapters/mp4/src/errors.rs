@@ -1,8 +1,9 @@
 use std::io;
 
 use thiserror::Error;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum Mp4AdapterError {
     #[error("io error: {0}")]
@@ -46,6 +47,20 @@ pub enum Mp4AdapterError {
     #[error("invalid fragmented MP4 stream: {0}")]
     InvalidFragment(String),
 
+    #[context]
+    #[error("could not decode MP4 track")]
+    DecodeTrack,
+
+    #[context]
+    #[error("could not decode MP4 sample description")]
+    DecodeDescription,
+
+    #[error("track {track_id} is not a {expected} track")]
+    TrackHandlerMismatch {
+        track_id: u32,
+        expected: &'static str,
+    },
+
     #[error("no supported video or audio tracks found in MP4 file")]
     NoSupportedTracks,
 
@@ -75,8 +90,8 @@ pub type Mp4AdapterResult<T> = Result<T, Mp4AdapterError>;
 impl Diagnostic for Mp4AdapterError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
-            Self::Io(_) => reason!("mp4.io"),
-            Self::Format(_) => reason!("mp4.format"),
+            Self::Io(ref error) => return error.diagnostic(),
+            Self::Format(ref error) => return error.diagnostic(),
             Self::Wire(ref error) => return error.diagnostic(),
             Self::CodecCommon(ref error) => return error.diagnostic(),
             Self::H264(_) => reason!("mp4.h264"),
@@ -88,6 +103,11 @@ impl Diagnostic for Mp4AdapterError {
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
+            Self::DecodeTrack(_) => reason!("mp4.decode_track"),
+            Self::DecodeDescription(_) => reason!("mp4.decode_description"),
+            Self::TrackHandlerMismatch { track_id, expected } => {
+                reason!("mp4.track_handler_mismatch", track_id, expected)
+            }
             Self::NoSupportedTracks => reason!("mp4.no_supported_tracks"),
             Self::TrackNotFound(track_id) => reason!("mp4.track_not_found", track_id),
             Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
