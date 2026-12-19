@@ -19,7 +19,7 @@ use webrtc_proto::{
     negotiate::SessionRole,
     types::{IceServerConfig, find_link_uri_by_rel},
 };
-use yams_diagnostics::{log_failure, log_task_exit, reason};
+use yams_diagnostics::{ContextError, ResultExt, frame, log_failure, log_task_exit, reason};
 
 use super::{IceTransportPolicy, WebRtcClient};
 use crate::{
@@ -31,6 +31,21 @@ const MIME_APPLICATION_SDP: &str = "application/sdp";
 const MIME_APPLICATION_JSON: &str = "application/json";
 const WHEP_EXT_LAYER_REL: &str = "urn:ietf:params:whep:ext:core:layer";
 pub(super) const MAX_SIGNALING_BODY_BYTES: usize = 256 * 1024;
+
+/// Decoding a borrowed body keeps SDP bytes out of the error chain, including on restart.
+#[track_caller]
+pub(super) fn decode_sdp<'a>(
+    body: &'a [u8],
+    kind: &'static str,
+    invalid: fn(ContextError) -> WebRtcClientError,
+) -> WebRtcClientResult<&'a str> {
+    std::str::from_utf8(body).ctx(invalid, |e| {
+        frame!("webrtc.decode_sdp", kind, bytes = body.len()).with_reason(reason!(
+            "webrtc.invalid_utf8",
+            byte_offset = e.valid_up_to()
+        ))
+    })
+}
 
 /// A successful POST allocates a resource as soon as its Location is known,
 /// even if reading the body or negotiating SDP subsequently fails.
@@ -312,14 +327,15 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 &req_body,
             )
             .await?;
+        let kind = "ice-restart-response";
+        let answer = decode_sdp(&body, kind, WebRtcClientError::InvalidIceRestartFragment)?;
         if let Some(new_etag) = head.header("ETag") {
             resource.etag = Some(new_etag.to_owned());
         }
-        let answer = String::from_utf8_lossy(&body).into_owned();
         if !answer.trim().is_empty() {
-            self.emit_sdp_tap("ice-restart-response", TapDir::Rx, &answer);
+            self.emit_sdp_tap(kind, TapDir::Rx, answer);
         }
-        Ok(answer)
+        Ok(answer.to_owned())
     }
 
     pub(super) async fn select_whep_layer(

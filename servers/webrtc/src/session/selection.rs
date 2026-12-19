@@ -6,8 +6,9 @@ use webrtc_signaling::{WebRtcSelectLayerResponse, WebRtcSignalingError};
 use futures::future::BoxFuture;
 use stream_center::{errors::StreamCenterResult, events::LayerSelectionResult};
 use tokio::time;
+use yams_diagnostics::{ResultExt, frame, reason};
 
-use super::{StreamHandle, WebRtcSession};
+use super::{SessionFailure, StreamHandle, WebRtcSession};
 use crate::errors::signaling_error;
 
 #[cfg(test)]
@@ -126,45 +127,49 @@ impl LayerSelections {
 
     // Only borrow the pending result while waiting. Losing a select! race must neither
     // discard the request nor reset its absolute deadline.
-    pub(super) async fn next(&mut self) -> Option<SelectionResult> {
+    pub(super) async fn next(&mut self) -> Result<SelectionResult, time::error::Elapsed> {
         let Some(active) = &mut self.active else {
             return pending().await;
         };
-        let reply = if active.responder.is_some() {
-            time::timeout_at(active.deadline, &mut active.result)
-                .await
-                .ok()?
+        let deadline = if active.responder.is_some() {
+            active.deadline
         } else {
-            time::timeout_at(active.deadline + SELECTION_TIMEOUT, &mut active.result)
-                .await
-                .ok()?
+            active.deadline + SELECTION_TIMEOUT
         };
-        Some(reply.map_err(signaling_error))
+        time::timeout_at(deadline, &mut active.result)
+            .await
+            .map(|reply| reply.map_err(signaling_error))
     }
 
     pub(super) fn complete(
         &mut self,
         session: &mut WebRtcSession,
-        reply: Option<SelectionResult>,
-    ) -> Result<(), ()> {
+        reply: Result<SelectionResult, time::error::Elapsed>,
+    ) -> Result<(), SessionFailure> {
         if session.cancel.is_cancelled() {
             self.fail_all(|| WebRtcSignalingError::NotFound("session closed".into()));
             return Ok(());
         }
-        let Some(reply) = reply else {
-            // StreamCenter may still apply a timed-out change. Keep just its future
-            // so we can reconcile a late reply without piling up more events.
-            if self.active.as_ref().is_some_and(|a| a.responder.is_none()) {
-                // A second deadline elapsed without confirmation. This session
-                // can no longer reconcile its selected layer with the source.
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(elapsed) => {
+                // StreamCenter may still apply a timed-out change. Keep its future
+                // while reconciling a late reply, without piling up more events.
+                if let Some(responder) = self.active.as_mut().and_then(|a| a.responder.take()) {
+                    let _ = responder.send(Err(WebRtcSignalingError::OutcomeUnknown));
+                    self.fail_all(|| WebRtcSignalingError::Unavailable);
+                    return Ok(());
+                }
+                // After the second deadline the source and session can disagree.
                 self.active = None;
-                return Err(());
+                return Err(elapsed).ctx(SessionFailure::LayerReconciliation, |_| {
+                    frame!(
+                        "whep.reconcile_layer",
+                        grace_seconds = SELECTION_TIMEOUT.as_secs()
+                    )
+                    .with_reason(reason!("whep.layer_reconciliation_timeout"))
+                });
             }
-            if let Some(responder) = self.active.as_mut().and_then(|a| a.responder.take()) {
-                let _ = responder.send(Err(timed_out()));
-            }
-            self.fail_all(|| WebRtcSignalingError::Unavailable);
-            return Ok(());
         };
         let active = self
             .active
@@ -195,8 +200,4 @@ impl LayerSelections {
 
 fn no_video() -> WebRtcSignalingError {
     WebRtcSignalingError::BadRequest("layer selection requires a WHEP video track".into())
-}
-
-fn timed_out() -> WebRtcSignalingError {
-    WebRtcSignalingError::OutcomeUnknown
 }

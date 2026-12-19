@@ -436,7 +436,7 @@ async fn stalled_selection_bounds_work_until_the_late_reply_arrives() {
 
     selections.active.as_mut().unwrap().deadline = time::Instant::now();
     let expired = selections.next().await;
-    assert!(expired.is_none());
+    assert!(expired.is_err());
     selections.complete(&mut session, expired).unwrap();
     for (index, mut reply) in replies.into_iter().enumerate() {
         let error = reply.try_recv().unwrap().unwrap_err();
@@ -460,4 +460,61 @@ async fn stalled_selection_bounds_work_until_the_late_reply_arrives() {
         events.try_recv(),
         Ok(StreamCenterEvent::SelectLayer { .. })
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_second_selection_deadline_terminates_the_session_with_its_cause() {
+    use yams_diagnostics::{DiagnosticReport, find_source, testing::LogBuffer};
+    let WhepFixture {
+        mut session,
+        publisher: _publisher,
+        _center,
+        ..
+    } = whep_fixture(true).await;
+    let (_proxy, mut events) = intercept_control(&mut session);
+    let mut selections = LayerSelections::default();
+    let (responder, reply) = webrtc_signaling::server::test_reply();
+    selections.enqueue(&session, Some("PRIVATE_LAYER".into()), responder);
+    let StreamCenterEvent::SelectLayer { result_sender, .. } = events.try_recv().unwrap() else {
+        panic!("missing selection")
+    };
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    time::advance(super::SELECTION_TIMEOUT).await;
+    let expired = selections.next().await;
+    selections.complete(&mut session, expired).unwrap();
+    assert!(matches!(
+        reply.await.unwrap(),
+        Err(WebRtcSignalingError::OutcomeUnknown)
+    ));
+    assert!(!result_sender.is_closed());
+    assert!(!logs.contents().contains("whep.reconcile_layer"));
+
+    time::advance(super::SELECTION_TIMEOUT).await;
+    let late = selections.next().await;
+    let error = selections.complete(&mut session, late).unwrap_err();
+    assert!(matches!(
+        error,
+        super::SessionFailure::LayerReconciliation(_)
+    ));
+    assert!(find_source::<time::error::Elapsed>(&error).is_some());
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "whep.layer_reconciliation_timeout");
+    assert!(report.to_string().contains("grace_seconds=5"));
+    assert!(result_sender.is_closed());
+    assert!(selections.active.is_none());
+    assert_eq!(error.report(&session.session_id), "layer_selection_timeout");
+    let text = logs.contents();
+    assert_eq!(
+        text.matches("operation=\"webrtc.session\"").count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("whep.reconcile_layer"), "{text}");
+    assert!(!text.contains("PRIVATE_LAYER"), "{text}");
 }

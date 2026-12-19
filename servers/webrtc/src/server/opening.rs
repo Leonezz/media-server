@@ -489,7 +489,8 @@ fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError
         | WebRtcServerError::MediaParameters(_)
         | WebRtcServerError::Proto(
             webrtc_proto::errors::WebRtcProtoError::Negotiation(_)
-            | webrtc_proto::errors::WebRtcProtoError::Sdp(_),
+            | webrtc_proto::errors::WebRtcProtoError::Sdp(_)
+            | webrtc_proto::errors::WebRtcProtoError::Payloads(_),
         ) => {
             let frame = frame!("webrtc.negotiate").with_reason(err.diagnostic());
             ContextError::with_frame(err, frame)

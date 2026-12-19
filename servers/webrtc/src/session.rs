@@ -141,6 +141,8 @@ enum SessionFailure {
     Publish(#[from] PublishError),
     #[context]
     Routing,
+    #[context]
+    LayerReconciliation,
     MissingTurnSocket,
 }
 
@@ -152,6 +154,7 @@ impl SessionFailure {
             Self::Publish(PublishError::FrameTooLarge(_)) => "publication_frame_too_large",
             Self::Publish(PublishError::Closed(_)) => "publication_closed",
             Self::Routing(_) => "routing_overload",
+            Self::LayerReconciliation(_) => "layer_selection_timeout",
             Self::MissingTurnSocket => "turn_socket_missing",
         }
     }
@@ -163,7 +166,7 @@ impl SessionFailure {
             "webrtc.session",
             &self,
             Reason::new(reason),
-            "Session transport failed",
+            "WebRTC session failed",
             session_id = session_id,
             reason = reason
         );
@@ -377,8 +380,8 @@ impl WebRtcSession {
                 _=shutdown.cancelled()=>break Some("server_shutdown"),
                 _=&mut expired=>break Some("grant_expired"),
                 reply = selections.next() => {
-                    if selections.complete(&mut self, reply).is_err() {
-                        break Some("layer_selection_timeout");
+                    if let Err(error) = selections.complete(&mut self, reply) {
+                        break Some(error.report(&self.session_id));
                     }
                 },
                 result = PendingAnswer::wait(&mut answer) => {
