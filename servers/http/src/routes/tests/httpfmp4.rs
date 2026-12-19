@@ -107,6 +107,7 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
 
     let wire = build_cmaf_vp8_aac_wire();
