@@ -1,6 +1,7 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioConfig, AudioFrameInfo},
+    errors::CodecCommonError,
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use flv_formats::tag::{
@@ -17,7 +18,7 @@ use flv_formats::tag::{
     },
 };
 use media_core::MediaFrame;
-use wire_codec::{NaluPackaging, WireEncode, WireEncodeWith};
+use wire_codec::{NaluPackaging, WireCodecError, WireEncode, WireEncodeWith};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -147,19 +148,26 @@ fn encode_frame(
                     "video payload exceeds FLV DataSize".into(),
                 ));
             }
-            let body = payload
-                .encode_with_to_bytes(NaluPackaging::LengthPrefixed {
-                    len_bytes: nalu_size_length,
-                })
-                .ctx(FlvAdapterError::EncodeVideo, |err| {
-                    frame!(
-                        "flv.encode_video",
-                        dts_ns,
-                        len_bytes = nalu_size_length,
-                        codec = frame_info.codec_id.get_codec_name()
-                    )
-                    .with_reason(err.diagnostic())
-                })?;
+            let encoded = payload.encode_with_to_bytes(NaluPackaging::LengthPrefixed {
+                len_bytes: nalu_size_length,
+            });
+            // Only the length-prefix preflight can reject a NAL without
+            // invalidating the active plan. Nested codec errors stay fatal.
+            let operation = match &encoded {
+                Err(CodecCommonError::Wire(WireCodecError::LengthOverflow { .. })) => {
+                    FlvAdapterError::NaluTooLarge
+                }
+                _ => FlvAdapterError::EncodeVideo,
+            };
+            let body = encoded.ctx(operation, |err| {
+                frame!(
+                    "flv.encode_video",
+                    dts_ns,
+                    len_bytes = nalu_size_length,
+                    codec = frame_info.codec_id.get_codec_name()
+                )
+                .with_reason(err.diagnostic())
+            })?;
             FLVTagBody::Video { header, body }
         }
         MediaFrame::VideoConfig { config, .. } => {

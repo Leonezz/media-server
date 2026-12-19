@@ -337,7 +337,21 @@ fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan()
                 .is_err()
         );
         assert_eq!(&out[..], b"already committed");
-        assert!(mux.mux(&large, true).is_err());
+        let error = mux.mux(&large, true).unwrap_err();
+        assert!(matches!(
+            error,
+            flv_adapter::errors::FlvAdapterError::NaluTooLarge(_)
+        ));
+        assert!(matches!(
+            yams_diagnostics::find_source::<wire_codec::WireCodecError>(&error),
+            Some(wire_codec::WireCodecError::LengthOverflow {
+                value: 256,
+                max: 255
+            })
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.length_overflow");
+        assert!(report.to_string().contains("len_bytes=1"));
         assert_eq!(
             bytes(&wire(mux.mux(&frame, true).unwrap(), &mut demux)),
             bytes(&frame)

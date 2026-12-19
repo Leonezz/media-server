@@ -20,6 +20,9 @@ pub enum FlvAdapterError {
     #[context]
     #[error("video sample cannot be encoded as FLV")]
     EncodeVideo,
+    #[context]
+    #[error("NAL unit exceeds the declared FLV length width")]
+    NaluTooLarge,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("parse flv tag failed: {0}")]
@@ -51,7 +54,8 @@ impl Diagnostic for FlvAdapterError {
             | Self::DecodeAudioConfig(e)
             | Self::DecodeVideoConfig(e)
             | Self::DecodeVideo(e)
-            | Self::EncodeVideo(e) => e.diagnostic(),
+            | Self::EncodeVideo(e)
+            | Self::NaluTooLarge(e) => e.diagnostic(),
             Self::Io(e) => e.diagnostic(),
             Self::Flv(e) => e.diagnostic(),
             Self::H264Codec(e) => e.diagnostic(),
