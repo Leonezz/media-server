@@ -24,6 +24,7 @@ use codec_hevc::{
 };
 
 use super::HevcBlockMap;
+use crate::errors::VideoIssue;
 
 /// Unframed VCL NAL and the active L0/L1 picture IDs from the same segment.
 pub(super) struct CodedSegment {
@@ -70,12 +71,12 @@ impl Reconstructor {
         output: Output,
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
-    ) -> rusty_h265::Result<Option<Preview>> {
+    ) -> Result<Option<Preview>, VideoIssue> {
         let mut cur = begin_picture(&unit)?;
         let mut next_ts = 0;
         for segment in &unit.segments {
             if cancelled() {
-                return Err(Error::invalid("HEVC seek cancelled"));
+                return Err(VideoIssue::Cancelled);
             }
             let [l0, l1] = &segment.lists;
             let refs = RefLists {
@@ -88,20 +89,17 @@ impl Reconstructor {
             decode_segment(&mut cur, segment, refs, &mut next_ts, selected)?;
         }
         if next_ts != cur.tiles.ts_to_rs.len() {
-            return Err(Error::invalid(format!(
-                "Missing CTU at raster address {} (incomplete picture)",
-                cur.tiles.ts_to_rs[next_ts]
-            )));
+            return Err(VideoIssue::MissingCtu(cur.tiles.ts_to_rs[next_ts]));
         }
         if cancelled() {
-            return Err(Error::invalid("HEVC seek cancelled"));
+            return Err(VideoIssue::Cancelled);
         }
 
         if let Some(capture) = capture {
             super::trace::filter_picture(&mut cur, &mut self.scratch, capture, &mut cancelled)?;
             // Keep the pre-picture DPB intact. The caller parks the cursor
             // before this AU, never after an uncommitted reference picture.
-            return preview(&cur, output).map(Some);
+            return Ok(Some(preview(&cur, output)?));
         }
         apply_in_loop_filters(&mut cur, &mut self.scratch);
         let preview = if output == Output::ReferenceOnly {

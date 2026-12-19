@@ -1,8 +1,160 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
-use analyzer_core::FrameId;
+use analyzer_core::{AnalyzerError, CodecKind, FrameId, MediaFrame, ReferenceError};
 use thiserror::Error;
-use yams_diagnostics::{ContextError, Diagnostic, Reason, frame};
+use yams_diagnostics::{
+    ContextError, Diagnostic, Reason, find_source, frame, reason, with_context,
+};
+
+/// A decoder can fail while replaying a prerequisite or draining a later
+/// output. Keep the actual failure separate from the requested seek target.
+#[derive(Debug, Clone, Error)]
+#[error("Frame #{} · {stage} · {}", .frame.0, self.detail())]
+pub struct VideoError {
+    frame: FrameId,
+    stage: &'static str,
+    #[source]
+    source: Arc<ContextError>,
+}
+
+impl VideoError {
+    pub fn frame_id(&self) -> FrameId {
+        self.frame
+    }
+
+    pub fn stage(&self) -> &'static str {
+        self.stage
+    }
+
+    fn detail(&self) -> &dyn fmt::Display {
+        // Only the local, reviewed projection is suitable for the UI.
+        match find_source::<VideoIssue>(self) {
+            Some(VideoIssue::Index(source)) => match find_source::<ReferenceError>(source) {
+                Some(error) => error,
+                None => &"Video reference index unavailable",
+            },
+            Some(issue) => issue,
+            None => &"Video decoding failed",
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn damaged(frame: &MediaFrame) -> Self {
+        if frame.is_corrupted {
+            VideoIssue::Corrupted.at(frame.id, "preview")
+        } else {
+            VideoIssue::Propagated(frame.gop_index).at(frame.id, "preview")
+        }
+    }
+}
+
+impl Diagnostic for VideoError {
+    fn diagnostic(&self) -> Option<Reason> {
+        self.source.diagnostic()
+    }
+}
+
+#[with_context]
+#[derive(Debug, Error)]
+pub(crate) enum VideoIssue {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("Video seek cancelled")]
+    Cancelled,
+    #[error("Corrupted frame decoded best-effort")]
+    Corrupted,
+    #[error("Error propagated from a damaged reference in GOP #{0}")]
+    Propagated(u32),
+    #[error("No picture decoder for {codec} {kind}. Bitstream inspection is available.")]
+    Unsupported { codec: String, kind: &'static str },
+    #[context(from = AnalyzerError, diagnostic)]
+    #[error("Video sample data unavailable")]
+    Data,
+    #[context(from = ReferenceError, diagnostic)]
+    #[error("Video reference index unavailable")]
+    Index,
+    #[context(from = openh264::Error)]
+    #[error("Cannot initialize OpenH264")]
+    OpenH264Init,
+    #[context(from = std::num::TryFromIntError)]
+    #[error("AVC access unit exceeds the decoder input limit")]
+    InputLimit,
+    #[context(from = std::collections::TryReserveError)]
+    #[error("AVC preview allocation failed")]
+    Allocation,
+    #[error("OpenH264 {summary} ({status:#x})")]
+    OpenH264 { status: i32, summary: &'static str },
+    #[context(from = rusty_h265::Error)]
+    #[error("{}", hevc_failure(.0).1)]
+    Hevc,
+    #[error("Missing CTU at raster address {0} (incomplete picture)")]
+    MissingCtu(u32),
+}
+
+impl VideoIssue {
+    pub(crate) fn unsupported(frame: &MediaFrame) -> Self {
+        let codec = match &frame.codec {
+            CodecKind::Unknown(_) => "unknown codec",
+            known => known.short_name(),
+        };
+        Self::Unsupported {
+            codec: codec.to_owned(),
+            kind: frame.kind.short_badge(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn at(self, frame: FrameId, stage: &'static str) -> VideoError {
+        let context =
+            frame!("decode.video", frame_id = frame.0, stage).with_reason(self.diagnostic());
+        VideoError {
+            frame,
+            stage,
+            source: Arc::new(ContextError::with_frame(self, context)),
+        }
+    }
+}
+
+impl From<&'static str> for VideoIssue {
+    fn from(summary: &'static str) -> Self {
+        Self::Invalid(summary)
+    }
+}
+
+impl Diagnostic for VideoIssue {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Invalid(_) => reason!("video.invalid"),
+            Self::Cancelled => reason!("video.cancelled"),
+            Self::Corrupted => reason!("video.corrupted"),
+            Self::Propagated(gop) => reason!("video.propagated", gop = *gop),
+            Self::Unsupported { .. } => reason!("video.unsupported"),
+            Self::Data(source) => source.diagnostic_or("video.data"),
+            Self::Index(source) => source.diagnostic_or("video.index"),
+            Self::OpenH264Init(source) => match find_source::<openh264::Error>(source) {
+                Some(error) => reason!("avc.decoder_init", native = error.native_code()),
+                None => reason!("avc.decoder_init"),
+            },
+            Self::InputLimit(_) => reason!("avc.input_limit"),
+            Self::Allocation(_) => reason!("avc.allocation"),
+            Self::OpenH264 { status, .. } => reason!("avc.decoder_status", status = *status),
+            Self::Hevc(source) => reason!(hevc_failure(source).0),
+            Self::MissingCtu(address) => reason!("hevc.missing_ctu", address = *address),
+        })
+    }
+}
+
+fn hevc_failure(source: &ContextError) -> (&'static str, &'static str) {
+    use rusty_h265::Error;
+    match find_source::<Error>(source) {
+        Some(Error::InvalidData(_)) => ("hevc.invalid_data", "Invalid HEVC picture data"),
+        Some(Error::Unsupported(_)) => ("hevc.unsupported", "Unsupported HEVC feature"),
+        Some(Error::Unimplemented(_)) => ("hevc.unimplemented", "HEVC feature not implemented"),
+        Some(Error::Again) => ("hevc.more_input", "HEVC decoder needs more input"),
+        Some(Error::Eof) => ("hevc.eof", "HEVC decoder reached end of stream"),
+        _ => ("hevc.decoder", "HEVC picture reconstruction failed"),
+    }
+}
 
 /// An optional inspection may fail on an earlier reference. Preserve that
 /// frame and its typed cause when the preview is cached or probed again.
@@ -69,7 +221,7 @@ pub enum PredictionError {
     #[error("{0}")]
     Unavailable(&'static str),
     #[error("{0}")]
-    Replay(String),
+    Replay(#[from] VideoError),
 }
 
 impl From<&'static str> for PredictionError {
@@ -91,3 +243,25 @@ pub enum DecodeError {
 }
 
 pub type DecodeResult<T> = Result<T, DecodeError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yams_diagnostics::DiagnosticReport;
+
+    #[test]
+    fn hevc_replay_keeps_the_backend_cause_and_projects_only_its_category() {
+        let error = VideoIssue::from(rusty_h265::Error::unsupported("private-feature"))
+            .at(FrameId(9), "hevc.decode");
+        let replay = PredictionError::from(error.clone());
+        assert!(matches!(
+            find_source::<rusty_h265::Error>(&replay),
+            Some(rusty_h265::Error::Unsupported(message)) if message == "private-feature"
+        ));
+        let report = DiagnosticReport::capture(&replay);
+        assert_eq!(report.code(), "hevc.unsupported");
+        assert_eq!(report, DiagnosticReport::capture(&error));
+        assert!(replay.to_string().contains("Unsupported HEVC feature"));
+        assert!(!format!("{replay} {replay:?} {report}").contains("private-feature"));
+    }
+}

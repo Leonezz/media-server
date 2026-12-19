@@ -11,6 +11,7 @@ use analyzer_decode::{
     Prediction, VideoDecoder,
 };
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{DiagnosticReport, Value, find_source};
 
 // libx265, 10 YUV420 pictures, 94x62 cropped from 96x64, two slices per picture.
 // pools=1:frame-threads=1:info=0:keyint=8:min-keyint=8:scenecut=0:bframes=3:
@@ -197,7 +198,12 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
         polls += 1;
         polls >= 4
     });
-    assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
+    let cancelled = cancelled.unwrap_err();
+    assert!(cancelled.to_string().contains("cancelled"));
+    assert_eq!(
+        DiagnosticReport::capture(&cancelled).code(),
+        "video.cancelled"
+    );
     for (point, merge, expected) in [
         ((32, 0), Some(SaoMerge::Left(0)), [101, 103, 103]),
         ((0, 32), Some(SaoMerge::Above(0)), [101, 101, 101]),
@@ -634,7 +640,12 @@ fn absent_references_and_truncated_slices_never_reuse_an_earlier_picture() {
     let error = decoder
         .trace_prediction(&incomplete, b.id, good.frame().unwrap(), (1, 2), || false)
         .unwrap_err();
-    assert_eq!(error.to_string(), missing_prereq);
+    assert_eq!(error.to_string(), missing_prereq.to_string());
+    assert!(find_source::<analyzer_decode::VideoError>(&error).is_some());
+    assert_eq!(
+        DiagnosticReport::capture(&error),
+        DiagnosticReport::capture(&missing_prereq)
+    );
 
     let first_slice = session.picture_references(ids[1]).unwrap().slices[0].sub_unit_id;
     let end = session.sub_unit(first_slice).unwrap().byte_range.start + 3;
@@ -660,8 +671,16 @@ fn complete_first_slice_is_not_a_complete_picture() {
     else {
         panic!("a lost second slice must not produce a padded preview");
     };
+    let report = DiagnosticReport::capture(&missing_prereq);
+    assert_eq!(report.code(), "hevc.missing_ctu");
+    assert_eq!(
+        report.reason().unwrap().fields()[0].value,
+        Value::Unsigned(3)
+    );
     assert!(
-        missing_prereq.contains("Missing CTU at raster address 3"),
+        missing_prereq
+            .to_string()
+            .contains("Missing CTU at raster address 3"),
         "{missing_prereq}"
     );
 }

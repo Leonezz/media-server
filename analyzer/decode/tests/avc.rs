@@ -830,6 +830,41 @@ fn delayed_stream(filler: usize) -> (AnalysisSession, Vec<FrameId>) {
 }
 
 #[test]
+fn unreadable_avc_reference_preserves_its_cause_and_the_seek_target() {
+    let (mut session, [idr, p, b]) = stream(CABAC);
+    let slice = session.picture_references(p).unwrap().slices[0].sub_unit_id;
+    let end = session.sub_unit(slice).unwrap().byte_range.end;
+    session.sub_units[slice.0 as usize].byte_range.end = session.source.len() + 1;
+    let mut decoder = HybridVideoDecoder::new();
+    let (state, blocked) = decoder.decode_for_scan(&session, b, || false);
+    let DecodeState::Undecodable {
+        missing_prereq: error,
+        nearest_keyframe,
+    } = state
+    else {
+        panic!("a failed reference read must stop this seek");
+    };
+    assert_eq!(nearest_keyframe, Some(idr));
+    assert_eq!(blocked, Some(p));
+    assert_eq!(error.frame_id(), p);
+    assert_eq!(error.stage(), "avc.input");
+    assert!(matches!(
+        find_source::<analyzer_core::AnalyzerError>(&error),
+        Some(analyzer_core::AnalyzerError::InvalidRange(_))
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "analyzer.invalid_range");
+    assert_eq!(report.frames()[0].operation(), "decode.video");
+    assert!(!format!("{error} {error:?} {report}").contains("out of bounds"));
+
+    session.sub_units[slice.0 as usize].byte_range.end = end;
+    assert_eq!(
+        ready(decoder.decode_frame(&session, b)),
+        ready(HybridVideoDecoder::new().decode_frame(&session, b))
+    );
+}
+
+#[test]
 fn cancelled_delayed_tail_discards_the_decoder_and_allows_a_retry() {
     let (session, ids) = delayed_stream(0);
     let mut decoder = HybridVideoDecoder::new();
@@ -842,7 +877,7 @@ fn cancelled_delayed_tail_discards_the_decoder_and_allows_a_retry() {
         polls > ids.len()
     });
     assert!(
-        matches!(result, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.contains("cancelled"))
+        matches!(result, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.to_string().contains("cancelled"))
     );
     assert_eq!(
         ready(decoder.decode_thumbnail(&session, last, || false)),
@@ -876,7 +911,7 @@ fn reference_replay_counts_non_picture_records_and_delayed_output() {
     assert_eq!(blocked, None);
     let (over, blocked) = decoder.decode_for_scan(&session, ids[2], || false);
     assert!(
-        matches!(over, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.contains("limit"))
+        matches!(over, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.to_string().contains("limit"))
     );
     assert_eq!(blocked, None);
     // Unbudgeted previews and thumbnails may still step farther.
@@ -1170,7 +1205,7 @@ fn flv_tag_with_two_pictures_never_attributes_the_second_to_the_first() {
                 assert_eq!(picture.y_plane[32 * 64..], [160; 32 * 64]);
             } else {
                 assert!(
-                    matches!(result, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.contains("multiple AVC pictures"))
+                    matches!(result, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.to_string().contains("multiple AVC pictures"))
                 );
             }
         }
@@ -1292,5 +1327,8 @@ fn missing_avc_configuration_reports_the_specific_prerequisite() {
     else {
         panic!("an IDR alone has no parameter sets")
     };
-    assert!(missing_prereq.contains("SPS or PPS"), "{missing_prereq}");
+    assert!(
+        missing_prereq.to_string().contains("SPS or PPS"),
+        "{missing_prereq}"
+    );
 }

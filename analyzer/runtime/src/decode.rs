@@ -108,7 +108,7 @@ impl RenderedPicture {
             height: frame.map_or(0, |f| f.height),
             corrupted: !matches!(&*self.picture.state, DecodeState::Ready(_)),
             error: match &*self.picture.state {
-                DecodeState::Undecodable { missing_prereq, .. } => Some(missing_prereq.clone()),
+                DecodeState::Undecodable { missing_prereq, .. } => Some(missing_prereq.to_string()),
                 _ => None,
             },
         }

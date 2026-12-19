@@ -12,7 +12,7 @@ use analyzer_core::{
 };
 use codec_hevc::picture::Reference;
 
-use crate::DecodedVideoFrame;
+use crate::{DecodedVideoFrame, VideoError, errors::VideoIssue};
 pub use blocks::{HevcBlock, HevcBlockMap};
 use reconstruct::{AccessUnit, CodedSegment, Output, Reconstructor};
 
@@ -53,15 +53,18 @@ impl HevcDecoder {
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, String> {
+    ) -> Result<DecodedVideoFrame, VideoError> {
         let picture = session.picture_references(target.id).ok_or_else(|| {
-            session
-                .reference_error(target.id)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "Missing HEVC slice or parameter sets".to_owned())
+            match session.reference_error(target.id) {
+                Some(error) => VideoIssue::from(error.clone()),
+                None => VideoIssue::Invalid("Missing HEVC slice or parameter sets"),
+            }
+            .at(target.id, "hevc.index")
         })?;
-        let start = decode_start(picture)
-            .ok_or("HEVC RASL skipped at random access: preceding GOP unavailable")?;
+        let start = decode_start(picture).ok_or_else(|| {
+            VideoIssue::Invalid("HEVC RASL skipped at random access: preceding GOP unavailable")
+                .at(target.id, "hevc.seek")
+        })?;
 
         let ids = session.track_frames(target.track_id);
         let anchor = ids.partition_point(|&id| id < start);
@@ -116,27 +119,30 @@ impl HevcDecoder {
         };
         for &id in ids.range(begin..).take_while(|&&id| id <= target.id) {
             if cancelled() {
-                return Err("HEVC seek cancelled".into());
+                return Err(VideoIssue::Cancelled.at(id, "hevc.seek"));
             }
-            let mut permanent = |reason: String| {
+            let mut permanent = || {
                 if cold && id != target.id {
                     *blocked = Some(id);
                 }
-                reason
             };
-            let frame = session.frame(id).ok_or("Missing HEVC access unit")?;
+            let frame = session.frame(id).ok_or_else(|| {
+                VideoIssue::Invalid("Missing HEVC access unit").at(id, "hevc.input")
+            })?;
             if frame.kind == FrameKind::Signaling {
                 continue;
             }
             if frame.is_corrupted || frame.codec != CodecKind::Hevc {
-                return Err(permanent(format!(
-                    "Cannot replay HEVC across damaged or incompatible frame #{}",
-                    id.0
-                )));
+                permanent();
+                return Err(VideoIssue::Invalid(
+                    "Cannot replay HEVC across damaged or incompatible frame",
+                )
+                .at(id, "hevc.input"));
             }
             let Some(picture) = session.picture_references(id) else {
                 if let Some(error) = session.reference_error(id) {
-                    return Err(permanent(format!("HEVC frame #{}: {error}", id.0)));
+                    permanent();
+                    return Err(VideoIssue::from(error.clone()).at(id, "hevc.index"));
                 }
                 // Standalone parameter sets, SEI and delimiters have no pixels.
                 continue;
@@ -148,7 +154,10 @@ impl HevcDecoder {
                 replay.start = start;
                 continue;
             }
-            let unit = access_unit(session, id, picture).map_err(&mut permanent)?;
+            let unit = access_unit(session, id, picture).map_err(|error| {
+                permanent();
+                error.at(id, "hevc.input")
+            })?;
             let output = if id != target.id {
                 Output::ReferenceOnly
             } else if inspect_blocks {
@@ -164,14 +173,20 @@ impl HevcDecoder {
                     capture.as_deref_mut().filter(|_| id == target.id),
                     &mut cancelled,
                 )
-                .map_err(|e| {
-                    let reason = format!("HEVC frame #{}: {e}", id.0);
-                    match e {
-                        rusty_h265::Error::InvalidData(_)
-                        | rusty_h265::Error::Unsupported(_)
-                        | rusty_h265::Error::Unimplemented(_) => permanent(reason),
-                        _ => reason,
+                .map_err(|error| {
+                    if matches!(error, VideoIssue::MissingCtu(_))
+                        || matches!(
+                            yams_diagnostics::find_source::<rusty_h265::Error>(&error),
+                            Some(
+                                rusty_h265::Error::InvalidData(_)
+                                    | rusty_h265::Error::Unsupported(_)
+                                    | rusty_h265::Error::Unimplemented(_)
+                            )
+                        )
+                    {
+                        permanent();
                     }
+                    error.at(id, "hevc.decode")
                 })?;
             if let Some(preview) = decoded {
                 replay.position = if capture.is_some() {
@@ -200,7 +215,10 @@ impl HevcDecoder {
                 });
             }
         }
-        Err("No HEVC picture for the requested frame".into())
+        Err(
+            VideoIssue::Invalid("No HEVC picture for the requested frame")
+                .at(target.id, "hevc.output"),
+        )
     }
 }
 
@@ -211,7 +229,7 @@ fn access_unit<'a>(
     session: &'a AnalysisSession,
     id: FrameId,
     picture: &PictureReferences,
-) -> Result<AccessUnit<'a>, String> {
+) -> Result<AccessUnit<'a>, VideoIssue> {
     let PictureDetails::Hevc { rps, .. } = &picture.details else {
         return Err("Missing HEVC reference picture set".into());
     };
@@ -231,16 +249,13 @@ fn access_unit<'a>(
         let unit = session
             .sub_unit(slice.sub_unit_id)
             .ok_or("Missing HEVC slice")?;
-        let nal = session
-            .source
-            .slice_bytes(unit.byte_range.clone())
-            .map_err(|e| e.to_string())?;
+        let nal = session.source.slice_bytes(unit.byte_range.clone())?;
         let [l0, l1] = slice.lists.each_ref().map(|list| {
             list.iter()
                 .map(|slot| slot.map(|id| id.0))
                 .collect::<Option<Vec<_>>>()
         });
-        let missing = || format!("Missing HEVC reference for frame #{}", id.0);
+        let missing = || VideoIssue::Invalid("Missing HEVC reference");
         segments.push(CodedSegment {
             nal,
             lists: [l0.ok_or_else(missing)?, l1.ok_or_else(missing)?],

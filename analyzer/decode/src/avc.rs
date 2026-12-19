@@ -8,7 +8,8 @@ mod reconstruct;
 mod trace;
 
 use crate::{
-    BlockError, DecodedVideoFrame, MAX_ANALYSIS_RECORDS, PredictionError, video::DecodePurpose,
+    BlockError, DecodedVideoFrame, MAX_ANALYSIS_RECORDS, PredictionError, VideoError,
+    errors::VideoIssue, video::DecodePurpose,
 };
 use analyzer_core::{
     AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame,
@@ -115,11 +116,11 @@ impl AvcDecoder {
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, String> {
+    ) -> Result<DecodedVideoFrame, VideoError> {
         self.probe = None;
-        let key = session
-            .nearest_keyframe_before(target.id)
-            .ok_or("Missing preceding AVC keyframe (IDR)")?;
+        let key = session.nearest_keyframe_before(target.id).ok_or_else(|| {
+            VideoIssue::Invalid("Missing preceding AVC keyframe (IDR)").at(target.id, "avc.seek")
+        })?;
         let inspect_blocks = purpose != DecodePurpose::Thumbnail;
         let track = session.track_frames(target.track_id);
         let start = track.partition_point(|&id| id < key);
@@ -144,7 +145,8 @@ impl AvcDecoder {
         if bounded {
             let to = track.partition_point(|&id| id <= target.id);
             if to > end {
-                return Err("AVC analysis replay limit exceeded".into());
+                return Err(VideoIssue::Invalid("AVC analysis replay limit exceeded")
+                    .at(target.id, "avc.seek"));
             }
             // A malformed future picture can require one retry through the
             // target. Reserve that cold replay within the same work budget.
@@ -156,7 +158,8 @@ impl AvcDecoder {
             let mut replay = match previous.take() {
                 Some(replay) => replay,
                 None => Box::new(Replay {
-                    output: output::OutputQueue::new(start)?,
+                    output: output::OutputQueue::new(start)
+                        .map_err(|error| error.at(target.id, "avc.init"))?,
                     rtp_parameters: matches!(
                         session.format,
                         InputFormat::Pcap | InputFormat::PcapNg
@@ -192,7 +195,9 @@ impl AvcDecoder {
                 };
                 let selected = id == target.id;
                 if id > target.id {
-                    return Err(format!("Missing AVC picture at frame #{}", target.id.0));
+                    return Err(
+                        VideoIssue::Invalid("Missing AVC picture").at(target.id, "avc.output")
+                    );
                 }
                 let mut interrupted = false;
                 let mut stop = || {
@@ -236,7 +241,7 @@ impl AvcDecoder {
                     preview.block_error = Some(error.clone());
                 }
                 if interrupted {
-                    return Err("AVC seek cancelled".into());
+                    return Err(VideoIssue::Cancelled.at(id, "avc.inspect"));
                 }
                 if !selected {
                     continue;
@@ -290,7 +295,7 @@ impl Replay {
         &mut self,
         request: &mut ReadRequest<'_>,
         cancelled: &mut impl FnMut() -> bool,
-    ) -> Result<(FrameId, DecodedVideoFrame), String> {
+    ) -> Result<(FrameId, DecodedVideoFrame), VideoError> {
         let session = request.session;
         let target = request.target;
         let ids = session.track_frames(self.track);
@@ -299,7 +304,7 @@ impl Replay {
             // popping buffered pictures or draining after the last input.
             if cancelled() {
                 request.reading_ahead = false;
-                return Err("AVC seek cancelled".into());
+                return Err(VideoIssue::Cancelled.at(target.id, "avc.seek"));
             }
             if let Some(output) = self.output.pop() {
                 return Ok(output);
@@ -325,7 +330,7 @@ impl Replay {
                             .is_none_or(|p| p.is_reference))
             };
             let Some(frame) = next else {
-                self.output.advance(session, target.id, None, keep, |e| e)?;
+                self.output.advance(session, target.id, None, keep, || {})?;
                 continue;
             };
             let id = frame.id;
@@ -334,50 +339,56 @@ impl Replay {
             if frame.kind == FrameKind::Signaling {
                 continue;
             }
-            let mut permanent = |reason: String| {
+            let mut permanent = || {
                 if request.cold && id < target.id {
                     *request.blocked = Some(id);
                 }
-                reason
             };
             if id != target.id && frame.is_corrupted {
                 if frame.kind == FrameKind::Config {
-                    return Err(permanent(format!(
-                        "Damaged AVC configuration at frame #{}",
-                        id.0
-                    )));
+                    permanent();
+                    return Err(
+                        VideoIssue::Invalid("Damaged AVC configuration").at(id, "avc.input")
+                    );
                 }
                 continue;
             }
             if frame.codec != CodecKind::H264 {
-                return Err(permanent(format!(
-                    "Incompatible codec at AVC frame #{}",
-                    id.0
-                )));
+                permanent();
+                return Err(
+                    VideoIssue::Invalid("Incompatible codec in AVC stream").at(id, "avc.input")
+                );
             }
             // Include in-band parameter changes at the first slice. RTP
             // captures carry their own reassembled NALs instead.
             let mut bytes = if id == self.key && self.rtp_parameters.is_none() {
                 session
                     .avc_decoder_parameters(self.key)
-                    .ok_or_else(|| permanent("Missing AVC SPS or PPS at keyframe".into()))?
+                    .ok_or_else(|| {
+                        permanent();
+                        VideoIssue::Invalid("Missing AVC SPS or PPS at keyframe")
+                            .at(id, "avc.input")
+                    })?
                     .annex_b()
             } else {
                 Vec::new()
             };
             let has_picture =
                 append_access_unit(session, frame, &mut bytes, self.rtp_parameters.as_mut())
-                    .map_err(&mut permanent)?;
+                    .map_err(|error| {
+                        permanent();
+                        error.at(id, "avc.input")
+                    })?;
             if id >= target.id && !has_picture {
-                return Err(format!("Missing AVC picture at frame #{}", id.0));
+                return Err(VideoIssue::Invalid("Missing AVC picture").at(id, "avc.input"));
             }
             if let Some(reason) = self.output.input_limit(has_picture) {
                 if request.reading_ahead {
                     // Stop speculating and drain the inputs already submitted.
-                    self.output.advance(session, target.id, None, keep, |e| e)?;
+                    self.output.advance(session, target.id, None, keep, || {})?;
                     continue;
                 }
-                return Err(reason.into());
+                return Err(VideoIssue::Invalid(reason).at(id, "avc.queue"));
             }
             if !bytes.is_empty() {
                 self.output
@@ -449,8 +460,8 @@ fn append_access_unit(
     frame: &MediaFrame,
     out: &mut Vec<u8>,
     rtp_parameters: Option<&mut AvcParameterSets>,
-) -> Result<bool, String> {
-    let multiple = || format!("Frame #{} contains multiple AVC pictures", frame.id.0);
+) -> Result<bool, VideoIssue> {
+    let multiple = || VideoIssue::Invalid("Frame contains multiple AVC pictures");
     let mut has_picture = false;
     let mut append = |nalu: &[u8]| {
         has_picture |= nalu
@@ -465,10 +476,9 @@ fn append_access_unit(
         let mut first: Option<SliceHeader> = None;
         for unit in h264_units(session, frame.id).ok_or("Incomplete AVC RTP access unit")? {
             let nal = match unit {
-                ByteBacking::StreamSlice { layer_range, .. } => session
-                    .source
-                    .slice_bytes(layer_range)
-                    .map_err(|e| e.to_string())?,
+                ByteBacking::StreamSlice { layer_range, .. } => {
+                    session.source.slice_bytes(layer_range)?
+                }
                 ByteBacking::Reassembled { bytes, .. } => bytes,
                 ByteBacking::Redacted { .. } | ByteBacking::Http { .. } => {
                     return Err("Unavailable AVC RTP payload".into());
@@ -495,10 +505,7 @@ fn append_access_unit(
             return Err(multiple());
         }
         for sub in session.sub_units_of(frame.id) {
-            let bytes = session
-                .source
-                .slice(sub.byte_range.clone())
-                .map_err(|e| e.to_string())?;
+            let bytes = session.source.slice(sub.byte_range.clone())?;
             match sub.kind {
                 SubUnitKind::AvcDecoderConfig => {
                     for (kind, _, range) in

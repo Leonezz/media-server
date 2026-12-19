@@ -72,7 +72,7 @@ pub(super) fn filter_picture(
     scratch: &mut FilterScratch,
     capture: &mut Capture,
     cancelled: &mut impl FnMut() -> bool,
-) -> rusty_h265::Result<()> {
+) -> Result<(), crate::errors::VideoIssue> {
     for (c, plane) in cur.pic.planes.iter().enumerate() {
         capture.pre_filter(c, &plane.data, plane.stride);
     }
@@ -97,7 +97,7 @@ pub(super) fn filter_picture(
         if let Some(original) = saved {
             cur.state.ctb_filter = original;
         }
-        return Err(rusty_h265::Error::invalid("HEVC seek cancelled"));
+        return Err(crate::errors::VideoIssue::Cancelled);
     }
 
     if let Some(original) = &saved {
