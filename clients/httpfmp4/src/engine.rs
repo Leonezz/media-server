@@ -72,6 +72,11 @@ impl HttpFmp4DemuxEngine {
         audio.align_timeline_with(self);
     }
 
+    /// Clear any committed timeline shift before feeding a post-discontinuity `moov`.
+    pub fn reset_timeline(&mut self) {
+        self.demux.reset_timeline();
+    }
+
     /// A pending rendition may read the active clock without modifying it.
     pub fn align_timeline_with(&mut self, active: &Self) {
         self.demux.align_timeline_with(&active.demux);

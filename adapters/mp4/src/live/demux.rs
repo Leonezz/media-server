@@ -72,6 +72,11 @@ impl Fmp4StreamDemuxEngine {
         self.file_info.as_ref()
     }
 
+    /// Clear the committed timeline shift before feeding a post-discontinuity `moov`.
+    pub fn reset_timeline(&mut self) {
+        self.tracks.reset_timeline();
+    }
+
     /// Bind a newly initialized rendition to a companion or previous decoder
     /// on the same timeline. Never change a clock after media has started.
     pub fn align_timeline_with(&mut self, peer: &Self) {
@@ -310,6 +315,9 @@ impl Fmp4StreamDemuxEngine {
                 tracks.bind_records(&moov, &payload, payload_start - box_start);
                 sources.extend(tracks.startup_sources());
             }
+            // Preserve the committed presentation clock across continuous re-initializations.
+            // Callers explicitly call `reset_timeline()` across discontinuities.
+            tracks.set_timeline_shift_ns(self.tracks.timeline_shift_ns());
             self.pending_moof = None;
             self.allow_optional_empty_mdat = false;
             self.file_info = Some(file_info);

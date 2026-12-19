@@ -1,5 +1,7 @@
 //! Prepare both tracks against a single origin. The buffers and their cursors
 //! advance only after all boxes, including the final data offsets, encode.
+use std::num::NonZeroU32;
+
 use bytes::{Bytes, BytesMut};
 use mp4_formats::{
     boxes::{
@@ -265,33 +267,70 @@ impl FragmentMux {
     }
 
     fn init_timing(&self) -> Mp4AdapterResult<(InitEdits, DecodeOffsets)> {
-        let (Some(edit), Some(cfg), Some(audio)) =
-            (self.audio_edit, &self.audio_cfg, self.audio.samples.first())
-        else {
+        let Some(base) = self.first_ns() else {
             return Ok(Default::default());
         };
-        let movie_scale = cfg.timescale;
-        let base = self.first_ns().unwrap_or(audio.dts_ns);
-        let audio_start = i128::from(audio.dts_ns) + edit.skip_ns;
+        let audio_info = self
+            .audio_edit
+            .zip(self.audio_cfg.as_ref())
+            .zip(self.audio.samples.first());
         let video_start = self.video.samples.iter().map(|s| s.pts_ns).min();
-        let first_pts = video_start.map_or(audio_start, |pts| pts.min(audio_start));
-        let delay = presentation_delay(audio_start, first_pts, movie_scale)?;
-        let mut offsets = DecodeOffsets {
-            audio: rescale_signed_ns_to_ticks(
-                i128::from(base) - i128::from(audio.dts_ns),
-                movie_scale.get(),
-            ),
-            video: 0,
+        if audio_info.is_none() && !video_start.is_some_and(|pts| pts < i128::from(base)) {
+            return Ok(Default::default());
+        }
+        let movie_scale = audio_info.map_or(
+            NonZeroU32::new(VIDEO_TIMESCALE).expect("non-zero"),
+            |((_, cfg), _)| cfg.timescale,
+        );
+        let audio_start = if let Some(((edit, _), audio)) = audio_info {
+            Some(i128::from(audio.dts_ns) + edit.skip_ns)
+        } else if let Some(audio) = self.audio.samples.first() {
+            Some(i128::from(audio.dts_ns))
+        } else if self.audio_cfg.is_some() {
+            Some(i128::from(base))
+        } else {
+            None
         };
+        let first_pts = match (audio_start, video_start) {
+            (Some(a), Some(v)) => a.min(v),
+            (Some(a), None) => a,
+            (None, Some(v)) => v,
+            (None, None) => i128::from(base),
+        };
+        let mut offsets = DecodeOffsets::default();
         let mut edits = InitEdits {
             movie_scale,
-            audio: Some(edit_box(
+            audio: None,
+            video: None,
+        };
+        if let Some(((edit, cfg), audio)) = audio_info {
+            let delay = presentation_delay(
+                i128::from(audio.dts_ns) + edit.skip_ns,
+                first_pts,
+                movie_scale,
+            )?;
+            offsets.audio = rescale_signed_ns_to_ticks(
+                i128::from(base) - i128::from(audio.dts_ns),
+                cfg.timescale.get(),
+            );
+            edits.audio = Some(edit_box(
                 delay,
                 edit.duration.map_or(0, |d| d.get()),
                 edit.media_time,
-            )),
-            video: None,
-        };
+            ));
+        } else if let Some(cfg) = &self.audio_cfg {
+            let audio_dts = self.audio.samples.first().map_or(base, |a| a.dts_ns);
+            let delay = presentation_delay(i128::from(audio_dts), first_pts, movie_scale)?;
+            if !self.audio.samples.is_empty() {
+                offsets.audio = rescale_signed_ns_to_ticks(
+                    i128::from(base) - i128::from(audio_dts),
+                    cfg.timescale.get(),
+                );
+            }
+            if delay != 0 {
+                edits.audio = Some(edit_box(delay, 0, 0));
+            }
+        }
         if let (Some(video), Some(pts)) = (self.video.samples.first(), video_start) {
             let delay = presentation_delay(pts, first_pts, movie_scale)?;
             let origin = i128::from(video.dts_ns).min(pts);
@@ -306,6 +345,12 @@ impl FragmentMux {
             if delay != 0 || media_time != 0 {
                 // Video has no declared end at init. Do not cut it at the audio tail.
                 edits.video = Some(edit_box(delay, 0, media_time));
+            }
+        } else if self.video_cfg.is_some() {
+            let media_time =
+                rescale_signed_ns_to_ticks(first_pts - i128::from(base), VIDEO_TIMESCALE);
+            if media_time > 0 {
+                edits.video = Some(edit_box(0, 0, media_time));
             }
         }
         Ok((edits, offsets))

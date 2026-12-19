@@ -28,9 +28,17 @@ impl HlsPullEngine {
             track.committed_init_msn = map_msn;
         }
         if let Some(audio) = &mut self.audio
-            && let (Some(video_init), Some(audio_init)) =
-                (&self.primary.committed_init, &audio.committed_init)
-            && video_init.discontinuity_sequence == audio_init.discontinuity_sequence
+            && self.primary.demux.file_info().is_some()
+            && audio.demux.file_info().is_some()
+            && let (Some(video_disc), Some(audio_init)) = (
+                self.primary
+                    .committed_init
+                    .as_ref()
+                    .map(|i| i.discontinuity_sequence)
+                    .or(self.primary.active_discontinuity_sequence),
+                &audio.committed_init,
+            )
+            && video_disc == audio_init.discontinuity_sequence
         {
             self.primary.demux.pair_timelines(&mut audio.demux);
         }
@@ -187,7 +195,19 @@ impl HlsPullEngine {
         };
         let disc_seq = track.active_discontinuity_sequence.unwrap_or(0);
         let continuation = match request {
-            MediaRequest::Init => SegmentContinuation::default(),
+            MediaRequest::Init(init_disc_seq) => {
+                if track
+                    .committed_init
+                    .as_ref()
+                    .is_some_and(|prev| prev.discontinuity_sequence != init_disc_seq)
+                    || track
+                        .active_discontinuity_sequence
+                        .is_some_and(|prev| prev != init_disc_seq)
+                {
+                    track.demux.reset_timeline();
+                }
+                SegmentContinuation::default()
+            }
             MediaRequest::Media(msn) => {
                 // A different part grid, a promoted full segment or a previously
                 // advanced audio track can all overlap the same media time.

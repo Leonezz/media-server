@@ -22,7 +22,7 @@ use crate::{
     fragment::{FragmentSample, FragmentTrackKind, TrackFragmentDefaults, resolve_moof_samples},
     timeline::{
         IndexedSample, PresentationEdit, compute_edit_shift_ns, expand_track_samples,
-        normalize_timelines, ticks_to_ns,
+        normalize_timelines_with_floor, ticks_to_ns,
     },
     track::{DecodedTrackConfig, build_stream_metadata, decode_sample_entry},
 };
@@ -280,6 +280,18 @@ impl DemuxTracks {
         -first
     }
 
+    pub(crate) fn timeline_shift_ns(&self) -> Option<i128> {
+        self.timeline_shift_ns
+    }
+
+    pub(crate) fn set_timeline_shift_ns(&mut self, shift: Option<i128>) {
+        self.timeline_shift_ns = shift;
+    }
+
+    pub(crate) fn reset_timeline(&mut self) {
+        self.timeline_shift_ns = None;
+    }
+
     /// Separately initialized renditions share a presentation clock. Account
     /// for both edit lists before either decoder normalizes its first sample.
     /// A replacement inherits the offset already used for delivered media.
@@ -377,10 +389,21 @@ impl DemuxTracks {
         // Normalizing decode preroll for unsigned MediaFrame timestamps must
         // not add to movie presentation duration.
         if !video_samples.is_empty() || !audio_samples.is_empty() {
-            tracks.timeline_shift_ns = Some(normalize_timelines(&mut [
-                &mut video_samples,
-                &mut audio_samples,
-            ]));
+            let mut floor_ns = 0i128;
+            if is_fragmented {
+                if video_samples.is_empty() {
+                    floor_ns =
+                        floor_ns.min(tracks.video.as_ref().map_or(0, |t| t.frag.edit_shift_ns));
+                }
+                if audio_samples.is_empty() {
+                    floor_ns =
+                        floor_ns.min(tracks.audio.as_ref().map_or(0, |t| t.frag.edit_shift_ns));
+                }
+            }
+            tracks.timeline_shift_ns = Some(normalize_timelines_with_floor(
+                &mut [&mut video_samples, &mut audio_samples],
+                floor_ns,
+            ));
         }
         Ok(IndexedTracks {
             tracks,

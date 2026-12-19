@@ -260,7 +260,7 @@ enum PendingReload {
 }
 
 pub(crate) enum MediaRequest {
-    Init,
+    Init(u64),
     Media(u64),
 }
 
