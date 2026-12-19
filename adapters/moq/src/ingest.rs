@@ -1,7 +1,8 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
@@ -20,7 +21,7 @@ use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LocHeaderView, LocProperty},
     msf::{MsfCatalog, MsfCatalogDocument, MsfTrack, MsfTrackRole},
-    primitives::{FullTrackName, GroupId, ObjectId},
+    primitives::{FullTrackName, GroupId, Location, ObjectId},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
@@ -34,8 +35,11 @@ use crate::{
     errors::{MoqAdapterError, MoqAdapterResult},
 };
 
-const MAX_PRE_CATALOG_OBJECTS: usize = 32;
-const MAX_PRE_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_PENDING_OBJECTS: usize = 64;
+pub const DEFAULT_MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_PENDING_TRACK_EXPIRY: Duration = Duration::from_secs(5);
+pub const DEFAULT_MAX_EXPECTED_TRACKS: usize = 32;
+const MAX_RETIRED_TRACKS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct MoqIngestItem {
@@ -64,6 +68,7 @@ struct PendingPreCatalogObject {
     object_id: ObjectId,
     properties: Vec<LocProperty>,
     payload: Bytes,
+    size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -99,17 +104,175 @@ impl TrackProgress {
 }
 
 /// Per-publication MSF and LOC depackager.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MoqIngestEngine {
     catalog: Option<MsfCatalog>,
+    last_catalog_location: Option<Location>,
     tracks: HashMap<String, IngestTrackBinding>,
     pre_catalog_queue: VecDeque<PendingPreCatalogObject>,
     pending_bytes: usize,
+    max_pending_objects: usize,
+    max_pending_bytes: usize,
+    pending_track_expiry: Duration,
+    max_expected_tracks: usize,
+    expected_tracks: HashMap<String, Instant>,
+    retired_tracks: VecDeque<String>,
+}
+
+impl Default for MoqIngestEngine {
+    fn default() -> Self {
+        Self::with_pending_limits(
+            DEFAULT_MAX_PENDING_OBJECTS,
+            DEFAULT_MAX_PENDING_BYTES,
+            DEFAULT_PENDING_TRACK_EXPIRY,
+        )
+    }
 }
 
 impl MoqIngestEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_pending_limits(
+        max_pending_objects: usize,
+        max_pending_bytes: usize,
+        pending_track_expiry: Duration,
+    ) -> Self {
+        Self {
+            catalog: None,
+            last_catalog_location: None,
+            tracks: HashMap::new(),
+            pre_catalog_queue: VecDeque::new(),
+            pending_bytes: 0,
+            max_pending_objects,
+            max_pending_bytes,
+            pending_track_expiry,
+            max_expected_tracks: DEFAULT_MAX_EXPECTED_TRACKS,
+            expected_tracks: HashMap::new(),
+            retired_tracks: VecDeque::new(),
+        }
+    }
+
+    pub fn with_max_expected_tracks(mut self, max_expected_tracks: usize) -> Self {
+        self.max_expected_tracks = max_expected_tracks;
+        self
+    }
+
+    fn is_retired_track(&self, track_name: &str) -> bool {
+        self.retired_tracks.iter().any(|name| name == track_name)
+    }
+
+    fn remove_retired_track(&mut self, track_name: &str) {
+        self.retired_tracks.retain(|name| name != track_name);
+    }
+
+    fn retire_pre_catalog_track(&mut self, track_name: String) {
+        if self.catalog.is_some() || self.is_retired_track(&track_name) {
+            return;
+        }
+        if self.retired_tracks.len() >= MAX_RETIRED_TRACKS {
+            self.retired_tracks.pop_front();
+        }
+        self.retired_tracks.push_back(track_name);
+    }
+
+    fn drop_pending_objects_for_track(&mut self, track_name: &str) -> usize {
+        let mut dropped = 0usize;
+        self.pre_catalog_queue.retain(|item| {
+            if item.track_name == track_name {
+                self.pending_bytes = self.pending_bytes.saturating_sub(item.size);
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+        dropped
+    }
+
+    pub fn next_expiry_deadline(&self) -> Option<Instant> {
+        self.expected_tracks.values().copied().min()
+    }
+
+    /// Register a track that the peer has announced/published before the catalog
+    /// revision declaring it arrives, so early objects stay buffered until expiry.
+    pub fn expect_track_at(&mut self, track_name: &str, now: Instant) {
+        if track_name == FullTrackName::CATALOG_TRACK_NAME || self.tracks.contains_key(track_name) {
+            return;
+        }
+        if !self.expected_tracks.contains_key(track_name) {
+            if self.expected_tracks.len() >= self.max_expected_tracks {
+                let _ = self.expire_pending(now);
+            }
+            if self.expected_tracks.len() >= self.max_expected_tracks {
+                return;
+            }
+        }
+        self.remove_retired_track(track_name);
+        if let Some(deadline) = now.checked_add(self.pending_track_expiry) {
+            self.expected_tracks
+                .entry(track_name.to_owned())
+                .or_insert(deadline);
+        }
+    }
+
+    /// Drop buffered objects belonging to expected tracks whose retention window expired.
+    pub fn expire_pending(&mut self, now: Instant) -> usize {
+        let expired: Vec<String> = self
+            .expected_tracks
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if expired.is_empty() {
+            return 0;
+        }
+        for name in &expired {
+            self.expected_tracks.remove(name);
+            if self.catalog.is_none() {
+                self.retire_pre_catalog_track(name.clone());
+            }
+        }
+        let expired_set: HashSet<&str> = expired.iter().map(String::as_str).collect();
+        let mut dropped = 0usize;
+        self.pre_catalog_queue.retain(|item| {
+            if expired_set.contains(item.track_name.as_str()) {
+                self.pending_bytes = self.pending_bytes.saturating_sub(item.size);
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+        dropped
+    }
+
+    /// Discard buffered objects for a cancelled/reset undeclared track.
+    pub fn discard_pending_track(&mut self, track_name: &str) -> usize {
+        self.expected_tracks.remove(track_name);
+        if self.catalog.is_none() && !self.tracks.contains_key(track_name) {
+            self.retire_pre_catalog_track(track_name.to_owned());
+        }
+        self.drop_pending_objects_for_track(track_name)
+    }
+
+    /// Drain any remaining buffered objects for tracks never declared before EOS.
+    pub fn finish(&mut self) -> usize {
+        let dropped = self.pre_catalog_queue.len();
+        self.pre_catalog_queue.clear();
+        self.pending_bytes = 0;
+        self.expected_tracks.clear();
+        self.retired_tracks.clear();
+        dropped
+    }
+
+    pub fn pending_objects(&self) -> usize {
+        self.pre_catalog_queue.len()
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
     }
 
     pub fn catalog(&self) -> Option<&MsfCatalog> {
@@ -126,6 +289,15 @@ impl MoqIngestEngine {
 
     /// Validate and prepare the entire snapshot before changing any live bindings.
     pub fn on_catalog_object(&mut self, payload: &[u8]) -> MoqAdapterResult<Vec<MoqIngestItem>> {
+        self.on_catalog_object_at(Instant::now(), payload)
+    }
+
+    /// Validate and apply a catalog snapshot/delta at explicit monotonic time `now`.
+    pub fn on_catalog_object_at(
+        &mut self,
+        now: Instant,
+        payload: &[u8],
+    ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
         let mut removed = std::collections::HashSet::new();
         let snap = match MsfCatalogDocument::from_json_slice(payload)
             .ctx(MoqAdapterError::ReadCatalog, |e| {
@@ -151,7 +323,14 @@ impl MoqIngestEngine {
                 next
             }
         };
-        let mut candidate = Self::default();
+        let mut candidate = Self::with_pending_limits(
+            self.max_pending_objects,
+            self.max_pending_bytes,
+            self.pending_track_expiry,
+        );
+        candidate.max_expected_tracks = self.max_expected_tracks;
+        candidate.last_catalog_location = self.last_catalog_location;
+        candidate.expected_tracks = self.expected_tracks.clone();
         let mut out = Vec::new();
         let mut meta = StreamMetadata::default();
         for (index, track) in snap.tracks.iter().enumerate() {
@@ -302,31 +481,72 @@ impl MoqIngestEngine {
                 },
             );
         }
+        for old_name in self.tracks.keys() {
+            if !candidate.tracks.contains_key(old_name) {
+                candidate.expected_tracks.remove(old_name);
+            }
+        }
+        for name in &removed {
+            candidate.expected_tracks.remove(name);
+        }
+        for active_name in candidate.tracks.keys() {
+            candidate.expected_tracks.remove(active_name);
+        }
+        let expired: Vec<String> = candidate
+            .expected_tracks
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in expired {
+            candidate.expected_tracks.remove(&name);
+        }
         candidate.catalog = Some(snap);
         let mut dropped = FailureCount::default();
         for item in self.pre_catalog_queue.drain(..) {
-            match candidate.on_media_object(
-                &item.track_name,
-                item.group_id,
-                item.object_id,
-                &item.properties,
-                item.payload,
-            ) {
-                Ok(frames) => out.extend(frames),
-                Err(error) => {
-                    if let Some(count) = dropped.record() {
-                        log_failure!(
-                            WARN,
-                            "moq.replay_early_object",
-                            &error,
-                            error.reason(),
-                            "invalid early MoQ object dropped",
-                            group_id = item.group_id.0,
-                            object_id = item.object_id.0,
-                            dropped = count
-                        );
+            if candidate.tracks.contains_key(&item.track_name) {
+                match candidate.on_media_object_at(
+                    now,
+                    &item.track_name,
+                    item.group_id,
+                    item.object_id,
+                    &item.properties,
+                    item.payload,
+                ) {
+                    Ok(frames) => out.extend(frames),
+                    Err(error) => {
+                        if let Some(count) = dropped.record() {
+                            log_failure!(
+                                WARN,
+                                "moq.replay_early_object",
+                                &error,
+                                error.reason(),
+                                "invalid early MoQ object dropped",
+                                group_id = item.group_id.0,
+                                object_id = item.object_id.0,
+                                dropped = count
+                            );
+                        }
                     }
                 }
+            } else if candidate.expected_tracks.contains_key(&item.track_name) {
+                candidate.pending_bytes = candidate.pending_bytes.saturating_add(item.size);
+                candidate.pre_catalog_queue.push_back(item);
+            } else if let Some(count) = dropped.record() {
+                let error = MoqAdapterError::UnknownTrack {
+                    group: item.group_id.0,
+                    object: item.object_id.0,
+                };
+                log_failure!(
+                    WARN,
+                    "moq.replay_early_object",
+                    &error,
+                    error.reason(),
+                    "invalid early MoQ object dropped",
+                    group_id = item.group_id.0,
+                    object_id = item.object_id.0,
+                    dropped = count
+                );
             }
         }
         *self = candidate;
@@ -342,9 +562,42 @@ impl MoqIngestEngine {
         properties: &[LocProperty],
         payload: Bytes,
     ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
+        self.on_media_object_at(
+            Instant::now(),
+            track_name,
+            group_id,
+            object_id,
+            properties,
+            payload,
+        )
+    }
+
+    /// Depackage a single media object at explicit monotonic time `now`.
+    pub fn on_media_object_at(
+        &mut self,
+        now: Instant,
+        track_name: &str,
+        group_id: GroupId,
+        object_id: ObjectId,
+        properties: &[LocProperty],
+        payload: Bytes,
+    ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
         if track_name == FullTrackName::CATALOG_TRACK_NAME {
-            return self.on_catalog_object(&payload);
+            let location = Location {
+                group: group_id,
+                object: object_id,
+            };
+            if self
+                .last_catalog_location
+                .is_some_and(|prev| location <= prev)
+            {
+                return Ok(Vec::new());
+            }
+            let items = self.on_catalog_object_at(now, &payload)?;
+            self.last_catalog_location = Some(location);
+            return Ok(items);
         }
+        let _ = self.expire_pending(now);
         if payload.is_empty() {
             return Ok(Vec::new());
         }
@@ -353,7 +606,9 @@ impl MoqIngestEngine {
         let loc_view = LocHeaderView::from_properties(properties);
 
         let mut provisional = None;
-        if !self.tracks.contains_key(track_name) && self.catalog.is_none() {
+        let can_buffer = (self.catalog.is_none() && !self.is_retired_track(track_name))
+            || self.expected_tracks.contains_key(track_name);
+        if !self.tracks.contains_key(track_name) && can_buffer {
             if let Some(codec) = &loc_view.codec_string
                 && codec.is_video()
                 && (loc_view.video_config.is_some()
@@ -377,10 +632,22 @@ impl MoqIngestEngine {
                         size = size.saturating_add(bytes.len());
                     }
                 }
-                if self.pre_catalog_queue.len() >= MAX_PRE_CATALOG_OBJECTS
-                    || self.pending_bytes.saturating_add(size) > MAX_PRE_CATALOG_BYTES
+                if self.pre_catalog_queue.len() >= self.max_pending_objects
+                    || self.pending_bytes.saturating_add(size) > self.max_pending_bytes
                 {
                     return Err(MoqAdapterError::PreCatalogLimit);
+                }
+                if self.catalog.is_none() {
+                    if !self.expected_tracks.contains_key(track_name)
+                        && self.expected_tracks.len() >= self.max_expected_tracks
+                    {
+                        return Err(MoqAdapterError::PreCatalogLimit);
+                    }
+                    if let Some(deadline) = now.checked_add(self.pending_track_expiry) {
+                        self.expected_tracks
+                            .entry(track_name.to_owned())
+                            .or_insert(deadline);
+                    }
                 }
                 self.pending_bytes += size;
                 self.pre_catalog_queue.push_back(PendingPreCatalogObject {
@@ -389,6 +656,7 @@ impl MoqIngestEngine {
                     object_id,
                     properties: properties.to_vec(),
                     payload,
+                    size,
                 });
                 return Ok(Vec::new());
             }
@@ -672,6 +940,9 @@ impl MoqIngestEngine {
             .collect();
         if let Some(new) = provisional {
             self.tracks.insert(track_name.to_owned(), new);
+            self.expected_tracks.remove(track_name);
+            self.remove_retired_track(track_name);
+            let _ = self.drop_pending_objects_for_track(track_name);
         }
         Ok(frames)
     }

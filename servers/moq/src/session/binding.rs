@@ -113,6 +113,17 @@ impl SessionBindings {
         self.bound.as_ref()?.ingest.as_ref()
     }
 
+    pub(super) fn next_ingest_expiry(&self) -> Option<Instant> {
+        self.ingest().and_then(Ingest::next_expiry_deadline)
+    }
+
+    pub(super) fn expire_pending_ingest(&mut self, now: Instant) -> usize {
+        match self.bound.as_mut().and_then(|b| b.ingest.as_mut()) {
+            Some(ingest) => ingest.expire_pending(now),
+            None => 0,
+        }
+    }
+
     pub(super) fn egress(&self) -> Option<&Egress> {
         self.bound.as_ref()?.egress.as_ref()
     }
@@ -156,7 +167,7 @@ impl SessionBindings {
         queue.dispatch(self, moqt, now, event);
         while !queue.is_idle() {
             let result = queue.next().await;
-            queue.complete(self, moqt, result);
+            queue.complete(self, moqt, now, result);
         }
     }
 
@@ -229,6 +240,7 @@ impl SessionBindings {
                     }
                     ingest.push_object(
                         moqt,
+                        now,
                         track,
                         track_alias,
                         group_id,
@@ -248,8 +260,13 @@ impl SessionBindings {
                 }
             }
             MoqtSessionEvent::RequestCancelled { request_id } => {
-                if let Some(egress) = self.bound.as_mut().and_then(|b| b.egress.as_mut()) {
-                    egress.cancel(request_id);
+                if let Some(bound) = self.bound.as_mut() {
+                    if let Some(egress) = bound.egress.as_mut() {
+                        egress.cancel(request_id);
+                    }
+                    if let Some(ingest) = bound.ingest.as_mut() {
+                        ingest.cancel_track(request_id);
+                    }
                 }
             }
             // Live publishers can shed an old GOP under congestion. No FIN
@@ -281,6 +298,7 @@ impl SessionBindings {
     fn commit(
         &mut self,
         moqt: &mut MoqtSessionEngine,
+        now: Instant,
         work: Admission,
         grant: Grant,
         resource: Prepared,
@@ -294,8 +312,15 @@ impl SessionBindings {
                 ingest.subscribe_catalog(moqt);
             }
             MoqtSessionEvent::PublishRequested { request, .. } => {
-                self.publisher(&request.track.namespace, grant, resource)?
-                    .accept_track(moqt, request);
+                if !self
+                    .publisher(&request.track.namespace, grant, resource)?
+                    .accept_track(moqt, now, request)
+                {
+                    return Err(Rejection::new(
+                        RequestErrorCode::NotSupported,
+                        "too many published tracks",
+                    ));
+                }
             }
             MoqtSessionEvent::SubscribeRequested { request, .. } => {
                 let kind = standard_track(&request.track.name)?;
