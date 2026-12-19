@@ -87,27 +87,27 @@ pub fn media_frame_to_rtp_packetizer_item(
                         nal_units.push(
                             set.parameter_set
                                 .try_to_nalu()
-                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                                .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
                         );
                     }
                     for set in record.picture_parameter_sets {
                         nal_units.push(
                             set.parameter_set
                                 .try_to_nalu()
-                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                                .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
                         );
                     }
                 } else {
                     if let Some(sps) = h264_cfg.sps {
                         nal_units.push(
                             sps.try_to_nalu()
-                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                                .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
                         );
                     }
                     if let Some(pps) = h264_cfg.pps {
                         nal_units.push(
                             pps.try_to_nalu()
-                                .at(CodecCommonError::EncodeH264ParameterSet)?,
+                                .diagnose(CodecCommonError::EncodeH264ParameterSet)?,
                         );
                     }
                 }
@@ -128,7 +128,7 @@ pub fn media_frame_to_rtp_packetizer_item(
                             for raw in &array.nalus {
                                 nal_units.push(
                                     HevcNalUnit::decode_exact(raw.clone())
-                                        .at(CodecCommonError::HevcCodec)?,
+                                        .diagnose(CodecCommonError::HevcCodec)?,
                                 );
                             }
                         }
@@ -147,7 +147,7 @@ pub fn media_frame_to_rtp_packetizer_item(
                         .as_ref()
                         .map(codec_av1::obu::Av1Obu::try_from)
                         .transpose()
-                        .at(CodecCommonError::Av1Codec)?
+                        .diagnose(CodecCommonError::Av1Codec)?
                         .map(|o| codec_av1::obu::encode_av1_obus(&[o]))
                 };
                 config_obus.map(|obus| {
