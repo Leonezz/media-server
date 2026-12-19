@@ -91,7 +91,7 @@ impl RtpMediaParameters {
                 .packetization_mode(PacketizationMode::NonInterleaved)
                 .build()
                 .to_string(),
-            VideoConfig::Hevc(hevc) => RtpHevcFmtp::from(hevc.as_ref()).to_string(),
+            VideoConfig::Hevc(hevc) => RtpHevcFmtp::try_from(hevc.as_ref())?.to_string(),
             VideoConfig::Av1(av1) => RtpAv1Fmtp::from(&av1.av1c).to_string(),
             VideoConfig::Vp8(_) => String::new(),
             VideoConfig::Vp9(vp9) => format!("profile-id={}", vp9.vpcc.profile.as_u8()),

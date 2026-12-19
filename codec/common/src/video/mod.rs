@@ -12,7 +12,7 @@ use codec_h264::{
 };
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
-    nalu::{HevcNalUnit, HevcNaluType},
+    nalu::HevcNaluType,
     params::{HevcPps, HevcSps, HevcVps},
 };
 use codec_vp8::{
@@ -118,7 +118,7 @@ impl HevcVideoConfig {
             || self.hvcc.as_ref().is_some_and(|h| {
                 h.arrays
                     .iter()
-                    .any(|a| a.nal_unit_type == HevcNaluType::VpsNut)
+                    .any(|a| a.nal_unit_type == HevcNaluType::VpsNut && !a.nalus.is_empty())
             })
     }
 
@@ -127,36 +127,8 @@ impl HevcVideoConfig {
             || self.hvcc.as_ref().is_some_and(|h| {
                 h.arrays
                     .iter()
-                    .any(|a| a.nal_unit_type == HevcNaluType::PpsNut)
+                    .any(|a| a.nal_unit_type == HevcNaluType::PpsNut && !a.nalus.is_empty())
             })
-    }
-
-    /// Return the stored `HEVCDecoderConfigurationRecord`, or synthesize one from `(vps, sps, pps)` if `sps` is present.
-    pub fn to_or_get_hvcc(&self) -> Option<HevcDecoderConfigurationRecord> {
-        if let Some(ref hvcc) = self.hvcc {
-            return Some(hvcc.clone());
-        }
-        let sps = self.sps.as_ref()?;
-        let vps_nalus = self
-            .vps
-            .as_ref()
-            .and_then(|v| HevcNalUnit::from(v).encode_to_bytes().ok())
-            .into_iter()
-            .collect();
-        let sps_nalus = HevcNalUnit::from(sps)
-            .encode_to_bytes()
-            .ok()
-            .into_iter()
-            .collect();
-        let pps_nalus = self
-            .pps
-            .as_ref()
-            .and_then(|p| HevcNalUnit::from(p).encode_to_bytes().ok())
-            .into_iter()
-            .collect();
-        Some(HevcDecoderConfigurationRecord::from_parameter_sets(
-            vps_nalus, sps_nalus, pps_nalus, sps,
-        ))
     }
 }
 
@@ -429,33 +401,6 @@ impl From<HevcVideoConfig> for VideoConfig {
     }
 }
 
-impl From<HevcDecoderConfigurationRecord> for VideoConfig {
-    fn from(value: HevcDecoderConfigurationRecord) -> Self {
-        use wire_codec::WireDecode;
-        let sets = |kind| {
-            value
-                .arrays
-                .iter()
-                .filter(move |a| a.nal_unit_type == kind)
-                .flat_map(|a| &a.nalus)
-                .filter_map(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
-        };
-        let pps = sets(HevcNaluType::PpsNut).find_map(|n| HevcPps::try_from(n).ok());
-        let sps = sets(HevcNaluType::SpsNut)
-            .filter_map(|n| HevcSps::try_from(n).ok())
-            .find(|s| pps.as_ref().is_none_or(|p| p.sps_id == s.sps_id));
-        let vps = sets(HevcNaluType::VpsNut)
-            .filter_map(|n| HevcVps::try_from(n).ok())
-            .find(|v| sps.as_ref().is_none_or(|s| s.vps_id == v.vps_id));
-        Self::from(HevcVideoConfig {
-            vps,
-            sps,
-            pps,
-            hvcc: Some(value),
-        })
-    }
-}
-
 impl From<Av1VideoConfig> for VideoConfig {
     fn from(value: Av1VideoConfig) -> Self {
         Self::Av1(Box::new(value))
@@ -578,6 +523,74 @@ mod tests {
     use wire_codec::WireDecode;
 
     use super::*;
+
+    #[test]
+    fn hvcc_installs_the_pps_chain_without_skipping_other_broken_entries() {
+        use codec_hevc::{errors::HevcCodecError, params::HevcSpsId};
+        use std::num::NonZeroU32;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let dim = NonZeroU32::new(192).unwrap();
+        let sps = HevcSps::minimal_main(dim, dim, Default::default());
+        let mut other = sps;
+        other.sps_id = HevcSpsId::try_new(1).unwrap();
+        other.pic_width_in_luma_samples = NonZeroU32::new(384).unwrap();
+        let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+            vec![],
+            vec![
+                other.to_nalu().encode_to_bytes().unwrap(),
+                sps.to_nalu().encode_to_bytes().unwrap(),
+            ],
+            vec![HevcPps::default().to_nalu().encode_to_bytes().unwrap()],
+            &sps,
+        )
+        .unwrap();
+        record.length_size = codec_hevc::hvcc::HevcNaluLengthSize::TwoBytes;
+        let value = VideoConfig::try_from(record.clone()).unwrap();
+        assert_eq!(value.dimensions(), Some((192, 192)));
+        let VideoConfig::Hevc(cfg) = value else {
+            unreachable!()
+        };
+        assert_eq!(cfg.hvcc.as_ref(), Some(&record));
+        assert!(cfg.vps.is_none());
+
+        let mut broken = record.clone();
+        broken.arrays[1].nalus.push(Bytes::from_static(&[0x44, 1]));
+        let raw = broken.encode_to_bytes().unwrap();
+        let parsed = HevcDecoderConfigurationRecord::decode_exact(raw).unwrap();
+        assert_eq!(parsed, broken);
+        let error = VideoConfig::try_from(parsed).unwrap_err();
+        assert!(find_source::<HevcCodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error).to_string();
+        for part in [
+            "codec.read_hvcc",
+            "length_size=2",
+            "codec.hevc_parameter",
+            "kind=pps",
+            "array=1",
+            "index=1",
+        ] {
+            assert!(report.contains(part), "{report}");
+        }
+
+        let mut conflict = record.clone();
+        other.sps_id = HevcSpsId::ZERO;
+        conflict.arrays[0].nalus[0] = other.to_nalu().encode_to_bytes().unwrap();
+        let error = VideoConfig::try_from(conflict).unwrap_err();
+        assert_eq!(
+            DiagnosticReport::capture(&error).code(),
+            "codec.hevc_conflict"
+        );
+        record.arrays[0].nalus.pop();
+        let error = VideoConfig::try_from(record.clone()).unwrap_err();
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "codec.hevc_reference");
+        assert!(report.to_string().contains("target_id=0"));
+        record.arrays.clear();
+        let empty = VideoConfig::try_from(record).unwrap();
+        assert_eq!(empty.dimensions(), None);
+        assert_eq!(empty.nalu_length_size(), Some(2));
+    }
 
     #[test]
     fn av1_configuration_keeps_absence_corruption_and_synthesis_errors_distinct() {

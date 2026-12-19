@@ -793,12 +793,13 @@ mod tests {
             .collect();
         let sps =
             HevcSps::from_nalu(&HevcNalUnit::decode_exact(units[1].clone()).unwrap()).unwrap();
-        let config = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let config = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![units[0].clone()],
             vec![units[1].clone()],
             vec![units[2].clone()],
             &sps,
         )
+        .unwrap()
         .encode_to_bytes()
         .unwrap();
         let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
@@ -841,12 +842,13 @@ mod tests {
             NonZeroU32::new(360).unwrap(),
             Default::default(),
         );
-        let mut hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
+        let mut hvcc = HevcDecoderConfigurationRecord::try_from_parameter_sets(
             vec![],
             vec![sps.to_nalu().encode_to_bytes().unwrap()],
             vec![HevcPps::default().to_nalu().encode_to_bytes().unwrap()],
             &sps,
-        );
+        )
+        .unwrap();
         hvcc.length_size = HevcNaluLengthSize::TwoBytes;
         let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
         push_video_tag(&mut flv, 0, b"\x90hvc1", &hvcc.encode_to_bytes().unwrap());

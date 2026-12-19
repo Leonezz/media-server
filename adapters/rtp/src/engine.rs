@@ -282,24 +282,25 @@ impl RtpIngestTrackEngine {
 
         for item in self.depacketizer.try_dump() {
             let item_rtp_ts = item.rtp_timestamp();
-            let inband = match extract_inband_video_config(&item) {
-                Ok(config) => config,
-                Err(error) => {
-                    if let Some(count) = self.rejected_config.record() {
-                        log_failure!(
-                            WARN,
-                            "rtp.read_configuration",
-                            &error,
-                            error.diagnostic_or("rtp.configuration"),
-                            "RTP discarded an access unit with invalid video configuration",
-                            rtp_timestamp = item_rtp_ts,
-                            count = count
-                        );
+            let inband =
+                match extract_inband_video_config(&item, self.last_inband_config_sig.as_deref()) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        if let Some(count) = self.rejected_config.record() {
+                            log_failure!(
+                                WARN,
+                                "rtp.read_configuration",
+                                &error,
+                                error.diagnostic_or("rtp.configuration"),
+                                "RTP discarded an access unit with invalid video configuration",
+                                rtp_timestamp = item_rtp_ts,
+                                count = count
+                            );
+                        }
+                        out.rejected_units.push((item_rtp_ts, error));
+                        continue;
                     }
-                    out.rejected_units.push((item_rtp_ts, error));
-                    continue;
-                }
-            };
+                };
             let clock = self.clock.get_or_insert_with(|| {
                 crate::RtpMediaClock::new(item_rtp_ts, self.timestamp_offset_ns)
             });
@@ -329,18 +330,12 @@ impl RtpIngestTrackEngine {
                 {
                     self.last_dimensions = Some(dims);
                 }
-                let changed = self
-                    .last_inband_config_sig
-                    .as_ref()
-                    .is_none_or(|prev| prev.as_slice() != sig.as_slice());
-                if changed {
-                    self.last_inband_config_sig = Some(sig);
-                    out.inband_config_updated = true;
-                    out.frames.push(RtpIngestFrame {
-                        frame: config_frame.with_video_layer(self.layer_id.clone()),
-                        rtp_timestamp: Some(item_rtp_ts),
-                    });
-                }
+                self.last_inband_config_sig = Some(sig);
+                out.inband_config_updated = true;
+                out.frames.push(RtpIngestFrame {
+                    frame: config_frame.with_video_layer(self.layer_id.clone()),
+                    rtp_timestamp: Some(item_rtp_ts),
+                });
             }
 
             let frame = frame_from_rtp(item, pts_ns, self.clock_rate, self.aac_channels)
@@ -889,6 +884,62 @@ mod tests {
         assert!(out.frames.is_empty());
         assert_eq!(out.rejected_packets.len(), 1);
         assert_eq!(out.rejected_packets[0].0, 10);
+    }
+
+    #[test]
+    fn hevc_configuration_survives_a_rejected_update_in_the_same_drain() {
+        use codec_hevc::params::{HevcPps, HevcSps, HevcSpsId};
+        use std::num::NonZeroU32;
+        use wire_codec::WireEncode;
+
+        let map = RtpMap {
+            payload_type: 96,
+            encoding_name: "H265".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let mut ingest =
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, None, 64, Duration::ZERO)
+                .unwrap();
+        let parameter = |seq, ts, payload| {
+            let mut pkt = rtp_packet(5, seq, ts, 96, &[]);
+            pkt.header.marker = false;
+            pkt.payload = payload;
+            pkt
+        };
+        let size = NonZeroU32::new(128).unwrap();
+        let sps = HevcSps::minimal_main(size, size, Default::default());
+        let pps = HevcPps::default();
+        let invalid = HevcPps {
+            sps_id: HevcSpsId::try_new(1).unwrap(),
+            ..pps
+        };
+        let idr = |seq, ts| rtp_packet(5, seq, ts, 96, &[0x26, 1, 0xaa]);
+        let out = ingest.feed_ordered_packets(vec![
+            parameter(4, 100, sps.to_nalu().encode_to_bytes().unwrap()),
+            parameter(5, 100, pps.to_nalu().encode_to_bytes().unwrap()),
+            idr(6, 100),
+            parameter(7, 200, invalid.to_nalu().encode_to_bytes().unwrap()),
+            idr(8, 200),
+            idr(9, 300),
+        ]);
+        assert_eq!(out.rejected_packets.len(), 1);
+        let (seq, error) = &out.rejected_packets[0];
+        assert_eq!(*seq, 8);
+        assert_eq!(error.diagnostic().unwrap().code(), "codec.hevc_reference");
+        assert!(out.rejected_units.is_empty());
+        assert_eq!(ingest.last_dimensions(), Some((128, 128)));
+        assert_eq!(out.frames.len(), 3);
+        assert!(matches!(
+            out.frames[0].frame,
+            MediaFrame::VideoConfig { .. }
+        ));
+        for (frame, ts) in out.frames[1..].iter().zip([100, 300]) {
+            assert_eq!(frame.rtp_timestamp, Some(ts));
+            assert!(matches!(&frame.frame, MediaFrame::Video {
+                payload: VideoFrameUnit::Hevc { nal_units }, ..
+            } if nal_units.len() == 3 && nal_units[1] == pps.to_nalu()));
+        }
     }
 
     #[test]

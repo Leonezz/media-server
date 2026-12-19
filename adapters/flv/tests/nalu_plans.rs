@@ -66,7 +66,7 @@ fn hvcc(width: u8) -> HevcDecoderConfigurationRecord {
     let mut other = sps;
     other.sps_id = HevcSpsId::try_new(1).unwrap();
     other.pic_width_in_luma_samples = NonZeroU32::new(640).unwrap();
-    let mut record = HevcDecoderConfigurationRecord::from_parameter_sets(
+    let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
         vec![
             HevcNalUnit::from(&HevcVps::default())
                 .encode_to_bytes()
@@ -82,14 +82,15 @@ fn hvcc(width: u8) -> HevcDecoderConfigurationRecord {
                 .unwrap(),
         ],
         &sps,
-    );
+    )
+    .unwrap();
     record.length_size = HevcNaluLengthSize::try_from_minus_one(width - 1).unwrap();
     record
 }
 fn config(codec: VideoCodecCommon, width: u8) -> MediaFrame {
     let config = match codec {
         VideoCodecCommon::AVC => VideoConfig::from(avcc(width)),
-        VideoCodecCommon::HEVC => VideoConfig::from(hvcc(width)),
+        VideoCodecCommon::HEVC => VideoConfig::try_from(hvcc(width)).unwrap(),
         _ => unreachable!(),
     };
     MediaFrame::VideoConfig {
@@ -255,16 +256,23 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             let mut properties = obj.properties.clone();
             properties.retain(|p| !matches!(p, LocProperty::VideoConfig(_)));
             properties.push(LocProperty::VideoConfig(Bytes::from(target)));
-            assert!(matches!(
-                receiver.on_media_object(
+            let err = receiver
+                .on_media_object(
                     obj.track.track_name(),
                     obj.group_id,
                     obj.object_id,
                     &properties,
-                    obj.payload.clone()
-                ),
-                Err(moq_adapter::errors::MoqAdapterError::Wire(
-                    wire_codec::WireCodecError::InvalidData("zero-length NAL unit")
+                    obj.payload.clone(),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                moq_adapter::errors::MoqAdapterError::DecodeVideoObject(_)
+            ));
+            assert!(matches!(
+                yams_diagnostics::find_source::<wire_codec::WireCodecError>(&err),
+                Some(wire_codec::WireCodecError::InvalidData(
+                    "zero-length NAL unit"
                 ))
             ));
             properties.pop();
@@ -340,6 +348,48 @@ fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan()
             bytes(&large)
         );
     }
+}
+
+#[test]
+fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
+    use codec_hevc::{errors::HevcCodecError, params::HevcBitDepth};
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let mut mux = FlvMuxState::default();
+    let mut moq = MoqEgressEngine::new(2);
+    let good = config(VideoCodecCommon::HEVC, 1);
+    mux.mux(&good, true).unwrap();
+    moq.push_frame(&good).unwrap();
+    let catalog = moq.latest_catalog_object().unwrap().payload.clone();
+    let mut bad = good.clone();
+    let MediaFrame::VideoConfig { config, .. } = &mut bad else {
+        unreachable!()
+    };
+    let VideoConfig::Hevc(parsed) = config.as_mut() else {
+        unreachable!()
+    };
+    parsed.hvcc = None;
+    parsed.sps.as_mut().unwrap().bit_depth_luma = HevcBitDepth::try_new(16).unwrap();
+    let flv_error = mux.mux(&bad, true).unwrap_err();
+    let moq_error = moq.push_frame(&bad).unwrap_err();
+    for error in [&flv_error as &(dyn std::error::Error + 'static), &moq_error] {
+        assert!(matches!(
+            find_source::<HevcCodecError>(error),
+            Some(HevcCodecError::HvccBitDepth {
+                field: "bit_depth_luma",
+                ..
+            })
+        ));
+        assert_eq!(
+            DiagnosticReport::capture(error).code(),
+            "hevc.hvcc_bit_depth"
+        );
+    }
+    assert_eq!(moq.latest_catalog_object().unwrap().payload, catalog);
+    let frame = sample(VideoCodecCommon::HEVC, 0);
+    assert!(mux.mux(&frame, true).is_err());
+    mux.mux(&good, true).unwrap();
+    mux.mux(&frame, true).unwrap();
 }
 
 #[test]

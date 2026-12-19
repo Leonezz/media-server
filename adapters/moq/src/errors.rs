@@ -1,10 +1,17 @@
 use std::io;
 
 use thiserror::Error;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum MoqAdapterError {
+    #[context]
+    #[error("failed to decode a video object")]
+    DecodeVideoObject,
+    #[context]
+    #[error("invalid video NAL unit")]
+    DecodeNalu,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("moq format error: {0}")]
@@ -47,7 +54,9 @@ impl MoqAdapterError {
     /// Only export reviewed identifiers and numeric coordinates from untrusted tracks.
     pub fn reason(&self) -> Reason {
         match self {
-            Self::Io(_) => reason!("moq.io"),
+            Self::DecodeVideoObject(e) => e.diagnostic_or("moq.video_object"),
+            Self::DecodeNalu(e) => e.diagnostic_or("moq.nalu"),
+            Self::Io(e) => e.diagnostic_or("moq.io"),
             Self::Format(_) => reason!("moq.invalid_format"),
             Self::UnknownTrack(_) => reason!("moq.unknown_track"),
             Self::Timestamp { group, object, .. } => {

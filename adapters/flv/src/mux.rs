@@ -263,7 +263,7 @@ fn video_config(
             )
         }
         VideoConfig::Hevc(cfg) => {
-            let record = cfg.to_or_get_hvcc().ok_or_else(|| missing("hevc"))?;
+            let record = cfg.to_or_get_hvcc()?.ok_or_else(|| missing("hevc"))?;
             (
                 record.encode_to_bytes()?,
                 Some(record.length_size.byte_len()),
