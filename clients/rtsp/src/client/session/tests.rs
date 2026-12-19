@@ -211,6 +211,14 @@ async fn teardown_skipped_when_outbound_pending_or_transport_error() {
 #[tokio::test(start_paused = true)]
 async fn publish_eof_surfaces_flush_error_and_teardown_bounds_wait_honors_stop_and_allows_clean_eof()
  {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let config = RtspClientConfig {
         connect_timeout: Duration::from_secs(5),
         engine: RtspClientEngineConfig {
@@ -294,6 +302,9 @@ async fn publish_eof_surfaces_flush_error_and_teardown_bounds_wait_honors_stop_a
         );
         assert!(matches!(res, Ok(Exit::Complete)));
         assert_eq!(elapsed, Duration::from_millis(600));
+        let output = logs.contents();
+        assert!(output.contains("rtsp.teardown_timeout"), "{output}");
+        assert!(output.contains("timeout_ms=600"), "{output}");
     }
 
     // 4. ClientControl::Stop during stalled TEARDOWN aborts wait immediately.
@@ -534,7 +545,7 @@ impl Media for SlowDrainPullMedia {
         }
     }
 
-    async fn finish(&mut self) -> RtspClientResult<()> {
+    async fn finish(&mut self) -> ClientUtilsResult<()> {
         while self.buffered > 0 {
             tokio::time::sleep(self.step_delay).await;
             self.buffered -= 1;
@@ -547,6 +558,14 @@ impl Media for SlowDrainPullMedia {
 
 #[tokio::test(start_paused = true)]
 async fn teardown_exits_immediately_on_non_200_response_without_waiting_for_sleep() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let config = RtspClientConfig {
         connect_timeout: Duration::from_secs(5),
         engine: RtspClientEngineConfig {
@@ -591,6 +610,9 @@ async fn teardown_exits_immediately_on_non_200_response_without_waiting_for_slee
         Duration::ZERO,
         "non-200 TEARDOWN response must exit immediately instead of waiting 2s"
     );
+    let output = logs.contents();
+    assert_eq!(output.matches("status=454").count(), 1, "{output}");
+    assert!(!output.contains("sess-1"), "{output}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -711,6 +733,47 @@ async fn post_tcp_eof_slow_sink_drain_suppresses_read_idle_timeout_and_honors_st
         // VideoConfig + 2 video frames = 3 items * 700ms + 700ms finish_delay >= 2100ms (>> 400ms read_timeout)
         assert!(start.elapsed() >= Duration::from_millis(2100));
         assert!(media.delivered >= 2);
+    }
+
+    // A partial interleaved header cannot discard a previously accepted packet.
+    {
+        let config = make_config();
+        let (client_io, mut server_io) = duplex(16384);
+        let mut session = build_duplex_session(client_io, &config, None);
+        let mut media = SlowDrainPullMedia {
+            capacity: 8,
+            buffered: 0,
+            delivered: 0,
+            step_delay: Duration::from_millis(700),
+            finish_delay: Duration::from_millis(700),
+        };
+        let server = async {
+            complete_play_handshake(&mut server_io, &mut BytesMut::new()).await;
+            let mut egress =
+                rtp_adapter::engine::RtpEgressTrackEngine::from_sdp(0x1234, &rtpmap, None, 1200)
+                    .unwrap();
+            server_io
+                .write_all(&encode_interleaved_vp8_frame(&mut egress, 0))
+                .await
+                .unwrap();
+            server_io.write_all(&[b'$', 0, 0]).await.unwrap();
+            drop(server_io);
+        };
+        let mut tap = NoopTap;
+        let mut controls = None;
+        let (res, ()) = tokio::join!(
+            session.drive(&config, &mut tap, &mut media, &mut controls),
+            server
+        );
+        assert!(matches!(
+            res,
+            Err(RtspClientError::UnexpectedEof(
+                "partial RTSP message or interleaved frame"
+            ))
+        ));
+        assert_eq!(media.buffered, 0);
+        assert_eq!(media.delivered, session.engine.frames_received() as usize);
+        assert!(media.delivered > 0);
     }
 
     // 2. ClientControl::Stop during post-EOF media.finish() aborts immediately despite non-Stop commands!

@@ -1,7 +1,7 @@
 use std::io;
 
 use thiserror::Error;
-use yams_diagnostics::{Reason, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 use crate::dial::DialStage;
 
@@ -110,7 +110,7 @@ impl ClientUtilsError {
             DialStage::Protocol => "protocol",
         };
         match self {
-            Self::Io(_) => reason!("client.io"),
+            Self::Io(error) => error.diagnostic_or("client.io"),
             Self::InvalidUrl(_) | Self::UrlParse(_) => reason!("client.invalid_url"),
             Self::TlsInit(_) | Self::TlsHandshake(_) | Self::ServerName(_) => {
                 reason!("client.tls")
@@ -145,7 +145,14 @@ impl ClientUtilsError {
             Self::RedirectLimitExceeded(limit) => reason!("http.redirect_limit", limit = *limit),
             Self::AuthChallenge(_) => reason!("http.auth_challenge"),
             #[cfg(feature = "media-sink")]
-            Self::Delivery(_) => reason!("client.delivery"),
+            Self::Delivery(error) => {
+                use media_core::delivery::DeliveryError;
+                match error {
+                    DeliveryError::FrameTooLarge => reason!("client.frame_too_large"),
+                    DeliveryError::RecoveryTimeout => reason!("client.recovery_timeout"),
+                    DeliveryError::Overloaded => reason!("client.delivery_overloaded"),
+                }
+            }
             #[cfg(feature = "media-sink")]
             Self::Limits(_) => reason!("client.invalid_budget"),
             Self::Cancelled => reason!("client.cancelled"),

@@ -204,25 +204,22 @@ impl ClientError {
         use cmaf_client::errors::CmafClientError;
         use dash_client::errors::DashClientError;
         use hls_client::errors::HlsClientError;
-        use httpflv_client::errors::HttpFlvClientError;
         use httpfmp4_client::errors::HttpFmp4ClientError;
 
         match self {
-            Self::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status })
-            | Self::HttpFmp4(HttpFmp4ClientError::UnexpectedHttpStatus { status })
+            Self::HttpFmp4(HttpFmp4ClientError::UnexpectedHttpStatus { status })
             | Self::Cmaf(CmafClientError::UnexpectedHttpStatus { status })
             | Self::Hls(HlsClientError::UnexpectedHttpStatus { status })
             | Self::Dash(DashClientError::UnexpectedHttpStatus { status }) => {
                 reason!("http.status", status = *status)
             }
-            Self::HttpFlv(HttpFlvClientError::ReadIdleTimeout(_))
-            | Self::HttpFmp4(HttpFmp4ClientError::ReadIdleTimeout(_))
+            Self::HttpFmp4(HttpFmp4ClientError::ReadIdleTimeout(_))
             | Self::Hls(HlsClientError::ReadIdleTimeout(_))
             | Self::Dash(DashClientError::ReadIdleTimeout(_))
             | Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }
-            Self::HttpFlv(_) => reason!("client.httpflv"),
+            Self::HttpFlv(error) => error.diagnostic_or("client.httpflv"),
             Self::HttpFmp4(_) => reason!("client.httpfmp4"),
             Self::Cmaf(_) => reason!("client.cmaf"),
             Self::Hls(_) => reason!("client.hls"),

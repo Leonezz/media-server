@@ -28,6 +28,8 @@ media-core = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
+tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 client-utils = { workspace = true, features = ["test-support"] }
 server-utils={workspace=true}

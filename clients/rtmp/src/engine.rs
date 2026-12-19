@@ -163,6 +163,8 @@ pub struct RtmpClientEngine {
     last_rx_at: Instant,
     pending_write_since: Option<Instant>,
     events: VecDeque<RtmpClientEvent>,
+    // An aggregate may yield whole tags before a later tag fails.
+    after_events: Option<Box<RtmpClientError>>,
 }
 
 impl RtmpClientEngine {
@@ -198,6 +200,7 @@ impl RtmpClientEngine {
             last_rx_at: now,
             pending_write_since: None,
             events: VecDeque::new(),
+            after_events: None,
         }
     }
 
@@ -355,6 +358,10 @@ impl RtmpClientEngine {
         if let Some(ev) = self.events.pop_front() {
             return Ok(Some(ev));
         }
+        if let Some(error) = self.after_events.take() {
+            self.phase = RtmpClientPhase::Closed;
+            return Err(*error);
+        }
         if self.phase == RtmpClientPhase::Closed {
             return Ok(None);
         }
@@ -418,7 +425,13 @@ impl RtmpClientEngine {
                 self.flush_writer_to_out_buf(now);
                 return Ok(None);
             };
-            self.process_chunk(now, step, tap)?;
+            if let Err(error) = self.process_chunk(now, step, tap) {
+                let Some(first) = self.events.pop_front() else {
+                    return Err(error);
+                };
+                self.after_events = Some(Box::new(error));
+                return Ok(Some(first));
+            }
             self.flush_writer_to_out_buf(now);
             if !self.events.is_empty() || self.phase == RtmpClientPhase::Closed {
                 return Ok(self.events.pop_front());

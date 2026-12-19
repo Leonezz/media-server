@@ -289,17 +289,16 @@ impl FlvStreamDemuxEngine {
     /// Validate clean stream termination at EOF (ensuring the FLV header was received and no
     /// truncated trailing tag bytes remain buffered).
     pub fn finish_eof(&self) -> HttpFlvClientResult<()> {
-        if self.phase == DemuxPhase::WaitingFlvHeader {
-            return Err(HttpFlvClientError::UnexpectedEof(
-                "HTTP-FLV stream ended before FLV file header completed",
-            ));
-        }
-        if !self.buf.is_empty() {
-            return Err(HttpFlvClientError::UnexpectedEof(
-                "HTTP-FLV stream ended with truncated FLV tag bytes",
-            ));
-        }
-        Ok(())
+        let stage = match self.phase {
+            DemuxPhase::WaitingFlvHeader => "header",
+            DemuxPhase::StreamingTags if self.buf.is_empty() => return Ok(()),
+            DemuxPhase::StreamingTags => "tag",
+        };
+        Err(HttpFlvClientError::UnexpectedEof {
+            stage,
+            offset: self.bytes_received - self.buf.len() as u64,
+            buffered: self.buf.len(),
+        })
     }
 }
 
@@ -811,6 +810,57 @@ mod tests {
         assert_eq!(lineages, vec![(0, 0), (1, 0), (2, 1), (3, 1)]);
     }
 
+    #[tokio::test]
+    async fn ordered_pull_delivers_the_valid_prefix_before_corruption_or_truncation() {
+        use crate::client::{HttpFlvClient, HttpFlvClientConfig};
+        use client_utils::{
+            http::{native::NativeHttp1Backend, serve_get_responses},
+            sink::{SessionOptions, frame_channel},
+        };
+        use futures::StreamExt;
+        let meta = MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(StreamMetadata::default()),
+        };
+        let tag = flv_adapter::media_frame_to_flv_tag(&meta, 4).unwrap();
+        let good = encode_flv_stream(false, false, &[tag]);
+        for truncated in [true, false] {
+            let mut wire = good.to_vec();
+            if truncated {
+                wire.extend_from_slice(&[9, 0, 0]);
+            } else {
+                wire.extend_from_slice(&good[FLVHeader::LEN + 4..]);
+                *wire.last_mut().unwrap() ^= 0xff;
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = url::Url::parse(&format!("http://{}/in.flv", listener.local_addr().unwrap()))
+                .unwrap();
+            let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig {
+                session: SessionOptions::ordered(),
+                ..Default::default()
+            });
+            let (mut sink, mut rx) = frame_channel(2);
+            let responses = [("/in.flv", wire.as_slice())];
+            let ((), result) = tokio::join!(
+                serve_get_responses(listener, &responses),
+                client.pull_into_sink(&url, &mut sink)
+            );
+            if truncated {
+                assert!(matches!(result, Err(HttpFlvClientError::UnexpectedEof {
+                    stage: "tag", offset, buffered: 3,
+                }) if offset == good.len() as u64));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HttpFlvClientError::InvalidPreviousTagSize { .. })
+                ));
+            }
+            drop(sink);
+            assert_eq!(rx.next().await.unwrap().frame_seq, 0);
+            assert!(rx.next().await.is_none());
+        }
+    }
+
     #[test]
     fn detects_corrupt_previous_tag_size_and_truncated_eof() {
         let t0 = Instant::now();
@@ -850,7 +900,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             lenient_engine.finish_eof(),
-            Err(HttpFlvClientError::UnexpectedEof(_))
+            Err(HttpFlvClientError::UnexpectedEof { stage: "tag", offset, buffered: 3 }) if offset == len as u64
         ));
     }
 }

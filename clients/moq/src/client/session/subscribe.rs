@@ -1,7 +1,8 @@
 //! Subscription EOF is valid only after negotiation. Drain the accepted
 //! prefix after transport shutdown and preserve the first protocol failure.
 use client_utils::{
-    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
+    errors::{ClientUtilsError, ClientUtilsResult},
+    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, settle_delivery},
     tap::WireTap,
 };
 use media_core::delivery::DeliveryPolicy;
@@ -20,7 +21,7 @@ use crate::{
 
 enum PullEnd {
     Stopped,
-    Drain(MoqClientResult<()>),
+    Eof,
 }
 
 impl<T: WireTap> Session<'_, T> {
@@ -34,24 +35,16 @@ impl<T: WireTap> Session<'_, T> {
         let result = self
             .subscribe(&mut delivery, &mut control_rx, &mut controls)
             .await;
-        match result {
-            Ok(PullEnd::Drain(result)) => {
-                let result = self.finish(result).await;
-                let drained =
-                    drain_delivery_before_exit(&config.session, &mut delivery, &mut control_rx)
-                        .await;
-                match result {
-                    Ok(()) => drained,
-                    Err(primary) => {
-                        if let Err(error) = drained {
-                            super::log_secondary("moq.subscription.drain", &error);
-                        }
-                        Err(primary)
-                    }
-                }
-            }
-            immediate => self.finish(immediate.map(drop)).await,
+        if matches!(
+            result,
+            Ok(PullEnd::Stopped) | Err(MoqClientError::ClientUtils(ClientUtilsError::Cancelled))
+        ) {
+            return self.finish(result.map(drop)).await;
         }
+        let result = self.finish(result.map(drop)).await;
+        let drained =
+            drain_delivery_before_exit(&config.session, &mut delivery, &mut control_rx).await;
+        settle_delivery("moq.subscription.drain", result, drained)
     }
 
     async fn subscribe<S: FrameSink, C: Into<MoqControl> + Send>(
@@ -98,7 +91,7 @@ impl<T: WireTap> Session<'_, T> {
                             && self.engine.can_accept_clean_upstream_eof()
                             && !controls.has_fetches()
                         {
-                            return Ok(PullEnd::Drain(Ok(())));
+                            return Ok(PullEnd::Eof);
                         }
                         MoqClientError::ConnectionClosed(reason)
                     }
@@ -109,7 +102,7 @@ impl<T: WireTap> Session<'_, T> {
                     | MoqClientEngineEvent::KeyframeRequested
                     | MoqClientEngineEvent::Goaway { .. } => continue,
                 };
-                return Ok(PullEnd::Drain(Err(failure)));
+                return Err(failure);
             }
 
             let now = clock_now();
@@ -118,7 +111,7 @@ impl<T: WireTap> Session<'_, T> {
 
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    return Err(ClientUtilsError::Cancelled.into());
                 }
 
                 result = delivery.progress() => match result? {
@@ -152,18 +145,18 @@ async fn drain_delivery_before_exit<S: FrameSink, C: Into<MoqControl> + Send>(
     session: &client_utils::sink::SessionOptions,
     delivery: &mut DeliveryDriver<S>,
     control_rx: &mut Option<mpsc::Receiver<C>>,
-) -> MoqClientResult<()> {
+) -> ClientUtilsResult<()> {
     let finish_media = delivery.drain(true);
     tokio::pin!(finish_media);
     loop {
         tokio::select! {
-            _ = session.cancellation.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
+            _ = session.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled),
             ctrl = control::receive(control_rx) => match ctrl.map(Into::into) {
                 Some(MoqControl::Client(ClientControl::Stop)) => return Ok(()),
                 Some(_) => {}
                 None => *control_rx = None,
             },
-            result = &mut finish_media => return result.map_err(Into::into),
+            result = &mut finish_media => return result,
         }
     }
 }

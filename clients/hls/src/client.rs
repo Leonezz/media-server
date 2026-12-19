@@ -204,7 +204,6 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     }
                     HlsAction::Finished => {
                         engine.finish_eof()?;
-                        driver.drain().await?;
                         break;
                     }
                     HlsAction::WaitThenReload { role, delay, url } => {
@@ -322,13 +321,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
             Ok(())
         }
         .await;
-        if let Err(error) = result {
-            // Preserve the original failure while flushing the accepted ordered prefix.
-            if !session.cancellation.is_cancelled() {
-                let _ = driver.drain().await;
-            }
-            return Err(error);
-        }
+        driver.finish(result).await?;
         let final_url = engine.media_url().cloned().unwrap_or_else(|| url.clone());
         Ok(HlsPullReport {
             final_url,

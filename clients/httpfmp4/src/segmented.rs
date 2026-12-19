@@ -8,7 +8,7 @@ use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
     sink::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
-        SessionOptions,
+        SessionOptions, settle_delivery,
     },
 };
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -168,10 +168,12 @@ pub(crate) async fn offer_decoded_prefix<S: FrameSink>(
     control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
     ctrl_state: &mut SegmentedControlState,
 ) -> crate::errors::HttpFmp4ClientResult<bool> {
-    let running = frames.is_empty()
-        || offer_frames_bounded(delivery, frames, session, control_rx, ctrl_state).await?;
-    decoded?;
-    Ok(running)
+    let offered = if frames.is_empty() {
+        Ok(true)
+    } else {
+        offer_frames_bounded(delivery, frames, session, control_rx, ctrl_state).await
+    };
+    settle_delivery("fmp4.prefix", decoded, offered)
 }
 
 /// Offer `frames` to `delivery` in bounded batches of [`DELIVERY_BATCH_FRAMES`], actively pumping
@@ -281,6 +283,9 @@ pub async fn drain_delivery_interruptible<S: FrameSink>(
     control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
     ctrl_state: &mut SegmentedControlState,
 ) -> ClientUtilsResult<bool> {
+    if ctrl_state.is_stopped() || delivery.is_terminated() {
+        return Ok(false);
+    }
     if session.cancellation.is_cancelled() {
         return Err(ClientUtilsError::Cancelled);
     }
@@ -334,6 +339,45 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn malformed_box_precedes_a_failed_prefix_flush() {
+        use crate::errors::HttpFmp4ClientError;
+        use mp4_adapter::errors::Mp4AdapterError;
+        let session = SessionOptions::ordered();
+        let mut sink = Box::pin(futures::sink::unfold(
+            (),
+            |(), _: SequencedMediaFrame| async {
+                Err::<(), _>(ClientUtilsError::Io(std::io::Error::other("sink")))
+            },
+        ));
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, false).unwrap();
+        let mut frames = build_240_frame_4s_60fps_batch();
+        frames.truncate(1);
+        let mut state = SegmentedControlState::default();
+        let result = offer_decoded_prefix(
+            Err(Mp4AdapterError::InvalidFragment("bad box".into()).into()),
+            &mut delivery,
+            &mut frames,
+            &session,
+            &mut None,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(HttpFmp4ClientError::Mp4Adapter(
+                Mp4AdapterError::InvalidFragment(_)
+            ))
+        ));
+        assert_eq!(delivery.submitted(), 1);
+        assert!(delivery.is_terminated());
+        assert!(
+            !drain_delivery_interruptible(&mut delivery, &session, &mut None, &mut state)
+                .await
+                .unwrap()
+        );
+    }
 
     const SPS: &[u8] = &[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,

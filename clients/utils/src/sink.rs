@@ -14,7 +14,7 @@ use media_core::MediaFrame;
 
 use crate::errors::ClientUtilsError;
 mod driver;
-pub use driver::{DeliveryDriver, DeliveryProgress, SessionOptions};
+pub use driver::{DeliveryDriver, DeliveryProgress, SessionOptions, settle_delivery};
 /// Bound shared by the five protocol drivers. Acceptance and flush semantics
 /// come exclusively from futures::Sink.
 pub trait FrameSink:
@@ -91,4 +91,43 @@ pub fn frame_channel(
     futures_mpsc::Receiver<SequencedMediaFrame>,
 ) {
     futures_mpsc::channel(buffer)
+}
+
+/// Integration probe for clients sharing the media driver. Accept configuration
+/// records, fail the first video sample's flush and reject any subsequent poll.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub struct FailVideoFlush {
+    video: bool,
+    failed: bool,
+}
+
+#[cfg(feature = "test-support")]
+impl Sink<SequencedMediaFrame> for FailVideoFlush {
+    type Error = ClientUtilsError;
+
+    fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "poll_ready after failed flush");
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: SequencedMediaFrame) -> Result<(), Self::Error> {
+        assert!(!self.failed, "start_send after failed flush");
+        self.video |= matches!(item.frame, MediaFrame::Video { .. });
+        Ok(())
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        assert!(!self.failed, "repeated failed flush");
+        if self.video {
+            self.failed = true;
+            return Poll::Ready(Err(
+                std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
+            ));
+        }
+        Poll::Ready(Ok(()))
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.poll_flush(cx)
+    }
 }
