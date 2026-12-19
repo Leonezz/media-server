@@ -41,8 +41,9 @@ pub use lineage::{
 pub use model::{
     AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, HttpMediaMapping,
     HttpPartKind, HttpRecord, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
-    SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
-    TrackKind, TransportEvent, TransportId,
+    SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind,
+    TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId, TrackKind,
+    TransportEvent, TransportId,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,

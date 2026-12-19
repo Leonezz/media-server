@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use analyzer_core::{
     DiagnosticIssue, EntityAnchor, FrameId, FrameKind, HttpDirection, InputFormat, MediaTrack,
-    SessionOrigin, SessionSummary, TrackKind,
+    SessionOrigin, SessionSummary, TrackCapabilityReason, TrackKind,
 };
 use rust_i18n::t;
 
@@ -45,7 +45,69 @@ pub struct OverviewTrack<'a> {
     /// Distinguishes repeated MP4 track IDs across initialization segments.
     pub initialization: Option<analyzer_core::PacketId>,
     pub records: usize,
+    pub indexed_samples: usize,
+    pub declared_samples: Option<u32>,
+    pub status: Option<String>,
+    pub status_reason: Option<String>,
     pub open: AppCommand,
+}
+
+/// Format a track capability reason in the active UI locale.
+pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String {
+    match reason {
+        TrackCapabilityReason::Encrypted {
+            sample_entry,
+            original_format: Some(original),
+        } => t!(
+            "overview_track_reason_encrypted_orig",
+            sample_entry = sample_entry,
+            original = original
+        )
+        .into_owned(),
+        TrackCapabilityReason::Encrypted {
+            sample_entry,
+            original_format: None,
+        } => t!(
+            "overview_track_reason_encrypted",
+            sample_entry = sample_entry
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnknownHandler { handler } => {
+            t!("overview_track_reason_unknown_handler", handler = handler).into_owned()
+        }
+        TrackCapabilityReason::EmptySampleDescription => {
+            t!("overview_track_reason_empty_stsd").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedEsdsObjectType {
+            object_type_indication,
+        } => t!(
+            "overview_track_reason_unsupported_oti",
+            oti = format!("0x{object_type_indication:02X}")
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnsupportedSampleEntry { fourcc } => {
+            t!("overview_track_reason_unsupported_entry", fourcc = fourcc).into_owned()
+        }
+        TrackCapabilityReason::HandlerSampleEntryMismatch {
+            handler,
+            sample_entry,
+        } => t!(
+            "overview_track_reason_handler_mismatch",
+            handler = handler,
+            sample_entry = sample_entry
+        )
+        .into_owned(),
+        TrackCapabilityReason::InvalidDecoderConfig { code } => {
+            t!("overview_track_reason_invalid_config", code = code).into_owned()
+        }
+        TrackCapabilityReason::SkippedByPlaybackSelection => {
+            t!("overview_track_reason_skipped").into_owned()
+        }
+        TrackCapabilityReason::EmptyTrack => t!("overview_track_reason_empty").into_owned(),
+        TrackCapabilityReason::NoMediaFragmentsYet => {
+            t!("overview_track_reason_no_fragments").into_owned()
+        }
+    }
 }
 
 pub struct OverviewList {
@@ -165,6 +227,14 @@ impl SessionState {
         };
         let many_audio = multiple(TrackKind::Audio);
         let many_video = multiple(TrackKind::Video);
+        let first_init = session.tracks.iter().find_map(|track| track.init_packet);
+        let many_inits = first_init.is_some_and(|first| {
+            session
+                .tracks
+                .iter()
+                .filter_map(|track| track.init_packet)
+                .any(|init| init != first)
+        });
         let tracks = session
             .tracks
             .iter()
@@ -175,6 +245,29 @@ impl SessionState {
                     _ => (AnalysisView::Bitstream, false),
                 };
                 let records = session.track_frames(track.id);
+                let indexed_samples = records
+                    .len()
+                    .saturating_sub(session.track_configs(track.id).len());
+                let (declared_samples, status, status_reason) =
+                    if let Some(info) = &track.container_info {
+                        let status = if !info.capabilities.indexed {
+                            Some(if info.capabilities.syntax_inspectable {
+                                t!("overview_track_syntax_only").into_owned()
+                            } else {
+                                t!("overview_track_not_indexed").into_owned()
+                            })
+                        } else {
+                            None
+                        };
+                        let status_reason = info
+                            .capabilities
+                            .reason
+                            .as_ref()
+                            .map(format_track_capability_reason);
+                        (info.declared_sample_count, status, status_reason)
+                    } else {
+                        (None, None, None)
+                    };
                 let open = if let Some(first) = session.nearest_presentation(track.id, i64::MIN)
                     && view != AnalysisView::Bitstream
                 {
@@ -216,12 +309,20 @@ impl SessionState {
                 };
                 OverviewTrack {
                     track,
-                    initialization: records
-                        .first()
-                        .filter(|_| multiple)
-                        .and_then(|id| session.mp4_record(*id))
-                        .map(|r| r.init),
+                    initialization: if multiple || many_inits {
+                        records
+                            .first()
+                            .and_then(|id| session.mp4_record(*id))
+                            .map(|r| r.init)
+                            .or(track.init_packet)
+                    } else {
+                        None
+                    },
                     records: records.len(),
+                    indexed_samples,
+                    declared_samples,
+                    status,
+                    status_reason,
                     open,
                 }
             })
@@ -620,5 +721,125 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn overview_exposes_unindexed_and_unknown_tracks_with_localized_reasons() {
+        use analyzer_core::{
+            CodecKind, MediaTrack, PacketId, TrackCapabilities, TrackContainerInfo,
+        };
+        let source = ByteSource::from_bytes("unknown.mp4", demo::build_demo_flv_bytes());
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![
+                MediaTrack {
+                    id: TrackId(0),
+                    kind: TrackKind::Audio,
+                    codec: CodecKind::Unknown("MP3".to_owned()),
+                    label: "MP3 · Track 2 · moov #1".to_owned(),
+                    timescale: 48_000,
+                    decoder_config: None,
+                    width: None,
+                    height: None,
+                    sample_rate: Some(48_000),
+                    channels: None,
+                    source_track_id: Some(2),
+                    init_packet: Some(PacketId(1)),
+                    container_info: Some(TrackContainerInfo {
+                        handler_fourcc: "soun".to_owned(),
+                        handler_name: None,
+                        sample_entry_fourcc: Some("mp4a".to_owned()),
+                        esds_object_type_indication: Some(0x6B),
+                        language: None,
+                        flags: None,
+                        alternate_group: Some(0),
+                        declared_duration_ticks: Some(1152),
+                        declared_duration_ms: Some(24),
+                        declared_sample_count: Some(12),
+                        encrypted: false,
+                        capabilities: TrackCapabilities {
+                            discovered: true,
+                            indexed: false,
+                            syntax_inspectable: true,
+                            playback_supported: false,
+                            reason: Some(TrackCapabilityReason::UnsupportedEsdsObjectType {
+                                object_type_indication: 0x6B,
+                            }),
+                        },
+                        trak_byte_range: None,
+                        stsd_byte_range: None,
+                    }),
+                },
+                MediaTrack {
+                    id: TrackId(1),
+                    kind: TrackKind::Unknown,
+                    codec: CodecKind::Unknown("mett".to_owned()),
+                    label: "Unknown track · Track 3 · moov #1".to_owned(),
+                    timescale: 1000,
+                    decoder_config: None,
+                    width: None,
+                    height: None,
+                    sample_rate: None,
+                    channels: None,
+                    source_track_id: Some(3),
+                    init_packet: Some(PacketId(1)),
+                    container_info: Some(TrackContainerInfo {
+                        handler_fourcc: "meta".to_owned(),
+                        handler_name: None,
+                        sample_entry_fourcc: Some("mett".to_owned()),
+                        esds_object_type_indication: None,
+                        language: None,
+                        flags: None,
+                        alternate_group: Some(0),
+                        declared_duration_ticks: None,
+                        declared_duration_ms: None,
+                        declared_sample_count: Some(0),
+                        encrypted: false,
+                        capabilities: TrackCapabilities {
+                            discovered: true,
+                            indexed: false,
+                            syntax_inspectable: true,
+                            playback_supported: false,
+                            reason: Some(TrackCapabilityReason::UnknownHandler {
+                                handler: "meta".to_owned(),
+                            }),
+                        },
+                        trak_byte_range: None,
+                        stsd_byte_range: None,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let state = tab(
+            SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
+                .snapshot(source, &mut draft),
+        );
+        let en = state.overview();
+        assert_eq!(en.tracks.len(), 2);
+        assert_eq!(en.tracks[0].declared_samples, Some(12));
+        assert_eq!(en.tracks[0].indexed_samples, 0);
+        assert_eq!(en.tracks[0].status.as_deref(), Some("Syntax only"));
+        assert_eq!(
+            en.tracks[0].status_reason.as_deref(),
+            Some("Unsupported esds OTI 0x6B")
+        );
+        assert_eq!(
+            en.tracks[0].open,
+            AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::TrackConfig(TrackId(0)),
+            }
+        );
+        assert_eq!(
+            en.tracks[1].status_reason.as_deref(),
+            Some("Unsupported handler meta")
+        );
+        assert_eq!(
+            en.tracks[1].open,
+            AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::TrackConfig(TrackId(1)),
+            }
+        );
     }
 }

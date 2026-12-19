@@ -189,6 +189,169 @@ pub enum TrackKind {
     Audio,
     Script,
     Signaling,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TrackFlags {
+    pub raw: u32,
+    pub enabled: bool,
+    pub in_movie: bool,
+    pub in_preview: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrackCapabilityReason {
+    Encrypted {
+        sample_entry: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_format: Option<String>,
+    },
+    UnknownHandler {
+        handler: String,
+    },
+    EmptySampleDescription,
+    UnsupportedEsdsObjectType {
+        object_type_indication: u8,
+    },
+    UnsupportedSampleEntry {
+        fourcc: String,
+    },
+    HandlerSampleEntryMismatch {
+        handler: String,
+        sample_entry: String,
+    },
+    InvalidDecoderConfig {
+        code: String,
+    },
+    SkippedByPlaybackSelection,
+    EmptyTrack,
+    NoMediaFragmentsYet,
+}
+
+impl TrackCapabilityReason {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Encrypted {
+                sample_entry,
+                original_format: Some(orig),
+            } => format!("Encrypted ({sample_entry}, original {orig})"),
+            Self::Encrypted {
+                sample_entry,
+                original_format: None,
+            } => format!("Encrypted ({sample_entry})"),
+            Self::UnknownHandler { handler } => format!("Unsupported handler {handler}"),
+            Self::EmptySampleDescription => "Empty sample description (stsd)".to_owned(),
+            Self::UnsupportedEsdsObjectType {
+                object_type_indication,
+            } => format!("Unsupported esds OTI 0x{object_type_indication:02X}"),
+            Self::UnsupportedSampleEntry { fourcc } => {
+                format!("Unsupported sample entry {fourcc}")
+            }
+            Self::HandlerSampleEntryMismatch {
+                handler,
+                sample_entry,
+            } => format!("Handler {handler} mismatches sample entry {sample_entry}"),
+            Self::InvalidDecoderConfig { code } => {
+                format!("Invalid decoder configuration ({code})")
+            }
+            Self::SkippedByPlaybackSelection => "Skipped by playback selection".to_owned(),
+            Self::EmptyTrack => "No samples declared".to_owned(),
+            Self::NoMediaFragmentsYet => "Init only; no media fragments yet".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackCapabilities {
+    pub discovered: bool,
+    pub indexed: bool,
+    pub syntax_inspectable: bool,
+    pub playback_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<TrackCapabilityReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackContainerInfo {
+    pub handler_fourcc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_entry_fourcc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esds_object_type_indication: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<TrackFlags>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_group: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_duration_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_sample_count: Option<u32>,
+    pub encrypted: bool,
+    pub capabilities: TrackCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trak_byte_range: Option<Range<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stsd_byte_range: Option<Range<usize>>,
+}
+
+impl TrackContainerInfo {
+    pub fn describe_details(&self, indexed_samples: usize) -> String {
+        let mut parts = vec![format!("handler={}", self.handler_fourcc)];
+        if let Some(entry) = &self.sample_entry_fourcc {
+            parts.push(format!("entry={entry}"));
+        }
+        if let Some(oti) = self.esds_object_type_indication {
+            parts.push(format!("oti=0x{oti:02X}"));
+        }
+        if let Some(lang) = &self.language {
+            parts.push(format!("lang={lang}"));
+        }
+        if let Some(flags) = self.flags
+            && !flags.enabled
+        {
+            parts.push("disabled".to_owned());
+        }
+        if let Some(group) = self.alternate_group
+            && group != 0
+        {
+            parts.push(format!("alt_group={group}"));
+        }
+        if self.encrypted {
+            parts.push("encrypted".to_owned());
+        }
+        parts.push(format!("indexed={indexed_samples}"));
+        if let Some(declared) = self.declared_sample_count {
+            parts.push(format!("declared={declared}"));
+        }
+        let status = if self.capabilities.indexed {
+            "indexed"
+        } else if self.capabilities.syntax_inspectable {
+            "syntax_only"
+        } else {
+            "discovered"
+        };
+        parts.push(format!("status={status}"));
+        parts.push(format!(
+            "playback={}",
+            if self.capabilities.playback_supported {
+                "supported"
+            } else {
+                "unsupported"
+            }
+        ));
+        if let Some(reason) = &self.capabilities.reason {
+            parts.push(format!("reason={}", reason.summary()));
+        }
+        parts.join(", ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -231,6 +394,12 @@ pub struct MediaTrack {
     pub height: Option<u32>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_track_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_packet: Option<PacketId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_info: Option<TrackContainerInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

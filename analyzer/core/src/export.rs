@@ -187,14 +187,29 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
 
     let _ = writeln!(out, "## Tracks");
     for track in &session.tracks {
-        let _ = writeln!(
-            out,
-            "- Track #{}: {} ({:?}, {})",
-            track.id.0,
-            track.label,
-            track.kind,
-            track.codec.short_name()
-        );
+        let track_num = track.source_track_id.unwrap_or(track.id.0);
+        let indexed_samples = session
+            .track_frames(track.id)
+            .len()
+            .saturating_sub(session.track_configs(track.id).len());
+        if let Some(info) = &track.container_info {
+            let _ = writeln!(
+                out,
+                "- Track #{track_num}: {} ({:?}, {}) — {}",
+                track.label,
+                track.kind,
+                track.codec.short_name(),
+                info.describe_details(indexed_samples)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- Track #{track_num}: {} ({:?}, {})",
+                track.label,
+                track.kind,
+                track.codec.short_name()
+            );
+        }
     }
 
     let _ = writeln!(out, "\n## Diagnostics ({})", session.diagnostics.len());

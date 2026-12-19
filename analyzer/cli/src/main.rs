@@ -7,7 +7,7 @@ use std::{
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    FrameId, PacketId, SignalingId, demo, export_doctor_json, export_doctor_markdown,
+    FrameId, PacketId, SignalingId, TrackId, demo, export_doctor_json, export_doctor_markdown,
     format_syntax_tree_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
@@ -51,6 +51,9 @@ enum Command {
         /// Zero-based signaling message number.
         #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
         signaling: Option<u32>,
+        /// Zero-based analyzed track number (navigates to track config / stsd / moov).
+        #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
+        track: Option<u32>,
         /// Override the selected layer (0 = outermost, increasing toward codec units).
         #[arg(long)]
         layer: Option<usize>,
@@ -195,6 +198,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             frame,
             packet,
             signaling,
+            track,
             layer,
             sub_unit,
         } => {
@@ -203,6 +207,8 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 EntityAnchor::Packet(PacketId(id))
             } else if let Some(id) = signaling {
                 EntityAnchor::Signaling(SignalingId(id))
+            } else if let Some(id) = track {
+                EntityAnchor::TrackConfig(TrackId(id))
             } else {
                 EntityAnchor::Frame(FrameId(frame.unwrap_or(0)))
             };
@@ -283,14 +289,29 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
             );
             let _ = writeln!(out, "Tracks:");
             for t in &session.tracks {
-                let _ = writeln!(
-                    out,
-                    "  #{} {} [{:?} / {}]",
-                    t.id.0,
-                    t.label,
-                    t.kind,
-                    t.codec.short_name()
-                );
+                let track_num = t.source_track_id.unwrap_or(t.id.0);
+                let indexed_samples = session
+                    .track_frames(t.id)
+                    .len()
+                    .saturating_sub(session.track_configs(t.id).len());
+                if let Some(info) = &t.container_info {
+                    let _ = writeln!(
+                        out,
+                        "  #{track_num} {} [{:?} / {}] ({})",
+                        t.label,
+                        t.kind,
+                        t.codec.short_name(),
+                        info.describe_details(indexed_samples)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  #{track_num} {} [{:?} / {}]",
+                        t.label,
+                        t.kind,
+                        t.codec.short_name()
+                    );
+                }
             }
             let _ = writeln!(
                 out,
@@ -611,5 +632,116 @@ mod tests {
             cap_cli.command,
             Command::Capture { duration: 3, .. }
         ));
+    }
+
+    #[test]
+    fn doctor_and_inspect_track_expose_unindexed_mp4_tracks() {
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.push(version);
+            body.extend_from_slice(&flags.to_be_bytes()[1..]);
+            body.extend_from_slice(payload);
+            mp4_box(fourcc, &body)
+        }
+        // Minimal audio-only MP4 with unsupported ac-3 sample entry.
+        let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0isom");
+        let mut mvhd = vec![0u8; 96];
+        mvhd[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd[20..22].copy_from_slice(&0x0100u16.to_be_bytes());
+        mvhd[32..36].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd[48..52].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd[64..68].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+        mvhd[92..96].copy_from_slice(&2u32.to_be_bytes());
+        let mut tkhd = vec![0u8; 80];
+        tkhd[8..12].copy_from_slice(&3u32.to_be_bytes());
+        tkhd[32..34].copy_from_slice(&0x0100u16.to_be_bytes());
+        tkhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        tkhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        tkhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+        let mut mdhd = vec![0u8; 20];
+        mdhd[8..12].copy_from_slice(&48_000u32.to_be_bytes());
+        mdhd[16..18].copy_from_slice(&0x55c4u16.to_be_bytes()); // "und"
+        let mut hdlr = vec![0u8; 20];
+        hdlr[4..8].copy_from_slice(b"soun");
+        hdlr.extend_from_slice(b"AC-3\0");
+        let mut ac3_body = vec![0u8; 28];
+        ac3_body[6..8].copy_from_slice(&1u16.to_be_bytes());
+        ac3_body[16..18].copy_from_slice(&6u16.to_be_bytes()); // placeholder channels
+        ac3_body[18..20].copy_from_slice(&16u16.to_be_bytes());
+        ac3_body[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
+        ac3_body.extend_from_slice(&mp4_box(b"dac3", &[0x08, 0x38, 0x00]));
+        let mut stsd = 1u32.to_be_bytes().to_vec();
+        stsd.extend_from_slice(&mp4_box(b"ac-3", &ac3_body));
+        let stbl = mp4_box(
+            b"stbl",
+            &[
+                full_box(b"stsd", 0, 0, &stsd),
+                full_box(b"stts", 0, 0, &0u32.to_be_bytes()),
+                full_box(b"stsc", 0, 0, &0u32.to_be_bytes()),
+                full_box(b"stsz", 0, 0, &[0u8; 8]),
+                full_box(b"stco", 0, 0, &0u32.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(
+            b"mdia",
+            &[
+                full_box(b"mdhd", 0, 0, &mdhd),
+                full_box(b"hdlr", 0, 0, &hdlr),
+                minf,
+            ]
+            .concat(),
+        );
+        let trak = mp4_box(b"trak", &[full_box(b"tkhd", 0, 3, &tkhd), mdia].concat());
+        let moov = mp4_box(b"moov", &[full_box(b"mvhd", 0, 0, &mvhd), trak].concat());
+        let session =
+            AnalysisSession::from_bytes("ac3.mp4", [ftyp, moov].concat().into(), None).unwrap();
+
+        let cli =
+            Cli::try_parse_from(["yams-probe", "inspect", "ac3.mp4", "--track", "0"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Inspect { track: Some(0), .. }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "yams-probe",
+                "inspect",
+                "ac3.mp4",
+                "--track",
+                "0",
+                "--frame",
+                "0"
+            ])
+            .is_err()
+        );
+
+        let text = render_doctor_report(&session, ReportFormat::Text).unwrap();
+        assert!(
+            text.contains("#3 ") && text.contains("handler=soun") && text.contains("entry=ac-3"),
+            "{text}"
+        );
+        let md = render_doctor_report(&session, ReportFormat::Markdown).unwrap();
+        assert!(md.contains("Track #3") && md.contains("entry=ac-3"), "{md}");
+        let json = render_doctor_report(&session, ReportFormat::Json).unwrap();
+        assert!(
+            json.contains("\"source_track_id\": 3")
+                && json.contains("\"sample_entry_fourcc\": \"ac-3\""),
+            "{json}"
+        );
+
+        let inspected =
+            render_inspect_report(&session, EntityAnchor::TrackConfig(TrackId(0)), None, None)
+                .unwrap();
+        assert!(inspected.contains("ac-3"), "{inspected}");
     }
 }
