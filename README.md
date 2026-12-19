@@ -6,6 +6,13 @@
 [![macOS · Linux](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-2563a6)](docs/reference.md#下载校验与发布)
 [![MIT License](https://img.shields.io/badge/license-MIT-087858)](Cargo.toml#L58)
 
+<p>
+  <img alt="leonezz/media-server top model" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=model&theme=auto" height="24" />
+  <img alt="leonezz/media-server turns" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=messages&theme=auto" height="24" />
+  <img alt="leonezz/media-server spend" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=cost&theme=auto" height="24" />
+  <img alt="leonezz/media-server built with" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=tokens&label=built%20with&theme=auto" height="24" />
+</p>
+
 **YAMS（Yet Another Media Server）** 是用 Rust 编写的开源流媒体工具箱。用 **Client** 测试直播源、用 **Analyzer** 检查录制文件，都无需先搭建服务器。需要多协议分发时，运行 **Server**，再用浏览器里的 **Studio** 查看直播链路。
 
 [下载工具](https://yams.zhuwenq.cc/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases) · [在线 Studio](https://yams.zhuwenq.cc/studio/) · [协议矩阵](#协议支持矩阵) · [快速上手](#怎样测试一条直播流) · [使用与技术参考](docs/reference.md) · [English](https://yams.zhuwenq.cc/en/)
@@ -134,3 +141,7 @@ cargo build --release -p yams -p analyzer-cli --bin yam_client --bin yams-probe 
 需要自托管网页时，可从 [GitHub Releases](https://github.com/Leonezz/media-server/releases) 下载 `yams-pages` 压缩包。它包含中英文官网和 Studio。[查看静态部署与校验方法](docs/reference.md#下载校验与发布)
 
 [HTTP 接口](docs/reference.md#3-http-信令直播与可观测性端点) · [配置与排障](docs/reference.md#6-配置文件参考) · [架构设计](docs/design)
+
+## 项目 Token 用量
+
+<img alt="leonezz/media-server project card" src="https://tokens.zhuwenq.cc/u/leonezz/card.svg?project=leonezz%2Fmedia-server&theme=auto" width="520" height="240" />
