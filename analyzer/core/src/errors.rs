@@ -72,9 +72,9 @@ pub enum AnalyzerError {
     #[context]
     #[error("cannot encode Stream Doctor report")]
     DoctorJson,
-    #[context]
-    #[error("cannot encode dependency graph")]
-    DependencyJson,
+    #[context(from = crate::dependencies::DependencyError, diagnostic)]
+    #[error("cannot export dependency graph")]
+    Dependency,
 
     #[error("empty {0} input")]
     EmptyInput(&'static str),
@@ -142,7 +142,7 @@ impl Diagnostic for AnalyzerError {
             Self::IvfHeader(error) => return error.diagnostic(),
             Self::SdpEncoding(source) => source.diagnostic_or("sdp.invalid_utf8"),
             Self::DoctorJson(source) => source.diagnostic_or("analyzer.doctor_json"),
-            Self::DependencyJson(source) => source.diagnostic_or("analyzer.dependency_json"),
+            Self::Dependency(source) => source.diagnostic_or("analyzer.dependency"),
             Self::EmptyInput(format) => reason!("analyzer.empty", format = *format),
             Self::ShortHeader {
                 format,

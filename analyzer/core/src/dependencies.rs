@@ -2,11 +2,10 @@
 //! coded grid of the selected component. Geometry is always in luma samples.
 
 use serde::Serialize;
-use yams_diagnostics::{ResultExt, frame};
+use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_context};
 
 use crate::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, CodecKind, FrameId, SourceId, SubUnitId,
-    TrackId,
+    AnalysisSession, CodecKind, FrameId, ReferenceError, SourceId, SubUnitId, TrackId,
     model::{BlockRect, PictureGeometry},
     prediction::{Decision, PredictionTrace, Weighting},
     reconstruction::Component,
@@ -14,6 +13,89 @@ use crate::{
 
 pub type Point = (u32, u32);
 pub const MAX_DEPTH: u8 = 3;
+
+pub type DependencyResult<T> = Result<T, DependencyError>;
+
+/// A replay that failed as a whole. A partial graph keeps per-read outcomes in Link.
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub enum DependencyError {
+    #[error("Dependency replay cancelled")]
+    Cancelled,
+    #[error("Dependency trace belongs to a different source revision")]
+    RevisionMismatch,
+    #[error("Invalid dependency trace limits")]
+    InvalidLimits(Limits),
+    #[error("Missing selected frame")]
+    MissingFrame(FrameId),
+    #[error("Damaged dependency root")]
+    Damaged(FrameId),
+    #[context(from = ReferenceError, diagnostic)]
+    #[error("Cannot index the selected picture")]
+    Reference,
+    #[error("Missing picture index")]
+    MissingPicture(FrameId),
+    #[error("Missing owning slice")]
+    MissingSlice(SubUnitId),
+    #[error("{detail}")]
+    Reconstruction {
+        frame: FrameId,
+        detail: &'static str,
+    },
+    #[error("{detail}")]
+    Filters {
+        frame: FrameId,
+        detail: &'static str,
+    },
+    #[error("Selected sample outside the visible picture")]
+    OutsidePicture(Point),
+    #[error("Cannot follow this dependency input")]
+    InvalidInput(InputIndex),
+    #[error("Missing dependency parent")]
+    MissingParent(usize),
+    #[error("Dependency graph exceeds its byte limit ({bytes} bytes, limit {limit})")]
+    ByteLimit { bytes: usize, limit: usize },
+    #[context]
+    #[error("Cannot encode dependency graph")]
+    Json,
+}
+
+impl Diagnostic for DependencyError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Cancelled => reason!("dependency.cancelled"),
+            Self::RevisionMismatch => reason!("dependency.revision"),
+            Self::InvalidLimits(limits) => reason!(
+                "dependency.limits",
+                side = limits.side,
+                depth = limits.depth,
+                probes = limits.probes,
+                bytes = limits.bytes
+            ),
+            Self::MissingFrame(id) => reason!("dependency.missing_frame", frame_id = id.0),
+            Self::Damaged(id) => reason!("dependency.damaged", frame_id = id.0),
+            Self::Reference(source) => source.diagnostic_or("dependency.reference"),
+            Self::MissingPicture(id) => reason!("dependency.picture", frame_id = id.0),
+            Self::MissingSlice(id) => reason!("dependency.slice", unit_id = id.0),
+            Self::Reconstruction { frame, .. } => {
+                reason!("dependency.reconstruction", frame_id = frame.0)
+            }
+            Self::Filters { frame, .. } => reason!("dependency.filters", frame_id = frame.0),
+            Self::OutsidePicture((x, y)) => reason!("dependency.outside_picture", x = *x, y = *y),
+            Self::InvalidInput(input) => reason!(
+                "dependency.input",
+                node = input.node,
+                operation = input.operation,
+                edge = input.edge
+            ),
+            Self::MissingParent(node) => reason!("dependency.parent", node = *node),
+            Self::ByteLimit { bytes, limit } => {
+                reason!("dependency.byte_limit", bytes = *bytes, limit = *limit)
+            }
+            Self::Json(source) => source.diagnostic_or("analyzer.dependency_json"),
+        })
+    }
+}
 
 /// Identifies a read even when several taps map to the same coded sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,28 +328,39 @@ impl Observation {
         component: Component,
         stage: Stage,
         depth: u8,
-    ) -> Result<Self, &'static str> {
+    ) -> DependencyResult<Self> {
         if session.source_id != trace.source_id
             || (session.revision != trace.revision && !session.extends_revision(trace.revision))
         {
-            return Err("Dependency trace belongs to a different source revision");
+            return Err(DependencyError::RevisionMismatch);
         }
-        let picture = session
-            .picture_references(trace.frame)
-            .ok_or("Missing picture index")?;
+        let picture = session.picture_references(trace.frame).ok_or_else(|| {
+            match session.reference_error(trace.frame) {
+                Some(error) => error.clone().into(),
+                None => DependencyError::MissingPicture(trace.frame),
+            }
+        })?;
         let slice = session
             .sub_unit(trace.slice)
             .filter(|s| s.frame_id == trace.frame)
-            .ok_or("Missing owning slice")?;
+            .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let c = component as usize;
         let at = component.point(trace.coded);
-        let block = trace.reconstruction.planes[c].as_ref().map_err(|e| *e)?;
+        let reconstruction = |detail| DependencyError::Reconstruction {
+            frame: trace.frame,
+            detail,
+        };
+        let block = trace.reconstruction.planes[c]
+            .as_ref()
+            .map_err(|&e| reconstruction(e))?;
         let (dx, dy) = (
             at.0.wrapping_sub(block.rect.x),
             at.1.wrapping_sub(block.rect.y),
         );
         if dx >= block.rect.width || dy >= block.rect.height {
-            return Err("Selected sample outside the reconstructed block");
+            return Err(reconstruction(
+                "Selected sample outside the reconstructed block",
+            ));
         }
         let index = (dy * block.rect.width + dx) as usize;
         let pre_filter = block.pre_filter[index];
@@ -329,10 +422,14 @@ impl Observation {
             });
         }
         if matches!(stage, Stage::Output | Stage::Deblocked) {
-            let region = &trace.filters.as_ref().map_err(|e| *e)?.planes[c];
+            let filters = |detail| DependencyError::Filters {
+                frame: trace.frame,
+                detail,
+            };
+            let region = &trace.filters.as_ref().map_err(|&e| filters(e))?.planes[c];
             let i = region
                 .index_at(at)
-                .ok_or("Missing verified native sample")?;
+                .ok_or_else(|| filters("Missing verified native sample"))?;
             value = if stage == Stage::Output {
                 region.output()[i]
             } else {
@@ -438,17 +535,19 @@ impl DependencyGraph {
         trace: &PredictionTrace,
         component: Component,
         limits: Limits,
-    ) -> Result<Self, &'static str> {
+    ) -> DependencyResult<Self> {
         if !matches!(limits.side, 1 | 2 | 4)
             || limits.depth > MAX_DEPTH
             || !(1..=64).contains(&limits.probes)
             || !(1024..=1024 * 1024).contains(&limits.bytes)
         {
-            return Err("Invalid dependency trace limits");
+            return Err(DependencyError::InvalidLimits(limits));
         }
-        let frame = session.frame(trace.frame).ok_or("Missing selected frame")?;
+        let frame = session
+            .frame(trace.frame)
+            .ok_or(DependencyError::MissingFrame(trace.frame))?;
         if frame.is_corrupted || frame.is_error_propagated {
-            return Err("Damaged dependency root");
+            return Err(DependencyError::Damaged(trace.frame));
         }
         let lock = Observation::from_trace(session, trace, component, Stage::Output, 0)?;
         let crop = lock.geometry.crop;
@@ -456,7 +555,7 @@ impl DependencyGraph {
         let (w, h) = component.point((crop.width, crop.height));
         let side = limits.side.min(w).min(h);
         if side == 0 || visible_luma(lock.geometry, component, lock.address.at).is_none() {
-            return Err("Selected sample outside the visible picture");
+            return Err(DependencyError::OutsidePicture(lock.address.at));
         }
         let origin = |v: u32, start, n| v.saturating_sub(side / 2).clamp(start, start + n - side);
         let (u, v) = lock.address.at;
@@ -503,9 +602,7 @@ impl DependencyGraph {
             roots,
             nodes: vec![lock],
         };
-        if graph.json().is_err() {
-            return Err("Byte limit too small for the locked sample");
-        }
+        graph.json()?;
         Ok(graph)
     }
 
@@ -518,16 +615,16 @@ impl DependencyGraph {
     /// A 2-D filter can have more taps than the entire probe budget. A focused
     /// replay should still be able to inspect the last tap without replaying
     /// its siblings. The last retained node owns the requested read.
-    pub fn branch(&self, input: InputIndex) -> Result<Self, &'static str> {
-        let invalid = "Cannot follow this dependency input";
-        let node = self.nodes.get(input.node).ok_or(invalid)?;
+    pub fn branch(&self, input: InputIndex) -> DependencyResult<Self> {
+        let invalid = || DependencyError::InvalidInput(input);
+        let node = self.nodes.get(input.node).ok_or_else(invalid)?;
         let edge = node
             .operations
             .get(input.operation)
             .and_then(|op| op.edges.get(input.edge))
-            .ok_or(invalid)?;
+            .ok_or_else(invalid)?;
         if node.issue.is_some() || !edge.link.can_follow(node.depth) {
-            return Err(invalid);
+            return Err(invalid());
         }
         let mut chain = vec![input.node];
         let mut id = input.node;
@@ -543,7 +640,7 @@ impl DependencyGraph {
                             .flat_map(|op| &op.edges)
                             .any(|e| e.link == Link::Node(id))
                 })
-                .ok_or("Missing dependency parent")?;
+                .ok_or(DependencyError::MissingParent(id))?;
             chain.push(id);
         }
         if id != 0 {
@@ -581,18 +678,28 @@ impl DependencyGraph {
         Ok(graph)
     }
 
-    pub fn json(&self) -> AnalyzerResult<Vec<u8>> {
-        let bytes = serde_json::to_vec(self).ctx(AnalyzerError::DependencyJson, |_| {
+    fn encode(&self) -> DependencyResult<Vec<u8>> {
+        serde_json::to_vec(self).ctx(DependencyError::Json, |_| {
             frame!(
                 "analyzer.dependency_json",
                 roots = self.roots.len(),
                 nodes = self.nodes.len()
             )
-        })?;
+        })
+    }
+
+    /// Replay may truncate only a successfully encoded graph.
+    pub fn fits_budget(&self) -> DependencyResult<bool> {
+        Ok(self.encode()?.len() <= self.limits.bytes)
+    }
+
+    pub fn json(&self) -> DependencyResult<Vec<u8>> {
+        let bytes = self.encode()?;
         if bytes.len() > self.limits.bytes {
-            return Err(AnalyzerError::InvalidRange(
-                "Dependency graph exceeds its byte limit".to_owned(),
-            ));
+            return Err(DependencyError::ByteLimit {
+                bytes: bytes.len(),
+                limit: self.limits.bytes,
+            });
         }
         Ok(bytes)
     }

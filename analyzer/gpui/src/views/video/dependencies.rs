@@ -320,7 +320,11 @@ fn details(
                 .child("正在重放输入，当前显示上次的结果。"),
         );
     }
-    for notice in report.notices.into_iter().chain(state.error.clone()) {
+    for notice in report
+        .notices
+        .into_iter()
+        .chain(state.error.as_ref().map(ToString::to_string))
+    {
         panel = panel.child(div().text_color(colors::warning()).child(notice));
     }
     if report.groups.is_empty()
@@ -387,7 +391,7 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
             div()
                 .p_2()
                 .text_color(colors::text_secondary())
-                .child(state.empty_message().to_owned()),
+                .child(state.empty_message()),
         );
     }
     div()
