@@ -30,37 +30,51 @@ pub(super) struct WhipIngress {
     pub(super) remote_video_ssrc: Option<u32>,
     pub(super) remote_audio_ssrc: Option<u32>,
     pub(super) twcc_receiver: TwccReceiver,
-    audio_sequencer: Option<RtpOpusSequencer>,
+    audio: Option<(RtpOpusSequencer, rtp_adapter::RtpMediaClock)>,
     rejected_audio: FailureCount,
     session_media_epoch: Option<Instant>,
-    audio_ts_anchor: Option<rtp_adapter::RtpMediaClock>,
     initial_remb_sent: bool,
 }
 
 /// A reorder window may release several packets at once. A rejected packet
 /// does not invalidate other complete access units from the same drain.
+struct Depacketized {
+    ready: Vec<RtpBufferItem>,
+    rejected: bool,
+}
+
 fn depacketize(
     sequencer: &mut dyn RtpBufferedSequencer,
     packet: RtpTrivialPacket,
     failures: &mut FailureCount,
     video_layer: Option<usize>,
-) -> Vec<RtpBufferItem> {
+) -> Depacketized {
     let sequence = packet.header.sequence_number;
-    if let Err(error) = sequencer.enqueue(packet)
+    let ssrc = packet.header.ssrc;
+    let pt = packet.header.payload_type();
+    let timestamp = packet.header.timestamp;
+    let result = sequencer.enqueue(packet);
+    if let Err(error) = &result
         && let Some(count) = failures.record()
     {
         log_failure!(
             DEBUG,
             "whip.depacketize",
-            &error,
+            error,
             error.diagnostic_or("rtp.rejected"),
             "WHIP depacketizer rejected a packet",
+            ssrc = ssrc,
+            pt = pt,
             trigger_sequence = sequence,
+            trigger_timestamp = timestamp,
             video_layer = video_layer,
             count = count
         );
     }
-    sequencer.try_dump()
+    Depacketized {
+        ready: sequencer.try_dump(),
+        rejected: result.is_err(),
+    }
 }
 
 impl WhipIngress {
@@ -71,7 +85,6 @@ impl WhipIngress {
         events: &mut VecDeque<WebRtcPeerEvent>,
     ) -> Self {
         let mut video_layers = Vec::new();
-        let mut audio_sequencer = None;
         if negotiated.role == SessionRole::WhipPublish {
             if let Some(v) = &negotiated.video {
                 if v.simulcast_layers.is_empty() {
@@ -101,7 +114,6 @@ impl WhipIngress {
                 }
             }
             if let Some(a) = &negotiated.audio {
-                audio_sequencer = Some(RtpOpusSequencer::new(256, 1));
                 let opus_cfg = a
                     .fmtp
                     .as_deref()
@@ -125,11 +137,50 @@ impl WhipIngress {
             remote_video_ssrc: negotiated.video.as_ref().and_then(|v| v.remote_ssrc),
             remote_audio_ssrc: negotiated.audio.as_ref().and_then(|a| a.remote_ssrc),
             twcc_receiver: TwccReceiver::with_epoch(now),
-            audio_sequencer,
+            audio: None,
             rejected_audio: FailureCount::default(),
             session_media_epoch: None,
-            audio_ts_anchor: None,
             initial_remb_sent: false,
+        }
+    }
+
+    fn receive_audio(
+        &mut self,
+        now: Instant,
+        packet: RtpTrivialPacket,
+        events: &mut VecDeque<WebRtcPeerEvent>,
+    ) {
+        let ssrc = packet.header.ssrc;
+        let (clock, ready) = if let Some((sequencer, clock)) = self
+            .audio
+            .as_mut()
+            .filter(|_| self.remote_audio_ssrc == Some(ssrc))
+        {
+            (
+                clock,
+                depacketize(sequencer, packet, &mut self.rejected_audio, None).ready,
+            )
+        } else {
+            // A padding probe or a corrupt first packet must not set the media
+            // epoch, reserve a sequence number or displace a working source.
+            let mut sequencer = RtpOpusSequencer::new(256, 1);
+            let ready = depacketize(&mut sequencer, packet, &mut self.rejected_audio, None).ready;
+            let Some(first) = ready.first() else {
+                return;
+            };
+            let epoch = *self.session_media_epoch.get_or_insert(now);
+            let clock = rtp_adapter::RtpMediaClock::new(
+                first.rtp_timestamp(),
+                now.saturating_duration_since(epoch).as_nanos() as u64,
+            );
+            self.remote_audio_ssrc = Some(ssrc);
+            let (_, clock) = self.audio.insert((sequencer, clock));
+            (clock, ready)
+        };
+        for item in ready {
+            if let Some(frame) = clock.frame(item, OPUS_RTP_CLOCK_RATE) {
+                events.push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
+            }
         }
     }
 
@@ -309,7 +360,6 @@ impl WebRtcPeerEngine {
 
         let pt = pkt.header.payload_type();
         let ssrc = pkt.header.ssrc;
-        let ts = pkt.header.timestamp;
 
         if let Some((video_pt, rtx)) = self
             .negotiated
@@ -345,7 +395,6 @@ impl WebRtcPeerEngine {
                         ..
                     } => {
                         self.obs.on_rtx_rx(false);
-                        self.ensure_layer_ts_anchor(now, layer_idx, recovered_pkt.header.timestamp);
                         self.push_layer_rtp_packet(now, layer_idx, recovered_pkt);
                     }
                 }
@@ -391,7 +440,6 @@ impl WebRtcPeerEngine {
 
                 self.send_initial_remb(now, local_v_ssrc);
             }
-            self.ensure_layer_ts_anchor(now, layer_idx, ts);
             if self.mux_engine.has_pending_loss(ssrc) {
                 let _ = self.maybe_send_layer_nack(now, layer_idx);
             }
@@ -399,44 +447,10 @@ impl WebRtcPeerEngine {
         } else if is_audio
             && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
         {
-            if self.ingress.remote_audio_ssrc != Some(ssrc) {
-                self.ingress.remote_audio_ssrc = Some(ssrc);
-                self.ingress.audio_ts_anchor = None;
-                self.ingress.audio_sequencer = Some(RtpOpusSequencer::new(256, 1));
-            }
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, now);
-            let epoch = *self.ingress.session_media_epoch.get_or_insert(now);
-            let clock = self.ingress.audio_ts_anchor.get_or_insert_with(|| {
-                rtp_adapter::RtpMediaClock::new(
-                    ts,
-                    now.saturating_duration_since(epoch).as_nanos() as u64,
-                )
-            });
-
-            if let Some(sequencer) = &mut self.ingress.audio_sequencer {
-                for item in depacketize(sequencer, pkt, &mut self.ingress.rejected_audio, None) {
-                    let Some(frame) = clock.frame(item, OPUS_RTP_CLOCK_RATE) else {
-                        continue;
-                    };
-                    self.events
-                        .push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
-                }
-            }
+            self.ingress.receive_audio(now, pkt, &mut self.events);
         }
-    }
-
-    fn ensure_layer_ts_anchor(
-        &mut self,
-        now: Instant,
-        layer_idx: usize,
-        rtp_ts: u32,
-    ) -> &mut rtp_adapter::RtpMediaClock {
-        let epoch = *self.ingress.session_media_epoch.get_or_insert(now);
-        let offset_ns = now.saturating_duration_since(epoch).as_nanos() as u64;
-        self.ingress.video_layers[layer_idx]
-            .ts_anchor
-            .get_or_insert_with(|| rtp_adapter::RtpMediaClock::new(rtp_ts, offset_ns))
     }
 
     fn push_layer_rtp_packet(&mut self, now: Instant, layer_idx: usize, pkt: RtpTrivialPacket) {
@@ -452,14 +466,25 @@ impl WebRtcPeerEngine {
     ) {
         for pkt in packets {
             let layer_tag = self.ingress.video_layers[layer_idx].layer_id.clone();
-            let items = {
+            let (items, started) = {
                 let layer = &mut self.ingress.video_layers[layer_idx];
-                depacketize(
+                // Keep the first fragment's arrival time only for this candidate
+                // timestamp. RTX and primary packets share this ordered path.
+                let timestamp = pkt.header.timestamp;
+                let marker = pkt.header.marker;
+                let started = layer
+                    .first_fragment
+                    .filter(|(ts, _)| *ts == timestamp)
+                    .map_or(now, |(_, at)| at);
+                let pending = layer.ts_anchor.is_none() && !marker && !pkt.payload.is_empty();
+                let drain = depacketize(
                     layer.video_sequencer.as_mut(),
                     pkt,
                     &mut layer.rejected_packets,
                     Some(layer_idx),
-                )
+                );
+                layer.first_fragment = (pending && !drain.rejected).then_some((timestamp, started));
+                (drain.ready, started)
             };
             for item in items {
                 let config = match rtp_adapter::extract_inband_video_config(&item) {
@@ -501,7 +526,14 @@ impl WebRtcPeerEngine {
                         ));
                     }
                 }
-                let clock = self.ensure_layer_ts_anchor(now, layer_idx, item.rtp_timestamp());
+                let layer = &mut self.ingress.video_layers[layer_idx];
+                let clock = layer.ts_anchor.get_or_insert_with(|| {
+                    let epoch = *self.ingress.session_media_epoch.get_or_insert(started);
+                    rtp_adapter::RtpMediaClock::new(
+                        item.rtp_timestamp(),
+                        started.saturating_duration_since(epoch).as_nanos() as u64,
+                    )
+                });
                 let Some(frame) = clock.frame(item, 90_000) else {
                     continue;
                 };
@@ -521,6 +553,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_valid_opus_can_establish_or_replace_the_whip_clock() {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let now = Instant::now();
+        let mut ingress = WhipIngress {
+            video_layers: vec![],
+            remote_video_ssrc: None,
+            remote_audio_ssrc: Some(42),
+            twcc_receiver: TwccReceiver::with_epoch(now),
+            audio: None,
+            rejected_audio: FailureCount::default(),
+            session_media_epoch: None,
+            initial_remb_sent: false,
+        };
+        let mut events = VecDeque::new();
+        let packet = |ssrc, sequence, timestamp, payload| {
+            RtpTrivialPacket::new(
+                RtpHeaderBuilder::new(111u8.try_into().unwrap())
+                    .ssrc(ssrc)
+                    .sequence_number(sequence)
+                    .timestamp(timestamp)
+                    .build(),
+                Bytes::from_static(payload),
+            )
+        };
+        ingress.receive_audio(now, packet(42, 1, 48_000, &[0x03]), &mut events);
+        ingress.receive_audio(now, packet(42, 2, 48_960, &[]), &mut events);
+        assert!(ingress.session_media_epoch.is_none());
+        assert!(events.is_empty());
+        ingress.receive_audio(now, packet(42, 8, 0, &[0xfc, 1]), &mut events);
+        ingress.receive_audio(now, packet(7, 1, 48_000, &[0x03]), &mut events);
+        assert_eq!(ingress.remote_audio_ssrc, Some(42));
+        ingress.receive_audio(now, packet(42, 9, 960, &[0xfc, 2]), &mut events);
+        ingress.receive_audio(
+            now + std::time::Duration::from_millis(55),
+            packet(7, 2, 59_000, &[0xfc, 3]),
+            &mut events,
+        );
+        assert_eq!(ingress.remote_audio_ssrc, Some(7));
+        let pts: Vec<_> = events
+            .into_iter()
+            .map(|event| {
+                let WebRtcPeerEvent::IngressMediaFrame(frame) = event else {
+                    panic!("expected media")
+                };
+                frame.get_presentation_timestamp_ns()
+            })
+            .collect();
+        assert_eq!(pts, [0, 20_000_000, 55_000_000]);
+        assert_eq!(ingress.rejected_audio.total(), 2);
+        let output = logs.contents();
+        assert_eq!(output.matches("whip.depacketize").count(), 2, "{output}");
+        for expected in [
+            "ssrc=7",
+            "pt=111",
+            "trigger_sequence=1",
+            "trigger_timestamp=48000",
+            "opus.code3_packet",
+        ] {
+            assert!(output.contains(expected), "{output}");
+        }
+    }
+
+    #[test]
     fn buffered_whip_release_reports_the_error_and_delivers_the_good_frame() {
         let mut sequencer = RtpVp8Sequencer::new(16, 2);
         let mut failures = FailureCount::default();
@@ -536,9 +638,15 @@ mod tests {
         };
         let bad = packet(5, &[0x80]);
         let good = packet(6, &[0x10, 0x31, 0, 0, 0x55]);
-        assert!(depacketize(&mut sequencer, bad, &mut failures, Some(0)).is_empty());
+        assert!(
+            depacketize(&mut sequencer, bad, &mut failures, Some(0))
+                .ready
+                .is_empty()
+        );
         assert_eq!(failures.total(), 0);
-        let ready = depacketize(&mut sequencer, good, &mut failures, Some(0));
+        let Depacketized { ready, rejected } =
+            depacketize(&mut sequencer, good, &mut failures, Some(0));
+        assert!(rejected);
         assert_eq!(failures.total(), 1);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].get_sequence_number(), 6);
