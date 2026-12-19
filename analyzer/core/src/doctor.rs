@@ -148,6 +148,7 @@ fn format_us(us: i64) -> String {
 
 #[derive(Debug, Clone, Copy)]
 struct ReorderEntry {
+    clock_period: Option<u64>,
     pts_us: i64,
     pts_ms: i64,
     duration_us: Option<i64>,
@@ -196,6 +197,7 @@ struct TrackState {
     broken_gop: bool,
     reorder_buf: BinaryHeap<Reverse<ReorderEntry>>,
     last_presented: Option<ReorderEntry>,
+    max_presented_pts_us: Option<i64>,
 }
 
 impl Default for TrackState {
@@ -209,6 +211,7 @@ impl Default for TrackState {
             broken_gop: false,
             reorder_buf: BinaryHeap::new(),
             last_presented: None,
+            max_presented_pts_us: None,
         }
     }
 }
@@ -225,12 +228,19 @@ impl TrackState {
 }
 
 #[derive(Debug, Default)]
-pub struct StreamDoctor {
-    tracks: BTreeMap<TrackId, TrackState>,
-    last_seq_by_stream: HashMap<String, u16>,
+struct PeriodSyncState {
+    video_track: Option<TrackId>,
+    audio_track: Option<TrackId>,
     first_video_pts_us: Option<i64>,
     first_audio_pts_us: Option<i64>,
     checked_sync: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct StreamDoctor {
+    tracks: BTreeMap<TrackId, TrackState>,
+    last_seq_by_stream: HashMap<String, u16>,
+    sync_periods: BTreeMap<Option<u64>, PeriodSyncState>,
     next_decode_seq: u64,
 }
 
@@ -317,6 +327,7 @@ impl StreamDoctor {
                     self.flush_track(track_id, config, issues);
                     let state = self.tracks.get_mut(&track_id).expect("track exists");
                     state.last_presented = None;
+                    state.max_presented_pts_us = None;
                     state.last_dts_us = None;
                     state.last_keyframe_dts_ms = None;
                 }
@@ -425,10 +436,9 @@ impl StreamDoctor {
                     .filter(|&prev_dts_us| timing.dts_us < prev_dts_us);
                 if let Some(prev_dts_us) = rollback {
                     self.flush_track(track_id, config, issues);
-                    self.tracks
-                        .get_mut(&track_id)
-                        .expect("track exists")
-                        .last_presented = None;
+                    let state = self.tracks.get_mut(&track_id).expect("track exists");
+                    state.last_presented = None;
+                    state.max_presented_pts_us = None;
                     let rollback_us =
                         i64::try_from(i128::from(prev_dts_us) - i128::from(timing.dts_us))
                             .unwrap_or(i64::MAX);
@@ -453,9 +463,22 @@ impl StreamDoctor {
                     });
                 }
 
+                if !timing.local_clock {
+                    let sync = self
+                        .sync_periods
+                        .entry(timing.discontinuity_sequence)
+                        .or_default();
+                    if track_kind == TrackKind::Video {
+                        sync.video_track.get_or_insert(track_id);
+                    } else if track_kind == TrackKind::Audio {
+                        sync.audio_track.get_or_insert(track_id);
+                    }
+                }
+
                 let decode_seq = self.next_decode_seq;
                 self.next_decode_seq = self.next_decode_seq.wrapping_add(1);
                 let entry = ReorderEntry {
+                    clock_period: timing.discontinuity_sequence,
                     pts_us: timing.pts_us,
                     pts_ms: frame.pts_ms,
                     duration_us: timing.duration_us,
@@ -503,17 +526,27 @@ impl StreamDoctor {
     ) {
         let track_kind = self.tracks.get(&track_id).expect("track exists").kind;
         if !entry.local_clock {
-            if track_kind == TrackKind::Video && self.first_video_pts_us.is_none() {
-                self.first_video_pts_us = Some(entry.pts_us);
-            } else if track_kind == TrackKind::Audio && self.first_audio_pts_us.is_none() {
-                self.first_audio_pts_us = Some(entry.pts_us);
+            let sync = self.sync_periods.entry(entry.clock_period).or_default();
+            if track_kind == TrackKind::Video
+                && sync.video_track == Some(track_id)
+                && sync.first_video_pts_us.is_none()
+            {
+                sync.first_video_pts_us = Some(entry.pts_us);
+            } else if track_kind == TrackKind::Audio
+                && sync.audio_track == Some(track_id)
+                && sync.first_audio_pts_us.is_none()
+            {
+                sync.first_audio_pts_us = Some(entry.pts_us);
             }
-            self.maybe_check_av_sync(config, issues);
+            self.maybe_check_av_sync(entry.clock_period, config, issues);
         }
 
         let state = self.tracks.get_mut(&track_id).expect("track exists");
         if let Some(prev) = state.last_presented {
-            if entry.pts_us < prev.pts_us {
+            if state
+                .max_presented_pts_us
+                .is_some_and(|max_pts_us| entry.pts_us < max_pts_us)
+            {
                 return;
             }
             let expected_us = prev.end_us();
@@ -563,21 +596,35 @@ impl StreamDoctor {
                     timestamp_ms: Some(entry.pts_ms),
                 });
             }
-            if entry.pts_us > prev.pts_us || entry.end_us() >= prev.end_us() {
+            state.max_presented_pts_us = Some(
+                state
+                    .max_presented_pts_us
+                    .map_or(entry.pts_us, |max_pts| max_pts.max(entry.pts_us)),
+            );
+            if entry.end_us() >= prev.end_us() {
                 state.last_presented = Some(entry);
             }
         } else {
             state.last_presented = Some(entry);
+            state.max_presented_pts_us = Some(entry.pts_us);
         }
     }
 
-    fn maybe_check_av_sync(&mut self, config: &DoctorConfig, issues: &mut Vec<DiagnosticIssue>) {
-        // Emit once, as soon as the second clock becomes available in presentation order.
-        if !self.checked_sync
+    fn maybe_check_av_sync(
+        &mut self,
+        clock_period: Option<u64>,
+        config: &DoctorConfig,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        let Some(sync) = self.sync_periods.get_mut(&clock_period) else {
+            return;
+        };
+        // Emit once per clock period, as soon as both clocks are available in presentation order.
+        if !sync.checked_sync
             && let (Some(v_pts_us), Some(a_pts_us)) =
-                (self.first_video_pts_us, self.first_audio_pts_us)
+                (sync.first_video_pts_us, sync.first_audio_pts_us)
         {
-            self.checked_sync = true;
+            sync.checked_sync = true;
             let drift_us = (i128::from(v_pts_us) - i128::from(a_pts_us)).abs();
             if drift_us > i128::from(config.av_drift_ms).saturating_mul(1000) {
                 let drift_i64 = i64::try_from(drift_us).unwrap_or(i64::MAX);
@@ -1748,5 +1795,517 @@ mod tests {
                 one_shot.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn av_sync_drift_is_scoped_by_clock_period_and_earliest_track() {
+        use std::num::NonZeroU32;
+
+        use media_core::sample::{SampleClock, SamplePayload, SampleSource, SourceSpan};
+
+        let (video, audio, key) = test_video_and_audio_tracks();
+        let mk_mp4_record =
+            |seq: u64, dts_ms: u64, pts_ms: u64, dur_ms: u32| crate::ingest::mp4::Mp4Record {
+                init: PacketId(0),
+                source: SampleSource {
+                    description_index: 1,
+                    generation: 0,
+                    track_id: 1,
+                    payload: SamplePayload::Data {
+                        span: SourceSpan { offset: 0, size: 1 },
+                        clock: SampleClock {
+                            timescale: NonZeroU32::new(1000).unwrap(),
+                            dts: dts_ms,
+                            composition_offset: pts_ms as i64 - dts_ms as i64,
+                            duration: dur_ms,
+                        },
+                    },
+                },
+                discontinuity_sequence: Some(seq),
+                dts_ns: dts_ms * 1_000_000,
+                pts_ns: pts_ms * 1_000_000,
+                config: None,
+                audible_samples: None,
+                presentation: None,
+            };
+        let push_mp4 = |draft: &mut crate::ingest::IngestDraft,
+                        track_id: u32,
+                        kind: FrameKind,
+                        seq: u64,
+                        dts_ms: u64,
+                        pts_ms: u64,
+                        dur_ms: u32| {
+            let id = draft.frames.len();
+            let frame = mk_frame(
+                &key,
+                id,
+                TrackId(track_id),
+                kind,
+                dts_ms as i64,
+                pts_ms as i64,
+                Some(i64::from(dur_ms)),
+            );
+            draft
+                .container_configs
+                .mp4
+                .frames
+                .insert(frame.id, mk_mp4_record(seq, dts_ms, pts_ms, dur_ms));
+            draft.frames.push(frame);
+        };
+        let source = crate::ByteSource::from_bytes("periods.mp4", tokio_util::bytes::Bytes::new());
+
+        // Subcase A: HLS discontinuity + new moov allocates new TrackIds.
+        // Period 1 video (< 33 frames) stays buffered while Period 1 audio locks 10_000ms.
+        // Period 2 starts at 0ms and evicts video first; must not compare across periods.
+        let mut tracks = vec![video.clone(), audio.clone()];
+        let mut v2 = video.clone();
+        v2.id = TrackId(2);
+        let mut a2 = audio.clone();
+        a2.id = TrackId(3);
+        tracks.extend([v2, a2]);
+        let mut draft_a = crate::ingest::IngestDraft {
+            tracks,
+            ..Default::default()
+        };
+        for i in 0..20u64 {
+            push_mp4(
+                &mut draft_a,
+                0,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                1,
+                10_000 + i * 33,
+                10_000 + i * 33,
+                33,
+            );
+        }
+        for i in 0..30u64 {
+            push_mp4(
+                &mut draft_a,
+                1,
+                FrameKind::Audio,
+                1,
+                10_000 + i * 21,
+                10_000 + i * 21,
+                21,
+            );
+        }
+        let split_a = draft_a.frames.len();
+        for i in 0..40u64 {
+            push_mp4(
+                &mut draft_a,
+                2,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                2,
+                i * 33,
+                i * 33,
+                33,
+            );
+        }
+        for i in 0..50u64 {
+            push_mp4(&mut draft_a, 3, FrameKind::Audio, 2, i * 21, i * 21, 21);
+        }
+        let one_shot_a =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::Recording)
+                .finish(source.clone(), draft_a.clone());
+        assert!(
+            one_shot_a
+                .diagnostics
+                .iter()
+                .all(|d| !matches!(d.code.as_str(), "AV_SYNC_DRIFT" | "PTS_DISCONTINUITY")),
+            "unexpected diagnostics in subcase A: {:?}",
+            one_shot_a.diagnostics
+        );
+        let mut inc_a = draft_a.clone();
+        let rest_a = inc_a.frames.split_off(split_a);
+        let mut builder_a =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::LiveTransport);
+        let _ = builder_a.snapshot_appended(source.clone(), &mut inc_a);
+        for frame in rest_a {
+            inc_a.frames.push(frame);
+        }
+        let finalized_a = builder_a.snapshot_final(source.clone(), &mut inc_a);
+        assert_eq!(finalized_a.diagnostics, one_shot_a.diagnostics);
+
+        // Subcase B: Same TrackIds; Period 1 is audio-only at 10_000ms, Period 2 resets to 0ms.
+        let mut draft_b = crate::ingest::IngestDraft {
+            tracks: vec![video.clone(), audio.clone()],
+            ..Default::default()
+        };
+        for i in 0..10u64 {
+            push_mp4(
+                &mut draft_b,
+                1,
+                FrameKind::Audio,
+                1,
+                10_000 + i * 21,
+                10_000 + i * 21,
+                21,
+            );
+        }
+        for i in 0..40u64 {
+            push_mp4(
+                &mut draft_b,
+                0,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                2,
+                i * 33,
+                i * 33,
+                33,
+            );
+            push_mp4(&mut draft_b, 1, FrameKind::Audio, 2, i * 21, i * 21, 21);
+        }
+        let session_b =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::Recording)
+                .finish(source.clone(), draft_b);
+        assert!(
+            session_b
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "AV_SYNC_DRIFT"),
+            "unexpected AV_SYNC_DRIFT in subcase B: {:?}",
+            session_b.diagnostics
+        );
+
+        // Subcase C: Same period (None); early multi-moov rendition switch before TrackId(0) evicts.
+        let mut v_switch = video.clone();
+        v_switch.id = TrackId(2);
+        let tracks_c = [video.clone(), audio.clone(), v_switch];
+        let mut frames_c = Vec::new();
+        for i in 0..20usize {
+            let id = frames_c.len();
+            frames_c.push(mk_frame(
+                &key,
+                id,
+                TrackId(0),
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                i as i64 * 33,
+                i as i64 * 33,
+                Some(33),
+            ));
+        }
+        for i in 0..20usize {
+            let id = frames_c.len();
+            frames_c.push(mk_frame(
+                &key,
+                id,
+                TrackId(1),
+                FrameKind::Audio,
+                i as i64 * 21,
+                i as i64 * 21,
+                Some(21),
+            ));
+        }
+        for i in 0..40usize {
+            let id = frames_c.len();
+            let ts = 660 + i as i64 * 33;
+            frames_c.push(mk_frame(
+                &key,
+                id,
+                TrackId(2),
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                ts,
+                ts,
+                Some(33),
+            ));
+        }
+        let issues_c = StreamDoctor::analyze(&tracks_c, &mut frames_c, &DoctorConfig::default());
+        assert!(
+            issues_c.iter().all(|d| d.code != "AV_SYNC_DRIFT"),
+            "unexpected AV_SYNC_DRIFT in subcase C: {issues_c:?}"
+        );
+
+        // Subcase D: Genuine initial drift in Period 2 (video 500ms vs audio 0ms) is still reported once.
+        let mut draft_d = crate::ingest::IngestDraft {
+            tracks: vec![video, audio],
+            ..Default::default()
+        };
+        for i in 0..10u64 {
+            push_mp4(
+                &mut draft_d,
+                0,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                1,
+                10_000 + i * 33,
+                10_000 + i * 33,
+                33,
+            );
+            push_mp4(
+                &mut draft_d,
+                1,
+                FrameKind::Audio,
+                1,
+                10_000 + i * 21,
+                10_000 + i * 21,
+                21,
+            );
+        }
+        for i in 0..10u64 {
+            push_mp4(
+                &mut draft_d,
+                0,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                2,
+                500 + i * 33,
+                500 + i * 33,
+                33,
+            );
+            push_mp4(&mut draft_d, 1, FrameKind::Audio, 2, i * 21, i * 21, 21);
+        }
+        let session_d =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::Recording)
+                .finish(source, draft_d);
+        let drifts: Vec<_> = session_d
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "AV_SYNC_DRIFT")
+            .collect();
+        assert_eq!(drifts.len(), 1, "diagnostics: {:?}", session_d.diagnostics);
+        assert!(drifts[0].title.contains("500ms"), "{}", drifts[0].title);
+    }
+
+    #[test]
+    fn overlapping_frame_intervals_do_not_regress_coverage_frontier() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let tracks = [video];
+        let config = DoctorConfig::default();
+
+        // Short overlapping frame [100, 133) inside [0, 1000) must not pull frontier back to 133ms.
+        let mut clean = vec![
+            mk_frame(&key, 0, TrackId(0), FrameKind::VideoKey, 0, 0, Some(1_000)),
+            mk_frame(
+                &key,
+                1,
+                TrackId(0),
+                FrameKind::VideoDelta,
+                33,
+                100,
+                Some(33),
+            ),
+            mk_frame(
+                &key,
+                2,
+                TrackId(0),
+                FrameKind::VideoDelta,
+                66,
+                1_000,
+                Some(33),
+            ),
+        ];
+        let issues = StreamDoctor::analyze(&tracks, &mut clean, &config);
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+
+        // Genuine gap after overlap is measured from frame #0's 1000ms end, not frame #1's 133ms end.
+        let mut gapped = vec![
+            mk_frame(&key, 0, TrackId(0), FrameKind::VideoKey, 0, 0, Some(1_000)),
+            mk_frame(
+                &key,
+                1,
+                TrackId(0),
+                FrameKind::VideoDelta,
+                33,
+                100,
+                Some(33),
+            ),
+            mk_frame(
+                &key,
+                2,
+                TrackId(0),
+                FrameKind::VideoDelta,
+                66,
+                1_400,
+                Some(33),
+            ),
+        ];
+        let issues = StreamDoctor::analyze(&tracks, &mut gapped, &config);
+        assert_eq!(issues.len(), 1, "issues: {issues:?}");
+        assert_eq!(issues[0].code, "PTS_DISCONTINUITY");
+        assert!(issues[0].title.contains("+400ms"), "{}", issues[0].title);
+        assert!(
+            issues[0].detail.contains("1000ms to 1400ms"),
+            "{}",
+            issues[0].detail
+        );
+        assert!(
+            issues[0].detail.contains("between frame #0"),
+            "{}",
+            issues[0].detail
+        );
+
+        // Late frame behind max_presented_pts_us (50ms < 100ms) after finish() is ignored.
+        let mut doctor = StreamDoctor::default();
+        let mut inc_issues = Vec::new();
+        let mut batch1 = vec![
+            mk_frame(&key, 0, TrackId(0), FrameKind::VideoKey, 0, 0, Some(1_000)),
+            mk_frame(
+                &key,
+                1,
+                TrackId(0),
+                FrameKind::VideoDelta,
+                33,
+                100,
+                Some(33),
+            ),
+        ];
+        doctor.push_frames(&tracks, &mut batch1, &config, &mut inc_issues);
+        doctor.finish(&config, &mut inc_issues);
+        let mut batch2 = vec![
+            mk_frame(&key, 2, TrackId(0), FrameKind::VideoDelta, 66, 50, Some(33)),
+            mk_frame(
+                &key,
+                3,
+                TrackId(0),
+                FrameKind::VideoDelta,
+                99,
+                1_000,
+                Some(33),
+            ),
+        ];
+        doctor.push_frames(&tracks, &mut batch2, &config, &mut inc_issues);
+        doctor.finish(&config, &mut inc_issues);
+        assert!(inc_issues.is_empty(), "unexpected issues: {inc_issues:?}");
+    }
+
+    #[test]
+    fn finish_diagnostics_if_changed_publishes_and_reindexes_non_media_appends() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let source = crate::ByteSource::from_bytes(
+            "non-media.bin",
+            tokio_util::bytes::Bytes::from(vec![0u8; 64]),
+        );
+
+        // Subcase A: no pending diagnostics, appended TransportEvent and SignalingEvent.
+        let mut draft_a = crate::ingest::IngestDraft {
+            tracks: vec![video.clone()],
+            frames: vec![mk_frame(
+                &key,
+                0,
+                TrackId(0),
+                FrameKind::VideoKey,
+                0,
+                0,
+                Some(33),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut builder_a =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::LiveTransport);
+        let _ = builder_a.snapshot_appended(source.clone(), &mut draft_a);
+        draft_a.transport.push(crate::TransportEvent {
+            id: crate::TransportId(0),
+            index: 0,
+            timestamp_us: 0,
+            direction: "Rx".to_owned(),
+            protocol: "UDP".to_owned(),
+            summary: "t".to_owned(),
+            byte_range: 10..20,
+            inspect_target: crate::InspectTarget::RawBytes,
+            http: None,
+        });
+        draft_a.signaling.push(crate::SignalingEvent {
+            id: crate::SignalingId(0),
+            index: 0,
+            timestamp_us: 0,
+            direction: "Rx".to_owned(),
+            protocol: "RTSP".to_owned(),
+            summary: "s".to_owned(),
+            byte_range: 20..30,
+            frame_id: None,
+            inspect_target: crate::InspectTarget::RawBytes,
+            transcript: None,
+        });
+        let updated_a = builder_a
+            .finish_diagnostics_if_changed(source.clone(), &mut draft_a)
+            .expect("must publish appended transport and signaling records");
+        assert_eq!(updated_a.transport.len(), 1);
+        assert_eq!(updated_a.signaling.len(), 1);
+        assert_eq!(
+            updated_a.anchor_at_offset(12),
+            Some(crate::EntityAnchor::Transport(crate::TransportId(0)))
+        );
+        assert_eq!(
+            updated_a.anchor_at_offset(22),
+            Some(crate::EntityAnchor::Signaling(crate::SignalingId(0)))
+        );
+
+        // Subcase B: buffered PTS_DISCONTINUITY plus appended TransportEvent.
+        let mut draft_b = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            frames: vec![
+                mk_frame(&key, 0, TrackId(0), FrameKind::VideoKey, 0, 0, Some(33)),
+                mk_frame(
+                    &key,
+                    1,
+                    TrackId(0),
+                    FrameKind::VideoDelta,
+                    33,
+                    600,
+                    Some(33),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut builder_b =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::LiveTransport);
+        let prefix_b = builder_b.snapshot_appended(source.clone(), &mut draft_b);
+        assert!(
+            prefix_b
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "PTS_DISCONTINUITY")
+        );
+        draft_b.transport.push(crate::TransportEvent {
+            id: crate::TransportId(0),
+            index: 0,
+            timestamp_us: 0,
+            direction: "Rx".to_owned(),
+            protocol: "UDP".to_owned(),
+            summary: "t".to_owned(),
+            byte_range: 10..20,
+            inspect_target: crate::InspectTarget::RawBytes,
+            http: None,
+        });
+        let updated_b = builder_b
+            .finish_diagnostics_if_changed(source, &mut draft_b)
+            .expect("must publish flushed diagnostic and transport record");
+        assert!(
+            updated_b
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "PTS_DISCONTINUITY")
+        );
+        assert_eq!(
+            updated_b.anchor_at_offset(12),
+            Some(crate::EntityAnchor::Transport(crate::TransportId(0)))
+        );
     }
 }

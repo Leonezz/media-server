@@ -80,6 +80,17 @@ impl SessionBuilder {
             && s.source.len() <= source.len()
     }
 
+    fn matches_published(s: &AnalysisSession, source: &ByteSource, draft: &IngestDraft) -> bool {
+        s.container_header_range == draft.container_header_range
+            && s.tracks == draft.tracks
+            && s.frames.len() == draft.frames.len()
+            && s.packets.len() == draft.packets.len()
+            && s.sub_units.len() == draft.sub_units.len()
+            && s.transport.len() == draft.transport.len()
+            && s.signaling.len() == draft.signaling.len()
+            && s.source.len() == source.len()
+    }
+
     fn build_diagnostics(
         &self,
         draft: &IngestDraft,
@@ -221,12 +232,12 @@ impl SessionBuilder {
         draft: &mut IngestDraft,
     ) -> Option<AnalysisSession> {
         if self.replay_pending
-            || self.frames_seen < draft.frames.len()
-            || self.packets_seen < draft.packets.len()
+            || self.frames_seen != draft.frames.len()
+            || self.packets_seen != draft.packets.len()
             || self
                 .published
                 .as_ref()
-                .is_none_or(|s| !Self::can_extend(s, &source, draft))
+                .is_none_or(|s| !Self::matches_published(s, &source, draft))
         {
             return Some(self.snapshot_final(source, draft));
         }
