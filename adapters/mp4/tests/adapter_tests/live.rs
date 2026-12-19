@@ -438,3 +438,143 @@ fn fmp4_stream_mux_engine_flush_deadlines_for_low_latency_and_every_keyframe() {
     assert!(strict_kf.finish_eof().unwrap().is_some());
     assert_eq!(strict_kf.pending_samples(), 0);
 }
+
+#[test]
+fn fmp4_stream_demux_preserves_timeline_shift_across_reinit_moov_until_reset() {
+    let sps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let sps = Sps::try_from(&sps_nal).unwrap();
+    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap();
+    let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap());
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let bframe = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut chunks = Vec::new();
+    chunks.extend(
+        mux.push_frame_traced(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .unwrap()
+        .into_chunks(),
+    );
+    chunks.extend(
+        mux.push_frame_traced(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::new(1_066_666_667, 1_000_000_000),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr.clone()],
+            },
+        })
+        .unwrap()
+        .into_chunks(),
+    );
+    // Negative CTS places first presentation at 966.667ms (< base 1_000ms), forcing elst preroll.
+    chunks.extend(
+        mux.push_frame_traced(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::new(966_666_667, 1_033_333_333),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![bframe],
+            },
+        })
+        .unwrap()
+        .into_chunks(),
+    );
+    chunks.extend(mux.flush_traced().unwrap());
+    let init_bytes = chunks.iter().find(|c| c.is_init).unwrap().bytes.clone();
+    let frag_bytes = chunks.iter().find(|c| !c.is_init).unwrap().bytes.clone();
+    let init_boxes = extract_top_level_boxes(&init_bytes);
+    let frag_boxes = extract_top_level_boxes(&frag_bytes);
+    let ftyp = encode_raw_box(FourCC::FTYP, &init_boxes[0].1).unwrap();
+    let mut moov_box = MovieBox::decode_exact(init_boxes[1].1.clone()).unwrap();
+    // Give the init moov an explicit media_time=3000 (33.33ms @ 90 kHz) edit list so
+    // edited sample 0 starts at -33.33ms and establishes timeline_shift_ns = 33.33ms.
+    moov_box.tracks[0].edts = Some(mp4_formats::boxes::EditBox {
+        elst: mp4_formats::boxes::EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: vec![mp4_formats::boxes::EditListEntry {
+                segment_duration: 0,
+                media_time: 6_000,
+                media_rate_integer: 1,
+                media_rate_fraction: 0,
+            }],
+        },
+    });
+    let moov = encode_box(FourCC::MOOV, &moov_box).unwrap();
+    let moof_raw = MovieFragmentBox::decode_exact(frag_boxes[0].1.clone()).unwrap();
+    let mdat = encode_raw_box(FourCC::MDAT, &frag_boxes[1].1).unwrap();
+
+    let mut moof_later = moof_raw.clone();
+    // Advance tfdt by 1s (90_000 ticks @ 90 kHz) so edited DTS is > 0 on its own.
+    moof_later.trafs[0]
+        .tfdt
+        .as_mut()
+        .unwrap()
+        .base_media_decode_time += 90_000;
+    let moof_later_bytes = encode_box(FourCC::MOOF, &moof_later).unwrap();
+    let moof1_bytes = encode_raw_box(FourCC::MOOF, &frag_boxes[0].1).unwrap();
+
+    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut out1 = Vec::new();
+    demux.push_bytes(&ftyp, &mut out1).unwrap();
+    demux.push_bytes(&moov, &mut out1).unwrap();
+    demux.push_bytes(&moof1_bytes, &mut out1).unwrap();
+    demux.push_bytes(&mdat, &mut out1).unwrap();
+    let first_video_dts: Vec<u64> = out1
+        .iter()
+        .filter_map(|f| match f {
+            MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.dts()),
+            _ => None,
+        })
+        .collect();
+    assert!(!first_video_dts.is_empty());
+
+    // Continuous re-init moov preserves the established timeline_shift_ns.
+    let mut out2 = Vec::new();
+    demux.push_bytes(&ftyp, &mut out2).unwrap();
+    demux.push_bytes(&moov, &mut out2).unwrap();
+    demux.push_bytes(&moof_later_bytes, &mut out2).unwrap();
+    demux.push_bytes(&mdat, &mut out2).unwrap();
+    let reinit_dts = out2
+        .iter()
+        .find_map(|f| match f {
+            MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.dts()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(reinit_dts, first_video_dts[0] + 1_000_000_000);
+
+    // Explicit reset_timeline() clears the shift for a discontinuity moov.
+    demux.reset_timeline();
+    let mut out3 = Vec::new();
+    demux.push_bytes(&ftyp, &mut out3).unwrap();
+    demux.push_bytes(&moov, &mut out3).unwrap();
+    demux.push_bytes(&moof_later_bytes, &mut out3).unwrap();
+    demux.push_bytes(&mdat, &mut out3).unwrap();
+    let reset_dts = out3
+        .iter()
+        .find_map(|f| match f {
+            MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.dts()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        reset_dts < reinit_dts,
+        "expected reset_timeline() to clear preroll shift (reset={reset_dts}, reinit={reinit_dts})"
+    );
+    let _ = idr;
+}

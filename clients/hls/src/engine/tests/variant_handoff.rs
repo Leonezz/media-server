@@ -75,7 +75,12 @@ impl Playback {
 
     fn media(&mut self, action: HlsAction) {
         let (role, url, request, fragments) = match &action {
-            HlsAction::FetchInit { role, init } => (*role, &init.url, MediaRequest::Init, None),
+            HlsAction::FetchInit { role, init } => (
+                *role,
+                &init.url,
+                MediaRequest::Init(init.discontinuity_sequence),
+                None,
+            ),
             HlsAction::FetchSegment { role, url, msn, .. } => {
                 let i = (*msn as usize - 10) * 2;
                 (*role, url, MediaRequest::Media(*msn), Some(i..i + 2))

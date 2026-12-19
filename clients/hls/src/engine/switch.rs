@@ -368,6 +368,7 @@ impl HlsPullEngine {
             track.next_expected_msn = source.next_expected_msn;
             track.last_consumed_part = source.last_consumed_part;
             track.next_expected_part = source.next_expected_part;
+            track.active_discontinuity_sequence = source.active_discontinuity_sequence;
             track.progress = source.progress;
             if role == HlsTrackRole::Audio
                 && let Some(progress) = &mut track.progress
