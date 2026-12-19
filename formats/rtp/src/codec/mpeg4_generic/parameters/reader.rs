@@ -26,13 +26,12 @@ impl TextInspect for RtpMpeg4Fmtp {
                 source,
             })
         }
-        let s = cursor.remaining_str();
-        for key_value in s.split(';') {
-            let (key, value) = key_value
-                .trim()
-                .split_once('=')
-                .ok_or(RtpMpeg4Error::InvalidFmtp)?;
-            match key.to_lowercase().as_str() {
+        crate::codec::fmtp::pairs(cursor, |cursor, pair| {
+            if !pair.has_equals {
+                return Err(RtpMpeg4Error::InvalidFmtp);
+            }
+            let value = pair.value;
+            match pair.key.to_ascii_lowercase().as_str() {
                 "profile-level-id" => {
                     result.profile_level_id = number(cursor, f.profile_level_id, value)?;
                 }
@@ -91,9 +90,10 @@ impl TextInspect for RtpMpeg4Fmtp {
                     result.auxiliary_data_size_length =
                         Some(number(cursor, f.auxiliary_data_size_length, value)?);
                 }
-                _ => {}
+                _ => pair.unknown(cursor),
             }
-        }
+            Ok(())
+        })?;
         result.validate()?;
         if result.mode == Mode::Generic {
             return Err(RtpMpeg4Error::UnsupportedGenericMode);

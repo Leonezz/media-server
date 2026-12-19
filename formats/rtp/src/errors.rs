@@ -125,8 +125,10 @@ pub enum RtpError {
     #[context]
     #[error("Opus RTP sequence failed")]
     OpusSequenceFailed,
-    #[error("invalid opus sdp fmtp parameters: {0}")]
-    OpusFmtpError(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("invalid Opus SDP parameters")]
+    OpusFmtpError,
     #[cfg(feature = "codecs")]
     #[context]
     #[error("VP8 RTP sequence failed")]
@@ -135,8 +137,10 @@ pub enum RtpError {
     #[context]
     #[error("VP8 RTP packetization failed")]
     Vp8PacketizationFailed,
-    #[error("invalid vp8 sdp fmtp parameters: {0}")]
-    Vp8FmtpError(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("invalid VP8 SDP parameters")]
+    Vp8FmtpError,
     #[cfg(feature = "codecs")]
     #[context]
     #[error("VP9 RTP sequence failed")]
@@ -145,8 +149,10 @@ pub enum RtpError {
     #[context]
     #[error("VP9 RTP packetization failed")]
     Vp9PacketizationFailed,
-    #[error("invalid vp9 sdp fmtp parameters: {0}")]
-    Vp9FmtpError(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("invalid VP9 SDP parameters")]
+    Vp9FmtpError,
     #[cfg(feature = "codecs")]
     #[context]
     #[error("HEVC RTP sequence failed")]
@@ -167,8 +173,10 @@ pub enum RtpError {
     #[context]
     #[error("AV1 RTP packetization failed")]
     Av1PacketizationFailed,
-    #[error("invalid av1 sdp fmtp parameters: {0}")]
-    Av1FmtpError(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("invalid AV1 SDP parameters")]
+    Av1FmtpError,
     #[error("unsupported RTP encoding name ({bytes} bytes)")]
     UnsupportedEncodingName { bytes: usize },
     #[cfg(feature = "media-types")]
@@ -279,17 +287,20 @@ impl Diagnostic for RtpError {
             Self::OpusPacketizationFailed(ref e) => e.diagnostic_or("rtp.opus_packetize"),
             #[cfg(feature = "codecs")]
             Self::OpusSequenceFailed(ref e) => e.diagnostic_or("rtp.opus_sequence"),
-            Self::OpusFmtpError(_) => reason!("rtp.fmtp", codec = "opus"),
+            #[cfg(feature = "codecs")]
+            Self::OpusFmtpError(ref e) => e.diagnostic_or("rtp.opus_fmtp"),
             #[cfg(feature = "codecs")]
             Self::Vp8SequenceFailed(ref e) => e.diagnostic_or("rtp.vp8_sequence"),
             #[cfg(feature = "codecs")]
             Self::Vp8PacketizationFailed(ref e) => e.diagnostic_or("rtp.vp8_packetize"),
-            Self::Vp8FmtpError(_) => reason!("rtp.fmtp", codec = "vp8"),
+            #[cfg(feature = "codecs")]
+            Self::Vp8FmtpError(ref e) => e.diagnostic_or("rtp.vp8_fmtp"),
             #[cfg(feature = "codecs")]
             Self::Vp9SequenceFailed(ref e) => e.diagnostic_or("rtp.vp9_sequence"),
             #[cfg(feature = "codecs")]
             Self::Vp9PacketizationFailed(ref e) => e.diagnostic_or("rtp.vp9_packetize"),
-            Self::Vp9FmtpError(_) => reason!("rtp.fmtp", codec = "vp9"),
+            #[cfg(feature = "codecs")]
+            Self::Vp9FmtpError(ref e) => e.diagnostic_or("rtp.vp9_fmtp"),
             #[cfg(feature = "codecs")]
             Self::HevcSequenceFailed(ref e) => e.diagnostic_or("rtp.hevc_sequence"),
             #[cfg(feature = "codecs")]
@@ -300,7 +311,8 @@ impl Diagnostic for RtpError {
             Self::Av1SequenceFailed(ref e) => e.diagnostic_or("rtp.av1_sequence"),
             #[cfg(feature = "codecs")]
             Self::Av1PacketizationFailed(ref e) => e.diagnostic_or("rtp.av1_packetize"),
-            Self::Av1FmtpError(_) => reason!("rtp.fmtp", codec = "av1"),
+            #[cfg(feature = "codecs")]
+            Self::Av1FmtpError(ref e) => e.diagnostic_or("rtp.av1_fmtp"),
             Self::UnsupportedEncodingName { bytes } => reason!("rtp.unsupported_encoding", bytes),
             #[cfg(feature = "media-types")]
             Self::UnsupportedVideoCodec(_) => reason!("rtp.unsupported_video"),

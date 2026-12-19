@@ -7,7 +7,9 @@ use codec_opus::toc::OpusBandwidth;
 use sdp_formats::attributes::fmtp::FormatParameters;
 use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::errors::RtpError;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::{codec::fmtp, errors::RtpError};
 
 /// Validated RFC 7587 §6.1 sample-rate hint (`8000..=48000` Hz) for `maxplaybackrate`
 /// and `sprop-maxcapturerate`.
@@ -29,13 +31,15 @@ impl OpusSampleRateHint {
     /// Fullband (`48000` Hz, RFC 7587 §6.1 Table 1).
     pub const FB: Self = Self(48_000);
 
+    #[track_caller]
     pub fn try_new(hz: u32) -> Result<Self, RtpError> {
         if !(Self::MIN_HZ..=Self::MAX_HZ).contains(&hz) {
-            return Err(RtpError::OpusFmtpError(format!(
-                "RFC 7587 sample rate hint {hz} Hz out of range {}..={}",
-                Self::MIN_HZ,
-                Self::MAX_HZ
-            )));
+            return Err(RtpError::payload_field(
+                "opus.sample_rate_hz",
+                hz as usize,
+                Self::MIN_HZ as usize,
+                Self::MAX_HZ as usize,
+            ));
         }
         Ok(Self(hz))
     }
@@ -82,10 +86,11 @@ impl FromStr for OpusSampleRateHint {
     type Err = RtpError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let hz = s.parse::<u32>().map_err(|e| {
-            RtpError::OpusFmtpError(format!("invalid integer for sample rate hint ('{s}'): {e}"))
+        let field = RtpOpusFmtp::F.maxplaybackrate;
+        let value = fmtp::decimal(field, s, s).ctx(RtpError::OpusFmtpError, |e| {
+            frame!("rtp.opus_fmtp").with_reason(e.diagnostic())
         })?;
-        Self::try_new(hz)
+        Self::try_new(value)
     }
 }
 
@@ -103,13 +108,15 @@ impl OpusBitrateBps {
     pub const MIN_BPS: u32 = 6_000;
     pub const MAX_BPS: u32 = 510_000;
 
+    #[track_caller]
     pub fn try_new(bps: u32) -> Result<Self, RtpError> {
         if !(Self::MIN_BPS..=Self::MAX_BPS).contains(&bps) {
-            return Err(RtpError::OpusFmtpError(format!(
-                "RFC 7587 maxaveragebitrate {bps} bps out of range {}..={}",
-                Self::MIN_BPS,
-                Self::MAX_BPS
-            )));
+            return Err(RtpError::payload_field(
+                "opus.bitrate_bps",
+                bps as usize,
+                Self::MIN_BPS as usize,
+                Self::MAX_BPS as usize,
+            ));
         }
         Ok(Self(bps))
     }
@@ -138,12 +145,11 @@ impl FromStr for OpusBitrateBps {
     type Err = RtpError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let bps = s.parse::<u32>().map_err(|e| {
-            RtpError::OpusFmtpError(format!(
-                "invalid integer for 'maxaveragebitrate' ('{s}'): {e}"
-            ))
+        let field = RtpOpusFmtp::F.maxaveragebitrate;
+        let value = fmtp::decimal(field, s, s).ctx(RtpError::OpusFmtpError, |e| {
+            frame!("rtp.opus_fmtp").with_reason(e.diagnostic())
         })?;
-        Self::try_new(bps)
+        Self::try_new(value)
     }
 }
 
@@ -170,13 +176,15 @@ impl OpusPtimeMs {
     pub const MS_60: Self = Self(60);
     pub const MS_120: Self = Self(120);
 
+    #[track_caller]
     pub fn try_new(ms: u8) -> Result<Self, RtpError> {
         if !(Self::MIN_MS..=Self::MAX_MS).contains(&ms) {
-            return Err(RtpError::OpusFmtpError(format!(
-                "RFC 7587 packet duration {ms} ms out of range {}..={}",
-                Self::MIN_MS,
-                Self::MAX_MS
-            )));
+            return Err(RtpError::payload_field(
+                "opus.ptime_ms",
+                ms as usize,
+                Self::MIN_MS as usize,
+                Self::MAX_MS as usize,
+            ));
         }
         Ok(Self(ms))
     }
@@ -211,17 +219,11 @@ impl FromStr for OpusPtimeMs {
     type Err = RtpError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let ms_u32 = s.parse::<u32>().map_err(|e| {
-            RtpError::OpusFmtpError(format!("invalid integer for packet time ('{s}'): {e}"))
+        let field = RtpOpusFmtp::F.ptime;
+        let value = fmtp::decimal(field, s, s).ctx(RtpError::OpusFmtpError, |e| {
+            frame!("rtp.opus_fmtp").with_reason(e.diagnostic())
         })?;
-        let ms = u8::try_from(ms_u32).map_err(|_| {
-            RtpError::OpusFmtpError(format!(
-                "RFC 7587 packet duration {ms_u32} ms out of range {}..={}",
-                Self::MIN_MS,
-                Self::MAX_MS
-            ))
-        })?;
-        Self::try_new(ms)
+        Self::try_new(value)
     }
 }
 
@@ -311,16 +313,6 @@ impl TryFrom<&FormatParameters> for RtpOpusFmtp {
     }
 }
 
-fn parse_zero_or_one(key: &str, raw: &str) -> Result<bool, RtpError> {
-    match raw {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err(RtpError::OpusFmtpError(format!(
-            "RFC 7587 parameter '{key}' must be 0 or 1, got '{raw}'"
-        ))),
-    }
-}
-
 impl wire_codec::InspectLabel for OpusSampleRateHint {}
 impl wire_codec::InspectLabel for OpusBitrateBps {}
 impl wire_codec::InspectLabel for OpusPtimeMs {}
@@ -332,57 +324,37 @@ impl TextInspect for RtpOpusFmtp {
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut out = Self::default();
-        for part in cursor.remaining_str().split(';') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((k, v)) = trimmed.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim();
-
-            if key.eq_ignore_ascii_case("maxplaybackrate") {
+        fmtp::decode(cursor, RtpError::OpusFmtpError, |cursor, p| {
+            if p.is("maxplaybackrate") {
                 out.maxplaybackrate =
-                    Some(cursor.parse_from_str(f.maxplaybackrate, val, std::convert::identity)?);
-            } else if key.eq_ignore_ascii_case("sprop-maxcapturerate") {
-                out.sprop_maxcapturerate = Some(cursor.parse_from_str(
-                    f.sprop_maxcapturerate,
-                    val,
-                    std::convert::identity,
-                )?);
-            } else if key.eq_ignore_ascii_case("maxaveragebitrate") {
-                out.maxaveragebitrate = Some(cursor.parse_from_str(
-                    f.maxaveragebitrate,
-                    val,
-                    std::convert::identity,
-                )?);
-            } else if key.eq_ignore_ascii_case("stereo") {
-                out.stereo =
-                    Some(cursor.try_map_str(f.stereo, val, |s| parse_zero_or_one(key, s))?);
-            } else if key.eq_ignore_ascii_case("sprop-stereo") {
-                out.sprop_stereo =
-                    Some(cursor.try_map_str(f.sprop_stereo, val, |s| parse_zero_or_one(key, s))?);
-            } else if key.eq_ignore_ascii_case("cbr") {
-                out.cbr = Some(cursor.try_map_str(f.cbr, val, |s| parse_zero_or_one(key, s))?);
-            } else if key.eq_ignore_ascii_case("useinbandfec") {
-                out.useinbandfec =
-                    Some(cursor.try_map_str(f.useinbandfec, val, |s| parse_zero_or_one(key, s))?);
-            } else if key.eq_ignore_ascii_case("usedtx") {
-                out.usedtx =
-                    Some(cursor.try_map_str(f.usedtx, val, |s| parse_zero_or_one(key, s))?);
-            } else if key.eq_ignore_ascii_case("ptime") {
-                out.ptime = Some(cursor.parse_from_str(f.ptime, val, std::convert::identity)?);
-            } else if key.eq_ignore_ascii_case("minptime") {
-                out.minptime =
-                    Some(cursor.parse_from_str(f.minptime, val, std::convert::identity)?);
-            } else if key.eq_ignore_ascii_case("maxptime") {
-                out.maxptime =
-                    Some(cursor.parse_from_str(f.maxptime, val, std::convert::identity)?);
+                    Some(p.number(cursor, f.maxplaybackrate, OpusSampleRateHint::try_new)?);
+            } else if p.is("sprop-maxcapturerate") {
+                out.sprop_maxcapturerate =
+                    Some(p.number(cursor, f.sprop_maxcapturerate, OpusSampleRateHint::try_new)?);
+            } else if p.is("maxaveragebitrate") {
+                out.maxaveragebitrate =
+                    Some(p.number(cursor, f.maxaveragebitrate, OpusBitrateBps::try_new)?);
+            } else if p.is("stereo") {
+                out.stereo = Some(p.boolean(cursor, f.stereo)?);
+            } else if p.is("sprop-stereo") {
+                out.sprop_stereo = Some(p.boolean(cursor, f.sprop_stereo)?);
+            } else if p.is("cbr") {
+                out.cbr = Some(p.boolean(cursor, f.cbr)?);
+            } else if p.is("useinbandfec") {
+                out.useinbandfec = Some(p.boolean(cursor, f.useinbandfec)?);
+            } else if p.is("usedtx") {
+                out.usedtx = Some(p.boolean(cursor, f.usedtx)?);
+            } else if p.is("ptime") {
+                out.ptime = Some(p.number(cursor, f.ptime, OpusPtimeMs::try_new)?);
+            } else if p.is("minptime") {
+                out.minptime = Some(p.number(cursor, f.minptime, OpusPtimeMs::try_new)?);
+            } else if p.is("maxptime") {
+                out.maxptime = Some(p.number(cursor, f.maxptime, OpusPtimeMs::try_new)?);
+            } else {
+                p.unknown(cursor);
             }
-            // RFC 7587 §6.1: unknown optional parameters MUST be ignored for forward compatibility.
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 }

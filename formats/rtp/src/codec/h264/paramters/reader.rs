@@ -104,12 +104,12 @@ impl TextInspect for RtpH264Fmtp {
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut result = Self::default();
-        for item in cursor.remaining_str().split(";") {
-            let (key, value) = item
-                .trim()
-                .split_once("=")
-                .ok_or(H264SDPError::InvalidFormat)?;
-            match key {
+        crate::codec::fmtp::pairs(cursor, |cursor, pair| {
+            if !pair.has_equals {
+                return Err(H264SDPError::InvalidFormat);
+            }
+            let value = pair.value;
+            match pair.key {
                 "profile-level-id" => {
                     result.profile_level_id = Some(
                         cursor
@@ -340,15 +340,13 @@ impl TextInspect for RtpH264Fmtp {
                     result.sprop_level_parameter_sets.extend(entries);
                 }
                 _ => {
-                    let _ = cursor.record_str_indexed(
-                        f.unknown,
-                        result.unknown.len() as u32,
-                        item.trim(),
-                    );
-                    result.unknown.push(item.to_owned());
+                    let _ =
+                        cursor.record_str_indexed(f.unknown, result.unknown.len() as u32, value);
+                    result.unknown.push(pair.raw.to_owned());
                 }
             }
-        }
+            Ok(())
+        })?;
 
         Ok(result)
     }

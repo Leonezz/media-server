@@ -6,7 +6,7 @@ use codec_vp9::header::Vp9Profile;
 use sdp_formats::attributes::fmtp::FormatParameters;
 use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::errors::RtpError;
+use crate::{codec::fmtp, errors::RtpError};
 
 /// Normative RFC 9628 §6 SDP `a=fmtp` parameters for `VP9/90000`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -38,15 +38,6 @@ impl TryFrom<&FormatParameters> for RtpVp9Fmtp {
     }
 }
 
-fn parse_nonzero_u32(key: &str, raw: &str) -> Result<NonZeroU32, RtpError> {
-    let val = raw.parse::<u32>().map_err(|e| {
-        RtpError::Vp9FmtpError(format!("invalid integer for '{key}' ('{raw}'): {e}"))
-    })?;
-    NonZeroU32::new(val).ok_or_else(|| {
-        RtpError::Vp9FmtpError(format!("RFC 9628 parameter '{key}' must be > 0, got 0"))
-    })
-}
-
 impl TextInspect for RtpVp9Fmtp {
     type Error = RtpError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -54,34 +45,18 @@ impl TextInspect for RtpVp9Fmtp {
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut out = Self::default();
-        for part in cursor.remaining_str().split(';') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
+        fmtp::decode(cursor, RtpError::Vp9FmtpError, |cursor, p| {
+            if p.is("profile-id") {
+                out.profile_id = Some(p.number(cursor, f.profile_id, Vp9Profile::try_from_u8)?);
+            } else if p.is("max-fr") {
+                out.max_fr = Some(p.positive(cursor, f.max_fr)?);
+            } else if p.is("max-fs") {
+                out.max_fs = Some(p.positive(cursor, f.max_fs)?);
+            } else {
+                p.unknown(cursor);
             }
-            let Some((k, v)) = trimmed.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("profile-id") {
-                let prof = cursor.try_map_uint_str(f.profile_id, val, |s| {
-                    let raw_p = s.parse::<u8>().map_err(|e| {
-                        RtpError::Vp9FmtpError(format!("invalid VP9 profile-id ('{val}'): {e}"))
-                    })?;
-                    let prof = Vp9Profile::try_from_u8(raw_p)
-                        .map_err(|e| RtpError::Vp9FmtpError(e.to_string()))?;
-                    Ok::<_, RtpError>((u64::from(raw_p), prof))
-                })?;
-                out.profile_id = Some(prof);
-            } else if key.eq_ignore_ascii_case("max-fr") {
-                out.max_fr =
-                    Some(cursor.try_map_str(f.max_fr, val, |s| parse_nonzero_u32(key, s))?);
-            } else if key.eq_ignore_ascii_case("max-fs") {
-                out.max_fs =
-                    Some(cursor.try_map_str(f.max_fs, val, |s| parse_nonzero_u32(key, s))?);
-            }
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 }
