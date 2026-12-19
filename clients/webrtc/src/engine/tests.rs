@@ -33,6 +33,50 @@ use super::{
     WebRtcClientEngine, WebRtcClientEvent, lineage::TrackLineageRing, tracks::ClientMedia,
 };
 
+#[test]
+fn client_event_debug_omits_candidates_media_and_rids() {
+    use client_utils::sink::SequencedMediaFrame;
+    use webrtc_formats::sdp_extension::rfc8445::Candidate;
+
+    let candidate = Candidate::udp_host("PRIVATE_CANDIDATE", "192.0.2.7".parse().unwrap(), 50000);
+    let frame = SequencedMediaFrame {
+        frame_seq: 42,
+        received_at: Instant::now(),
+        frame: MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(100),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(b"PRIVATE_PAYLOAD"),
+            },
+        },
+    };
+    for (event, expected) in [
+        (
+            WebRtcClientEvent::TrickleLocalCandidate(candidate),
+            "TrickleLocalCandidate(..)",
+        ),
+        (WebRtcClientEvent::MediaEstablished, "MediaEstablished"),
+        (
+            WebRtcClientEvent::MediaFrame(Box::new(frame)),
+            "MediaFrame(..)",
+        ),
+        (
+            WebRtcClientEvent::KeyframeRequested {
+                media_ssrc: 1234,
+                rid: Some("PRIVATE_RID".into()),
+            },
+            "KeyframeRequested(..)",
+        ),
+        (WebRtcClientEvent::Closed("PRIVATE_REASON"), "Closed(..)"),
+    ] {
+        assert_eq!(format!("{event:?}"), expected);
+        assert_eq!(format!("{event:#?}"), expected);
+    }
+}
+
 struct WhepPair<T: WireTap> {
     cli_engine: WebRtcClientEngine<T>,
     srv_engine: WebRtcPeerEngine,
