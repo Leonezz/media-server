@@ -449,9 +449,13 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
 
     fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
         if self.frame_timestamp_ns != timestamp {
-            self.nal_units.clear();
+            self.discard_unbuilt();
         }
         self.frame_timestamp_ns = timestamp;
+    }
+
+    fn discard_unbuilt(&mut self) {
+        self.nal_units.clear();
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -795,6 +799,37 @@ mod tests {
             hvcc: None,
         };
         (vps, sps, pps, cfg)
+    }
+
+    #[test]
+    fn failed_build_keeps_the_batch_retryable_until_a_new_timestamp() {
+        let mut p = RtpHevcPacketizer::with_mtu_and_ssrc(16, 42);
+        let header = p.rtp_header().clone();
+        let frame = || {
+            RtpPacketizerItem::Video(RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem {
+                nalus: vec![HevcNalUnit::new(
+                    HevcNaluHeader::new(HevcNaluType::IdrWRadl),
+                    Bytes::from_static(&[0x80]),
+                )],
+            }))
+        };
+        p.set_frame_timestamp_ns(0);
+        p.packetize(frame()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(p.build(), Err(RtpError::MTUTooSmall(16))));
+            assert_eq!(p.rtp_header().sequence_number, header.sequence_number);
+        }
+        p.set_frame_timestamp_ns(1_000_000_000);
+        p.mtu = 1200;
+        p.packetize(frame()).unwrap();
+        let output = p.build().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].header.sequence_number, header.sequence_number);
+        assert_eq!(output[0].header.timestamp, header.timestamp);
+        assert!(matches!(
+            HevcRtpPacket::decode_payload(output[0].payload.clone()).unwrap(),
+            HevcRtpPacket::SingleNalu(_)
+        ));
     }
 
     fn packet(sequence: u16, timestamp: u32, marker: bool, payload: Bytes) -> RtpTrivialPacket {

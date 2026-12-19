@@ -729,6 +729,8 @@ impl RtpEgressTrackEngine {
         let packets = self
             .packetizer
             .build()
+            // The caller retries begin_frame() with fresh input, even at the same PTS.
+            .inspect_err(|_| self.packetizer.discard_unbuilt())
             .ctx(RtpAdapterError::BuildPackets, |error| {
                 frame!(
                     "rtp.build_packets",
@@ -1222,6 +1224,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn failed_build_does_not_poison_a_new_h264_sample_at_the_same_pts() {
+        use codec_h264::nalu::NalUnit;
+        use wire_codec::WireDecode;
+        let map = RtpMap {
+            payload_type: 96,
+            encoding_name: "H264".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let mut engine = RtpEgressTrackEngine::from_sdp(42, &map, None, 64).unwrap();
+        let frame = |len| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::with_timestamp_nano(200),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![NalUnit::decode_exact(Bytes::from(vec![0x61; len])).unwrap()],
+            },
+        };
+        let sequence = engine.next_sequence;
+        let error = engine.begin_frame(frame(100)).unwrap_err();
+        assert!(matches!(error, RtpAdapterError::BuildPackets(_)));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error).to_string();
+        assert!(
+            report.contains("rtp.h264_packetize") && report.contains("mtu=64"),
+            "{report}"
+        );
+        let packets = engine.packetize_frame(frame(2)).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].header.sequence_number, sequence);
     }
 
     #[test]

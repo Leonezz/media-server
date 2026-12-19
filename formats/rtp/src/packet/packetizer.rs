@@ -237,6 +237,9 @@ mod media {
         fn rtp_header(&self) -> &RtpHeader;
         fn packetize(&mut self, item: RtpPacketizerItem) -> Result<(), RtpError>;
         fn build(&mut self) -> Result<Vec<RtpTrivialPacket>, RtpError>;
+        /// Abandon the current unbuilt sample after a failed build. Codecs that
+        /// assemble packets atomically in packetize() have no such sample.
+        fn discard_unbuilt(&mut self) {}
     }
 }
 

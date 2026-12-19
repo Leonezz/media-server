@@ -449,9 +449,13 @@ impl RtpTrivialPacketPacketizer for RtpAv1Packetizer {
 
     fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
         if self.frame_timestamp_ns != timestamp {
-            self.pending_obus.clear();
+            self.discard_unbuilt();
         }
         self.frame_timestamp_ns = timestamp;
+    }
+
+    fn discard_unbuilt(&mut self) {
+        self.pending_obus.clear();
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -751,6 +755,37 @@ mod tests {
             color_config: Av1ColorConfig::default(),
             film_grain_params_present: false,
         }
+    }
+
+    #[test]
+    fn failed_build_keeps_the_batch_retryable_until_a_new_timestamp() {
+        let mut p = RtpAv1Packetizer::with_mtu_and_ssrc(16, 42);
+        let header = p.rtp_header().clone();
+        let frame = || {
+            RtpPacketizerItem::Video(RtpPacketizerVideoItem::Av1(RtpTrivialPacketizerAv1Item {
+                frames: vec![Bytes::from_static(&[0x32, 1, 0])],
+            }))
+        };
+        p.set_frame_timestamp_ns(0);
+        p.packetize(frame()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(p.build(), Err(RtpError::MTUTooSmall(16))));
+            assert_eq!(p.rtp_header().sequence_number, header.sequence_number);
+        }
+        p.set_frame_timestamp_ns(1_000_000_000);
+        p.mtu = 1200;
+        p.packetize(frame()).unwrap();
+        let output = p.build().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].header.sequence_number, header.sequence_number);
+        assert_eq!(output[0].header.timestamp, header.timestamp);
+        assert_eq!(
+            parse_av1_rtp_payload(output[0].payload.clone())
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
     }
 
     fn packet(sequence: u16, timestamp: u32, marker: bool, payload: Bytes) -> RtpTrivialPacket {
