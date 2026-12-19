@@ -3,8 +3,10 @@ use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame, SourceId, TrackId,
 };
 use codec_aac::{
-    adts::AdtsHeader,
-    mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType,
+    adts::AdtsFrame,
+    mpeg4_configuration::audio_specific_config::{
+        AudioSpecificConfig, audio_object_type::AudioObjectType,
+    },
 };
 use symphonia_codec_aac::AacDecoder as Decoder;
 use symphonia_core::{
@@ -37,44 +39,59 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioI
     if frame.kind != FrameKind::Audio || frame.codec != CodecKind::Aac {
         return Err(AudioIssue::Unsupported("Expected an AAC audio frame"));
     }
-    if frame.is_corrupted || frame.payload_range.is_empty() {
-        return Err(AudioIssue::Damaged);
-    }
+    let damaged = frame.is_corrupted || frame.payload_range.is_empty();
     match session.format {
         InputFormat::Flv | InputFormat::Mp4 => {
+            if damaged {
+                return Err(AudioIssue::Damaged);
+            }
             // A track's latest decoder_config may belong to a later part of the recording.
             let header = session
                 .config_before(frame.track_id, frame.id)
                 .ok_or(AudioIssue::MissingHeader)?;
-            if header.codec != CodecKind::Aac
-                || header.is_corrupted
-                || header.payload_range.len() < 2
-            {
+            if header.codec != CodecKind::Aac {
                 return Err(AudioIssue::InvalidHeader(header.id.0));
             }
-            session
+            let context = || {
+                frame!(
+                    "aac.header",
+                    header_id = header.id.0,
+                    offset = header.payload_range.start,
+                    bytes = header.payload_range.len()
+                )
+            };
+            let bytes = session
                 .source
                 .slice_bytes(header.payload_range.clone())
                 .ctx(AudioIssue::Data, |error| {
-                    frame!(
-                        "aac.header",
-                        header_id = header.id.0,
-                        offset = header.payload_range.start
-                    )
-                    .with_reason(error.diagnostic())
-                })
+                    context().with_reason(error.diagnostic())
+                })?;
+            if header.is_corrupted || bytes.len() < 2 {
+                // Recover the indexer's cause without storing it for every frame.
+                // A successful parse cannot clear an independent damage marker.
+                AudioSpecificConfig::parse(&bytes).ctx(AudioIssue::AacHeader, |error| {
+                    context().with_reason(error.diagnostic())
+                })?;
+                return Err(AudioIssue::InvalidHeader(header.id.0));
+            }
+            Ok(bytes)
         }
         InputFormat::AacAdts => {
-            // Use this frame's wire configuration even if the track changed.
+            // A readable fixed header can still precede a truncated payload or bad CRC table.
             let bytes = session.source.slice(frame.byte_range.clone())?;
-            let header = AdtsHeader::parse(bytes).ctx(AudioIssue::Adts, |error| {
-                frame!(
-                    "aac.adts",
-                    offset = frame.byte_range.start,
-                    bytes = bytes.len()
-                )
-                .with_reason(error.diagnostic())
-            })?;
+            let header = AdtsFrame::parse(bytes)
+                .ctx(AudioIssue::Adts, |error| {
+                    frame!(
+                        "aac.adts",
+                        offset = frame.byte_range.start,
+                        bytes = bytes.len()
+                    )
+                    .with_reason(error.diagnostic())
+                })?
+                .header;
+            if damaged {
+                return Err(AudioIssue::Damaged);
+            }
             if header.block_count() != 1 {
                 return Err(AudioIssue::Unsupported(
                     "ADTS with multiple raw data blocks",
@@ -344,11 +361,15 @@ mod tests {
         let bytes = Bytes::from_static(&[0xff, 0xf1, 0x4c, 0x80, 0, 0xff, 0xfc]);
         let session =
             AnalysisSession::from_bytes("empty.aac", bytes, Some("empty.aac".as_ref())).unwrap();
-        let mut frame = session.frames[0].clone();
-        assert!(frame.payload_range.is_empty());
-        // Exercise the decoder guard independently of the ingest diagnosis.
-        frame.is_corrupted = false;
-        assert!(matches!(config(&session, &frame), Err(AudioIssue::Damaged)));
+        assert!(session.frames[0].is_corrupted);
+        assert!(session.frames[0].payload_range.is_empty());
+        let error = AacDecoder::default()
+            .decode_audio(&session, FrameId(0))
+            .unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_aac::errors::AACCodecError>(&error),
+            Some(codec_aac::errors::AACCodecError::InvalidSyntax(_))
+        ));
     }
 
     #[test]
@@ -357,7 +378,16 @@ mod tests {
         let mut frame = session.frames[0].clone();
         assert_eq!(&config(&session, &frame).unwrap()[..], &[0x11, 0x90]);
         frame.payload_range.start -= 1;
-        assert!(config(&session, &frame).is_err());
+        assert!(matches!(
+            config(&session, &frame),
+            Err(AudioIssue::AdtsRange)
+        ));
+        let mut marked = session.frames[0].clone();
+        marked.is_corrupted = true;
+        assert!(matches!(
+            config(&session, &marked),
+            Err(AudioIssue::Damaged)
+        ));
         let protected = Bytes::from_static(&[
             0xff, 0xf0, 0x4c, 0x80, 2, 0x3f, 0xfd, 0, 3, 0, 1, 0xe0, 0, 2, 0xe0, 0, 3,
         ]);
@@ -377,17 +407,29 @@ mod tests {
         use symphonia_core::errors::Error as BackendError;
         use yams_diagnostics::{DiagnosticReport, find_source};
 
-        let mut source = adts();
+        let source = adts();
         let original = source.frames[1].byte_range.clone();
-        source.frames[1].byte_range = original.start..original.start + 1;
         let mut decoder = AacDecoder::default();
-        let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
-        assert!(find_source::<AACCodecError>(&error).is_some());
-        assert!(find_source::<wire_codec::WireCodecError>(&error).is_some());
-        let report = DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), "wire.unexpected_eof");
-        assert!(report.to_string().contains("stage=aac.config"));
-        assert!(report.to_string().contains("frame_id=1"));
+        // Truncation can occur in the fixed header or after a complete header.
+        for end in [original.start + 2, original.end - 1] {
+            let bytes = Bytes::from_static(&DEMO_AAC_ADTS[..end]);
+            let truncated = AnalysisSession::from_bytes("private.aac", bytes, None).unwrap();
+            assert!(truncated.frames[1].is_corrupted);
+            let error = decoder.decode_audio(&truncated, FrameId(1)).unwrap_err();
+            assert!(matches!(error, DecodeError::DecoderFailed(_)));
+            assert!(find_source::<AACCodecError>(&error).is_some());
+            assert!(find_source::<wire_codec::WireCodecError>(&error).is_some());
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "wire.unexpected_eof");
+            assert!(report.to_string().contains("stage=aac.config"));
+            assert!(report.to_string().contains("frame_id=1"));
+            assert!(
+                report
+                    .to_string()
+                    .contains(&format!("offset={}", original.start))
+            );
+            assert!(decoder.active.is_none());
+        }
 
         // A coupling channel element is valid framing but unsupported by Symphonia.
         let mut bytes = DEMO_AAC_ADTS.to_vec();
@@ -411,6 +453,51 @@ mod tests {
         assert!(decoder.active.is_none());
         // A failed warm-up is a prediction boundary, not a failed selection.
         decoder.decode_audio(&broken, FrameId(2)).unwrap();
+    }
+
+    #[test]
+    fn damaged_flv_asc_retains_the_indexers_cause_and_header_location() {
+        use codec_aac::errors::AACCodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let bytes = build_demo_flv_bytes();
+        let mut original = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        let first = original
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap();
+        let header = original.config_before(first.track_id, first.id).unwrap();
+        let id = first.id;
+        let header_id = header.id;
+        let range = header.payload_range.clone();
+        let mut damaged = bytes.to_vec();
+        // Channel configuration zero requires a program config element in the ASC.
+        damaged[range.clone()].copy_from_slice(&[0x11, 0x80]);
+        let source = AnalysisSession::from_bytes("private.flv", damaged.into(), None).unwrap();
+        assert!(source.frame(header_id).unwrap().is_corrupted);
+        let mut decoder = AacDecoder::default();
+        let error = decoder.decode_audio(&source, id).unwrap_err();
+        assert!(matches!(error, DecodeError::DecoderFailed(_)));
+        assert!(find_source::<AACCodecError>(&error).is_some());
+        assert!(find_source::<wire_codec::WireCodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.unexpected_eof");
+        let text = report.to_string();
+        assert!(text.contains("stage=aac.config"));
+        assert!(text.contains(&format!("frame_id={}", id.0)));
+        assert!(text.contains(&format!("header_id={}", header_id.0)));
+        assert!(text.contains(&format!("offset={}", range.start)));
+        assert!(!format!("{error} {error:?} {text}").contains("private.flv"));
+
+        // Independent damage remains fatal even if the ASC itself parses.
+        original.frames[header_id.0 as usize].is_corrupted = true;
+        let error = decoder.decode_audio(&original, id).unwrap_err();
+        assert_eq!(
+            DiagnosticReport::capture(&error).code(),
+            "audio.invalid_header"
+        );
+        assert!(decoder.active.is_none());
     }
 
     #[test]

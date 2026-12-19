@@ -309,8 +309,11 @@ pub(crate) enum AudioIssue {
     #[error("Audio sample data unavailable")]
     Data,
     #[context]
-    #[error("Invalid ADTS header")]
+    #[error("Invalid ADTS frame")]
     Adts,
+    #[context]
+    #[error("Invalid AAC sequence header")]
+    AacHeader,
     #[context]
     #[error("Unsupported AAC object type")]
     ObjectType,
@@ -378,6 +381,7 @@ impl Diagnostic for AudioIssue {
             ),
             Self::Data(source) => source.diagnostic_or("audio.data"),
             Self::Adts(source) => source.diagnostic_or("aac.adts"),
+            Self::AacHeader(source) => source.diagnostic_or("aac.header"),
             Self::ObjectType(source) => source.diagnostic_or("aac.object_type"),
             Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
             Self::OpusHeader(source) => source.diagnostic_or("opus.header"),

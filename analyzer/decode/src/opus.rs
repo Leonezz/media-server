@@ -8,7 +8,7 @@ use analyzer_core::{
 use codec_opus::{
     OPUS_SAMPLE_RATE_HZ,
     head::{OpusChannelMapping, OpusHead, Q7_8Db},
-    packet::{MAX_CODED_FRAME_LEN, OpusPacket},
+    packet::{MAX_CODED_FRAME_LEN, OpusPacket, OpusPacketSummary},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
@@ -50,10 +50,12 @@ fn packet(session: &AnalysisSession, frame: &MediaFrame) -> Result<Packet, Audio
     if frame.kind != FrameKind::Audio || frame.codec != CodecKind::Opus {
         return Err(AudioIssue::Unsupported("Expected an Opus audio frame"));
     }
-    if frame.is_corrupted || frame.payload_range.is_empty() {
+    let bytes = session.source.slice_bytes(frame.payload_range.clone())?;
+    if frame.is_corrupted || bytes.is_empty() {
+        // Recover the indexer's structural error without decoding damaged audio.
+        OpusPacketSummary::inspect(&bytes)?;
         return Err(AudioIssue::Damaged);
     }
-    let bytes = session.source.slice_bytes(frame.payload_range.clone())?;
     let parsed = OpusPacket::decode_exact(bytes.clone())?;
     if let Some(oversized) = parsed.frames.iter().find(|f| f.len() > MAX_CODED_FRAME_LEN) {
         return Err(AudioIssue::FrameLimit(oversized.len()));
@@ -88,7 +90,7 @@ fn layout(
     let header = session
         .frame(configs[index])
         .ok_or(AudioIssue::MissingHeader)?;
-    if header.codec != CodecKind::Opus || header.is_corrupted {
+    if header.codec != CodecKind::Opus {
         return Err(AudioIssue::InvalidHeader(header.id.0));
     }
     let context = || {
@@ -113,6 +115,9 @@ fn layout(
     .ctx(AudioIssue::OpusHeader, |error| {
         context().with_reason(error.diagnostic())
     })?;
+    if header.is_corrupted {
+        return Err(AudioIssue::InvalidHeader(header.id.0));
+    }
     if !matches!(head.channel_mapping, OpusChannelMapping::Family0) {
         return Err(AudioIssue::Unsupported(
             "Only mono and stereo Opus streams are supported",
@@ -348,26 +353,31 @@ mod tests {
         use codec_opus::errors::OpusCodecError;
         use yams_diagnostics::{DiagnosticReport, find_source};
 
-        let payload = session(FLV).frames[1].payload_range.clone();
+        let original = session(FLV);
+        let payload = original.frames[1].payload_range.clone();
+        let header = original.frames[0].payload_range.clone();
         let mut decoder = OpusDecoder::default();
         let mut bytes = FLV.to_vec();
         // Code 1 needs an even number of bytes after the TOC.
         bytes[payload.start] = 0xf9;
-        let mut source = session(bytes);
-        source.frames[1].payload_range = payload.start..payload.start + 2;
-        source.frames[1].is_corrupted = false;
+        let source = session(bytes);
+        assert!(source.frames[1].is_corrupted);
         let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+        assert!(matches!(error, DecodeError::DecoderFailed(_)));
         assert!(matches!(
             find_source::<OpusCodecError>(&error),
-            Some(OpusCodecError::OddCode1PayloadLength(1))
+            Some(OpusCodecError::OddCode1PayloadLength(n)) if *n == payload.len() - 1
         ));
         let report = DiagnosticReport::capture(&error);
         assert_eq!(report.code(), "opus.code1_length");
         assert!(report.to_string().contains("stage=opus.packet"));
         assert!(report.to_string().contains("frame_id=1"));
 
-        let mut source = session(FLV);
-        source.frames[0].payload_range = 0..1;
+        // Family 1 requires a channel mapping table after this 19-byte head.
+        let mut bytes = FLV.to_vec();
+        bytes[header.end - 1] = 1;
+        let source = session(bytes);
+        assert!(source.frames[0].is_corrupted);
         let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
         assert!(find_source::<OpusCodecError>(&error).is_some());
         assert!(find_source::<wire_codec::WireCodecError>(&error).is_some());
@@ -376,6 +386,34 @@ mod tests {
         assert!(report.to_string().contains("stage=opus.config"));
         assert!(report.to_string().contains("header_id=0"));
         assert!(report.to_string().contains("frame_id=1"));
+
+        let mut bytes = FLV.to_vec();
+        bytes[header.start..header.start + 8].copy_from_slice(b"PRIVATE!");
+        let source = session(bytes);
+        assert!(source.frames[0].is_corrupted);
+        let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+        assert!(matches!(
+            find_source::<OpusCodecError>(&error),
+            Some(OpusCodecError::InvalidMagicSignature { .. })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "opus.magic");
+        assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+        assert!(decoder.active.is_none());
+    }
+
+    #[test]
+    fn valid_opus_syntax_cannot_clear_independent_damage() {
+        use yams_diagnostics::DiagnosticReport;
+
+        let mut decoder = OpusDecoder::default();
+        for (index, expected) in [(0, "audio.invalid_header"), (1, "audio.damaged")] {
+            let mut source = session(FLV);
+            source.frames[index].is_corrupted = true;
+            let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+            assert_eq!(DiagnosticReport::capture(&error).code(), expected);
+            assert!(decoder.active.is_none());
+        }
     }
 
     #[test]
