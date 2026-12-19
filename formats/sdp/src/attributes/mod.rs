@@ -16,6 +16,7 @@ use wire_codec::{TextCursor, TextInspect, WireSchema};
 
 use crate::{CRLF, errors::SDPError};
 
+#[track_caller]
 fn number<'a, N>(
     c: &mut impl TextCursor<'a>,
     field: wire_codec::FieldSpec,
@@ -26,8 +27,14 @@ where
     N: FromStr<Err = std::num::ParseIntError> + Copy + Into<u64> + wire_codec::InspectLabel,
 {
     let root = c.root_str();
-    c.parse_uint_str(field, token, |source| {
-        SDPError::integer_at(name, root, token, source)
+    // The parser invokes the closure inside the cursor. Capture the field
+    // reader's location before crossing that boundary.
+    let origin = yams_diagnostics::SourceLocation::caller();
+    c.parse_uint_str(field, token, |source| SDPError::InvalidInteger {
+        field: name,
+        source,
+        range: wire_codec::subslice_byte_range(root.as_bytes(), token.as_bytes()),
+        origin,
     })
 }
 

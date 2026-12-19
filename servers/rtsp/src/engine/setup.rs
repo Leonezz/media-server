@@ -2,7 +2,10 @@
 //! response have both been constructed successfully.
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use rtp_adapter::sdp::RtpMediaParameters;
+use rtp_adapter::{
+    errors::RtpAdapterError,
+    sdp::{RtpMediaParameters, RtpTrackSpec},
+};
 use rtsp_formats::{
     consts::status::RtspStatus,
     header::{
@@ -19,12 +22,12 @@ use sdp_formats::{
 };
 use stream_center::events::StreamDescription;
 use url::{Position, Url};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{Presentation, RtspDirection, RtspEngineMode, RtspServerEngine, RtspTrackState};
 use crate::{
     errors::{RtspServerError, RtspServerResult},
     obs::RtspTrackObs,
-    rtsp_server_simple_response,
 };
 
 /// A validated request borrows the engine until the transaction ends.
@@ -101,22 +104,19 @@ impl InterleavedChannels {
 
 impl RtspServerEngine {
     /// Validate a `SETUP` request against the current session SDP and transport profile.
-    pub fn prepare_setup(
-        &mut self,
-        request: &RtspRequest,
-    ) -> Result<RtspSetupPlan<'_>, RtspResponse> {
+    pub fn prepare_setup(&mut self, request: &RtspRequest) -> RtspServerResult<RtspSetupPlan<'_>> {
         let Some(transport) = request.headers().transport() else {
-            return Err(rtsp_server_simple_response(
+            return Err(RtspServerError::SetupRejected(
                 RtspStatus::UnsupportedTransport,
             ));
         };
         let Some(profile) = transport.profile else {
-            return Err(rtsp_server_simple_response(
+            return Err(RtspServerError::SetupRejected(
                 RtspStatus::UnsupportedTransport,
             ));
         };
         if !profile.is_tcp() && !profile.is_udp() {
-            return Err(rtsp_server_simple_response(
+            return Err(RtspServerError::SetupRejected(
                 RtspStatus::UnsupportedTransport,
             ));
         }
@@ -125,14 +125,14 @@ impl RtspServerEngine {
             None | Some(TransportMode::Play) => false,
             Some(TransportMode::Record) => true,
             Some(TransportMode::Other(_)) => {
-                return Err(rtsp_server_simple_response(
+                return Err(RtspServerError::SetupRejected(
                     RtspStatus::UnsupportedTransport,
                 ));
             }
         };
 
         let Some(presentation) = &self.presentation else {
-            return Err(rtsp_server_simple_response(RtspStatus::NotAcceptable));
+            return Err(RtspServerError::SetupRejected(RtspStatus::NotAcceptable));
         };
         if is_record != (presentation.direction == RtspDirection::Record)
             || matches!(
@@ -140,7 +140,7 @@ impl RtspServerEngine {
                 RtspEngineMode::Playing | RtspEngineMode::Recording
             )
         {
-            return Err(rtsp_server_simple_response(
+            return Err(RtspServerError::SetupRejected(
                 RtspStatus::MethodNotValidInThisState,
             ));
         }
@@ -148,7 +148,7 @@ impl RtspServerEngine {
         let is_tcp = profile.is_tcp();
         let client_ports = if !is_tcp {
             let Some(ports) = transport.client_port else {
-                return Err(rtsp_server_simple_response(
+                return Err(RtspServerError::SetupRejected(
                     RtspStatus::UnsupportedTransport,
                 ));
             };
@@ -157,9 +157,8 @@ impl RtspServerEngine {
             None
         };
 
-        let mut matched: Option<(String, SDPMediaDescription, rtp_adapter::sdp::RtpTrackSpec)> =
-            None;
-        for media in &presentation.sdp.media_description {
+        let mut matched = None;
+        for (media_index, media) in presentation.sdp.media_description.iter().enumerate() {
             let Some(control) = extract_media_control(media) else {
                 continue;
             };
@@ -169,26 +168,36 @@ impl RtspServerEngine {
             {
                 continue;
             }
-            let rtpmap = rtp_adapter::sdp::RtpTrackSpec::select(media)
-                .map_err(|_| rtsp_server_simple_response(RtspStatus::BadRequest))?
-                .ok_or_else(|| rtsp_server_simple_response(RtspStatus::UnsupportedMediaType))?;
+            let selected = RtpTrackSpec::select(media);
+            let variant = match selected {
+                Err(RtpAdapterError::Sdp(_)) => RtspServerError::ConflictingPayloads,
+                _ => RtspServerError::SelectTrack,
+            };
+            let rtpmap = selected
+                .ctx(variant, |error| {
+                    frame!("rtsp.setup_track", media_index, is_record)
+                        .with_reason(error.diagnostic())
+                })?
+                .ok_or(RtspServerError::SetupRejected(
+                    RtspStatus::UnsupportedMediaType,
+                ))?;
             matched = Some((control.url_to_str().to_owned(), media.clone(), rtpmap));
             break;
         }
 
         let Some((control_uri, media_sdp, rtpmap)) = matched else {
-            return Err(rtsp_server_simple_response(RtspStatus::NotFound));
+            return Err(RtspServerError::SetupRejected(RtspStatus::NotFound));
         };
 
         if !matches!(
             media_sdp.media_line.media_type,
             SDPMediaType::Audio | SDPMediaType::Video
         ) {
-            return Err(rtsp_server_simple_response(RtspStatus::BadRequest));
+            return Err(RtspServerError::SetupRejected(RtspStatus::BadRequest));
         }
 
         if self.tracks.iter().any(|t| t.control_uri() == control_uri) {
-            return Err(rtsp_server_simple_response(
+            return Err(RtspServerError::SetupRejected(
                 RtspStatus::MethodNotValidInThisState,
             ));
         }
@@ -311,7 +320,10 @@ pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerRe
     if media_description.has_audio
         && let Some(ref audio_config) = media_description.audio_config
     {
-        let audio = RtpMediaParameters::from_audio_config(audio_config)?
+        let audio = RtpMediaParameters::from_audio_config(audio_config)
+            .ctx(RtspServerError::BuildDescription, |e| {
+                frame!("rtsp.describe_track", media = "audio").with_reason(e.diagnostic())
+            })?
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()));
         sdp_builder = sdp_builder.media_description(audio);
@@ -320,13 +332,25 @@ pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerRe
     if media_description.has_video
         && let Some(ref video_config) = media_description.video_config
     {
-        let video = RtpMediaParameters::from_video_config(video_config)?
+        let video = RtpMediaParameters::from_video_config(video_config)
+            .ctx(RtspServerError::BuildDescription, |e| {
+                frame!("rtsp.describe_track", media = "video").with_reason(e.diagnostic())
+            })?
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()));
         sdp_builder = sdp_builder.media_description(video);
     }
 
-    Ok(sdp_builder.build()?)
+    sdp_builder
+        .build()
+        .ctx(RtspServerError::BuildDescription, |e| {
+            frame!(
+                "rtsp.build_describe",
+                audio = media_description.has_audio,
+                video = media_description.has_video
+            )
+            .with_reason(e.diagnostic())
+        })
 }
 
 fn extract_media_control(media: &SDPMediaDescription) -> Option<RtspSDPControl> {

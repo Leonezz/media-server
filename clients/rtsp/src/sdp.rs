@@ -2,22 +2,24 @@
 //! across all 7 workspace codecs (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`, `AAC`, `Opus`).
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
-use rtp_adapter::sdp::RtpMediaParameters;
-use rtp_adapter::sdp::RtpTrackSpec;
+use rtp_adapter::{
+    errors::RtpAdapterError,
+    sdp::{RtpMediaParameters, RtpTrackSpec},
+};
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
     attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
     session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use url::Url;
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use crate::{
     errors::{RtspClientError, RtspClientResult},
     url::resolve_rtsp_control_url,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RtspTrackDescriptor {
     pub media_type: SDPMediaType,
     pub setup_url: Url,
@@ -25,6 +27,16 @@ pub struct RtspTrackDescriptor {
     pub rtpmap: RtpMap,
     pub fmtp: Option<FormatParameters>,
     pub bandwidth_kbps: Option<u64>,
+}
+
+impl std::fmt::Debug for RtspTrackDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspTrackDescriptor")
+            .field("rtpmap", &self.rtpmap)
+            .field("fmtp", &self.fmtp)
+            .field("bandwidth_kbps", &self.bandwidth_kbps)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -59,10 +71,19 @@ impl RtspPresentationPlan {
 }
 
 /// Outbound media tracks announced by an RTSP publisher (`ANNOUNCE` + `SETUP;mode=record` + `RECORD`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct RtspPublishTracks {
     pub audio: Option<AudioConfig>,
     pub video: Option<VideoConfig>,
+}
+
+impl std::fmt::Debug for RtspPublishTracks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspPublishTracks")
+            .field("audio", &self.audio.is_some())
+            .field("video", &self.video.is_some())
+            .finish()
+    }
 }
 
 impl RtspPublishTracks {
@@ -90,6 +111,8 @@ pub fn parse_describe_presentation(
     let aggregate_url = resolve_rtsp_control_url(base_url, session_control.as_ref())?;
 
     let mut tracks = Vec::new();
+    let mut first_error = None;
+    let mut rejected = 0usize;
     for (media_index, media) in sdp.media_description.iter().enumerate() {
         if !matches!(
             media.media_line.media_type,
@@ -97,12 +120,22 @@ pub fn parse_describe_presentation(
         ) {
             continue;
         }
-        let Some(RtpTrackSpec { map: rtpmap, fmtp }) = RtpTrackSpec::select(media)
+        let candidate = RtpTrackSpec::select(media);
+        // A bad encoding can coexist with a playable sibling media section.
+        // Conflicting attributes are ambiguous and must still fail immediately.
+        let rejected_payload = matches!(candidate, Err(RtpAdapterError::InvalidPayload(_)));
+        let RtpTrackSpec { map: rtpmap, fmtp } = match candidate
             .ctx(RtspClientError::SelectTrack, |error| {
                 frame!("rtsp.select_track", media_index).with_reason(error.diagnostic())
-            })?
-        else {
-            continue;
+            }) {
+            Ok(Some(track)) => track,
+            Ok(None) => continue,
+            Err(error) if rejected_payload => {
+                rejected += 1;
+                first_error.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let media_control = extract_media_control(media);
         let control_raw = media_control.as_ref().map(|c| c.url_to_str().to_owned());
@@ -120,7 +153,18 @@ pub fn parse_describe_presentation(
     }
 
     if tracks.is_empty() {
-        return Err(RtspClientError::NoSupportedMediaTracks);
+        return Err(first_error.unwrap_or(RtspClientError::NoSupportedMediaTracks));
+    }
+    if let Some(error) = first_error {
+        log_failure!(
+            DEBUG,
+            "rtsp.skip_tracks",
+            &error,
+            error.diagnostic_or("rtsp.select_track"),
+            "Skipped unusable media sections in a playable SDP",
+            skipped = rejected,
+            selected = tracks.len()
+        );
     }
 
     Ok(RtspPresentationPlan {
@@ -160,7 +204,10 @@ pub fn build_announce_presentation(
             .map(RtpMediaParameters::from_video_config),
     ];
     for (idx, params) in tracks.into_iter().flatten().enumerate() {
-        let media = params?
+        let media = params
+            .ctx(RtspClientError::BuildSdp, |e| {
+                frame!("rtsp.announce_track", media_index = idx).with_reason(e.diagnostic())
+            })?
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative(format!("streamid={idx}")));
         sdp_builder = sdp_builder.media_description(media);
@@ -267,6 +314,65 @@ mod tests {
             assert!(output.contains(expected), "{output}");
         }
         assert!(!output.contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn describe_keeps_preference_order_and_distinguishes_unknown_from_invalid() {
+        use rtp_formats::codec::h264::paramters::errors::H264SDPError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let base = Url::parse("rtsp://host/live?token=PRIVATE_TOKEN").unwrap();
+        let header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n";
+        let parse = |media: &str| parse_describe_presentation(&format!("{header}{media}"), &base);
+        let unknown = "m=video 0 RTP/AVP 99\r\na=rtpmap:99 PRIVATE_CODEC/90000\r\n";
+        assert!(matches!(
+            parse(unknown),
+            Err(RtspClientError::NoSupportedMediaTracks)
+        ));
+        let video = "m=video 0 RTP/AVP 99 97 96\r\na=rtpmap:99 PRIVATE_CODEC/90000\r\na=rtpmap:96 H264/48000\r\na=rtpmap:97 H264/90000\r\na=fmtp:97 max-fs=PRIVATE_FIELD\r\n";
+        let audio = "m=audio 0 RTP/AVP 98\r\na=rtpmap:98 mpeg4-generic/48000/2\r\na=fmtp:98 sizeLength=PRIVATE_LENGTH;config=1190\r\n";
+        for (media, index, pt, field) in [
+            (format!("{unknown}{video}{audio}"), 1, 97, "max_fs"),
+            (format!("{audio}{video}"), 0, 98, "size_length"),
+        ] {
+            let error = parse(&media).unwrap_err();
+            assert!(matches!(error, RtspClientError::SelectTrack(_)));
+            assert!(find_source::<std::num::ParseIntError>(&error).is_some());
+            if pt == 97 {
+                assert!(matches!(
+                    find_source::<H264SDPError>(&error),
+                    Some(H264SDPError::InvalidMaxFs(_))
+                ));
+            }
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "wire.invalid_integer");
+            let text = format!("{error} {error:?} {report}");
+            for fact in [
+                "rtsp.select_track".to_owned(),
+                format!("media_index={index}"),
+                "rtp.validate_payload".to_owned(),
+                format!("pt={pt}"),
+                format!("field={field}"),
+            ] {
+                assert!(text.contains(&fact), "{text}");
+            }
+            assert!(!text.contains("PRIVATE_"));
+        }
+        let good = video.replace("H264/48000", "VP8/90000");
+        let track = parse(&good).unwrap().tracks.pop().unwrap();
+        assert_eq!(track.rtpmap.payload_type, 96);
+        assert!(track.fmtp.is_none());
+        let other = "m=audio 0 RTP/AVP 100\r\na=rtpmap:100 opus/48000/2\r\na=control:streamid=1?token=PRIVATE_TRACK\r\n";
+        let plan = parse(&format!("{video}{other}")).unwrap();
+        assert_eq!(plan.tracks.len(), 1);
+        assert_eq!(plan.tracks[0].rtpmap.payload_type, 100);
+        assert!(!format!("{plan:?} {:?}", plan.tracks).contains("PRIVATE_"));
+        let conflict = format!("{good}a=rtpmap:96 AV1/90000\r\n{other}");
+        let error = parse(&conflict).unwrap_err();
+        assert_eq!(
+            DiagnosticReport::capture(&error).code(),
+            "sdp.payload_conflict"
+        );
     }
 
     #[test]

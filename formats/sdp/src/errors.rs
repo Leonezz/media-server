@@ -72,16 +72,6 @@ impl SDPError {
     }
 
     #[track_caller]
-    pub fn integer_at(field: &'static str, root: &str, token: &str, source: ParseIntError) -> Self {
-        Self::InvalidInteger {
-            field,
-            source,
-            range: wire_codec::subslice_byte_range(root.as_bytes(), token.as_bytes()),
-            origin: SourceLocation::caller(),
-        }
-    }
-
-    #[track_caller]
     pub(crate) fn decimal(field: &'static str, source: ParseFloatError) -> Self {
         Self::InvalidDecimal {
             field,

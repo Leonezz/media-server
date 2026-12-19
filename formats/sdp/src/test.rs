@@ -113,6 +113,11 @@ mod tests {
                     rendered.contains(&format!("byte_offset={start}")),
                     "{rendered}"
                 );
+                let reader = path.split_once('.').unwrap().0;
+                assert!(
+                    rendered.contains(&format!("attributes/{reader}.rs:")),
+                    "{rendered}"
+                );
                 assert!(!rendered.contains("PRIVATE_"));
             }
         }
