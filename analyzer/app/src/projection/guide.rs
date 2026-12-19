@@ -56,7 +56,10 @@ impl SessionState {
                 },
             );
         }
-        if self.session.diagnostics.is_empty() {
+        if self.session.summary.actionable_count() == 0 {
+            if self.session.summary.info_count > 0 {
+                return guide(t!("guide_start_track"), t!("guide_track_notes"));
+            }
             return guide(t!("guide_start_track"), t!("guide_track"));
         }
         guide(t!("guide_start_issue"), t!("guide_issue"))

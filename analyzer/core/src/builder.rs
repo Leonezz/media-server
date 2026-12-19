@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     AnalysisSession, ByteSource, DiagnosticId, DiagnosticIssue, DoctorConfig, InputFormat,
-    SnapshotVec, StreamDoctor, index::SessionIndex, ingest::IngestDraft,
+    MediaFrame, PacketRecord, SnapshotVec, StreamDoctor, index::SessionIndex, ingest::IngestDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub struct SessionBuilder {
     source_id: SourceId,
     origin: SessionOrigin,
     format: InputFormat,
+    doctor_config: DoctorConfig,
     revision: u64,
     frames_seen: usize,
     packets_seen: usize,
@@ -42,6 +43,7 @@ impl SessionBuilder {
             source_id: SourceId(NEXT_SOURCE.fetch_add(1, Ordering::Relaxed)),
             origin,
             format,
+            doctor_config: DoctorConfig::for_origin(origin),
             revision: 0,
             frames_seen: 0,
             packets_seen: 0,
@@ -50,6 +52,11 @@ impl SessionBuilder {
             replay_pending: false,
             published: None,
         }
+    }
+
+    pub fn with_doctor_config(mut self, config: DoctorConfig) -> Self {
+        self.doctor_config = config;
+        self
     }
 
     fn has_packet_arrivals(&self) -> bool {
@@ -82,33 +89,18 @@ impl SessionBuilder {
         };
         // Keep just the rule's originating entity internally. A frame's first packet
         // may change as earlier fragments arrive, and a packet may gain a frame.
-        let before_frames = self.issues.len();
-        self.doctor.push_indexed_frames(
+        evaluate_diagnostics(
+            &mut self.doctor,
+            self.format,
             &draft.tracks,
             draft.frames.tail_mut(self.frames_seen),
-            &DoctorConfig::default(),
-            Some((&index.references, self.format)),
+            &index.references,
+            &draft.container_configs.mp4,
+            self.packets_seen == 0,
+            draft.packets.range(self.packets_seen..),
+            &self.doctor_config,
             &mut self.issues,
         );
-        // Annex B has a fixed one-to-one NAL/packet mapping, so retain the
-        // offending slice packet even when an AUD or SEI precedes it.
-        if !self.format.is_annex_b() {
-            for issue in &mut self.issues[before_frames..] {
-                issue.packet_id = None;
-            }
-        }
-        let before_packets = self.issues.len();
-        if self.packets_seen == 0 {
-            draft
-                .container_configs
-                .mp4
-                .report_box_only(&mut self.issues);
-        }
-        self.doctor
-            .push_packets(draft.packets.range(self.packets_seen..), &mut self.issues);
-        for issue in &mut self.issues[before_packets..] {
-            issue.frame_id = None;
-        }
         if !previous.is_empty() {
             // Late damage can replace a missing-reference warning with a
             // corruption error. Reserve surviving anchors before filling gaps
@@ -178,7 +170,7 @@ impl SessionBuilder {
         let mut diagnostics = base.map(|s| s.diagnostics.clone()).unwrap_or_default();
         let mut stable = true;
         for issue in &self.issues[diagnostics.len()..] {
-            let linked = link_issue(issue.clone(), draft);
+            let linked = link_issue_in(issue.clone(), &draft.frames, &draft.packets);
             if let Some(s) = base
                 && (linked.frame_id.is_some_and(|id| s.frame(id).is_some())
                     || linked.packet_id.is_some_and(|id| s.packet(id).is_some()))
@@ -206,7 +198,7 @@ impl SessionBuilder {
         let index = self.index_records(&source, &mut draft, None, observer)?;
         let mut diagnostics = SnapshotVec::default();
         for issue in std::mem::take(&mut self.issues) {
-            diagnostics.push(link_issue(issue, &draft));
+            diagnostics.push(link_issue_in(issue, &draft.frames, &draft.packets));
         }
         Ok(self.publish(source, draft, index, diagnostics, None, false))
     }
@@ -259,6 +251,7 @@ impl SessionBuilder {
             source_id: self.source_id,
             revision: self.revision,
             origin: self.origin,
+            doctor_config: self.doctor_config,
             has_packet_arrivals: self.has_packet_arrivals(),
             name: source.display_name().to_owned(),
             source,
@@ -279,18 +272,54 @@ impl SessionBuilder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_diagnostics<'a, 'b>(
+    doctor: &mut StreamDoctor,
+    format: InputFormat,
+    tracks: &[crate::MediaTrack],
+    frames: impl IntoIterator<Item = &'a mut MediaFrame>,
+    references: &crate::index::references::ReferenceIndex,
+    mp4_configs: &crate::ingest::mp4::Mp4Records,
+    include_box_only: bool,
+    packets: impl IntoIterator<Item = &'b PacketRecord>,
+    config: &DoctorConfig,
+    issues: &mut Vec<DiagnosticIssue>,
+) {
+    let before_frames = issues.len();
+    doctor.push_indexed_frames(tracks, frames, config, Some((references, format)), issues);
+    // Annex B has a fixed one-to-one NAL/packet mapping, so retain the
+    // offending slice packet even when an AUD or SEI precedes it.
+    if !format.is_annex_b() {
+        for issue in &mut issues[before_frames..] {
+            issue.packet_id = None;
+        }
+    }
+    let before_packets = issues.len();
+    if include_box_only {
+        mp4_configs.report_box_only(issues);
+    }
+    doctor.push_packets(packets, issues);
+    for issue in &mut issues[before_packets..] {
+        issue.frame_id = None;
+    }
+}
+
 // Keep the rule's original anchor in SessionBuilder. An incomplete transport
 // packet can acquire a frame link after the rule fired, or a new first fragment.
-fn link_issue(mut issue: DiagnosticIssue, draft: &IngestDraft) -> DiagnosticIssue {
+pub(crate) fn link_issue_in(
+    mut issue: DiagnosticIssue,
+    frames: &SnapshotVec<MediaFrame>,
+    packets: &SnapshotVec<PacketRecord>,
+) -> DiagnosticIssue {
     if issue.frame_id.is_none() {
         issue.frame_id = issue
             .packet_id
-            .and_then(|p| draft.packets.get(p.0 as usize)?.frame_id);
+            .and_then(|p| packets.get(p.0 as usize)?.frame_id);
     }
     if issue.packet_id.is_none() {
         issue.packet_id = issue
             .frame_id
-            .and_then(|f| draft.frames.get(f.0 as usize)?.packet_ids.first().copied());
+            .and_then(|f| frames.get(f.0 as usize)?.packet_ids.first().copied());
     }
     issue
 }

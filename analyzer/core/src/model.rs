@@ -613,6 +613,20 @@ pub struct SessionSummary {
     pub packet_count: usize,
     pub error_count: usize,
     pub warning_count: usize,
+    #[serde(default)]
+    pub info_count: usize,
+}
+
+impl SessionSummary {
+    #[inline]
+    pub const fn actionable_count(&self) -> usize {
+        self.error_count + self.warning_count
+    }
+
+    #[inline]
+    pub const fn diagnostic_count(&self) -> usize {
+        self.error_count + self.warning_count + self.info_count
+    }
 }
 
 /// Complete analyzed stream session combining the immutable mmap [`ByteSource`] with indexed
@@ -625,6 +639,7 @@ pub struct AnalysisSession {
     // number alone must never extend the decoder's cache lifetime.
     pub(crate) stable_revisions: Range<u64>,
     pub origin: SessionOrigin,
+    pub doctor_config: crate::DoctorConfig,
     /// Only capture timestamps are arrival measurements. File demuxers may
     /// populate packet time from the media clock for ordering.
     pub has_packet_arrivals: bool,
@@ -714,6 +729,49 @@ impl AnalysisSession {
     pub fn with_origin(mut self, origin: SessionOrigin) -> Self {
         self.origin = origin;
         self
+    }
+
+    pub fn diagnostic_groups(&self) -> Vec<crate::DiagnosticGroup> {
+        crate::doctor::group_diagnostics(self.diagnostics.iter(), |fid| {
+            self.frame(fid).map(|f| f.track_id)
+        })
+    }
+
+    /// Re-run Stream Doctor diagnostics under a different profile or thresholds
+    /// without re-demuxing the source.
+    pub fn reanalyze(&self, config: crate::DoctorConfig) -> Self {
+        let mut session = self.clone();
+        session.doctor_config = config;
+        let mut doctor = crate::StreamDoctor::default();
+        let mut raw_issues = Vec::new();
+        crate::builder::evaluate_diagnostics(
+            &mut doctor,
+            session.format,
+            &session.tracks,
+            session.frames.tail_mut(0),
+            &session.index.references,
+            &session.container_configs.mp4,
+            true,
+            session.packets.iter(),
+            &config,
+            &mut raw_issues,
+        );
+        let mut diagnostics = SnapshotVec::default();
+        for issue in raw_issues {
+            diagnostics.push(crate::builder::link_issue_in(
+                issue,
+                &session.frames,
+                &session.packets,
+            ));
+        }
+        session.index.replace_issues(diagnostics.iter());
+        session.summary.error_count = session.index.error_count();
+        session.summary.warning_count = session.index.warning_count();
+        session.summary.info_count = session.index.info_count();
+        session.diagnostics = diagnostics;
+        session.revision += 1;
+        session.stable_revisions = session.revision..session.revision;
+        session
     }
 
     #[inline]

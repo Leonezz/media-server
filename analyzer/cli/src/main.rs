@@ -6,9 +6,9 @@ use std::{
 };
 
 use analyzer_core::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    FrameId, PacketId, SignalingId, demo, export_doctor_json, export_doctor_markdown,
-    format_syntax_tree_text, inspect_lineage_node,
+    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, DoctorConfig, DoctorProfile,
+    EntityAnchor, ExportRange, FrameId, PacketId, SignalingId, demo, export_doctor_json,
+    export_doctor_markdown, format_syntax_tree_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -29,6 +29,16 @@ struct Cli {
     command: Command,
 }
 
+fn parse_positive_i64(raw: &str) -> Result<i64, String> {
+    let value: i64 = raw
+        .parse()
+        .map_err(|_| format!("invalid millisecond threshold: {raw}"))?;
+    if value <= 0 {
+        return Err("threshold must be a positive integer in milliseconds".to_owned());
+    }
+    Ok(value)
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run Stream Doctor anomaly diagnosis on a capture file or built-in demo stream.
@@ -37,6 +47,12 @@ enum Command {
         input: InputArgs,
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
+        /// Evaluate against live-delivery keyframe interval targets instead of recording seekability notes.
+        #[arg(long, default_value_t = false)]
+        delivery_target: bool,
+        /// Strict maximum keyframe interval target in milliseconds (implies --delivery-target).
+        #[arg(long, value_name = "MS", value_parser = parse_positive_i64)]
+        max_gop_ms: Option<i64>,
     },
     /// Inspect a frame, container packet (including MP4 boxes), or signaling message.
     Inspect {
@@ -81,6 +97,9 @@ enum Command {
         /// Maximum capture duration in seconds before stopping cleanly.
         #[arg(long, default_value_t = 5)]
         duration: u64,
+        /// Strict maximum keyframe interval target in milliseconds for live delivery diagnostics.
+        #[arg(long, value_name = "MS", value_parser = parse_positive_i64)]
+        max_gop_ms: Option<i64>,
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
     },
@@ -185,8 +204,20 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
 
 fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     match cli.command {
-        Command::Doctor { input, format } => {
-            let session = load_session(&input)?;
+        Command::Doctor {
+            input,
+            format,
+            delivery_target,
+            max_gop_ms,
+        } => {
+            let mut session = load_session(&input)?;
+            if delivery_target || max_gop_ms.is_some() {
+                let mut config = DoctorConfig::for_profile(DoctorProfile::LiveDelivery);
+                if let Some(ms) = max_gop_ms {
+                    config = config.with_max_gop_ms(ms);
+                }
+                session = session.reanalyze(config);
+            }
             let output = render_doctor_report(&session, format)?;
             writeln!(writer, "{output}")?;
         }
@@ -236,6 +267,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             url,
             strip_transport,
             duration,
+            max_gop_ms,
             format,
         } => {
             let deadline = Instant::now()
@@ -255,13 +287,26 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 std::thread::sleep(remaining.min(Duration::from_millis(100)));
             }
             handle.stop_and_wait(Duration::from_secs(3))?;
-            let session = handle.snapshot();
+            let mut session = handle.snapshot();
+            if let Some(ms) = max_gop_ms {
+                session = session.reanalyze(
+                    DoctorConfig::for_profile(DoctorProfile::LiveDelivery).with_max_gop_ms(ms),
+                );
+            }
             let output = render_doctor_report(&session, format)?;
             writeln!(writer, "{output}")?;
         }
     }
     writer.flush()?;
     Ok(())
+}
+
+fn format_ms_range(min_ms: Option<i64>, max_ms: Option<i64>) -> Option<String> {
+    match (min_ms, max_ms) {
+        (Some(min), Some(max)) if min == max => Some(format!("{max} ms")),
+        (Some(min), Some(max)) => Some(format!("{min}–{max} ms")),
+        _ => None,
+    }
 }
 
 fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> AnalyzerResult<String> {
@@ -271,11 +316,15 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
         ReportFormat::Text => {
             let mut out = String::new();
             use std::fmt::Write;
+            let groups = session.diagnostic_groups();
+            let total_events = session.diagnostics.len();
+            let group_word = if groups.len() == 1 { "group" } else { "groups" };
             let _ = writeln!(
                 out,
-                "Session: {} | Format: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
+                "Session: {} | Format: {} | Profile: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
                 session.name,
                 session.summary.format.short_label(),
+                session.doctor_config.profile.label(),
                 session.summary.total_bytes,
                 session.summary.duration_ms,
                 session.summary.frame_count,
@@ -294,22 +343,50 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
             }
             let _ = writeln!(
                 out,
-                "Diagnostics ({} errors, {} warnings):",
-                session.summary.error_count, session.summary.warning_count
+                "Diagnostics: {} errors, {} warnings, {} observations ({total_events} total events across {} {group_word})",
+                session.summary.error_count,
+                session.summary.warning_count,
+                session.summary.info_count,
+                groups.len(),
             );
-            for issue in &session.diagnostics {
-                let frame_str = issue
-                    .frame_id
-                    .map(|f| format!("frame #{}", f.0))
-                    .unwrap_or_else(|| "global".to_owned());
-                let _ = writeln!(
-                    out,
-                    "  [{}] {} ({}): {}",
-                    issue.severity.label(),
-                    issue.code,
-                    frame_str,
-                    issue.title
-                );
+            if groups.is_empty() {
+                let _ = writeln!(out, "Grouped summary: none");
+            } else {
+                let _ = writeln!(out, "Grouped summary:");
+                for group in &groups {
+                    let scope = group
+                        .track_id
+                        .map(|id| format!("track #{}", id.0))
+                        .unwrap_or_else(|| "session".to_owned());
+                    let worst = match (group.worst_frame_id, group.worst_packet_id) {
+                        (Some(frame), _) => format!("frame #{}", frame.0),
+                        (None, Some(packet)) => format!("packet #{}", packet.0),
+                        (None, None) => "session".to_owned(),
+                    };
+                    let mut details = vec![format!("{} occurrences", group.count)];
+                    if let Some(range) =
+                        format_ms_range(group.min_measured_ms, group.max_measured_ms)
+                    {
+                        details.push(format!("range {range}"));
+                    }
+                    if let Some(threshold) = group.threshold_ms {
+                        details.push(format!("threshold {threshold} ms"));
+                    }
+                    match group.worst_timestamp_ms {
+                        Some(ts) => details.push(format!("worst {worst} @ {ts} ms")),
+                        None => details.push(format!("worst {worst}")),
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  [{}] {} ({}; {}): {} — {}",
+                        group.severity.label(),
+                        group.code,
+                        scope,
+                        details.join(", "),
+                        group.title,
+                        group.summary
+                    );
+                }
             }
             Ok(out)
         }
@@ -578,7 +655,7 @@ mod tests {
     fn test_cli_parse_and_demo_doctor_inspect() {
         let cli =
             Cli::try_parse_from(["yams-probe", "doctor", "--demo", "--format", "json"]).unwrap();
-        let Command::Doctor { input, format } = cli.command else {
+        let Command::Doctor { input, format, .. } = cli.command else {
             panic!("expected Doctor command");
         };
         assert_eq!(format, ReportFormat::Json);
@@ -611,5 +688,163 @@ mod tests {
             cap_cli.command,
             Command::Capture { duration: 3, .. }
         ));
+    }
+
+    fn write_video_flv_tag(out: &mut Vec<u8>, timestamp_ms: u32, body: &[u8]) {
+        let size = body.len() as u32;
+        out.push(9);
+        out.extend_from_slice(&size.to_be_bytes()[1..]);
+        out.extend_from_slice(&timestamp_ms.to_be_bytes()[1..]);
+        out.push((timestamp_ms >> 24) as u8);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&(11 + size).to_be_bytes());
+    }
+
+    fn build_long_gop_flv(late_error: bool) -> Vec<u8> {
+        let demo =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let avcc = demo
+            .tracks
+            .iter()
+            .find(|t| t.codec == analyzer_core::CodecKind::H264)
+            .unwrap()
+            .decoder_config
+            .as_ref()
+            .unwrap();
+        let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        let mut cfg = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+        cfg.extend_from_slice(avcc);
+        write_video_flv_tag(&mut flv, 0, &cfg);
+
+        let mut idr = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+        for nalu in [b"\x09\xf0".as_slice(), b"\x65\x88\x84\x21\xa0"] {
+            idr.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+            idr.extend_from_slice(nalu);
+        }
+        let mut delta = vec![0x27, 0x01, 0x00, 0x00, 0x00];
+        for nalu in [b"\x09\xf0".as_slice(), b"\x41\x9a\x20\x30\x40"] {
+            delta.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+            delta.extend_from_slice(nalu);
+        }
+        let mut ts = 0u32;
+        for i in 0..=65usize {
+            if i > 0 {
+                let interval = match i {
+                    1 => 4_033,
+                    65 => 8_333,
+                    n => 4_033 + ((n - 1) as u32) * 4_300 / 64,
+                };
+                let target = ts + interval;
+                let mut cur = ts + 250;
+                while cur < target {
+                    write_video_flv_tag(&mut flv, cur, &delta);
+                    cur += 250;
+                }
+                ts = target;
+            }
+            write_video_flv_tag(&mut flv, ts, &idr);
+        }
+        if late_error {
+            let bad = [
+                0x27, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x41, 0x9a, 0xee, 0xff,
+            ];
+            write_video_flv_tag(&mut flv, ts - 50, &bad);
+        }
+        flv
+    }
+
+    #[test]
+    fn doctor_cli_reports_long_gop_observations_delivery_target_and_mixed_priority() {
+        assert!(
+            Cli::try_parse_from(["yams-probe", "doctor", "--demo", "--max-gop-ms", "0"]).is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let healthy = dir.path().join("long-gop.flv");
+        std::fs::write(&healthy, build_long_gop_flv(false)).unwrap();
+
+        let run_cli = |args: &[&str]| -> String {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let mut out = Vec::new();
+            run(cli, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let path = healthy.to_str().unwrap();
+        let text = run_cli(&["yams-probe", "doctor", path]);
+        assert!(text.contains("Profile: recording"), "{text}");
+        assert!(
+            text.contains("0 errors, 0 warnings, 65 observations (65 total events across 1 group)"),
+            "{text}"
+        );
+        assert!(text.contains("[INFO] LONG_GOP"), "{text}");
+        assert!(text.contains("4033–8333 ms"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("corrupt"), "{text}");
+
+        let json_str = run_cli(&["yams-probe", "doctor", path, "--format", "json"]);
+        let json: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json["doctor_profile"], "recording");
+        assert_eq!(json["diagnostic_counts"]["total_events"], 65);
+        assert_eq!(json["diagnostic_counts"]["group_count"], 1);
+        assert_eq!(json["diagnostic_counts"]["error_count"], 0);
+        assert_eq!(json["diagnostic_counts"]["warning_count"], 0);
+        assert_eq!(json["diagnostic_counts"]["info_count"], 65);
+        assert_eq!(json["diagnostic_groups"][0]["severity"], "Info");
+        assert_eq!(json["diagnostic_groups"][0]["count"], 65);
+        assert_eq!(json["diagnostics"].as_array().unwrap().len(), 65);
+
+        let md = run_cli(&["yams-probe", "doctor", path, "--format", "markdown"]);
+        assert!(md.contains("Doctor profile**: recording"), "{md}");
+        assert!(
+            md.contains("## Diagnostic Groups (1 group, 65 events)"),
+            "{md}"
+        );
+        assert!(md.contains("## Individual Diagnostics (65)"), "{md}");
+
+        let strict_str = run_cli(&[
+            "yams-probe",
+            "doctor",
+            path,
+            "--delivery-target",
+            "--max-gop-ms",
+            "2000",
+            "--format",
+            "json",
+        ]);
+        let strict: serde_json::Value = serde_json::from_str(&strict_str).unwrap();
+        assert_eq!(strict["doctor_profile"], "live_delivery");
+        assert_eq!(strict["diagnostic_counts"]["warning_count"], 65);
+        assert_eq!(strict["diagnostic_counts"]["info_count"], 0);
+        assert_eq!(strict["diagnostic_groups"][0]["severity"], "Warning");
+        assert_eq!(strict["diagnostic_groups"][0]["threshold_ms"], 2000);
+        assert!(
+            strict["diagnostic_groups"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("live join latency")
+        );
+
+        let mixed = dir.path().join("mixed.flv");
+        std::fs::write(&mixed, build_long_gop_flv(true)).unwrap();
+        let mixed_path = mixed.to_str().unwrap();
+
+        let mixed_text = run_cli(&["yams-probe", "doctor", mixed_path]);
+        let err_pos = mixed_text.find("[ERROR] CORRUPTED_FRAME").unwrap();
+        let dts_pos = mixed_text.find("[ERROR] DTS_ROLLBACK").unwrap();
+        let gop_pos = mixed_text.find("[INFO] LONG_GOP").unwrap();
+        assert!(err_pos < gop_pos && dts_pos < gop_pos, "{mixed_text}");
+
+        let mixed_json_str = run_cli(&["yams-probe", "doctor", mixed_path, "--format", "json"]);
+        let mixed_json: serde_json::Value = serde_json::from_str(&mixed_json_str).unwrap();
+        assert_eq!(mixed_json["diagnostic_counts"]["total_events"], 67);
+        assert_eq!(mixed_json["diagnostic_counts"]["group_count"], 3);
+        assert_eq!(
+            mixed_json["diagnostic_groups"][0]["code"],
+            "CORRUPTED_FRAME"
+        );
+        assert_eq!(mixed_json["diagnostic_groups"][1]["code"], "DTS_ROLLBACK");
+        assert_eq!(mixed_json["diagnostic_groups"][2]["code"], "LONG_GOP");
+        assert_eq!(mixed_json["diagnostics"].as_array().unwrap().len(), 67);
     }
 }

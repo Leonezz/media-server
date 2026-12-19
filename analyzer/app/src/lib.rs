@@ -537,6 +537,8 @@ mod tests {
                 frame_id,
                 packet_id: Some(PacketId(index as u32)),
                 timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
             });
         }
 

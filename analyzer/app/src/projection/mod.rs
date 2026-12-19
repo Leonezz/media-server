@@ -16,8 +16,8 @@ pub use interleave::{InterleaveWindow, InterleavedRecord, TimingField, Transport
 pub use layers::{SyntaxLayer, SyntaxLayers, SyntaxScope, TimingMode};
 mod overview;
 pub use overview::{
-    EvidenceAction, OverviewClock, OverviewImages, OverviewList, OverviewProjection,
-    OverviewSource, OverviewTrack,
+    EvidenceAction, OverviewClock, OverviewImages, OverviewIssueGroup, OverviewList,
+    OverviewProjection, OverviewSource, OverviewTrack,
 };
 mod prediction;
 mod presentation;
