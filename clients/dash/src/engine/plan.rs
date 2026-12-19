@@ -70,13 +70,27 @@ impl DashPullEngine {
         now_unix_ms: i64,
         preferred_layer: Option<&str>,
     ) -> DashClientResult<PeriodRefresh> {
+        self.validate_mpd_at_refresh(
+            mpd,
+            now_unix_ms,
+            preferred_layer,
+            self.period_refresh(mpd, now_unix_ms),
+        )
+    }
+
+    pub(super) fn validate_mpd_at_refresh(
+        &self,
+        mpd: &Mpd,
+        now_unix_ms: i64,
+        preferred_layer: Option<&str>,
+        refresh: PeriodRefresh,
+    ) -> DashClientResult<PeriodRefresh> {
         if mpd.periods.is_empty() {
             return Err(DashClientError::EmptyManifest);
         }
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
         let mut join_period = None;
-        let refresh = self.period_refresh(mpd, now_unix_ms);
         let active = refresh.active_index();
         let base_offset = refresh.offset_secs;
         let published = PeriodClock::last_published(mpd, now_unix_ms, base_offset, preferred_layer);
@@ -249,7 +263,11 @@ impl DashPullEngine {
         if let Some(active) = std::iter::once(&self.primary)
             .chain(&self.audio)
             .map(|track| &track.schedule)
-            .find(|track| track.consumed_media_end.is_some() && track.extent.is_some())
+            .find(|track| {
+                track.extent.is_some()
+                    && (track.consumed_media_end.is_some()
+                        || track.progress.max_timestamp().is_some())
+            })
         {
             primary.align_output_to(active)?;
         } else if let (Some(anchor_ns), Some(local)) =

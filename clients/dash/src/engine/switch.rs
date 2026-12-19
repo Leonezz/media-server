@@ -155,7 +155,13 @@ impl DashPullEngine {
             return Ok(false);
         };
         let url = url.clone();
-        let (_, candidate) = match self.prepare_switch(&url, mpd, *now_ms, layer.as_deref()) {
+        let (_, candidate) = match self.prepare_switch_at(
+            &url,
+            mpd,
+            *now_ms,
+            layer.as_deref(),
+            self.current_period(),
+        ) {
             Err(error) if matches!(request, LayerRequest::Control) => {
                 self.layer_failures.record("dash.select", &error);
                 return Ok(false);
@@ -168,11 +174,16 @@ impl DashPullEngine {
                 self.preferred_layer = layer;
                 return Ok(false);
             }
-            SwitchCandidate::NoContinuation if self.can_advance(mpd.periods.len()) => {
+            SwitchCandidate::NoContinuation
+                if self.can_advance(mpd.periods.len()) && !self.has_queued_media() =>
+            {
                 self.preferred_layer = layer;
                 return Ok(false);
             }
             SwitchCandidate::NoContinuation if self.static_seen => {
+                if self.active_period_idx + 1 < mpd.periods.len() {
+                    self.pending_layer = Some(PendingLayer::AfterPrimary(layer));
+                }
                 return Ok(false);
             }
             SwitchCandidate::Ready(candidate) if self.static_seen && !self.has_pending_retry() => {
@@ -276,11 +287,31 @@ impl DashPullEngine {
     }
 
     pub(super) fn retry_layer_after_progress(&mut self) -> DashClientResult<()> {
-        if let Some(PendingLayer::AfterPrimary(layer)) = &self.pending_layer {
-            let layer = layer.clone();
-            self.pending_layer = None;
-            // Recheck the best-effort request against the new media cursor.
-            self.apply_layer_control(layer)?;
+        let Some(PendingLayer::AfterPrimary(layer)) = &self.pending_layer else {
+            return Ok(());
+        };
+        let layer = layer.clone();
+        let waiting_reload = matches!(self.queue.front(), Some(DashAction::WaitThenReload { .. }));
+        let can_advance = self
+            .last_mpd
+            .as_ref()
+            .is_some_and(|(_, mpd, _)| self.can_advance(mpd.periods.len()));
+        if !self.static_seen && (waiting_reload || (!self.has_queued_media() && !can_advance)) {
+            self.pending_layer = Some(PendingLayer::AwaitManifest(layer));
+            return Ok(());
+        }
+        self.pending_layer = None;
+        // Recheck the best-effort request against the new media cursor.
+        self.apply_layer_control(layer)
+    }
+
+    pub(super) fn retry_layer_on_period_advance(&mut self, url: &Url) -> DashClientResult<()> {
+        self.retry_layer_after_progress()?;
+        if matches!(self.pending_layer, Some(PendingLayer::AwaitManifest(_)))
+            && self.has_queued_media()
+            && !self.has_pending_retry()
+        {
+            self.enqueue_switch_manifest_reload(url.clone());
         }
         Ok(())
     }
@@ -303,7 +334,18 @@ impl DashPullEngine {
         now_ms: i64,
         layer: Option<&str>,
     ) -> DashClientResult<(PeriodRefresh, SwitchCandidate)> {
-        let refresh = self.validate_mpd_for_layer(mpd, now_ms, layer)?;
+        self.prepare_switch_at(url, mpd, now_ms, layer, self.period_refresh(mpd, now_ms))
+    }
+
+    fn prepare_switch_at(
+        &self,
+        url: &Url,
+        mpd: &Mpd,
+        now_ms: i64,
+        layer: Option<&str>,
+        refresh: PeriodRefresh,
+    ) -> DashClientResult<(PeriodRefresh, SwitchCandidate)> {
+        let refresh = self.validate_mpd_at_refresh(mpd, now_ms, layer, refresh)?;
         let mut candidate = SwitchCandidate::SameRepresentation;
         if let Some(index) = refresh.active_index() {
             let (selected, _) = select_representations_for(&mpd.periods[index], layer)?;
@@ -366,10 +408,10 @@ impl DashPullEngine {
         };
         match candidate {
             SwitchCandidate::NoContinuation => {
-                if self.can_advance(mpd.periods.len()) {
-                    self.preferred_layer = layer;
-                } else if mpd.mpd_type == MpdType::Dynamic {
+                if mpd.mpd_type == MpdType::Dynamic {
                     self.pending_layer = Some(PendingLayer::AwaitManifest(layer));
+                } else if self.active_period_idx + 1 < mpd.periods.len() {
+                    self.pending_layer = Some(PendingLayer::AfterPrimary(layer));
                 }
                 Ok(LayerUpdate::Retain(None))
             }
@@ -392,6 +434,59 @@ impl DashPullEngine {
                 Ok(LayerUpdate::Applied)
             }
         }
+    }
+
+    pub(super) fn retry_pending_layer_on_manifest(
+        &mut self,
+        url: &Url,
+        mpd: &Mpd,
+        now_ms: i64,
+        period_changed: bool,
+        skipped_more: bool,
+    ) -> DashClientResult<()> {
+        let should_try = match &self.pending_layer {
+            Some(PendingLayer::AfterPrimary(_)) => period_changed || skipped_more,
+            Some(PendingLayer::AwaitManifest(_)) => period_changed,
+            _ => false,
+        };
+        if !should_try {
+            return Ok(());
+        }
+        let layer = match self.pending_layer.take() {
+            Some(PendingLayer::AfterPrimary(layer) | PendingLayer::AwaitManifest(layer)) => layer,
+            other => {
+                self.pending_layer = other;
+                return Ok(());
+            }
+        };
+        let (_, candidate) =
+            match self.prepare_switch_at(url, mpd, now_ms, layer.as_deref(), self.current_period())
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.layer_failures.record("dash.refresh", &error);
+                    return Ok(());
+                }
+            };
+        match candidate {
+            SwitchCandidate::NoContinuation => {
+                if self.can_advance(mpd.periods.len()) && !self.has_queued_media() {
+                    self.preferred_layer = layer;
+                } else if mpd.mpd_type == MpdType::Dynamic {
+                    self.pending_layer = Some(PendingLayer::AwaitManifest(layer));
+                } else if self.active_period_idx + 1 < mpd.periods.len() {
+                    self.pending_layer = Some(PendingLayer::AfterPrimary(layer));
+                }
+            }
+            SwitchCandidate::Ready(candidate) => {
+                self.commit_or_probe(layer, *candidate, ProbeFallback::RetainQueue);
+            }
+            SwitchCandidate::SameRepresentation => {
+                self.preferred_layer = layer;
+                self.schedule_mpd(url, mpd, now_ms)?;
+            }
+        }
+        Ok(())
     }
 
     /// Insert a manifest reload after any leading `Audio` actions that belong to an

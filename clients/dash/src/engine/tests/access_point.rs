@@ -1,7 +1,11 @@
 //! Decode real fragments to prove the proposed switch point before committing it.
 use super::*;
 
-fn layer_fragments(pto_ms: u64, boundaries: &[u64], dependent: &[u64]) -> (Bytes, Vec<Bytes>) {
+pub(super) fn layer_fragments(
+    pto_ms: u64,
+    boundaries: &[u64],
+    dependent: &[u64],
+) -> (Bytes, Vec<Bytes>) {
     use mp4_adapter::live::FragmentMode;
 
     let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
@@ -361,4 +365,127 @@ fn accepted_probe_is_included_in_reports_and_rejected_cte_chunks_stay_isolated()
     e2.reject_probe_response(httpfmp4_client::segmented::SegmentKind::Media, None)
         .unwrap();
     assert_eq!(e2.chunks_received(), 0);
+}
+
+#[test]
+fn real_fmp4_multi_period_delivery_and_multi_eviction_keep_monotonic_clock() {
+    let url = Url::parse("https://example.org/multi.mpd").unwrap();
+    let mpd = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT4S" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S" duration="PT2S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+            initialization="p0.mp4" media="p0-$Number$.m4s"/>
+          <Representation id="low" bandwidth="100"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT2S" duration="PT2S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+            initialization="p1.mp4" media="p1-$Number$.m4s"/>
+          <Representation id="low" bandwidth="100"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let (p0_init, p0_segs) = layer_fragments(0, &[0, 2000], &[]);
+    let (p1_init, p1_segs) = layer_fragments(0, &[0, 2000], &[]);
+    let now = Instant::now();
+    let mut tap = client_utils::tap::NoopTap;
+    let mut out = Vec::new();
+
+    // 1. Real fMP4 delivery across Period 0 -> Period 1 (even if segment_intervals was pruned
+    //    before note_segment_fetched so progress.max_timestamp() is the sole media evidence).
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    )
+    .with_require_complete(true);
+    e.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, false)
+        .push(&p0_init, now, &mut tap, &mut out)
+        .unwrap();
+    e.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, number, .. } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, false)
+        .push(&p0_segs[0], now, &mut tap, &mut out)
+        .unwrap();
+    // Simulate sliding-window pruning of `segment_intervals` before response commit.
+    e.primary.schedule.segment_intervals.clear();
+    e.note_segment_fetched(role, number).unwrap();
+    assert!(e.primary.schedule.consumed_media_end.is_none());
+    assert!(e.primary.schedule.progress.max_timestamp().is_some());
+    let p0_video_count = out
+        .iter()
+        .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+        .count();
+    assert!(p0_video_count > 0);
+
+    let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+        panic!()
+    };
+    assert_eq!(init.path(), "/p1.mp4");
+    e.track_input(role, false)
+        .push(&p1_init, now, &mut tap, &mut out)
+        .unwrap();
+    e.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, number, .. } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, false)
+        .push(&p1_segs[0], now, &mut tap, &mut out)
+        .unwrap();
+    e.note_segment_fetched(role, number).unwrap();
+
+    let video_dts: Vec<u64> = out
+        .iter()
+        .filter_map(|f| match f.frame {
+            MediaFrame::Video { .. } => Some(f.frame.get_decode_timestamp_ns()),
+            _ => None,
+        })
+        .collect();
+    assert!(video_dts.len() > p0_video_count);
+    for pair in video_dts.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "non-monotonic video DTS across Period boundary: {} >= {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert!(video_dts[p0_video_count] >= 2_000_000_000);
+
+    // 2. Multi-Period live eviction (p0=2s and p1=3s both evicted; p2 omits @start) advances
+    //    anchor by the full 5s evicted span, not just p0's 2s active_duration.
+    let dyn_mpd_1 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" duration="PT2S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="p0-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+      </AdaptationSet></Period>
+      <Period id="p1" duration="PT3S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="3000" startNumber="1" media="p1-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let dyn_mpd_2 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p2" duration="PT2S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="2000" startNumber="1" media="p2-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut ed = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    ed.schedule_manifest_at(&url, dyn_mpd_1, 2_500).unwrap();
+    take_segment(&mut ed, "/p0-1.m4s");
+    ed.schedule_manifest_at(&url, dyn_mpd_2, 7_500).unwrap();
+    assert_eq!(ed.primary.schedule.timestamp_shift_ns, 5_000_000_000);
 }

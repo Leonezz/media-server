@@ -198,6 +198,7 @@ pub struct DashPullEngine {
     last_mpd: Option<(Url, Mpd, i64)>,
     active_period_idx: usize,
     active_period_id: Option<String>,
+    period_generation: u64,
     evicted_period_offset_secs: Option<f64>,
     period_presentation_anchor_ns: Option<i128>,
     join_anchor: Option<plan::JoinAnchor>,
@@ -237,6 +238,7 @@ impl DashPullEngine {
             last_mpd: None,
             active_period_idx: 0,
             active_period_id: None,
+            period_generation: 0,
             evicted_period_offset_secs: Some(0.0),
             period_presentation_anchor_ns: None,
             join_anchor: None,
@@ -278,6 +280,15 @@ impl DashPullEngine {
                 .audio
                 .as_ref()
                 .is_some_and(|a| !a.schedule.missing_attempts.is_empty())
+    }
+
+    pub(super) fn has_queued_media(&self) -> bool {
+        self.queue.iter().any(|action| {
+            matches!(
+                action,
+                DashAction::FetchInit { .. } | DashAction::FetchSegment { .. }
+            )
+        })
     }
 
     fn accepted_probe(&self) -> Option<&switch::LayerProbe> {
@@ -345,29 +356,38 @@ impl DashPullEngine {
 
     #[inline]
     pub fn boxes_received(&self) -> u64 {
-        self.primary.demux.boxes_received()
-            + self
-                .accepted_probe()
-                .map_or(0, |p| p.demux().boxes_received())
-            + self.audio.as_ref().map_or(0, |a| a.demux.boxes_received())
+        self.primary
+            .demux
+            .boxes_received()
+            .saturating_add(
+                self.accepted_probe()
+                    .map_or(0, |p| p.demux().boxes_received()),
+            )
+            .saturating_add(self.audio.as_ref().map_or(0, |a| a.demux.boxes_received()))
     }
 
     #[inline]
     pub fn frames_emitted(&self) -> u64 {
-        self.primary.demux.frames_emitted()
-            + self
-                .accepted_probe()
-                .map_or(0, |p| p.demux().frames_emitted())
-            + self.audio.as_ref().map_or(0, |a| a.demux.frames_emitted())
+        self.primary
+            .demux
+            .frames_emitted()
+            .saturating_add(
+                self.accepted_probe()
+                    .map_or(0, |p| p.demux().frames_emitted()),
+            )
+            .saturating_add(self.audio.as_ref().map_or(0, |a| a.demux.frames_emitted()))
     }
 
     #[inline]
     pub fn bytes_received(&self) -> u64 {
-        self.primary.demux.bytes_received()
-            + self
-                .accepted_probe()
-                .map_or(0, |p| p.demux().bytes_received())
-            + self.audio.as_ref().map_or(0, |a| a.demux.bytes_received())
+        self.primary
+            .demux
+            .bytes_received()
+            .saturating_add(
+                self.accepted_probe()
+                    .map_or(0, |p| p.demux().bytes_received()),
+            )
+            .saturating_add(self.audio.as_ref().map_or(0, |a| a.demux.bytes_received()))
     }
 
     #[inline]
@@ -397,7 +417,7 @@ impl DashPullEngine {
                 ManifestError::DynamicRecording,
             ));
         }
-        let prev_period = (self.active_period_idx, self.active_period_id.clone());
+        let prev_gen = self.period_generation;
         let prev_skipped = self.segments_skipped;
         if let switch::LayerUpdate::Retain(rejection) =
             self.try_pending_layer(fetched_url, &mpd, now_unix_ms)?
@@ -416,13 +436,16 @@ impl DashPullEngine {
                 self.layer_failures.record("dash.refresh", &error);
             }
         }
-        let period_changed =
-            (self.active_period_idx, &self.active_period_id) != (prev_period.0, &prev_period.1);
+        let period_changed = self.period_generation != prev_gen;
         let skipped_more = self.segments_skipped > prev_skipped;
+        self.retry_pending_layer_on_manifest(
+            fetched_url,
+            &mpd,
+            now_unix_ms,
+            period_changed,
+            skipped_more,
+        )?;
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
-        if period_changed || skipped_more {
-            self.retry_layer_after_progress()?;
-        }
         Ok(())
     }
 
@@ -443,7 +466,7 @@ impl DashPullEngine {
             while self.can_advance(mpd.periods.len()) {
                 self.advance_to_period(&mpd, self.active_period_idx + 1, None)?;
                 self.schedule_current_period(&url, &mpd, now_ms)?;
-                self.retry_layer_after_progress()?;
+                self.retry_layer_on_period_advance(&url)?;
                 if let Some(next) = self.queue.pop_front() {
                     return Ok(next);
                 }

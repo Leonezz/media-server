@@ -824,7 +824,7 @@ fn after_primary_retries_on_skip_period_advance_and_explicit_duplicate_command()
     assert!(e.set_preferred_layer(Some("high".into())).unwrap());
     assert_eq!(e.preferred_layer.as_deref(), Some("high"));
 
-    // 2. Missing-segment skip in live/best-effort mode retries AfterPrimary.
+    // 2. Missing-segment skip in static best-effort mode retries AfterPrimary immediately.
     let mut e2 = DashPullEngine::new(
         DashPullMode::StandardSegments,
         Some("low".into()),
@@ -843,4 +843,199 @@ fn after_primary_retries_on_skip_period_advance_and_explicit_duplicate_command()
     e2.schedule_missing_segment(DashTrackRole::Primary, 2)
         .unwrap();
     assert_eq!(e2.preferred_layer.as_deref(), Some("high"));
+
+    // 3. Static Period advance in next_action() retries AfterPrimary onto Period 1.
+    let multi_static = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT2S" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p0-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+      <Period id="p1" start="PT1S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p1-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut e3 = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    e3.schedule_manifest_at(&url, multi_static, 0).unwrap();
+    take_segment(&mut e3, "/low-p0-1.m4s");
+    e3.pending_layer = Some(switch::PendingLayer::AfterPrimary(Some("high".into())));
+    take_segment(&mut e3, "/high-p1-1.m4s");
+    assert_eq!(e3.preferred_layer.as_deref(), Some("high"));
+
+    // 4. Dynamic missing-segment skip preserves WaitThenReload backoff while promoting AfterPrimary.
+    let dyn_mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S" minimumUpdatePeriod="PT0.5S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" duration="PT3S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut e4 = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    e4.schedule_manifest_at(&url, dyn_mpd, 3_500).unwrap();
+    take_segment(&mut e4, "/low-2.m4s");
+    e4.pending_layer = Some(switch::PendingLayer::AfterPrimary(Some("high".into())));
+    e4.schedule_missing_segment(DashTrackRole::Primary, 3)
+        .unwrap();
+    e4.schedule_missing_segment(DashTrackRole::Primary, 3)
+        .unwrap();
+    match e4.next_action().unwrap() {
+        DashAction::WaitThenReload { delay, .. } => {
+            assert!(delay >= MISSING_RETRY_DELAY);
+        }
+        other => panic!("expected WaitThenReload backoff after dynamic skip, got {other:?}"),
+    }
+    let dyn_mpd_next = dyn_mpd.replace("PT3S", "PT4S");
+    e4.schedule_manifest_at(&url, &dyn_mpd_next, 4_500).unwrap();
+    take_segment(&mut e4, "/high-4.m4s");
+    assert_eq!(e4.preferred_layer.as_deref(), Some("high"));
+
+    // 5. Dynamic anonymous Period clean replacement ((0, None) -> (0, None), 0 skipped) retries
+    //    AfterPrimary directly on the freshly fetched MPD without a redundant FetchManifest.
+    let anon_1 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period start="PT0S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-a-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let anon_2 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period start="PT1S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-b-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut e5 = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    e5.schedule_manifest_at(&url, anon_1, 1_500).unwrap();
+    take_segment(&mut e5, "/low-a-1.m4s");
+    e5.pending_layer = Some(switch::PendingLayer::AfterPrimary(Some("high".into())));
+    e5.schedule_manifest_at(&url, anon_2, 2_500).unwrap();
+    assert_eq!(e5.segments_skipped(), 0);
+    take_segment(&mut e5, "/high-b-1.m4s");
+    assert_eq!(e5.preferred_layer.as_deref(), Some("high"));
+}
+
+#[test]
+fn no_continuation_on_unexhausted_period_preserves_remaining_segments_before_switching() {
+    let url = Url::parse("https://example.org/multi.mpd").unwrap();
+
+    // 1. Static multi-Period: high ends at 1s in p0 while low still has low-p0-2 queued.
+    let static_mpd = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT3S" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S" duration="PT2S"><AdaptationSet contentType="video">
+        <Representation id="low" bandwidth="100">
+          <SegmentTemplate timescale="1000" startNumber="1" media="low-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+        <Representation id="high" bandwidth="200">
+          <SegmentTemplate timescale="1000" startNumber="1" media="high-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet></Period>
+      <Period id="p1" start="PT2S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p1-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut es = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    es.schedule_manifest_at(&url, static_mpd, 0).unwrap();
+    take_segment(&mut es, "/low-p0-1.m4s");
+    assert!(!es.set_preferred_layer(Some("high".into())).unwrap());
+    assert_eq!(es.preferred_layer.as_deref(), Some("low"));
+    take_segment(&mut es, "/low-p0-2.m4s");
+    take_segment(&mut es, "/high-p1-1.m4s");
+    assert_eq!(es.preferred_layer.as_deref(), Some("high"));
+
+    // 2. Dynamic multi-Period (both Live and Ordered): reload with AwaitManifest("high") while
+    //    p0 is period_complete and p1 is present must NOT drop low-p0-2 when high lags at 1s.
+    let dyn_initial = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT2S"><AdaptationSet contentType="video">
+        <Representation id="low" bandwidth="100">
+          <SegmentTemplate timescale="1000" startNumber="1" media="low-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+        <Representation id="high" bandwidth="200">
+          <SegmentTemplate timescale="1000" startNumber="1" media="high-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let dyn_with_p1 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT2S"><AdaptationSet contentType="video">
+        <Representation id="low" bandwidth="100">
+          <SegmentTemplate timescale="1000" startNumber="1" media="low-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+        <Representation id="high" bandwidth="200">
+          <SegmentTemplate timescale="1000" startNumber="1" media="high-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet></Period>
+      <Period id="p1" start="PT2S" duration="PT1S"><AdaptationSet contentType="video">
+        <Representation id="low" bandwidth="100">
+          <SegmentTemplate timescale="1000" startNumber="1" media="low-p1-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+        <Representation id="high" bandwidth="200">
+          <SegmentTemplate timescale="1000" startNumber="1" media="high-p1-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    for ordered in [false, true] {
+        let mut ed = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(ordered);
+        ed.schedule_manifest_at(&url, dyn_initial, 1_500).unwrap();
+        take_segment(&mut ed, "/low-p0-1.m4s");
+        ed.apply_layer_control(Some("high".into())).unwrap();
+        assert_eq!(
+            ed.next_action().unwrap(),
+            DashAction::FetchManifest(url.clone())
+        );
+        ed.schedule_manifest_at(&url, dyn_with_p1, 3_500).unwrap();
+        // low-p0-2 MUST still be delivered first; only after Period 0 finishes may Period 1 reload into high!
+        take_segment(&mut ed, "/low-p0-2.m4s");
+        assert_eq!(
+            ed.next_action().unwrap(),
+            DashAction::FetchManifest(url.clone())
+        );
+        ed.schedule_manifest_at(&url, dyn_with_p1, 3_600).unwrap();
+        take_segment(&mut ed, "/high-p1-1.m4s");
+        assert_eq!(ed.preferred_layer.as_deref(), Some("high"));
+    }
 }

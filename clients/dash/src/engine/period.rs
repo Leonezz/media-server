@@ -288,11 +288,26 @@ impl DashPullEngine {
             })
             .or_else(|| evicted_end_in_old_clock.map(|end| (end - shift).max(0.0)));
 
+        let evicted_span_secs = evicted_end_in_old_clock
+            .zip(old_start)
+            .map(|(end, old_s)| end - old_s)
+            .filter(|&d| d > 0.0);
+        let summed_evicted_secs = active_duration.map(|mut sum| {
+            for k in (old_idx + 1)..evicted_end_idx {
+                if let Some(d) = timeline::period_bound_duration_secs(previous, k, old_offset)
+                    .filter(|&d| d > 0.0)
+                {
+                    sum += d;
+                }
+            }
+            sum
+        });
         let period_delta_secs = old_start
             .zip(mpd.periods.first().and_then(|p| p.start))
             .map(|(old_s, new_s)| new_s.as_secs_f64() + shift - old_s)
             .filter(|&d| d > 0.0)
-            .or(active_duration);
+            .or(evicted_span_secs)
+            .or(summed_evicted_secs);
 
         PeriodRefresh {
             index: 0,
@@ -435,7 +450,13 @@ impl DashPullEngine {
         if had_media && extra_skipped > 0 {
             self.segments_skipped = self.segments_skipped.saturating_add(extra_skipped);
         }
+        let max_delivered = self.primary.schedule.progress.max_timestamp().max(
+            self.audio
+                .as_ref()
+                .and_then(|a| a.schedule.progress.max_timestamp()),
+        );
         let period_had_media = self.period_presentation_anchor_ns.is_some()
+            || max_delivered.is_some()
             || self.primary.schedule.consumed_media_end.is_some()
             || self
                 .audio
@@ -443,11 +464,25 @@ impl DashPullEngine {
                 .is_some_and(|a| a.schedule.consumed_media_end.is_some());
         if period_had_media {
             let current_origin_ns = self.period_presentation_anchor_ns.unwrap_or_else(|| {
-                self.primary
-                    .schedule
-                    .extent
-                    .map_or(0, |e| e.self_origin().as_ns())
-                    + self.primary.schedule.timestamp_shift_ns
+                let active_track = std::iter::once(&self.primary)
+                    .chain(&self.audio)
+                    .map(|track| &track.schedule)
+                    .find(|s| {
+                        s.extent.is_some()
+                            && (s.consumed_media_end.is_some()
+                                || s.progress.max_timestamp().is_some())
+                    })
+                    .or_else(|| {
+                        std::iter::once(&self.primary)
+                            .chain(&self.audio)
+                            .map(|track| &track.schedule)
+                            .find(|s| s.extent.is_some())
+                    });
+                active_track.map_or(0, |s| {
+                    s.extent
+                        .map_or(0, |e| e.self_origin().as_ns())
+                        .saturating_add(s.timestamp_shift_ns)
+                })
             });
             let consumed_ns = self
                 .primary
@@ -466,16 +501,12 @@ impl DashPullEngine {
                 .unwrap_or(0);
             let mut next_anchor_ns =
                 current_origin_ns.saturating_add(mpd_delta_ns.max(consumed_ns));
-            let max_delivered = self.primary.schedule.progress.max_timestamp().max(
-                self.audio
-                    .as_ref()
-                    .and_then(|a| a.schedule.progress.max_timestamp()),
-            );
             if let Some(ts) = max_delivered {
                 next_anchor_ns = next_anchor_ns.max(i128::from(ts).saturating_add(1));
             }
             self.period_presentation_anchor_ns = Some(next_anchor_ns);
         }
+        self.period_generation = self.period_generation.wrapping_add(1);
         self.active_period_idx = next_idx;
         self.active_period_id = mpd.periods[next_idx].id.clone();
         self.join_anchor = None;
