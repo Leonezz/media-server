@@ -7,6 +7,142 @@ use crate::{
     },
 };
 
+fn capture_gap(tap: &mut ClientTap) {
+    use client_utils::tap::{TapEvent, TapQosEvent, WireTap};
+
+    tap.on_event(
+        std::time::Instant::now(),
+        TapEvent::Qos(TapQosEvent::SequenceGap {
+            track_key: 8,
+            expected_seq: 1,
+            actual_seq: 2,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn capture_write_failure_stops_a_live_source_and_keeps_the_original_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("PRIVATE.jsonl");
+    std::fs::write(&path, b"old").unwrap();
+    let mut tap = ClientTap::read_only(&path, 1);
+    let supervisor = tap.clone();
+    let cancel = CancellationToken::new();
+    let stop = cancel.child_token();
+    let worker_stop = stop.clone();
+    let (tx, rx) = mpsc::channel(1);
+    let source = MediaSourceHandle {
+        stop,
+        rx,
+        keyframe_tx: None,
+        task: tokio::spawn(async move {
+            capture_gap(&mut tap);
+            capture_gap(&mut tap);
+            worker_stop.cancelled().await;
+            capture_gap(&mut tap);
+            drop(tx);
+            Ok(SourceReport::default())
+        }),
+    };
+    let task = source.task.abort_handle();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_with_tap(
+            source,
+            vec![spawn_stats_sink("stats")],
+            None,
+            None,
+            cancel,
+            supervisor,
+        ),
+    )
+    .await
+    .expect("write failure must wake an idle pipeline");
+    let error = result.unwrap_err();
+    assert!(matches!(error, ClientError::TapWrite(_)));
+    let io = yams_diagnostics::find_source::<std::io::Error>(&error).unwrap();
+    assert!(io.raw_os_error().is_some(), "{io}");
+    let message = error.public_message();
+    assert!(
+        message.contains("tap.write") && message.contains("records_completed=0"),
+        "{message}"
+    );
+    assert!(!message.contains("PRIVATE"));
+    assert!(task.is_finished());
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn capture_flush_failure_is_reported_once_and_never_masks_the_source_error() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("PRIVATE.jsonl");
+    std::fs::write(&path, b"old").unwrap();
+    for fail_source in [false, true] {
+        let mut tap = ClientTap::read_only(&path, 4096);
+        capture_gap(&mut tap);
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let source = MediaSourceHandle {
+            stop: cancel.child_token(),
+            rx,
+            keyframe_tx: None,
+            task: tokio::spawn(async move {
+                if fail_source {
+                    Err(ClientError::Timeout("input"))
+                } else {
+                    Ok(SourceReport::default())
+                }
+            }),
+        };
+        let error = run_with_tap(
+            source,
+            vec![spawn_stats_sink("stats")],
+            None,
+            None,
+            cancel,
+            tap,
+        )
+        .await
+        .unwrap_err();
+        let message = if fail_source {
+            assert!(matches!(error, ClientError::Timeout("input")));
+            let message = logs.contents();
+            assert_eq!(
+                message.matches("client.tap_cleanup").count(),
+                1,
+                "{message}"
+            );
+            message
+        } else {
+            assert!(matches!(error, ClientError::TapFinish(_)));
+            assert!(
+                yams_diagnostics::find_source::<std::io::Error>(&error)
+                    .unwrap()
+                    .raw_os_error()
+                    .is_some()
+            );
+            assert!(logs.contents().is_empty());
+            error.public_message()
+        };
+        for field in ["tap.finish", "records=1", "recording.flush"] {
+            assert!(message.contains(field), "{message}");
+        }
+        assert!(!message.contains("PRIVATE"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn join_failure_keeps_the_typed_cause_but_not_the_panic_text() {
     let task = tokio::spawn(async {

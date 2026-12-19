@@ -46,6 +46,24 @@ pub enum ClientError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
+    #[context]
+    #[error("could not stage recording")]
+    RecordingOpen,
+    #[context]
+    #[error("could not flush recording")]
+    RecordingFlush,
+    #[context]
+    #[error("could not sync recording")]
+    RecordingSync,
+    #[context]
+    #[error("could not stage packet capture")]
+    TapOpen,
+    #[context]
+    #[error("could not write packet capture")]
+    TapWrite,
+    #[context]
+    #[error("could not finalize packet capture")]
+    TapFinish,
     #[error("recording publication failed with {} rollback error(s)", .failures.len())]
     RecordingRollback {
         source: io::Error,
