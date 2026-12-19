@@ -52,6 +52,10 @@ const servedInstances = new Set();
 // Frequent MPD refreshes must not evict the last actual segment transfers.
 const transfers = { manifests: [], media: [] };
 const dashStatuses = [];
+const hasDashRefreshAndRollover = () =>
+  ['manifest', 'segment'].every(asset =>
+    dashStatuses.filter(s => s.asset === asset && s.status === 200).length >= 2,
+  );
 function observeMedia(page, base) {
   const pending = new WeakMap();
   page.on('request', request => {
@@ -100,7 +104,7 @@ try {
     '-c', resolve('../config/config.example.ini'), '--log-level', 'warn', '--log-dir', temp,
     '--local-browser-origins', `${studio},${pagesOrigin}`,
     '--otlp-enable', 'false', ...kinds.flatMap((kind, index) => [`--${kind}-port`, String(ports[index])]),
-  ], { YAM_HTTP_CMAF_IDLE_TIMEOUT_MS: '4000' });
+  ], { YAM_HTTP_CMAF_IDLE_TIMEOUT_MS: '6000' });
   const info = await sleepUntil(() => {
     assert.equal(server.exitCode, null, server.log);
     return api('server-info').catch(() => null);
@@ -174,10 +178,13 @@ try {
     return snapshot.length === names.length && snapshot.every(v => v.frames > 5 && v.time > 0) && snapshot;
   }, 'browser frames', 30000);
   const next = await sleepUntil(async () => {
+    assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'steady live playback must not emit DASH HTTP errors');
     const players = await playback();
-    return players.length === names.length && players.every((v, i) =>
-      v.frames > first[i].frames + 10 && v.time > first[i].time + 0.5) && players;
-  }, 'continuous decode in all four views');
+    return players.length === names.length &&
+      players.every((v, i) => v.frames >= first[i].frames + 35 && v.time >= first[i].time + 1.4) &&
+      hasDashRefreshAndRollover() &&
+      players;
+  }, 'continuous decode across DASH refresh in all four views', 30000);
   for (const player of next) assert.deepEqual([player.width, player.height], [320, 180]);
   console.log('Decoded views', next.map(({ width, height, frames }) => [width, height, frames]));
   const sessions = await api('sessions');
@@ -222,7 +229,7 @@ try {
     s => s.protocol === 'cmaf_packager'), 'direct subscription cleanup');
   await sleepUntil(async () => !(await api('sessions')).some(
     n => n.meta.kind === 'cmaf_packager_session' && n.lifecycle.state === 'active',
-  ), 'CMAF window idle expiry', 15000);
+  ), 'CMAF window idle expiry', 20000);
   for (const staleFile of ['init.mp4', 'seg_0.m4s']) {
     const staleRes = await fetch(`${base}/dash/v1/live/browser/instances/${firstInstanceId}/${staleFile}`);
     assert.equal(staleRes.status, 404, `retired DASH instance_id ${staleFile} must return HTTP 404`);
@@ -245,10 +252,14 @@ try {
   const second = (await playback())[1];
   await slotA.selectOption('hls');
   await sleepUntil(async () => {
+    assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'comparison DASH playback must not emit HTTP errors');
     const views = await playback();
-    return views.length === 1 && views[0].time > second.time && views[0].frames > second.frames &&
+    return views.length === 1 &&
+      views[0].time >= second.time + 1.4 &&
+      views[0].frames >= second.frames + 35 &&
+      hasDashRefreshAndRollover() &&
       !(await api('sessions')).some(n => n.meta.kind === 'httpfmp4_session');
-  }, 'other slot keeps decoding after releasing the replaced player');
+  }, 'other slot keeps decoding across DASH refresh after releasing the replaced player', 30000);
   const recreatedWindows = (await api('sessions')).filter(
     n => n.meta.kind === 'cmaf_packager_session' && n.lifecycle.state === 'active',
   );
