@@ -438,13 +438,29 @@ impl<T: WireTap> MoqClientEngine<T> {
                             queue,
                             ..
                         } => {
-                            if cur_events.saturating_add(1) > MAX_PENDING_ACCEPT_EVENTS
-                                || cur_bytes.saturating_add(ev_bytes) > MAX_PENDING_ACCEPT_BYTES
+                            if track_kind == MoqStandardTrackKind::Catalog
+                                && matches!(ev, MoqEgressEvent::Object(_))
                             {
-                                return Err(PublishFailure::QueueFull);
+                                let next_events = cur_events.saturating_sub(queue.len());
+                                let next_bytes = cur_bytes.saturating_sub(*queued_bytes);
+                                if next_events.saturating_add(1) > MAX_PENDING_ACCEPT_EVENTS
+                                    || next_bytes.saturating_add(ev_bytes)
+                                        > MAX_PENDING_ACCEPT_BYTES
+                                {
+                                    return Err(PublishFailure::QueueFull);
+                                }
+                                queue.clear();
+                                *queued_bytes = ev_bytes;
+                                queue.push_back(ev);
+                            } else {
+                                if cur_events.saturating_add(1) > MAX_PENDING_ACCEPT_EVENTS
+                                    || cur_bytes.saturating_add(ev_bytes) > MAX_PENDING_ACCEPT_BYTES
+                                {
+                                    return Err(PublishFailure::QueueFull);
+                                }
+                                *queued_bytes = queued_bytes.saturating_add(ev_bytes);
+                                queue.push_back(ev);
                             }
-                            *queued_bytes = queued_bytes.saturating_add(ev_bytes);
-                            queue.push_back(ev);
                         }
                         PublishTrackState::Accepted {
                             alias,

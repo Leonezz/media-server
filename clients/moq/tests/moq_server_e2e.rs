@@ -492,6 +492,14 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
         assert!(got_acfg, "missing AudioConfig for {acodec:?}");
         assert!(!got_video.is_empty(), "missing Video frame for {vcodec:?}");
         assert!(!got_audio.is_empty(), "missing Audio frame for {acodec:?}");
+        assert!(
+            got_audio[0].frame.get_decode_timestamp_ns()
+                <= got_video[0]
+                    .frame
+                    .get_decode_timestamp_ns()
+                    .saturating_add(100_000_000),
+            "expected startup audio to arrive with video without a gap for {acodec:?}"
+        );
 
         sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
         timeout(Duration::from_secs(3), pull_task)

@@ -1,6 +1,9 @@
 //! One publication owns the depackager and the set of announced or requested tracks.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use moq_adapter::{egress::MoqStandardTrackKind, ingest::MoqIngestEngine};
 use moq_formats::{
@@ -30,11 +33,40 @@ struct IngestTrackStats {
     dropped_objects: FailureCount,
 }
 
+struct IngestDepackager(MoqIngestEngine);
+
+impl std::ops::Deref for IngestDepackager {
+    type Target = MoqIngestEngine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for IngestDepackager {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for IngestDepackager {
+    fn drop(&mut self) {
+        let dropped = self.0.finish();
+        if dropped > 0 {
+            tracing::warn!(
+                operation = "moq.ingest.finish",
+                dropped,
+                "discarded pending MoQ objects for tracks never declared before EOS"
+            );
+        }
+    }
+}
+
 pub(super) struct Ingest {
     pub(super) namespace: TrackNamespace,
     pub(super) grant: Grant,
     pub(super) publication: Publication,
-    depackager: MoqIngestEngine,
+    depackager: IngestDepackager,
     subscribed_track_names: HashSet<String>,
     failed_subscriptions: FailureCount,
     track_stats: HashMap<String, IngestTrackStats>,
@@ -46,7 +78,7 @@ impl Ingest {
             namespace,
             grant,
             publication,
-            depackager: MoqIngestEngine::new(),
+            depackager: IngestDepackager(MoqIngestEngine::new()),
             subscribed_track_names: HashSet::new(),
             failed_subscriptions: FailureCount::default(),
             track_stats: HashMap::new(),
@@ -56,6 +88,8 @@ impl Ingest {
     pub(super) fn accept_track(&mut self, moqt: &mut MoqtSessionEngine, request: PublishRequest) {
         self.subscribed_track_names
             .insert(request.track.name.clone());
+        self.depackager
+            .expect_track_at(&request.track.name, Instant::now());
         moqt.accept_publish(request.request_id, request.track, request.track_alias);
     }
 
@@ -120,7 +154,17 @@ impl Ingest {
         stat.objects_rx += 1;
         stat.bytes_rx += payload.len() as u64;
 
-        let frames = match self.depackager.on_media_object(
+        let now = Instant::now();
+        let expired = self.depackager.expire_pending(now);
+        if expired > 0 {
+            tracing::warn!(
+                operation = "moq.ingest.expire_pending",
+                dropped = expired,
+                "expired buffered MoQ objects for undeclared tracks"
+            );
+        }
+        let frames = match self.depackager.on_media_object_at(
+            now,
             &track.name,
             group_id,
             object_id,

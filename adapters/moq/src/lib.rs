@@ -697,6 +697,202 @@ mod tests {
     }
 
     #[test]
+    fn early_audio_survives_video_only_first_catalog_and_replays_on_audio_catalog() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut ingest = MoqIngestEngine::with_pending_limits(4, 1024, Duration::from_secs(5));
+        let (audio, _) = crate::codec_bridge::build_audio_msf_track(
+            &AudioConfig::Opus(OpusConfig::default()),
+            Some(64000),
+        )
+        .unwrap();
+        let (video, _) = crate::codec_bridge::build_video_msf_track(
+            &make_test_video_config(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let encode = |tracks: Vec<MsfTrack>| {
+            MsfCatalogDocument::Snapshot(MsfCatalog {
+                tracks,
+                ..Default::default()
+            })
+            .to_json_vec()
+            .unwrap()
+        };
+        let opus_pkt = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+
+        // Two audio objects arrive BEFORE catalog #0 (video-only).
+        for (obj_id, ts) in [(0, 10_000), (1, 30_000)] {
+            let out = ingest
+                .on_media_object_at(
+                    start,
+                    "audio",
+                    GroupId(0),
+                    ObjectId(obj_id),
+                    &[LocProperty::Timestamp(ts)],
+                    opus_pkt.clone(),
+                )
+                .unwrap();
+            assert!(out.is_empty());
+        }
+        assert_eq!(ingest.pending_objects(), 2);
+
+        // Catalog #0 declares video only — early audio MUST remain buffered, not dropped!
+        let _ = ingest
+            .on_catalog_object_at(
+                start + Duration::from_millis(10),
+                &encode(vec![video.clone()]),
+            )
+            .unwrap();
+        assert_eq!(ingest.pending_objects(), 2);
+
+        // Two more audio objects arrive BETWEEN catalog #0 and catalog #1.
+        for (obj_id, ts) in [(2, 50_000), (3, 70_000)] {
+            let out = ingest
+                .on_media_object_at(
+                    start + Duration::from_millis(20),
+                    "audio",
+                    GroupId(0),
+                    ObjectId(obj_id),
+                    &[LocProperty::Timestamp(ts)],
+                    opus_pkt.clone(),
+                )
+                .unwrap();
+            assert!(out.is_empty());
+        }
+        assert_eq!(ingest.pending_objects(), 4);
+
+        // Fifth audio object hits the budget without evicting the first four.
+        let overflow = ingest
+            .on_media_object_at(
+                start + Duration::from_millis(25),
+                "audio",
+                GroupId(0),
+                ObjectId(4),
+                &[LocProperty::Timestamp(90_000)],
+                opus_pkt,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            overflow,
+            crate::errors::MoqAdapterError::PreCatalogLimit
+        ));
+        assert_eq!(ingest.pending_objects(), 4);
+
+        // Catalog #1 adds audio — all four buffered audio objects replay in order!
+        let out = ingest
+            .on_catalog_object_at(
+                start + Duration::from_millis(30),
+                &encode(vec![video, audio]),
+            )
+            .unwrap();
+        let timestamps: Vec<u64> = out
+            .iter()
+            .filter_map(|item| match &item.frame {
+                MediaFrame::Audio { frame_info, .. } => Some(frame_info.timestamp_nano),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            timestamps,
+            vec![10_000_000, 30_000_000, 50_000_000, 70_000_000]
+        );
+        assert_eq!(ingest.pending_objects(), 0);
+        assert_eq!(ingest.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn video_only_stream_expires_and_discards_undeclared_pending_objects() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut ingest = MoqIngestEngine::with_pending_limits(8, 1024, Duration::from_secs(2));
+        let (video, _) = crate::codec_bridge::build_video_msf_track(
+            &make_test_video_config(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let video_only = MsfCatalogDocument::Snapshot(MsfCatalog {
+            tracks: vec![video],
+            ..Default::default()
+        })
+        .to_json_vec()
+        .unwrap();
+        let pkt = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+
+        ingest
+            .on_media_object_at(
+                start,
+                "audio",
+                GroupId(0),
+                ObjectId(0),
+                &[LocProperty::Timestamp(0)],
+                pkt.clone(),
+            )
+            .unwrap();
+        ingest.on_catalog_object_at(start, &video_only).unwrap();
+        assert_eq!(ingest.pending_objects(), 1);
+
+        // Before expiry, object remains retained; after expiry it drops and frees budget.
+        assert_eq!(ingest.expire_pending(start + Duration::from_secs(1)), 0);
+        assert_eq!(ingest.expire_pending(start + Duration::from_secs(3)), 1);
+        assert_eq!(ingest.pending_objects(), 0);
+        assert_eq!(ingest.pending_bytes(), 0);
+
+        // Subsequent objects on expired track are rejected immediately as UnknownTrack.
+        let err = ingest
+            .on_media_object_at(
+                start + Duration::from_secs(3),
+                "audio",
+                GroupId(0),
+                ObjectId(1),
+                &[LocProperty::Timestamp(20_000)],
+                pkt.clone(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::errors::MoqAdapterError::UnknownTrack { .. }
+        ));
+
+        // Explicit discard_pending_track and finish clean up buffered expected tracks.
+        ingest.expect_track_at("aux_a", start + Duration::from_secs(4));
+        ingest.expect_track_at("aux_b", start + Duration::from_secs(4));
+        ingest
+            .on_media_object_at(
+                start + Duration::from_secs(4),
+                "aux_a",
+                GroupId(0),
+                ObjectId(0),
+                &[LocProperty::Timestamp(0)],
+                pkt.clone(),
+            )
+            .unwrap();
+        ingest
+            .on_media_object_at(
+                start + Duration::from_secs(4),
+                "aux_b",
+                GroupId(0),
+                ObjectId(0),
+                &[LocProperty::Timestamp(0)],
+                pkt,
+            )
+            .unwrap();
+        assert_eq!(ingest.discard_pending_track("aux_a"), 1);
+        assert_eq!(ingest.pending_objects(), 1);
+        assert_eq!(ingest.finish(), 1);
+        assert_eq!(ingest.pending_objects(), 0);
+        assert_eq!(ingest.pending_bytes(), 0);
+    }
+
+    #[test]
     fn test_moq_multichannel_opus_head_init_data_roundtrip() {
         let surround_opus = AudioConfig::Opus(OpusConfig {
             sample_rate: SampleRate::Hz48000,
