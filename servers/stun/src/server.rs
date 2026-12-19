@@ -212,7 +212,7 @@ pub(crate) async fn process_stun_packet(
             };
             let integrity =
                 crate::engine::integrity_from_secret(request.credential.username, secret);
-            Ok(engine.handle_binding_with_integrity(raw, peer_addr, &integrity))
+            Ok(engine.handle_binding_with_integrity(raw, peer_addr, &integrity)?)
         }
         Err(decision) => {
             let (kind, bytes) = StunServerEngine::build_auth_rejection(&msg, decision)?;
@@ -386,10 +386,115 @@ mod tests {
                         "PRIVATE_REALM".repeat(6000),
                         "PRIVATE_NONCE",
                     )),
+                    Some("PRIVATE_VERIFY") => Ok(server_utils::auth::StunDecision::Verify(
+                        StunSecret::LongTerm {
+                            realm: "PRIVATE_REALM".repeat(6000),
+                            nonce: "PRIVATE_NONCE".into(),
+                            integrity_key: vec![1; 16],
+                        },
+                    )),
                     _ => Err(StunAuthError::Unauthorized),
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn verified_credentials_keep_failed_challenges_out_of_malformed_counts() {
+        use stun_formats::{error_codes::ERROR_CODE_STALE_NONCE, errors::StunMessageError};
+
+        let (logs, _guard) = capture_logs();
+        let hub = ObservabilityHub::with_defaults();
+        let peer = "127.0.0.1:50000".parse().unwrap();
+        let (obs, guard) = StunServerObs::register(&hub, peer, "udp");
+        let engine = StunServerEngine::default();
+        let failing = StunAuthenticator::new(Arc::new(FailingLookup));
+        let valid = StunAuthenticator::new(Arc::new(TestStunAuth));
+        for status in [ERROR_CODE_UNAUTHENTICATED, ERROR_CODE_STALE_NONCE] {
+            let make_request = |user: &str| {
+                let request = Message::request(StunMethod::BINDING, TransactionId::new_random())
+                    .attr(&Username(user.into()))
+                    .unwrap();
+                if status == ERROR_CODE_STALE_NONCE {
+                    request
+                        .attr(&Realm("yams.local".into()))
+                        .unwrap()
+                        .attr(&Nonce("PRIVATE_OLD".into()))
+                        .unwrap()
+                        .finish(Signing::fingerprint().with_long_term_integrity(
+                            user,
+                            "yams.local",
+                            "s3cr3t",
+                        ))
+                        .unwrap()
+                } else {
+                    request.finish(Signing::fingerprint()).unwrap()
+                }
+            };
+            let raw = make_request("PRIVATE_VERIFY").encode().unwrap();
+            let error = process_stun_packet(&raw, peer, &engine, &failing)
+                .await
+                .unwrap_err();
+            let StunAuthFailure::Rejection(rejection) = &error else {
+                panic!("expected a local rejection failure");
+            };
+            assert_eq!(rejection.status, status);
+            assert!(matches!(
+                find_source::<StunMessageError>(&error),
+                Some(StunMessageError::MessageTooLong)
+            ));
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "stun.message_too_long");
+            assert!(report.to_string().contains(&format!("status={status}")));
+            assert!(
+                report
+                    .frames()
+                    .iter()
+                    .any(|frame| frame.operation() == "stun.encode_rejection"
+                        && frame.location().file().ends_with("validation.rs"))
+            );
+            assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+            drop_failed_request(&failing, &obs, &error);
+
+            // The same request shape with usable provider material still yields the wire challenge.
+            let request = make_request("alice");
+            let StunDatagramAction::Reply { bytes, .. } =
+                process_stun_packet(&request.encode().unwrap(), peer, &engine, &valid)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected challenge");
+            };
+            let response = Message::decode(&bytes).unwrap();
+            assert_eq!(response.transaction_id(), request.transaction_id());
+            assert_eq!(
+                response.get_attr::<ErrorCode>().unwrap().unwrap().code,
+                status
+            );
+            assert_eq!(response.get_attr::<Nonce>().unwrap().unwrap().0, "nonce-1");
+            assert!(response.check_fingerprint());
+        }
+        let snapshots = hub.list_nodes(Some("stun_server"), true);
+        let stats = &snapshots[0].snapshot;
+        assert_eq!(stats["rejection_failed"], 2);
+        for field in [
+            "dropped_malformed",
+            "lookup_unavailable",
+            "err_401",
+            "err_438",
+        ] {
+            assert_eq!(stats[field], 0, "{field}");
+        }
+        let output = logs.contents();
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.contains("stun.message_too_long"))
+                .count(),
+            2
+        );
+        assert!(!output.contains("PRIVATE"));
+        guard.close("stopped");
     }
 
     #[tokio::test(start_paused = true)]

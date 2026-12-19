@@ -17,8 +17,8 @@ use stun_formats::{
 };
 pub use stun_proto::validation::{
     BASE_KNOWN_REQUIRED_ATTRS, StunDatagramAction, StunDiscardReason, StunErrorKind,
-    StunIntegrityParams, StunValidationError, ValidatedStunRequest, handle_stun_binding_datagram,
-    validate_stun_request,
+    StunIntegrityParams, StunRejectionError, StunValidationError, ValidatedStunRequest,
+    handle_stun_binding_datagram, validate_stun_request,
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
@@ -136,10 +136,7 @@ impl StunServerEngine {
             ),
         };
         let bytes =
-            stun_proto::validation::encode_stun_error(request, code, None, realm_nonce, None)
-                .ctx(StunAuthFailure::Rejection, |e| {
-                    frame!("stun.encode_rejection", status = code).with_reason(e.diagnostic())
-                })?;
+            stun_proto::validation::encode_stun_error(request, code, None, realm_nonce, None)?;
         Ok((kind, bytes))
     }
 
@@ -152,7 +149,11 @@ impl StunServerEngine {
         validate_stun_request(raw, integrity, require_fingerprint, extra_known_attrs)
     }
 
-    pub fn handle_binding_datagram(&self, raw: &[u8], src_addr: SocketAddr) -> StunDatagramAction {
+    pub fn handle_binding_datagram(
+        &self,
+        raw: &[u8],
+        src_addr: SocketAddr,
+    ) -> Result<StunDatagramAction, StunRejectionError> {
         handle_stun_binding_datagram(raw, src_addr, &self.integrity, self.require_fingerprint)
     }
 
@@ -161,7 +162,7 @@ impl StunServerEngine {
         raw: &[u8],
         src_addr: SocketAddr,
         integrity: &StunIntegrityParams,
-    ) -> StunDatagramAction {
+    ) -> Result<StunDatagramAction, StunRejectionError> {
         handle_stun_binding_datagram(raw, src_addr, integrity, self.require_fingerprint)
     }
 }
@@ -206,7 +207,7 @@ mod tests {
                 .unwrap();
 
             let StunDatagramAction::Reply { bytes, error } =
-                engine.handle_binding_datagram(&req, src)
+                engine.handle_binding_datagram(&req, src).unwrap()
             else {
                 panic!("expected reply");
             };

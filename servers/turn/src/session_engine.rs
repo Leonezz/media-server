@@ -258,6 +258,9 @@ impl TurnServerSessionEngine {
                         let err_msg = StunMessage::decode(&response_bytes)?;
                         Ok(TurnAuthVerdict::Reject(err_msg))
                     }
+                    Err(StunValidationError::RejectionFailed(error)) => {
+                        Err(TurnSessionError::Authentication(error.into()))
+                    }
                     Err(StunValidationError::SilentDiscard(_)) => Ok(TurnAuthVerdict::SilentDrop),
                 }
             }

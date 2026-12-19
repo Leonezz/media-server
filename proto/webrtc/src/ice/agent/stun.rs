@@ -120,6 +120,10 @@ impl IceAgent {
         let (msg, used_signing_pwd) = match self.authenticate_request(now, raw, poll) {
             Ok(validated) => validated,
             Err(StunValidationError::SilentDiscard(_)) => return,
+            Err(StunValidationError::RejectionFailed(error)) => {
+                poll.failures.push(error.into());
+                return;
+            }
             Err(StunValidationError::ErrorResponse {
                 kind,
                 response_bytes,
@@ -134,16 +138,15 @@ impl IceAgent {
         }
 
         // Role conflict resolution per RFC 8445 §7.3.1.1
-        let role_conflict = |agent: &mut Self, poll: &mut IcePoll| {
-            if let Ok(bytes) = encode_stun_error(
-                &msg,
-                ERROR_CODE_ROLE_CONFLICT,
-                Some(used_signing_pwd.as_bytes()),
-                None,
-                None,
-            ) {
-                agent.emit_stun(now, transport_id, src_addr, bytes, poll);
-            }
+        let role_conflict = |agent: &mut Self, poll: &mut IcePoll| match encode_stun_error(
+            &msg,
+            ERROR_CODE_ROLE_CONFLICT,
+            Some(used_signing_pwd.as_bytes()),
+            None,
+            None,
+        ) {
+            Ok(bytes) => agent.emit_stun(now, transport_id, src_addr, bytes, poll),
+            Err(error) => poll.failures.push(error.into()),
         };
         if let Some(Ok(peer_controlled)) = msg.get_attr::<IceControlled>()
             && self.role == IceRole::Controlled

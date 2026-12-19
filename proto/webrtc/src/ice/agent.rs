@@ -171,6 +171,8 @@ impl fmt::Debug for IceEvent {
 #[yams_diagnostics::with_context]
 #[derive(Debug, thiserror::Error)]
 pub enum IceFailure {
+    #[error("ICE could not encode a STUN rejection")]
+    StunRejection(#[from] stun_proto::validation::StunRejectionError),
     #[context]
     #[error("ICE candidate gathering failed")]
     Gather,

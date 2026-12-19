@@ -74,9 +74,8 @@ pub enum StunAuthFailure {
     #[context]
     #[error("STUN credential provider unavailable")]
     Unavailable,
-    #[context]
     #[error("STUN authentication response could not be encoded")]
-    Rejection,
+    Rejection(#[from] stun_proto::validation::StunRejectionError),
 }
 
 impl Diagnostic for StunAuthFailure {
