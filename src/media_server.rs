@@ -4,10 +4,15 @@ use std::{
 };
 
 use clap::Parser;
+use time::macros::format_description;
+use tracing::Dispatch;
+use tracing_appender::rolling::Rotation;
+use tracing_subscriber::fmt::time::LocalTime;
+
 use observability::ObservabilityHub;
 use yams_diagnostics::{Diagnostic, DiagnosticReport, log_failure};
 
-use crate::logger::setup_logger_with_observability;
+use crate::logger::LoggerError;
 
 mod logger;
 
@@ -27,7 +32,9 @@ fn main() {
         })
         .build()
         .unwrap_or_else(|error| {
-            eprintln!("failed to build the server runtime ({:?})", error.kind());
+            let report = DiagnosticReport::capture(&error)
+                .with_fallback(error.diagnostic_or("server.runtime"));
+            eprintln!("failed to build the server runtime ({report})");
             process::exit(1);
         });
 
@@ -46,7 +53,7 @@ async fn async_main(config: yam_server::config::AppConfig) {
             process::exit(1);
         });
     if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
-        eprintln!("logger initialization failed: {err}");
+        eprintln!("logger initialization failed: {}", err.public_message());
         if let Err(error) = otlp.shutdown().await {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("otlp.shutdown"));
@@ -77,5 +84,68 @@ async fn async_main(config: yam_server::config::AppConfig) {
     }
     if outcome.is_err() {
         process::exit(1);
+    }
+}
+
+fn setup_logger_with_observability(
+    config: &yam_server::config::LoggerSection,
+    _otlp: &observability::OtlpRuntime,
+) -> Result<(), LoggerError> {
+    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
+    let log_writer = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("yam.log")
+        .build(&config.dir)?;
+    let filter = EnvFilter::new(format!("{},hyper=off", config.level));
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_timer(LocalTime::new(format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second] [unix_timestamp]"
+        )))
+        .compact()
+        .with_ansi(true)
+        .with_file(true)
+        .with_line_number(true)
+        .with_thread_ids(false)
+        .with_target(false)
+        .with_writer(log_writer)
+        .with_filter(filter);
+
+    let registry = tracing_subscriber::registry();
+    #[cfg(feature = "otlp")]
+    let registry = registry.with(_otlp.layer());
+    let subscriber = registry.with(fmt_layer);
+    tracing::dispatcher::set_global_default(Dispatch::new(subscriber))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn log_directory_failure_retains_io_source_without_revealing_the_path() {
+        let telemetry = observability::OtlpRuntime::start(observability::OtlpConfig {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = yam_server::config::LoggerSection {
+            dir: std::env::current_exe().unwrap().join("PRIVATE"),
+            level: tracing::Level::INFO,
+        };
+        let error = setup_logger_with_observability(&config, &telemetry).unwrap_err();
+        assert!(matches!(error, LoggerError::Open(_)));
+        assert!(
+            yams_diagnostics::find_source::<tracing_appender::rolling::InitError>(&error).is_some()
+        );
+        assert!(yams_diagnostics::find_source::<std::io::Error>(&error).is_some());
+        let message = error.public_message();
+        assert!(
+            message.contains("io.") && message.contains("media_server.rs:"),
+            "{message}"
+        );
+        assert!(!format!("{message} {error:?}").contains("PRIVATE"));
+        telemetry.shutdown().await.unwrap();
     }
 }

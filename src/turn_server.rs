@@ -6,6 +6,9 @@ use tracing_subscriber::{
     EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
+use logger::LoggerError;
+
+mod logger;
 mod signal;
 
 #[tokio::main]
@@ -17,11 +20,11 @@ async fn main() -> ExitCode {
     {
         Ok(writer) => writer,
         Err(error) => {
-            use yams_diagnostics::{Diagnostic, find_source, reason};
-            let reason = find_source::<std::io::Error>(&error)
-                .and_then(Diagnostic::diagnostic)
-                .unwrap_or_else(|| reason!("turn.log_writer"));
-            eprintln!("turn_server log initialization failed: {}", reason.code());
+            let error = LoggerError::from(error);
+            eprintln!(
+                "turn_server log initialization failed: {}",
+                error.public_message()
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -44,6 +47,13 @@ async fn main() -> ExitCode {
                 .unwrap_or_else(|_| EnvFilter::new("debug,tokio=trace,runtime=trace")),
         );
 
-    registry.init();
+    if let Err(error) = registry.try_init() {
+        let error = LoggerError::from(error);
+        eprintln!(
+            "turn_server log initialization failed: {}",
+            error.public_message()
+        );
+        return ExitCode::FAILURE;
+    }
     signal::run("turn_server", turn_server::app_run).await
 }

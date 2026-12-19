@@ -1,36 +1,34 @@
-use time::macros::format_description;
-use tracing::Dispatch;
-use tracing_appender::rolling::Rotation;
-use tracing_subscriber::fmt::time::LocalTime;
+//! Host logging can fail before there is a subscriber to receive the error.
+use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source, reason, with_context};
 
-pub fn setup_logger_with_observability(
-    config: &yam_server::config::LoggerSection,
-    _otlp: &observability::OtlpRuntime,
-) -> Result<(), &'static str> {
-    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
-    let log_writer = tracing_appender::rolling::RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix("yam.log")
-        .build(&config.dir)
-        .map_err(|_| "cannot open log directory for writing")?;
-    let filter = EnvFilter::new(format!("{},hyper=off", config.level));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_timer(LocalTime::new(format_description!(
-            "[year]-[month]-[day] [hour]:[minute]:[second] [unix_timestamp]"
-        )))
-        .compact()
-        .with_ansi(true)
-        .with_file(true)
-        .with_line_number(true)
-        .with_thread_ids(false)
-        .with_target(false)
-        .with_writer(log_writer)
-        .with_filter(filter);
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub enum LoggerError {
+    #[context(from = tracing_appender::rolling::InitError)]
+    #[error("cannot open log directory for writing")]
+    Open,
+    #[context(from = tracing::dispatcher::SetGlobalDefaultError)]
+    #[error("global logger already installed")]
+    Global,
+    #[context(from = tracing_subscriber::util::TryInitError)]
+    #[error("cannot initialize logging subscriber")]
+    Subscriber,
+    #[context(from = tracing_subscriber::filter::ParseError)]
+    #[error("invalid --log-level, expected a tracing filter")]
+    Filter,
+}
 
-    let registry = tracing_subscriber::registry();
-    #[cfg(feature = "otlp")]
-    let registry = registry.with(_otlp.layer());
-    let subscriber = registry.with(fmt_layer);
-    tracing::dispatcher::set_global_default(Dispatch::new(subscriber))
-        .map_err(|_| "global logger already installed")
+impl LoggerError {
+    pub fn public_message(&self) -> String {
+        let reason = match self {
+            Self::Open(_) => find_source::<std::io::Error>(self)
+                .and_then(Diagnostic::diagnostic)
+                .unwrap_or_else(|| reason!("logger.open")),
+            Self::Global(_) => reason!("logger.already_installed"),
+            Self::Subscriber(_) => reason!("logger.subscriber"),
+            Self::Filter(_) => reason!("logger.filter"),
+        };
+        let report = DiagnosticReport::capture(self).with_fallback(reason);
+        format!("{self} ({report})")
+    }
 }

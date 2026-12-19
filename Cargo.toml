@@ -239,7 +239,8 @@ turn_server = { path = "turn_server" }
 
 [dependencies]
 tokio-util = { workspace = true, features = ["rt"] }
-yams-diagnostics = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+thiserror = { workspace = true }
 tracing-subscriber = { workspace = true, features = [
     "time",
     "local-time",

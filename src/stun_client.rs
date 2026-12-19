@@ -4,7 +4,9 @@ use stun_client::{
     errors::{AppError, AppResult},
 };
 use time::macros::format_description;
-use tracing_subscriber::{EnvFilter, fmt::time::LocalTime};
+use tracing_subscriber::{EnvFilter, fmt::time::LocalTime, util::SubscriberInitExt};
+use yams_diagnostics::ResultExt;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -106,7 +108,9 @@ async fn run() -> AppResult<()> {
             )
             .compact()
             .with_ansi(true)
-            .init();
+            .finish()
+            .try_init()
+            .at(AppError::Logger)?;
     }
     if let Some(addr) = stun_client::app_run(config, tokio::signal::ctrl_c()).await? {
         println!(

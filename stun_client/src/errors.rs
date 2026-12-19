@@ -4,6 +4,9 @@ use yams_diagnostics::{DiagnosticReport, Reason, reason, with_context};
 #[with_context]
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[context]
+    #[error("could not initialize STUN client logging")]
+    Logger,
     #[error("unknown STUN transport")]
     UnknownProtocol,
     #[error("STUN server must be a host and port")]
@@ -38,6 +41,7 @@ pub enum AppError {
 impl AppError {
     pub fn reason(&self) -> Reason {
         match self {
+            Self::Logger(_) => reason!("logger.subscriber"),
             Self::UnknownProtocol => reason!("stun.protocol"),
             Self::InvalidServer => reason!("stun.server"),
             Self::Resolve(_) => reason!("stun.resolve"),
