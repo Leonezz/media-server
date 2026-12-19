@@ -17,7 +17,7 @@ use sdp_formats::{
     errors::SDPError,
 };
 
-use super::rfc8851::is_valid_rid_id;
+use super::rfc8851::{RidDirection, is_valid_rid_id};
 
 /// Single Simulcast alternative (`rid-id`, optionally prefixed by `~` indicating initially paused).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +79,8 @@ impl fmt::Display for SimulcastStream {
 /// RFC 8853 media-level `a=simulcast:` attribute.
 #[derive(Debug, Clone, Default, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_simulcast")]
+#[wire_transient(direction)]
+#[wire_transient(list)]
 pub struct Simulcast {
     pub send: Vec<SimulcastStream>,
     pub recv: Vec<SimulcastStream>,
@@ -114,16 +116,16 @@ impl Simulcast {
     }
 }
 
-fn parse_stream_list(raw: &str) -> Result<Vec<SimulcastStream>, String> {
+fn parse_stream_list(raw: &str) -> Result<Vec<SimulcastStream>, SDPError> {
     // Gracefully strip legacy draft `rid=` prefix if present (`draft-ietf-mmusic-sdp-simulcast-04`).
     let cleaned = raw.strip_prefix("rid=").unwrap_or(raw);
     if cleaned.is_empty() {
-        return Err("empty simulcast stream list".to_owned());
+        return Err(SDPError::MissingAttributeValue("simulcast.list"));
     }
     let mut streams = Vec::new();
     for slot in cleaned.split(';') {
         if slot.is_empty() {
-            return Err(format!("empty stream slot in simulcast list '{}'", raw));
+            return Err(SDPError::InvalidAttributeExtension("simulcast.slot"));
         }
         let mut alternatives = Vec::new();
         for alt in slot.split(',') {
@@ -132,7 +134,7 @@ fn parse_stream_list(raw: &str) -> Result<Vec<SimulcastStream>, String> {
                 None => (false, alt),
             };
             if !is_valid_rid_id(rid) {
-                return Err(format!("invalid rid '{}' in a=simulcast", rid));
+                return Err(SDPError::InvalidAttributeExtension("simulcast.rid"));
             }
             alternatives.push(SimulcastAlternative {
                 rid: rid.to_owned(),
@@ -173,22 +175,12 @@ impl SdpAttributeExtension for Simulcast {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::TextInspect for Simulcast {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
@@ -198,39 +190,45 @@ impl wire_codec::TextInspect for Simulcast {
         let mut recv = Vec::new();
 
         while let Some(dir) = tokens.next() {
-            let list_raw = tokens
-                .next()
-                .ok_or_else(|| format!("missing rid list after '{}' in a=simulcast", dir))?;
-            if dir.eq_ignore_ascii_case("send") {
-                if !send.is_empty() {
-                    return Err("duplicate 'send' section in a=simulcast".to_owned());
+            let list_raw = super::required_token(cursor, f.list, tokens.next(), "simulcast.list")?;
+            let direction = cursor.try_map_str(f.direction, dir, |token| {
+                if token.eq_ignore_ascii_case("send") {
+                    if !send.is_empty() {
+                        return Err(SDPError::InvalidAttributeExtension(
+                            "simulcast.duplicate_send",
+                        ));
+                    }
+                    Ok(RidDirection::Send)
+                } else if token.eq_ignore_ascii_case("recv") {
+                    if !recv.is_empty() {
+                        return Err(SDPError::InvalidAttributeExtension(
+                            "simulcast.duplicate_recv",
+                        ));
+                    }
+                    Ok(RidDirection::Recv)
+                } else {
+                    Err(SDPError::InvalidAttributeExtension("simulcast.direction"))
                 }
-                cursor.try_map_str(f.send, list_raw, |s| {
-                    send = parse_stream_list(s)?;
-                    Ok::<_, String>(())
-                })?;
-            } else if dir.eq_ignore_ascii_case("recv") {
-                if !recv.is_empty() {
-                    return Err("duplicate 'recv' section in a=simulcast".to_owned());
-                }
-                cursor.try_map_str(f.recv, list_raw, |s| {
-                    recv = parse_stream_list(s)?;
-                    Ok::<_, String>(())
-                })?;
-            } else {
-                return Err(format!("unexpected direction '{}' in a=simulcast", dir));
-            }
+            })?;
+            let (field, streams) = match direction {
+                RidDirection::Send => (f.send, &mut send),
+                RidDirection::Recv => (f.recv, &mut recv),
+            };
+            cursor.try_map_str(field, list_raw, |s| {
+                *streams = parse_stream_list(s)?;
+                Ok::<_, SDPError>(())
+            })?;
         }
 
         if send.is_empty() && recv.is_empty() {
-            return Err("empty a=simulcast attribute".to_owned());
+            super::required_token(cursor, f.direction, None, "simulcast.direction")?;
         }
         Ok(Self { send, recv })
     }
 }
 
 impl FromStr for Simulcast {
-    type Err = String;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)

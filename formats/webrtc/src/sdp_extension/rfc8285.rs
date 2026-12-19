@@ -6,7 +6,7 @@ use iana_formats::rtp_parameters::{
     RTP_HDREXT_SDES_MID, RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID, RTP_HDREXT_SDES_RTP_STREAM_ID,
 };
 use sdp_formats::{
-    attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension},
+    attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension, parse_uint},
     errors::SDPError,
 };
 
@@ -61,51 +61,33 @@ impl SdpAttributeExtension for ExtMap {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::TextInspect for ExtMap {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
-        let id_part = parts
-            .next()
-            .ok_or_else(|| format!("missing id in extmap: {}", s))?;
-        let uri_tok = parts
-            .next()
-            .ok_or_else(|| format!("missing uri in extmap: {}", s))?;
+        let id_part = super::required_token(cursor, f.id, parts.next(), "extmap.id")?;
+        let uri_tok = super::required_token(cursor, f.uri, parts.next(), "extmap.uri")?;
         let (id_str, dir_str) = match id_part.split_once('/') {
             Some((id, dir)) => (id, Some(dir)),
             None => (id_part, None),
         };
-        let id: u16 =
-            cursor.parse_uint_str(f.id, id_str, |e| format!("invalid extmap id: {}", e))?;
-        let direction = match dir_str {
-            Some(d) => Some(cursor.try_map_str(f.direction, d, |v| Ok::<_, String>(v.to_owned()))?),
-            None => None,
-        };
-        let uri = cursor.try_map_str(f.uri, uri_tok, |v| Ok::<_, String>(v.to_owned()))?;
+        let id = parse_uint(cursor, f.id, id_str, "extmap.id")?;
+        let direction = dir_str.map(|dir| cursor.record_str(f.direction, dir).to_owned());
+        let uri = cursor.record_str(f.uri, uri_tok).to_owned();
         Ok(Self { id, direction, uri })
     }
 }
 
 impl FromStr for ExtMap {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
     }

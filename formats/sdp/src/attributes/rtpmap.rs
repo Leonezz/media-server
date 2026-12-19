@@ -38,7 +38,7 @@ impl TextInspect for RtpMap {
         let (first, second) = s
             .split_once(' ')
             .ok_or(SDPError::InvalidAttributeLine("rtpmap"))?;
-        let payload_type = super::number(c, f.payload_type, first, "rtpmap_payload_type")?;
+        let payload_type = super::parse_uint(c, f.payload_type, first, "rtpmap_payload_type")?;
         c.record_str(f.space, &s[first.len()..first.len() + 1]);
         let mut fields = wire_codec::DelimitedFields::new(second, '/', f.slash);
         let enc = fields.required(c);
@@ -46,10 +46,10 @@ impl TextInspect for RtpMap {
         let clock = fields
             .next(c)
             .ok_or(SDPError::InvalidAttributeLine("rtpmap"))?;
-        let clock_rate = super::number(c, f.clock_rate, clock, "rtpmap_clock_rate")?;
+        let clock_rate = super::parse_uint(c, f.clock_rate, clock, "rtpmap_clock_rate")?;
         let encoding_params = fields
             .next(c)
-            .map(|token| super::number(c, f.encoding_params, token, "rtpmap_encoding_params"))
+            .map(|token| super::parse_uint(c, f.encoding_params, token, "rtpmap_encoding_params"))
             .transpose()?;
         if let Some(extra) = fields.next(c) {
             c.try_map_str::<(), _, _>(f.extra, extra, |_| {

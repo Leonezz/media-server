@@ -31,7 +31,7 @@ impl FormatParameters {
         let (first, second) = s
             .split_once(' ')
             .ok_or(SDPError::InvalidAttributeLine("fmtp"))?;
-        let fmt = super::number(c, f.fmt, first, "fmtp_fmt")?;
+        let fmt = super::parse_uint(c, f.fmt, first, "fmtp_fmt")?;
         c.record_str(f.space, &s[first.len()..first.len() + 1]);
         let mut expanded = false;
         c.inspect_with_tracer(|tc| expanded = inspect(fmt, second, tc));

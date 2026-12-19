@@ -78,37 +78,23 @@ impl SdpAttributeExtension for RtcpFb {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                raw.parse()
-                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
 
 impl wire_codec::TextInspect for RtcpFb {
-    type Error = String;
+    type Error = SDPError;
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
-        let pt_tok = parts
-            .next()
-            .ok_or_else(|| format!("missing pt in rtcp-fb: {}", s))?;
-        let payload_type =
-            cursor.try_map_str(f.payload_type, pt_tok, |v| Ok::<_, String>(v.to_owned()))?;
-        let fb_tok = parts
-            .next()
-            .ok_or_else(|| format!("missing fb_type in rtcp-fb: {}", s))?;
-        let fb_type = cursor.try_map_str(f.fb_type, fb_tok, |v| Ok::<_, String>(v.to_owned()))?;
+        let pt_tok =
+            super::required_token(cursor, f.payload_type, parts.next(), "rtcp-fb.payload_type")?;
+        let payload_type = cursor.record_str(f.payload_type, pt_tok).to_owned();
+        let fb_tok = super::required_token(cursor, f.fb_type, parts.next(), "rtcp-fb.fb_type")?;
+        let fb_type = cursor.record_str(f.fb_type, fb_tok).to_owned();
         let rest: Vec<&str> = parts.collect();
         let param = if rest.is_empty() {
             None
@@ -117,7 +103,7 @@ impl wire_codec::TextInspect for RtcpFb {
             let last = rest[rest.len() - 1];
             let start = first.as_ptr() as usize - s.as_ptr() as usize;
             let end = last.as_ptr() as usize + last.len() - s.as_ptr() as usize;
-            let _ = cursor.record_str(f.param, &s[start..end]);
+            cursor.record_str(f.param, &s[start..end]);
             Some(rest.join(" "))
         };
         Ok(Self {
@@ -129,7 +115,7 @@ impl wire_codec::TextInspect for RtcpFb {
 }
 
 impl FromStr for RtcpFb {
-    type Err = String;
+    type Err = SDPError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
     }
