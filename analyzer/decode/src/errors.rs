@@ -236,10 +236,167 @@ pub enum DecodeError {
     FrameNotFound(u32),
 
     #[error("unsupported track kind for operation: {0}")]
-    UnsupportedTrack(String),
+    UnsupportedTrack(#[source] AudioError),
 
     #[error("decoder failed: {0}")]
-    DecoderFailed(String),
+    DecoderFailed(#[source] AudioError),
+}
+
+impl Diagnostic for DecodeError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::FrameNotFound(id) => Some(reason!("audio.frame_not_found", frame_id = *id)),
+            Self::UnsupportedTrack(error) | Self::DecoderFailed(error) => error.diagnostic(),
+        }
+    }
+}
+
+/// Retain the selected sample and the reviewed explanation across the worker/UI boundary.
+#[derive(Debug, Error)]
+#[error("Frame #{} · {stage} · {}", .frame.0, self.detail())]
+pub struct AudioError {
+    frame: FrameId,
+    stage: &'static str,
+    #[source]
+    source: ContextError,
+}
+
+impl AudioError {
+    pub fn frame_id(&self) -> FrameId {
+        self.frame
+    }
+
+    pub fn stage(&self) -> &'static str {
+        self.stage
+    }
+
+    fn detail(&self) -> &dyn fmt::Display {
+        match find_source::<AudioIssue>(self) {
+            Some(issue) => issue,
+            None => &"Audio decoding failed",
+        }
+    }
+}
+
+impl Diagnostic for AudioError {
+    fn diagnostic(&self) -> Option<Reason> {
+        self.source.diagnostic()
+    }
+}
+
+#[with_context]
+#[derive(Debug, Error)]
+pub(crate) enum AudioIssue {
+    #[error("{0}")]
+    Unsupported(&'static str),
+    #[error("Damaged or empty audio packet")]
+    Damaged,
+    #[error("Missing audio sequence header")]
+    MissingHeader,
+    #[error("Invalid audio sequence header (frame #{0})")]
+    InvalidHeader(u32),
+    #[error("ADTS payload does not match its header")]
+    AdtsRange,
+    #[error("Missing AAC channel data")]
+    MissingChannels,
+    #[error("Invalid PCM returned by AAC decoder")]
+    InvalidPcm,
+    #[error("Coded frame exceeds the Opus size limit")]
+    FrameLimit(usize),
+    #[error("Decoded Opus duration does not match the packet")]
+    Duration { expected: usize, actual: usize },
+    #[context(from = AnalyzerError, diagnostic)]
+    #[error("Audio sample data unavailable")]
+    Data,
+    #[context]
+    #[error("Invalid ADTS header")]
+    Adts,
+    #[context]
+    #[error("Unsupported AAC object type")]
+    ObjectType,
+    #[context(from = codec_opus::errors::OpusCodecError, diagnostic)]
+    #[error("Invalid Opus packet")]
+    OpusPacket,
+    #[context]
+    #[error("Invalid Opus sequence header")]
+    OpusHeader,
+    #[context(from = symphonia_core::errors::Error)]
+    #[error("Cannot open AAC-LC (mono/stereo) · {}", aac_failure(.0).1)]
+    AacInit,
+    #[context]
+    #[error("{}", aac_failure(.0).1)]
+    AacBackend,
+    #[context]
+    #[error("Opus decoder failed")]
+    OpusBackend,
+}
+
+impl AudioIssue {
+    pub(crate) fn opus_reason(error: &::opus::Error) -> Reason {
+        reason!("opus.decoder", status = error.code() as i32)
+    }
+
+    #[track_caller]
+    pub(crate) fn at(self, frame: &MediaFrame, stage: &'static str) -> DecodeError {
+        let context = frame!(
+            "decode.audio",
+            frame_id = frame.id.0,
+            track_id = frame.track_id.0,
+            stage,
+            pts_ms = frame.pts_ms,
+            offset = frame.payload_range.start,
+            bytes = frame.payload_range.len()
+        )
+        .with_reason(self.diagnostic());
+        let wrap = match self {
+            Self::Unsupported(_) | Self::ObjectType(_) => DecodeError::UnsupportedTrack,
+            _ => DecodeError::DecoderFailed,
+        };
+        wrap(AudioError {
+            frame: frame.id,
+            stage,
+            source: ContextError::with_frame(self, context),
+        })
+    }
+}
+
+impl Diagnostic for AudioIssue {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Unsupported(_) => reason!("audio.unsupported"),
+            Self::Damaged => reason!("audio.damaged"),
+            Self::MissingHeader => reason!("audio.missing_header"),
+            Self::InvalidHeader(id) => reason!("audio.invalid_header", header_id = *id),
+            Self::AdtsRange => reason!("aac.adts_range"),
+            Self::MissingChannels => reason!("aac.missing_channels"),
+            Self::InvalidPcm => reason!("aac.invalid_pcm"),
+            Self::FrameLimit(bytes) => reason!("opus.frame_length", bytes = *bytes),
+            Self::Duration { expected, actual } => reason!(
+                "opus.decoded_duration",
+                expected_samples = *expected,
+                actual_samples = *actual
+            ),
+            Self::Data(source) => source.diagnostic_or("audio.data"),
+            Self::Adts(source) => source.diagnostic_or("aac.adts"),
+            Self::ObjectType(source) => source.diagnostic_or("aac.object_type"),
+            Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
+            Self::OpusHeader(source) => source.diagnostic_or("opus.header"),
+            Self::AacInit(source) | Self::AacBackend(source) => aac_failure(source).0,
+            Self::OpusBackend(source) => source.diagnostic_or("opus.decoder"),
+        })
+    }
+}
+
+fn aac_failure(source: &ContextError) -> (Reason, &'static str) {
+    use symphonia_core::errors::Error;
+    match find_source::<Error>(source) {
+        Some(Error::IoError(error)) => (error.diagnostic_or("aac.io"), "Cannot read AAC data"),
+        Some(Error::DecodeError(_)) => (reason!("aac.invalid_data"), "Invalid AAC data"),
+        Some(Error::Unsupported(_)) => (reason!("aac.unsupported"), "Unsupported AAC feature"),
+        Some(Error::LimitError(_)) => (reason!("aac.limit"), "AAC decoder limit exceeded"),
+        Some(Error::ResetRequired) => (reason!("aac.reset"), "AAC decoder needs a reset"),
+        _ => (reason!("aac.decoder"), "AAC decoder failed"),
+    }
 }
 
 pub type DecodeResult<T> = Result<T, DecodeError>;

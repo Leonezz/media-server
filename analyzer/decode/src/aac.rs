@@ -14,8 +14,9 @@ use symphonia_core::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{BitDecode, MsbBitReader};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::{AudioDecoder, DecodeError, DecodeResult, DecodedAudioChunk};
+use crate::{AudioDecoder, DecodeError, DecodeResult, DecodedAudioChunk, errors::AudioIssue};
 
 /// A contiguous run keeps the decoder's overlap buffer. A seek replays a bounded
 /// prefix on the same track so the selected frame has its preceding window.
@@ -32,94 +33,93 @@ struct Stream {
     decoder: Decoder,
 }
 
-fn failed(error: impl std::fmt::Display) -> DecodeError {
-    DecodeError::DecoderFailed(error.to_string())
-}
-
-fn config(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Bytes> {
+fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioIssue> {
     if frame.kind != FrameKind::Audio || frame.codec != CodecKind::Aac {
-        return Err(DecodeError::UnsupportedTrack(format!(
-            "Expected an AAC audio frame, got {} {}",
-            frame.codec.short_name(),
-            frame.kind.short_badge()
-        )));
+        return Err(AudioIssue::Unsupported("Expected an AAC audio frame"));
     }
     if frame.is_corrupted || frame.payload_range.is_empty() {
-        return Err(failed("Damaged or empty AAC access unit"));
+        return Err(AudioIssue::Damaged);
     }
     match session.format {
         InputFormat::Flv | InputFormat::Mp4 => {
             // A track's latest decoder_config may belong to a later part of the recording.
             let header = session
                 .config_before(frame.track_id, frame.id)
-                .ok_or_else(|| failed("Missing AAC sequence header before this frame"))?;
+                .ok_or(AudioIssue::MissingHeader)?;
             if header.codec != CodecKind::Aac
                 || header.is_corrupted
                 || header.payload_range.len() < 2
             {
-                return Err(failed("Invalid AAC sequence header"));
+                return Err(AudioIssue::InvalidHeader(header.id.0));
             }
             session
                 .source
                 .slice_bytes(header.payload_range.clone())
-                .map_err(failed)
+                .ctx(AudioIssue::Data, |error| {
+                    frame!(
+                        "aac.header",
+                        header_id = header.id.0,
+                        offset = header.payload_range.start
+                    )
+                    .with_reason(error.diagnostic())
+                })
         }
         InputFormat::AacAdts => {
             // Use this frame's wire configuration even if the track changed.
-            let bytes = session
-                .source
-                .slice(frame.byte_range.clone())
-                .map_err(failed)?;
-            let header = AdtsHeader::parse(bytes).map_err(failed)?;
+            let bytes = session.source.slice(frame.byte_range.clone())?;
+            let header = AdtsHeader::parse(bytes).ctx(AudioIssue::Adts, |error| {
+                frame!(
+                    "aac.adts",
+                    offset = frame.byte_range.start,
+                    bytes = bytes.len()
+                )
+                .with_reason(error.diagnostic())
+            })?;
             if header.block_count() != 1 {
-                return Err(DecodeError::UnsupportedTrack(
-                    "ADTS with multiple raw data blocks".into(),
+                return Err(AudioIssue::Unsupported(
+                    "ADTS with multiple raw data blocks",
                 ));
             }
             if header.aac_frame_length != bytes.len()
                 || frame.payload_range.start != frame.byte_range.start + header.payload_offset()
                 || frame.payload_range.end != frame.byte_range.end
             {
-                return Err(failed("ADTS payload does not match its header"));
+                return Err(AudioIssue::AdtsRange);
             }
             header
                 .audio_specific_config()
                 .map(|asc| Bytes::copy_from_slice(&asc))
-                .ok_or_else(|| {
-                    DecodeError::UnsupportedTrack(
-                        "ADTS with an in-band program config element".into(),
-                    )
-                })
+                .ok_or(AudioIssue::Unsupported(
+                    "ADTS with an in-band program config element",
+                ))
         }
-        _ => Err(DecodeError::UnsupportedTrack(
-            "AAC requires FLV or ADTS framing".into(),
+        _ => Err(AudioIssue::Unsupported(
+            "AAC requires FLV, MP4 or ADTS framing",
         )),
     }
 }
 
-fn open_decoder(config: &[u8]) -> DecodeResult<Decoder> {
-    if AudioObjectType::decode_bits(&mut MsbBitReader::new(config)).ok()
-        != Some(AudioObjectType::AACLC)
-    {
-        return Err(DecodeError::UnsupportedTrack(
-            "Only AAC-LC is supported".into(),
-        ));
+fn open_decoder(config: &[u8]) -> Result<Decoder, AudioIssue> {
+    let object_type = AudioObjectType::decode_bits(&mut MsbBitReader::new(config))
+        .diagnose(AudioIssue::ObjectType)?;
+    if object_type != AudioObjectType::AACLC {
+        return Err(AudioIssue::Unsupported("Only AAC-LC is supported"));
     }
     let mut params = AudioCodecParameters::new();
     params
         .for_codec(CODEC_ID_AAC)
         .with_extra_data(config.into());
-    Decoder::try_new(&params, &Default::default())
-        .map_err(|e| failed(format!("Cannot open AAC-LC (mono/stereo): {e}")))
+    Ok(Decoder::try_new(&params, &Default::default())?)
 }
 
-fn feed(decoder: &mut Decoder, session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<()> {
-    let payload = session
-        .source
-        .slice_bytes(frame.payload_range.clone())
-        .map_err(failed)?;
+fn feed(
+    decoder: &mut Decoder,
+    session: &AnalysisSession,
+    frame: &MediaFrame,
+) -> Result<(), AudioIssue> {
+    let payload = session.source.slice_bytes(frame.payload_range.clone())?;
     if payload.len() < 2 || payload[0] >> 5 == 7 {
-        return Err(failed("Missing AAC channel data"));
+        return Err(AudioIssue::MissingChannels);
     }
     let packet = PacketRef::new(
         frame.track_id.0,
@@ -127,8 +127,18 @@ fn feed(decoder: &mut Decoder, session: &AnalysisSession, frame: &MediaFrame) ->
         Duration::new(frame.duration_ms.unwrap_or(0).max(0) as u64),
         &payload,
     );
-    decoder.decode_ref(&packet).map_err(failed)?;
-    Ok(())
+    decoder
+        .decode_ref(&packet)
+        .map(|_| ())
+        .ctx(AudioIssue::AacBackend, |_| {
+            // A failed packet has no samples. The decoder still owns the stream's PCM layout.
+            let buf = decoder.last_decoded();
+            frame!(
+                "aac.decode",
+                rate_hz = buf.spec().rate(),
+                channels = buf.spec().channels().count()
+            )
+        })
 }
 
 impl AudioDecoder for AacDecoder {
@@ -140,7 +150,7 @@ impl AudioDecoder for AacDecoder {
         let frame = session
             .frame(frame_id)
             .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
-        let asc = config(session, frame)?;
+        let asc = config(session, frame).map_err(|issue| issue.at(frame, "aac.config"))?;
         let ids = session.track_frames(frame.track_id);
         let index = ids.partition_point(|id| *id < frame_id);
 
@@ -152,7 +162,8 @@ impl AudioDecoder for AacDecoder {
         }) {
             Some(stream) => stream,
             None => {
-                let mut decoder = open_decoder(&asc)?;
+                let mut decoder =
+                    open_decoder(&asc).map_err(|issue| issue.at(frame, "aac.open"))?;
                 // Replay at most two adjacent AAC blocks. Never cross a sequence
                 // header, a corrupt frame or a change of sample rate/layout.
                 for &id in ids.range(index.saturating_sub(2)..index) {
@@ -162,7 +173,8 @@ impl AudioDecoder for AacDecoder {
                     if !config(session, previous).is_ok_and(|c| c == asc)
                         || feed(&mut decoder, session, previous).is_err()
                     {
-                        decoder = open_decoder(&asc)?;
+                        decoder =
+                            open_decoder(&asc).map_err(|issue| issue.at(frame, "aac.reopen"))?;
                     }
                 }
                 Box::new(Stream {
@@ -176,14 +188,14 @@ impl AudioDecoder for AacDecoder {
         };
         // A failed decode must never publish the previous output or reuse a
         // partially updated decoder on the next selection.
-        feed(&mut stream.decoder, session, frame)?;
+        feed(&mut stream.decoder, session, frame).map_err(|issue| issue.at(frame, "aac.decode"))?;
         let buf = stream.decoder.last_decoded();
         let sample_rate = buf.spec().rate();
         let channels = buf.spec().channels().count();
         let mut samples = vec![0.0_f32; buf.frames() * channels];
         buf.copy_to_slice_interleaved(&mut samples);
         if samples.is_empty() || !samples.iter().all(|s| s.is_finite()) {
-            return Err(failed("Invalid PCM returned by AAC decoder"));
+            return Err(AudioIssue::InvalidPcm.at(frame, "aac.pcm"));
         }
         stream.next_index = index + 1;
         self.active = Some(stream);
@@ -336,10 +348,7 @@ mod tests {
         assert!(frame.payload_range.is_empty());
         // Exercise the decoder guard independently of the ingest diagnosis.
         frame.is_corrupted = false;
-        assert!(matches!(
-            config(&session, &frame),
-            Err(DecodeError::DecoderFailed(_))
-        ));
+        assert!(matches!(config(&session, &frame), Err(AudioIssue::Damaged)));
     }
 
     #[test]
@@ -357,9 +366,75 @@ mod tests {
             let session = AnalysisSession::from_bytes("layout.aac", bytes, None).unwrap();
             assert!(matches!(
                 config(&session, &session.frames[0]),
-                Err(DecodeError::UnsupportedTrack(_))
+                Err(AudioIssue::Unsupported(_))
             ));
         }
+    }
+
+    #[test]
+    fn malformed_header_and_backend_failure_keep_their_sources_and_sample_context() {
+        use codec_aac::errors::AACCodecError;
+        use symphonia_core::errors::Error as BackendError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let mut source = adts();
+        let original = source.frames[1].byte_range.clone();
+        source.frames[1].byte_range = original.start..original.start + 1;
+        let mut decoder = AacDecoder::default();
+        let error = decoder.decode_audio(&source, FrameId(1)).unwrap_err();
+        assert!(find_source::<AACCodecError>(&error).is_some());
+        assert!(find_source::<wire_codec::WireCodecError>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.unexpected_eof");
+        assert!(report.to_string().contains("stage=aac.config"));
+        assert!(report.to_string().contains("frame_id=1"));
+
+        // A coupling channel element is valid framing but unsupported by Symphonia.
+        let mut bytes = DEMO_AAC_ADTS.to_vec();
+        bytes[source.frames[1].payload_range.start] = 0x40;
+        let broken = AnalysisSession::from_bytes("private.aac", bytes.into(), None).unwrap();
+        decoder.decode_audio(&broken, FrameId(0)).unwrap();
+        let error = decoder.decode_audio(&broken, FrameId(1)).unwrap_err();
+        assert!(matches!(
+            find_source::<BackendError>(&error),
+            Some(BackendError::Unsupported(_))
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "aac.unsupported");
+        assert!(report.to_string().contains("stage=aac.decode"));
+        assert!(report.to_string().contains("rate_hz=48000"));
+        assert!(report.to_string().contains("channels=2"));
+        assert!(report.to_string().contains("frame_id=1"));
+        let rendered = format!("{error} {error:?} {report}");
+        assert!(!rendered.contains("coupling channel element"));
+        assert!(!rendered.contains("private.aac"));
+        assert!(decoder.active.is_none());
+        // A failed warm-up is a prediction boundary, not a failed selection.
+        decoder.decode_audio(&broken, FrameId(2)).unwrap();
+    }
+
+    #[test]
+    fn truncated_aac_object_keeps_the_parser_error_and_unsupported_classification() {
+        use codec_aac::errors::AACCodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let source = adts();
+        // Object type 31 requires a six-bit extension after the five-bit prefix.
+        let Err(issue) = open_decoder(&[0xf8]) else {
+            panic!("expected a truncated audio object type");
+        };
+        let error = issue.at(&source.frames[0], "aac.open");
+        assert!(matches!(error, DecodeError::UnsupportedTrack(_)));
+        assert!(matches!(
+            find_source::<AACCodecError>(&error),
+            Some(AACCodecError::Wire(
+                wire_codec::WireCodecError::UnexpectedEof { .. }
+            ))
+        ));
+        assert_eq!(
+            DiagnosticReport::capture(&error).code(),
+            "wire.unexpected_eof"
+        );
     }
 
     #[test]
