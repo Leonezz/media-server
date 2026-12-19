@@ -2352,3 +2352,574 @@ fn mp4_box_inspect_anchors_sub_bytes_trailing_and_child_version_diagnostics() {
         BitSpan::empty(BitPos::from_byte(28), BitOrder::Msb0)
     );
 }
+
+fn build_oversized_three_track_moov(ctts_count: usize, use_co64: bool) -> (bytes::Bytes, usize) {
+    let avc_entry = SampleEntry::Avc {
+        kind: AvcSampleEntryKind::Avc1,
+        visual: VisualSampleEntryHeader::new(1280, 720),
+        avcc: Bytes::from_static(&[1, 100, 0, 31, 0xff]),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
+    };
+    let make_audio_track = |track_id: u32| {
+        let aac_entry = SampleEntry::Mp4a {
+            audio: AudioSampleEntryHeader::new(2, 48_000),
+            esds: EsdsBox::from_aac_audio_specific_config(
+                track_id as u16,
+                Bytes::from_static(&[0x11, 0x90]),
+                128_000,
+            ),
+            btrt: None,
+            chnl: None,
+        };
+        TrackBox {
+            tkhd: TrackHeaderBox::default_audio(track_id, 2000),
+            tref: None,
+            edts: None,
+            mdia: MediaBox {
+                mdhd: MediaHeaderBox {
+                    timescale: NonZeroU32::new(48_000).unwrap(),
+                    duration: 96_000,
+                    ..Default::default()
+                },
+                hdlr: HandlerBox::audio("SoundHandler"),
+                minf: MediaInformationBox {
+                    media_header: None,
+                    dinf: None,
+                    stbl: SampleTableBox {
+                        stsd: SampleDescriptionBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            entries: vec![aac_entry],
+                        },
+                        stts: TimeToSampleBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            entries: vec![SttsEntry {
+                                sample_count: 1,
+                                sample_delta: 1024,
+                            }],
+                        },
+                        ctts: None,
+                        stsc: SampleToChunkBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            entries: vec![StscEntry {
+                                first_chunk: NonZeroU32::new(1).unwrap(),
+                                samples_per_chunk: 1,
+                                sample_description_index: NonZeroU32::new(1).unwrap(),
+                            }],
+                        },
+                        stsz: SampleSizeBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            mode: SampleSizeMode::Uniform {
+                                sample_size: NonZeroU32::new(64).unwrap(),
+                                sample_count: 1,
+                            },
+                        },
+                        stco: ChunkOffsetBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            offsets: vec![128],
+                        },
+                        stss: None,
+                        sdtp: None,
+                        sbgp: Vec::new(),
+                        sgpd: Vec::new(),
+                    },
+                },
+            },
+            udta: None,
+            meta: None,
+        }
+    };
+
+    let ctts_entries: Vec<CttsEntryV1> = (0..ctts_count)
+        .map(|i| CttsEntryV1 {
+            sample_count: 1,
+            sample_offset: if i == ctts_count - 1 {
+                -777
+            } else {
+                (i as i32) - 100
+            },
+        })
+        .collect();
+    let stsc_entries: Vec<StscEntry> = (0..200u32)
+        .map(|i| StscEntry {
+            first_chunk: NonZeroU32::new(i + 1).unwrap(),
+            samples_per_chunk: 1,
+            sample_description_index: NonZeroU32::new(1).unwrap(),
+        })
+        .collect();
+    let stsz_sizes: Vec<u32> = (0..256u32).map(|i| 100 + i).collect();
+    let stco_offsets: Vec<u64> = (0..200u64)
+        .map(|i| {
+            if use_co64 {
+                0x1_0000_0000 + i * 16
+            } else {
+                1024 + i * 16
+            }
+        })
+        .collect();
+    let stss_nums: Vec<NonZeroU32> = (0..200u32)
+        .map(|i| NonZeroU32::new(i * 30 + 1).unwrap())
+        .collect();
+
+    let moov = MovieBox {
+        mvhd: MovieHeaderBox {
+            duration: 2000,
+            next_track_id: 4,
+            ..Default::default()
+        },
+        tracks: vec![
+            TrackBox {
+                tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
+                tref: None,
+                edts: None,
+                mdia: MediaBox {
+                    mdhd: MediaHeaderBox {
+                        timescale: NonZeroU32::new(30_000).unwrap(),
+                        duration: 60_000,
+                        ..Default::default()
+                    },
+                    hdlr: HandlerBox::video("VideoHandler"),
+                    minf: MediaInformationBox {
+                        media_header: None,
+                        dinf: None,
+                        stbl: SampleTableBox {
+                            stsd: SampleDescriptionBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![avc_entry],
+                            },
+                            stts: TimeToSampleBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![SttsEntry {
+                                    sample_count: ctts_count as u32,
+                                    sample_delta: 1000,
+                                }],
+                            },
+                            ctts: Some(CompositionOffsetBox {
+                                full_header: FullBoxHeader::new(1, 0),
+                                entries: CttsEntries::V1(ctts_entries),
+                            }),
+                            stsc: SampleToChunkBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: stsc_entries,
+                            },
+                            stsz: SampleSizeBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                mode: SampleSizeMode::Variable(stsz_sizes),
+                            },
+                            stco: ChunkOffsetBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                offsets: stco_offsets,
+                            },
+                            stss: Some(SyncSampleBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                sample_numbers: stss_nums,
+                            }),
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
+                        },
+                    },
+                },
+                udta: None,
+                meta: None,
+            },
+            make_audio_track(2),
+            make_audio_track(3),
+        ],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+
+    let bytes = encode_box(FourCC::MOOV, &moov).unwrap();
+    let probe = Mp4Box::inspect_bytes(bytes.clone());
+    let ctts_omitted = probe
+        .tree
+        .find_by_path("ctts.entries[64..16243]")
+        .expect("ctts omitted range")
+        .span
+        .byte_range();
+    let last_offset_byte = ctts_omitted.end - 2;
+    (bytes, last_offset_byte)
+}
+
+#[test]
+fn issue_160_large_ctts_keeps_all_three_tracks_inspectable_and_supports_lazy_expansion() {
+    use wire_codec::{BitHit, BitPos, DEFAULT_TABLE_INLINE_LIMIT, TableWindow};
+
+    for use_co64 in [false, true] {
+        let (moov_bytes, last_offset_byte) = build_oversized_three_track_moov(16_243, use_co64);
+        let report = Mp4Box::inspect_bytes(moov_bytes.clone());
+        assert!(report.is_ok());
+        assert!(!report.tree.output_budget_exhausted);
+        assert!(report.tree.has_omitted_ranges());
+        assert!(report.tree.is_partial());
+        assert!(
+            report.tree.nodes.len() < 4_000,
+            "unexpected node count {}",
+            report.tree.nodes.len()
+        );
+
+        // All three tracks and both audio descriptions remain reachable on default inspection.
+        let track_count = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.name() == "tracks")
+            .count();
+        assert_eq!(track_count, 3);
+        let esds_count = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.name() == "esds")
+            .count();
+        assert_eq!(esds_count, 2);
+
+        // First (0) and boundary (63) entries materialized inline; 64 sits in the omitted range.
+        assert!(report.tree.find_by_path("ctts.entries[0]").is_some());
+        assert!(report.tree.find_by_path("ctts.entries[63]").is_some());
+        assert!(report.tree.find_by_path("ctts.entries[64]").is_none());
+
+        // Inspect boundary (63/64) and final entry via inspect_box_table_window / inspect_box_for_byte.
+        let ctts_start = report
+            .tree
+            .find_by_path("ctts.entries[0]")
+            .unwrap()
+            .span
+            .byte_range()
+            .start;
+        let boundary = mp4_formats::inspect::inspect_box_table_window(
+            moov_bytes.clone(),
+            ctts_start,
+            TableWindow::new(63, 65),
+        );
+        assert!(boundary.is_ok());
+        assert_eq!(
+            boundary
+                .tree
+                .find_by_path("ctts.entries[63].sample_offset")
+                .unwrap()
+                .value,
+            SyntaxValue::Int(-37)
+        );
+        assert_eq!(
+            boundary
+                .tree
+                .find_by_path("ctts.entries[64].sample_offset")
+                .unwrap()
+                .value,
+            SyntaxValue::Int(-36)
+        );
+
+        let by_byte = mp4_formats::inspect::inspect_box_for_byte(
+            moov_bytes.clone(),
+            last_offset_byte,
+            DEFAULT_TABLE_INLINE_LIMIT,
+        );
+        assert!(by_byte.is_ok());
+        let BitHit::Node(hit_id) = by_byte
+            .tree
+            .node_at_bit(BitPos::from_byte(last_offset_byte))
+        else {
+            panic!("expected hit on last ctts sample_offset");
+        };
+        let hit_node = by_byte.tree.get(hit_id).unwrap();
+        assert_eq!(hit_node.value, SyntaxValue::Int(-777));
+        assert!(
+            by_byte
+                .tree
+                .node_path(hit_id)
+                .ends_with("ctts.entries[16242].sample_offset")
+        );
+
+        // Lazy path expansion drills through nested OmittedRange groups and preserves exact span/value.
+        let mut lazy_tree = report.tree.clone();
+        assert!(mp4_formats::inspect::expand_omitted_ranges_for_path(
+            &mut lazy_tree,
+            &moov_bytes,
+            "ctts.entries[16242]",
+            DEFAULT_TABLE_INLINE_LIMIT,
+        ));
+        let last_off = lazy_tree
+            .find_by_path("ctts.entries[16242].sample_offset")
+            .expect("lazily expanded final ctts entry");
+        assert_eq!(last_off.value, SyntaxValue::Int(-777));
+        assert!(last_off.span.byte_range().contains(&last_offset_byte));
+        assert_eq!(
+            lazy_tree.node_at_bit(BitPos::from_byte(last_offset_byte)),
+            BitHit::Node(last_off.id)
+        );
+
+        // Lazy byte expansion on co64 / stco verifies both 4-byte and 8-byte chunk offset tables.
+        let stco_omitted = report
+            .tree
+            .find_by_path("stco.offsets[64..200]")
+            .expect("stco/co64 omitted range")
+            .span
+            .byte_range();
+        let stco_last_byte = stco_omitted.end - 1;
+        let mut stco_tree = report.tree;
+        assert!(mp4_formats::inspect::expand_omitted_ranges_for_byte(
+            &mut stco_tree,
+            &moov_bytes,
+            stco_last_byte,
+            DEFAULT_TABLE_INLINE_LIMIT,
+        ));
+        let expected_offset = if use_co64 {
+            0x1_0000_0000 + 199 * 16
+        } else {
+            1024 + 199 * 16
+        };
+        assert_eq!(
+            stco_tree.find_by_path("stco.offsets[199]").unwrap().value,
+            SyntaxValue::UInt(expected_offset)
+        );
+    }
+}
+
+#[test]
+fn mp4_malformed_and_truncated_table_tails_match_wire_decode() {
+    // 1. stsc first_chunk == 0 at index 5000
+    let stsc = SampleToChunkBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: (0..5050u32)
+            .map(|i| StscEntry {
+                first_chunk: NonZeroU32::new(i + 1).unwrap(),
+                samples_per_chunk: 1,
+                sample_description_index: NonZeroU32::new(1).unwrap(),
+            })
+            .collect(),
+    };
+    let mut bad_stsc = stsc.encode_to_bytes().unwrap().to_vec();
+    let bad_off = 8 + 5000 * 12;
+    bad_stsc[bad_off..bad_off + 4].copy_from_slice(&0u32.to_be_bytes());
+    let plain_err = SampleToChunkBox::decode_exact(Bytes::from(bad_stsc.clone())).unwrap_err();
+    let rep = SampleToChunkBox::inspect_bytes(Bytes::from(bad_stsc));
+    let traced_err = rep.parsed.unwrap_err();
+    assert_eq!(plain_err.to_string(), traced_err.to_string());
+    let bad_node = rep.tree.find_by_path("entries[5000].first_chunk").unwrap();
+    assert_eq!(bad_node.status, NodeStatus::Invalid);
+    assert_eq!(bad_node.span.byte_range(), bad_off..bad_off + 4);
+    assert!(rep.tree.find_by_path("entries[64..5000]").is_some());
+
+    // 2. stss sample_number == 0 at index 5000
+    let stss = SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers: (0..5050u32)
+            .map(|i| NonZeroU32::new(i + 1).unwrap())
+            .collect(),
+    };
+    let mut bad_stss = stss.encode_to_bytes().unwrap().to_vec();
+    let bad_off = 8 + 5000 * 4;
+    bad_stss[bad_off..bad_off + 4].copy_from_slice(&0u32.to_be_bytes());
+    let plain_err = SyncSampleBox::decode_exact(Bytes::from(bad_stss.clone())).unwrap_err();
+    let rep = SyncSampleBox::inspect_bytes(Bytes::from(bad_stss));
+    let traced_err = rep.parsed.unwrap_err();
+    assert_eq!(plain_err.to_string(), traced_err.to_string());
+    let bad_node = rep.tree.find_by_path("entry[5000].sample_numbers").unwrap();
+    assert_eq!(bad_node.status, NodeStatus::Invalid);
+    assert_eq!(bad_node.span.byte_range(), bad_off..bad_off + 4);
+    assert!(rep.tree.find_by_path("entry[64..5000]").is_some());
+
+    // 3. Truncated ctts tail
+    let ctts = CompositionOffsetBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: CttsEntries::V0(
+            (0..200u32)
+                .map(|i| CttsEntryV0 {
+                    sample_count: 1,
+                    sample_offset: i,
+                })
+                .collect(),
+        ),
+    };
+    let encoded = ctts.encode_to_bytes().unwrap();
+    let truncated = encoded.slice(..encoded.len() - 3);
+    let plain_err = CompositionOffsetBox::decode_exact(truncated.clone()).unwrap_err();
+    let rep = CompositionOffsetBox::inspect_bytes(truncated);
+    assert_eq!(plain_err.to_string(), rep.parsed.unwrap_err().to_string());
+}
+
+#[test]
+fn remaining_migrated_mp4_tables_bound_oversized_and_keep_small_inline() {
+    use wire_codec::DEFAULT_TABLE_INLINE_LIMIT;
+
+    // Small boxes remain fully expanded (`is_partial() == false`).
+    let small_elst = EditListBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: vec![EditListEntry {
+            segment_duration: 1000,
+            media_time: 0,
+            media_rate_integer: 1,
+            media_rate_fraction: 0,
+        }],
+    };
+    let rep = EditListBox::inspect_bytes(small_elst.encode_to_bytes().unwrap());
+    assert!(rep.is_ok() && !rep.tree.is_partial());
+
+    // Oversized tables across stz2 (4/8/16-bit), sdtp, sbgp, trun, elst, sidx, tfra.
+    let n = 150usize;
+    for field_size in [4u8, 8, 16] {
+        let stz2 = CompactSampleSizeBox {
+            full_header: FullBoxHeader::new(0, 0),
+            field_size,
+            sample_sizes: (0..n).map(|i| (i % 15) as u16).collect(),
+        };
+        let bytes = stz2.encode_to_bytes().unwrap();
+        let plain = CompactSampleSizeBox::decode_exact(bytes.clone()).unwrap();
+        let rep = CompactSampleSizeBox::inspect_bytes(bytes);
+        assert_eq!(rep.parsed.unwrap(), plain);
+        assert!(rep.tree.has_omitted_ranges());
+    }
+
+    let sdtp = SampleDependencyTypeBox {
+        full_header: FullBoxHeader::new(0, 0),
+        samples: (0..n).map(|i| SampleDependencyFlags(i as u8)).collect(),
+    };
+    let bytes = sdtp.encode_to_bytes().unwrap();
+    let rep = SampleDependencyTypeBox::inspect_bytes(bytes.clone());
+    assert_eq!(
+        rep.parsed.unwrap(),
+        SampleDependencyTypeBox::decode_exact(bytes).unwrap()
+    );
+    assert_eq!(
+        rep.tree.omitted_entry_count(),
+        (n - DEFAULT_TABLE_INLINE_LIMIT) as u64
+    );
+
+    let sbgp = SampleToGroupBox {
+        full_header: FullBoxHeader::new(0, 0),
+        grouping_type: FourCC::ROLL,
+        grouping_type_parameter: None,
+        entries: (0..n)
+            .map(|i| SampleToGroupEntry {
+                sample_count: 1,
+                group_description_index: i as u32,
+            })
+            .collect(),
+    };
+    let bytes = sbgp.encode_to_bytes().unwrap();
+    let rep = SampleToGroupBox::inspect_bytes(bytes.clone());
+    assert_eq!(
+        rep.parsed.unwrap(),
+        SampleToGroupBox::decode_exact(bytes).unwrap()
+    );
+    assert!(rep.tree.has_omitted_ranges());
+
+    let trun = TrackRunBox {
+        full_header: FullBoxHeader::new(
+            1,
+            TrunFlags::SAMPLE_DURATION_PRESENT
+                | TrunFlags::SAMPLE_SIZE_PRESENT
+                | TrunFlags::SAMPLE_FLAGS_PRESENT
+                | TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT,
+        ),
+        sample_count: n as u32,
+        data_offset: Some(64),
+        first_sample_flags: None,
+        samples: (0..n)
+            .map(|i| TrunSample {
+                duration: Some(1000),
+                size: Some(256 + i as u32),
+                flags: Some(if i == 0 {
+                    SampleFlags::keyframe()
+                } else {
+                    SampleFlags::non_sync()
+                }),
+                composition_time_offset: Some(-(i as i64)),
+            })
+            .collect(),
+    };
+    let bytes = trun.encode_to_bytes().unwrap();
+    let rep = TrackRunBox::inspect_bytes(bytes.clone());
+    assert_eq!(
+        rep.parsed.unwrap(),
+        TrackRunBox::decode_exact(bytes.clone()).unwrap()
+    );
+    assert!(rep.tree.has_omitted_ranges());
+    let mut trun_tree = rep.tree;
+    assert!(mp4_formats::inspect::expand_omitted_ranges_for_path(
+        &mut trun_tree,
+        &bytes,
+        "samples[149]",
+        DEFAULT_TABLE_INLINE_LIMIT,
+    ));
+    assert_eq!(
+        trun_tree
+            .find_by_path("samples[149].composition_time_offset")
+            .unwrap()
+            .value,
+        SyntaxValue::Int(-149)
+    );
+
+    let elst = EditListBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: (0..n)
+            .map(|i| EditListEntry {
+                segment_duration: 1000 + i as u64,
+                media_time: i as i64,
+                media_rate_integer: 1,
+                media_rate_fraction: 0,
+            })
+            .collect(),
+    };
+    let bytes = elst.encode_to_bytes().unwrap();
+    let rep = EditListBox::inspect_bytes(bytes.clone());
+    assert_eq!(
+        rep.parsed.unwrap(),
+        EditListBox::decode_exact(bytes).unwrap()
+    );
+    assert!(rep.tree.has_omitted_ranges());
+
+    let sidx = SegmentIndexBox {
+        full_header: FullBoxHeader::new(0, 0),
+        reference_id: 1,
+        timescale: 1000,
+        earliest_presentation_time: 0,
+        first_offset: 0,
+        references: (0..n)
+            .map(|i| SegmentIndexReference {
+                reference_type: false,
+                referenced_size: 100 + i as u32,
+                subsegment_duration: 1000,
+                starts_with_sap: true,
+                sap_type: 1,
+                sap_delta_time: 0,
+            })
+            .collect(),
+    };
+    let bytes = sidx.encode_to_bytes().unwrap();
+    let rep = SegmentIndexBox::inspect_bytes(bytes.clone());
+    assert_eq!(
+        rep.parsed.unwrap(),
+        SegmentIndexBox::decode_exact(bytes).unwrap()
+    );
+    assert!(rep.tree.has_omitted_ranges());
+
+    let tfra = TrackFragmentRandomAccessBox {
+        full_header: FullBoxHeader::new(0, 0),
+        track_id: 1,
+        length_size_of_traf_num: 0,
+        length_size_of_trun_num: 0,
+        length_size_of_sample_num: 0,
+        entries: (0..n)
+            .map(|i| TrackFragmentRandomAccessEntry {
+                time: (i as u64) * 1000,
+                moof_offset: (i as u64) * 512,
+                traf_number: 1,
+                trun_number: 1,
+                sample_number: 1,
+            })
+            .collect(),
+    };
+    let bytes = tfra.encode_to_bytes().unwrap();
+    let rep = TrackFragmentRandomAccessBox::inspect_bytes(bytes.clone());
+    assert_eq!(
+        rep.parsed.unwrap(),
+        TrackFragmentRandomAccessBox::decode_exact(bytes).unwrap()
+    );
+    assert!(rep.tree.has_omitted_ranges());
+}

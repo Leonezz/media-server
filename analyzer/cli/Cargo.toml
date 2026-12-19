@@ -19,3 +19,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 analyzer-core.workspace = true
 analyzer-live.workspace = true
 observability = { workspace = true, features = ["host-logging"] }
+wire-codec.workspace = true
+
+[dev-dependencies]
+mp4-formats.workspace = true

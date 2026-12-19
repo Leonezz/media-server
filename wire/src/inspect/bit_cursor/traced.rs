@@ -19,6 +19,7 @@ pub struct InspectBitReader<S> {
     pub(super) source: S,
     base_byte: u32,
     builder: SyntaxTreeBuilder,
+    silent: bool,
 }
 
 impl<S: TracedBitSource> InspectBitReader<S> {
@@ -27,12 +28,24 @@ impl<S: TracedBitSource> InspectBitReader<S> {
             source,
             base_byte,
             builder,
+            silent: false,
+        }
+    }
+
+    pub(crate) fn new_silent(source: S, base_byte: u32) -> Self {
+        Self {
+            source,
+            base_byte,
+            builder: SyntaxTreeBuilder::default(),
+            silent: true,
         }
     }
 
     pub(crate) fn into_parts(mut self) -> (S, SyntaxTreeBuilder) {
-        self.source
-            .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        if !self.silent {
+            self.source
+                .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        }
         (self.source, self.builder)
     }
 
@@ -61,6 +74,9 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         coding: BitCoding,
         read_fn: impl FnOnce(&mut S) -> WireCodecResult<T>,
     ) -> WireCodecResult<(T, BitSpan)> {
+        if self.silent {
+            return read_fn(&mut self.source).map(|val| (val, BitSpan::default()));
+        }
         self.source
             .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
         let start = self.source.wire_pos(self.base_byte);
@@ -126,16 +142,18 @@ impl<S: TracedBitSource> InspectBitReader<S> {
             }
             Ok(value)
         })?;
-        let (raw, meaning) = render(&value, span);
-        self.builder.push_node(
-            field.descriptor(),
-            None,
-            span,
-            BitCoding::Blob,
-            raw,
-            meaning,
-            NodeStatus::Ok,
-        );
+        if !self.silent {
+            let (raw, meaning) = render(&value, span);
+            self.builder.push_node(
+                field.descriptor(),
+                None,
+                span,
+                BitCoding::Blob,
+                raw,
+                meaning,
+                NodeStatus::Ok,
+            );
+        }
         Ok(value)
     }
 
@@ -151,15 +169,17 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         F: FnOnce(&mut S) -> WireCodecResult<T>,
     {
         let (value, span) = self.read_spanned(field, coding, read_fn)?;
-        self.builder.push_node(
-            field.descriptor(),
-            None,
-            span,
-            coding,
-            to_val(value),
-            None,
-            NodeStatus::Ok,
-        );
+        if !self.silent {
+            self.builder.push_node(
+                field.descriptor(),
+                None,
+                span,
+                coding,
+                to_val(value),
+                None,
+                NodeStatus::Ok,
+            );
+        }
         Ok(value)
     }
 
@@ -179,6 +199,9 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         MapFn: FnOnce(Raw) -> Result<T, E>,
     {
         let (raw, span) = self.read_spanned(field, coding, read_fn)?;
+        if self.silent {
+            return map_fn(raw);
+        }
         self.builder
             .push_mapped(field, span, coding, to_val(raw), map_fn(raw))
     }
@@ -193,6 +216,9 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>,
     {
+        if self.silent {
+            return f(self);
+        }
         self.source
             .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
         let start = self.source.wire_pos(self.base_byte);
@@ -234,16 +260,20 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
     #[inline]
     fn read_bit(&mut self) -> WireCodecResult<bool> {
         let b = self.source.read_bit()?;
-        self.source
-            .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        if !self.silent {
+            self.source
+                .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        }
         Ok(b)
     }
 
     #[inline]
     fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
         let v = self.source.read_bits(count)?;
-        self.source
-            .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        if !self.silent {
+            self.source
+                .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        }
         Ok(v)
     }
 
@@ -357,6 +387,10 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     }
 
     fn align_byte(&mut self, field: FieldSpec) {
+        if self.silent {
+            self.source.byte_align();
+            return;
+        }
         if !self.source.is_byte_aligned() {
             self.source
                 .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
@@ -444,7 +478,9 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     }
 
     fn field_error<E: fmt::Display>(&mut self, field: FieldSpec, error: E) -> E {
-        self.builder.invalidate_field(field, error.to_string());
+        if !self.silent {
+            self.builder.invalidate_field(field, error.to_string());
+        }
         error
     }
 
@@ -470,6 +506,9 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     {
+        if self.silent {
+            return;
+        }
         let pos = self.source.wire_pos(self.base_byte);
         let (value, meaning) = f();
         self.builder.push_node(

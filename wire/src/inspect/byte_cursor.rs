@@ -159,6 +159,21 @@ pub trait ByteCursor {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>;
 
+    /// Decode `count` repeated table entries while allowing traced cursors to materialize only
+    /// a bounded window and represent skipped valid ranges as [`SyntaxValue::OmittedRange`] nodes.
+    ///
+    /// Every entry is always decoded and validated identically to plain `WireDecode`.
+    fn table_entries<Sc, T, E, F>(
+        &mut self,
+        entry_target: Sc,
+        count: usize,
+        decode_entry: F,
+    ) -> Result<Vec<T>, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnMut(&mut Self, u32) -> Result<T, E>;
+
     /// Slice out a bounded `byte_len`-byte child scope preventing nested structures from over-reading.
     fn sub_bytes<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>
     where

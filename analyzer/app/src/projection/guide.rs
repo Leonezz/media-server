@@ -257,6 +257,23 @@ impl SessionState {
                 guide(t!("guide_incomplete"), t!("guide_incomplete_help"))
             }
             (_, SyntaxValue::Group) => guide(t!("guide_nested"), t!("guide_nested_help")),
+            (
+                _,
+                SyntaxValue::OmittedRange {
+                    start_index,
+                    end_index,
+                    total,
+                },
+            ) => guide(
+                t!("guide_omitted_range"),
+                t!(
+                    "guide_omitted_range_help",
+                    start = start_index,
+                    end = end_index,
+                    total = total
+                )
+                .into_owned(),
+            ),
             _ if bits == 0 => guide(t!("guide_derived"), t!("guide_derived_help")),
             _ => guide(
                 t!("guide_location"),

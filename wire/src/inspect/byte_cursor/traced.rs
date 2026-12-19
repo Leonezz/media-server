@@ -1,7 +1,7 @@
 //! Bounded reads, diagnostic spans and transitions into child byte and bit scopes.
 mod cursor;
 
-use std::{borrow::Cow, fmt, ops::Range};
+use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
 
 use bytes::Bytes;
 
@@ -10,6 +10,7 @@ use crate::{
     errors::{WireCodecError, WireCodecResult},
     inspect::{
         bit_cursor::{InspectBitReader, TracedBitSource},
+        options::{InspectOptions, TableSelection, TableWindow},
         tree::{
             BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, FieldSpec, InspectLabel,
             InspectReport, NodeStatus, ScopeSpec, SyntaxTreeBuilder, SyntaxValue,
@@ -27,10 +28,21 @@ pub struct InspectByteReader {
     limit: usize,
     logical_bits: u32,
     builder: SyntaxTreeBuilder,
+    options: Arc<InspectOptions>,
+    silent: bool,
 }
 
 impl InspectByteReader {
+    #[cfg(test)]
     pub(crate) fn new_root(root_scope: ScopeSpec, root: Bytes) -> Self {
+        Self::new_root_with_options(root_scope, root, InspectOptions::default())
+    }
+
+    pub(crate) fn new_root_with_options(
+        root_scope: ScopeSpec,
+        root: Bytes,
+        options: InspectOptions,
+    ) -> Self {
         let limit = root.len();
         Self {
             root,
@@ -38,6 +50,8 @@ impl InspectByteReader {
             limit,
             logical_bits: 0,
             builder: SyntaxTreeBuilder::with_root(root_scope, BitOrder::Msb0),
+            options: Arc::new(options),
+            silent: false,
         }
     }
 
@@ -82,22 +96,24 @@ impl InspectByteReader {
     ) -> WireCodecResult<usize> {
         let rem = self.remaining();
         if rem < len {
-            let start = self.pos;
-            let end = self.limit;
-            // Preserve the attempted diagnostic span without consuming bytes.
-            // Plain ByteReader also commits a fixed-width field only on success.
-            let span = BitSpan::from_byte_range(start, end);
             let err = WireCodecError::eof_bytes(len, rem);
-            let node_id = self.builder.push_node(
-                desc,
-                index,
-                span,
-                coding,
-                SyntaxValue::Incomplete,
-                None,
-                NodeStatus::Truncated,
-            );
-            self.builder.push_diagnostic(node_id, span, err.to_string());
+            if !self.silent {
+                let start = self.pos;
+                let end = self.limit;
+                // Preserve the attempted diagnostic span without consuming bytes.
+                // Plain ByteReader also commits a fixed-width field only on success.
+                let span = BitSpan::from_byte_range(start, end);
+                let node_id = self.builder.push_node(
+                    desc,
+                    index,
+                    span,
+                    coding,
+                    SyntaxValue::Incomplete,
+                    None,
+                    NodeStatus::Truncated,
+                );
+                self.builder.push_diagnostic(node_id, span, err.to_string());
+            }
             return Err(err);
         }
         let start = self.pos;
@@ -123,9 +139,11 @@ impl InspectByteReader {
         let val = decode_fn(&self.root[start..start + len]);
         let bits = (len * 8) as u32;
         self.logical_bits += bits;
-        let span = BitSpan::from_byte_range(start, start + len);
-        self.builder
-            .push_node(desc, index, span, coding, to_val(val), None, NodeStatus::Ok);
+        if !self.silent {
+            let span = BitSpan::from_byte_range(start, start + len);
+            self.builder
+                .push_node(desc, index, span, coding, to_val(val), None, NodeStatus::Ok);
+        }
         Ok(val)
     }
 
@@ -145,6 +163,9 @@ impl InspectByteReader {
         self.logical_bits += (N * 8) as u32;
         let span = BitSpan::from_byte_range(start, self.pos);
         let (raw, mapped) = map(bytes, start);
+        if self.silent {
+            return mapped;
+        }
         self.builder.push_mapped(field, span, coding, raw, mapped)
     }
 
@@ -169,18 +190,20 @@ impl InspectByteReader {
     ) {
         let len = self.pos - start;
         self.logical_bits += (len * 8) as u32;
-        self.builder.push_node(
-            field.descriptor(),
-            index,
-            BitSpan::from_byte_range(start, self.pos),
-            BitCoding::Blob,
-            SyntaxValue::BytesRange {
-                start: start as u32,
-                len: len as u32,
-            },
-            meaning,
-            NodeStatus::Ok,
-        );
+        if !self.silent {
+            self.builder.push_node(
+                field.descriptor(),
+                index,
+                BitSpan::from_byte_range(start, self.pos),
+                BitCoding::Blob,
+                SyntaxValue::BytesRange {
+                    start: start as u32,
+                    len: len as u32,
+                },
+                meaning,
+                NodeStatus::Ok,
+            );
+        }
     }
 
     fn read_uleb128(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
@@ -194,16 +217,18 @@ impl InspectByteReader {
                 self.pos += consumed;
                 let bits = (consumed * 8) as u32;
                 self.logical_bits += bits;
-                let span = BitSpan::from_byte_range(start, self.pos);
-                self.builder.push_node(
-                    desc,
-                    None,
-                    span,
-                    BitCoding::Leb128,
-                    SyntaxValue::UInt(val),
-                    None,
-                    NodeStatus::Ok,
-                );
+                if !self.silent {
+                    let span = BitSpan::from_byte_range(start, self.pos);
+                    self.builder.push_node(
+                        desc,
+                        None,
+                        span,
+                        BitCoding::Leb128,
+                        SyntaxValue::UInt(val),
+                        None,
+                        NodeStatus::Ok,
+                    );
+                }
                 Ok(val)
             }
             Err(err) => {
@@ -214,21 +239,23 @@ impl InspectByteReader {
                 };
                 self.pos = end;
                 self.logical_bits += ((end - start) * 8) as u32;
-                let status = match err {
-                    WireCodecError::UnexpectedEof { .. } => NodeStatus::Truncated,
-                    _ => NodeStatus::Invalid,
-                };
-                let span = BitSpan::from_byte_range(start, end);
-                let id = self.builder.push_node(
-                    desc,
-                    None,
-                    span,
-                    BitCoding::Leb128,
-                    SyntaxValue::Incomplete,
-                    None,
-                    status,
-                );
-                self.builder.push_diagnostic(id, span, err.to_string());
+                if !self.silent {
+                    let status = match err {
+                        WireCodecError::UnexpectedEof { .. } => NodeStatus::Truncated,
+                        _ => NodeStatus::Invalid,
+                    };
+                    let span = BitSpan::from_byte_range(start, end);
+                    let id = self.builder.push_node(
+                        desc,
+                        None,
+                        span,
+                        BitCoding::Leb128,
+                        SyntaxValue::Incomplete,
+                        None,
+                        status,
+                    );
+                    self.builder.push_diagnostic(id, span, err.to_string());
+                }
                 Err(err)
             }
         }
@@ -242,31 +269,35 @@ impl InspectByteReader {
             Ok((val, len)) => {
                 self.pos += len;
                 self.logical_bits += (len * 8) as u32;
-                let span = BitSpan::from_byte_range(start, self.pos);
-                self.builder.push_node(
-                    desc,
-                    None,
-                    span,
-                    BitCoding::QuicVarInt,
-                    SyntaxValue::UInt(val),
-                    None,
-                    NodeStatus::Ok,
-                );
+                if !self.silent {
+                    let span = BitSpan::from_byte_range(start, self.pos);
+                    self.builder.push_node(
+                        desc,
+                        None,
+                        span,
+                        BitCoding::QuicVarInt,
+                        SyntaxValue::UInt(val),
+                        None,
+                        NodeStatus::Ok,
+                    );
+                }
                 Ok(val)
             }
             Err(err) => {
                 // Record the attempted range but leave the cursor uncommitted.
-                let span = BitSpan::from_byte_range(start, self.limit);
-                let id = self.builder.push_node(
-                    desc,
-                    None,
-                    span,
-                    BitCoding::QuicVarInt,
-                    SyntaxValue::Incomplete,
-                    None,
-                    NodeStatus::Truncated,
-                );
-                self.builder.push_diagnostic(id, span, err.to_string());
+                if !self.silent {
+                    let span = BitSpan::from_byte_range(start, self.limit);
+                    let id = self.builder.push_node(
+                        desc,
+                        None,
+                        span,
+                        BitCoding::QuicVarInt,
+                        SyntaxValue::Incomplete,
+                        None,
+                        NodeStatus::Truncated,
+                    );
+                    self.builder.push_diagnostic(id, span, err.to_string());
+                }
                 Err(err)
             }
         }
@@ -278,6 +309,9 @@ impl InspectByteReader {
         index: Option<u32>,
         f: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
+        if self.silent {
+            return f(self);
+        }
         let start = BitPos::from_byte(self.pos);
         let before_logical = self.logical_bits;
         let scope_id = self.builder.enter_scope(desc, index, start, BitOrder::Msb0);
@@ -317,6 +351,17 @@ impl InspectByteReader {
             Ok(s) => s,
             Err(e) => return Err(E::from(e)),
         };
+        if self.silent {
+            let source = make_source(self, start_byte);
+            let mut bit_reader = InspectBitReader::new_silent(source, start_byte as u32);
+            let res = f(&mut bit_reader);
+            let (mut source_after, _) = bit_reader.into_parts();
+            let mut escapes = Vec::new();
+            source_after.flush_escapes(start_byte as u32, &mut escapes);
+            let full_slice_logical_bits = (byte_len.saturating_sub(escapes.len()) * 8) as u32;
+            self.logical_bits += full_slice_logical_bits;
+            return res;
+        }
         let end_byte = start_byte + byte_len;
         let scope_id =
             self.builder
@@ -366,5 +411,156 @@ impl InspectByteReader {
         self.builder
             .exit_scope(scope_id, scope_end, scope_eff, failed);
         res
+    }
+
+    fn resolve_table_window<T, E, F>(
+        &mut self,
+        count: usize,
+        decode_entry: &mut F,
+    ) -> Option<TableWindow>
+    where
+        F: FnMut(&mut Self, u32) -> Result<T, E>,
+    {
+        let start_pos = self.pos;
+        let options = Arc::clone(&self.options);
+        for &selection in &options.table_selections {
+            if let TableSelection::WindowAt {
+                table_start_byte,
+                window,
+            } = selection
+                && table_start_byte == start_pos
+            {
+                return Some(window.clamped(count));
+            }
+        }
+        for &selection in &options.table_selections {
+            if let TableSelection::ContainingByte {
+                byte_offset,
+                page_size,
+            } = selection
+                && start_pos <= byte_offset
+                && byte_offset < self.limit
+            {
+                let saved_pos = self.pos;
+                let saved_logical = self.logical_bits;
+                self.silent = true;
+                let mut hit = None;
+                for idx in 0..count {
+                    let e_start = self.pos;
+                    if decode_entry(self, idx as u32).is_err() {
+                        break;
+                    }
+                    let e_end = self.pos;
+                    if e_start <= byte_offset && byte_offset < e_end {
+                        hit = Some(idx);
+                        break;
+                    }
+                    if e_start > byte_offset {
+                        break;
+                    }
+                }
+                self.pos = saved_pos;
+                self.logical_bits = saved_logical;
+                self.silent = false;
+                if let Some(hit_idx) = hit {
+                    let page = page_size.max(1);
+                    let win_start = (hit_idx / page) * page;
+                    let win_end = win_start.saturating_add(page).min(count);
+                    return Some(TableWindow::new(win_start, win_end));
+                }
+            }
+        }
+        if count <= self.options.table_inline_limit {
+            None
+        } else {
+            Some(TableWindow::new(
+                0,
+                self.options.table_inline_limit.min(count),
+            ))
+        }
+    }
+
+    fn push_omitted_range(
+        &mut self,
+        desc: &'static FieldDescriptor,
+        start_index: usize,
+        end_index: usize,
+        total: u32,
+        start_byte: usize,
+        end_byte: usize,
+    ) {
+        let start_index = u32::try_from(start_index).unwrap_or(u32::MAX);
+        let end_index = u32::try_from(end_index).unwrap_or(u32::MAX);
+        let count = end_index.saturating_sub(start_index);
+        self.builder.push_node(
+            desc,
+            None,
+            BitSpan::from_byte_range(start_byte, end_byte),
+            BitCoding::Group,
+            SyntaxValue::OmittedRange {
+                start_index,
+                end_index,
+                total,
+            },
+            Some(Cow::Owned(format!(
+                "{count} entries omitted ({start_index}..{end_index} of {total})"
+            ))),
+            NodeStatus::Ok,
+        );
+    }
+
+    fn decode_silent_table_range<T, E, F>(
+        &mut self,
+        desc: &'static FieldDescriptor,
+        range_start: usize,
+        range_end: usize,
+        total: u32,
+        out: &mut Vec<T>,
+        decode_entry: &mut F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(&mut Self, u32) -> Result<T, E>,
+    {
+        let mut omitted_start = range_start;
+        let mut omitted_start_byte = self.pos;
+        for idx in range_start..range_end {
+            let entry_start_pos = self.pos;
+            let entry_start_logical = self.logical_bits;
+            self.silent = true;
+            let res = decode_entry(self, idx as u32);
+            self.silent = false;
+            match res {
+                Ok(value) => out.push(value),
+                Err(_) => {
+                    self.pos = entry_start_pos;
+                    self.logical_bits = entry_start_logical;
+                    if idx > omitted_start {
+                        self.push_omitted_range(
+                            desc,
+                            omitted_start,
+                            idx,
+                            total,
+                            omitted_start_byte,
+                            entry_start_pos,
+                        );
+                    }
+                    let traced_value = decode_entry(self, idx as u32)?;
+                    out.push(traced_value);
+                    omitted_start = idx + 1;
+                    omitted_start_byte = self.pos;
+                }
+            }
+        }
+        if range_end > omitted_start {
+            self.push_omitted_range(
+                desc,
+                omitted_start,
+                range_end,
+                total,
+                omitted_start_byte,
+                self.pos,
+            );
+        }
+        Ok(())
     }
 }
