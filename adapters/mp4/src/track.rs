@@ -133,7 +133,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         SampleEntry::Vp8 {
             visual, vpcc, btrt, ..
         } => {
-            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, VpCodec::Vp9)?;
+            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, VpCodec::Vp8)?;
             let w = (visual.width > 0).then(|| u32::from(visual.width));
             let h = (visual.height > 0).then(|| u32::from(visual.height));
             let config = VideoConfig::Vp8(Vp8VideoConfig {
@@ -154,7 +154,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         SampleEntry::Vp9 {
             visual, vpcc, btrt, ..
         } => {
-            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, VpCodec::Vp8)?;
+            let parsed = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, VpCodec::Vp9)?;
             let w = (visual.width > 0).then(|| u32::from(visual.width));
             let h = (visual.height > 0).then(|| u32::from(visual.height));
             let config = VideoConfig::Vp9(Vp9VideoConfig {

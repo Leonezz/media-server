@@ -611,6 +611,61 @@ fn vp_configuration_and_declaration_share_one_validated_record() {
 }
 
 #[test]
+fn vp9_profile_two_is_valid_only_under_its_own_sample_entry() {
+    use codec_vp8::errors::Vp8CodecError;
+    use mp4_adapter::{
+        errors::Mp4AdapterError,
+        track::{DecodedTrackConfig, decode_sample_entry, encode_video_sample_entry},
+    };
+
+    // FFmpeg vpcC for a 10-bit, 4:2:0 libvpx-vp9 stream. Profile 0 alone
+    // cannot detect a swap of the VP8 and VP9 configuration validators.
+    let full = Bytes::from_static(&[1, 0, 0, 0, 2, 10, 0xa2, 2, 2, 2, 0, 0]);
+    for vpcc in [full.clone(), full.slice(4..)] {
+        let vp9 = SampleEntry::Vp9 {
+            visual: VisualSampleEntryHeader::new(192, 112),
+            vpcc: vpcc.clone(),
+            pasp: None,
+            btrt: None,
+            visual_ext: VisualSampleExtensions::default(),
+        };
+        assert_eq!(rfc6381_codec_string(&vp9).as_deref(), Some("vp09.02.10.10"));
+        let DecodedTrackConfig::Video {
+            codec: VideoCodecCommon::VP9,
+            config,
+            ..
+        } = decode_sample_entry(&vp9).unwrap()
+        else {
+            panic!("expected VP9");
+        };
+        let (SampleEntry::Vp9 { vpcc: encoded, .. }, ..) =
+            encode_video_sample_entry(&config).unwrap()
+        else {
+            panic!("expected vp09");
+        };
+        assert_eq!(encoded, full);
+
+        let vp8 = SampleEntry::Vp8 {
+            visual: VisualSampleEntryHeader::new(192, 112),
+            vpcc,
+            pasp: None,
+            btrt: None,
+            visual_ext: VisualSampleExtensions::default(),
+        };
+        assert_eq!(rfc6381_codec_string(&vp8), None);
+        assert!(matches!(
+            decode_sample_entry(&vp8),
+            Err(Mp4AdapterError::Vp8(Vp8CodecError::IncompatibleVpcc {
+                codec: "VP8",
+                profile: 2,
+                depth: 10,
+                ..
+            }))
+        ));
+    }
+}
+
+#[test]
 fn vp8_invisible_samples_cannot_be_muxed_as_independent_mp4_samples() {
     let mut mp4 = Mp4Muxer::new(Cursor::new(Vec::new()));
     let mut sample = vp8_frame();
