@@ -311,6 +311,94 @@ async fn reject_ambiguous_credentials_and_redirect_targets() {
 }
 
 #[tokio::test]
+async fn unusable_challenges_keep_the_source_without_retrying_or_echoing_credentials() {
+    use crate::errors::AuthChallengeError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let url = Url::parse("https://host/live?sig=PRIVATE_URL").unwrap();
+    for (header, cause, code) in [
+        (
+            r#"Digest realm="PRIVATE_REALM""#,
+            AuthChallengeError::MissingNonce,
+            "auth.digest_missing_nonce",
+        ),
+        (
+            r#"Digest nonce="PRIVATE_NONCE""#,
+            AuthChallengeError::MissingRealm,
+            "auth.digest_missing_realm",
+        ),
+        (
+            "Digest algorithm=PRIVATE_ALGORITHM",
+            AuthChallengeError::UnsupportedAlgorithm,
+            "auth.digest_algorithm",
+        ),
+    ] {
+        for method in [HttpMethod::Get, HttpMethod::Post] {
+            let script = RefCell::new(Script {
+                responses: VecDeque::from([response(401, &[("WWW-Authenticate", header)])]),
+                ..Default::default()
+            });
+            SCRIPT
+                .scope(script, async {
+                    let client = HttpClient::<ScriptedBackend>::new(credentials(), &url).unwrap();
+                    let tap = Arc::new(Mutex::new(NoopTap));
+                    let result = if method == HttpMethod::Get {
+                        client
+                            .execute_with_tap(&url, method, Vec::new(), Bytes::new(), tap)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        client
+                            .start_streaming_upload_with_tap(&url, method, Vec::new(), tap)
+                            .await
+                            .map(|_| ())
+                    };
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, ClientUtilsError::AuthChallenge(_)));
+                    assert_eq!(find_source::<AuthChallengeError>(&error), Some(&cause));
+                    let report = DiagnosticReport::capture(&error);
+                    assert_eq!(report.code(), code);
+                    assert_eq!(error.reason().code(), code);
+                    let output = format!("{error} {error:?} {report}");
+                    for expected in ["http.challenge", "status=401", "policy.rs", method.as_str()] {
+                        assert!(output.contains(expected), "{output}");
+                    }
+                    for private in ["alice", "secret", "PRIVATE_"] {
+                        assert!(!output.contains(private));
+                    }
+                    let script = SCRIPT.with(RefCell::take);
+                    assert_eq!(script.connections.len(), 1);
+                    assert_eq!(script.requests.len(), 1);
+                    assert!(!script.requests[0].1.has_header("Authorization"));
+                })
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn unanswerable_or_already_answered_http_challenges_still_return_the_response() {
+    let request = HttpRequest::new(HttpMethod::Get, "https://host/live");
+    let malformed = final_response(401, &[("WWW-Authenticate", "Digest")]);
+    for (config, replies) in [
+        (HttpClientConfig::default(), vec![malformed.clone()]),
+        (credentials(), vec![final_response(401, &[])]),
+        (
+            credentials(),
+            vec![final_response(401, &[("WWW-Authenticate", "Other")])],
+        ),
+        (
+            credentials(),
+            vec![response(401, &[("WWW-Authenticate", "Basic")]), malformed],
+        ),
+    ] {
+        let expected = replies.len();
+        let script = execute(config, request.clone(), replies).await.unwrap();
+        assert_eq!(script.requests.len(), expected);
+    }
+}
+
+#[tokio::test]
 async fn test_same_origin_redirect_after_401_reauthenticates() {
     let req = HttpRequest::new(HttpMethod::Get, "http://origin.example/start");
     let script = execute(

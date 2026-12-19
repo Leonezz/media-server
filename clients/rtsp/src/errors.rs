@@ -1,6 +1,6 @@
 use std::{io, time::Duration};
 
-use client_utils::errors::ClientUtilsError;
+use client_utils::errors::{AuthChallengeError, ClientUtilsError};
 use rtp_adapter::errors::RtpAdapterError;
 use rtp_formats::errors::RtpError;
 use rtp_session::errors::RtpSessionError;
@@ -15,16 +15,22 @@ pub struct KeepaliveRejection {
     pub method: &'static str,
     pub cseq: u32,
     pub status: RtspStatus,
+    #[source]
+    pub challenge: Option<AuthChallengeError>,
 }
 
 impl Diagnostic for KeepaliveRejection {
     fn diagnostic(&self) -> Option<Reason> {
-        Some(reason!(
+        let mut reason = reason!(
             "rtsp.keepalive_rejected",
             method = self.method,
             cseq = self.cseq,
             status = u16::from(self.status)
-        ))
+        );
+        if let Some(cause) = self.challenge.and_then(|error| error.diagnostic()) {
+            reason = reason.field("challenge", cause.code());
+        }
+        Some(reason)
     }
 }
 
@@ -95,6 +101,10 @@ pub enum RtspClientError {
         status: RtspStatus,
     },
 
+    #[context]
+    #[error("RTSP authentication challenge failed")]
+    AuthChallenge,
+
     #[error("rtsp authentication rejected on {method}: {detail}")]
     AuthenticationFailed {
         method: &'static str,
@@ -153,6 +163,7 @@ impl Diagnostic for RtspClientError {
             Self::UnexpectedStatus { status, method } => {
                 reason!("rtsp.status", status = u16::from(*status), method = *method)
             }
+            Self::AuthChallenge(e) => e.diagnostic_or("rtsp.auth_challenge"),
             Self::AuthenticationFailed { method, .. } => {
                 reason!("rtsp.authentication", method = *method)
             }
