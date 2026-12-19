@@ -262,6 +262,9 @@ mod tests {
                 "{error}"
             );
             assert!(error.source().unwrap().is::<ParseIntError>());
+            let reason = yams_diagnostics::Diagnostic::diagnostic(&error).unwrap();
+            assert_eq!(reason.code(), "rtsp.integer");
+            assert!(!format!("{reason:?}").contains("PRIVATE_"));
             assert!(!format!("{error} {error:?}").contains("PRIVATE_"));
         }
         let error = "PRIVATE_DECIMAL".parse::<Npt>().unwrap_err();

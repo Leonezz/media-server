@@ -2,6 +2,7 @@ use super::RtpMpeg4GenericBufferItem;
 use crate::codec::mpeg4_generic::errors::RtpMpeg4Error;
 use std::{collections::VecDeque, time};
 use utils::traits::buffer::GenericSequencer;
+use yams_diagnostics::FailureCount;
 
 pub struct RtpMpeg4GenericDeInterleavingBuffer {
     de_interleaving_buffer_capacity: usize,
@@ -12,6 +13,8 @@ pub struct RtpMpeg4GenericDeInterleavingBuffer {
     last_packet_dumping_instant: Option<time::Instant>,
     initial_buffer_size: usize,
     initial_buffering: bool,
+    gaps: FailureCount,
+    stale: FailureCount,
 }
 
 impl RtpMpeg4GenericDeInterleavingBuffer {
@@ -24,6 +27,8 @@ impl RtpMpeg4GenericDeInterleavingBuffer {
             initial_buffer_size,
             last_packet_dumping_instant: None,
             initial_buffering: true,
+            gaps: FailureCount::default(),
+            stale: FailureCount::default(),
         }
     }
     fn smallest_au_index_item_index(&self) -> Option<(u64, usize)> {
@@ -97,18 +102,19 @@ impl GenericSequencer for RtpMpeg4GenericDeInterleavingBuffer {
         }
         while let Some((min_au_index, index)) = self.smallest_au_index_item_index() {
             if self.next_au_index < min_au_index {
-                tracing::info!(
-                    "interleaved rtp packets detected, waiting. expected au_index: {}, min au_index: {}",
-                    self.next_au_index,
-                    min_au_index
-                );
                 if let Some(last_dumping) = self.last_packet_dumping_instant
                     && last_dumping.elapsed().as_millis() > 500
                 {
-                    tracing::warn!(
-                        "too long waited for interleaved rtp packet, dumping smallest au_index one: {}",
-                        min_au_index
-                    );
+                    if let Some(count) = self.gaps.record() {
+                        tracing::warn!(
+                            operation = "rtp.mpeg4_deinterleave",
+                            code = "rtp.au_gap",
+                            expected = self.next_au_index,
+                            available = min_au_index,
+                            count,
+                            "Releasing next AAC access unit after gap timeout"
+                        );
+                    }
                     result.push(self.buffer.remove(index).unwrap());
                     self.next_au_index = min_au_index + 1;
                 }
@@ -117,18 +123,18 @@ impl GenericSequencer for RtpMpeg4GenericDeInterleavingBuffer {
             if self.next_au_index > min_au_index {
                 let item = self.buffer.remove(index).unwrap();
                 if self.next_au_index - min_au_index < 10000 {
-                    tracing::warn!(
-                        "outdated packets detected: expected au_index: {}, min au_index: {}, rtp_header: {:?}, au_header: {:?}",
-                        self.next_au_index,
-                        min_au_index,
-                        item.rtp_header,
-                        item.access_unit.header
-                    );
+                    if let Some(count) = self.stale.record() {
+                        tracing::debug!(
+                            operation = "rtp.mpeg4_deinterleave",
+                            code = "rtp.stale_au",
+                            expected = self.next_au_index,
+                            received = min_au_index,
+                            sequence = item.rtp_header.sequence_number,
+                            count,
+                            "Discarding late AAC access unit"
+                        );
+                    }
                 } else {
-                    tracing::info!(
-                        "au_index might be wrapped, adjuest next_au_index: {}",
-                        min_au_index
-                    );
                     result.push(item);
                     self.next_au_index = min_au_index + 1;
                 }

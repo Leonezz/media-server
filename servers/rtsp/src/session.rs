@@ -15,10 +15,11 @@ use tokio::{
     net::TcpStream,
 };
 use utils::random::uniform_random_f64;
+use yams_diagnostics::{FailureCount, frame};
 
 use crate::{
     engine::{RtspEngineEvent, RtspServerEngine},
-    errors::RtspServerResult,
+    errors::{Deadline, RtspServerError, RtspServerResult},
     obs::RtspSessionObs,
 };
 
@@ -60,6 +61,8 @@ pub struct RtspSession<IO = TcpStream> {
     obs: RtspSessionObs,
     auth: AdmissionService,
     expires_at: Option<tokio::time::Instant>,
+    control_failures: control::ControlFailures,
+    keyframe_failures: FailureCount,
 }
 
 impl<IO> RtspSession<IO>
@@ -84,6 +87,8 @@ where
             obs: RtspSessionObs::noop(),
             auth,
             expires_at: None,
+            control_failures: Default::default(),
+            keyframe_failures: Default::default(),
         }
     }
 
@@ -175,9 +180,12 @@ where
 
             tokio::select! {
                 _=sleep_until_opt(self.expires_at.map(|t|t.into_std()))=>return Err(server_utils::auth::AuthError::forbidden("expired RTSP grant").into()),
-                _=sleep_until_opt(setup_deadline.map(|t|t.into_std()))=>return Err(io::Error::new(io::ErrorKind::TimedOut,"RTSP setup timed out").into()),
-                _=sleep_until_opt(write_deadline)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"RTSP output stalled").into()),
-                _=sleep_until_opt(frame_deadline)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"incomplete RTSP frame").into()),
+                _ = sleep_until_opt(setup_deadline.map(|t| t.into_std())) =>
+                    return Err(RtspServerError::timeout(Deadline, frame!("rtsp.setup"))),
+                _ = sleep_until_opt(write_deadline) =>
+                    return Err(RtspServerError::timeout(Deadline, frame!("rtsp.write", pending_bytes = self.engine.out_buf().len()))),
+                _ = sleep_until_opt(frame_deadline) =>
+                    return Err(RtspServerError::timeout(Deadline, frame!("rtsp.read_frame"))),
                 _ = tokio::task::yield_now(), if resume_input || self.engine.can_resume_egress() => {}
                 res = self.reader.read(tcp_scratch), if !resume_input => match res {
                     Ok(0) if input.is_some() => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated RTSP frame").into()),
@@ -234,7 +242,15 @@ where
         }
         tokio::time::timeout(std::time::Duration::from_secs(2), self.flush_outbound())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RTSP final drain timed out"))??;
+            .map_err(|elapsed| {
+                RtspServerError::timeout(
+                    elapsed,
+                    frame!(
+                        "rtsp.final_drain",
+                        pending_bytes = self.engine.pending_outbound_len()
+                    ),
+                )
+            })??;
         Ok(())
     }
 
@@ -260,8 +276,8 @@ where
                             publication.send(frame),
                         )
                         .await
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::TimedOut, "RTSP publication stalled")
+                        .map_err(|elapsed| {
+                            RtspServerError::timeout(elapsed, frame!("rtsp.publish_frame"))
                         })??;
                     }
                 }
@@ -269,6 +285,7 @@ where
             RtspEngineEvent::KeyFrameRequested => {
                 if let ActiveRtspRole::Playing(subscription) = &self.role
                     && let Err(error) = subscription.request_keyframe()
+                    && let Some(count) = self.keyframe_failures.record()
                 {
                     yams_diagnostics::log_failure!(
                         DEBUG,
@@ -276,6 +293,7 @@ where
                         &error,
                         error.reason(),
                         "RTSP keyframe request was not delivered",
+                        count = count,
                         session_id = self.session_id()
                     );
                 }

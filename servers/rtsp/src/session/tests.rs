@@ -514,6 +514,53 @@ fn test_id() -> StreamIdentifier {
 }
 
 #[tokio::test]
+async fn bad_announce_is_sampled_and_cannot_commit_a_presentation() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let center = spawn_stream_center();
+    let mut client = spawn_rtsp_session(center.clone());
+    for i in 0..7 {
+        let body = if i == 0 {
+            Bytes::from_static(b"PRIVATE\xff")
+        } else {
+            Bytes::from_static(b"v=PRIVATE\r\n")
+        };
+        let request = control(RtspMethod::Announce, "source")
+            .body(rtsp_formats::header::ContentType::Sdp, body)
+            .build()
+            .unwrap();
+        let response = send_and_recv_response(&mut client, request).await;
+        assert_eq!(response.status(), RtspStatus::BadRequest);
+        assert!(response.body().is_none());
+        assert!(response.headers().get_unique(RtspHeader::Session).is_none());
+    }
+    let output = logs.contents();
+    assert_eq!(output.matches("rtsp.control").count(), 3, "{output}");
+    assert!(output.contains("rtsp.body_utf8"), "{output}");
+    assert!(output.contains("rtsp.parse_announce"), "{output}");
+    assert!(output.contains("status=400"), "{output}");
+    assert!(!output.contains("PRIVATE"));
+    assert!(matches!(
+        center.describe(&test_id()).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+    let valid = control(RtspMethod::Announce, "source")
+        .body(rtsp_formats::header::ContentType::Sdp, TEST_SDP)
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, valid).await.status(),
+        RtspStatus::OK
+    );
+}
+
+#[tokio::test]
 async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     let center = spawn_stream_center();
     let mut client = spawn_rtsp_session(center.clone());
@@ -1111,6 +1158,13 @@ async fn setup_deadline_and_truncated_input_are_distinct() {
             client.shutdown().await.unwrap();
         }
         let error = session.run().await.unwrap_err();
+        if !partial {
+            let report =
+                yams_diagnostics::DiagnosticReport::capture(&error).with_fallback(error.reason());
+            assert_eq!(report.code(), "rtsp.timeout");
+            assert_eq!(report.frames()[0].operation(), "rtsp.setup");
+            assert!(report.frames()[0].location().file().ends_with("session.rs"));
+        }
         let crate::errors::RtspServerError::IoError(err) = error else {
             panic!("{error:?}")
         };

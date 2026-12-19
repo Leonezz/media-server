@@ -48,10 +48,10 @@ impl WireInspectWith<Version> for RtmpS2CCommands {
         let is_result_or_error =
             cmd_name == s2c_command_names::RESULT || cmd_name == s2c_command_names::ERROR;
 
-        let third_obj = optional_object(reader, version);
+        let third_obj = optional_object(reader, version)?;
 
         if is_result_or_error && (tx_id - 1.0).abs() < f64::EPSILON && third_obj.is_some() {
-            let information = optional_value(reader, version);
+            let information = optional_value(reader, version)?;
             return Ok(RtmpS2CCommands::Connect(ConnectCommandResponse {
                 success: cmd_name == s2c_command_names::RESULT,
                 transaction_id: tx_id
@@ -77,7 +77,7 @@ impl WireInspectWith<Version> for RtmpS2CCommands {
             }
         }
 
-        let response = optional_object(reader, version);
+        let response = optional_object(reader, version)?;
         Ok(RtmpS2CCommands::Call(CallCommandResponse {
             command_name: cmd_name,
             transaction_id: tx_id,
@@ -123,16 +123,15 @@ impl WireInspectWith<Version> for ConnectCommandResponse {
         let command_name =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
         if command_name != s2c_command_names::RESULT && command_name != s2c_command_names::ERROR {
-            return Err(ChunkMessageError::UnexpectedCommandName(format!(
-                "expect _result or _error, got: {}",
-                command_name
-            )));
+            return Err(ChunkMessageError::UnexpectedCommandName(
+                "_result or _error",
+            ));
         }
 
-        let transaction_id = read_transaction_id(reader, header, "connect response", 1)?;
+        let transaction_id = read_transaction_id(reader, header)?;
 
-        let properties = optional_object(reader, header);
-        let information = optional_value(reader, header);
+        let properties = optional_object(reader, header)?;
+        let information = optional_value(reader, header)?;
 
         Ok(ConnectCommandResponse {
             success: command_name == s2c_command_names::RESULT,
@@ -154,8 +153,8 @@ impl WireInspectWith<Version> for CallCommandResponse {
         let command_name =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
         let transaction_id = number(reader, header)?;
-        let command_object = optional_object(reader, header);
-        let response = optional_object(reader, header);
+        let command_object = optional_object(reader, header)?;
+        let response = optional_object(reader, header)?;
         Ok(CallCommandResponse {
             command_name,
             transaction_id,
@@ -176,22 +175,26 @@ impl WireInspectWith<Version> for CreateStreamCommandResponse {
         let command_name =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
         if command_name != s2c_command_names::RESULT && command_name != s2c_command_names::ERROR {
-            return Err(ChunkMessageError::UnexpectedCommandName(format!(
-                "expect _result or _error, got: {}",
-                command_name
-            )));
+            return Err(ChunkMessageError::UnexpectedCommandName(
+                "_result or _error",
+            ));
         }
 
         let transaction_id = number(reader, header)?;
-        let command_object = Value::read_object(reader, header).unwrap_or(None);
-        let stream_id = match Value::read_number(reader, header) {
-            Ok(Some(id)) => id,
-            _ if command_name == s2c_command_names::ERROR => 0.0,
-            _ => {
-                return Err(ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect numeric stream_id in createStream _result".to_owned(),
-                    backtrace: Backtrace::capture(),
-                });
+        let command_object = optional_object(reader, header)?;
+        // A rejected createStream can carry a status object or omit the id.
+        let stream_id = if reader.has_remaining() {
+            Value::read_number(reader, header)?
+        } else {
+            None
+        };
+        let stream_id = match stream_id {
+            Some(id) => id,
+            None if command_name == s2c_command_names::ERROR => 0.0,
+            None => {
+                return Err(unexpected(
+                    "expect numeric stream_id in createStream _result",
+                ));
             }
         };
         Ok(CreateStreamCommandResponse {
@@ -214,10 +217,7 @@ impl WireInspectWith<Version> for OnStatusCommand {
         let command_name =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
         if command_name != s2c_command_names::ON_STATUS {
-            return Err(ChunkMessageError::UnexpectedCommandName(format!(
-                "expect onStatus, got: {}",
-                command_name
-            )));
+            return Err(ChunkMessageError::UnexpectedCommandName("onStatus"));
         }
         decode_on_status_tail(reader, header, command_name)
     }
@@ -228,7 +228,7 @@ fn decode_on_status_tail<C: ByteCursor>(
     header: Version,
     command_name: String,
 ) -> Result<OnStatusCommand, ChunkMessageError> {
-    let transaction_id = read_stream_header(reader, header, "onStatus")?;
+    let transaction_id = read_stream_header(reader, header)?;
 
     let info_object = Value::read_object(reader, header)?
         .ok_or_else(|| unexpected("expect key-value pair type, got a null"))?;
@@ -237,11 +237,9 @@ fn decode_on_status_tail<C: ByteCursor>(
         .ok_or_else(|| unexpected("expect a level field"))?;
     let level = level
         .try_as_str()
-        .ok_or_else(|| unexpected(format!("expect level field to be string, got a {level:?}")))?;
+        .ok_or_else(|| unexpected("expect level field to be a string"))?;
     if !matches!(level, "warning" | "status" | "error") {
-        return Err(unexpected(format!(
-            "expect level field value to be warning, status or error. got: {level}"
-        )));
+        return Err(unexpected("expect level to be warning, status or error"));
     }
     if !info_object.contains_key("code") {
         return Err(unexpected("expect a code field"));

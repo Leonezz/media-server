@@ -17,6 +17,7 @@ use tokio_util::{
     codec::Encoder,
 };
 use wire_codec::WireEncode;
+use yams_diagnostics::{Diagnostic, log_failure};
 
 const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 const CONTROL_RESERVE: usize = 128 * 1024;
@@ -149,12 +150,40 @@ impl RtspServerEngine {
         }
         let sent = matches!(result,Ok(n) if n==packet.payload.len());
         if !sent {
-            let reason = match result {
+            let reason = match &result {
                 Ok(_) => "short",
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "expired",
                 Err(_) => "failed",
             };
             observability::counter!("yams_rtsp_udp_dropped_total","reason"=>reason).increment(1);
+            if let Some(count) = self.udp_drops.record() {
+                let track_index = packet.track_index;
+                let bytes = packet.payload.len();
+                let rtcp = packet.is_rtcp;
+                match result {
+                    Err(error) => log_failure!(
+                        WARN,
+                        "rtsp.udp_send",
+                        &error,
+                        error.diagnostic_or("rtsp.udp_io"),
+                        "RTSP UDP packet dropped",
+                        track_index = track_index,
+                        rtcp = rtcp,
+                        bytes = bytes,
+                        count = count
+                    ),
+                    Ok(written) => tracing::warn!(
+                        operation = "rtsp.udp_send",
+                        code = "rtsp.udp_short",
+                        track_index,
+                        rtcp,
+                        bytes,
+                        written,
+                        count,
+                        "Incomplete RTSP UDP send"
+                    ),
+                }
+            }
         }
         self.finish(packet.track_index, now, packet.completion, sent);
     }

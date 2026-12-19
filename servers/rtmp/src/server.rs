@@ -64,36 +64,78 @@ impl RtmpServer {
             async move {
                 let close_reason = tokio::select! {
                     _ = shutdown.cancelled() => "server_shutdown",
-                    result = session.run() => match result {
-                        Ok(()) => {
-                            tracing::info!(
-                                "rtmp session successfully closed, addr: {}, peer addr: {:?}",
-                                addr,
-                                peer_addr
-                            );
-                            "graceful"
-                        }
-                        Err(err) => {
-                            match &err {
-                                RtmpServerError::AuthDenied(_) | RtmpServerError::InvalidStreamParam(_) => {
-                                    log_failure!(DEBUG, "rtmp.session", &err, err.reason(),
-                                        "RTMP request rejected", session_id = session.session_id());
-                                }
-                                _ => log_failure!(ERROR, "rtmp.session", &err, err.reason(),
-                                    "RTMP session failed", session_id = session.session_id()),
-                            }
-                            "error"
-                        }
-                    }
+                    result = session.run() => record_session_result(session.session_id(), result),
                 };
                 session.log_stats().await;
                 if let Err(error) = session.clean_up_with_reason(close_reason).await {
-                    log_failure!(WARN, "rtmp.cleanup", &error, error.reason(),
-                        "RTMP role closure was not confirmed", session_id = session.session_id(), close_reason = close_reason);
+                    log_failure!(
+                        WARN,
+                        "rtmp.cleanup",
+                        &error,
+                        error.reason(),
+                        "RTMP role closure was not confirmed",
+                        session_id = session.session_id(),
+                        close_reason = close_reason
+                    );
                 }
             }
         })
         .await?;
         Ok(())
     }
+}
+
+pub(crate) fn record_session_result(
+    session_id: &str,
+    result: RtmpServerResult<()>,
+) -> &'static str {
+    let Err(err) = result else {
+        tracing::info!(
+            operation = "rtmp.session",
+            session_id,
+            "RTMP session closed"
+        );
+        return "graceful";
+    };
+    match &err {
+        RtmpServerError::AuthDenied(server_utils::auth::AuthError::Unavailable) => {
+            log_failure!(
+                WARN,
+                "rtmp.session",
+                &err,
+                err.reason(),
+                "RTMP authorization unavailable",
+                session_id = session_id
+            );
+        }
+        RtmpServerError::AuthDenied(_) | RtmpServerError::InvalidStreamParam(_) => {
+            log_failure!(
+                DEBUG,
+                "rtmp.session",
+                &err,
+                err.reason(),
+                "RTMP request rejected",
+                session_id = session_id
+            );
+        }
+        RtmpServerError::Timeout(crate::engine::RtmpTimeoutKind::ReadIdle) => {
+            log_failure!(
+                DEBUG,
+                "rtmp.session",
+                &err,
+                err.reason(),
+                "RTMP reader idle during command",
+                session_id = session_id
+            );
+        }
+        _ => log_failure!(
+            ERROR,
+            "rtmp.session",
+            &err,
+            err.reason(),
+            "RTMP session failed",
+            session_id = session_id
+        ),
+    }
+    "error"
 }

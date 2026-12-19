@@ -1,7 +1,8 @@
 use rtp_formats::errors::RtpError;
 use thiserror::Error;
-use yams_diagnostics::{Reason, reason};
+use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum RtspServerError {
     #[error("RTSP outbound queue limit exceeded")]
@@ -18,6 +19,9 @@ pub enum RtspServerError {
     StreamCenterError(#[from] stream_center::errors::StreamCenterError),
     #[error("media publication failed: {0}")]
     Publish(#[from] stream_center::events::PublishError),
+    #[context]
+    #[error("invalid RTSP ANNOUNCE description")]
+    InvalidAnnouncement,
     #[error("sdp error: {0}")]
     SdpError(#[from] sdp_formats::errors::SDPError),
     #[error("rtp session error: {0}")]
@@ -36,7 +40,23 @@ pub enum RtspServerError {
     GracefulExit,
 }
 
+#[derive(Debug, Error)]
+#[error("RTSP deadline elapsed")]
+pub(crate) struct Deadline;
+
 impl RtspServerError {
+    // Preserve ErrorKind for the I/O boundary and retain the actual timer source.
+    #[track_caller]
+    pub(crate) fn timeout(
+        source: impl std::error::Error + Send + Sync + 'static,
+        frame: ContextFrame,
+    ) -> Self {
+        Self::IoError(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            ContextError::with_frame(source, frame),
+        ))
+    }
+
     pub(crate) fn reason(&self) -> Reason {
         match self {
             Self::OutputLimit => reason!("rtsp.output_limit"),
@@ -44,19 +64,21 @@ impl RtspServerError {
                 std::io::ErrorKind::TimedOut => reason!("rtsp.timeout"),
                 std::io::ErrorKind::UnexpectedEof => reason!("rtsp.truncated"),
                 std::io::ErrorKind::WriteZero => reason!("rtsp.write_zero"),
-                _ => reason!("rtsp.io"),
+                _ => err.diagnostic_or("rtsp.io"),
             },
-            Self::RtspMessageError(_) => reason!("rtsp.invalid_message"),
+            Self::RtspMessageError(e) => e.diagnostic_or("rtsp.invalid_message"),
+            Self::InvalidAnnouncement(_) => reason!("rtsp.invalid_announcement"),
             Self::Parameters(_) => reason!("rtsp.invalid_parameters"),
             Self::Authorization(_) => reason!("rtsp.authorization"),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),
-            Self::SdpError(_) | Self::InvalidMediaDescription(_) => reason!("rtsp.invalid_sdp"),
-            Self::RtpSession(_) => reason!("rtsp.rtp_session"),
-            Self::RtpAdapter(_) => reason!("rtsp.rtp_adapter"),
+            Self::SdpError(e) => e.diagnostic_or("rtsp.invalid_sdp"),
+            Self::InvalidMediaDescription(_) => reason!("rtsp.invalid_sdp"),
+            Self::RtpSession(e) => e.diagnostic_or("rtsp.rtp_session"),
+            Self::RtpAdapter(e) => e.diagnostic_or("rtsp.rtp_adapter"),
             Self::InvalidRequest(_) => reason!("rtsp.invalid_request"),
             Self::InvalidTransport(_) => reason!("rtsp.invalid_transport"),
-            Self::RtpPacketizeFailed(_) => reason!("rtsp.packetize"),
+            Self::RtpPacketizeFailed(e) => e.diagnostic_or("rtsp.packetize"),
             Self::GracefulExit => reason!("rtsp.graceful_exit"),
         }
     }

@@ -7,18 +7,31 @@ use thiserror::Error;
 use wire_codec::WireCodecError;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+use crate::engine::RtmpTimeoutKind;
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum RtmpServerError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("RTMP session timeout: {0}")]
+    Timeout(#[from] RtmpTimeoutKind),
+    #[error("RTMP {stage} timed out")]
+    OperationTimeout { stage: &'static str },
+    #[error("RTMP output budget of {limit_bytes} bytes exceeded")]
+    OutputLimit {
+        required_bytes: usize,
+        pending_bytes: usize,
+        limit_bytes: usize,
+    },
     #[context]
     #[error("RTMP output flush failed")]
     Flush,
     #[error("wire error: {0}")]
     Wire(#[from] WireCodecError),
-    #[error("handshake failed: {0:?}")]
+    #[error("RTMP handshake failed")]
     HandshakeFailed(#[from] HandshakeError),
+    #[context(from = ChunkMessageError)]
     #[error("RTMP chunk processing failed")]
     ChunkMessage,
     #[error("flv tag demux error: {0}")]
@@ -39,10 +52,30 @@ impl RtmpServerError {
     pub(crate) fn reason(&self) -> Reason {
         match self {
             Self::Io(err) => err.diagnostic().unwrap_or_else(|| reason!("rtmp.io")),
+            Self::Timeout(RtmpTimeoutKind::ReadIdle) => reason!("rtmp.read_idle"),
+            Self::Timeout(RtmpTimeoutKind::WriteStall {
+                pending_bytes,
+                timeout_ms,
+            }) => reason!(
+                "rtmp.write_stall",
+                pending_bytes = *pending_bytes,
+                timeout_ms = *timeout_ms
+            ),
+            Self::OperationTimeout { stage } => reason!("rtmp.operation_timeout", stage = *stage),
+            Self::OutputLimit {
+                required_bytes,
+                pending_bytes,
+                limit_bytes,
+            } => reason!(
+                "rtmp.output_limit",
+                required_bytes = *required_bytes,
+                pending_bytes = *pending_bytes,
+                limit_bytes = *limit_bytes
+            ),
             Self::Flush(_) => reason!("rtmp.flush"),
             Self::Wire(error) => error.diagnostic().unwrap_or_else(|| reason!("rtmp.wire")),
-            Self::HandshakeFailed(_) => reason!("rtmp.handshake"),
-            Self::ChunkMessage => reason!("rtmp.chunk"),
+            Self::HandshakeFailed(error) => error.diagnostic_or("rtmp.handshake"),
+            Self::ChunkMessage(_) => reason!("rtmp.chunk"),
             Self::FlvDemuxError(_) => reason!("rtmp.flv_tag"),
             Self::FlvAdapterError(_) => reason!("rtmp.flv_adapter"),
             Self::StreamCenterError(error) => error.reason(),
@@ -54,10 +87,3 @@ impl RtmpServerError {
 }
 
 pub type RtmpServerResult<T> = Result<T, RtmpServerError>;
-
-// AMF errors may contain arbitrary names, decoded objects or credential-bearing URLs.
-impl From<ChunkMessageError> for RtmpServerError {
-    fn from(_: ChunkMessageError) -> Self {
-        Self::ChunkMessage
-    }
-}

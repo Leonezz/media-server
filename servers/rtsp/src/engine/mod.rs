@@ -106,6 +106,7 @@ pub struct RtspServerEngine {
     out_buf: BytesMut,
     udp_out: VecDeque<RtspUdpDatagram>,
     udp_bytes: usize,
+    udp_drops: yams_diagnostics::FailureCount,
     generation: u64,
     tcp_accepted: u64,
     tcp_completions: VecDeque<(u64, usize, egress::Completion)>,
@@ -118,6 +119,7 @@ pub struct RtspServerEngine {
     pending_request_at: Option<Instant>,
     tracks: Vec<RtspTrackState>,
     interleaved_channels: InterleavedChannels,
+    unknown_channels: yams_diagnostics::FailureCount,
 }
 
 impl std::fmt::Debug for RtspServerEngine {
@@ -145,6 +147,7 @@ impl RtspServerEngine {
             out_buf: BytesMut::with_capacity(32 * 1024),
             udp_out: VecDeque::new(),
             udp_bytes: 0,
+            udp_drops: Default::default(),
             generation: 0,
             tcp_accepted: 0,
             tcp_completions: VecDeque::new(),
@@ -157,6 +160,7 @@ impl RtspServerEngine {
             pending_request_at: None,
             tracks: Vec::new(),
             interleaved_channels: InterleavedChannels::default(),
+            unknown_channels: Default::default(),
         }
     }
 

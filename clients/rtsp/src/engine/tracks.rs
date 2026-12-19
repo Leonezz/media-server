@@ -23,6 +23,7 @@ use sdp_formats::session::SDPMediaType;
 use smallvec::SmallVec;
 use tokio_util::{bytes::Bytes, codec::Encoder};
 use wire_codec::WireEncode;
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
     DialogRole, RtspClientEngine, RtspClientEvent, RtspClientPhase, RtspNegotiatedTransport,
@@ -100,6 +101,7 @@ pub(super) struct ClientTrackState {
     descriptor: RtspTrackDescriptor,
     transport: RtspNegotiatedTransport,
     rtp_engine: RtpTrackEngine,
+    drops: rtp_session::errors::PacketDrops,
     pipeline: ClientTrackPipeline,
     remote_ssrc: Option<u32>,
     highest_rx_seq: Option<u16>,
@@ -179,14 +181,37 @@ impl RtspClientEngine {
 
     pub(super) fn send_bye<T: WireTap>(&mut self, now: Instant, tap: &mut T) {
         for idx in 0..self.tracks.len() {
-            if let Ok(bye_compound) = self.tracks[idx]
-                .rtp_engine
-                .build_bye(now, Some("client teardown".to_owned()))
-                && let Ok(raw) = bye_compound.encode_to_bytes()
-            {
-                let _ = self.enqueue_track_packet(now, idx, true, None, raw, tap);
+            if let Err(error) = self.enqueue_bye(now, idx, tap) {
+                log_failure!(
+                    WARN,
+                    "rtsp.bye",
+                    &error,
+                    reason!("rtsp.bye_failed"),
+                    "Could not queue RTCP BYE during teardown",
+                    track_index = idx
+                );
             }
         }
+    }
+
+    fn enqueue_bye<T: WireTap>(
+        &mut self,
+        now: Instant,
+        idx: usize,
+        tap: &mut T,
+    ) -> RtspClientResult<()> {
+        let bye = self.tracks[idx]
+            .rtp_engine
+            .build_bye(now, Some("client teardown".to_owned()))
+            .ctx(RtspClientError::Bye, |e| {
+                frame!("rtcp.build_bye").with_reason(e.diagnostic())
+            })?;
+        let raw = bye.encode_to_bytes().ctx(RtspClientError::Bye, |e| {
+            frame!("rtcp.encode_bye").with_reason(e.diagnostic())
+        })?;
+        self.enqueue_track_packet(now, idx, true, None, raw, tap)
+            .at(RtspClientError::Bye)?;
+        Ok(())
     }
 
     /// Process an inbound UDP RTP or RTCP datagram received on `track_index`.
@@ -488,6 +513,7 @@ impl RtspClientEngine {
             descriptor,
             transport: negotiated_transport,
             rtp_engine,
+            drops: Default::default(),
             pipeline,
             remote_ssrc,
             highest_rx_seq: None,
@@ -525,9 +551,14 @@ impl RtspClientEngine {
                 );
             }
 
-            let Ok((_, feedback_events)) = track.rtp_engine.on_inbound_rtcp_bytes(now, &payload)
-            else {
-                return Ok(());
+            let (_, feedback_events) = match track.rtp_engine.on_inbound_rtcp_bytes(now, &payload) {
+                Ok(packet) => packet,
+                Err(error) => {
+                    track
+                        .drops
+                        .malformed(track_index, is_rtcp, payload.len(), &error);
+                    return Ok(());
+                }
             };
             let mut retransmit: Vec<RtpTrivialPacket> = Vec::new();
             let mut keyframe_requested = false;
@@ -595,8 +626,14 @@ impl RtspClientEngine {
         }
 
         // Dedicated RTP channel
-        let Ok(pkt) = track.rtp_engine.on_inbound_rtp_bytes(now, &payload) else {
-            return Ok(());
+        let pkt = match track.rtp_engine.on_inbound_rtp_bytes(now, &payload) {
+            Ok(packet) => packet,
+            Err(error) => {
+                track
+                    .drops
+                    .malformed(track_index, is_rtcp, payload.len(), &error);
+                return Ok(());
+            }
         };
         self.rtp_packets_received = self.rtp_packets_received.saturating_add(1);
         track.remote_ssrc = Some(pkt.header.ssrc);

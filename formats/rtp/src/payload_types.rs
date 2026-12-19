@@ -119,7 +119,7 @@ impl FromStr for RtpVideoCodec {
     type Err = RtpError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_str(s.trim()).ok_or_else(|| RtpError::UnsupportedEncodingName(s.to_owned()))
+        Self::parse_str(s.trim()).ok_or(RtpError::UnsupportedEncodingName { bytes: s.len() })
     }
 }
 
@@ -218,7 +218,7 @@ impl FromStr for RtpAudioCodec {
     type Err = RtpError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_str(s.trim()).ok_or_else(|| RtpError::UnsupportedEncodingName(s.to_owned()))
+        Self::parse_str(s.trim()).ok_or(RtpError::UnsupportedEncodingName { bytes: s.len() })
     }
 }
 
@@ -308,7 +308,7 @@ impl FromStr for RtpCodec {
         if let Some(a) = RtpAudioCodec::parse_str(trimmed) {
             return Ok(Self::Audio(a));
         }
-        Err(RtpError::UnsupportedEncodingName(s.to_owned()))
+        Err(RtpError::UnsupportedEncodingName { bytes: s.len() })
     }
 }
 
@@ -407,6 +407,17 @@ mod tests {
         assert_eq!("vp9".parse::<RtpVideoCodec>().unwrap(), RtpVideoCodec::Vp9);
         assert_eq!("AV1".parse::<RtpVideoCodec>().unwrap(), RtpVideoCodec::Av1);
         assert!("unknown".parse::<RtpVideoCodec>().is_err());
+        for error in [
+            "PRIVATE".parse::<RtpCodec>().unwrap_err(),
+            "PRIVATE".parse::<RtpVideoCodec>().unwrap_err(),
+            "PRIVATE".parse::<RtpAudioCodec>().unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                RtpError::UnsupportedEncodingName { bytes: 7 }
+            ));
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        }
 
         assert_eq!(
             "mpeg4-generic".parse::<RtpAudioCodec>().unwrap(),

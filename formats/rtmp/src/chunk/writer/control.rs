@@ -17,9 +17,7 @@ impl Writer {
         let chunk_size =
             (chunk_size & 0x7FFF_FFFF).min(crate::protocol_control::consts::MAX_CHUNK_SIZE);
         if chunk_size == 0 {
-            return Err(ChunkMessageError::InvalidMessage(
-                "invalid zero chunk size".into(),
-            ));
+            return Err(ChunkMessageError::InvalidChunkSize(chunk_size));
         }
         self.write_protocol_control(ProtocolControlMessage::SetChunkSize(SetChunkSize {
             chunk_size,

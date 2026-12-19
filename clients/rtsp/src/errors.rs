@@ -6,7 +6,7 @@ use rtp_formats::errors::RtpError;
 use rtp_session::errors::RtpSessionError;
 use rtsp_formats::{consts::status::RtspStatus, errors::RtspMessageError};
 use thiserror::Error;
-use yams_diagnostics::with_context;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -16,6 +16,10 @@ pub enum RtspClientError {
 
     #[error("client utils error: {0}")]
     ClientUtils(#[from] ClientUtilsError),
+
+    #[context(from = url::ParseError)]
+    #[error("invalid RTSP URL syntax")]
+    UrlSyntax,
 
     #[error("invalid rtsp url: {0}")]
     InvalidUrl(String),
@@ -34,6 +38,10 @@ pub enum RtspClientError {
     #[context]
     #[error("could not construct the RTSP session description")]
     BuildSdp,
+
+    #[context]
+    #[error("could not queue RTCP BYE")]
+    Bye,
 
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] RtpError),
@@ -76,6 +84,43 @@ pub enum RtspClientError {
 
     #[error("rtsp write stall timeout after {0:?}")]
     WriteStallTimeout(Duration),
+}
+
+impl Diagnostic for RtspClientError {
+    fn diagnostic(&self) -> Option<Reason> {
+        let millis = |duration: &Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        Some(match self {
+            Self::Io(e) => return e.diagnostic(),
+            Self::ClientUtils(e) => e.reason(),
+            Self::InvalidUrl(_) | Self::UrlSyntax(_) => reason!("rtsp.url"),
+            Self::RtspMessage(e) => return e.diagnostic(),
+            Self::ParseSdp(_) => reason!("rtsp.invalid_sdp"),
+            Self::SelectTrack(_) => reason!("rtsp.select_track"),
+            Self::BuildSdp(_) => reason!("rtsp.build_sdp"),
+            Self::Bye(_) => reason!("rtsp.bye_failed"),
+            Self::RtpFormat(e) => return e.diagnostic(),
+            Self::RtpSession(e) => return e.diagnostic(),
+            Self::RtpAdapter(e) => return e.diagnostic(),
+            Self::Protocol(_) => reason!("rtsp.protocol"),
+            Self::UnexpectedStatus { status, method } => {
+                reason!("rtsp.status", status = u16::from(*status), method = *method)
+            }
+            Self::AuthenticationFailed { method, .. } => {
+                reason!("rtsp.authentication", method = *method)
+            }
+            Self::UnsupportedTransport { method, .. } => {
+                reason!("rtsp.transport", method = *method)
+            }
+            Self::NoSupportedMediaTracks => reason!("rtsp.no_tracks"),
+            Self::UnexpectedEof(_) => reason!("rtsp.unexpected_eof"),
+            Self::ReadIdleTimeout(timeout) => {
+                reason!("client.read_timeout", timeout_ms = millis(timeout))
+            }
+            Self::WriteStallTimeout(timeout) => {
+                reason!("rtsp.write_stall", timeout_ms = millis(timeout))
+            }
+        })
+    }
 }
 
 pub type RtspClientResult<T> = Result<T, RtspClientError>;

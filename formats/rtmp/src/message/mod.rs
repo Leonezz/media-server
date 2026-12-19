@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, fmt::Debug};
+use std::fmt::Debug;
 
 use tokio_util::bytes::Bytes;
 use wire_codec::WireSchema;
@@ -117,10 +117,7 @@ impl TryFrom<u8> for RtmpMessageType {
             8 => Ok(RtmpMessageType::Audio),
             9 => Ok(RtmpMessageType::Video),
             22 => Ok(RtmpMessageType::Aggregate),
-            _ => Err(ChunkMessageError::UnknownMessageType {
-                type_id: value,
-                backtrace: Backtrace::capture(),
-            }),
+            _ => Err(ChunkMessageError::UnknownMessageType { type_id: value }),
         }
     }
 }

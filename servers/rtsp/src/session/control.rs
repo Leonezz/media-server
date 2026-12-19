@@ -1,5 +1,5 @@
 //! Control requests that need authentication, StreamCenter or socket access.
-use std::{io, time::Duration};
+use std::time::Duration;
 
 use chrono::TimeDelta;
 use iana_formats::media_types::{MIME_APPLICATION_SDP, mime_matches};
@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::Instrument;
 use utils::random::{random_u32, uniform_random_f64};
 use uuid::Uuid;
-use yams_diagnostics::{ContextError, frame, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use super::{ActiveRtspRole, RtspSession, udp::UdpPair};
 use crate::{
@@ -35,6 +35,13 @@ use crate::{
     errors::{RtspServerError, RtspServerResult},
     rtsp_server_simple_response,
 };
+
+#[derive(Default)]
+pub(super) struct ControlFailures {
+    rejected: FailureCount,
+    unavailable: FailureCount,
+    internal: FailureCount,
+}
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     pub(super) async fn respond(&mut self, request: RtspRequest) -> RtspServerResult<()> {
@@ -59,68 +66,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             Err(AuthError::forbidden("expired grant").into())
         } else {
             result.map_err(|elapsed| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    ContextError::with_frame(
-                        elapsed,
-                        frame!(
-                            "rtsp.control",
-                            method = <&'static str>::from(&request.method())
-                        ),
+                RtspServerError::timeout(
+                    elapsed,
+                    frame!(
+                        "rtsp.control",
+                        method = <&'static str>::from(&request.method())
                     ),
                 )
             })?
         };
         let response = match res {
             Ok(resp) => resp,
-            Err(RtspServerError::Authorization(AuthError::Unauthorized { challenge, .. })) => {
-                let mut builder = RtspResponse::builder(RtspStatus::Unauthorized);
-                {
-                    builder = builder.header(RtspHeader::WWWAuthenticate, challenge.to_string())?;
-                }
-                builder.build()?
-            }
-            Err(RtspServerError::Authorization(AuthError::Unavailable)) => {
-                rtsp_server_simple_response(RtspStatus::ServiceUnavailable)
-            }
-            Err(RtspServerError::Authorization(AuthError::Forbidden { .. })) => {
-                rtsp_server_simple_response(RtspStatus::Forbidden)
-            }
-            Err(RtspServerError::Parameters(_)) => {
-                rtsp_server_simple_response(RtspStatus::BadRequest)
-            }
-            Err(RtspServerError::StreamCenterError(StreamCenterError::StreamNotFound(_))) => {
-                rtsp_server_simple_response(RtspStatus::NotFound)
-            }
-            Err(RtspServerError::StreamCenterError(StreamCenterError::DuplicateStream(_))) => {
-                rtsp_server_simple_response(RtspStatus::BadRequest)
-            }
-            Err(RtspServerError::StreamCenterError(StreamCenterError::Busy)) => {
-                rtsp_server_simple_response(RtspStatus::ServiceUnavailable)
-            }
-            Err(RtspServerError::StreamCenterError(
-                StreamCenterError::PublicationChanged
-                | StreamCenterError::NegotiationStale
-                | StreamCenterError::TrackUnavailable
-                | StreamCenterError::InvalidLayer(_),
-            )) => rtsp_server_simple_response(RtspStatus::MethodNotValidInThisState),
-            Err(RtspServerError::RtpAdapter(_)) if request.method() == RtspMethod::Setup => {
-                rtsp_server_simple_response(RtspStatus::UnsupportedMediaType)
-            }
-            Err(error) => {
-                log_failure!(
-                    ERROR,
-                    "rtsp.control",
-                    &error,
-                    error.reason(),
-                    "RTSP control request failed",
-                    session_id = self.session_id(),
-                    method = tracing::field::display(request.method()),
-                    cseq = request.headers().cseq(),
-                    status = 500
-                );
-                rtsp_server_simple_response(RtspStatus::InternalServerError)
-            }
+            Err(error) => self.reject_control(&request, &error)?,
         };
         let starting_play =
             request.method() == RtspMethod::Play && response.status() == RtspStatus::OK;
@@ -133,14 +90,75 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 self.flush_tcp(),
             )
             .await
-            .map_err(|elapsed| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    ContextError::with_frame(elapsed, frame!("rtsp.flush_play")),
-                )
-            })??;
+            .map_err(|elapsed| RtspServerError::timeout(elapsed, frame!("rtsp.flush_play")))??;
         }
         Ok(())
+    }
+
+    fn reject_control(
+        &mut self,
+        request: &RtspRequest,
+        error: &RtspServerError,
+    ) -> RtspServerResult<RtspResponse> {
+        use RtspServerError as E;
+        let status = match error {
+            E::Authorization(AuthError::Unauthorized { .. }) => RtspStatus::Unauthorized,
+            E::Authorization(AuthError::Forbidden { .. }) => RtspStatus::Forbidden,
+            E::Authorization(AuthError::Unavailable)
+            | E::StreamCenterError(StreamCenterError::Busy) => RtspStatus::ServiceUnavailable,
+            E::Parameters(_)
+            | E::InvalidAnnouncement(_)
+            | E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => RtspStatus::BadRequest,
+            E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => RtspStatus::NotFound,
+            E::StreamCenterError(
+                StreamCenterError::PublicationChanged
+                | StreamCenterError::NegotiationStale
+                | StreamCenterError::TrackUnavailable
+                | StreamCenterError::InvalidLayer(_),
+            ) => RtspStatus::MethodNotValidInThisState,
+            E::RtpAdapter(_) if request.method() == RtspMethod::Setup => {
+                RtspStatus::UnsupportedMediaType
+            }
+            _ => RtspStatus::InternalServerError,
+        };
+
+        // A flood of client errors must not hide the first operational failure.
+        let failures = &mut self.control_failures;
+        let counter = match status {
+            RtspStatus::InternalServerError => &mut failures.internal,
+            RtspStatus::ServiceUnavailable => &mut failures.unavailable,
+            _ => &mut failures.rejected,
+        };
+        if let Some(count) = counter.record() {
+            macro_rules! report {
+                ($level:ident) => {
+                    log_failure!(
+                        $level,
+                        "rtsp.control",
+                        error,
+                        error.reason(),
+                        "RTSP control request failed",
+                        session_id = self.session_id(),
+                        method = tracing::field::display(request.method()),
+                        cseq = request.headers().cseq(),
+                        status = u16::from(status),
+                        count = count
+                    )
+                };
+            }
+            match status {
+                RtspStatus::InternalServerError => report!(ERROR),
+                RtspStatus::ServiceUnavailable => report!(WARN),
+                _ => report!(DEBUG),
+            }
+        }
+
+        if let E::Authorization(AuthError::Unauthorized { challenge, .. }) = error {
+            return Ok(RtspResponse::builder(status)
+                .header(RtspHeader::WWWAuthenticate, challenge.to_string())?
+                .build()?);
+        }
+        Ok(rtsp_server_simple_response(status))
     }
 
     fn endpoint(&self) -> EndpointInfo {
@@ -292,12 +310,23 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             ));
         }
 
-        let Ok(Some(sdp)) = request
+        let Some(body) = request
             .body_text()
-            .map(|body| body.and_then(|v| v.parse::<Sdp>().ok()))
+            .ctx(RtspServerError::InvalidAnnouncement, |e| {
+                frame!(
+                    "rtsp.announce_body",
+                    bytes = request.body().map_or(0, <[u8]>::len)
+                )
+                .with_reason(e.diagnostic())
+            })?
         else {
             return Ok(rtsp_server_simple_response(RtspStatus::BadRequest));
         };
+        let sdp = body
+            .parse::<Sdp>()
+            .ctx(RtspServerError::InvalidAnnouncement, |e| {
+                frame!("rtsp.parse_announce", bytes = body.len()).with_reason(e.diagnostic())
+            })?;
         if let Err(resp) =
             self.engine
                 .set_presentation(sdp, request.uri()?.clone(), RtspDirection::Record)

@@ -743,6 +743,99 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
 }
 
 #[test]
+fn unconsumed_limit_and_consumed_amf_failure_keep_chunk_positions() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let now = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    drive_simple_handshake(&mut engine, now);
+    for id in [3, 4, 5] {
+        let mut fragment = [0; 140];
+        fragment[..12].copy_from_slice(&[id, 0, 0, 0, 0xff, 0xff, 0xff, 9, 1, 0, 0, 0]);
+        engine.feed_inbound(now, &fragment);
+    }
+    let error = engine.step(now, 0, &[0; 1528], &[0; 1528]).unwrap_err();
+    assert!(matches!(error, RtmpServerError::ChunkMessage(_)));
+    assert!(matches!(
+        find_source::<ChunkMessageError>(&error),
+        Some(ChunkMessageError::ReassemblyLimit { csid: 5, .. })
+    ));
+    assert_eq!(engine.in_buf.len(), 140);
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "rtmp.reassembly_limit");
+    for fact in [
+        "chunk_offset=280",
+        "consumed_bytes=280",
+        "reserved_bytes=33554430",
+        "csid=5",
+        "session_engine.rs",
+    ] {
+        assert!(report.to_string().contains(fact), "{report}");
+    }
+
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    drive_simple_handshake(&mut engine, now);
+    // A complete RTMP command with a truncated AMF string.
+    let mut message = vec![3, 0, 0, 0, 0, 0, 10, 20, 1, 0, 0, 0];
+    message.extend_from_slice(b"\x02\x00\x20PRIVATE");
+    engine.feed_inbound(now, &message);
+    let error = engine.step(now, 0, &[0; 1528], &[0; 1528]).unwrap_err();
+    assert!(matches!(
+        find_source::<ChunkMessageError>(&error),
+        Some(ChunkMessageError::Amf(_))
+    ));
+    assert!(matches!(
+        find_source::<wire_codec::WireCodecError>(&error),
+        Some(wire_codec::WireCodecError::UnexpectedEof {
+            needed: 32,
+            remaining: 7,
+            ..
+        })
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "wire.unexpected_eof");
+    assert!(report.to_string().contains("consumed_bytes=22"));
+    assert!(engine.in_buf.is_empty());
+    for cause in yams_diagnostics::causes(&error) {
+        assert!(!format!("{cause} {cause:?} {report}").contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn sampled_unknown_and_premature_media_do_not_hide_the_next_valid_command() {
+    let t0 = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), t0);
+    drive_simple_handshake(&mut engine, t0);
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for _ in 0..7 {
+        for type_id in [255, 9] {
+            let mut bytes = vec![3, 0, 0, 0, 0, 0, 7, type_id, 1, 0, 0, 0];
+            bytes.extend_from_slice(b"PRIVATE");
+            engine.feed_inbound(t0, &bytes);
+        }
+    }
+    let mut c2s = Writer::new();
+    c2s.write_connect_request(sample_connect_request("live", "rtmp://127.0.0.1/live"))
+        .unwrap();
+    engine.feed_inbound(t0, &c2s.take_bytes());
+    let event = engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap();
+    assert!(matches!(event, Some(RtmpEngineEvent::Connected(..))));
+    assert_eq!(engine.unknown_messages.total(), 7);
+    assert_eq!(engine.premature_media.total(), 7);
+    let output = logs.contents();
+    assert_eq!(output.matches("rtmp.read_chunk").count(), 3, "{output}");
+    assert_eq!(output.matches("rtmp.not_publishing").count(), 3, "{output}");
+    assert!(!output.contains("PRIVATE"));
+}
+
+#[test]
 fn pre_publish_media_and_seek_do_not_panic_and_timeouts_are_deterministic() {
     let t0 = Instant::now();
     let mut engine = RtmpSessionEngine::new(test_config(), t0);
@@ -770,7 +863,10 @@ fn pre_publish_media_and_seek_do_not_panic_and_timeouts_are_deterministic() {
     assert_eq!(engine.poll_timeout(), Some(t0 + Duration::from_secs(5)));
     assert_eq!(
         engine.handle_timeout(t0 + Duration::from_secs(5)),
-        Some(RtmpTimeoutKind::WriteStall)
+        Some(RtmpTimeoutKind::WriteStall {
+            pending_bytes: engine.pending_outbound_len(),
+            timeout_ms: 5_000
+        })
     );
     assert_eq!(engine.phase(), &RtmpEnginePhase::Closed);
 

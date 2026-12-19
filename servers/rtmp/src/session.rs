@@ -11,7 +11,7 @@ use tokio::{
     net::TcpStream,
 };
 
-use yams_diagnostics::{ResultExt, frame, log_failure, reason};
+use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure, reason};
 
 use crate::{
     config::RtmpSessionConfig,
@@ -35,6 +35,8 @@ pub struct RtmpSession {
     io: TcpStream,
     engine: RtmpSessionEngine,
     role: ActiveStreamRole,
+    rejected_requests: FailureCount,
+    failed_requests: FailureCount,
     center: StreamCenterHandle,
     obs: RtmpSessionObs,
     auth: AdmissionService,
@@ -58,6 +60,8 @@ impl RtmpSession {
             io,
             engine: RtmpSessionEngine::new(config, Instant::now()),
             role: ActiveStreamRole::Idle,
+            rejected_requests: FailureCount::default(),
+            failed_requests: FailureCount::default(),
             center,
             obs: RtmpSessionObs::noop(),
             auth,
@@ -108,29 +112,29 @@ impl RtmpSession {
             {
                 work += 1;
                 if let Err(err) = self.handle_engine_event(event).await {
-                    self.flush_after_exit().await;
+                    // A stalled writer has already spent its entire budget.
+                    if !matches!(
+                        err,
+                        RtmpServerError::Timeout(RtmpTimeoutKind::WriteStall { .. })
+                    ) {
+                        self.flush_after_exit().await;
+                    }
                     return Err(err);
                 }
             }
             self.obs.sync_engine(&self.engine.stats());
 
-            if let Some(timeout_kind) = self.engine.handle_timeout(Instant::now()) {
-                match timeout_kind {
-                    RtmpTimeoutKind::ReadIdle => {
-                        tracing::info!(
-                            "rtmp session read idle timeout (peer={:?}), closing",
-                            self.peer_addr
-                        );
-                    }
-                    RtmpTimeoutKind::WriteStall => {
-                        tracing::warn!(
-                            "rtmp session write stall timeout (peer={:?}, pending_out={}), closing",
-                            self.peer_addr,
-                            self.engine.pending_outbound_len()
-                        );
-                    }
+            match self.engine.handle_timeout(Instant::now()) {
+                Some(RtmpTimeoutKind::ReadIdle) => {
+                    tracing::debug!(
+                        operation = "rtmp.read",
+                        session_id = self.session_id(),
+                        "Closing idle RTMP reader"
+                    );
+                    return Ok(());
                 }
-                return Ok(());
+                Some(stall @ RtmpTimeoutKind::WriteStall { .. }) => return Err(stall.into()),
+                None => {}
             }
 
             let has_outbound = self.engine.has_pending_outbound();
@@ -262,12 +266,17 @@ impl RtmpSession {
 
     // The command stays pinned while writes, EOF, timeouts and bounded
     // read-ahead continue. No later command can overtake an outstanding one.
-    async fn external<T>(&mut self, operation: impl Future<Output = T>) -> RtmpServerResult<T> {
+    async fn external<T>(
+        &mut self,
+        stage: &'static str,
+        operation: impl Future<Output = T>,
+    ) -> RtmpServerResult<T> {
         Self::drive_external(
             &mut self.io,
             &mut self.engine,
             &mut self.obs,
             self.grant.as_ref().and_then(|g| g.expires_at),
+            stage,
             operation,
         )
         .await
@@ -278,6 +287,7 @@ impl RtmpSession {
         engine: &mut RtmpSessionEngine,
         obs: &mut RtmpSessionObs,
         expiry: Option<tokio::time::Instant>,
+        stage: &'static str,
         operation: impl Future<Output = T>,
     ) -> RtmpServerResult<T> {
         let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -296,7 +306,17 @@ impl RtmpSession {
                 .min(buffer.len());
             tokio::select! {
                 biased;
-                _=tokio::time::sleep_until(deadline)=>return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                _ = tokio::time::sleep_until(deadline) => {
+                    // Classify the earliest deadline, even when more than one
+                    // expired while this task was waiting to be polled.
+                    if let Some(kind) = engine.handle_timeout(deadline.into_std()) {
+                        return Err(kind.into());
+                    }
+                    if expiry.is_some_and(|at| at <= deadline) {
+                        return Err(server_utils::auth::AuthError::forbidden("expired grant").into());
+                    }
+                    return Err(RtmpServerError::OperationTimeout { stage });
+                }
                 value=&mut operation=>return Ok(value),
                 n=write.write(engine.out_buf()),if engine.has_pending_outbound()=>{
                     let n=n?;

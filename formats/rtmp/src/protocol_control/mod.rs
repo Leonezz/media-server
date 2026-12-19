@@ -1,5 +1,3 @@
-use std::backtrace::Backtrace;
-
 use wire_codec::WireSchema;
 
 use crate::chunk::errors::ChunkMessageError;
@@ -82,10 +80,7 @@ impl TryFrom<u8> for ProtocolControlMessageType {
             3 => Ok(ProtocolControlMessageType::Acknowledgement),
             5 => Ok(ProtocolControlMessageType::WindowAckSize),
             6 => Ok(ProtocolControlMessageType::SetPeerBandwidth),
-            _ => Err(ChunkMessageError::UnknownMessageType {
-                type_id: value,
-                backtrace: Backtrace::capture(),
-            }),
+            _ => Err(ChunkMessageError::UnknownMessageType { type_id: value }),
         }
     }
 }
@@ -110,10 +105,7 @@ impl TryFrom<u8> for SetPeerBandWidthLimitType {
             0 => Ok(SetPeerBandWidthLimitType::Hard),
             1 => Ok(SetPeerBandWidthLimitType::Soft),
             2 => Ok(SetPeerBandWidthLimitType::Dynamic),
-            _ => Err(ChunkMessageError::InvalidMessage(format!(
-                "invalid set peer bandwidth message, the limit type is unknown: {}",
-                value
-            ))),
+            _ => Err(ChunkMessageError::InvalidBandwidthLimit(value)),
         }
     }
 }

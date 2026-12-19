@@ -259,29 +259,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lookup_failures_are_sampled_without_server_names_or_credentials() {
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Default, Clone)]
-        struct Writer(Arc<Mutex<Vec<u8>>>);
-
-        impl io::Write for Writer {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let writer = Writer::default();
-        let output = writer.0.clone();
+        let logs = yams_diagnostics::testing::LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
             .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || writer.clone())
+            .with_writer(logs.writer())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
         let servers = [
@@ -298,7 +281,7 @@ mod tests {
         })
         .await;
         assert_eq!(resolved.len(), 1);
-        let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let logged = logs.contents();
         assert_eq!(logged.matches("ice.resolve").count(), 3, "{logged}");
         for fact in [
             "io.not_found",

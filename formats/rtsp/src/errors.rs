@@ -2,6 +2,7 @@ use std::io;
 
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum RtspMessageError {
@@ -55,6 +56,37 @@ pub enum RtspMessageError {
     InvalidAbsoluteTime,
     #[error("invalid normal play time format")]
     InvalidNPT,
+}
+
+impl Diagnostic for RtspMessageError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Io(ref error) => return error.diagnostic(),
+            Self::Wire(ref error) => return error.diagnostic(),
+            Self::FormatError(_) => reason!("rtsp.format"),
+            Self::LimitExceeded(part) => reason!("rtsp.framing_limit", part),
+            Self::UnknownMethod => reason!("rtsp.unknown_method"),
+            Self::InvalidTarget => reason!("rtsp.target"),
+            Self::UnknownHeader => reason!("rtsp.unknown_header"),
+            Self::UnknownStatusCode(status) => reason!("rtsp.unknown_status", status),
+            Self::UnknownRtspVersion => reason!("rtsp.version"),
+            // An extension header name can be arbitrary peer input.
+            Self::ReservedHeader(_) => reason!("rtsp.reserved_header"),
+            Self::InvalidHeaderValue(_) => reason!("rtsp.header_value"),
+            Self::InvalidBodyText(error) => {
+                reason!("rtsp.body_utf8", valid_up_to = error.valid_up_to())
+            }
+            Self::InvalidRtspMessageFormat(_) => reason!("rtsp.invalid_message"),
+            Self::InvalidInteger { field, .. } => reason!("rtsp.integer", field),
+            Self::InvalidDecimal { field, .. } => reason!("rtsp.decimal", field),
+            Self::InvalidUrl(_) => reason!("rtsp.url"),
+            Self::InvalidInterleavedSign(_) => reason!("rtsp.interleaved_sign"),
+            Self::InvalidInterleavedDataLength(bytes) => reason!("rtsp.interleaved_length", bytes),
+            Self::InvalidSdpRangeAttribute => reason!("rtsp.range"),
+            Self::InvalidAbsoluteTime => reason!("rtsp.absolute_time"),
+            Self::InvalidNPT => reason!("rtsp.npt"),
+        })
+    }
 }
 
 pub type RtspMessageResult<T> = Result<T, RtspMessageError>;

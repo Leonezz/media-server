@@ -16,6 +16,25 @@ mod tests {
     }
 
     #[test]
+    fn invalid_sealed_count_retains_counts_only() {
+        use crate::errors::AmfError;
+        let value = Value::Object {
+            name: Some("PRIVATE_CLASS".into()),
+            sealed_fields_count: 2,
+            entries: vec![("PRIVATE_KEY".into(), Value::String("PRIVATE_VALUE".into()))],
+        };
+        let error = value.encode_to_vec().unwrap_err();
+        assert!(matches!(
+            error,
+            AmfError::Amf3TraitInvalid {
+                entry_count: 1,
+                sealed_count: 2
+            }
+        ));
+        assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
+    }
+
+    #[test]
     fn undefined() {
         assert_eq!(
             encode!(Value::Undefined),

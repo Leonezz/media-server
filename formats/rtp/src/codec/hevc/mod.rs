@@ -519,6 +519,7 @@ pub struct RtpHevcSequencer {
     sps: Option<HevcNalUnit>,
     pps: Option<HevcNalUnit>,
     budget: crate::packet::sequencer::ReassemblyBudget,
+    fragment_gaps: yams_diagnostics::FailureCount,
     ready: Vec<RtpBufferItem>,
 }
 
@@ -532,6 +533,7 @@ impl RtpHevcSequencer {
             sps: None,
             pps: None,
             budget: Default::default(),
+            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -545,6 +547,7 @@ impl RtpHevcSequencer {
             sps: None,
             pps: None,
             budget: Default::default(),
+            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -558,6 +561,7 @@ impl RtpHevcSequencer {
             sps: None,
             pps: None,
             budget: Default::default(),
+            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -667,8 +671,11 @@ impl RtpHevcSequencer {
                         } else {
                             self.current_fu = Some(fu);
                         }
-                    } else {
+                    } else if let Some(count) = self.fragment_gaps.record() {
                         tracing::debug!(
+                            operation = "rtp.hevc_sequence",
+                            code = "rtp.fragment_gap",
+                            count,
                             expected_seq = fu.last_seq.wrapping_add(1),
                             got_seq = pkt.header.sequence_number,
                             "dropping incomplete HEVC FU due to missing RTP sequence"

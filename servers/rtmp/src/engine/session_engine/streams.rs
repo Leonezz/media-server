@@ -213,7 +213,7 @@ impl RtmpSessionEngine {
             return self.handle_play(PlayCommand::new(stream_str, -2, -1, false), header);
         }
 
-        tracing::warn!("unsupported play2 request without streamName");
+        self.ignored_command("rtmp.missing_play_name");
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,
             response_code::NET_STREAM_PLAY_FAILED,
@@ -228,7 +228,6 @@ impl RtmpSessionEngine {
         &mut self,
         _request: DeleteStreamCommand,
     ) -> RtmpServerResult<()> {
-        tracing::info!("rtmp deleteStream request");
         let was_publishing = matches!(self.phase, RtmpEnginePhase::Publishing);
         let was_playing = matches!(self.phase, RtmpEnginePhase::Playing(_));
         if was_publishing || was_playing {
@@ -284,13 +283,13 @@ impl RtmpSessionEngine {
                 None,
             )?;
         } else {
-            tracing::debug!("ignoring pause request outside Playing phase");
+            self.ignored_command("rtmp.not_playing");
         }
         Ok(())
     }
 
     pub(super) fn handle_seek(&mut self, _request: SeekCommand) -> RtmpServerResult<()> {
-        tracing::debug!("rejecting seek on live rtmp stream");
+        self.ignored_command("rtmp.live_seek");
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,
             response_code::NET_STREAM_SEEK_FAILED,

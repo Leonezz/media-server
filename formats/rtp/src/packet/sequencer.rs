@@ -1,4 +1,6 @@
 use super::RtpTrivialPacket;
+#[cfg(feature = "codecs")]
+use crate::errors::ReassemblyError;
 use crate::errors::RtpError;
 use std::{
     cmp,
@@ -71,7 +73,7 @@ pub(crate) struct ReassemblyBudget {
     next_sequence: u16,
     bytes: usize,
     packets: usize,
-    invalid: bool,
+    failure: Option<ReassemblyError>,
 }
 
 #[cfg(feature = "codecs")]
@@ -87,20 +89,29 @@ impl ReassemblyBudget {
                 ..Self::default()
             };
         } else if self.next_sequence != pkt.header.sequence_number {
-            self.invalid = true;
+            self.failure.get_or_insert(ReassemblyError::SequenceGap {
+                expected: self.next_sequence,
+                received: pkt.header.sequence_number,
+            });
         }
         self.next_sequence = pkt.header.sequence_number.wrapping_add(1);
         self.bytes = self.bytes.saturating_add(pkt.payload.len());
         self.packets = self.packets.saturating_add(1);
-        self.invalid |= self.bytes > Self::MAX_BYTES || self.packets > Self::MAX_PACKETS;
+        if self.bytes > Self::MAX_BYTES {
+            self.failure.get_or_insert(ReassemblyError::ByteLimit {
+                limit: Self::MAX_BYTES,
+                bytes: self.bytes,
+            });
+        } else if self.packets > Self::MAX_PACKETS {
+            self.failure.get_or_insert(ReassemblyError::PacketLimit {
+                limit: Self::MAX_PACKETS,
+                packets: self.packets,
+            });
+        }
         if pkt.header.marker {
             self.sample = None;
         }
-        if self.invalid {
-            Err(RtpError::IncompleteAccessUnit)
-        } else {
-            Ok(())
-        }
+        self.failure.map_or(Ok(()), |error| Err(error.into()))
     }
 }
 
@@ -550,16 +561,42 @@ mod tests {
         packet.header.marker = true;
         assert!(matches!(
             budget.admit(&packet),
-            Err(RtpError::IncompleteAccessUnit)
+            Err(RtpError::IncompleteAccessUnit(ReassemblyError::ByteLimit { limit, bytes }))
+                if limit == ReassemblyBudget::MAX_BYTES && bytes == limit + 1
         ));
         budget.admit(&pkt(3)).unwrap();
         let mut suffix = pkt(3);
-        suffix.header.sequence_number = 5;
-        assert!(budget.admit(&suffix).is_err());
-        suffix.header.sequence_number = 6;
-        assert!(budget.admit(&suffix).is_err());
+        for seq in [5, 6] {
+            suffix.header.sequence_number = seq;
+            assert!(matches!(
+                budget.admit(&suffix),
+                Err(RtpError::IncompleteAccessUnit(
+                    ReassemblyError::SequenceGap {
+                        expected: 4,
+                        received: 5
+                    }
+                ))
+            ));
+        }
         suffix.header.timestamp += 1;
         budget.admit(&suffix).unwrap();
+    }
+
+    #[cfg(feature = "codecs")]
+    #[test]
+    fn packet_limit_is_distinct_from_the_byte_limit() {
+        let mut budget = ReassemblyBudget::default();
+        let mut packet = pkt(0);
+        for i in 0..ReassemblyBudget::MAX_PACKETS {
+            packet.header.sequence_number = i as u16;
+            budget.admit(&packet).unwrap();
+        }
+        packet.header.sequence_number += 1;
+        let error = budget.admit(&packet).unwrap_err();
+        assert!(
+            matches!(error, RtpError::IncompleteAccessUnit(ReassemblyError::PacketLimit { limit, packets })
+            if limit == ReassemblyBudget::MAX_PACKETS && packets == limit + 1)
+        );
     }
 
     #[test]

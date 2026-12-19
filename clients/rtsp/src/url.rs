@@ -30,7 +30,7 @@ impl std::fmt::Debug for RtspTargetUrl {
 
 impl RtspTargetUrl {
     pub fn parse(raw: &str) -> RtspClientResult<Self> {
-        let parsed = Url::parse(raw).map_err(|e| RtspClientError::InvalidUrl(e.to_string()))?;
+        let parsed = Url::parse(raw)?;
         let is_tls = match parsed.scheme() {
             "rtsp" => false,
             "rtsps" => true,
@@ -187,6 +187,9 @@ mod tests {
         }
         let error = RtspTargetUrl::parse("https://never_log:password@localhost").unwrap_err();
         assert!(!format!("{error:?}").contains("never_log"));
+        let error = RtspTargetUrl::parse("rtsp://PRIVATE:user@[invalid").unwrap_err();
+        assert!(yams_diagnostics::find_source::<url::ParseError>(&error).is_some());
+        assert!(!format!("{error} {error:?}").contains("PRIVATE"));
         assert_eq!(plain.host, "127.0.0.1");
         assert_eq!(plain.port, 8554);
         assert_eq!(

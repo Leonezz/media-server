@@ -45,6 +45,7 @@ pub(super) struct Transactions {
     auth: Option<ClientAuth>,
     cached_challenge: Option<WwwAuthenticateChallenge>,
     digest_nc: u32,
+    unmatched: yams_diagnostics::FailureCount,
 }
 
 impl Transactions {
@@ -56,6 +57,7 @@ impl Transactions {
             auth,
             cached_challenge: None,
             digest_nc: 0,
+            unmatched: Default::default(),
         }
     }
 
@@ -204,7 +206,13 @@ impl RtspClientEngine {
         tap: &mut T,
     ) -> RtspClientResult<Option<(RtspMethod, Url)>> {
         let Some((slot, mut request)) = self.transactions.take_final(response) else {
-            tracing::debug!(cseq = ?response.headers().cseq(), "ignoring unmatched or provisional RTSP response");
+            if response.status() != RtspStatus::Continue
+                && let Some(count) = self.transactions.unmatched.record()
+            {
+                tracing::debug!(operation = "rtsp.response", code = "rtsp.unmatched_response",
+                    cseq = ?response.headers().cseq(), status = u16::from(response.status()), count,
+                    "Ignoring unmatched RTSP response");
+            }
             return Ok(None);
         };
         if response.status() == RtspStatus::Unauthorized {

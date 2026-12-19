@@ -13,6 +13,21 @@ mod tests {
         }};
     }
 
+    #[test]
+    fn invalid_utf8_keeps_the_bad_offset_without_retaining_input_bytes() {
+        use wire_codec::WireInspect;
+        let input = b"\x06\x11PRIVATE\xff";
+        let report = Value::inspect_bytes(input.as_slice().into());
+        for error in [
+            Value::decode_exact(&input[..]).unwrap_err(),
+            report.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(error, AmfError::InvalidUtf8(e) if e.valid_up_to() == 7));
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        }
+        assert!(!report.tree.diagnostics.is_empty());
+    }
+
     macro_rules! assert_eof {
         ($file:expr) => {
             let err = decode!($file).unwrap_err();
@@ -420,14 +435,12 @@ mod tests {
 
         assert!(matches!(
             decode!("../../test_data/amf3-externalizable.bin").unwrap_err(),
-            AmfError::UnsupportedExternalizable {
-                name
-            } if name == *"ExternalizableTest"
+            AmfError::UnsupportedExternalizable { name_bytes } if name_bytes == "ExternalizableTest".len()
         ));
 
         assert!(matches!(
             decode!("../../test_data/amf3-array-collection.bin").unwrap_err(),
-            AmfError::UnsupportedExternalizable { name } if name == *"flex.messaging.io.ArrayCollection"
+            AmfError::UnsupportedExternalizable { name_bytes } if name_bytes == "flex.messaging.io.ArrayCollection".len()
         ));
     }
 

@@ -167,6 +167,23 @@ impl Reader {
         )
     }
 
+    /// Positions count RTMP chunk bytes after the handshake. A completed
+    /// chunk can already have been consumed when decoding its message fails.
+    pub fn read_context(
+        &self,
+        start: u64,
+        error: &ChunkMessageError,
+    ) -> yams_diagnostics::ContextFrame {
+        use yams_diagnostics::{Diagnostic, frame};
+        frame!(
+            "rtmp.read_chunk",
+            chunk_offset = start,
+            consumed_bytes = self.total_bytes_read(),
+            reserved_bytes = self.incomplete_bytes()
+        )
+        .with_reason(error.diagnostic())
+    }
+
     pub fn incomplete_bytes(&self) -> usize {
         self.reserved
     }
@@ -209,7 +226,10 @@ impl Reader {
         const MAX_CHANNELS: usize = 1024;
         let previous = self.context.get(&csid);
         if previous.is_none() && self.context.len() >= MAX_CHANNELS {
-            return Err(ChunkMessageError::ReassemblyLimit);
+            return Err(ChunkMessageError::ChannelLimit {
+                csid,
+                limit: MAX_CHANNELS,
+            });
         }
         let old = previous
             .and_then(|c| c.incomplete_chunk.as_ref())
@@ -221,7 +241,11 @@ impl Reader {
         };
         let next = self.reserved - old + new;
         if next > MAX_INCOMPLETE_BYTES {
-            return Err(ChunkMessageError::ReassemblyLimit);
+            return Err(ChunkMessageError::ReassemblyLimit {
+                csid,
+                total_bytes: next,
+                limit_bytes: MAX_INCOMPLETE_BYTES,
+            });
         }
         self.reserved = next;
         let raw_chunk = if capture_raw {
@@ -325,9 +349,8 @@ impl Reader {
                         let mut r = ByteReader::from_bytes(bytes);
                         if message_type == RtmpMessageType::AMF3Command && r.has_remaining() {
                             // Leading 0x00 selector byte before AMF3 command values when present
-                            let mut peek = r.clone();
-                            if peek.read_u8().ok() == Some(0) {
-                                let _ = r.read_u8();
+                            if r.peek_u8()? == 0 {
+                                r.read_u8()?;
                             }
                         }
                         RtmpUserMessageBody::S2Command(RtmpS2CCommands::decode_with_tx_context(
@@ -377,9 +400,8 @@ impl Reader {
         let Some(parsed_header) = self.read_message_header(reader, fmt, prev_ext)? else {
             return Ok(None);
         };
-        if prev.is_none() && fmt != 0 {
-            tracing::debug!(csid, fmt, "RTMP chunk stream started without a full header");
-        }
+        // A first delta header can use the zero defaults below. A continuation
+        // requires an existing stream and returns NeedContext before consuming input.
 
         let staged = match parsed_header {
             ParsedChunkHeader::Type0 {
@@ -438,7 +460,7 @@ impl Reader {
             }
             ParsedChunkHeader::Type3 { extended_timestamp } => {
                 let Some(prev_ctx) = prev else {
-                    return Err(ChunkMessageError::NeedContext);
+                    return Err(ChunkMessageError::NeedContext { csid });
                 };
                 let is_continuation = prev_ctx.incomplete_chunk.is_some();
                 if is_continuation {
@@ -744,6 +766,26 @@ mod tests {
     }
 
     #[test]
+    fn stream_limit_is_distinct_from_the_incomplete_byte_budget() {
+        let mut reader = Reader::new();
+        let mut msg = BytesMut::from(&[3, 0, 0, 0, 0, 0, 1, 9, 1, 0, 0, 0, 0][..]);
+        for csid in 64..1088 {
+            reader.context.insert(csid, Default::default());
+        }
+        let error = reader.read_chunk(&mut msg, true).unwrap_err();
+        assert!(matches!(
+            error,
+            ChunkMessageError::ChannelLimit {
+                csid: 3,
+                limit: 1024
+            }
+        ));
+        assert_eq!(reader.total_bytes_read(), 0);
+        assert_eq!(reader.incomplete_bytes(), 0);
+        assert_eq!(msg.len(), 13);
+    }
+
+    #[test]
     fn reassembly_is_bounded_across_csids_and_abort_returns_credit() {
         let mut reader = Reader::new();
         let fragment = |id: u8| {
@@ -758,7 +800,11 @@ mod tests {
         let mut third = fragment(5);
         assert!(matches!(
             reader.read_chunk(&mut third, true),
-            Err(ChunkMessageError::ReassemblyLimit)
+            Err(ChunkMessageError::ReassemblyLimit {
+                csid: 5,
+                total_bytes: 50_331_645,
+                limit_bytes: 33_554_432
+            })
         ));
         assert_eq!(third.len(), 140);
         reader.abort_chunk_message(3);

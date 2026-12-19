@@ -49,7 +49,7 @@ fn read_size_or_index<C: ByteCursor>(cursor: &mut C) -> AmfResult<SizeOrIndex> {
 
 fn read_utf8<C: ByteCursor>(cursor: &mut C, len: usize) -> AmfResult<String> {
     let buf = cursor.bytes(Value::F.string, len)?;
-    Ok(String::from_utf8(buf.to_vec())?)
+    Ok(std::str::from_utf8(&buf)?.to_owned())
 }
 
 fn read_and_record_utf8<C: ByteCursor>(
@@ -133,7 +133,9 @@ fn read_trait<C: ByteCursor>(
 
     if (size & 0b10) != 0 {
         let class_name = read_and_record_utf8(cursor, ctx)?;
-        return Err(AmfError::UnsupportedExternalizable { name: class_name });
+        return Err(AmfError::UnsupportedExternalizable {
+            name_bytes: class_name.len(),
+        });
     }
 
     let is_dynamic = (size & 0b100) != 0;

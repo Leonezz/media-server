@@ -105,7 +105,7 @@ fn write_trait(
 ) -> AmfResult<()> {
     if sealed_count > entries.len() {
         return Err(AmfError::Amf3TraitInvalid {
-            entries: Vec::from(entries),
+            entry_count: entries.len(),
             sealed_count,
         });
     }

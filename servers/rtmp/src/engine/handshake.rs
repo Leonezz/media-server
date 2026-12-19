@@ -109,9 +109,13 @@ impl RtmpServerHandshakeEngine {
                     if self.complex_only {
                         return Err(HandshakeError::DigestError(err));
                     }
-                    tracing::trace!(
-                        "complex handshake digest check failed ({}), falling back to simple handshake",
-                        err
+                    let fallback = HandshakeError::DigestError(err);
+                    yams_diagnostics::log_failure!(
+                        TRACE,
+                        "rtmp.handshake",
+                        &fallback,
+                        yams_diagnostics::Diagnostic::diagnostic_or(&fallback, "rtmp.digest"),
+                        "Using a simple RTMP handshake"
                     );
                     self.encode_simple_s0s1s2(
                         now_epoch_ms,

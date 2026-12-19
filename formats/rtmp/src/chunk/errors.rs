@@ -1,7 +1,8 @@
-use std::{backtrace::Backtrace, io, time::SystemTimeError};
+use std::{io, time::SystemTimeError};
 
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, SourceLocation, reason};
 
 #[derive(Error, Debug)]
 pub enum ChunkMessageError {
@@ -11,35 +12,68 @@ pub enum ChunkMessageError {
     Wire(#[from] WireCodecError),
     #[error("unexpected fmt bits: {0:#b}")]
     UnexpectedFmt(u8),
-    #[error("unknown message type: {type_id}, backtrace: {backtrace}")]
-    UnknownMessageType { type_id: u8, backtrace: Backtrace },
-    #[error("invalid csid: {0}")]
-    InvalidBasicHeader(String),
-    #[error("invalid message header: {0}")]
-    InvalidMessageHead(String),
-    #[error("invalid message body: {0}")]
-    InvalidMessage(String),
-    #[error("need context for chunk message")]
-    NeedContext,
-    #[error("failed to insert context")]
-    AddContextFailed,
+    #[error("unknown message type: {type_id}")]
+    UnknownMessageType { type_id: u8 },
+    #[error("invalid chunk stream ID: {0}")]
+    InvalidBasicHeader(u32),
+    #[error("invalid chunk size: {0}")]
+    InvalidChunkSize(u32),
+    #[error("invalid bandwidth limit type: {0}")]
+    InvalidBandwidthLimit(u8),
+    #[error("missing previous header for chunk stream {csid}")]
+    NeedContext { csid: u32 },
     #[error("unknown event type: {0}")]
     UnknownEventType(u16),
-    #[error("unexpected amf type: {amf_type}, backtrace: {backtrace}")]
+    #[error("unexpected AMF value: {expected}")]
     UnexpectedAmfType {
-        amf_type: String,
-        backtrace: Backtrace,
+        expected: &'static str,
+        origin: SourceLocation,
     },
-    #[error("unexpected command name: {0}")]
-    UnexpectedCommandName(String),
+    #[error("expected RTMP command {0}")]
+    UnexpectedCommandName(&'static str),
     #[error("unknown amf version: {0}")]
     UnknownAmfVersion(u8),
-    #[error("error while read or write meta data message: {0}")]
-    MetaDataError(#[from] amf_formats::errors::AmfError),
+    #[error("AMF processing failed: {0}")]
+    Amf(#[from] amf_formats::errors::AmfError),
     #[error("get system time failed: {0}, this is wired")]
     SystemTimeError(#[from] SystemTimeError),
-    #[error("RTMP incomplete message budget exceeded")]
-    ReassemblyLimit,
+    #[error("RTMP chunk stream {csid} exceeds the {limit} stream limit")]
+    ChannelLimit { csid: u32, limit: usize },
+    #[error("RTMP chunk stream {csid} would reserve {total_bytes} bytes, exceeding {limit_bytes}")]
+    ReassemblyLimit {
+        csid: u32,
+        total_bytes: usize,
+        limit_bytes: usize,
+    },
+}
+
+impl Diagnostic for ChunkMessageError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Io(ref e) => return e.diagnostic(),
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::Amf(ref e) => return e.diagnostic(),
+            Self::UnexpectedFmt(fmt) => reason!("rtmp.invalid_fmt", fmt),
+            Self::UnknownMessageType { type_id } => reason!("rtmp.unknown_message", type_id),
+            Self::InvalidBasicHeader(csid) => reason!("rtmp.invalid_csid", csid),
+            Self::InvalidChunkSize(chunk_size) => reason!("rtmp.invalid_chunk_size", chunk_size),
+            Self::InvalidBandwidthLimit(kind) => reason!("rtmp.invalid_bandwidth_limit", kind),
+            Self::NeedContext { csid } => reason!("rtmp.missing_header", csid),
+            Self::UnknownEventType(event_type) => reason!("rtmp.unknown_event", event_type),
+            Self::UnexpectedAmfType { origin, .. } => {
+                reason!("rtmp.unexpected_amf_type").with_origin(origin)
+            }
+            Self::UnexpectedCommandName(_) => reason!("rtmp.unexpected_command"),
+            Self::UnknownAmfVersion(version) => reason!("rtmp.unknown_amf_version", version),
+            Self::SystemTimeError(_) => reason!("rtmp.clock"),
+            Self::ChannelLimit { csid, limit } => reason!("rtmp.channel_limit", csid, limit),
+            Self::ReassemblyLimit {
+                csid,
+                total_bytes,
+                limit_bytes,
+            } => reason!("rtmp.reassembly_limit", csid, total_bytes, limit_bytes),
+        })
+    }
 }
 
 pub type ChunkMessageResult<T> = Result<T, ChunkMessageError>;
