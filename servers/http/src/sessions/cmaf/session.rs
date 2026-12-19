@@ -85,7 +85,7 @@ impl CmafIngestSession {
         }
 
         let mut data_stream = body.into_data_stream();
-        let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig {
+        let mut demux = Fmp4StreamDemuxEngine::new_cmaf(Fmp4StreamDemuxConfig {
             max_box_size: MAX_INGEST_BOX_BYTES,
             max_buffer_bytes: MAX_INGEST_BUFFER_BYTES,
             max_samples_per_fragment: MAX_INGEST_SAMPLES_PER_FRAGMENT,

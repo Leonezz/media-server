@@ -150,6 +150,7 @@ fn is_video_aset(a: &AdaptationSet) -> bool {
 fn is_audio_aset(a: &AdaptationSet) -> bool {
     matches!(a.content_type, Some(ContentType::Audio))
         || a.audio_sampling_rate.is_some()
+        || !a.audio_channel_configurations.is_empty()
         || a.mime_type
             .as_deref()
             .is_some_and(|m| m.starts_with("audio/"))
@@ -158,6 +159,7 @@ fn is_audio_aset(a: &AdaptationSet) -> bool {
                 .as_deref()
                 .is_some_and(|m| m.starts_with("audio/"))
                 || r.audio_sampling_rate.is_some()
+                || !r.audio_channel_configurations.is_empty()
         })
 }
 

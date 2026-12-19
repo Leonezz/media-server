@@ -255,6 +255,24 @@ define_media_types!(
     ),
     // Audio RTP Payload Format Media Types
     (
+        AUDIO_MPA,
+        Audio,
+        "audio",
+        "MPA",
+        Some(90_000),
+        None,
+        rfc_url!(rfc2250, rfc3551)
+    ),
+    (
+        AUDIO_AC3,
+        Audio,
+        "audio",
+        "ac3",
+        None,
+        None,
+        rfc_url!(rfc4184)
+    ),
+    (
         AUDIO_OPUS,
         Audio,
         "audio",
@@ -345,6 +363,10 @@ pub const SUBTYPE_VP9: &str = VIDEO_VP9::SUBTYPE;
 pub const SUBTYPE_AV1: &str = VIDEO_AV1::SUBTYPE;
 /// RFC 7587 §7.1: `audio/opus` IANA media subtype (`"opus"`).
 pub const SUBTYPE_OPUS: &str = AUDIO_OPUS::SUBTYPE;
+/// RFC 2250 MPEG-1/2 audio elementary streams.
+pub const SUBTYPE_MPA: &str = AUDIO_MPA::SUBTYPE;
+/// RFC 4184 AC-3 (E-AC-3 uses a different payload format).
+pub const SUBTYPE_AC3: &str = AUDIO_AC3::SUBTYPE;
 /// RFC 3640 §4.1: `audio/mpeg4-generic` IANA media subtype (`"mpeg4-generic"`).
 pub const SUBTYPE_MPEG4_GENERIC: &str = AUDIO_MPEG4_GENERIC::SUBTYPE;
 /// RFC 4856 §2.1.10: `audio/PCMU` IANA media subtype (`"PCMU"`).

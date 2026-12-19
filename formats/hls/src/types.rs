@@ -181,6 +181,8 @@ pub struct MediaRendition {
     pub language: Option<String>,
     pub default: bool,
     pub autoselect: bool,
+    /// Quoted CHANNELS parameters, including any codec-specific suffix (e.g. "16/JOC").
+    pub channels: Option<String>,
     pub uri: Option<String>,
 }
 

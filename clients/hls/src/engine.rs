@@ -311,7 +311,7 @@ impl HlsTrackState {
     fn new(role: HlsTrackRole, demux_config: Fmp4StreamDemuxConfig) -> Self {
         Self {
             role,
-            demux: HttpFmp4DemuxEngine::new(demux_config),
+            demux: HttpFmp4DemuxEngine::new_cmaf(demux_config),
             media_url: None,
             last_media: None,
             committed_init: None,

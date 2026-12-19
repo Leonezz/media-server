@@ -148,12 +148,16 @@ fn subscribe(id: u64, stream: &str, name: &str) -> Message {
 }
 
 fn fetch(id: u64, stream: &str) -> Message {
+    fetch_track(id, stream, "video")
+}
+
+fn fetch_track(id: u64, stream: &str, name: &str) -> Message {
     Message::Fetch(FetchRequest {
         request_id: RequestId(id),
         subscriber_priority: Default::default(),
         group_order: GroupOrder::Ascending,
         mode: FetchMode::Standalone {
-            track: track(stream, "video"),
+            track: track(stream, name),
             start: Location::ZERO,
             end: Location {
                 group: GroupId(3),
@@ -506,4 +510,5 @@ async fn aliases_and_fetch_share_the_original_publication_after_one_alias_is_can
 }
 
 mod admission;
+mod audio;
 mod drain;

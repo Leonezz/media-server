@@ -137,6 +137,19 @@ fn unquote(raw: &str, field: FieldSpec) -> HlsFormatResult<&str> {
 }
 
 impl<'a> Attribute<'a> {
+    pub(super) fn channels(
+        self,
+        c: &mut impl TextCursor<'a>,
+        field: FieldSpec,
+    ) -> HlsFormatResult<String> {
+        c.try_map_str(field, self.value, |s| {
+            let inner = unquote(s, field)?;
+            validate_channels(inner)?;
+            Ok(inner.to_owned())
+        })
+        .map_err(|error: HlsFormatError| error.at_byte(c.byte_offset_of(self.value)))
+    }
+
     pub(super) fn quoted(
         self,
         c: &mut impl TextCursor<'a>,
@@ -184,6 +197,14 @@ impl<'a> Attribute<'a> {
         })
         .map_err(|error| error.at_byte(c.byte_offset_of(self.value)))
     }
+}
+
+pub(crate) fn validate_channels(raw: &str) -> HlsFormatResult<()> {
+    let count = raw.split_once('/').map_or(raw, |(count, _)| count);
+    if parse_unsigned_uint::<u64>(count, "CHANNELS")? == 0 {
+        return Err(HlsFormatError::number("CHANNELS", NumberError::Positive));
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_unsigned_uint<N>(raw: &str, context: &'static str) -> HlsFormatResult<N>

@@ -120,6 +120,16 @@ pub enum RtspClientError {
     #[error("no playable or publishable media tracks in SDP")]
     NoSupportedMediaTracks,
 
+    #[error("RTSP publication probe exceeded its budget at {frames} frames and {bytes} bytes")]
+    PublicationProbeLimit { frames: usize, bytes: usize },
+    #[error("missing configuration for the expected RTSP {media} track before ANNOUNCE")]
+    MissingTrackConfig { media: &'static str },
+    #[error("no announced RTSP track for {codec} (configuration={configuration})")]
+    UnannouncedTrack {
+        codec: &'static str,
+        configuration: bool,
+    },
+
     #[error("unexpected EOF during RTSP {0}")]
     UnexpectedEof(&'static str),
 
@@ -171,6 +181,20 @@ impl Diagnostic for RtspClientError {
                 reason!("rtsp.transport", method = *method)
             }
             Self::NoSupportedMediaTracks => reason!("rtsp.no_tracks"),
+            Self::PublicationProbeLimit { frames, bytes } => {
+                reason!("rtsp.probe_limit", frames = *frames, bytes = *bytes)
+            }
+            Self::MissingTrackConfig { media } => {
+                reason!("rtsp.missing_track_config", media = *media)
+            }
+            Self::UnannouncedTrack {
+                codec,
+                configuration,
+            } => reason!(
+                "rtsp.unannounced_track",
+                codec = *codec,
+                configuration = *configuration
+            ),
             Self::UnexpectedEof(stage) => reason!("rtsp.unexpected_eof", stage = *stage),
             Self::ReadIdleTimeout(timeout) => {
                 reason!("client.read_timeout", timeout_ms = millis(timeout))

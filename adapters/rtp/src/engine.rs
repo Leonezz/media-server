@@ -10,6 +10,7 @@ use media_core::MediaFrame;
 use rtp_formats::{
     codec::{
         av1::{RtpAv1Packetizer, RtpAv1Sequencer},
+        framed_audio::FramedAudioPacketizer,
         h264::packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
         hevc::{RtpHevcPacketizer, RtpHevcSequencer},
         mpeg4_generic::packet::{
@@ -22,7 +23,10 @@ use rtp_formats::{
     packet::{
         RtpTrivialPacket,
         packetizer::RtpTrivialPacketPacketizer,
-        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog},
+        sequencer::{
+            RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer, RtpTrivialSequencer,
+            SequencerGapWatchdog,
+        },
     },
 };
 use sdp_formats::{
@@ -34,7 +38,9 @@ use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},
-    extract_inband_video_config, frame_from_rtp, media_frame_to_rtp_packetizer_item,
+    extract_inband_video_config, frame_from_rtp,
+    framed_audio::{AudioSequencer, AudioSpec},
+    media_frame_to_rtp_packetizer_item,
     sdp::{PreparedPayload, RtpTrackSpec},
 };
 
@@ -69,10 +75,8 @@ struct IngestSourceConfig {
     max_gap_wait: Duration,
 }
 
-/// Pure Sans-I/O RTP -> `MediaFrame` track depacketization engine supporting all 7 codecs
-/// (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`, `mpeg4-generic` AAC, `Opus`), sequence reordering,
-/// monotonic gap-skipping watchdog, out-of-band SDP `fmtp` sequence header emission, and
-/// deduplicated in-band `VideoConfig` extraction.
+/// Reorder one RTP track, recover from gaps, and deliver each effective
+/// out-of-band or in-band configuration before the frames that depend on it.
 pub struct RtpIngestTrackEngine {
     source_config: Box<IngestSourceConfig>,
     rejected: FailureCount,
@@ -91,6 +95,7 @@ pub struct RtpIngestTrackEngine {
     pending_initial_config: Option<MediaFrame>,
     aac_channels: ChannelLayout,
     last_inband_config_sig: Option<Vec<u8>>,
+    last_audio_config: Option<AudioConfig>,
     last_dimensions: Option<(u32, u32)>,
 }
 
@@ -144,6 +149,7 @@ impl RtpIngestTrackEngine {
             pending_initial_config,
             aac_channels,
             last_inband_config_sig: None,
+            last_audio_config: None,
             last_dimensions,
         })
     }
@@ -182,6 +188,26 @@ impl RtpIngestTrackEngine {
         now: Instant,
         packet: RtpTrivialPacket,
     ) -> RtpAdapterResult<RtpIngestOutput> {
+        let expected = self.source_config.rtpmap.payload_type;
+        let received = packet.header.payload_type();
+        if received != expected {
+            let error = rtp_formats::errors::RtpError::UnexpectedPayloadType { expected, received };
+            if let Some(count) = self.rejected.record() {
+                tracing::debug!(
+                    operation = "rtp.ingest",
+                    code = "rtp.unexpected_payload_type",
+                    sequence = packet.header.sequence_number,
+                    expected,
+                    received,
+                    count,
+                    "RTP packet did not match the negotiated track"
+                );
+            }
+            return Ok(RtpIngestOutput {
+                rejected_packets: vec![(packet.header.sequence_number, error)],
+                ..Default::default()
+            });
+        }
         let ssrc = packet.header.ssrc;
         if let Some(previous) = self.ssrc
             && previous != ssrc
@@ -318,6 +344,23 @@ impl RtpIngestTrackEngine {
                 continue;
             };
             self.latest_pts_ns = self.latest_pts_ns.max(pts_ns);
+            if let RtpBufferItem::Audio(RtpBufferAudioItem::Inband { config, format, .. }) = &item
+                && !self
+                    .last_audio_config
+                    .as_ref()
+                    .is_some_and(|old| old.same_stream_config(config))
+            {
+                self.last_audio_config = Some(config.clone());
+                out.inband_config_updated = true;
+                out.frames.push(RtpIngestFrame {
+                    frame: MediaFrame::AudioConfig {
+                        timestamp_nano: pts_ns,
+                        audio_format: *format,
+                        config: Box::new(config.clone()),
+                    },
+                    rtp_timestamp: Some(item_rtp_ts),
+                });
+            }
             if let Some(initial_cfg) = self.pending_initial_config.take() {
                 out.frames.push(RtpIngestFrame {
                     frame: initial_cfg,
@@ -365,6 +408,7 @@ impl RtpIngestTrackEngine {
             })
         };
         match payload {
+            PreparedPayload::FramedAudio(spec) => Ok((Box::new(AudioSequencer::new(spec)), None)),
             PreparedPayload::H264 { params, config } => Ok((
                 Box::new(RtpH264Sequencer::try_from(params.as_ref())?),
                 config.map(video),
@@ -422,10 +466,10 @@ struct PendingSample {
     offset: u32,
 }
 
-/// Pure Sans-I/O `MediaFrame` -> RTP packetization engine supporting all 7 codecs
-/// (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`, `mpeg4-generic` AAC, `Opus`).
+/// Pure Sans-I/O `MediaFrame` -> RTP packetization engine.
 pub struct RtpEgressTrackEngine {
     packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync>,
+    framed_audio: Option<AudioSpec>,
     ssrc: u32,
     payload_type: u8,
     clock_rate: u64,
@@ -451,7 +495,18 @@ impl RtpEgressTrackEngine {
         let payload_type = rtp_formats::header::PayloadType::try_from(rtpmap.payload_type)?;
         let clock_rate = rtpmap.clock_rate;
         let payload = RtpTrackSpec::validate(None, rtpmap, fmtp)?;
+        let mut framed_audio = None;
         let packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync> = match payload {
+            PreparedPayload::FramedAudio(spec) => {
+                framed_audio = Some(spec);
+                Box::new(FramedAudioPacketizer::try_new(
+                    spec.format,
+                    mtu,
+                    ssrc,
+                    payload_type,
+                    clock_rate,
+                )?)
+            }
             PreparedPayload::H264 { params, .. } => {
                 let mode = params.packetization_mode.unwrap_or_default();
                 let mut p = RtpH264PacketPacketizer::new(mtu, mode, ssrc);
@@ -479,6 +534,7 @@ impl RtpEgressTrackEngine {
             next_sequence: packetizer.rtp_header().sequence_number,
             pending: None,
             packetizer,
+            framed_audio,
             ssrc,
             payload_type: payload_type.into(),
             clock_rate,
@@ -515,6 +571,11 @@ impl RtpEgressTrackEngine {
         if frame.retained_bytes() > MAX_SAMPLE_BYTES {
             return Err(RtpAdapterError::SampleTooLarge);
         }
+        if let Some(spec) = self.framed_audio {
+            spec.check_egress(&frame)
+                .diagnose(RtpAdapterError::ConfigureTrack)?;
+            return Ok(());
+        }
         let item = media_frame_to_rtp_packetizer_item(frame).ctx(
             RtpAdapterError::ConfigureTrack,
             |error| {
@@ -550,17 +611,6 @@ impl RtpEgressTrackEngine {
         if frame.is_sequence_header() {
             return self.cache_config(frame);
         }
-        if let MediaFrame::Audio { frame_info, .. } = &frame
-            && !matches!(
-                frame_info.codec_id,
-                codec_common::audio::AudioCodecCommon::OPUS
-                    | codec_common::audio::AudioCodecCommon::AAC
-            )
-        {
-            return Err(
-                rtp_formats::errors::RtpError::UnsupportedAudioCodec(frame_info.codec_id).into(),
-            );
-        }
         let bytes = frame.payload_bytes_len();
         if bytes > MAX_SAMPLE_BYTES
             || bytes
@@ -571,6 +621,29 @@ impl RtpEgressTrackEngine {
                     .saturating_mul(MAX_SAMPLE_PACKETS)
         {
             return Err(RtpAdapterError::SampleTooLarge);
+        }
+        if let Some(spec) = self.framed_audio {
+            spec.check_egress(&frame)
+                .ctx(RtpAdapterError::PacketizeSample, |e| {
+                    frame!(
+                        "rtp.audio_packetize",
+                        ssrc = self.ssrc,
+                        pt = self.payload_type,
+                        pts_ns = frame.get_presentation_timestamp_ns(),
+                        bytes = bytes
+                    )
+                    .with_reason(e.diagnostic())
+                })?;
+        } else if let MediaFrame::Audio { frame_info, .. } = &frame
+            && !matches!(
+                frame_info.codec_id,
+                codec_common::audio::AudioCodecCommon::OPUS
+                    | codec_common::audio::AudioCodecCommon::AAC
+            )
+        {
+            return Err(
+                rtp_formats::errors::RtpError::UnsupportedAudioCodec(frame_info.codec_id).into(),
+            );
         }
         if matches!(&frame,MediaFrame::Audio{frame_info,..} if frame_info.codec_id==codec_common::audio::AudioCodecCommon::OPUS)
             && bytes > self.mtu - 12
@@ -756,6 +829,47 @@ mod tests {
             .marker(true)
             .build();
         RtpTrivialPacket::new(header, Bytes::from_static(payload))
+    }
+
+    #[test]
+    fn ac3_refreshes_the_stream_record_for_bitrate_or_bitstream_mode_changes() {
+        use codec_common::audio::Ac3Config;
+        use rtp_formats::codec::framed_audio::{Ac3FrameType, Ac3Payload};
+        let data = Bytes::from_static(include_bytes!("../../../codec/ac3/tests/surround.ac3"));
+        let config = AudioConfig::from_inband_frame(AudioCodecCommon::AC3, data.clone()).unwrap();
+        let map = crate::sdp::RtpMediaParameters::from_audio_config(&config)
+            .unwrap()
+            .rtpmap;
+        let payload = Ac3Payload {
+            ft: Ac3FrameType::Complete,
+            nf: 1,
+            data,
+        }
+        .encode_to_bytes()
+        .unwrap();
+        for (bsmod, bit_rate_code) in [(0, 8), (1, 6)] {
+            let old =
+                AudioConfig::Ac3(Ac3Config::try_new(0, 8, bsmod, 7, true, bit_rate_code).unwrap());
+            assert!(old.same_decoder_config(&config));
+            let mut ingest = RtpIngestTrackEngine::from_sdp(
+                SDPMediaType::Audio,
+                &map,
+                None,
+                64,
+                Duration::from_millis(20),
+            )
+            .unwrap();
+            ingest.last_audio_config = Some(old);
+            let mut packet = rtp_packet(1, 1, 0, map.payload_type, &[]);
+            packet.payload = payload.clone();
+            let out = ingest.push_rtp(Instant::now(), packet).unwrap();
+            assert!(out.inband_config_updated);
+            assert!(matches!(
+                out.into_media_frames().as_slice(),
+                [MediaFrame::AudioConfig { config: current, .. }, MediaFrame::Audio { .. }]
+                    if current.same_stream_config(&config)
+            ));
+        }
     }
 
     #[test]

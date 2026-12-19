@@ -75,7 +75,7 @@ impl TryFrom<u8> for AudioPacketType {
             4 => Ok(Self::MultichannelConfig),
             5 => Ok(Self::MultiTrack),
             7 => Ok(Self::ModEx),
-            _ => Err(FLVError::UnknownAVCPacketType(value)),
+            _ => Err(FLVError::UnknownAudioPacketType(value)),
         }
     }
 }
@@ -202,6 +202,8 @@ pub struct AudioTrackInfo {
 
 #[derive(Debug, Clone, Default, WireSchema)]
 #[wire(name = "ex_audio_tag_header")]
+#[wire_scope(flags)]
+#[wire_transient(sound_format)]
 #[wire_transient(mod_ex_data_size)]
 #[wire_transient(mod_ex_data)]
 #[wire_computed(timestamp_nano)]

@@ -9,11 +9,11 @@ pub use file::{Mp4Muxer, RemuxSample};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 
-use std::{io::Write, num::NonZeroU32};
+use std::{io::Write, num::NonZeroU32, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
 use codec_common::{
-    audio::{AudioCodecCommon, AudioFrameInfo},
+    audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
     video::{VideoCodecCommon, VideoFrameUnit},
 };
 use media_core::MediaFrame;
@@ -64,12 +64,11 @@ fn encode_video_sample_payload(
     Ok(buf.freeze())
 }
 
-pub(crate) fn build_mux_audio_config(
-    config: &codec_common::audio::AudioConfig,
-) -> Mp4AdapterResult<MuxAudioConfig> {
+pub(crate) fn build_mux_audio_config(config: &AudioConfig) -> Mp4AdapterResult<MuxAudioConfig> {
     let (entry, timescale) = encode_audio_sample_entry(0, config)?;
     let (default_sample_ticks, is_opus) = audio_default_sample_ticks(config);
     Ok(MuxAudioConfig {
+        config: Arc::new(config.clone()),
         codec: AudioCodecCommon::from(config),
         entry,
         timescale,
@@ -89,6 +88,7 @@ pub(crate) struct MuxVideoConfig {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MuxAudioConfig {
+    pub(crate) config: Arc<AudioConfig>,
     pub(crate) codec: AudioCodecCommon,
     pub(crate) entry: SampleEntry,
     pub(crate) timescale: NonZeroU32,
@@ -97,15 +97,29 @@ pub(crate) struct MuxAudioConfig {
 }
 
 impl MuxAudioConfig {
+    /// In-band headers must describe the same stream as the stsd we emit.
+    fn validate_sample(&self, payload: &Bytes) -> Mp4AdapterResult<()> {
+        if !matches!(self.codec, AudioCodecCommon::MP3 | AudioCodecCommon::AC3) {
+            return Ok(());
+        }
+        let actual = AudioConfig::from_inband_frame(self.codec, payload.clone())?;
+        if !self.config.same_stream_config(&actual) {
+            return Err(Mp4AdapterError::AudioConfigMismatch {
+                codec: self.codec.get_codec_name(),
+            });
+        }
+        Ok(())
+    }
+
     fn audio_edit(&self, info: &AudioFrameInfo) -> Mp4AdapterResult<Option<timing::AudioEdit>> {
         let Some(window) = info.presentation else {
             return Ok(None);
         };
-        if self.codec != AudioCodecCommon::AAC
+        if self.codec == AudioCodecCommon::OPUS
             || info.format.sample_rate.as_hz() != self.timescale.get()
         {
             return Err(Mp4AdapterError::InvalidSampleTable(
-                "audio presentation requires the configured AAC sample clock".into(),
+                "audio presentation requires a matching non-Opus sample clock".into(),
             ));
         }
         let media_time = i64::try_from(window.skip_samples).map_err(|_| {
@@ -194,7 +208,11 @@ impl<W: Write> Fmp4Muxer<W> {
         Self {
             writer,
             config,
-            mux: FragmentMux::new(TrackSelection::Configured, config.max_fragment_bytes),
+            mux: FragmentMux::new(
+                TrackSelection::Configured,
+                config.max_fragment_bytes,
+                InitKind::Fmp4,
+            ),
         }
     }
 
@@ -203,7 +221,7 @@ impl<W: Write> Fmp4Muxer<W> {
             return Ok(());
         }
         let prepared_init = (!self.mux.initialized())
-            .then(|| self.mux.prepare_init(InitKind::Fmp4))
+            .then(|| self.mux.prepare_init())
             .transpose()?;
         let fragments = self.mux.flush_with_init(prepared_init.as_ref(), boundary)?;
         if let Some(init) = prepared_init {

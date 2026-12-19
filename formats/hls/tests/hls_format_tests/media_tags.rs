@@ -188,6 +188,7 @@ seg_20.m4s
         language: None,
         default: false,
         autoselect: false,
+        channels: None,
         uri: None,
     });
     assert!(empty_group_master.validate().is_err());

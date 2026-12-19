@@ -5,7 +5,7 @@ use media_core::MediaFrame;
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::encode_video_sample_entry,
+    track::{encode_video_sample_entry, supports_cmaf_audio_codec},
 };
 
 use super::{
@@ -145,6 +145,21 @@ impl FragmentMux {
             TrackSelection::Configured => (true, true),
             TrackSelection::Expected { video, audio, .. } => (video, audio),
         };
+        if audio && matches!(self.kind, super::InitKind::Cmaf) {
+            let codec = match frame {
+                MediaFrame::AudioConfig { config, .. } => Some(config.as_ref().into()),
+                MediaFrame::Audio { frame_info, .. } => Some(frame_info.codec_id),
+                _ => None,
+            };
+            if let Some(codec) = codec
+                && !supports_cmaf_audio_codec(codec)
+            {
+                return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                    "CMAF audio profile for {}",
+                    codec.get_codec_name()
+                )));
+            }
+        }
         match frame {
             MediaFrame::VideoConfig {
                 config, layer_id, ..
@@ -250,6 +265,7 @@ impl FragmentMux {
                     return self.unconfigured_sample("audio");
                 };
                 require_codec(cfg.codec, frame_info.codec_id)?;
+                cfg.validate_sample(payload)?;
                 let raw_ts = frame_info.timestamp_nano;
                 let clock = self.audio.clock.unwrap_or_else(|| {
                     let video_end = self.base_ns.map(|base| {

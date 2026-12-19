@@ -1,7 +1,5 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireInspectWith,
-};
+use wire_codec::{BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
 
 use crate::{errors::FLVError, tag::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader};
 
@@ -16,11 +14,8 @@ impl WireInspect for AudioTagHeader {
         if c.peek_up_to(&mut first) == 0 {
             return Err(FLVError::Wire(wire_codec::WireCodecError::eof_bytes(1, 0)));
         }
-        if ((first[0] >> 4) & 0b1111) == 9 {
-            let ex_header = c.scope(Self::F.enhanced, |ec| {
-                let header = ec.u8(Self::F.enhanced)?;
-                ExAudioTagHeader::decode_wire_with(ec, header)
-            })?;
+        if first[0] >> 4 == ExAudioTagHeader::SOUND_FORMAT_EX_HEADER {
+            let ex_header = c.scope(Self::F.enhanced, ExAudioTagHeader::decode_wire)?;
             return Ok(AudioTagHeader::Enhanced(ex_header));
         }
 

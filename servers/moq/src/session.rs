@@ -35,6 +35,7 @@ use crate::{
 // Bound the final QUIC acknowledgement wait even if unrelated control
 // traffic keeps the connection alive after the publication has ended.
 const SUBSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const UNSUPPORTED_AUDIO: &str = "unsupported audio codec";
 
 pub enum SessionInput {
     ConnectionEvent(Box<ConnectionEvent>),

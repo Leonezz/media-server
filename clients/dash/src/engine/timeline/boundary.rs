@@ -323,6 +323,17 @@ pub(super) fn frame_ticks(source: &Selection<'_>) -> u64 {
 
     let codec = rep.codecs.as_deref().or(aset.codecs.as_deref());
     let codec_lc = codec.map(str::to_ascii_lowercase);
+    let sampling_rate = rep.audio_sampling_rate.or(aset.audio_sampling_rate);
+    if codec_lc.as_deref() == Some("ac-3") {
+        // Each AC-3 sync frame carries six 256-sample blocks. A template's
+        // timescale can differ from the sample rate (e.g. milliseconds).
+        return match sampling_rate {
+            Some(rate) if rate > 0 => {
+                u64::try_from((1536 * scale).div_ceil(u128::from(rate))).unwrap_or(0)
+            }
+            _ => fallback_subsegment_ticks(tpl),
+        };
+    }
     if codec_lc
         .as_deref()
         .is_some_and(|c| c == "opus" || c.starts_with("opus."))
@@ -343,7 +354,6 @@ pub(super) fn frame_ticks(source: &Selection<'_>) -> u64 {
             .as_deref()
             .is_some_and(|c| c == "mp4a.40.2" || c.starts_with("mp4a"));
 
-    let sampling_rate = rep.audio_sampling_rate.or(aset.audio_sampling_rate);
     if let Some(rate) = sampling_rate.filter(|&rate| is_aac && rate != 0) {
         let rate_u = u128::from(rate);
         let aligned = |samples: u128| {

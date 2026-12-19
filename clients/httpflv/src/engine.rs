@@ -631,7 +631,7 @@ mod tests {
         ];
         let tags: Vec<FLVTag> = input_frames
             .iter()
-            .map(|f| flv_adapter::media_frame_to_flv_tag_with_options(f, 4, true).unwrap())
+            .map(|f| flv_adapter::media_frame_to_flv_tag(f, 4).unwrap())
             .collect();
         let wire = encode_flv_stream(true, true, &tags);
 

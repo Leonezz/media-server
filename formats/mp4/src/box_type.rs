@@ -15,6 +15,7 @@ pub enum BoxSpec {
     Av1Isobmff,
     VpCodecIsobmff,
     OpusIsobmff,
+    EtsiTs102366,
     Cta861_3,
     QuickTime,
     Unknown,
@@ -115,6 +116,8 @@ pub enum BoxType {
     Esds,
     Opus,
     DOps,
+    Ac3,
+    Dac3,
 
     // Visual, color, HDR, bitrate, and audio layout child boxes
     Pasp,
@@ -252,6 +255,8 @@ static CATALOG: &[BoxCatalogRow] = &[
     row(BoxType::Esds, FourCC::ESDS, Iso14496_14, true, false),
     row(BoxType::Opus, FourCC::OPUS, OpusIsobmff, false, true),
     row(BoxType::DOps, FourCC::DOPS, OpusIsobmff, false, false),
+    row(BoxType::Ac3, FourCC::AC_3, EtsiTs102366, false, true),
+    row(BoxType::Dac3, FourCC::DAC3, EtsiTs102366, false, false),
     // Visual, color, HDR, bitrate, and audio layout child boxes
     row(BoxType::Pasp, FourCC::PASP, Iso14496_12, false, false),
     row(BoxType::Btrt, FourCC::BTRT, Iso14496_12, false, false),

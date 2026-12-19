@@ -2,10 +2,11 @@
 use std::time::{Instant, SystemTime};
 
 use client_utils::tap::{TapEvent, TapQosEvent, TapUnitId, WireTap};
-use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use codec_common::video::VideoCodecCommon;
 use media_core::MediaFrame;
-use rtp_formats::packet::RtpTrivialPacket;
+use rtp_formats::{packet::RtpTrivialPacket, payload_types::RtpAudioCodec};
 use smallvec::SmallVec;
+use webrtc_proto::negotiate::whip_audio_codec;
 
 use super::{
     WebRtcClientEngine,
@@ -50,6 +51,22 @@ impl Publisher {
     }
 }
 
+impl WebRtcClientEngine {
+    /// Check every declaration and packet, including a track that appears after
+    /// probing or alongside video. Generic RTP support does not imply WHIP support.
+    pub(crate) fn frame_audio_codec(
+        frame: &MediaFrame,
+    ) -> WebRtcClientResult<Option<RtpAudioCodec>> {
+        let codec = match frame {
+            MediaFrame::Metadata { metadata, .. } => metadata.audio_codec,
+            MediaFrame::AudioConfig { config, .. } => Some(config.as_ref().into()),
+            MediaFrame::Audio { frame_info, .. } => Some(frame_info.codec_id),
+            _ => None,
+        };
+        Ok(codec.map(whip_audio_codec).transpose()?)
+    }
+}
+
 impl<T: WireTap> WebRtcClientEngine<T> {
     /// Start a WHIP frame and queue at most one batch of protected packets.
     /// Resume unfinished frames with advance_media before accepting new input.
@@ -60,6 +77,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         if tx.pending.is_some() {
             return Err(rtp_adapter::errors::RtpAdapterError::PendingSample.into());
         }
+        let audio_codec = WebRtcClientEngine::frame_audio_codec(&frame)?;
         // Prime packetizers even before DTLS completes without advancing sequence numbers.
         if matches!(frame, MediaFrame::VideoConfig { .. }) {
             return tx.cache_config(frame);
@@ -83,9 +101,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 layer.egress.begin_frame(frame)?;
                 layer.rid.clone()
             }
-            MediaFrame::Audio { frame_info, .. }
-                if frame_info.codec_id == AudioCodecCommon::OPUS =>
-            {
+            MediaFrame::Audio { .. } if audio_codec == Some(RtpAudioCodec::Opus) => {
                 let Some(audio) = &mut tx.audio else {
                     return Ok(());
                 };

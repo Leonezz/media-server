@@ -43,6 +43,9 @@ pub enum RtmpServerError {
     #[error("RTMP media multiplexing failed")]
     FlvMux,
     #[context]
+    #[error("RTMP viewer did not negotiate the audio codec")]
+    UnsupportedPlaybackAudio,
+    #[context]
     #[error("RTMP media tag encoding failed")]
     EncodeFlvTag,
     #[error("stream center operation error: {0}")]
@@ -85,7 +88,7 @@ impl RtmpServerError {
             Self::ChunkMessage(e) => e.diagnostic_or("rtmp.chunk"),
             Self::Aggregate(e) => e.diagnostic_or("rtmp.invalid_aggregate"),
             Self::FlvDemux(e) => e.diagnostic_or("rtmp.flv_demux"),
-            Self::FlvMux(e) => e.diagnostic_or("rtmp.flv_mux"),
+            Self::FlvMux(e) | Self::UnsupportedPlaybackAudio(e) => e.diagnostic_or("rtmp.flv_mux"),
             Self::EncodeFlvTag(e) => e.diagnostic_or("rtmp.flv_tag"),
             Self::StreamCenterError(error) => error.reason(),
             Self::Publish(error) => error.reason(),

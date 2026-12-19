@@ -521,10 +521,11 @@ fn test_enhanced_flv_without_mod_ex_writes_direct_fourcc_header_for_mpegts_js() 
         ),
         payload: Bytes::from_static(&[0xFC, 0xAA, 0xBB]),
     };
-    let no_modex_wire = media_frame_to_flv_tag_with_options(&opus_frame, 4, false)
-        .unwrap()
-        .encode_to_bytes()
-        .unwrap();
+    let no_modex_wire =
+        media_frame_to_flv_tag_with_options(&opus_frame, 4, FlvMuxOptions::enhanced(false))
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
     // 11-byte FLVTagHeader, then body[0] = 0x91 (SoundFormat=9 ExHeader, PacketType=1 CodedFrames),
     // body[1..5] = b"Opus", body[5..] = payload
     assert_eq!(no_modex_wire[11], 0x91);
@@ -590,7 +591,9 @@ fn conflicting_video_declaration_reports_only_codec_names() {
             frame: Bytes::from_static(b"PRIVATE_VIDEO"),
         },
     };
-    let error = FlvMuxState::default().mux(&frame, true).unwrap_err();
+    let error = FlvMuxState::default()
+        .mux(&frame, FlvMuxOptions::enhanced(true))
+        .unwrap_err();
     assert!(matches!(
         error,
         FlvAdapterError::VideoCodecMismatch {
@@ -649,12 +652,13 @@ fn signed_avc_composition_round_trips_with_declared_width() {
         assert_eq!(frame.get_decode_timestamp_ns(), 100_000_000);
         assert_eq!(frame.get_presentation_timestamp_ns(), 80_000_000);
         assert!(matches!(
-            mux.mux(&frame, true),
+            mux.mux(&frame, FlvMuxOptions::enhanced(true)),
             Err(FlvAdapterError::MissingNaluLength(VideoCodecCommon::AVC))
         ));
-        mux.mux(&cfg, true).unwrap();
+        mux.mux(&cfg, FlvMuxOptions::enhanced(true)).unwrap();
         assert_eq!(
-            mux.mux(&frame, true)
+            mux.mux(&frame, FlvMuxOptions::enhanced(true))
+                .unwrap()
                 .unwrap()
                 .body_with_filter
                 .encode_to_bytes()
@@ -669,7 +673,7 @@ fn signed_avc_composition_round_trips_with_declared_width() {
         ] {
             frame.set_decode_timestamp_ns(9_000_000_000_000);
             frame.set_presentation_timestamp_ns((9_000_000 + offset) as u64 * 1_000_000);
-            let result = mux.mux(&frame, false);
+            let result = mux.mux(&frame, FlvMuxOptions::enhanced(false));
             if valid {
                 result.unwrap();
             } else {
@@ -702,4 +706,133 @@ fn legacy_seek_command_does_not_invalidate_track_zero() {
             .as_slice(),
         [MediaFrame::Video { .. }]
     ));
+}
+
+fn mp3_frame(header: [u8; 4], len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    bytes[..4].copy_from_slice(&header);
+    bytes
+}
+
+#[test]
+fn inband_mp3_reconfiguration_is_atomic_and_vbr_does_not_repeat_headers() {
+    let first = mp3_frame([0xff, 0xfb, 0xa4, 0x44], 480);
+    let second = mp3_frame([0xff, 0xfb, 0x96, 0x04], 385);
+    let low = mp3_frame([0xff, 0xf3, 0x84, 0xc0], 192);
+    let mut state = FlvDemuxState::default();
+    let demux = |state: &mut FlvDemuxState, data: &[&[u8]]| {
+        state.demux_body(FLVTagType::Audio, 11, data.concat().into())
+    };
+    let err = demux(&mut state, &[&[0x2f], &first, &second[..20]]).unwrap_err();
+    assert!(matches!(err, FlvAdapterError::DecodeAudioConfig(_)));
+    assert!(err.diagnostic().is_some());
+    let frames = demux(&mut state, &[&[0x2f], &first, &second]).unwrap();
+    let [config, a, b] = frames.as_slice() else {
+        panic!()
+    };
+    assert!(
+        matches!(config, MediaFrame::AudioConfig { audio_format, .. }
+        if audio_format.sample_rate.as_hz() == 48000)
+    );
+    assert_eq!(a.get_decode_timestamp_ns(), 11_000_000);
+    assert_eq!(b.get_decode_timestamp_ns(), 35_000_000);
+    assert!(
+        matches!(b, MediaFrame::Audio {frame_info, ..} if frame_info.duration_nano.unwrap().get() == 24_000_000)
+    );
+    let mut mux = FlvMuxState::default();
+    for (options, prefix) in [
+        (FlvMuxOptions::STANDARD, &b"\x2f"[..]),
+        (FlvMuxOptions::enhanced(false), &b"\x91.mp3"[..]),
+    ] {
+        assert!(mux.mux(config, options).unwrap().is_none());
+        let tag = mux.mux(a, options).unwrap().unwrap();
+        assert_eq!(
+            tag.body_with_filter.encode_to_bytes().unwrap(),
+            [prefix, &first].concat()
+        );
+    }
+    assert_eq!(demux(&mut state, &[b"\x91.mp3", &second]).unwrap().len(), 1);
+    let mut mislabeled = a.clone();
+    let MediaFrame::Audio { payload, .. } = &mut mislabeled else {
+        panic!()
+    };
+    *payload = Bytes::copy_from_slice(&low);
+    assert!(matches!(
+        mux.mux(&mislabeled, FlvMuxOptions::STANDARD),
+        Err(FlvAdapterError::AudioConfigMismatch(AudioCodecCommon::MP3))
+    ));
+    assert!(mux.mux(b, FlvMuxOptions::STANDARD).unwrap().is_some());
+    assert!(matches!(
+        demux(&mut state, &[&[0xef], &first]),
+        Err(FlvAdapterError::AudioConfigMismatch(_))
+    ));
+    let changed = demux(&mut state, &[b"\x91.mp3", &low]).unwrap();
+    assert!(
+        matches!(changed.as_slice(), [MediaFrame::AudioConfig {audio_format, ..}, MediaFrame::Audio { .. }]
+        if audio_format.sample_rate.as_hz() == 24000 && audio_format.channels.count() == 1)
+    );
+    let eight = mp3_frame([0xff, 0xe3, 0x48, 0xc0], 288);
+    let changed = demux(&mut state, &[&[0xe6], &eight]).unwrap();
+    assert!(
+        mux.mux(&changed[0], FlvMuxOptions::STANDARD)
+            .unwrap()
+            .is_none()
+    );
+    let tag = mux
+        .mux(&changed[1], FlvMuxOptions::STANDARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tag.body_with_filter.encode_to_bytes().unwrap()[0] >> 4, 14);
+}
+
+#[test]
+fn ffmpeg_ac3_signals_are_validated_before_exposing_the_first_sample() {
+    let raw = include_bytes!("../../../codec/ac3/tests/surround.ac3");
+    let packet = [b"\x91ac-3".as_slice(), raw].concat();
+    for mask in [0x060f_u32, 0x003f] {
+        let mut state = FlvDemuxState::default();
+        let mut push =
+            |data: &[u8]| state.demux_body(FLVTagType::Audio, 10, Bytes::copy_from_slice(data));
+        assert!(push(b"\x90ac-3").unwrap().is_empty());
+        assert!(push(b"\x94ac-3\x01\x02\0\0\0\x03").unwrap().is_empty());
+        assert!(matches!(
+            push(&packet),
+            Err(FlvAdapterError::AudioConfigMismatch(AudioCodecCommon::AC3))
+        ));
+        assert!(
+            push(&[b"\x94ac-3\x01\x06".as_slice(), &mask.to_be_bytes()].concat())
+                .unwrap()
+                .is_empty()
+        );
+        let mut corrupt = packet.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            push(&corrupt),
+            Err(FlvAdapterError::DecodeAudioConfig(_))
+        ));
+        let frames = push(&packet).unwrap();
+        let [config, audio] = frames.as_slice() else {
+            panic!()
+        };
+        assert!(matches!(config, MediaFrame::AudioConfig {audio_format, ..}
+            if audio_format.channels == ChannelLayout::ThreeFrontSidePair {lfe: true}));
+        assert_eq!(push(&packet).unwrap().len(), 1);
+        let mut mux = FlvMuxState::default();
+        assert!(matches!(
+            mux.mux(config, FlvMuxOptions::STANDARD),
+            Err(FlvAdapterError::UnsupportedAudioCodec(
+                AudioCodecCommon::AC3
+            ))
+        ));
+        let options = FlvMuxOptions::enhanced(false);
+        assert!(mux.mux(config, options).unwrap().is_none());
+        let tag = mux.mux(audio, options).unwrap().unwrap();
+        assert_eq!(tag.body_with_filter.encode_to_bytes().unwrap(), packet);
+        assert!(matches!(
+            push(b"\x91ec-3"),
+            Err(FlvAdapterError::UnsupportedAudioCodec(
+                AudioCodecCommon::EAC3
+            ))
+        ));
+    }
 }

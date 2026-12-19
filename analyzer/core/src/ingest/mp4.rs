@@ -398,10 +398,7 @@ fn classify(frame: &Encoded) -> (TrackKind, CodecKind, FrameKind) {
         ),
         Encoded::AudioConfig { config, .. } => (
             TrackKind::Audio,
-            match **config {
-                AudioConfig::AAC(_) => CodecKind::Aac,
-                AudioConfig::Opus(_) => CodecKind::Opus,
-            },
+            AudioCodecCommon::from(config.as_ref()).into(),
             FrameKind::Config,
         ),
         Encoded::Video { frame_info, .. } => (

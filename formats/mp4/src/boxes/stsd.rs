@@ -365,7 +365,7 @@ impl HevcSampleEntryKind {
     }
 }
 
-/// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, Opus).
+/// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, Opus and AC-3).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sample_entry")]
 #[wire_scope(visual)]
@@ -436,6 +436,14 @@ pub enum SampleEntry {
     Opus {
         audio: AudioSampleEntryHeader,
         dops: Bytes,
+        btrt: Option<BitRateBox>,
+        chnl: Option<ChannelLayoutBox>,
+    },
+    Ac3 {
+        audio: AudioSampleEntryHeader,
+        /// Original 24-bit AC3SpecificBox payload (ETSI TS 102 366, F.4).
+        /// The codec library interprets the fields within this range.
+        dac3: Bytes,
         btrt: Option<BitRateBox>,
         chnl: Option<ChannelLayoutBox>,
     },
@@ -557,14 +565,32 @@ impl WireInspectWith<FourCC> for SampleEntry {
                 chnl,
             });
         }
-        if format == FourCC::OPUS {
+        if matches!(format, FourCC::OPUS | FourCC::AC_3) {
             let audio = c.scope(f.audio, AudioSampleEntryHeader::decode_wire)?;
-            let mut dops = None;
+            let record_type = if format == FourCC::AC_3 {
+                FourCC::DAC3
+            } else {
+                FourCC::DOPS
+            };
+            let mut record = None;
             let mut btrt = None;
             let mut chnl = None;
             decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-                if hdr.box_type == FourCC::DOPS && dops.is_none() {
-                    dops = Some(sub.remaining_bytes(f.codec_config));
+                if hdr.box_type == record_type {
+                    if record.is_some() {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: format,
+                            field: "codec_config",
+                            reason: format!("duplicate {record_type} box"),
+                        });
+                    }
+                    let len = if record_type == FourCC::DAC3 {
+                        3
+                    } else {
+                        sub.remaining()
+                    };
+                    record = Some(sub.bytes(f.codec_config, len)?);
+                    finish_exact_sub(sub)?;
                 } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
                     let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
                     finish_exact_sub(sub)?;
@@ -578,15 +604,24 @@ impl WireInspectWith<FourCC> for SampleEntry {
                 }
                 Ok(())
             })?;
-            let dops = dops.ok_or(Mp4FormatError::MissingRequiredBox {
-                parent: FourCC::OPUS,
-                child: FourCC::DOPS,
+            let record = record.ok_or(Mp4FormatError::MissingRequiredBox {
+                parent: format,
+                child: record_type,
             })?;
-            return Ok(Self::Opus {
-                audio,
-                dops,
-                btrt,
-                chnl,
+            return Ok(if format == FourCC::AC_3 {
+                Self::Ac3 {
+                    audio,
+                    dac3: record,
+                    btrt,
+                    chnl,
+                }
+            } else {
+                Self::Opus {
+                    audio,
+                    dops: record,
+                    btrt,
+                    chnl,
+                }
             });
         }
         if format == FourCC::ENCV || format == FourCC::ENCA {
@@ -669,6 +704,7 @@ impl SampleEntry {
                 .decoder_specific_info
                 .as_ref(),
             Self::Opus { dops, .. } => Some(dops),
+            Self::Ac3 { dac3, .. } => Some(dac3),
             _ => None,
         }
     }
@@ -682,6 +718,7 @@ impl SampleEntry {
             Self::Vp9 { .. } => FourCC::VP09,
             Self::Mp4a { .. } => FourCC::MP4A,
             Self::Opus { .. } => FourCC::OPUS,
+            Self::Ac3 { .. } => FourCC::AC_3,
             Self::Encrypted { format, .. } | Self::Unknown { format, .. } => *format,
         }
     }
@@ -777,13 +814,31 @@ impl SampleEntry {
             }
             Self::Opus {
                 audio,
-                dops,
+                dops: record,
+                btrt,
+                chnl,
+            }
+            | Self::Ac3 {
+                audio,
+                dac3: record,
                 btrt,
                 chnl,
             } => {
+                let record_type = if matches!(self, Self::Ac3 { .. }) {
+                    if record.len() != 3 {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::DAC3,
+                            field: "codec_config",
+                            reason: format!("expected 3 bytes, got {}", record.len()),
+                        });
+                    }
+                    FourCC::DAC3
+                } else {
+                    FourCC::DOPS
+                };
                 let mut w = ByteWriter::new(&mut body);
                 audio.encode(&mut w)?;
-                w.write_slice(&encode_raw_box(FourCC::DOPS, dops)?);
+                w.write_slice(&encode_raw_box(record_type, record)?);
                 if let Some(b) = btrt {
                     w.write_slice(&encode_box(FourCC::BTRT, b)?);
                 }
@@ -989,13 +1044,15 @@ impl WireEncode for SampleDescriptionBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
-        let count = u32::try_from(self.entries.len())
-            .map_err(|_| Mp4FormatError::SizeOverflow("stsd entry count"))?;
-        writer.write_u32_be(count);
-        for entry in &self.entries {
-            writer.write_slice(&entry.encode_entry_box()?);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            self.full_header.encode(writer)?;
+            let count = u32::try_from(self.entries.len())
+                .map_err(|_| Mp4FormatError::SizeOverflow("stsd entry count"))?;
+            writer.write_u32_be(count);
+            for entry in &self.entries {
+                writer.write_slice(&entry.encode_entry_box()?);
+            }
+            Ok(())
+        })
     }
 }

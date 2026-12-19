@@ -3,6 +3,7 @@
 
 use std::{net::SocketAddr, time::Instant};
 
+use moq_adapter::{egress::MoqStandardTrackKind, errors::MoqAdapterError};
 use moq_formats::{
     primitives::{RequestId, TrackNamespace},
     transport::{error_codes::RequestErrorCode, params::MessageParameter},
@@ -19,7 +20,7 @@ use stream_types::StreamIdentifier;
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, ContextFrame, FailureCount, frame, log_failure, reason};
 
-use super::{egress::Egress, ingest::Ingest};
+use super::{UNSUPPORTED_AUDIO, egress::Egress, ingest::Ingest};
 use crate::obs::{MoqSessionObs, MoqSessionRole};
 
 type RequestResult<T> = Result<T, Rejection>;
@@ -303,7 +304,7 @@ impl SessionBindings {
                     .parameters
                     .iter()
                     .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)));
-                let egress = self.subscriber(moqt, grant, resource)?;
+                let egress = self.subscriber(moqt, grant, resource, kind)?;
                 egress.subscribe(moqt, request, kind);
                 if wants_keyframe {
                     egress.request_keyframe();
@@ -311,7 +312,7 @@ impl SessionBindings {
             }
             MoqtSessionEvent::FetchRequested { request, .. } => {
                 let (kind, start, end) = fetch.unwrap();
-                self.subscriber(moqt, grant, resource)?
+                self.subscriber(moqt, grant, resource, kind)?
                     .fetch(moqt, &request, kind, start, end);
             }
             _ => unreachable!(),
@@ -365,19 +366,33 @@ impl SessionBindings {
         moqt: &mut MoqtSessionEngine,
         grant: Grant,
         resource: Prepared,
+        kind: MoqStandardTrackKind,
     ) -> RequestResult<&mut Egress> {
+        let check_track = |egress: &Egress| {
+            if egress.supports(kind) {
+                return Ok(());
+            }
+            let cause = MoqAdapterError::UnsupportedAudioCodec;
+            let context =
+                frame!("moq.select_track", track = kind.track_name()).with_reason(cause.reason());
+            Err(
+                Rejection::new(RequestErrorCode::NotSupported, UNSUPPORTED_AUDIO)
+                    .caused_by(cause, context),
+            )
+        };
         let slot = match &mut self.bound {
             Some(BoundStream {
                 egress: Some(egress),
                 ..
             }) => {
-                restrict_expiry(&mut egress.grant, &grant);
                 egress
                     .dispatch_pending(moqt, self.obs.as_ref())
                     .map_err(|err| {
                         Rejection::new(RequestErrorCode::InternalError, "pending delivery failed")
                             .center(err, "moq.dispatch_pending")
                     })?;
+                check_track(egress)?;
+                restrict_expiry(&mut egress.grant, &grant);
                 return Ok(egress);
             }
             slot => slot,
@@ -392,6 +407,8 @@ impl SessionBindings {
             Rejection::new(RequestErrorCode::InternalError, "initial delivery failed")
                 .center(err, "moq.initial_snapshot")
         })?;
+        // A refused first request must not pin the session or retain its subscription.
+        check_track(&egress)?;
         let stream =
             slot.get_or_insert_with(|| BoundStream::new(egress.subscription.publication().clone()));
         if let Some(obs) = &mut self.obs {

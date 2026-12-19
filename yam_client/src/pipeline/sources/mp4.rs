@@ -147,6 +147,11 @@ fn read_file(
                 break;
             };
             if frames.blocking_send((pass, frame)).is_err() {
+                // The first fragment may have resolved the MPEG audio layer
+                // even if the consumer stopped during this sample.
+                if pass == 0 && summary.info.is_fragmented {
+                    summary.info = demux.file_info().clone();
+                }
                 return Ok(summary);
             }
         }

@@ -235,7 +235,7 @@ impl RtmpSessionObs {
     }
 
     #[inline]
-    fn record_frame_codecs(obs: &RtmpSessionNode, frame: &MediaFrame) {
+    fn record_frame_codecs(obs: &RtmpSessionNode, frame: &MediaFrame, enhanced_audio: bool) {
         match frame {
             MediaFrame::VideoConfig { config, .. } => {
                 let c: VideoCodecCommon = config.as_ref().into();
@@ -256,16 +256,22 @@ impl RtmpSessionObs {
             MediaFrame::AudioConfig { config, .. } => {
                 let c: AudioCodecCommon = config.as_ref().into();
                 obs.audio_codec.set(c.get_codec_name().to_owned());
-                if c == AudioCodecCommon::OPUS {
+                if matches!(c, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
+                    || (enhanced_audio && c == AudioCodecCommon::MP3)
+                {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }
             }
             MediaFrame::Audio { frame_info, .. } => {
                 let c = frame_info.codec_id;
-                if obs.audio_codec.get_cloned().is_none() {
+                if obs.audio_codec.load_arc().as_deref().map(String::as_str)
+                    != Some(c.get_codec_name())
+                {
                     obs.audio_codec.set(c.get_codec_name().to_owned());
                 }
-                if c == AudioCodecCommon::OPUS {
+                if matches!(c, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
+                    || (enhanced_audio && c == AudioCodecCommon::MP3)
+                {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }
             }
@@ -274,12 +280,20 @@ impl RtmpSessionObs {
     }
 
     #[inline]
-    pub fn on_ingress_frame(&self, frame: &MediaFrame) {
+    pub fn on_ingress_frame(&self, frame: &MediaFrame, enhanced_audio: bool) {
         if let Some(ref obs) = self.guard {
-            Self::record_frame_codecs(obs, frame);
+            Self::record_frame_codecs(obs, frame, enhanced_audio);
             match frame {
                 MediaFrame::VideoConfig { .. } => obs.video_sh_rx.inc(),
-                MediaFrame::AudioConfig { .. } => obs.audio_sh_rx.inc(),
+                MediaFrame::AudioConfig { config, .. } => {
+                    // In-band configurations have no separate RTMP message.
+                    if matches!(
+                        AudioCodecCommon::from(config.as_ref()),
+                        AudioCodecCommon::AAC | AudioCodecCommon::OPUS
+                    ) {
+                        obs.audio_sh_rx.inc();
+                    }
+                }
                 MediaFrame::Metadata { .. } => obs.metadata_rx.inc(),
                 MediaFrame::Video { .. } => obs.video_frames.add(1),
                 MediaFrame::Audio { .. } => obs.audio_frames.add(1),
@@ -293,9 +307,9 @@ impl RtmpSessionObs {
 
     // Record only a byte offset and timing metadata. A short write must not
     // count as delivery, and the probe must not keep media buffers alive.
-    pub(crate) fn queue_egress(&mut self, frame: &MediaFrame, end: u64) {
+    pub(crate) fn queue_egress(&mut self, frame: &MediaFrame, end: u64, enhanced_audio: bool) {
         if let Some(ref obs) = self.guard {
-            Self::record_frame_codecs(obs, frame);
+            Self::record_frame_codecs(obs, frame, enhanced_audio);
             self.pending.push_back(Egress {
                 end,
                 ingested_at: frame.ingested_at(),

@@ -298,6 +298,17 @@ pub struct UtcTiming {
     pub value: Option<String>,
 }
 
+/// The channel assignment in `value` is interpreted according to `scheme_id_uri`.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "dash_audio_channel_configuration")]
+#[wire_transient(unknown_attribute)]
+#[wire_transient(unknown_element)]
+pub struct AudioChannelConfiguration {
+    pub scheme_id_uri: String,
+    pub value: Option<String>,
+    pub id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "dash_segment_timeline_entry")]
 #[wire_transient(unknown_attribute)]
@@ -551,6 +562,7 @@ pub struct Representation {
     pub frame_rate: Option<String>,
     #[wire(unit = "Hz")]
     pub audio_sampling_rate: Option<u32>,
+    pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
     pub base_url: Option<String>,
     pub segment_template: Option<SegmentTemplate>,
 }
@@ -567,6 +579,7 @@ pub struct AdaptationSet {
     pub frame_rate: Option<String>,
     #[wire(unit = "Hz")]
     pub audio_sampling_rate: Option<u32>,
+    pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
     pub segment_alignment: Option<bool>,
     pub start_with_sap: Option<u8>,
     pub lang: Option<String>,

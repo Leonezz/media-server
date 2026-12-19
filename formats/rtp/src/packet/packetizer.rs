@@ -221,6 +221,9 @@ mod media {
     pub enum RtpPacketizerAudioItem {
         AAC(RtpTrivialPacketizerAACItem),
         Opus(RtpTrivialPacketizerOpusItem),
+        /// One complete frame, or consecutive complete frames for one aggregate.
+        Mpa(Vec<Bytes>),
+        Ac3(Vec<Bytes>),
     }
 
     #[derive(Debug)]

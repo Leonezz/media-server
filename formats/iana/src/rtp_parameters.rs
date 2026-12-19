@@ -143,7 +143,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
     },
     StaticRtpPayloadTypeInfo {
         pt: 14,
-        encoding_name: "MPA",
+        encoding_name: crate::media_types::SUBTYPE_MPA,
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 90_000,
         channels: None,

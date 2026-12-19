@@ -661,3 +661,64 @@ async fn stop_interrupts_a_blocked_http_flv_sink() {
         .unwrap();
     publication.close().await.unwrap();
 }
+
+#[path = "../../rtmp/tests/support/inband.rs"]
+mod inband;
+
+#[tokio::test]
+async fn inband_audio_http_flv_preserves_first_sample_and_rejects_legacy_ac3() {
+    use inband::Track;
+    let env = TestHttpFlvEnv::start().await;
+    for (name, track, mode) in [
+        ("mp3_legacy", Track::Mp3, "standard"),
+        ("mp3_fourcc", Track::Mp3, "enhanced"),
+        ("ac3_surround", Track::Ac3, "enhanced-modex"),
+    ] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let publication = env.open_publisher("live", name).await;
+            let mut frames = track.frames();
+            let live = frames.pop().unwrap();
+            for frame in frames {
+                publication.send(frame).await.unwrap();
+            }
+            let url = |mode| {
+                Url::parse(&format!(
+                    "http://{}/live_stream/v1/live/{name}.flv?tracks=audio&flv={mode}",
+                    env.addr
+                ))
+                .unwrap()
+            };
+            if matches!(track, Track::Ac3) {
+                let (mut sink, mut rx) = frame_channel(4);
+                let result = HttpFlvClient::<NativeHttp1Backend>::default()
+                    .pull_into_sink(&url("standard"), &mut sink)
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(HttpFlvClientError::UnexpectedHttpStatus { status: 406 })
+                ));
+                drop(sink);
+                assert!(rx.next().await.is_none());
+            }
+            let (mut sink, mut rx) = frame_channel(8);
+            let tap = MemoryTap::new();
+            let client = HttpFlvClient::<NativeHttp1Backend>::default().with_tap(tap.clone());
+            let source = url(mode);
+            let pull = tokio::spawn(async move { client.pull_into_sink(&source, &mut sink).await });
+            track.expect_first(&mut rx).await;
+            publication.send(live).await.unwrap();
+            publication.close().await.unwrap();
+            track.expect_sample(&mut rx, 1).await;
+            assert!(rx.next().await.is_none());
+            let report = pull.await.unwrap().unwrap();
+            assert_eq!(report.response_head.status, 200);
+            let header = report.flv_header.unwrap();
+            assert!(header.has_audio() && !header.has_video());
+            assert_eq!(report.tags_received, 2);
+            assert_eq!(report.frames_emitted, 3);
+            inband::assert_delivery(&tap, track, mode != "standard", TapDir::Rx);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("HTTP-FLV audio stalled on {name}"));
+    }
+}

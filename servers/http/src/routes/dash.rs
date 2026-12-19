@@ -12,11 +12,12 @@ use axum::{
 use chrono::{DateTime, SecondsFormat};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
+use codec_common::audio::{Ac3Config, AudioConfig};
 use dash_formats::{
     mpd::Mpd,
     types::{
-        AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
-        SegmentTemplate, ServiceDescription, UtcTiming,
+        AdaptationSet, AudioChannelConfiguration, ContentType, IsoDuration, Latency, MpdType,
+        Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
     },
 };
 
@@ -103,6 +104,20 @@ fn render_manifest(mpd: &Mpd) -> HttpServerResult<String> {
         })
 }
 
+fn ac3_channel_configuration(config: &Ac3Config) -> AudioChannelConfiguration {
+    // ETSI TS 102 366 I.1.2.1 and Table E.1.4. The mask describes output
+    // positions only. dac3 still distinguishes dual mono from stereo.
+    const POSITIONS: [u16; 8] = [
+        0xA000, 0x4000, 0xA000, 0xE000, 0xA100, 0xE100, 0xB800, 0xF800,
+    ];
+    let mask = POSITIONS[usize::from(config.acmod())] | u16::from(config.lfeon());
+    AudioChannelConfiguration {
+        scheme_id_uri: "tag:dolby.com,2014:dash:audio_channel_configuration:2011".to_owned(),
+        value: Some(format!("{mask:04X}")),
+        id: None,
+    }
+}
+
 fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &str) -> Mpd {
     let all_ended = entries.iter().all(|(_, _, s)| s.ended);
     let all_independent = entries.iter().all(|(_, _, s)| s.all_segments_independent);
@@ -164,6 +179,10 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
             } else {
                 "audio/mp4"
             };
+            let ac3 = match snap.init.audio_config.as_deref() {
+                Some(AudioConfig::Ac3(cfg)) => Some(cfg),
+                _ => None,
+            };
             Representation {
                 id,
                 bandwidth: snap.bandwidth_bps,
@@ -172,7 +191,11 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
                 width: snap.init.video_dimensions.map(|(w, _)| w),
                 height: snap.init.video_dimensions.map(|(_, h)| h),
                 frame_rate: None,
-                audio_sampling_rate: None,
+                audio_sampling_rate: ac3.map(Ac3Config::sample_rate),
+                audio_channel_configurations: ac3
+                    .map(ac3_channel_configuration)
+                    .into_iter()
+                    .collect(),
                 base_url: Some(base_url),
                 segment_template: Some(SegmentTemplate {
                     timescale: 1000,
@@ -210,6 +233,7 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
         codecs: None,
         frame_rate: None,
         audio_sampling_rate: None,
+        audio_channel_configurations: Vec::new(),
         segment_alignment,
         start_with_sap: all_independent.then_some(1),
         lang: None,
@@ -328,6 +352,7 @@ mod tests {
                 has_audio: false,
                 video_codec_rfc6381: None,
                 audio_codec_rfc6381: None,
+                audio_config: None,
                 video_dimensions: Some((1280, 720)),
             },
             bandwidth_bps,
@@ -339,6 +364,22 @@ mod tests {
             target_seg_ms: 2000,
             part_target_ms: 250,
             window_duration_ms: cur.saturating_sub(first_t).max(1),
+        }
+    }
+
+    #[test]
+    fn ac3_describes_speaker_positions_even_when_channel_counts_match() {
+        for (mode, lfe, mask) in [
+            (1, false, "4000"), // C
+            (2, false, "A000"), // L R
+            (3, false, "E000"), // L C R
+            (4, false, "A100"), // L R Cs
+            (6, true, "B801"),  // L R Ls Rs LFE
+            (7, false, "F800"), // L C R Ls Rs
+        ] {
+            let config = Ac3Config::try_new(0, 8, 0, mode, lfe, 10).unwrap();
+            let descriptor = ac3_channel_configuration(&config);
+            assert_eq!(descriptor.value.as_deref(), Some(mask));
         }
     }
 
