@@ -219,7 +219,25 @@ async fn run_ingest_group(
         moq_publish_mode: MoqPublishModeChoice::Publish,
         keyframe_tx: push_src.keyframe_tx.clone(),
     };
-    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let push_sink =
+        match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                push_cancel.cancel();
+                return egresses
+                    .iter()
+                    .map(|&egress| {
+                        failed_case(
+                            format!("{ingest:?}->{egress:?}"),
+                            ingest,
+                            egress,
+                            Instant::now(),
+                            e.public_message(),
+                        )
+                    })
+                    .collect();
+            }
+        };
     let total_budget = case_duration
         .saturating_mul(egresses.len() as u32 + 2)
         .saturating_add(Duration::from_secs(10));
@@ -408,7 +426,24 @@ async fn run_simulcast_case(
         moq_publish_mode: MoqPublishModeChoice::Publish,
         keyframe_tx: push_src.keyframe_tx.clone(),
     };
-    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let push_sink =
+        match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                push_cancel.cancel();
+                return MatrixCaseResult {
+                    name: "Advanced:SimulcastSwitch".into(),
+                    ingest: "Whip(Simulcast)".into(),
+                    egress: "Whep(Switch l->h)".into(),
+                    passed: false,
+                    introspected: false,
+                    cleaned_up: false,
+                    stats: None,
+                    error: Some(e.public_message()),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+        };
     let push_task = tokio::spawn(run_fanout_pump(
         push_src,
         vec![push_sink],
@@ -586,7 +621,24 @@ async fn run_whep_control_advanced_case(
         moq_publish_mode: MoqPublishModeChoice::Publish,
         keyframe_tx: push_src.keyframe_tx.clone(),
     };
-    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let push_sink =
+        match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                push_cancel.cancel();
+                return MatrixCaseResult {
+                    name: name.into(),
+                    ingest: ingest_label.into(),
+                    egress: egress_label.into(),
+                    passed: false,
+                    introspected: false,
+                    cleaned_up: false,
+                    stats: None,
+                    error: Some(e.public_message()),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+        };
     let push_task = tokio::spawn(run_fanout_pump(
         push_src,
         vec![push_sink],
@@ -714,7 +766,24 @@ async fn run_moq_fetch_case(
         moq_publish_mode: MoqPublishModeChoice::Publish,
         keyframe_tx: push_src.keyframe_tx.clone(),
     };
-    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let push_sink =
+        match spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                push_cancel.cancel();
+                return MatrixCaseResult {
+                    name: "Advanced:MoqFetch".into(),
+                    ingest: "MoqQuic".into(),
+                    egress: "MoqWt(StandaloneFetch)".into(),
+                    passed: false,
+                    introspected: false,
+                    cleaned_up: false,
+                    stats: None,
+                    error: Some(e.public_message()),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+        };
     let push_task = tokio::spawn(run_fanout_pump(
         push_src,
         vec![push_sink],

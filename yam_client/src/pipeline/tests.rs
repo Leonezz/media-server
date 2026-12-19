@@ -914,3 +914,74 @@ async fn limit_stop_during_source_setup_completes_cleanly_and_preserves_recordin
         .unwrap();
     assert_eq!(report.source.kind, "stopped");
 }
+
+#[test]
+fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
+    use crate::{
+        cli::{
+            GlobalOpts, IcePolicyChoice, MoqPublishModeChoice, MoqUnderlayChoice,
+            RtspTransportMode, WhepModeChoice,
+        },
+        pipeline::{
+            sinks::protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+            sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+        },
+        target::ProtocolKind,
+    };
+
+    for bad in [Duration::ZERO, Duration::MAX] {
+        for ordered in [false, true] {
+            let global = GlobalOpts {
+                idle_timeout: bad,
+                ..GlobalOpts::default()
+            };
+            let cfg = ProtocolPullConfig {
+                url: "rtmp://127.0.0.1:1935/live/demo".into(),
+                protocol: ProtocolKind::Rtmp,
+                global,
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+                ordered,
+            };
+            let err =
+                spawn_protocol_pull_source(cfg, ClientTap::default(), CancellationToken::new())
+                    .err()
+                    .expect("invalid idle_timeout must fail upfront");
+            assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+        }
+
+        let global = GlobalOpts {
+            connect_timeout: bad,
+            ..GlobalOpts::default()
+        };
+        let push_cfg = ProtocolPushConfig {
+            url: "rtsp://127.0.0.1:8554/live/demo".into(),
+            protocol: ProtocolKind::Rtsp,
+            global,
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            simulcast: Vec::new(),
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: MoqPublishModeChoice::Publish,
+            keyframe_tx: None,
+        };
+        let err =
+            spawn_protocol_push_sink(push_cfg, ClientTap::default(), CancellationToken::new())
+                .err()
+                .expect("invalid connect_timeout must fail upfront");
+        assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+    }
+}

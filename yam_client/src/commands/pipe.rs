@@ -113,8 +113,8 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     let sinks = outputs
         .into_iter()
         .map(|output| match output {
-            Output::Stats(kind) => spawn_stats_sink(kind),
-            Output::Recording(file) => file.spawn(args.flv_mode, cancel.clone()),
+            Output::Stats(kind) => Ok(spawn_stats_sink(kind)),
+            Output::Recording(file) => Ok(file.spawn(args.flv_mode, cancel.clone())),
             Output::Push(url, protocol) => {
                 let push_cfg = ProtocolPushConfig {
                     url: url.to_owned(),
@@ -133,7 +133,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                 spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone())
             }
         })
-        .collect();
+        .collect::<ClientResult<Vec<_>>>()?;
 
     let pipeline = run_with_tap(
         source,

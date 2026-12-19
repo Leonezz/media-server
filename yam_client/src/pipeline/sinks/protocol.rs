@@ -24,9 +24,10 @@ use crate::{
         GlobalOpts, IcePolicyChoice, MoqPublishModeChoice, MoqUnderlayChoice, RtspTransportMode,
         SimulcastSpec,
     },
-    errors::ClientError,
+    errors::{ClientError, ClientResult},
     pipeline::{
-        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge, with_controls,
+        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge,
+        validate_timeout, with_controls,
     },
     tap::ClientTap,
     target::{
@@ -65,7 +66,12 @@ pub fn spawn_protocol_push_sink(
     cfg: ProtocolPushConfig,
     tap: ClientTap,
     cancel: CancellationToken,
-) -> MediaSinkHandle {
+) -> ClientResult<MediaSinkHandle> {
+    validate_timeout("connect_timeout", cfg.global.connect_timeout)?;
+    validate_timeout("idle_timeout", cfg.global.idle_timeout)?;
+    if let Some(d) = cfg.ice_restart_after {
+        validate_timeout("ice_restart_after", d)?;
+    }
     let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(128);
     let hard_cancel = CancellationToken::new();
     let abort_handle = hard_cancel.clone();
@@ -314,11 +320,11 @@ pub fn spawn_protocol_push_sink(
         .map(SinkCompletion::Complete)
     });
 
-    MediaSinkHandle {
+    Ok(MediaSinkHandle {
         tx: frame_tx,
         task,
         kind: SinkKind::Network {
             abort: abort_handle,
         },
-    }
+    })
 }

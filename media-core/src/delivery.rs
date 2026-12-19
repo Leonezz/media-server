@@ -19,11 +19,23 @@ pub struct QueueLimits {
     max_age: Duration,
 }
 
-fn validate_time(duration: Duration) -> Result<(), InvalidLimits> {
-    if duration.is_zero() || Instant::now().checked_add(duration).is_none() {
+pub const DURATION_HEADROOM: Duration = Duration::from_secs(3600);
+
+pub fn validate_duration(duration: Duration) -> Result<(), InvalidLimits> {
+    if duration.is_zero()
+        || i64::try_from(duration.as_nanos()).is_err()
+        || duration
+            .checked_add(DURATION_HEADROOM)
+            .and_then(|d| Instant::now().checked_add(d))
+            .is_none()
+    {
         return Err(InvalidLimits);
     }
     Ok(())
+}
+
+fn validate_time(duration: Duration) -> Result<(), InvalidLimits> {
+    validate_duration(duration)
 }
 
 impl QueueLimits {

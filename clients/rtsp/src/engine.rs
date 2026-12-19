@@ -481,8 +481,10 @@ impl RtspClientEngine {
         if let Some(deadline) = self.read_idle_deadline() {
             consider(deadline);
         }
-        if let Some(since) = self.pending_write_since {
-            consider(since + self.config.write_timeout);
+        if let Some(since) = self.pending_write_since
+            && let Some(deadline) = since.checked_add(self.config.write_timeout)
+        {
+            consider(deadline);
         }
         earliest
     }
@@ -518,7 +520,7 @@ impl RtspClientEngine {
         ) && let Some(ka_deadline) = self.keepalive_deadline
             && now >= ka_deadline
         {
-            self.keepalive_deadline = Some(now + self.keepalive_interval());
+            self.keepalive_deadline = now.checked_add(self.keepalive_interval());
             self.send_keepalive(now, tap)?;
         }
 
