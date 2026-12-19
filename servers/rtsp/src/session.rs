@@ -6,7 +6,8 @@ use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
 use stream_center::{
     control::StreamControl,
-    events::{NegotiationSnapshot, Publication, Subscription},
+    errors::StreamCenterResult,
+    events::{NegotiationSnapshot, Publication, ResourceLifetime, Subscription},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
 };
@@ -49,6 +50,35 @@ enum ActiveRtspRole {
     Playing(Subscription),
 }
 
+// A control deadline or server shutdown can interrupt TEARDOWN or rollback
+// after close was submitted. Keep the acknowledgment on the session so the
+// next cleanup waits for that same instance without issuing another close.
+#[derive(Default)]
+struct RoleRelease(Option<ResourceLifetime>);
+
+impl RoleRelease {
+    async fn close(
+        &mut self,
+        lifetime: ResourceLifetime,
+        close: impl Future<Output = StreamCenterResult<()>>,
+    ) -> StreamCenterResult<()> {
+        debug_assert!(self.0.is_none());
+        self.0 = Some(lifetime);
+        let result = close.await;
+        self.0 = None;
+        result
+    }
+
+    async fn resume(&mut self) -> StreamCenterResult<()> {
+        let Some(lifetime) = &self.0 else {
+            return Ok(());
+        };
+        let result = lifetime.released().await;
+        self.0 = None;
+        result
+    }
+}
+
 /// Single-loop async Tokio TCP/UDP & `StreamCenter` driver around [`RtspServerEngine`].
 pub struct RtspSession<IO = TcpStream> {
     center: StreamCenterHandle,
@@ -57,6 +87,7 @@ pub struct RtspSession<IO = TcpStream> {
     peer_addr: SocketAddr,
     engine: RtspServerEngine,
     role: ActiveRtspRole,
+    release: RoleRelease,
     udp_tracks: UdpTracks,
     obs: RtspSessionObs,
     auth: AdmissionService,
@@ -83,6 +114,7 @@ where
             peer_addr,
             engine: RtspServerEngine::new(ClockAnchor::now()),
             role: ActiveRtspRole::Idle,
+            release: RoleRelease::default(),
             udp_tracks: UdpTracks::default(),
             obs: RtspSessionObs::noop(),
             auth,
@@ -107,28 +139,36 @@ where
     }
 
     pub async fn run(&mut self) -> RtspServerResult<()> {
+        match self.drive().await {
+            Ok(()) => self.cleanup_stream_role().await,
+            Err(error) => {
+                self.cleanup_after_exit().await;
+                Err(error)
+            }
+        }
+    }
+
+    // A failure or a shutdown has already determined the session outcome.
+    pub(crate) async fn cleanup_after_exit(&mut self) {
+        if let Err(error) = self.cleanup_stream_role().await {
+            yams_diagnostics::log_failure!(
+                WARN,
+                "rtsp.cleanup",
+                &error,
+                error.reason(),
+                "RTSP role closure was not confirmed",
+                session_id = self.session_id()
+            );
+        }
+    }
+
+    pub(crate) async fn drive(&mut self) -> RtspServerResult<()> {
         tracing::info!("rtsp session is running, peer={}", self.peer_addr);
         let mut tcp_scratch = vec![0u8; TCP_READ_SCRATCH_LEN];
         let mut udp_scratch = vec![0u8; UDP_READ_SCRATCH_LEN];
         let mut egress_batch = Vec::with_capacity(EGRESS_BATCH_CAP);
-
-        let run_res = self
-            .event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
-            .await;
-        let cleanup = self.cleanup_stream_role().await;
-        if run_res.is_err()
-            && let Err(error) = &cleanup
-        {
-            yams_diagnostics::log_failure!(
-                WARN,
-                "rtsp.cleanup",
-                error,
-                error.reason(),
-                "RTSP role closure was not confirmed after session failure",
-                session_id = self.session_id()
-            );
-        }
-        run_res.and(cleanup)
+        self.event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
+            .await
     }
 
     async fn event_loop(
@@ -310,11 +350,19 @@ where
         self.engine.reset_presentation();
         self.obs.reset_presentation();
         match prev_role {
-            ActiveRtspRole::Publishing(publication, _) => publication.close().await?,
-            ActiveRtspRole::Playing(subscription) => subscription.close().await?,
+            ActiveRtspRole::Publishing(publication, _) => {
+                self.release
+                    .close(publication.lifetime(), publication.close())
+                    .await?;
+            }
+            ActiveRtspRole::Playing(subscription) => {
+                self.release
+                    .close(subscription.lifetime(), subscription.close())
+                    .await?;
+            }
             ActiveRtspRole::Idle
             | ActiveRtspRole::Announced(_)
-            | ActiveRtspRole::Described { .. } => {}
+            | ActiveRtspRole::Described { .. } => self.release.resume().await?,
         }
         Ok(())
     }
