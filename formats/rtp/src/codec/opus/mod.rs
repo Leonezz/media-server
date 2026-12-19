@@ -2,8 +2,9 @@
 
 pub mod parameters;
 
-use codec_opus::packet::OpusPacketSummary;
+use codec_opus::{errors::OpusCodecResult, packet::OpusPacketSummary};
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     errors::RtpError,
@@ -11,10 +12,12 @@ use crate::{
     packet::{
         RtpTrivialPacket,
         packetizer::{
-            RtpPacketizerAudioItem, RtpPacketizerItem, RtpTrivialPacketPacketizer,
-            rtp_timestamp_from_pts_ns,
+            FramePackets, RtpPacketizerAudioItem, RtpPacketizerItem, RtpTrivialPacketPacketizer,
         },
-        sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{
+            RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer, RtpTrivialSequencer,
+            drain_ordered,
+        },
     },
     payload_types::rtp_payload_type::OPUS_AUDIO,
 };
@@ -22,9 +25,6 @@ use crate::{
 pub use parameters::{OpusBitrateBps, OpusPtimeMs, OpusSampleRateHint, RtpOpusFmtp};
 
 pub const OPUS_RTP_CLOCK_RATE: u64 = 48_000;
-/// Default 20 ms frame duration (`960` samples @ 48 kHz) used when packetizing non-RFC6716 test payloads.
-const DEFAULT_OPUS_PACKET_SAMPLES_48K: u32 = 960;
-
 #[derive(Debug, Clone)]
 pub struct RtpOpusBufferItem {
     pub rtp_header: RtpHeader,
@@ -33,29 +33,22 @@ pub struct RtpOpusBufferItem {
 
 impl RtpOpusBufferItem {
     /// Inspect the RFC 6716 TOC & packet framing header of this Opus RTP payload in O(1).
-    pub fn inspect_packet(&self) -> Option<OpusPacketSummary> {
-        OpusPacketSummary::inspect(&self.payload).ok()
+    pub fn inspect_packet(&self) -> OpusCodecResult<OpusPacketSummary> {
+        OpusPacketSummary::inspect(&self.payload)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct RtpOpusPacketizer {
     header: RtpHeader,
-    origin_ns: Option<u64>,
-    base_rtp_ts: u32,
-    frame_timestamp_ns: u64,
-    pending_packets: Vec<RtpTrivialPacket>,
+    packets: FramePackets,
 }
 
 impl RtpOpusPacketizer {
     pub fn new(header: RtpHeader) -> Self {
-        let base_rtp_ts = header.timestamp;
         Self {
             header,
-            origin_ns: None,
-            base_rtp_ts,
-            frame_timestamp_ns: 0,
-            pending_packets: Vec::new(),
+            packets: FramePackets::default(),
         }
     }
 
@@ -78,15 +71,11 @@ impl RtpOpusPacketizer {
 
 impl RtpTrivialPacketPacketizer for RtpOpusPacketizer {
     fn set_rtp_header(&mut self, header: RtpHeader) {
-        self.base_rtp_ts = header.timestamp;
         self.header = header;
     }
 
     fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
-        if self.origin_ns.is_none() {
-            self.origin_ns = Some(timestamp);
-        }
-        self.frame_timestamp_ns = timestamp;
+        self.packets.timestamp_ns = timestamp;
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -103,71 +92,86 @@ impl RtpTrivialPacketPacketizer for RtpOpusPacketizer {
             _ => return Err(RtpError::WrongPacketizer { expected: "opus" }),
         };
 
-        let base_wc = self.origin_ns.unwrap_or(self.frame_timestamp_ns);
-        let mut rtp_ts = rtp_timestamp_from_pts_ns(
-            self.frame_timestamp_ns,
-            base_wc,
-            self.base_rtp_ts as u64,
-            OPUS_RTP_CLOCK_RATE,
-        );
+        let mut rtp_ts = self.packets.timestamp(&self.header, OPUS_RTP_CLOCK_RATE);
 
-        for frame in frames {
-            if frame.is_empty() {
-                continue;
-            }
-            // RFC 7587 §4.2: advance RTP timestamp by each packet's 48 kHz decoded sample count
-            // when multiple Opus packets are queued in a single batch.
+        let mut packets = Vec::with_capacity(frames.len());
+        let mut sequence = self.header.sequence_number;
+        for (frame_index, frame) in frames.into_iter().enumerate() {
+            // RFC 7587 §4.2 uses the decoded 48 kHz sample count for each packet.
             let samples_48k = OpusPacketSummary::inspect(&frame)
-                .map_or(DEFAULT_OPUS_PACKET_SAMPLES_48K, |s| s.total_samples_48k());
-            let mut hdr = self.header.clone();
-            hdr.timestamp = rtp_ts;
-            hdr.marker = false;
-            self.header.sequence_number = self.header.sequence_number.wrapping_add(1);
-            self.pending_packets.push(RtpTrivialPacket::new(hdr, frame));
+                .ctx(RtpError::OpusPacketizationFailed, |error| {
+                    frame!("rtp.opus_packetize", frame_index, bytes = frame.len())
+                        .with_reason(error.diagnostic())
+                })?
+                .total_samples_48k();
+            let mut header = self.header.clone();
+            header.timestamp = rtp_ts;
+            header.marker = false;
+            header.sequence_number = sequence;
+            packets.push(RtpTrivialPacket::new(header, frame));
+            sequence = sequence.wrapping_add(1);
             rtp_ts = rtp_ts.wrapping_add(samples_48k);
         }
+        self.packets.commit(&mut self.header, packets);
         Ok(())
     }
 
     fn build(&mut self) -> Result<Vec<RtpTrivialPacket>, RtpError> {
-        Ok(std::mem::take(&mut self.pending_packets))
+        Ok(self.packets.build())
     }
 }
 
 pub struct RtpOpusSequencer {
     inner: RtpTrivialSequencer,
+    ready: Vec<RtpBufferItem>,
 }
 
 impl RtpOpusSequencer {
     pub fn new(capacity: usize, initial_buffer_packets: usize) -> Self {
         Self {
             inner: RtpTrivialSequencer::new(capacity, initial_buffer_packets),
+            ready: Vec::new(),
         }
     }
 
     pub fn new_passthru() -> Self {
         Self {
             inner: RtpTrivialSequencer::new_passthru(),
+            ready: Vec::new(),
         }
     }
 }
 
 impl RtpBufferedSequencer for RtpOpusSequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
-        self.inner.enqueue(packet)
+        let queued = self.inner.enqueue(packet);
+        let drained = drain_ordered(self.inner.try_dump(), |packet| {
+            if packet.payload.is_empty() {
+                // Padding-only probes do not carry a TOC.
+                return Ok(());
+            }
+            let item = RtpOpusBufferItem {
+                rtp_header: packet.header,
+                payload: packet.payload,
+            };
+            item.inspect_packet()
+                .ctx(RtpError::OpusSequenceFailed, |error| {
+                    frame!(
+                        "rtp.opus_frame",
+                        sequence = item.rtp_header.sequence_number,
+                        bytes = item.payload.len()
+                    )
+                    .with_reason(error.diagnostic())
+                })?;
+            self.ready
+                .push(RtpBufferItem::Audio(RtpBufferAudioItem::Opus(item)));
+            Ok(())
+        });
+        queued.and(drained)
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        self.inner
-            .try_dump()
-            .into_iter()
-            .map(|pkt| {
-                RtpBufferItem::Audio(RtpBufferAudioItem::Opus(RtpOpusBufferItem {
-                    rtp_header: pkt.header,
-                    payload: pkt.payload,
-                }))
-            })
-            .collect()
+        std::mem::take(&mut self.ready)
     }
 }
 
@@ -177,6 +181,34 @@ mod tests {
 
     use super::*;
     use crate::{header::RtpHeaderBuilder, packet::packetizer::RtpTrivialPacketizerOpusItem};
+
+    #[test]
+    fn invalid_toc_keeps_its_source_and_does_not_discard_later_packets() {
+        use codec_opus::errors::OpusCodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let mut seq = RtpOpusSequencer::new(16, 2);
+        let packet = |sequence, payload| {
+            let header = RtpHeaderBuilder::new(Default::default())
+                .sequence_number(sequence)
+                .timestamp(u32::from(sequence))
+                .build();
+            RtpTrivialPacket::new(header, Bytes::from_static(payload))
+        };
+        seq.enqueue(packet(5, &[0x03])).unwrap();
+        let error = seq.enqueue(packet(6, &[0xfc, 1])).unwrap_err();
+        assert!(matches!(error, RtpError::OpusSequenceFailed(_)));
+        assert!(find_source::<OpusCodecError>(&error).is_some());
+        assert!(
+            DiagnosticReport::capture(&error)
+                .to_string()
+                .contains("sequence=5")
+        );
+        seq.enqueue(packet(7, &[])).unwrap();
+        let ready = seq.try_dump();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].get_sequence_number(), 6);
+    }
 
     #[test]
     fn test_opus_packetize_multi_frame_timestamp_advancement_and_sequence_roundtrip() {

@@ -82,6 +82,14 @@ pub enum RtpError {
     ReorderCapacity,
     #[error("incomplete RTP access unit: {0}")]
     IncompleteAccessUnit(#[from] ReassemblyError),
+    #[error("RTP payload field {field} is {value}, expected {min}..={max}")]
+    PayloadField {
+        field: &'static str,
+        value: usize,
+        min: usize,
+        max: usize,
+        origin: yams_diagnostics::SourceLocation,
+    },
     #[error("rtp payload is empty")]
     EmptyPayload,
     #[error("Bad padding size: {0}")]
@@ -103,20 +111,34 @@ pub enum RtpError {
     InvalidHeaderExtension(String),
     #[error("invalid rtcp feedback packet: {0}")]
     InvalidRtcpFeedback(String),
-    #[error("opus packetization failed: {0}")]
-    OpusPacketizationFailed(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("Opus RTP packetization failed")]
+    OpusPacketizationFailed,
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("Opus RTP sequence failed")]
+    OpusSequenceFailed,
     #[error("invalid opus sdp fmtp parameters: {0}")]
     OpusFmtpError(String),
-    #[error("vp8 rtp descriptor/sequence error: {0}")]
-    Vp8SequenceFailed(String),
-    #[error("vp8 packetization failed: {0}")]
-    Vp8PacketizationFailed(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("VP8 RTP sequence failed")]
+    Vp8SequenceFailed,
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("VP8 RTP packetization failed")]
+    Vp8PacketizationFailed,
     #[error("invalid vp8 sdp fmtp parameters: {0}")]
     Vp8FmtpError(String),
-    #[error("vp9 rtp descriptor/sequence error: {0}")]
-    Vp9SequenceFailed(String),
-    #[error("vp9 packetization failed: {0}")]
-    Vp9PacketizationFailed(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("VP9 RTP sequence failed")]
+    Vp9SequenceFailed,
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("VP9 RTP packetization failed")]
+    Vp9PacketizationFailed,
     #[error("invalid vp9 sdp fmtp parameters: {0}")]
     Vp9FmtpError(String),
     #[error("hevc rtp sequence error: {0}")]
@@ -139,6 +161,25 @@ pub enum RtpError {
     #[cfg(feature = "media-types")]
     #[error("unsupported audio codec for rtp: {0:?}")]
     UnsupportedAudioCodec(AudioCodecCommon),
+}
+
+#[cfg(feature = "codecs")]
+impl RtpError {
+    #[track_caller]
+    pub(crate) fn payload_field(
+        field: &'static str,
+        value: impl Into<usize>,
+        min: usize,
+        max: usize,
+    ) -> Self {
+        Self::PayloadField {
+            field,
+            value: value.into(),
+            min,
+            max,
+            origin: yams_diagnostics::SourceLocation::caller(),
+        }
+    }
 }
 
 impl Diagnostic for RtpError {
@@ -176,6 +217,13 @@ impl Diagnostic for RtpError {
                     reason!("rtp.reassembly_packets", limit, packets)
                 }
             },
+            Self::PayloadField {
+                field,
+                value,
+                min,
+                max,
+                origin,
+            } => reason!("rtp.payload_field", field, value, min, max).with_origin(origin),
             Self::EmptyPayload => reason!("rtp.empty_payload"),
             Self::BadPaddingSize(bytes) => reason!("rtp.padding", bytes),
             Self::InvalidVersion(version) => reason!("rtp.invalid_version", version),
@@ -194,13 +242,20 @@ impl Diagnostic for RtpError {
             Self::Mpeg4SequenceFailed(_) => reason!("rtp.sequence", codec = "mpeg4"),
             #[cfg(feature = "codecs")]
             Self::Mpeg4PacketizationFailed(_) => reason!("rtp.packetize", codec = "mpeg4"),
-            Self::OpusPacketizationFailed(_) => reason!("rtp.packetize", codec = "opus"),
+            #[cfg(feature = "codecs")]
+            Self::OpusPacketizationFailed(ref e) => e.diagnostic_or("rtp.opus_packetize"),
+            #[cfg(feature = "codecs")]
+            Self::OpusSequenceFailed(ref e) => e.diagnostic_or("rtp.opus_sequence"),
             Self::OpusFmtpError(_) => reason!("rtp.fmtp", codec = "opus"),
-            Self::Vp8SequenceFailed(_) => reason!("rtp.sequence", codec = "vp8"),
-            Self::Vp8PacketizationFailed(_) => reason!("rtp.packetize", codec = "vp8"),
+            #[cfg(feature = "codecs")]
+            Self::Vp8SequenceFailed(ref e) => e.diagnostic_or("rtp.vp8_sequence"),
+            #[cfg(feature = "codecs")]
+            Self::Vp8PacketizationFailed(ref e) => e.diagnostic_or("rtp.vp8_packetize"),
             Self::Vp8FmtpError(_) => reason!("rtp.fmtp", codec = "vp8"),
-            Self::Vp9SequenceFailed(_) => reason!("rtp.sequence", codec = "vp9"),
-            Self::Vp9PacketizationFailed(_) => reason!("rtp.packetize", codec = "vp9"),
+            #[cfg(feature = "codecs")]
+            Self::Vp9SequenceFailed(ref e) => e.diagnostic_or("rtp.vp9_sequence"),
+            #[cfg(feature = "codecs")]
+            Self::Vp9PacketizationFailed(ref e) => e.diagnostic_or("rtp.vp9_packetize"),
             Self::Vp9FmtpError(_) => reason!("rtp.fmtp", codec = "vp9"),
             Self::HevcSequenceFailed(_) => reason!("rtp.sequence", codec = "hevc"),
             Self::HevcPacketizationFailed(_) => reason!("rtp.packetize", codec = "hevc"),
