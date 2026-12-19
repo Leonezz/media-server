@@ -208,7 +208,14 @@ fn rejects_unsafe_limits_and_partial_certificate_pairs_in_all_modes() {
     ] {
         let err = rejected(load(&[flag, value], &[]));
         assert!(err.to_string().contains(field));
-        assert!(!format!("{err:?}").contains("sensitive"));
+        if flag.ends_with("-path") {
+            assert!(
+                yams_diagnostics::find_source::<moq_server::config::InvalidCertificatePair>(&err)
+                    .is_some()
+            );
+            assert_eq!(err.reason().code(), "moq.certificate_pair");
+        }
+        assert!(!format!("{err:?} {}", err.public_message()).contains("sensitive"));
     }
     for name in [
         "YAM_MOQ_MAX_PENDING_VIDEO_GROUPS",
@@ -216,7 +223,18 @@ fn rejects_unsafe_limits_and_partial_certificate_pairs_in_all_modes() {
     ] {
         assert!(load(&[], &[(name, "0")]).is_err());
     }
-    assert!(load(&[], &[("YAM_MOQ_IDLE_TIMEOUT_MS", "18446744073709551615")]).is_err());
+    let overflow = rejected(load(
+        &[],
+        &[("YAM_MOQ_IDLE_TIMEOUT_MS", "18446744073709551615")],
+    ));
+    assert_eq!(overflow.reason().code(), "moq.idle_timeout");
+    assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&overflow).is_none());
+    for name in ["YAM_MOQ_IDLE_TIMEOUT_MS", "YAM_MOQ_SETUP_TIMEOUT_MS"] {
+        let malformed = rejected(load(&[], &[(name, "PRIVATE")]));
+        assert_eq!(malformed.reason().code(), "config.integer");
+        assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&malformed).is_some());
+        assert!(!malformed.public_message().contains("PRIVATE"));
+    }
     let cfg = load(
         &[
             "--moq-enable",
@@ -496,10 +514,56 @@ fn studio_origins_are_exact_and_selected_before_validation() {
         "https://a,,https://b",
     ] {
         let error = rejected(load(&args, &[(key, value)]));
+        assert_eq!(error.reason().code(), "access.browser_origin");
+        assert!(yams_diagnostics::find_source::<server_utils::auth::AuthError>(&error).is_some());
+        assert!(!error.public_message().contains("secret"));
         assert!(matches!(error, AppError::InvalidConfig {
             field, origin: "environment", ..
         } if field == "access.local_browser_origins"));
     }
+}
+
+#[test]
+fn admission_validation_identifies_the_bad_entry_and_listener_without_values() {
+    let error = rejected(load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "public-playback"),
+            ("YAM_ACCESS_STREAMS", "live/ok,private/PRIVATE?token"),
+        ],
+    ));
+    assert!(matches!(
+        yams_diagnostics::find_source::<stream_types::InvalidStreamValue>(&error),
+        Some(stream_types::InvalidStreamValue::Target)
+    ));
+    let message = error.public_message();
+    assert!(
+        message.contains("access.stream") && message.contains("number=2"),
+        "{message}"
+    );
+    assert!(!message.contains("PRIVATE"));
+
+    let config = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_HTTP_ADDRESS", "192.0.2.7"),
+        ],
+    )
+    .unwrap();
+    let error = config.validate().unwrap_err();
+    assert_eq!(
+        yams_diagnostics::find_source::<std::io::Error>(&error)
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let message = error.public_message();
+    assert!(
+        message.contains("protocol=http") && message.contains("io.permission_denied"),
+        "{message}"
+    );
+    assert!(!message.contains("192.0.2.7") && !message.contains("truncated"));
 }
 
 #[test]
@@ -648,7 +712,13 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
     ];
 
     for (args, env, lib_res, expected_err) in cmaf_cases {
-        let cli_err = rejected(load(&args, &env)).to_string();
+        let error = rejected(load(&args, &env));
+        assert_eq!(
+            yams_diagnostics::find_source::<CmafPackagerConfigError>(&error),
+            Some(&expected_err)
+        );
+        assert_eq!(error.reason().code(), "cmaf.config");
+        let cli_err = error.to_string();
         let lib_err = lib_res.expect_err("library constructor must reject invalid CMAF config");
         assert_eq!(lib_err, expected_err);
         assert!(
@@ -690,8 +760,7 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
     let fmp4_cli_err = rejected(load(
         &[],
         &[("YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS", "0")],
-    ))
-    .to_string();
+    ));
     let fmp4_lib_err = HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
         max_fragment_duration_ns: 0,
         flush_on_video_frame: true,
@@ -701,7 +770,16 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
         fmp4_lib_err,
         HttpFmp4SessionConfigError::InvalidMaxFragmentDuration
     );
-    assert!(fmp4_cli_err.contains(fmp4_lib_err.reason()));
+    assert_eq!(
+        yams_diagnostics::find_source::<HttpFmp4SessionConfigError>(&fmp4_cli_err),
+        Some(&fmp4_lib_err)
+    );
+    assert!(
+        fmp4_cli_err
+            .public_message()
+            .contains(fmp4_lib_err.reason())
+    );
+    assert!(fmp4_cli_err.public_message().contains("duration_ms=0"));
 
     // Valid configs preserve exact un-clamped values in both CmafPackagerManager and embedded AppConfig.
     let valid_cmaf = CmafPackagerConfig::builder()

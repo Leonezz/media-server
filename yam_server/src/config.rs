@@ -14,7 +14,7 @@ use observability::{OtlpConfig, OtlpEndpoint};
 use rtmp_server::config::RtmpSessionConfig;
 use server_utils::auth::{AdmissionService, PlayIntent};
 use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
-use yams_diagnostics::Diagnostic;
+use yams_diagnostics::{Diagnostic, reason};
 
 use crate::{
     cli::AppCli,
@@ -151,17 +151,28 @@ impl AppConfig {
             ));
         };
         let service = access.clone();
-        for ip in [&self.rtmp_server, &self.rtsp_server, &self.http_server]
+        let tcp = [
+            ("rtmp", &self.rtmp_server),
+            ("rtsp", &self.rtsp_server),
+            ("http", &self.http_server),
+        ];
+        for (protocol, ip) in tcp
             .into_iter()
-            .filter(|s| s.enable)
-            .map(|s| s.config.ip())
-            .chain(self.webrtc().map(|s| s.address))
-            .chain(self.moq().map(|s| s.address))
+            .filter(|(_, listener)| listener.enable)
+            .map(|(name, listener)| (name, listener.config.ip()))
+            .chain(self.webrtc().map(|s| ("webrtc", s.address)))
+            .chain(self.moq().map(|s| ("moq", s.address)))
         {
-            service.check_listener(ip).map_err(|_| {
-                invalid(
+            service.check_listener(ip).map_err(|error| {
+                let cause = error
+                    .diagnostic_or("access.listener")
+                    .field("protocol", protocol);
+                input::invalid_source(
                     "access.mode",
+                    "composition",
                     "local development requires loopback listeners",
+                    error,
+                    cause,
                 )
             })?;
         }
@@ -209,37 +220,52 @@ impl TryFrom<RawAppConfig> for AppConfig {
                     raw.value("access.local_browser_origins")
                         .unwrap_or_default(),
                 )
-                .map_err(|_| {
-                    raw.error(
+                .map_err(|error| {
+                    raw.invalid_value(
                         "access.local_browser_origins",
                         "expected comma-separated HTTP(S) origins without paths or credentials",
+                        error,
+                        reason!("access.browser_origin"),
                     )
                 })?,
             ),
             Some("public-playback") => {
-                let invalid = || {
-                    raw.error(
-                        "access.streams",
-                        "expected comma-separated app/stream pairs",
-                    )
-                };
+                const EXPECTED: &str = "expected comma-separated app/stream pairs";
                 let streams = raw
                     .value("access.streams")
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| raw.error("access.streams", EXPECTED))?
                     .split(',')
-                    .map(|pair| {
-                        let (app, stream) = pair.trim().split_once('/').ok_or_else(invalid)?;
+                    .enumerate()
+                    .map(|(index, pair)| {
+                        let stream = pair
+                            .trim()
+                            .split_once('/')
+                            .ok_or(stream_types::InvalidStreamValue::Target)
+                            .and_then(|(app, stream)| {
+                                stream_types::StreamIdentifier::new(app.into(), stream.into())
+                            })
+                            .map_err(|error| {
+                                raw.invalid_value(
+                                    "access.streams",
+                                    EXPECTED,
+                                    error,
+                                    reason!("access.stream", number = index + 1),
+                                )
+                            })?;
                         Ok(PlayIntent {
-                            stream: stream_types::StreamIdentifier::new(
-                                app.to_owned(),
-                                stream.to_owned(),
-                            )
-                            .map_err(|_| invalid())?,
+                            stream,
                             options: Default::default(),
                         })
                     })
                     .collect::<AppResult<Vec<_>>>()?;
-                Some(AdmissionService::public_playback(streams).map_err(|_| invalid())?)
+                Some(AdmissionService::public_playback(streams).map_err(|error| {
+                    raw.invalid_value(
+                        "access.streams",
+                        EXPECTED,
+                        error,
+                        reason!("access.public_playback"),
+                    )
+                })?)
             }
             Some(_) => {
                 return Err(raw.error(
@@ -316,26 +342,34 @@ impl RawAppConfig {
     fn httpfmp4(&self) -> AppResult<HttpFmp4SessionConfig> {
         let max_frag_ms: u64 = self.get("http_server.fmp4_max_fragment_duration_ms", 200)?;
         let max_fragment_duration_ns = max_frag_ms.saturating_mul(1_000_000);
-        HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+        let low_latency = HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
             max_fragment_duration_ns,
             flush_on_video_frame: true,
         })
-        .map_err(|err| self.error("http_server.fmp4_max_fragment_duration_ms", err.reason()))?;
-        let mode = match self.value("http_server.fmp4_fragment_mode") {
-            None | Some("low-latency") => FragmentMode::LowLatency {
-                max_fragment_duration_ns,
-                flush_on_video_frame: true,
-            },
-            Some("every-keyframe") => FragmentMode::EveryKeyframe,
-            Some(_) => {
-                return Err(self.error(
-                    "http_server.fmp4_fragment_mode",
-                    "expected low-latency or every-keyframe",
-                ));
-            }
-        };
-        HttpFmp4SessionConfig::try_new(mode)
-            .map_err(|err| self.error("http_server.fmp4_max_fragment_duration_ms", err.reason()))
+        .map_err(|err| {
+            self.invalid_value(
+                "http_server.fmp4_max_fragment_duration_ms",
+                err.reason(),
+                err,
+                reason!("http.fmp4_duration", duration_ms = max_frag_ms),
+            )
+        })?;
+        match self.value("http_server.fmp4_fragment_mode") {
+            None | Some("low-latency") => Ok(low_latency),
+            Some("every-keyframe") => HttpFmp4SessionConfig::try_new(FragmentMode::EveryKeyframe)
+                .map_err(|err| {
+                    self.invalid_value(
+                        "http_server.fmp4_fragment_mode",
+                        err.reason(),
+                        err,
+                        reason!("http.fmp4_mode"),
+                    )
+                }),
+            Some(_) => Err(self.error(
+                "http_server.fmp4_fragment_mode",
+                "expected low-latency or every-keyframe",
+            )),
+        }
     }
 
     fn cmaf_packager(&self) -> AppResult<CmafPackagerConfig> {
@@ -392,7 +426,19 @@ impl RawAppConfig {
                     | CmafPackagerConfigError::InvalidInitTimeout
                     | CmafPackagerConfigError::InvalidBlockTimeout => "http_server",
                 };
-                self.error(field, err.reason())
+                self.invalid_value(
+                    field,
+                    err.reason(),
+                    err,
+                    reason!(
+                        "cmaf.config",
+                        window_segments,
+                        target_ms,
+                        part_ms,
+                        idle_timeout_ms,
+                        eos_grace_ms
+                    ),
+                )
             })
     }
 
@@ -437,27 +483,39 @@ impl RawAppConfig {
         let cert = self.value("moq_server.cert_path").filter(|v| !v.is_empty());
         let key = self.value("moq_server.key_path").filter(|v| !v.is_empty());
         let certificate = CertificateSource::try_from((cert.map(Into::into), key.map(Into::into)))
-            .map_err(|_| {
+            .map_err(|error| {
                 let field = if cert.is_none() {
                     "moq_server.key_path"
                 } else {
                     "moq_server.cert_path"
                 };
-                self.error(
+                self.invalid_value(
                     field,
                     "specify both certificate and private key paths or neither",
+                    error,
+                    reason!("moq.certificate_pair"),
                 )
             })?;
         let idle_timeout = match self.value("moq_server.idle_timeout_ms") {
             None => defaults.idle_timeout,
-            Some(value) => value
-                .parse()
-                .ok()
-                .map(Duration::from_millis)
-                .and_then(|d| d.try_into().ok())
-                .ok_or_else(|| {
-                    self.error("moq_server.idle_timeout_ms", "invalid QUIC idle timeout")
-                })?,
+            Some(value) => {
+                let millis = value.parse().map_err(|error| {
+                    self.invalid_value(
+                        "moq_server.idle_timeout_ms",
+                        "invalid QUIC idle timeout",
+                        error,
+                        reason!("config.integer"),
+                    )
+                })?;
+                Duration::from_millis(millis).try_into().map_err(|error| {
+                    self.invalid_value(
+                        "moq_server.idle_timeout_ms",
+                        "QUIC idle timeout out of range",
+                        error,
+                        reason!("moq.idle_timeout", millis),
+                    )
+                })?
+            }
         };
         Ok(MoqServerConfig {
             address: self.get("moq_server.address", address)?,
@@ -475,10 +533,14 @@ impl RawAppConfig {
             )?,
             setup_timeout: match self.value("moq_server.setup_timeout_ms") {
                 None => defaults.setup_timeout,
-                Some(raw) => raw
-                    .parse()
-                    .map(Duration::from_millis)
-                    .map_err(|_| self.error("moq_server.setup_timeout_ms", "invalid timeout"))?,
+                Some(raw) => raw.parse().map(Duration::from_millis).map_err(|error| {
+                    self.invalid_value(
+                        "moq_server.setup_timeout_ms",
+                        "invalid timeout",
+                        error,
+                        reason!("config.integer"),
+                    )
+                })?,
             },
             idle_timeout,
         })
