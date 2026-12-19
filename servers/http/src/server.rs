@@ -270,6 +270,8 @@ impl HttpServer {
         self.with_protocols_watch(watch::channel(protocols_info).1)
     }
 
+    /// Wait for the host to publish HTTP availability before accepting queued
+    /// connections. A static, enabled snapshot is ready immediately.
     pub fn with_protocols_watch(
         mut self,
         protocols_info: watch::Receiver<ServerProtocolsInfo>,
@@ -426,6 +428,17 @@ impl HttpServer {
         }
 
         let packager = self.context.cmaf_packager.clone();
+        let observe_writes = self.context.observability.is_active();
+        let mut discovery = self.context.protocols_info.clone();
+        let app = Self::build_router(self.context);
+        // The first pending poll acknowledges takeover to the host. It can
+        // publish the complete endpoint snapshot only after all drivers agree.
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            published = discovery.wait_for(|info| info.http.enabled) => drop(published?),
+        }
+        drop(discovery);
         let shutdown_bridge = tokio::spawn({
             let shutdown = shutdown.clone();
             let packager = packager.clone();
@@ -438,8 +451,6 @@ impl HttpServer {
             packager: packager.clone(),
             bridge_abort: shutdown_bridge.abort_handle(),
         };
-        let observe_writes = self.context.observability.is_active();
-        let app = Self::build_router(self.context);
         let serve_result =
             server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
                 let app = app.clone();
@@ -474,14 +485,14 @@ impl HttpServer {
                     }
                 }
             })
-            .await
-            .map_err(HttpServerError::from);
+            .await;
         shutdown_bridge.abort();
         if let Err(error) = shutdown_bridge.await {
             yams_diagnostics::log_task_exit!("http.shutdown_bridge", &error);
         }
         packager.shutdown_and_wait().await;
-        serve_result
+        serve_result?;
+        Ok(())
     }
 }
 
@@ -874,6 +885,84 @@ mod tests {
         assert_eq!(result.unwrap().status(), 200);
         drop(first);
         assert_eq!(limits.opens.available_permits(), 1);
+    }
+
+    async fn starting_listener() -> (HttpServer, watch::Sender<ServerProtocolsInfo>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut initial =
+            ServerProtocolsInfo::from_http_port(listener.local_addr().unwrap().port());
+        initial.http.enabled = false;
+        let (publish, discovery) = watch::channel(initial);
+        let center = stream_center::stream_center::StreamCenter::new();
+        let server = HttpServer::try_new(
+            listener,
+            center.handle(),
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_protocols_watch(discovery);
+        (server, publish)
+    }
+
+    #[tokio::test]
+    async fn http_startup_keeps_queued_requests_until_discovery_is_published() {
+        let (server, publish) = starting_listener().await;
+        let mut client = TcpStream::connect(server.listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /rest/v1/server-info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(server.run_until(stop.clone()));
+        assert!(
+            timeout(Duration::from_millis(100), client.read_u8())
+                .await
+                .is_err(),
+            "HTTP replied before its owner published discovery"
+        );
+        publish.send_modify(|info| info.http.enabled = true);
+        let mut response = String::new();
+        timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let info: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            info["http_media"]["playback"],
+            serde_json::json!(["httpflv", "httpfmp4", "hls", "dash"])
+        );
+        assert_eq!(info["http_media"]["publish"], serde_json::json!(["cmaf"]));
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_startup_distinguishes_lost_discovery_from_requested_shutdown() {
+        for cancelled in [false, true] {
+            let (server, publish) = starting_listener().await;
+            let addr = server.listener.local_addr().unwrap();
+            let stop = CancellationToken::new();
+            if cancelled {
+                stop.cancel();
+            }
+            drop(publish);
+            let result = timeout(Duration::from_secs(1), server.run_until(stop))
+                .await
+                .unwrap();
+            if cancelled {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.reason().code(), "http.discovery_closed");
+                assert!(yams_diagnostics::find_source::<watch::error::RecvError>(&error).is_some());
+            }
+            TcpListener::bind(addr).await.unwrap();
+        }
     }
 
     #[tokio::test]

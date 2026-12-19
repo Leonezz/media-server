@@ -27,6 +27,9 @@ pub enum HttpServerError {
     Fmp4(#[from] HttpFmp4SessionError),
     #[error("CMAF ingest failed")]
     Ingest(#[from] CmafIngestSessionError),
+    #[context(from = tokio::sync::watch::error::RecvError)]
+    #[error("HTTP discovery closed before publication")]
+    DiscoveryClosed,
     #[context]
     #[error("DASH manifest encoding failed")]
     DashManifest,
@@ -171,6 +174,7 @@ impl HttpServerError {
             Self::Authorization(AuthError::Forbidden { .. }) => StatusCode::FORBIDDEN,
             Self::Authorization(AuthError::Unavailable { .. }) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Parameters(_) => StatusCode::BAD_REQUEST,
+            Self::DiscoveryClosed(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Serve(_) | Self::SignalingHeader(_) | Self::DashManifest(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -201,6 +205,7 @@ impl HttpServerError {
             return reason;
         }
         match self {
+            Self::DiscoveryClosed(_) => reason!("http.discovery_closed"),
             Self::Flv(_) => reason!("http.flv"),
             Self::Fmp4(_) => reason!("http.fmp4"),
             Self::Ingest(CmafIngestSessionError::BodyRead(_)) => reason!("cmaf.read_body"),
