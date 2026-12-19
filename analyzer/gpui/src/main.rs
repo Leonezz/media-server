@@ -11,30 +11,56 @@ mod stores;
 mod views;
 mod widgets;
 
-use std::path::PathBuf;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
+use yams_diagnostics::{Diagnostic, DiagnosticReport, reason};
 
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 
 use crate::{layout::AnalyzerWindow, presenters::PresenterRegistry};
 
-fn main() {
+fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--version")
     {
-        println!("YAMS Analyzer {}", platform::update::VERSION);
-        return;
+        if let Err(error) = writeln!(
+            io::stdout().lock(),
+            "YAMS Analyzer {}",
+            platform::update::VERSION
+        ) {
+            let report = DiagnosticReport::capture(&error)
+                .with_fallback(error.diagnostic_or("analyzer.output"));
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Could not write the version ({report})"
+            );
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
     use tracing_subscriber::{EnvFilter, Layer, filter::filter_fn, prelude::*};
-    let logging = tracing_subscriber::fmt::layer().with_filter(EnvFilter::from_default_env());
+    let logging = tracing_subscriber::fmt::layer()
+        .log_internal_errors(false)
+        .with_filter(observability::env_filter_or(|| EnvFilter::new("error")));
     let subscriber = tracing_subscriber::registry().with(logging);
     #[cfg(feature = "diagnostics")]
     let profiler = diagnostics::Recorder::default();
     #[cfg(feature = "diagnostics")]
     let subscriber = subscriber.with(profiler.layer());
-    subscriber
+    if let Err(error) = subscriber
         .with(filter_fn(observability::allow_transport_log))
-        .init();
+        .try_init()
+    {
+        let report = DiagnosticReport::capture(&error).with_fallback(reason!("logger.subscriber"));
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Could not initialize logging ({report})"
+        );
+    }
 
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
@@ -66,4 +92,5 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+    ExitCode::SUCCESS
 }

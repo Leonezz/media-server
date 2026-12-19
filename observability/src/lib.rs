@@ -15,6 +15,8 @@ pub mod errors;
 pub mod event_layer;
 pub mod hub;
 pub mod introspect;
+#[cfg(feature = "host-logging")]
+mod log_filter;
 mod macros;
 #[cfg(feature = "otlp-config")]
 pub mod otlp;
@@ -90,6 +92,8 @@ pub use event_layer::{
 pub use hub::snapshot_json_schema;
 pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport, TelemetryRuntime};
 pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeReport};
+#[cfg(feature = "host-logging")]
+pub use log_filter::env_filter_or;
 #[cfg(feature = "otlp-config")]
 pub use otlp::{OtlpConfig, OtlpEndpoint, OtlpRuntime};
 pub use window::{

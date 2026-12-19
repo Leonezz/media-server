@@ -110,7 +110,7 @@ fn setup_logger_with_observability(
         .rotation(Rotation::DAILY)
         .filename_prefix("yam.log")
         .build(&config.dir)?;
-    let filter = EnvFilter::new(format!("{},hyper=off", config.level));
+    let filter = EnvFilter::try_new(format!("{},hyper=off", config.level))?;
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_timer(LocalTime::new(format_description!(
             "[year]-[month]-[day] [hour]:[minute]:[second] [unix_timestamp]"
@@ -122,6 +122,7 @@ fn setup_logger_with_observability(
         .with_thread_ids(false)
         .with_target(false)
         .with_writer(log_writer)
+        .log_internal_errors(false)
         .with_filter(filter);
 
     let registry = tracing_subscriber::registry();

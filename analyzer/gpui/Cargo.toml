@@ -37,7 +37,7 @@ analyzer-decode.workspace = true
 analyzer-live.workspace = true
 analyzer-runtime.workspace = true
 wire-codec.workspace = true
-observability = { workspace = true, features = ["cpu-stats"] }
+observability = { workspace = true, features = ["cpu-stats", "host-logging"] }
 base64.workspace = true
 reqwest.workspace = true
 ring.workspace = true

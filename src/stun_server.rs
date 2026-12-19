@@ -84,12 +84,12 @@ async fn main() -> ExitCode {
                         "[hour]:[minute]:[second]"
                     )))
                     .compact()
-                    .with_ansi(true),
+                    .with_ansi(true)
+                    .log_internal_errors(false),
             )
-            .with(
-                EnvFilter::try_from_default_env()
-                    .unwrap_or(EnvFilter::new(format!("{}", loglevel))),
-            );
+            .with(observability::env_filter_or(|| {
+                EnvFilter::new(loglevel.to_string())
+            }));
 
         if let Err(error) = registry.try_init() {
             let error = LoggerError::from(error);
