@@ -628,18 +628,28 @@ impl StreamDoctor {
             let drift_us = (i128::from(v_pts_us) - i128::from(a_pts_us)).abs();
             if drift_us > i128::from(config.av_drift_ms).saturating_mul(1000) {
                 let drift_i64 = i64::try_from(drift_us).unwrap_or(i64::MAX);
-                issues.push(DiagnosticIssue {
-                    id: DiagnosticId(issues.len() as u32),
-                    code: "AV_SYNC_DRIFT".to_owned(),
-                    severity: DiagnosticSeverity::Warning,
-                    title: format!("Initial A/V PTS offset {}", format_us(drift_i64)),
-                    detail: format!(
+                let detail = match clock_period {
+                    Some(seq) => format!(
+                        "Discontinuity sequence {seq}: first video PTS ({}) and first audio PTS ({}) differ by {} (threshold {}ms).",
+                        format_us(v_pts_us),
+                        format_us(a_pts_us),
+                        format_us(drift_i64),
+                        config.av_drift_ms
+                    ),
+                    None => format!(
                         "First video PTS ({}) and first audio PTS ({}) differ by {} (threshold {}ms).",
                         format_us(v_pts_us),
                         format_us(a_pts_us),
                         format_us(drift_i64),
                         config.av_drift_ms
                     ),
+                };
+                issues.push(DiagnosticIssue {
+                    id: DiagnosticId(issues.len() as u32),
+                    code: "AV_SYNC_DRIFT".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    title: format!("Initial A/V PTS offset {}", format_us(drift_i64)),
+                    detail,
                     frame_id: None,
                     packet_id: None,
                     timestamp_ms: Some(v_pts_us.min(a_pts_us) / 1000),
@@ -2089,6 +2099,11 @@ mod tests {
             .collect();
         assert_eq!(drifts.len(), 1, "diagnostics: {:?}", session_d.diagnostics);
         assert!(drifts[0].title.contains("500ms"), "{}", drifts[0].title);
+        assert!(
+            drifts[0].detail.contains("Discontinuity sequence 2"),
+            "{}",
+            drifts[0].detail
+        );
     }
 
     #[test]
@@ -2306,6 +2321,200 @@ mod tests {
         assert_eq!(
             updated_b.anchor_at_offset(12),
             Some(crate::EntityAnchor::Transport(crate::TransportId(0)))
+        );
+    }
+
+    #[test]
+    fn reset_diagnostics_replay_preserves_dense_ids_with_multiple_av_sync_drifts() {
+        use std::num::NonZeroU32;
+
+        use media_core::sample::{SampleClock, SamplePayload, SampleSource, SourceSpan};
+
+        let (video, audio, key) = test_video_and_audio_tracks();
+        let source = crate::ByteSource::from_bytes("replay.mp4", tokio_util::bytes::Bytes::new());
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video, audio],
+            ..Default::default()
+        };
+        let mut push_mp4 = |track_id: u32,
+                            kind: FrameKind,
+                            seq: u64,
+                            dts_ms: u64,
+                            pts_ms: u64,
+                            dur_ms: u32,
+                            is_corrupted: bool| {
+            let id = draft.frames.len();
+            let mut frame = mk_frame(
+                &key,
+                id,
+                TrackId(track_id),
+                kind,
+                dts_ms as i64,
+                pts_ms as i64,
+                Some(i64::from(dur_ms)),
+            );
+            frame.is_corrupted = is_corrupted;
+            let frame_id = frame.id;
+            draft.container_configs.mp4.frames.insert(
+                frame_id,
+                crate::ingest::mp4::Mp4Record {
+                    init: PacketId(0),
+                    source: SampleSource {
+                        description_index: 1,
+                        generation: 0,
+                        track_id: 1,
+                        payload: SamplePayload::Data {
+                            span: SourceSpan { offset: 0, size: 1 },
+                            clock: SampleClock {
+                                timescale: NonZeroU32::new(1000).unwrap(),
+                                dts: dts_ms,
+                                composition_offset: pts_ms as i64 - dts_ms as i64,
+                                duration: dur_ms,
+                            },
+                        },
+                    },
+                    discontinuity_sequence: Some(seq),
+                    dts_ns: dts_ms * 1_000_000,
+                    pts_ns: pts_ms * 1_000_000,
+                    config: None,
+                    audible_samples: None,
+                    presentation: None,
+                },
+            );
+            draft.frames.push(frame);
+            frame_id
+        };
+
+        // 34 frames per period ensures Period 1's AV_SYNC_DRIFT (seq 1) fires before
+        // `corrupted_a`, placing CORRUPTED_FRAME strictly between the two AV_SYNC_DRIFTs.
+        let mut corrupted_a = None;
+        for i in 0..34u64 {
+            let fid = push_mp4(
+                0,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                1,
+                500 + i * 33,
+                500 + i * 33,
+                33,
+                i == 33,
+            );
+            if i == 33 {
+                corrupted_a = Some(fid);
+            }
+            push_mp4(1, FrameKind::Audio, 1, i * 21, i * 21, 21, false);
+        }
+        let corrupted_a = corrupted_a.expect("corrupted_a present");
+
+        let mut corrupted_b = None;
+        for i in 0..34u64 {
+            let fid = push_mp4(
+                0,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                },
+                2,
+                600 + i * 33,
+                600 + i * 33,
+                33,
+                false,
+            );
+            if i == 33 {
+                corrupted_b = Some(fid);
+            }
+            push_mp4(1, FrameKind::Audio, 2, i * 21, i * 21, 21, false);
+        }
+        let corrupted_b = corrupted_b.expect("corrupted_b present");
+
+        let assert_dense_ids = |session: &AnalysisSession| {
+            for (i, d) in session.diagnostics.iter().enumerate() {
+                assert_eq!(
+                    d.id,
+                    DiagnosticId(i as u32),
+                    "non-dense diagnostic id at {i}: {:?}",
+                    session.diagnostics
+                );
+            }
+        };
+
+        let mut builder =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::LiveTransport);
+        let first = builder.snapshot_final(source.clone(), &mut draft);
+        assert_dense_ids(&first);
+        let drifts: Vec<_> = first
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "AV_SYNC_DRIFT")
+            .collect();
+        assert_eq!(drifts.len(), 2, "diagnostics: {:?}", first.diagnostics);
+        assert!(
+            drifts
+                .iter()
+                .any(|d| d.detail.contains("Discontinuity sequence 1")),
+            "{drifts:?}"
+        );
+        assert!(
+            drifts
+                .iter()
+                .any(|d| d.detail.contains("Discontinuity sequence 2")),
+            "{drifts:?}"
+        );
+        assert_eq!(
+            first
+                .diagnostics
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<Vec<_>>(),
+            ["AV_SYNC_DRIFT", "CORRUPTED_FRAME", "AV_SYNC_DRIFT"]
+        );
+
+        builder.reset_diagnostics();
+        let replayed = builder.snapshot_final(source.clone(), &mut draft);
+        assert_dense_ids(&replayed);
+        assert_eq!(replayed.diagnostics, first.diagnostics);
+        let issues_a = replayed.issues_for_frame(corrupted_a);
+        assert!(issues_a.iter().any(|d| d.code == "CORRUPTED_FRAME"));
+        assert!(issues_a.iter().all(|d| d.code != "AV_SYNC_DRIFT"));
+        assert_eq!(
+            replayed.frame_severity(corrupted_a),
+            Some(DiagnosticSeverity::Error)
+        );
+
+        // Mutate a Period 2 frame to corrupted and replay again; prior IDs remain stable.
+        draft.frames[corrupted_b.0 as usize].is_corrupted = true;
+        builder.reset_diagnostics();
+        let grown = builder.snapshot_final(source, &mut draft);
+        assert_dense_ids(&grown);
+        for old in &first.diagnostics {
+            assert_eq!(
+                grown.diagnostics[old.id.0 as usize], *old,
+                "existing diagnostic shifted on replay"
+            );
+        }
+        assert!(
+            grown
+                .issues_for_frame(corrupted_a)
+                .iter()
+                .any(|d| d.code == "CORRUPTED_FRAME")
+        );
+        assert_eq!(
+            grown.frame_severity(corrupted_a),
+            Some(DiagnosticSeverity::Error)
+        );
+        assert!(
+            grown
+                .issues_for_frame(corrupted_b)
+                .iter()
+                .any(|d| d.code == "CORRUPTED_FRAME")
+        );
+        assert_eq!(
+            grown.frame_severity(corrupted_b),
+            Some(DiagnosticSeverity::Error)
         );
     }
 }

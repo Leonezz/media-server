@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -171,26 +171,32 @@ impl SessionBuilder {
             // Late damage can replace a missing-reference warning with a
             // corruption error. Reserve surviving anchors before filling gaps
             // with new events, since IDs are dense offsets in each snapshot.
-            let old_ids: HashMap<_, _> = previous
-                .iter()
-                .map(|d| ((d.code.as_str(), d.frame_id, d.packet_id), d.id.0 as usize))
-                .collect();
             let len = self.issues.len();
-            let old_id = |d: &DiagnosticIssue| {
-                old_ids
-                    .get(&(d.code.as_str(), d.frame_id, d.packet_id))
-                    .copied()
-                    .filter(|&id| id < len)
-            };
-            let mut reserved = vec![false; len];
-            for id in self.issues.iter().filter_map(old_id) {
-                reserved[id] = true;
+            let mut old_ids: HashMap<_, VecDeque<usize>> = HashMap::new();
+            for d in &previous {
+                let id = d.id.0 as usize;
+                if id < len {
+                    old_ids
+                        .entry((d.code.as_str(), d.frame_id, d.packet_id))
+                        .or_default()
+                        .push_back(id);
+                }
             }
+            let mut reserved = vec![false; len];
+            let assigned: Vec<Option<usize>> = self
+                .issues
+                .iter()
+                .map(|d| {
+                    let id = old_ids
+                        .get_mut(&(d.code.as_str(), d.frame_id, d.packet_id))
+                        .and_then(VecDeque::pop_front)?;
+                    reserved[id] = true;
+                    Some(id)
+                })
+                .collect();
             let mut free = (0..len).filter(|&id| !reserved[id]);
-            for issue in &mut self.issues {
-                let id = old_id(issue)
-                    .or_else(|| free.next())
-                    .expect("one ID per issue");
+            for (issue, saved) in self.issues.iter_mut().zip(assigned) {
+                let id = saved.or_else(|| free.next()).expect("one ID per issue");
                 issue.id = DiagnosticId(id as u32);
             }
             self.issues.sort_unstable_by_key(|d| d.id);
