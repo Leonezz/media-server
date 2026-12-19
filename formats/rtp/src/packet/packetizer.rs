@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn invalid_second_frame_does_not_commit_a_prefix_or_start_the_sender_clock() {
-        for codec in ["vp8", "vp9", "opus"] {
+        for codec in ["vp8", "vp9", "av1", "opus"] {
             let mut p: Box<dyn RtpTrivialPacketPacketizer> = match codec {
                 "vp8" => Box::new(RtpVp8Packetizer::with_mtu_and_ssrc(1200, 42)),
                 "vp9" => Box::new(RtpVp9Packetizer::with_mtu_and_ssrc(1200, 42)),

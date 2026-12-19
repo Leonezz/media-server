@@ -17,6 +17,12 @@ pub enum ReassemblyError {
     ByteLimit { limit: usize, bytes: usize },
     #[error("RTP access unit exceeds {limit} packets ({packets} received)")]
     PacketLimit { limit: usize, packets: usize },
+    #[error("{codec} fragment unfinished at RTP marker {sequence}")]
+    UnfinishedFragment { codec: &'static str, sequence: u16 },
+    #[error("unexpected {codec} fragment at RTP sequence {sequence}")]
+    FragmentMismatch { codec: &'static str, sequence: u16 },
+    #[error("discarding suffix of access unit rejected at RTP sequence {sequence}")]
+    RejectedPrefix { sequence: u16 },
 }
 
 #[cfg_attr(feature = "codecs", yams_diagnostics::with_context)]
@@ -147,10 +153,14 @@ pub enum RtpError {
     HevcPacketizationFailed(String),
     #[error("invalid hevc sdp fmtp parameters: {0}")]
     HevcFmtpError(String),
-    #[error("av1 rtp sequence error: {0}")]
-    Av1SequenceFailed(String),
-    #[error("av1 packetization failed: {0}")]
-    Av1PacketizationFailed(String),
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("AV1 RTP sequence failed")]
+    Av1SequenceFailed,
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("AV1 RTP packetization failed")]
+    Av1PacketizationFailed,
     #[error("invalid av1 sdp fmtp parameters: {0}")]
     Av1FmtpError(String),
     #[error("unsupported RTP encoding name ({bytes} bytes)")]
@@ -216,6 +226,15 @@ impl Diagnostic for RtpError {
                 ReassemblyError::PacketLimit { limit, packets } => {
                     reason!("rtp.reassembly_packets", limit, packets)
                 }
+                ReassemblyError::UnfinishedFragment { codec, sequence } => {
+                    reason!("rtp.unfinished_fragment", codec, sequence)
+                }
+                ReassemblyError::FragmentMismatch { codec, sequence } => {
+                    reason!("rtp.fragment_mismatch", codec, sequence)
+                }
+                ReassemblyError::RejectedPrefix { sequence } => {
+                    reason!("rtp.rejected_prefix", sequence)
+                }
             },
             Self::PayloadField {
                 field,
@@ -235,13 +254,21 @@ impl Diagnostic for RtpError {
             Self::InvalidHeaderExtension(_) => reason!("rtp.header_extension"),
             Self::InvalidRtcpFeedback(_) => reason!("rtcp.feedback"),
             #[cfg(feature = "codecs")]
-            Self::H264SequenceFailed(_) => reason!("rtp.sequence", codec = "h264"),
+            Self::H264SequenceFailed(ref e) => e
+                .diagnostic()
+                .unwrap_or_else(|| reason!("rtp.sequence", codec = "h264")),
             #[cfg(feature = "codecs")]
-            Self::H264PacketizationFailed(_) => reason!("rtp.packetize", codec = "h264"),
+            Self::H264PacketizationFailed(ref e) => e
+                .diagnostic()
+                .unwrap_or_else(|| reason!("rtp.packetize", codec = "h264")),
             #[cfg(feature = "codecs")]
-            Self::Mpeg4SequenceFailed(_) => reason!("rtp.sequence", codec = "mpeg4"),
+            Self::Mpeg4SequenceFailed(ref e) => e
+                .diagnostic()
+                .unwrap_or_else(|| reason!("rtp.sequence", codec = "mpeg4")),
             #[cfg(feature = "codecs")]
-            Self::Mpeg4PacketizationFailed(_) => reason!("rtp.packetize", codec = "mpeg4"),
+            Self::Mpeg4PacketizationFailed(ref e) => e
+                .diagnostic()
+                .unwrap_or_else(|| reason!("rtp.packetize", codec = "mpeg4")),
             #[cfg(feature = "codecs")]
             Self::OpusPacketizationFailed(ref e) => e.diagnostic_or("rtp.opus_packetize"),
             #[cfg(feature = "codecs")]
@@ -260,8 +287,10 @@ impl Diagnostic for RtpError {
             Self::HevcSequenceFailed(_) => reason!("rtp.sequence", codec = "hevc"),
             Self::HevcPacketizationFailed(_) => reason!("rtp.packetize", codec = "hevc"),
             Self::HevcFmtpError(_) => reason!("rtp.fmtp", codec = "hevc"),
-            Self::Av1SequenceFailed(_) => reason!("rtp.sequence", codec = "av1"),
-            Self::Av1PacketizationFailed(_) => reason!("rtp.packetize", codec = "av1"),
+            #[cfg(feature = "codecs")]
+            Self::Av1SequenceFailed(ref e) => e.diagnostic_or("rtp.av1_sequence"),
+            #[cfg(feature = "codecs")]
+            Self::Av1PacketizationFailed(ref e) => e.diagnostic_or("rtp.av1_packetize"),
             Self::Av1FmtpError(_) => reason!("rtp.fmtp", codec = "av1"),
             Self::UnsupportedEncodingName { bytes } => reason!("rtp.unsupported_encoding", bytes),
             #[cfg(feature = "media-types")]
