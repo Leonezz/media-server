@@ -264,6 +264,14 @@ impl RtmpClientEngine {
         Ok(())
     }
 
+    /// Normally consumed by the next step after all prefix events. A driver
+    /// that fails while delivering that prefix will not step again.
+    pub(crate) fn take_deferred_error(&mut self) -> Option<RtmpClientError> {
+        let error = self.after_events.take()?;
+        self.phase = RtmpClientPhase::Closed;
+        Some(*error)
+    }
+
     pub fn feed_inbound(&mut self, now: Instant, bytes: &[u8]) {
         if !bytes.is_empty() {
             self.in_buf.extend_from_slice(bytes);
@@ -358,9 +366,8 @@ impl RtmpClientEngine {
         if let Some(ev) = self.events.pop_front() {
             return Ok(Some(ev));
         }
-        if let Some(error) = self.after_events.take() {
-            self.phase = RtmpClientPhase::Closed;
-            return Err(*error);
+        if let Some(error) = self.take_deferred_error() {
+            return Err(error);
         }
         if self.phase == RtmpClientPhase::Closed {
             return Ok(None);
