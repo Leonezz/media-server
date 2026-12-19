@@ -67,6 +67,47 @@ fn incomplete_fci_entries_retain_format_specific_errors() {
 }
 
 #[test]
+fn truncated_twcc_fields_keep_wire_cause_and_fci_offset() {
+    use wire_codec::{WireCodecError, WireInspect};
+    use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
+
+    // Complete RTCP packets with a missing chunk, a short run of small deltas,
+    // or one byte left for a large delta following a small one.
+    for (count, tail, field, offset, needed, remaining) in [
+        (1, &[][..], "twcc.status_chunk", 8, 2, 0),
+        (3, &[0x20, 3, 4, 5], "twcc.small_delta", 12, 1, 0),
+        (2, &[0xd8, 0, 4, 5], "twcc.large_delta", 11, 2, 1),
+    ] {
+        let mut raw = vec![0x8f, 205, 0, 4 + (tail.len() / 4) as u8];
+        raw.extend_from_slice(b"PRIVATE!");
+        raw.extend_from_slice(&[0, 0, 0, count, 0, 0, 0, 0]);
+        raw.extend_from_slice(tail);
+        let inspected = RtcpPacket::inspect_slice(&raw);
+        assert!(inspected.tree.find_by_path("body.fci").is_some());
+        for err in [
+            RtcpPacket::decode_exact(&raw[..]).unwrap_err(),
+            inspected.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(err, RtpError::TruncatedTwcc { .. }));
+            let source = find_source::<WireCodecError>(&err).expect("TWCC wire cause");
+            assert!(matches!(source, WireCodecError::UnexpectedEof {
+                needed: n, remaining: r, unit: "bytes", ..
+            } if (*n, *r) == (needed, remaining)));
+            let reason = err.diagnostic().unwrap();
+            assert_eq!(reason.origin(), source.diagnostic().unwrap().origin());
+            let report = DiagnosticReport::capture(&err).with_fallback(reason);
+            assert_eq!(report.code(), "wire.unexpected_eof");
+            assert!(!report.truncated());
+            let text = report.to_string();
+            assert!(text.contains(&format!("needed={needed} remaining={remaining} unit=bytes")));
+            assert!(text.contains(&format!("field={field}")));
+            assert!(text.contains(&format!("fci_offset={offset}")));
+            assert!(!format!("{text} {err} {err:?}").contains("PRIVATE"));
+        }
+    }
+}
+
+#[test]
 fn twcc_header_and_padding_follow_the_current_status_list() {
     let mut packet = RtcpTwccPacket::new(1, 2, 3, 4, 5, Vec::new());
     assert_eq!(packet.header.length, 4);
