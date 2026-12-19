@@ -7,13 +7,13 @@ pub use dpb::{DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition
 
 use std::{fmt, sync::Arc};
 
-use codec_h264::{errors::H264CodecError, nalu_type::NALUType, picture as avc};
+use codec_h264::{nalu_type::NALUType, picture as avc};
 use codec_hevc::{
     nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType},
     picture as hevc,
 };
 use imbl::HashMap;
-use wire_codec::WireCodecError;
+use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
 
 use super::parameters::{ParameterTimeline, VideoParameters};
 use crate::{
@@ -180,6 +180,69 @@ impl fmt::Display for SliceReferences {
     }
 }
 
+/// Snapshots share the original cause. Display and Debug never format input
+/// bytes, foreign codec messages, or the source's unreviewed text.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ReferenceError {
+    #[error("Damaged access unit at frame #{}", .frame.0)]
+    Damaged { frame: FrameId },
+    #[error("{summary}")]
+    Failed {
+        summary: &'static str,
+        #[source]
+        source: Arc<ContextError>,
+    },
+}
+
+impl ReferenceError {
+    #[track_caller]
+    fn at(
+        frame: &MediaFrame,
+        operation: &'static str,
+        unit: Option<SubUnitId>,
+        summary: &'static str,
+        source: impl std::error::Error + Diagnostic + Send + Sync + 'static,
+    ) -> Self {
+        let mut context = frame!(
+            operation,
+            frame_id = frame.id.0,
+            track_id = frame.track_id.0
+        )
+        .with_reason(source.diagnostic_or("analyzer.references"));
+        if let Some(id) = unit {
+            context = context.field("unit_id", id.0);
+        }
+        Self::Failed {
+            summary,
+            source: Arc::new(ContextError::with_frame(source, context)),
+        }
+    }
+}
+
+impl Diagnostic for ReferenceError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::Damaged { frame } => Some(reason!("analyzer.damaged", frame_id = frame.0)),
+            Self::Failed { source, .. } => source.diagnostic(),
+        }
+    }
+}
+
+// A rebuilt live snapshot can reproduce a failure without sharing its Arc.
+impl PartialEq for ReferenceError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Damaged { frame: a }, Self::Damaged { frame: b }) => a == b,
+            (Self::Failed { source: a, .. }, Self::Failed { source: b, .. }) => {
+                a.context() == b.context()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ReferenceError {}
+
 #[derive(Debug, Clone)]
 enum Tracker {
     Avc(avc::PictureTracker, Arc<[DpbEntry]>),
@@ -189,7 +252,7 @@ enum Tracker {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ReferenceIndex {
     tracks: HashMap<TrackId, Tracker>,
-    pictures: HashMap<FrameId, Result<Arc<PictureReferences>, Arc<str>>>,
+    pictures: HashMap<FrameId, Result<Arc<PictureReferences>, Arc<ReferenceError>>>,
     dependents: HashMap<FrameId, SnapshotVec<FrameId>>,
 }
 
@@ -210,7 +273,7 @@ impl ReferenceIndex {
             self.tracks.remove(&track);
             self.pictures.insert(
                 frame.id,
-                Err(format!("damaged {} access unit", frame.codec.short_name()).into()),
+                Err(Arc::new(ReferenceError::Damaged { frame: frame.id })),
             );
             return;
         }
@@ -288,12 +351,53 @@ impl ReferenceIndex {
                 }
             }
             self.pictures
-                .insert(frame.id, result.map(Arc::new).map_err(Arc::from));
+                .insert(frame.id, result.map(Arc::new).map_err(Arc::new));
         }
         if sequence_end {
             self.tracks.remove(&track);
         }
     }
+}
+
+#[track_caller]
+fn checked_picture<T>(
+    frame: &MediaFrame,
+    picture: Result<T, impl std::error::Error + Diagnostic + Send + Sync + 'static>,
+    read_failure: Option<ReferenceError>,
+    failed_slice: Option<SubUnitId>,
+) -> Result<T, ReferenceError> {
+    if let Some(error) = read_failure {
+        return Err(error);
+    }
+    let source = match picture {
+        Ok(picture) => return Ok(picture),
+        Err(error) => error,
+    };
+    let (operation, summary) = match (frame.codec == CodecKind::Hevc, failed_slice.is_some()) {
+        (false, true) => (
+            "references.avc_slice",
+            "Invalid AVC slice header or unavailable SPS/PPS",
+        ),
+        (false, false) => (
+            "references.avc_picture",
+            "Missing or inconsistent AVC picture references",
+        ),
+        (true, true) => (
+            "references.hevc_slice",
+            "Invalid HEVC slice header or unavailable SPS/PPS",
+        ),
+        (true, false) => (
+            "references.hevc_picture",
+            "Missing or inconsistent HEVC picture references",
+        ),
+    };
+    Err(ReferenceError::at(
+        frame,
+        operation,
+        failed_slice,
+        summary,
+        source,
+    ))
 }
 
 impl Tracker {
@@ -311,27 +415,45 @@ impl Tracker {
         units: &[&SubUnit],
         source: &ByteSource,
         parameters: Option<&ParameterTimeline>,
-    ) -> Result<PictureReferences, String> {
+    ) -> Result<PictureReferences, ReferenceError> {
         if matches!(self, Self::Hevc(..)) != (frame.codec == CodecKind::Hevc) {
             *self = Self::new(&frame.codec);
         }
-        let data = units.iter().map(|unit| {
+        // Keep reading and parsing lazy so a later unreadable slice cannot
+        // replace an earlier codec failure. A read failure ends the iterator;
+        // discard any partial picture and its tracker before publishing it.
+        let mut read_failure = None;
+        let data = units.iter().map_while(|unit| {
             let params = parameters.map_or(&VideoParameters::Missing, |timeline| {
                 timeline.at_frame(unit.frame_id, unit.byte_range.start)
             });
-            (params, source.slice_bytes(unit.byte_range.clone()))
+            match source.slice_bytes(unit.byte_range.clone()) {
+                Ok(bytes) => Some((unit.id, params, bytes)),
+                Err(error) => {
+                    read_failure = Some(ReferenceError::at(
+                        frame,
+                        "references.read",
+                        Some(unit.id),
+                        "Slice data unavailable",
+                        error,
+                    ));
+                    None
+                }
+            }
         });
+        let mut failed_slice = None;
         let ids = units.iter().map(|unit| unit.id);
         match self {
             Self::Avc(tracker, previous) => {
                 use codec_h264::slice::SliceType;
-                let headers = data.map(|(params, bytes)| {
-                    let bytes = bytes.map_err(|e| H264CodecError::SyntaxError(e.to_string()))?;
-                    params.avc().parse_slice(&bytes)
+                let headers = data.map(|(unit, params, bytes)| {
+                    params
+                        .avc()
+                        .parse_slice(&bytes)
+                        .inspect_err(|_| failed_slice = Some(unit))
                 });
-                let picture = tracker
-                    .push(frame.id.0, headers)
-                    .map_err(|e| e.to_string())?;
+                let picture = tracker.push(frame.id.0, headers);
+                let picture = checked_picture(frame, picture, read_failure, failed_slice)?;
                 let slices = picture
                     .slices
                     .into_iter()
@@ -376,13 +498,14 @@ impl Tracker {
             }
             Self::Hevc(tracker, previous) => {
                 use codec_hevc::slice::SliceType;
-                let headers = data.map(|(params, bytes)| {
-                    let bytes = bytes.map_err(|e| WireCodecError::Malformed(e.to_string()))?;
-                    params.hevc().parse_slice(&bytes)
+                let headers = data.map(|(unit, params, bytes)| {
+                    params
+                        .hevc()
+                        .parse_slice(&bytes)
+                        .inspect_err(|_| failed_slice = Some(unit))
                 });
-                let picture = tracker
-                    .push(frame.id.0, headers)
-                    .map_err(|e| e.to_string())?;
+                let picture = tracker.push(frame.id.0, headers);
+                let picture = checked_picture(frame, picture, read_failure, failed_slice)?;
                 let slices = picture
                     .slices
                     .into_iter()
@@ -535,14 +658,14 @@ impl AnalysisSession {
             .unwrap_or(&super::NO_FRAMES)
     }
 
-    pub fn reference_error(&self, id: FrameId) -> Option<&str> {
+    pub fn reference_error(&self, id: FrameId) -> Option<&ReferenceError> {
         self.index
             .references
             .pictures
             .get(&id)?
             .as_ref()
             .err()
-            .map(AsRef::as_ref)
+            .map(Arc::as_ref)
     }
 }
 
@@ -571,6 +694,59 @@ mod tests {
             raw.extend_from_slice(nal);
         }
         ByteSource::from_bytes("bframes.h264", raw.into())
+    }
+
+    #[test]
+    fn unreadable_slice_rejects_partial_picture_and_respects_first_failure() {
+        use codec_h264::errors::H264CodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let session =
+            AnalysisSession::from_source(source(&[SPS, PPS, IDR]), InputFormat::AnnexBH264)
+                .unwrap();
+        let mut frame = session.frames.last().unwrap().clone();
+        let first = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+        let mut units = session.sub_units.clone();
+        let mut missing = session.sub_unit(first).unwrap().clone();
+        missing.id = SubUnitId(units.len() as u32);
+        missing.byte_range = session.source.len()..session.source.len() + 1;
+        frame.sub_units.push(missing.id);
+        units.push(missing);
+        let parameters = session.index.parameters.get(&frame.track_id);
+        let observe = |units: &SnapshotVec<SubUnit>| {
+            let mut index = ReferenceIndex::default();
+            index.observe(&frame, units, &session.source, parameters);
+            assert!(!index.tracks.contains_key(&frame.track_id));
+            assert!(index.picture(frame.id).is_none());
+            index
+                .pictures
+                .get(&frame.id)
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .as_ref()
+                .clone()
+        };
+
+        let failure = observe(&units);
+        assert!(matches!(
+            find_source::<crate::AnalyzerError>(&failure),
+            Some(crate::AnalyzerError::InvalidRange(_))
+        ));
+        assert_eq!(
+            DiagnosticReport::capture(&failure).code(),
+            "analyzer.invalid_range"
+        );
+        assert!(!format!("{failure} {failure:?}").contains("out of bounds"));
+        assert_eq!(failure, observe(&units));
+
+        // An earlier codec error must stop iteration before the invalid range.
+        let first = &mut units[first.0 as usize];
+        first.byte_range.end = first.byte_range.start + 1;
+        let header = observe(&units);
+        assert!(find_source::<H264CodecError>(&header).is_some());
+        assert!(find_source::<crate::AnalyzerError>(&header).is_none());
+        assert_ne!(failure, header);
     }
 
     #[test]

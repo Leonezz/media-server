@@ -16,7 +16,9 @@ use analyzer_app::{
     SessionState, StageDataKind, TaskId, WorkspaceEngine,
 };
 use analyzer_core::{FrameId, SourceId};
-use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, HybridVideoDecoder, YuvHistogram};
+use analyzer_decode::{
+    AudioAnalysis, ChannelView, DecodeError, DecodeState, HybridVideoDecoder, YuvHistogram,
+};
 use analyzer_live::{
     CaptureFailure, LiveCaptureError, LiveCaptureHandle, LiveProtocol, LiveStatus,
 };
@@ -157,13 +159,16 @@ impl EngineStore {
             .map(|frame| &*frame.picture.state)
     }
 
-    pub fn active_audio_analysis(&self) -> Option<Result<&AudioAnalysis, &str>> {
+    pub fn active_audio_analysis(&self) -> Option<Result<&AudioAnalysis, &DecodeError>> {
         self.audio_for(self.active_tab())
     }
 
-    pub(crate) fn audio_for(&self, tab: &SessionState) -> Option<Result<&AudioAnalysis, &str>> {
+    pub(crate) fn audio_for(
+        &self,
+        tab: &SessionState,
+    ) -> Option<Result<&AudioAnalysis, &DecodeError>> {
         let audio = self.caches.get(&tab.id)?.audio.as_ref()?;
-        matches_target(tab, audio.key).then(|| audio.analysis.as_ref().map_err(String::as_str))
+        matches_target(tab, audio.key).then_some(audio.analysis.as_ref())
     }
 
     pub fn active_histogram(&self) -> Option<&YuvHistogram> {
@@ -943,11 +948,14 @@ mod tests {
         };
         let error = || AnalyzedAudio {
             key,
-            analysis: Err("AAC error".into()),
+            analysis: Err(DecodeError::FrameNotFound(audio.0)),
         };
         assert!(store.active_audio_analysis().is_none());
         assert!(store.publish_audio(error()));
-        assert_eq!(store.active_audio_analysis(), Some(Err("AAC error")));
+        assert!(matches!(
+            store.active_audio_analysis(),
+            Some(Err(DecodeError::FrameNotFound(id))) if *id == audio.0
+        ));
         assert!(store.active_decode_state().is_none());
         assert!(store.active_tab().decode_summary.is_none());
         store
@@ -956,7 +964,10 @@ mod tests {
         store.engine.reduce(select(audio));
         assert!(store.active_audio_analysis().is_none());
         store.engine.reduce(AppCommand::SwitchTab(key.session_id));
-        assert_eq!(store.active_audio_analysis(), Some(Err("AAC error")));
+        assert!(matches!(
+            store.active_audio_analysis(),
+            Some(Err(DecodeError::FrameNotFound(id))) if *id == audio.0
+        ));
         store.engine.reduce(select(video));
         assert!(store.active_audio_analysis().is_none());
         store.engine.reduce(select(audio));

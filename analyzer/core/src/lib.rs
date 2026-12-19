@@ -4,7 +4,7 @@ mod indexing;
 pub use builder::{SessionBuilder, SessionOrigin, SourceId};
 pub use index::references::{
     DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, HevcReference,
-    PictureDetails, PictureReferences, SliceKind, SliceReferences,
+    PictureDetails, PictureReferences, ReferenceError, SliceKind, SliceReferences,
 };
 pub use index::{FrameTime, HttpDirection, HttpSegment, SourceSpan};
 pub use indexing::{IndexObserver, IndexPhase};
@@ -627,13 +627,20 @@ mod tests {
             .snapshot(source, &mut draft);
         // All tags have the same timestamp. Late avcC records cannot
         // repair a missing PPS, and conflicting slices cannot seed the DPB.
-        assert!(session.reference_error(FrameId(0)).unwrap().contains("PPS"));
-        assert!(
-            session
-                .reference_error(FrameId(3))
-                .unwrap()
-                .contains("inconsistent")
-        );
+        for (id, stage, message) in [
+            (FrameId(0), "references.avc_slice", "PPS"),
+            (FrameId(3), "references.avc_picture", "inconsistent"),
+        ] {
+            let error = session.reference_error(id).unwrap();
+            assert!(error.to_string().contains(message));
+            assert!(
+                yams_diagnostics::find_source::<codec_h264::errors::H264CodecError>(error)
+                    .is_some()
+            );
+            let report = yams_diagnostics::DiagnosticReport::capture(error);
+            assert_eq!(report.frames()[0].operation(), stage);
+            assert_eq!(report.code(), "h264.syntax");
+        }
         for i in [2, 4, 6] {
             let picture = session.picture_references(FrameId(i)).unwrap();
             assert!(picture.is_reference);

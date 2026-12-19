@@ -406,7 +406,7 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
                 .child(
                     group()
                         .child(heading("无法解码本帧"))
-                        .child(note(reason.to_owned())),
+                        .child(note(reason.to_string())),
                 )
                 .child(info);
         }

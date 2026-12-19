@@ -10,7 +10,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
         }) => {
             let key_opt = *nearest_keyframe;
             let tab = store.active_tab();
-            let msg = missing_prereq.clone();
+            let msg = missing_prereq.to_string();
             let svc = services.clone();
             div()
                 .max_w(px(420.))
@@ -58,7 +58,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                 .into_any_element()
         }
         Some(DecodeState::CorruptedBestEffort { reason, .. }) => {
-            let reason_txt = reason.clone();
+            let reason_txt = reason.to_string();
             div()
                 .w_full()
                 .flex_1()

@@ -12,7 +12,100 @@ use std::{
 };
 
 use analyzer_decode::AudioContext;
-use rodio::{ChannelCount, CpalErrorKind, DeviceSinkBuilder, MixerDeviceSink, SampleRate, Source};
+use rodio::{
+    ChannelCount, CpalError, CpalErrorKind, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink,
+    SampleRate, Source,
+};
+use yams_diagnostics::{
+    ContextError, ContextFrame, Diagnostic, Reason, ResultExt, frame, reason, with_context,
+};
+
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PlaybackError {
+    #[error("音频选区为空或超出采样范围")]
+    InvalidRange {
+        start: usize,
+        end: usize,
+        available: usize,
+    },
+    #[error("试听需要有效的单声道或立体声样本")]
+    InvalidPcm { sample_rate: u32, channels: u16 },
+    #[context(from = std::io::Error, diagnostic)]
+    #[error("无法启动试听线程")]
+    Spawn,
+    #[error("试听线程不可用")]
+    WorkerClosed,
+    #[context]
+    #[error("无法打开音频输出设备")]
+    Open,
+    #[context]
+    #[error("音频输出失败")]
+    Output,
+}
+
+impl Diagnostic for PlaybackError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::InvalidRange {
+                start,
+                end,
+                available,
+            } => reason!(
+                "audio.playback.range",
+                start = *start,
+                end = *end,
+                available = *available
+            ),
+            Self::InvalidPcm {
+                sample_rate,
+                channels,
+            } => reason!(
+                "audio.playback.pcm",
+                sample_rate = *sample_rate,
+                channels = *channels
+            ),
+            Self::Spawn(error) => error.diagnostic_or("audio.playback.spawn"),
+            Self::WorkerClosed => reason!("audio.playback.worker_closed"),
+            Self::Open(error) => error.diagnostic_or("audio.playback.open"),
+            Self::Output(error) => error.diagnostic_or("audio.playback.output"),
+        })
+    }
+}
+
+// Backend messages can include device names, paths or other private OS details.
+fn device_reason(error: &CpalError) -> Reason {
+    use CpalErrorKind::*;
+    Reason::new(match error.kind() {
+        DeviceBusy => "audio.device.busy",
+        DeviceChanged => "audio.device.changed",
+        DeviceNotAvailable => "audio.device.unavailable",
+        HostUnavailable => "audio.device.host_unavailable",
+        InvalidInput => "audio.device.invalid_input",
+        PermissionDenied => "audio.device.permission_denied",
+        RealtimeDenied => "audio.device.realtime_denied",
+        ResourceExhausted => "audio.device.resource_exhausted",
+        StreamInvalidated => "audio.device.stream_invalidated",
+        UnsupportedConfig => "audio.device.unsupported_config",
+        UnsupportedOperation => "audio.device.unsupported_operation",
+        Xrun => "audio.device.xrun",
+        _ => "audio.device.backend",
+    })
+}
+
+fn open_context(error: &DeviceSinkError) -> ContextFrame {
+    let (stage, reason) = match error {
+        DeviceSinkError::NoDevice => ("default_device", reason!("audio.device.unavailable")),
+        DeviceSinkError::UnsupportedSampleFormat => {
+            ("format", reason!("audio.device.unsupported_format"))
+        }
+        DeviceSinkError::DefaultSinkConfigError(e) => ("default_config", device_reason(e)),
+        DeviceSinkError::SupportedConfigsError(e) => ("supported_configs", device_reason(e)),
+        DeviceSinkError::BuildError(e) => ("build", device_reason(e)),
+        DeviceSinkError::PlayError(e) => ("play", device_reason(e)),
+    };
+    frame!("audio.playback.open", stage).with_reason(reason)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ListenChannel {
@@ -28,7 +121,7 @@ pub(crate) enum PlaybackStatus {
     Playing(usize),
     Paused(usize),
     Ended,
-    Failed(String),
+    Failed,
 }
 
 #[derive(Default)]
@@ -39,10 +132,15 @@ struct Controls {
     position: AtomicUsize,
     ended: AtomicBool,
     ready: AtomicBool,
-    error: OnceLock<String>,
+    error: OnceLock<Arc<PlaybackError>>,
 }
 
 impl Controls {
+    fn fail(&self, error: Arc<PlaybackError>) {
+        self.error.get_or_init(|| error);
+        self.stop();
+    }
+
     fn stop(&self) {
         self.ended.store(true, Relaxed);
     }
@@ -70,15 +168,21 @@ impl Playback {
             samples,
             controls: this.0.clone(),
         };
-        if let Err(reason) = clip.queue() {
-            let _ = this.0.error.set(reason);
+        if let Err(error) = clip.queue() {
+            this.0.fail(error);
         }
         this
     }
 
+    // Polling and rendering only read the status. The owner takes the cause
+    // once, when this particular audition is retired.
+    pub(crate) fn into_failure(self) -> Option<Arc<PlaybackError>> {
+        self.0.error.get().cloned()
+    }
+
     pub(crate) fn status(&self) -> PlaybackStatus {
-        if let Some(error) = self.0.error.get() {
-            return PlaybackStatus::Failed(error.clone());
+        if self.0.error.get().is_some() {
+            return PlaybackStatus::Failed;
         }
         if self.0.done() {
             return PlaybackStatus::Ended;
@@ -120,27 +224,34 @@ struct Clip {
 }
 
 impl Clip {
-    fn queue(self) -> Result<(), String> {
-        if self.samples.is_empty() || self.samples.end > self.data.samples() {
-            return Err("音频选区为空或超出采样范围".into());
+    fn queue(self) -> Result<(), Arc<PlaybackError>> {
+        let available = self.data.samples();
+        if self.samples.is_empty() || self.samples.end > available {
+            return Err(PlaybackError::InvalidRange {
+                start: self.samples.start,
+                end: self.samples.end,
+                available,
+            }
+            .into());
         }
         if !(1..=2).contains(&self.data.pcm.channels) || self.data.pcm.sample_rate == 0 {
-            return Err("试听需要有效的单声道或立体声样本".into());
+            return Err(PlaybackError::InvalidPcm {
+                sample_rate: self.data.pcm.sample_rate,
+                channels: self.data.pcm.channels,
+            }
+            .into());
         }
-        static QUEUE: OnceLock<Result<mpsc::Sender<Clip>, String>> = OnceLock::new();
-        let sender = QUEUE.get_or_init(|| {
-            let (tx, rx) = mpsc::channel();
-            thread::Builder::new()
-                .name("analyzer-playback".into())
-                .spawn(move || run(rx))
-                .map(|_| tx)
-                .map_err(|err| format!("无法启动试听线程 · {err}"))
-        });
+        static QUEUE: OnceLock<Result<mpsc::Sender<Clip>, Arc<PlaybackError>>> = OnceLock::new();
+        let sender = QUEUE.get_or_init(|| start_worker().map_err(Arc::new));
+        self.send_to(sender.as_ref().map_err(Arc::clone)?)
+    }
+
+    fn send_to(self, sender: &mpsc::Sender<Self>) -> Result<(), Arc<PlaybackError>> {
+        // SendError owns the returned Clip. Storing it on Controls would keep
+        // both the PCM and a reference back to Controls alive indefinitely.
         sender
-            .as_ref()
-            .map_err(Clone::clone)?
             .send(self)
-            .map_err(|_| "试听线程不可用".into())
+            .map_err(|_| Arc::new(PlaybackError::WorkerClosed))
     }
 
     fn frame(&self, position: usize) -> [f32; 2] {
@@ -152,34 +263,63 @@ impl Clip {
     }
 }
 
+fn start_worker() -> Result<mpsc::Sender<Clip>, PlaybackError> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("analyzer-playback".into())
+        .spawn(move || run(rx))?;
+    Ok(tx)
+}
+
+#[derive(Default)]
+struct StreamFailure(OnceLock<CpalError>);
+
+impl StreamFailure {
+    // Real-time callback: only move the first terminal error into the slot.
+    // A missed deadline or denied real-time scheduling leaves CPAL running.
+    fn record(&self, error: CpalError) {
+        if !matches!(
+            error.kind(),
+            CpalErrorKind::Xrun | CpalErrorKind::RealtimeDenied
+        ) {
+            self.0.get_or_init(|| error);
+        }
+    }
+
+    // The device worker owns teardown, even if the audition already stopped.
+    fn stop_failed_output(&self, active: &mut Option<Arc<Controls>>) -> bool {
+        let Some(error) = self.0.get() else {
+            return false;
+        };
+        if let Some(current) = active.take().filter(|controls| !controls.done()) {
+            let context = frame!("audio.playback.output").with_reason(device_reason(error));
+            let failure = ContextError::with_frame(error.clone(), context)
+                .into_variant(PlaybackError::Output);
+            current.fail(Arc::new(failure));
+        }
+        true
+    }
+}
+
 struct Output {
     // Drop the stream before these references on teardown. Even on a tab
     // close, the mixer thread never frees the last copy of the PCM window.
     sink: MixerDeviceSink,
     retained: Vec<Arc<Clip>>,
-    error: Arc<OnceLock<String>>,
+    error: Arc<StreamFailure>,
 }
 
 impl Output {
-    fn open() -> Result<Self, String> {
-        let error = Arc::new(OnceLock::new());
+    fn open() -> Result<Self, PlaybackError> {
+        let error = Arc::new(StreamFailure::default());
         let callback = error.clone();
         let mut sink = DeviceSinkBuilder::from_default_device()
             .and_then(|builder| {
                 builder
-                    .with_error_callback(move |err| {
-                        // CPAL keeps the stream running after a missed deadline
-                        // or a denied real-time scheduling request.
-                        if !matches!(
-                            err.kind(),
-                            CpalErrorKind::Xrun | CpalErrorKind::RealtimeDenied
-                        ) {
-                            let _ = callback.set(format!("音频输出失败 · {err}"));
-                        }
-                    })
+                    .with_error_callback(move |err| callback.record(err))
                     .open_sink_or_fallback()
             })
-            .map_err(|err| format!("无法打开音频输出设备 · {err}"))?;
+            .ctx(PlaybackError::Open, open_context)?;
         sink.log_on_drop(false);
         Ok(Self {
             sink,
@@ -200,11 +340,10 @@ fn run(rx: mpsc::Receiver<Clip>) {
         } else {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
-        if let Some(error) = output.as_ref().and_then(|o| o.error.get()) {
-            if let Some(current) = active.take().filter(|c| !c.done()) {
-                let _ = current.error.set(error.clone());
-                current.stop();
-            }
+        if output
+            .as_ref()
+            .is_some_and(|o| o.error.stop_failed_output(&mut active))
+        {
             output = None;
         }
         if let Some(device) = &mut output {
@@ -236,7 +375,7 @@ fn run(rx: mpsc::Receiver<Clip>) {
             None => match Output::open() {
                 Ok(device) => output.insert(device),
                 Err(err) => {
-                    let _ = clip.controls.error.set(err);
+                    clip.controls.fail(Arc::new(err));
                     continue;
                 }
             },
@@ -404,6 +543,7 @@ mod tests {
     use super::*;
     use analyzer_decode::DecodedAudioChunk;
     use rodio::mixer::{MixerSource, mixer};
+    use yams_diagnostics::{DiagnosticReport, find_source};
 
     fn context(channels: u16) -> Arc<AudioContext> {
         Arc::new(AudioContext {
@@ -551,10 +691,121 @@ mod tests {
     }
 
     #[test]
-    fn invalid_ranges_fail_before_device_access() {
+    fn invalid_ranges_and_pcm_fail_before_device_access() {
         for samples in [1..1, 3..5] {
-            let player = Playback::start(context(2), samples, ListenChannel::Both, false);
-            assert!(matches!(player.status(), PlaybackStatus::Failed(_)));
+            let player = Playback::start(context(2), samples.clone(), ListenChannel::Both, false);
+            assert_eq!(player.status(), PlaybackStatus::Failed);
+            let error = player.into_failure().unwrap();
+            assert!(
+                matches!(error.as_ref(), PlaybackError::InvalidRange {start, end, available: 4}
+                if (*start..*end) == samples)
+            );
         }
+        let player = Playback::start(context(3), 0..1, ListenChannel::Both, false);
+        let error = player.into_failure().unwrap();
+        assert!(matches!(
+            error.as_ref(),
+            PlaybackError::InvalidPcm { channels: 3, .. }
+        ));
+        assert_eq!(error.diagnostic().unwrap().code(), "audio.playback.pcm");
+    }
+
+    #[test]
+    fn a_closed_worker_does_not_retain_the_returned_clip_or_its_controls() {
+        let player = Playback(Arc::default());
+        let data = context(2);
+        let window = Arc::downgrade(&data);
+        let controls = Arc::downgrade(&player.0);
+        let clip = Clip {
+            data,
+            samples: 0..2,
+            controls: player.0.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        player.0.fail(clip.send_to(&tx).unwrap_err());
+        assert!(window.upgrade().is_none());
+        let error = player.into_failure().unwrap();
+        assert!(matches!(error.as_ref(), PlaybackError::WorkerClosed));
+        assert!(controls.upgrade().is_none());
+    }
+
+    #[test]
+    fn opening_failures_keep_typed_causes_and_hide_os_messages() {
+        let spawn = PlaybackError::from(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "PRIVATE_THREAD",
+        ));
+        assert_eq!(
+            find_source::<std::io::Error>(&spawn).unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let report = DiagnosticReport::capture(&spawn);
+        assert_eq!(report.code(), "io.permission_denied");
+        assert_eq!(spawn.to_string(), "无法启动试听线程");
+        assert!(!format!("{spawn:?} {report}").contains("PRIVATE"));
+
+        let device = DeviceSinkError::BuildError(CpalError::with_message(
+            CpalErrorKind::DeviceBusy,
+            "PRIVATE_DEVICE",
+        ));
+        let open = Err::<(), _>(device)
+            .ctx(PlaybackError::Open, open_context)
+            .unwrap_err();
+        assert!(matches!(
+            find_source::<DeviceSinkError>(&open),
+            Some(DeviceSinkError::BuildError(_))
+        ));
+        assert_eq!(
+            find_source::<CpalError>(&open).unwrap().message(),
+            Some("PRIVATE_DEVICE")
+        );
+        let report = DiagnosticReport::capture(&open);
+        assert_eq!(report.code(), "audio.device.busy");
+        assert!(report.to_string().contains("stage=build"));
+        assert_eq!(open.to_string(), "无法打开音频输出设备");
+        assert!(!format!("{open:?} {report}").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn only_the_first_terminal_callback_stops_an_active_audition() {
+        let (player, mut out) = memory(context(2), 24_000, 2);
+        let mut active = Some(player.0.clone());
+        let stream = StreamFailure::default();
+        for kind in [CpalErrorKind::Xrun, CpalErrorKind::RealtimeDenied] {
+            stream.record(CpalError::new(kind));
+            assert!(!stream.stop_failed_output(&mut active));
+            assert!(out.next().is_some());
+        }
+        stream.record(CpalError::with_message(
+            CpalErrorKind::StreamInvalidated,
+            "PRIVATE_BACKEND",
+        ));
+        stream.record(CpalError::new(CpalErrorKind::DeviceNotAvailable));
+        assert!(matches!(player.status(), PlaybackStatus::Playing(_)));
+        assert!(stream.stop_failed_output(&mut active));
+        assert!(active.is_none());
+        assert_eq!(player.status(), PlaybackStatus::Failed);
+        assert_eq!(out.next(), None);
+        let failure = player.into_failure().unwrap();
+        assert!(matches!(failure.as_ref(), PlaybackError::Output(_)));
+        assert_eq!(
+            find_source::<CpalError>(failure.as_ref())
+                .unwrap()
+                .message(),
+            Some("PRIVATE_BACKEND")
+        );
+        let report = DiagnosticReport::capture(failure.as_ref());
+        assert_eq!(report.code(), "audio.device.stream_invalidated");
+        assert_eq!(failure.to_string(), "音频输出失败");
+        assert!(!format!("{failure:?} {report}").contains("PRIVATE"));
+
+        let (stopped, _out) = memory(context(2), 24_000, 2);
+        let mut active = Some(stopped.0.clone());
+        stopped.0.stop();
+        assert!(stream.stop_failed_output(&mut active));
+        assert!(active.is_none());
+        assert_eq!(stopped.status(), PlaybackStatus::Ended);
+        assert!(stopped.into_failure().is_none());
     }
 }

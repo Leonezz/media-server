@@ -8,10 +8,10 @@ use std::sync::{
 use analyzer_app::{ReconstructionSelection, SessionState};
 use analyzer_core::{
     SourceId,
-    dependencies::{DependencyGraph, InputIndex, Limits},
+    dependencies::{DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits},
     prediction::PredictionTrace,
 };
-use analyzer_decode::DecodeState;
+use analyzer_decode::{DecodeState, PredictionError};
 use analyzer_runtime::{
     Export,
     decode::DecodeKey,
@@ -33,7 +33,7 @@ pub(crate) enum TracePage {
 pub(crate) struct DependencyView {
     pub graph: Option<Arc<DependencyGraph>>,
     pub selected: usize,
-    pub error: Option<String>,
+    pub error: Option<DependencyError>,
     // One return point for the entire path, independent of the number of hops.
     previous: Option<(Arc<DependencyGraph>, usize)>,
     pending: Option<(Limits, Arc<AtomicBool>)>,
@@ -44,13 +44,15 @@ impl DependencyView {
         self.graph.is_some() && self.pending.is_none()
     }
 
-    pub fn empty_message(&self) -> &str {
+    pub fn empty_message(&self) -> String {
         if self.stopping() {
-            "正在停止…"
+            "正在停止…".into()
         } else if self.pending.is_some() {
-            "正在重放输入…"
+            "正在重放输入…".into()
         } else {
-            self.error.as_deref().unwrap_or("暂无采样输入记录")
+            self.error
+                .as_ref()
+                .map_or_else(|| "暂无采样输入记录".into(), ToString::to_string)
         }
     }
 
@@ -70,7 +72,7 @@ impl DependencyView {
         }
     }
 
-    fn publish(&mut self, result: Result<DependencyGraph, String>) {
+    fn publish(&mut self, result: DependencyResult<DependencyGraph>) {
         match result {
             Ok(graph) => {
                 if graph.focused {
@@ -106,7 +108,7 @@ pub(crate) struct PredictionView {
     revision: u64,
     stop: Arc<AtomicBool>,
     pub point: (u32, u32),
-    pub result: Option<Result<PredictionTrace, String>>,
+    pub result: Option<Result<PredictionTrace, PredictionError>>,
     pub page: TracePage,
     pub selection: ReconstructionSelection,
     pub dependencies: DependencyView,
@@ -185,10 +187,12 @@ impl EngineStore {
                 view.dependencies.error = None;
             }
             if view.page == TracePage::Dependencies && view.dependencies.graph.is_none() {
-                view.dependencies.publish(
-                    DependencyGraph::start(&session, trace, component, Limits::default())
-                        .map_err(str::to_owned),
-                );
+                view.dependencies.publish(DependencyGraph::start(
+                    &session,
+                    trace,
+                    component,
+                    Limits::default(),
+                ));
             }
             cx.notify();
         }
@@ -280,9 +284,8 @@ impl EngineStore {
         }
         let component = view.selection.component;
         if limits.side == 1 && limits.depth == 0 {
-            view.dependencies.publish(
-                DependencyGraph::start(&session, trace, component, limits).map_err(str::to_owned),
-            );
+            view.dependencies
+                .publish(DependencyGraph::start(&session, trace, component, limits));
             cx.notify();
             return;
         }
@@ -301,7 +304,7 @@ impl EngineStore {
     fn run_dependencies(
         &mut self,
         limits: Limits,
-        task: impl FnOnce(&AtomicBool) -> Result<DependencyGraph, String> + Send + 'static,
+        task: impl FnOnce(&AtomicBool) -> DependencyResult<DependencyGraph> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(view) = self.active_prediction_mut() else {
@@ -331,7 +334,7 @@ impl EngineStore {
     fn finish_dependencies(
         &mut self,
         token: &Arc<AtomicBool>,
-        result: Result<DependencyGraph, String>,
+        result: DependencyResult<DependencyGraph>,
     ) {
         let Some(view) = self.prediction.as_ref() else {
             return;
@@ -373,7 +376,7 @@ impl EngineStore {
         );
     }
 
-    fn finish_prediction(&mut self, result: Result<PredictionTrace, String>) {
+    fn finish_prediction(&mut self, result: Result<PredictionTrace, PredictionError>) {
         let Some(mut view) = self.prediction.take() else {
             return;
         };
@@ -472,7 +475,10 @@ mod tests {
     #[test]
     fn a_failed_initial_graph_preserves_the_error_and_cannot_trigger_replay() {
         let mut state = DependencyView::default();
-        state.publish(Err("No chroma inputs".into()));
+        state.publish(Err(DependencyError::Reconstruction {
+            frame: FrameId(4),
+            detail: "No chroma inputs",
+        }));
         assert!(!state.can_replay());
         assert_eq!(state.empty_message(), "No chroma inputs");
         state.pending = Some((Limits::default(), Arc::new(AtomicBool::new(false))));
@@ -543,7 +549,7 @@ mod tests {
         assert_eq!(depth(&store), 0);
         assert!(!store.prediction_busy());
         let next = pending(&mut store);
-        store.finish_dependencies(&cancelled, Err("Old task".into()));
+        store.finish_dependencies(&cancelled, Err(DependencyError::Cancelled));
         assert!(store.prediction_busy());
         assert!(
             store
