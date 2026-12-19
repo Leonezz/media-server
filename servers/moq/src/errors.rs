@@ -31,13 +31,7 @@ impl Diagnostic for MoqServerError {
             Self::Tls(cause) => (cause, "moq.tls"),
             Self::QuicConfig(cause) => (cause, "moq.quic_config"),
         };
-        Some(
-            cause
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| Reason::new(code)),
-        )
+        Some(cause.diagnostic_or(code))
     }
 }
 

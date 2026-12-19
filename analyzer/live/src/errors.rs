@@ -165,11 +165,7 @@ impl Diagnostic for CaptureFailure {
             | Self::Dash(source)
             | Self::Rtmp(source)
             | Self::Rtsp(source)
-            | Self::Moq(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("capture.pull")),
+            | Self::Moq(source) => source.diagnostic_or("capture.pull"),
         })
     }
 }

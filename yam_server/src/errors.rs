@@ -57,11 +57,7 @@ impl AppError {
         match self {
             Self::InvalidConfig { .. } => reason!("server.invalid_config"),
             Self::ReadConfig(_) => reason!("server.read_config"),
-            Self::Service { source, .. } => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("server.service")),
+            Self::Service { source, .. } => source.diagnostic_or("server.service"),
             Self::UnexpectedExit(name) => reason!("server.unexpected_exit", service = *name),
             Self::Task(_) => match find_source::<tokio::task::JoinError>(self) {
                 Some(error) if error.is_cancelled() => reason!("task.cancelled"),

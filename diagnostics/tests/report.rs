@@ -5,7 +5,7 @@ use std::{
 };
 
 use yams_diagnostics::{
-    ContextError, DiagnosticReport, FailureSink, MAX_CHAIN_DEPTH, MAX_FIELDS,
+    ContextError, Diagnostic, DiagnosticReport, FailureSink, MAX_CHAIN_DEPTH, MAX_FIELDS,
     MAX_PROPAGATION_SITES, ResultExt, SourceLocation, Value, causes, find_source, frame, reason,
 };
 
@@ -17,6 +17,7 @@ fn standard_wrappers_preserve_each_context_once() {
             frame!("read").with_reason(reason!("io.eof")),
         )
     }
+    assert_eq!(inner().diagnostic_or("fallback").code(), "io.eof");
     let boxed = Box::new(inner());
     let shared = std::sync::Arc::new(inner());
     let io = io::Error::other(inner());
@@ -26,6 +27,8 @@ fn standard_wrappers_preserve_each_context_once() {
         assert_eq!(report.frames().len(), 1);
     }
     let nested = ContextError::new(boxed);
+    assert!(nested.diagnostic().is_none());
+    assert_eq!(nested.diagnostic_or("fallback").code(), "fallback");
     let report = DiagnosticReport::capture(&nested).with_fallback(reason!("outer"));
     assert_eq!(report.frames().len(), 2);
     assert_eq!(report.code(), "io.eof");

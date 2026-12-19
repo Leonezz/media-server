@@ -84,43 +84,17 @@ impl Diagnostic for AnalyzerError {
             Self::Io(error) => return error.diagnostic(),
             Self::Mp4(error) => return error.diagnostic(),
             Self::RecordingRuntime(_) => reason!("analyzer.runtime"),
-            Self::LocalHls(source) | Self::LocalDash(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("analyzer.recording")),
+            Self::LocalHls(source) | Self::LocalDash(source) => {
+                source.diagnostic_or("analyzer.recording")
+            }
             Self::UnsupportedFormat(_) => reason!("analyzer.unsupported_format"),
-            Self::FlvHeader(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("flv.header")),
-            Self::FlvTag(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("flv.tag")),
-            Self::AdtsHeader(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("aac.header")),
+            Self::FlvHeader(source) => source.diagnostic_or("flv.header"),
+            Self::FlvTag(source) => source.diagnostic_or("flv.tag"),
+            Self::AdtsHeader(source) => source.diagnostic_or("aac.header"),
             Self::IvfHeader(error) => return error.diagnostic(),
-            Self::SdpEncoding(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("sdp.invalid_utf8")),
-            Self::DoctorJson(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("analyzer.doctor_json")),
-            Self::DependencyJson(source) => source
-                .context()
-                .reason()
-                .cloned()
-                .unwrap_or_else(|| reason!("analyzer.dependency_json")),
+            Self::SdpEncoding(source) => source.diagnostic_or("sdp.invalid_utf8"),
+            Self::DoctorJson(source) => source.diagnostic_or("analyzer.doctor_json"),
+            Self::DependencyJson(source) => source.diagnostic_or("analyzer.dependency_json"),
             Self::EmptyInput(format) => reason!("analyzer.empty", format = *format),
             Self::ShortHeader {
                 format,
