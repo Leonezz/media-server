@@ -38,7 +38,7 @@ use sdp_formats::{
     session::SDPMediaType,
 };
 
-use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},
@@ -265,6 +265,9 @@ impl RtpIngestTrackEngine {
         let mut out = RtpIngestOutput::default();
         for pkt in packets {
             let sequence = pkt.header.sequence_number;
+            let timestamp = pkt.header.timestamp;
+            let ssrc = pkt.header.ssrc;
+            let pt = pkt.header.payload_type();
             if let Err(error) = self.depacketizer.enqueue(pkt) {
                 if let Some(count) = self.rejected.record() {
                     log_failure!(
@@ -273,6 +276,9 @@ impl RtpIngestTrackEngine {
                         &error,
                         error.diagnostic_or("rtp.rejected"),
                         "RTP depacketizer rejected a packet",
+                        ssrc = ssrc,
+                        pt = pt,
+                        rtp_timestamp = timestamp,
                         sequence = sequence,
                         count = count
                     );
@@ -634,8 +640,28 @@ impl RtpEgressTrackEngine {
         if frame.retained_bytes() > MAX_SAMPLE_BYTES {
             return Err(RtpAdapterError::SampleTooLarge);
         }
-        if let Some(item) = media_frame_to_rtp_packetizer_item(frame)? {
-            self.packetizer.packetize(item)?;
+        let item = media_frame_to_rtp_packetizer_item(frame).ctx(
+            RtpAdapterError::ConfigureTrack,
+            |error| {
+                frame!(
+                    "rtp.convert_configuration",
+                    ssrc = self.ssrc,
+                    pt = self.payload_type
+                )
+                .with_reason(error.diagnostic())
+            },
+        )?;
+        if let Some(item) = item {
+            self.packetizer
+                .packetize(item)
+                .ctx(RtpAdapterError::ConfigureTrack, |error| {
+                    frame!(
+                        "rtp.cache_configuration",
+                        ssrc = self.ssrc,
+                        pt = self.payload_type
+                    )
+                    .with_reason(error.diagnostic())
+                })?;
         }
         Ok(())
     }
@@ -684,8 +710,36 @@ impl RtpEgressTrackEngine {
             return Ok(());
         };
         self.packetizer.set_frame_timestamp_ns(timestamp);
-        self.packetizer.packetize(item)?;
-        let packets = self.packetizer.build()?;
+        let ssrc = self.ssrc;
+        let pt = self.payload_type;
+        let mtu = self.mtu;
+        self.packetizer
+            .packetize(item)
+            .ctx(RtpAdapterError::PacketizeSample, |error| {
+                frame!(
+                    "rtp.packetize_sample",
+                    ssrc,
+                    pt,
+                    mtu,
+                    pts_ns = timestamp,
+                    bytes
+                )
+                .with_reason(error.diagnostic())
+            })?;
+        let packets = self
+            .packetizer
+            .build()
+            .ctx(RtpAdapterError::BuildPackets, |error| {
+                frame!(
+                    "rtp.build_packets",
+                    ssrc,
+                    pt,
+                    mtu,
+                    pts_ns = timestamp,
+                    bytes
+                )
+                .with_reason(error.diagnostic())
+            })?;
         let Some(first) = packets.first() else {
             return Ok(());
         };
@@ -1168,6 +1222,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn egress_failure_keeps_track_frame_and_codec_context_before_transport_commit() {
+        use codec_vp8::errors::Vp8CodecError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        let map = RtpMap {
+            payload_type: 98,
+            encoding_name: "VP8".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let mut engine = RtpEgressTrackEngine::from_sdp(42, &map, None, 300).unwrap();
+        let frame = |tag| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::with_timestamp_nano(200),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from(vec![tag, 0, 0, 0x55]),
+            },
+        };
+        let sequence = engine.next_sequence;
+        let error = engine.begin_frame(frame(0x51)).unwrap_err();
+        assert!(matches!(error, RtpAdapterError::PacketizeSample(_)));
+        assert!(matches!(
+            find_source::<Vp8CodecError>(&error),
+            Some(Vp8CodecError::TruncatedPartition0 {
+                declared: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        let report = DiagnosticReport::capture(&error).to_string();
+        for field in [
+            "ssrc=42",
+            "pt=98",
+            "mtu=300",
+            "pts_ns=200",
+            "frame_index=0",
+            "bytes=4",
+        ] {
+            assert!(report.contains(field), "{report}");
+        }
+        assert!(engine.take_transport_batch().unwrap().is_empty());
+        assert_eq!(
+            engine.packetize_frame(frame(0x31)).unwrap()[0]
+                .header
+                .sequence_number,
+            sequence
+        );
     }
 
     #[test]
