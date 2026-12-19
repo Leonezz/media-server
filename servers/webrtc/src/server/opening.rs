@@ -30,7 +30,7 @@ use yams_diagnostics::{ContextError, Diagnostic, frame};
 
 use super::{WebRtcServer, routes::SessionRoutes};
 use crate::{
-    errors::{WebRtcServerError, WebRtcServerResult, signaling_error},
+    errors::{WebRtcServerError, WebRtcServerResult, check_whep_audio, signaling_error},
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::{
         NegotiateParams, NegotiatedSession, SessionRole, WhepMsidConfig, WhepOfferParams,
@@ -373,6 +373,11 @@ impl SessionFactory<'_> {
             && video.codec().is_some_and(|codec| {
                 rtp_formats::payload_types::RtpVideoCodec::try_from(codec).is_ok()
             });
+        if options.tracks().audio()
+            && let Some(codec) = audio.codec()
+        {
+            check_whep_audio(codec)?;
+        }
         let has_audio = options.tracks().audio()
             && audio.codec() == Some(codec_common::audio::AudioCodecCommon::OPUS);
         if !has_video && (!has_audio || options.preferred_layer().is_some()) {
@@ -485,10 +490,12 @@ fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError
         WebRtcServerError::Negotiation(_) => {
             WebRtcSignalingError::BadRequest("invalid or incompatible SDP".into())
         }
-        WebRtcServerError::Sdp(_)
+        WebRtcServerError::UnsupportedWhepAudio(_)
+        | WebRtcServerError::Sdp(_)
         | WebRtcServerError::MediaParameters(_)
         | WebRtcServerError::Proto(
             webrtc_proto::errors::WebRtcProtoError::Negotiation(_)
+            | webrtc_proto::errors::WebRtcProtoError::UnsupportedWhipAudio(_)
             | webrtc_proto::errors::WebRtcProtoError::Sdp(_)
             | webrtc_proto::errors::WebRtcProtoError::Payloads(_),
         ) => {

@@ -5,6 +5,7 @@ mod fmtp;
 #[cfg(feature = "codecs")]
 pub use fmtp::RtpFmtpSdpInspector;
 mod fmtp_syntax;
+pub mod framed_audio;
 #[cfg(feature = "codecs")]
 pub mod h264;
 #[cfg(feature = "codecs")]

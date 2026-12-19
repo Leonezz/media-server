@@ -4,7 +4,7 @@ mod video;
 use codec_common::video::VideoCodecCommon;
 use std::collections::{HashMap, HashSet};
 
-use codec_common::audio::{AudioCodecCommon, AudioFormat};
+use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFormat};
 use flv_formats::tag::{
     FLVTag,
     flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
@@ -52,6 +52,9 @@ pub struct FlvDemuxState {
     video_tracks: VideoTracks,
     audio_track: Option<u8>,
     audio_format: Option<(AudioCodecCommon, AudioFormat)>,
+    inband_audio: Option<AudioConfig>,
+    channel_declaration: Option<audio::ChannelDeclaration>,
+    enhanced_audio_seen: bool,
 }
 
 impl Default for FlvDemuxState {
@@ -70,6 +73,9 @@ impl FlvDemuxState {
             video_tracks: VideoTracks::All,
             audio_track: None,
             audio_format: None,
+            inband_audio: None,
+            channel_declaration: None,
+            enhanced_audio_seen: false,
         }
     }
 
@@ -122,6 +128,10 @@ impl FlvDemuxState {
     }
 
     #[inline]
+    pub fn enhanced_audio_seen(&self) -> bool {
+        self.enhanced_audio_seen
+    }
+
     pub fn video_nalu_length_for(&self, track_id: u8) -> u8 {
         self.video_configs
             .get(&track_id)

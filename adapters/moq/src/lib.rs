@@ -619,6 +619,63 @@ mod tests {
     }
 
     #[test]
+    fn mpeg_audio_is_never_bound_to_an_aac_catalog_or_emitted_as_an_object() {
+        use crate::{
+            codec_bridge::{build_audio_msf_track, decode_audio_config_from_track},
+            errors::MoqAdapterError,
+        };
+        use codec_common::audio::{Ac3Config, Mp3Config, MpegVersion};
+        let (track, _) =
+            build_audio_msf_track(&AudioConfig::Opus(OpusConfig::default()), None).unwrap();
+        let mut track = track.with_init_data_bytes(&[0x12, 0x10]);
+        track.codec = Some(WebCodecsCodec::aac_lc());
+        assert!(matches!(
+            decode_audio_config_from_track(&track),
+            Ok(Some((_, AudioConfig::AAC(_))))
+        ));
+        for (oti, aot) in [(0x6b, None), (0x69, None), (0x40, Some(34))] {
+            track.codec = Some(WebCodecsCodec::Mp4a {
+                object_type_indication: oti,
+                audio_object_type: aot,
+            });
+            assert!(matches!(
+                decode_audio_config_from_track(&track),
+                Err(MoqAdapterError::UnsupportedAudioCodec)
+            ));
+        }
+        track.role = None;
+        track.name = "t1".into();
+        for id in ["mp3", ".mp3", "ac-3", "ec-3"] {
+            track.codec = Some(WebCodecsCodec::Custom(id.into()));
+            let mut ingest = MoqIngestEngine::new();
+            let catalog = MsfCatalogDocument::Snapshot(MsfCatalog {
+                tracks: vec![track.clone()],
+                ..Default::default()
+            });
+            let err = ingest
+                .on_catalog_object(&catalog.to_json_vec().unwrap())
+                .unwrap_err();
+            assert!(matches!(err, MoqAdapterError::ConfigureTrack(_)));
+            assert!(
+                yams_diagnostics::typed_causes::<MoqAdapterError>(&err)
+                    .any(|cause| matches!(cause, MoqAdapterError::UnsupportedAudioCodec))
+            );
+            assert!(ingest.catalog().is_none());
+        }
+        for cfg in [
+            AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg1, 48000, 2).unwrap()),
+            AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, 7, true, 10).unwrap()),
+        ] {
+            let mut engine = MoqEgressEngine::default();
+            assert!(matches!(
+                engine.push_frame(&MediaFrame::audio_config(0, cfg).unwrap()),
+                Err(MoqAdapterError::UnsupportedAudioCodec)
+            ));
+            assert!(engine.latest_catalog_object().is_none());
+        }
+    }
+
+    #[test]
     fn catalog_errors_retain_safe_track_coordinates_and_leave_the_old_binding_live() {
         use crate::codec_bridge::{build_audio_msf_track, build_video_msf_track};
         use std::num::ParseIntError;

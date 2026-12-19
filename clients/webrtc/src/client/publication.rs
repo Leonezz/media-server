@@ -107,20 +107,16 @@ fn record_probed_whip_frame(
     video_codec: &mut Option<RtpVideoCodec>,
     audio_codec: &mut Option<RtpAudioCodec>,
     discovered_rids: &mut Vec<String>,
-) -> bool {
-    match frame {
+) -> WebRtcClientResult<bool> {
+    if let Some(codec) = WebRtcClientEngine::frame_audio_codec(frame)? {
+        *audio_codec = Some(codec);
+    }
+    Ok(match frame {
         MediaFrame::Metadata { metadata, .. } => {
             if video_codec.is_none()
                 && let Some(vc) = metadata.video_codec
             {
                 *video_codec = RtpVideoCodec::try_from(vc).ok();
-            }
-            if audio_codec.is_none()
-                && let Some(ac) = metadata.audio_codec
-            {
-                *audio_codec = RtpAudioCodec::try_from(ac)
-                    .ok()
-                    .filter(|&c| c == RtpAudioCodec::Opus);
             }
             false
         }
@@ -138,16 +134,7 @@ fn record_probed_whip_frame(
             }
             false
         }
-        MediaFrame::AudioConfig { config, .. } => {
-            if audio_codec.is_none() {
-                *audio_codec = RtpAudioCodec::try_from(
-                    codec_common::audio::AudioCodecCommon::from(config.as_ref()),
-                )
-                .ok()
-                .filter(|&c| c == RtpAudioCodec::Opus);
-            }
-            false
-        }
+        MediaFrame::AudioConfig { .. } => false,
         MediaFrame::Video { frame_info, .. } => {
             if video_codec.is_none() {
                 *video_codec = RtpVideoCodec::try_from(frame_info.codec_id).ok();
@@ -159,15 +146,8 @@ fn record_probed_whip_frame(
             }
             true
         }
-        MediaFrame::Audio { frame_info, .. } => {
-            if audio_codec.is_none() {
-                *audio_codec = RtpAudioCodec::try_from(frame_info.codec_id)
-                    .ok()
-                    .filter(|&c| c == RtpAudioCodec::Opus);
-            }
-            true
-        }
-    }
+        MediaFrame::Audio { .. } => true,
+    })
 }
 
 const PROBE_BYTES: usize = 8 * 1024 * 1024;
@@ -210,7 +190,7 @@ async fn probe_initial_whip_frames(
             &mut video_codec,
             &mut audio_codec,
             &mut discovered_rids,
-        );
+        )?;
         buffered.push(frame);
         if payload || (video_codec.is_some() && audio_codec.is_some()) {
             companion_deadline.get_or_insert_with(|| {
@@ -272,6 +252,55 @@ mod tests {
             },
         }
         .with_video_layer(Some(rid.into()))
+    }
+
+    #[tokio::test]
+    async fn video_does_not_mask_an_unsupported_whip_audio_track() {
+        use codec_common::{
+            FrameType,
+            audio::{
+                Ac3Config, AudioCodecCommon, AudioConfig, AudioFrameInfo, Mp3Config, MpegVersion,
+            },
+        };
+        use media_core::StreamMetadata;
+        use webrtc_proto::errors::WebRtcProtoError;
+
+        for config in [
+            AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg1, 48_000, 2).unwrap()),
+            AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, 7, true, 6).unwrap()),
+        ] {
+            let codec = AudioCodecCommon::from(&config);
+            let format = config.audio_format().unwrap();
+            for frame in [
+                MediaFrame::Metadata {
+                    timestamp_nano: 0,
+                    metadata: Box::new(StreamMetadata {
+                        audio_codec: Some(codec),
+                        ..Default::default()
+                    }),
+                },
+                MediaFrame::audio_config(0, config).unwrap(),
+                MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        codec,
+                        FrameType::CodedFrames,
+                        format.sample_rate,
+                        format.sample_format,
+                        format.channels,
+                        0,
+                    ),
+                    payload: Default::default(),
+                },
+            ] {
+                let (tx, mut rx) = mpsc::channel(2);
+                tx.try_send(video(16, "low")).unwrap();
+                tx.try_send(frame).unwrap();
+                assert!(matches!(
+                    probe_initial_whip_frames(&mut rx).await,
+                    Err(WebRtcClientError::Proto(WebRtcProtoError::UnsupportedWhipAudio(c))) if c == codec
+                ));
+            }
+        }
     }
 
     #[tokio::test]

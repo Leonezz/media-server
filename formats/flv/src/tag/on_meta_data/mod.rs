@@ -1,7 +1,7 @@
 use std::{collections::HashMap, iter::zip};
 
 use amf_formats::{AmfComplexObject, Value};
-use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use codec_common::video::VideoCodecCommon;
 
 use super::{
     audio_tag_header::SoundFormat,
@@ -11,6 +11,41 @@ use super::{
 
 pub mod reader;
 pub mod writer;
+
+/// Preserve which identifier the audio tags use. MP3 and AAC each have both
+/// a legacy SoundFormat and an Enhanced RTMP FourCC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCodecId {
+    Legacy(SoundFormat),
+    FourCC(AudioFourCC),
+}
+
+impl AudioCodecId {
+    fn from_number(value: f64) -> Option<Self> {
+        // AMF numbers can represent every u32 exactly. Reject fractional,
+        // non-finite and out-of-range values before interpreting the ID.
+        let id = value as u32;
+        if f64::from(id) != value {
+            return None;
+        }
+        // An unrecognized optional field must not discard other metadata or
+        // identify the track as a different codec.
+        match u8::try_from(id) {
+            Ok(byte) => SoundFormat::try_from(byte).ok().map(Self::Legacy),
+            Err(_) => AudioFourCC::try_from(id).ok().map(Self::FourCC),
+        }
+    }
+}
+
+impl From<AudioCodecId> for u32 {
+    fn from(id: AudioCodecId) -> Self {
+        match id {
+            AudioCodecId::Legacy(format) => u8::from(format).into(),
+            AudioCodecId::FourCC(four_cc) => four_cc.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScriptKeyframeInfo {
     _file_position: f64,
@@ -24,7 +59,7 @@ pub struct OnMetaData {
     /// When [FourCC] is used to signal the codec, this property is set to a FOURCC value.
     /// Note: A FOURCC value is big-endian relative to the underlying ASCII character sequence
     /// (e.g., "Opus" == 0x4F707573 == 1332770163.0).
-    pub audio_codec_id: Option<AudioCodecCommon>,
+    pub audio_codec_id: Option<AudioCodecId>,
     /// "audiodatarate"
     /// Audio bitrate, in kilobits per second
     pub audio_data_rate: Option<f64>,
@@ -124,14 +159,9 @@ impl From<HashMap<String, amf_formats::Value>> for OnMetaData {
         };
 
         Self {
-            audio_codec_id: value.extract_number_field("audiocodecid").map(|v| {
-                let four_cc_codec: Result<AudioFourCC, _> = (v as u32).try_into();
-                if let Ok(codec) = four_cc_codec {
-                    return codec.into();
-                }
-                let legacy_codec: Result<SoundFormat, _> = (v as u8).try_into();
-                legacy_codec.unwrap_or(SoundFormat::AAC).into()
-            }),
+            audio_codec_id: value
+                .extract_number_field("audiocodecid")
+                .and_then(AudioCodecId::from_number),
             audio_data_rate: value.extract_number_field("audiodatarate"),
             audio_delay: value.extract_number_field("audiodelay"),
             audio_sample_rate: value.extract_number_field("audiosamplerate"),
@@ -180,12 +210,9 @@ impl From<&OnMetaData> for Vec<(String, amf_formats::amf0::Value)> {
     fn from(value: &OnMetaData) -> Self {
         let mut result = vec![];
         if let Some(audio_codec) = value.audio_codec_id {
-            let audio_codec_four_cc: AudioFourCC =
-                audio_codec.try_into().unwrap_or(AudioFourCC::AAC);
-            let audio_codec_number: u32 = audio_codec_four_cc.into();
             result.push((
                 "audiocodecid".to_string(),
-                amf_formats::amf0::number(audio_codec_number),
+                amf_formats::amf0::number(u32::from(audio_codec)),
             ));
         }
         if let Some(audio_data_rata) = value.audio_data_rate {
@@ -321,5 +348,64 @@ impl From<&OnMetaData> for Vec<(String, amf_formats::amf0::Value)> {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use amf_formats::amf0;
+
+    use super::*;
+
+    fn parse(id: amf0::Value) -> OnMetaData {
+        OnMetaData::from(HashMap::from([
+            ("audiocodecid".into(), id.into()),
+            ("duration".into(), amf0::number(42).into()),
+        ]))
+    }
+
+    #[test]
+    fn audio_numbers_keep_the_exact_identifier_across_metadata_round_trips() {
+        use AudioCodecId::{FourCC, Legacy};
+        for (number, expected) in [
+            (0, Legacy(SoundFormat::LinearPCM)),
+            (2, Legacy(SoundFormat::MP3)),
+            (10, Legacy(SoundFormat::AAC)),
+            (11, Legacy(SoundFormat::Speex)),
+            (14, Legacy(SoundFormat::MP38KHZ)),
+            (u32::from_be_bytes(*b".mp3"), FourCC(AudioFourCC::MP3)),
+            (u32::from_be_bytes(*b"ac-3"), FourCC(AudioFourCC::AC3)),
+            (u32::from_be_bytes(*b"ec-3"), FourCC(AudioFourCC::EAC3)),
+            (u32::from_be_bytes(*b"mp4a"), FourCC(AudioFourCC::AAC)),
+            (u32::from_be_bytes(*b"Opus"), FourCC(AudioFourCC::OPUS)),
+            (u32::from_be_bytes(*b"fLaC"), FourCC(AudioFourCC::FLAC)),
+        ] {
+            let meta = parse(amf0::number(number));
+            assert_eq!(meta.audio_codec_id, Some(expected));
+            let fields: Vec<_> = (&meta).into();
+            assert_eq!(fields[0], ("audiocodecid".to_owned(), amf0::number(number)));
+        }
+    }
+
+    #[test]
+    fn invalid_and_unknown_ids_leave_other_metadata_intact() {
+        for value in [
+            amf0::number(-1),
+            amf0::number(2.5),
+            amf0::number(9),
+            amf0::number(258),
+            amf0::number(u32::from_be_bytes(*b"xxxx")),
+            amf0::number(f64::from(u32::from_be_bytes(*b"ac-3")) + 0.5),
+            amf0::number(f64::from(u32::MAX) + 1.0),
+            amf0::number(f64::NAN),
+            amf0::number(f64::INFINITY),
+            amf0::number(f64::NEG_INFINITY),
+            amf0::string(".mp3"),
+        ] {
+            let meta = parse(value);
+            assert_eq!(meta.audio_codec_id, None);
+            let fields: Vec<_> = (&meta).into();
+            assert_eq!(fields, [("duration".to_owned(), amf0::number(42))]);
+        }
     }
 }

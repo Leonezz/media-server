@@ -139,6 +139,7 @@ pub struct RtmpSessionEngine {
     // Deliver the prefix once, then surface the cause before any further input.
     pending_aggregate_error: Option<Box<RtmpServerError>>,
     flv_mux: flv_adapter::FlvMuxState,
+    flv_options: flv_adapter::FlvMuxOptions,
     client_receive_audio: bool,
     client_receive_video: bool,
     client_buffer_length_ms: Option<u32>,
@@ -182,6 +183,7 @@ impl RtmpSessionEngine {
             ingress_demux: FlvDemuxState::single_video_track(),
             pending_aggregate_error: None,
             flv_mux: flv_adapter::FlvMuxState::default(),
+            flv_options: flv_adapter::FlvMuxOptions::negotiated(true, false, false),
             client_receive_audio: true,
             client_receive_video: true,
             client_buffer_length_ms: None,
@@ -227,6 +229,14 @@ impl RtmpSessionEngine {
     }
 
     #[inline]
+    pub(crate) fn enhanced_audio_seen(&self) -> bool {
+        self.ingress_demux.enhanced_audio_seen()
+    }
+
+    pub(crate) fn sends_mp3_fourcc(&self) -> bool {
+        self.flv_options.mp3_fourcc()
+    }
+
     pub fn stats(&self) -> RtmpEngineStats {
         RtmpEngineStats {
             total_rx_bytes: self.total_rx_bytes,

@@ -1,6 +1,7 @@
 //! Stream-local FLV decoding and viewer-specific output filtering.
 use std::time::Instant;
 
+use flv_adapter::errors::FlvAdapterError;
 use flv_formats::tag::{FLVTag, flv_tag_header::FLVTagType};
 use rtmp_formats::{chunk::ChunkMessageCommonHeader, message::RtmpUserMessageBody};
 use stream_center::gop::MediaFrame;
@@ -49,18 +50,23 @@ impl RtmpSessionEngine {
                 limit_bytes: MAX_OUTPUT,
             });
         }
-        let tag = self
-            .flv_mux
-            .mux(frame, true)
-            .ctx(RtmpServerError::FlvMux, |error| {
-                frame!(
-                    "rtmp.mux",
-                    stream_id = play.message_stream_id,
-                    dts_ns = frame.get_decode_timestamp_ns(),
-                    payload_bytes = frame.payload_bytes_len()
-                )
-                .with_reason(error.diagnostic())
-            })?;
+        let muxed = self.flv_mux.mux(frame, self.flv_options);
+        let variant = match muxed {
+            Err(FlvAdapterError::UnsupportedAudioCodec(_)) => {
+                RtmpServerError::UnsupportedPlaybackAudio
+            }
+            _ => RtmpServerError::FlvMux,
+        };
+        let tag = muxed.ctx(variant, |error| {
+            frame!(
+                "rtmp.mux",
+                stream_id = play.message_stream_id,
+                dts_ns = frame.get_decode_timestamp_ns(),
+                payload_bytes = frame.payload_bytes_len()
+            )
+            .with_reason(error.diagnostic())
+        })?;
+        let Some(tag) = tag else { return Ok(false) };
         self.write_flv_tag(tag)?;
         self.flush_writer_to_out_buf(now);
         Ok(true)

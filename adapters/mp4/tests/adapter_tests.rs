@@ -429,6 +429,8 @@ fn aac_frame(ts_ns: u64, ch: ChannelLayout) -> MediaFrame {
     }
 }
 
+#[path = "adapter_tests/audio.rs"]
+mod audio;
 #[path = "adapter_tests/cmaf.rs"]
 mod cmaf;
 #[path = "adapter_tests/config.rs"]

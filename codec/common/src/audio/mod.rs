@@ -1,11 +1,14 @@
 use std::num::NonZeroU64;
 
+pub use codec_ac3::Ac3Config;
+pub use codec_mp3::{Mp3Config, MpegVersion};
+
 use crate::{
     FrameType,
     errors::{CodecCommonError, CodecCommonResult},
 };
 pub mod reader;
-pub mod writer;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodecCommon {
     LinearPCM,
@@ -19,7 +22,7 @@ pub enum AudioCodecCommon {
     G711MULawLogarithmicPCM, // reserved
     AAC,
     Speex,
-    MP38KHZ, // reserved,
+    MP38KHZ,
     DeviceSpecific,
     AC3,
     EAC3,
@@ -176,6 +179,27 @@ impl SampleFormat {
 pub enum ChannelLayout {
     Mono,
     Stereo,
+    DualMono {
+        lfe: bool,
+    },
+    MonoLfe,
+    StereoLfe,
+    ThreeFront {
+        lfe: bool,
+    },
+    StereoRearCenter {
+        lfe: bool,
+    },
+    ThreeFrontRearCenter {
+        lfe: bool,
+    },
+    StereoSidePair {
+        lfe: bool,
+    },
+    ThreeFrontSidePair {
+        lfe: bool,
+    },
+    /// The count alone does not establish the speaker positions.
     Channels(u8),
 }
 
@@ -184,6 +208,12 @@ impl ChannelLayout {
         match self {
             Self::Mono => 1,
             Self::Stereo => 2,
+            Self::DualMono { lfe } => 2 + lfe as u8,
+            Self::MonoLfe => 2,
+            Self::StereoLfe => 3,
+            Self::ThreeFront { lfe } | Self::StereoRearCenter { lfe } => 3 + lfe as u8,
+            Self::ThreeFrontRearCenter { lfe } | Self::StereoSidePair { lfe } => 4 + lfe as u8,
+            Self::ThreeFrontSidePair { lfe } => 5 + lfe as u8,
             Self::Channels(n) => n,
         }
     }
@@ -193,6 +223,48 @@ impl ChannelLayout {
             1 => Self::Mono,
             2 => Self::Stereo,
             n => Self::Channels(n),
+        }
+    }
+}
+
+impl std::fmt::Display for ChannelLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, lfe) = match *self {
+            Self::Mono => ("Mono", false),
+            Self::Stereo => ("Stereo", false),
+            Self::DualMono { lfe } => ("Dual mono", lfe),
+            Self::MonoLfe => ("Mono", true),
+            Self::StereoLfe => ("Stereo", true),
+            Self::ThreeFront { lfe } => ("3/0", lfe),
+            Self::StereoRearCenter { lfe } => ("2/1", lfe),
+            Self::ThreeFrontRearCenter { lfe } => ("3/1", lfe),
+            Self::StereoSidePair { lfe } => ("2/2", lfe),
+            Self::ThreeFrontSidePair { lfe } => return write!(f, "5.{} (side)", u8::from(lfe)),
+            Self::Channels(n) => return write!(f, "{n} channels"),
+        };
+        f.write_str(name)?;
+        if lfe {
+            f.write_str(" + LFE")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<&Ac3Config> for ChannelLayout {
+    fn from(config: &Ac3Config) -> Self {
+        let lfe = config.lfeon();
+        match config.acmod() {
+            0 => Self::DualMono { lfe },
+            1 if lfe => Self::MonoLfe,
+            1 => Self::Mono,
+            2 if lfe => Self::StereoLfe,
+            2 => Self::Stereo,
+            3 => Self::ThreeFront { lfe },
+            4 => Self::StereoRearCenter { lfe },
+            5 => Self::ThreeFrontRearCenter { lfe },
+            6 => Self::StereoSidePair { lfe },
+            7 => Self::ThreeFrontSidePair { lfe },
+            _ => unreachable!("Ac3Config validates the three-bit acmod"),
         }
     }
 }
@@ -380,17 +452,43 @@ impl From<codec_opus::head::OpusHead> for AudioConfig {
     }
 }
 
+/// Effective audio configuration shared across transports. The output adapter
+/// chooses the concrete record to encode, if the destination needs one.
 #[derive(Debug, Clone)]
 pub enum AudioConfig {
     AAC(Box<codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig>),
     Opus(OpusConfig),
+    Mp3(Mp3Config),
+    Ac3(Ac3Config),
 }
 
 impl AudioConfig {
+    /// Only self-describing formats with a fixed number of samples per frame.
+    /// AAC depends on its object type and extensions. Opus uses the packet TOC.
+    pub fn fixed_frame_samples(&self) -> Option<u32> {
+        match self {
+            Self::Mp3(cfg) => Some(cfg.samples_per_frame()),
+            Self::Ac3(cfg) => Some(cfg.samples_per_frame()),
+            Self::AAC(_) | Self::Opus(_) => None,
+        }
+    }
+
+    /// A cached sample must also match the initialization record used on replay.
+    /// AC-3 bit rate and bitstream mode are carried by dac3 even when decoding
+    /// can continue without a reset. MP3 bitrate and padding are per frame.
+    pub fn same_stream_config(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ac3(a), Self::Ac3(b)) => a == b,
+            _ => self.same_decoder_config(other),
+        }
+    }
+
     /// Compare decoder input, including AAC extensions that are absent from AudioFormat.
     pub fn same_decoder_config(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Opus(a), Self::Opus(b)) => a == b,
+            (Self::Mp3(a), Self::Mp3(b)) => a == b,
+            (Self::Ac3(a), Self::Ac3(b)) => a.same_decoder_config(b),
             (Self::AAC(a), Self::AAC(b)) => {
                 matches!((a.to_bytes(), b.to_bytes()), (Ok(a), Ok(b)) if a == b)
             }
@@ -405,6 +503,16 @@ impl AudioConfig {
                 sample_rate: config.sample_rate,
                 sample_format: SampleFormat::S16,
                 channels: config.channels,
+            }),
+            Self::Mp3(config) => Ok(AudioFormat {
+                sample_rate: SampleRate::from_hz(config.sample_rate()),
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::from_count(config.channels()),
+            }),
+            Self::Ac3(config) => Ok(AudioFormat {
+                sample_rate: SampleRate::from_hz(config.sample_rate()),
+                sample_format: SampleFormat::S16,
+                channels: config.into(),
             }),
         }
     }
@@ -431,6 +539,8 @@ impl From<&AudioConfig> for AudioCodecCommon {
         match value {
             AudioConfig::AAC(_) => Self::AAC,
             AudioConfig::Opus(_) => Self::OPUS,
+            AudioConfig::Mp3(_) => Self::MP3,
+            AudioConfig::Ac3(_) => Self::AC3,
         }
     }
 }
@@ -492,16 +602,40 @@ mod tests {
         assert_eq!(ChannelLayout::from_count(6), ChannelLayout::Channels(6));
         assert_eq!(ChannelLayout::Channels(6).count(), 6);
 
-        let opus = AudioConfig::Opus(OpusConfig::default());
+        let config = OpusConfig::default();
+        let head = config.to_opus_head().unwrap();
+        let opus = AudioConfig::Opus(config);
         assert_eq!(AudioCodecCommon::from(&opus), AudioCodecCommon::OPUS);
         let fmt = opus.audio_format().unwrap();
         assert_eq!(fmt.sample_rate, SampleRate::Hz48000);
         assert_eq!(fmt.channels, ChannelLayout::Stereo);
         assert_eq!(fmt.sample_format.bit_depth(), 16);
 
-        let raw = wire_codec::WireEncode::encode_to_bytes(&opus).unwrap();
+        let raw = wire_codec::WireEncode::encode_to_bytes(&head).unwrap();
         assert_eq!(&raw[..8], b"OpusHead");
         let parsed = AudioConfig::decode_opus_head(&raw).unwrap();
-        assert!(matches!(parsed, AudioConfig::Opus(ref c) if c.channels == ChannelLayout::Stereo));
+        assert!(opus.same_decoder_config(&parsed));
+    }
+
+    #[test]
+    fn ac3_speaker_identity_is_more_than_a_channel_count() {
+        for (mode, count) in [2, 1, 2, 3, 3, 4, 4, 5].into_iter().enumerate() {
+            for lfe in [false, true] {
+                let cfg = Ac3Config::try_new(0, 8, 0, mode as u8, lfe, 10).unwrap();
+                let layout = ChannelLayout::from(&cfg);
+                assert_eq!(layout.count(), count + u8::from(lfe));
+                assert_eq!(layout.count(), cfg.channels());
+            }
+        }
+        let config = |mode| AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, mode, false, 10).unwrap());
+        assert!(!config(0).same_decoder_config(&config(2)));
+        assert_ne!(
+            config(3).audio_format().unwrap(),
+            config(4).audio_format().unwrap()
+        );
+        assert_eq!(config(7).fixed_frame_samples(), Some(1536));
+        let new_rate = AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, 7, false, 12).unwrap());
+        assert!(config(7).same_decoder_config(&new_rate));
+        assert!(!config(7).same_stream_config(&new_rate));
     }
 }

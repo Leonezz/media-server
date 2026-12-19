@@ -17,7 +17,7 @@ use codec_hevc::{
     nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
     params::{HevcPps, HevcSps, HevcSpsId, HevcVps},
 };
-use flv_adapter::{FlvDemuxState, FlvMuxState, flv_tag_to_media_frames};
+use flv_adapter::{FlvDemuxState, FlvMuxOptions, FlvMuxState, flv_tag_to_media_frames};
 use flv_formats::tag::{
     FLVTag,
     enhanced::{AvMultiTrackType, ex_video::ex_video_header::VideoTrackInfo},
@@ -165,7 +165,12 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
         let mut mux = FlvMuxState::default();
         let mut demux = FlvDemuxState::default();
         for width in [1, 2, 4, 1] {
-            let config = wire(mux.mux(&config(codec, width), true).unwrap(), &mut demux);
+            let config = wire(
+                mux.mux(&config(codec, width), FlvMuxOptions::enhanced(true))
+                    .unwrap()
+                    .unwrap(),
+                &mut demux,
+            );
             let MediaFrame::VideoConfig { config: source, .. } = &config else {
                 panic!()
             };
@@ -188,7 +193,10 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             };
             let frame = sample(codec, 0);
             let expected = bytes(&frame);
-            let tag = mux.mux(&frame, true).unwrap();
+            let tag = mux
+                .mux(&frame, FlvMuxOptions::enhanced(true))
+                .unwrap()
+                .unwrap();
             let FLVTagBody::Video { body, .. } = &tag.body_with_filter.body else {
                 panic!()
             };
@@ -299,16 +307,21 @@ fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan()
         let mut mux = FlvMuxState::default();
         let mut demux = FlvDemuxState::default();
         let frame = sample(codec, 0);
-        assert!(mux.mux(&frame, true).is_err());
-        wire(mux.mux(&config(codec, 1), true).unwrap(), &mut demux);
+        assert!(mux.mux(&frame, FlvMuxOptions::enhanced(true)).is_err());
+        wire(
+            mux.mux(&config(codec, 1), FlvMuxOptions::enhanced(true))
+                .unwrap()
+                .unwrap(),
+            &mut demux,
+        );
         for offset in [-8_388_609, -8_388_608, -20, 0, 20, 8_388_607, 8_388_608] {
             let frame = sample(codec, offset);
-            let result = mux.mux(&frame, true);
+            let result = mux.mux(&frame, FlvMuxOptions::enhanced(true));
             if !(-8_388_608..=8_388_607).contains(&offset) {
                 assert!(result.is_err());
                 continue;
             }
-            let decoded = wire(result.unwrap(), &mut demux);
+            let decoded = wire(result.unwrap().unwrap(), &mut demux);
             assert_eq!(
                 decoded.get_presentation_timestamp_ns(),
                 frame.get_presentation_timestamp_ns()
@@ -337,7 +350,7 @@ fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan()
                 .is_err()
         );
         assert_eq!(&out[..], b"already committed");
-        let error = mux.mux(&large, true).unwrap_err();
+        let error = mux.mux(&large, FlvMuxOptions::enhanced(true)).unwrap_err();
         assert!(matches!(
             error,
             flv_adapter::errors::FlvAdapterError::NaluTooLarge(_)
@@ -353,12 +366,27 @@ fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan()
         assert_eq!(report.code(), "wire.length_overflow");
         assert!(report.to_string().contains("len_bytes=1"));
         assert_eq!(
-            bytes(&wire(mux.mux(&frame, true).unwrap(), &mut demux)),
+            bytes(&wire(
+                mux.mux(&frame, FlvMuxOptions::enhanced(true))
+                    .unwrap()
+                    .unwrap(),
+                &mut demux
+            )),
             bytes(&frame)
         );
-        wire(mux.mux(&config(codec, 2), true).unwrap(), &mut demux);
+        wire(
+            mux.mux(&config(codec, 2), FlvMuxOptions::enhanced(true))
+                .unwrap()
+                .unwrap(),
+            &mut demux,
+        );
         assert_eq!(
-            bytes(&wire(mux.mux(&large, true).unwrap(), &mut demux)),
+            bytes(&wire(
+                mux.mux(&large, FlvMuxOptions::enhanced(true))
+                    .unwrap()
+                    .unwrap(),
+                &mut demux
+            )),
             bytes(&large)
         );
     }
@@ -372,7 +400,9 @@ fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
     let mut mux = FlvMuxState::default();
     let mut moq = MoqEgressEngine::new(2);
     let good = config(VideoCodecCommon::HEVC, 1);
-    mux.mux(&good, true).unwrap();
+    mux.mux(&good, FlvMuxOptions::enhanced(true))
+        .unwrap()
+        .unwrap();
     moq.push_frame(&good).unwrap();
     let catalog = moq.latest_catalog_object().unwrap().payload.clone();
     let mut bad = good.clone();
@@ -384,7 +414,7 @@ fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
     };
     parsed.hvcc = None;
     parsed.sps.as_mut().unwrap().bit_depth_luma = HevcBitDepth::try_new(16).unwrap();
-    let flv_error = mux.mux(&bad, true).unwrap_err();
+    let flv_error = mux.mux(&bad, FlvMuxOptions::enhanced(true)).unwrap_err();
     let moq_error = moq.push_frame(&bad).unwrap_err();
     for error in [&flv_error as &(dyn std::error::Error + 'static), &moq_error] {
         assert!(matches!(
@@ -401,9 +431,13 @@ fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
     }
     assert_eq!(moq.latest_catalog_object().unwrap().payload, catalog);
     let frame = sample(VideoCodecCommon::HEVC, 0);
-    assert!(mux.mux(&frame, true).is_err());
-    mux.mux(&good, true).unwrap();
-    mux.mux(&frame, true).unwrap();
+    assert!(mux.mux(&frame, FlvMuxOptions::enhanced(true)).is_err());
+    mux.mux(&good, FlvMuxOptions::enhanced(true))
+        .unwrap()
+        .unwrap();
+    mux.mux(&frame, FlvMuxOptions::enhanced(true))
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -412,7 +446,12 @@ fn conflicting_parameters_fail_before_commit_and_require_a_valid_replacement() {
         let mut mux = FlvMuxState::default();
         let mut demux = FlvDemuxState::default();
         let active = config(codec, 1);
-        wire(mux.mux(&active, true).unwrap(), &mut demux);
+        wire(
+            mux.mux(&active, FlvMuxOptions::enhanced(true))
+                .unwrap()
+                .unwrap(),
+            &mut demux,
+        );
         let mut candidate = config(codec, 2);
         let MediaFrame::VideoConfig {
             config: invalid, ..
@@ -427,7 +466,9 @@ fn conflicting_parameters_fail_before_commit_and_require_a_valid_replacement() {
             }
             _ => unreachable!(),
         }
-        let err = mux.mux(&candidate, true).unwrap_err();
+        let err = mux
+            .mux(&candidate, FlvMuxOptions::enhanced(true))
+            .unwrap_err();
         assert!(matches!(
             err,
             flv_adapter::errors::FlvAdapterError::EncodeVideoConfig(_)
@@ -436,12 +477,17 @@ fn conflicting_parameters_fail_before_commit_and_require_a_valid_replacement() {
             yams_diagnostics::DiagnosticReport::capture(&err).frames()[0].operation(),
             "flv.encode_video_config"
         );
-        assert!(matches!(mux.mux(&sample(codec, 0), true),
+        assert!(
+            matches!(mux.mux(&sample(codec, 0), FlvMuxOptions::enhanced(true)),
             Err(flv_adapter::errors::FlvAdapterError::VideoConfigRequired {
                 codec: actual, track_id: None, configured: Some(active),
-            }) if actual == codec && active == codec));
+            }) if actual == codec && active == codec)
+        );
         // Introduce a second, conflicting SPS with the same ID on the wire.
-        let mut malformed = mux.mux(&config(codec, 2), true).unwrap();
+        let mut malformed = mux
+            .mux(&config(codec, 2), FlvMuxOptions::enhanced(true))
+            .unwrap()
+            .unwrap();
         let FLVTagBody::Video { body, .. } = &mut malformed.body_with_filter.body else {
             panic!()
         };
@@ -467,15 +513,29 @@ fn conflicting_parameters_fail_before_commit_and_require_a_valid_replacement() {
         let tag = FLVTag::decode_exact(malformed.encode_to_bytes().unwrap()).unwrap();
         assert!(flv_tag_to_media_frames(tag, &mut demux).is_err());
         assert_eq!(demux.video_nalu_length_for(0), 1);
-        let blocked =
-            flv_tag_to_media_frames(mux.mux(&sample(codec, 0), true).unwrap(), &mut demux);
+        let blocked = flv_tag_to_media_frames(
+            mux.mux(&sample(codec, 0), FlvMuxOptions::enhanced(true))
+                .unwrap()
+                .unwrap(),
+            &mut demux,
+        );
         assert!(matches!(blocked,
             Err(flv_adapter::errors::FlvAdapterError::VideoConfigRequired {
                 codec: actual, track_id: Some(0), configured: Some(active),
             }) if actual == codec && active == codec));
-        wire(mux.mux(&active, true).unwrap(), &mut demux);
+        wire(
+            mux.mux(&active, FlvMuxOptions::enhanced(true))
+                .unwrap()
+                .unwrap(),
+            &mut demux,
+        );
         assert_eq!(
-            bytes(&wire(mux.mux(&sample(codec, 0), true).unwrap(), &mut demux)),
+            bytes(&wire(
+                mux.mux(&sample(codec, 0), FlvMuxOptions::enhanced(true))
+                    .unwrap()
+                    .unwrap(),
+                &mut demux
+            )),
             bytes(&sample(codec, 0))
         );
     }
@@ -502,7 +562,13 @@ fn bad_track_neither_claims_single_track_nor_commits_a_multitrack_prefix() {
         .unwrap();
     let mut mux = FlvMuxState::default();
     let mut demux = FlvDemuxState::default();
-    let mut candidate = mux.mux(&config(VideoCodecCommon::HEVC, 1), true).unwrap();
+    let mut candidate = mux
+        .mux(
+            &config(VideoCodecCommon::HEVC, 1),
+            FlvMuxOptions::enhanced(true),
+        )
+        .unwrap()
+        .unwrap();
     let FLVTagBody::Video {
         header: VideoTagHeader::Enhanced(h),
         body,

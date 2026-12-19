@@ -1,15 +1,16 @@
 //! Discover ANNOUNCE tracks while retaining the initial frames for RECORD.
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Duration};
 
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, OpusConfig},
     video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
 };
 use media_core::MediaFrame;
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout_at},
+};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::session::{Media, MediaProgress};
 use crate::{
@@ -57,8 +58,8 @@ impl<'a> Publication<'a> {
     ) -> RtspClientResult<Self> {
         let mut staged = VecDeque::new();
         let mut tracks = RtspPublishTracks::default();
-        let mut expected_video: Option<bool> = None;
-        let mut expected_audio: Option<bool> = None;
+        let mut expected_video = false;
+        let mut expected_audio = false;
         let total = Instant::now() + Duration::from_secs(5);
         let mut deadline = total;
         let mut staged_bytes = 0usize;
@@ -66,22 +67,25 @@ impl<'a> Publication<'a> {
             if Instant::now() >= deadline {
                 break;
             }
-            let Ok(Some(frame)) = timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                frames_rx.recv(),
-            )
-            .await
-            else {
+            let Ok(Some(frame)) = timeout_at(deadline, frames_rx.recv()).await else {
                 break;
             };
             staged_bytes = staged_bytes.saturating_add(frame.retained_bytes());
             if staged_bytes > 8 * 1024 * 1024 || staged.len() >= 256 {
-                return Err(RtspClientError::NoSupportedMediaTracks);
+                return Err(RtspClientError::PublicationProbeLimit {
+                    frames: staged.len() + 1,
+                    bytes: staged_bytes,
+                });
             }
+            expected_video |= frame.is_video();
+            expected_audio |= frame.is_audio();
             match &frame {
                 MediaFrame::Metadata { metadata, .. } => {
-                    expected_video = Some(metadata.video_codec.is_some());
-                    expected_audio = Some(metadata.audio_codec.is_some());
+                    // In fragmented MP4 the sample entry can identify an audio
+                    // track before its first sample identifies the MPEG layer.
+                    expected_video |= metadata.video_codec.is_some();
+                    expected_audio |= metadata.audio_codec.is_some()
+                        || metadata.audio_sample_rate.is_some_and(|hz| hz > 0);
                 }
                 MediaFrame::VideoConfig { config, .. } => {
                     if tracks.video.is_none() {
@@ -106,11 +110,29 @@ impl<'a> Publication<'a> {
                         }
                     }
                 }
-                MediaFrame::Audio { frame_info, .. } => {
-                    if tracks.audio.is_none() && frame_info.codec_id == AudioCodecCommon::OPUS {
-                        tracks.audio = Some(AudioConfig::Opus(OpusConfig::default()));
-                    }
+                MediaFrame::Audio {
+                    frame_info,
+                    payload,
+                } if tracks.audio.is_none() => {
+                    tracks.audio = match frame_info.codec_id {
+                        AudioCodecCommon::OPUS => Some(AudioConfig::Opus(OpusConfig::default())),
+                        codec @ (AudioCodecCommon::MP3 | AudioCodecCommon::AC3) => {
+                            Some(AudioConfig::from_inband_frame(codec, payload.clone()).ctx(
+                                RtspClientError::BuildSdp,
+                                |e| {
+                                    frame!(
+                                        "rtsp.probe_audio",
+                                        codec = codec.get_codec_name(),
+                                        bytes = payload.len()
+                                    )
+                                    .with_reason(e.diagnostic())
+                                },
+                            )?)
+                        }
+                        _ => None,
+                    };
                 }
+                MediaFrame::Audio { .. } => {}
             }
 
             staged.push_back(frame);
@@ -118,21 +140,24 @@ impl<'a> Publication<'a> {
             if tracks.video.is_some() && tracks.audio.is_some() {
                 break;
             }
-            let video_satisfied =
-                expected_video.is_some_and(|want| !want || tracks.video.is_some());
-            let audio_satisfied =
-                expected_audio.is_some_and(|want| !want || tracks.audio.is_some());
-            if video_satisfied && audio_satisfied && !tracks.is_empty() {
-                break;
-            }
-            if !tracks.is_empty() && deadline == total {
-                if probe_timeout.is_zero() {
-                    break;
-                }
-                deadline = total.min(Instant::now() + probe_timeout);
+            // A missing codec is unknown. Only apply the short discovery
+            // window while no companion track has been positively identified.
+            if (expected_video && tracks.video.is_none())
+                || (expected_audio && tracks.audio.is_none())
+            {
+                deadline = total;
+            } else if !tracks.is_empty() && deadline == total {
+                let now = Instant::now();
+                deadline = now + probe_timeout.min(total.saturating_duration_since(now));
             }
         }
 
+        if expected_video && tracks.video.is_none() {
+            return Err(RtspClientError::MissingTrackConfig { media: "video" });
+        }
+        if expected_audio && tracks.audio.is_none() {
+            return Err(RtspClientError::MissingTrackConfig { media: "audio" });
+        }
         if tracks.is_empty() {
             return Err(RtspClientError::NoSupportedMediaTracks);
         }
@@ -150,6 +175,58 @@ mod tests {
     use super::*;
     use crate::client::RtspClient;
     use client_utils::{errors::ClientUtilsError, sink::ClientControl};
+    use tokio::time::timeout;
+
+    fn initial_video(sample_rate: Option<u32>) -> [MediaFrame; 2] {
+        [
+            MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(media_core::StreamMetadata {
+                    video_codec: Some(VideoCodecCommon::VP8),
+                    audio_sample_rate: sample_rate,
+                    ..Default::default()
+                }),
+            },
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+                layer_id: None,
+            },
+        ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_audio_codec_is_unknown_until_the_companion_window_expires() {
+        let (tx, mut rx) = mpsc::channel(4);
+        for f in initial_video(None) {
+            tx.try_send(f).unwrap();
+        }
+        let wait = Duration::from_millis(60);
+        let started = Instant::now();
+        let publication = Publication::probe(&mut rx, wait).await.unwrap();
+        assert!(started.elapsed() >= wait && started.elapsed() < Duration::from_secs(1));
+        assert!(publication.tracks.video.is_some() && publication.tracks.audio.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn known_audio_without_configuration_fails_before_announce_on_eof_or_deadline() {
+        for eof in [false, true] {
+            let (tx, mut rx) = mpsc::channel(4);
+            for f in initial_video(Some(48_000)) {
+                tx.try_send(f).unwrap();
+            }
+            if eof {
+                drop(tx);
+            }
+            let started = Instant::now();
+            let result = Publication::probe(&mut rx, Duration::from_millis(60)).await;
+            assert!(matches!(
+                result,
+                Err(RtspClientError::MissingTrackConfig { media: "audio" })
+            ));
+            assert_eq!(started.elapsed() >= Duration::from_secs(5), !eof);
+        }
+    }
 
     #[tokio::test]
     async fn stop_interrupts_an_empty_publication_probe() {
@@ -186,7 +263,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             result,
-            Err(RtspClientError::NoSupportedMediaTracks)
+            Err(RtspClientError::PublicationProbeLimit { frames: 257, .. })
         ));
         assert!(!rx.is_empty());
     }

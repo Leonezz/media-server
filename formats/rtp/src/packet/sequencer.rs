@@ -150,6 +150,14 @@ mod media {
     pub enum RtpBufferAudioItem {
         AAC(RtpMpeg4GenericBufferItem),
         Opus(RtpOpusBufferItem),
+        /// A complete access unit whose configuration is carried by the frame itself.
+        Inband {
+            timestamp: u32,
+            sequence_number: u16,
+            config: codec_common::audio::AudioConfig,
+            format: codec_common::audio::AudioFormat,
+            payload: tokio_util::bytes::Bytes,
+        },
     }
 
     #[derive(Debug)]
@@ -164,6 +172,7 @@ mod media {
                 Self::Audio(audio) => match audio {
                     RtpBufferAudioItem::AAC(aac) => aac.access_unit.rtp_timestamp,
                     RtpBufferAudioItem::Opus(opus) => opus.rtp_header.timestamp,
+                    RtpBufferAudioItem::Inband { timestamp, .. } => *timestamp,
                 },
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264
@@ -182,6 +191,9 @@ mod media {
                 Self::Audio(audio) => match audio {
                     RtpBufferAudioItem::AAC(aac) => aac.rtp_header.sequence_number,
                     RtpBufferAudioItem::Opus(opus) => opus.rtp_header.sequence_number,
+                    RtpBufferAudioItem::Inband {
+                        sequence_number, ..
+                    } => *sequence_number,
                 },
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,

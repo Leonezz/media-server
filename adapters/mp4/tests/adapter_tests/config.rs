@@ -298,13 +298,7 @@ fn midstream_codec_reconfig_and_rfc6381_regressions() {
     };
     assert_eq!(rfc6381_codec_string(&vp8).as_deref(), Some("vp08.00.10.08"));
 
-    let mut mp3_esds = EsdsBox::from_aac_audio_specific_config(0, Bytes::new(), 128_000);
-    mp3_esds
-        .es_descriptor
-        .decoder_config
-        .as_mut()
-        .unwrap()
-        .object_type_indication = ObjectTypeIndication::Mp3Mpeg1;
+    let mp3_esds = EsdsBox::from_mpeg_audio(ObjectTypeIndication::Mpeg1Audio, 128_000).unwrap();
     let mp3_entry = SampleEntry::Mp4a {
         audio: AudioSampleEntryHeader::new(2, 44_100),
         esds: mp3_esds,
@@ -653,7 +647,7 @@ fn pending_samples_only_drain_under_their_own_configuration() {
     let mut mux = Mp4Muxer::new(&mut file);
     let mut unsupported = frames[3].clone();
     if let MediaFrame::Audio { frame_info, .. } = &mut unsupported {
-        frame_info.codec_id = AudioCodecCommon::MP3;
+        frame_info.codec_id = AudioCodecCommon::EAC3;
     }
     assert!(matches!(
         mux.write_frame(&unsupported),

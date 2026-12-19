@@ -300,7 +300,10 @@ impl RtspClientEngine {
                 && ((is_video && matches!(t.descriptor.media_type, SDPMediaType::Video))
                     || (is_audio && matches!(t.descriptor.media_type, SDPMediaType::Audio)))
         }) else {
-            return Ok(());
+            return Err(RtspClientError::UnannouncedTrack {
+                codec: frame.get_codec_name(),
+                configuration: frame.is_sequence_header(),
+            });
         };
 
         let is_keyframe = frame.is_video_key_frame();

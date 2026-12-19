@@ -237,6 +237,79 @@ async fn short_bursts_wake_without_another_packet_and_unpublish_flushes_pending_
 }
 
 #[tokio::test(start_paused = true)]
+async fn inband_audio_replay_starts_with_the_configuration_for_the_retained_samples() {
+    use codec_common::audio::{Ac3Config, Mp3Config, MpegVersion};
+    let ac3 = |rate| AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, 7, true, rate).unwrap());
+    let mp3 = |channels| {
+        AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg1, 48_000, channels).unwrap())
+    };
+    for (old, new) in [(ac3(10), ac3(12)), (mp3(2), mp3(1))] {
+        let (tx, id) = center();
+        let publisher = tx
+            .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+            .await
+            .unwrap();
+        let subscribe = || {
+            SubscribeRequest::current(
+                PlayProtocol::HTTPFLV,
+                id.clone(),
+                PlaybackOptions::new(Default::default(), 1usize.into(), Default::default())
+                    .unwrap(),
+            )
+        };
+        let mut live = tx.subscribe(subscribe()).await.unwrap();
+        for (index, cfg) in [&old, &new, &new].into_iter().enumerate() {
+            let format = cfg.audio_format().unwrap();
+            let ts = (index as u64) * 32_000_000;
+            publisher
+                .send(MediaFrame::audio_config(ts, cfg.clone()).unwrap())
+                .await
+                .unwrap();
+            publisher
+                .send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        cfg.into(),
+                        FrameType::CodedFrames,
+                        format.sample_rate,
+                        format.sample_format,
+                        format.channels,
+                        ts,
+                    ),
+                    payload: Bytes::copy_from_slice(&[index as u8]),
+                })
+                .await
+                .unwrap();
+        }
+        // Wait for delivery so the last sample has left the DTS mixing window.
+        timeout(Duration::from_secs(2), async {
+            while !matches!(live.recv().await.unwrap().unwrap(), MediaFrame::Audio { payload, .. } if payload[0] == 2) {}
+        }).await.unwrap();
+        let mut late = tx.subscribe(subscribe()).await.unwrap();
+        assert_eq!(
+            late.snapshot().audio,
+            TrackState::Present {
+                codec: (&new).into(),
+                revision: TrackRevision(2)
+            }
+        );
+        let mut audio =
+            std::iter::from_fn(|| late.try_recv().unwrap()).filter(MediaFrame::is_audio);
+        assert!(
+            matches!(audio.next(), Some(MediaFrame::AudioConfig { config, .. }) if config.same_stream_config(&new))
+        );
+        for index in [1, 2] {
+            assert!(
+                matches!(audio.next(), Some(MediaFrame::Audio { payload, .. }) if payload[0] == index)
+            );
+        }
+        assert!(matches!(
+            late.try_recv(),
+            Err(stream_center::events::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn live_and_late_subscribers_observe_consistent_decoder_generations() {
     let (tx, id) = center();
     let publisher = tx

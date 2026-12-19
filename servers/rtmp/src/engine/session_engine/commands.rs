@@ -67,6 +67,25 @@ impl RtmpSessionEngine {
         stream_types::validate_segment(&app).map_err(|_| ParamError::Target)?;
         let (_, credential) = parse_rtmp(query, false)?;
 
+        // An explicit capability map takes precedence over the legacy list.
+        // Keep untrusted names and arbitrary strings out of session state.
+        let accepts = |cc: &str| {
+            if let Some(map) = &command.audio_four_cc_info {
+                return map
+                    .get("*")
+                    .or_else(|| map.get(cc))
+                    .is_some_and(|info| info.can_decode || info.can_forward);
+            }
+            command
+                .four_cc_list
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|v| v == cc || v == "*"))
+        };
+        self.flv_options = flv_adapter::FlvMuxOptions::negotiated(
+            true,
+            accepts(four_cc::MP3),
+            accepts(four_cc::AC3),
+        );
         self.connect_info = RtmpConnectInfo {
             app,
             object_encoding: command.object_encoding,

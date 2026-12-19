@@ -8,8 +8,8 @@ use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::Mpd,
     types::{
-        AdaptationSet, Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
-        format_decimal,
+        AdaptationSet, AudioChannelConfiguration, Period, Representation, SegmentTemplate,
+        ServiceDescription, UtcTiming, format_decimal,
     },
 };
 
@@ -69,6 +69,22 @@ fn validate_rates(frame_rate: Option<&str>, sampling_rate: Option<u32>) -> DashF
     Ok(())
 }
 
+fn validate_audio_channels(descriptors: &[AudioChannelConfiguration]) -> DashFormatResult<()> {
+    for descriptor in descriptors {
+        check_non_empty_xml_str(
+            "AudioChannelConfiguration@schemeIdUri",
+            &descriptor.scheme_id_uri,
+        )?;
+        if let Some(value) = &descriptor.value {
+            check_xml_str("AudioChannelConfiguration@value", value)?;
+        }
+        if let Some(id) = &descriptor.id {
+            check_xml_str("AudioChannelConfiguration@id", id)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
     check_non_empty_xml_str("MPD@profiles", &mpd.profiles)?;
     if let Some(ref ast) = mpd.availability_start_time {
@@ -103,6 +119,7 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
         }
         for aset in &period.adaptation_sets {
             validate_rates(aset.frame_rate.as_deref(), aset.audio_sampling_rate)?;
+            validate_audio_channels(&aset.audio_channel_configurations)?;
             if let Some(ref ct) = aset.content_type {
                 check_xml_str("AdaptationSet@contentType", ct.as_str())?;
             }
@@ -124,6 +141,7 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
             for rep in &aset.representations {
                 check_non_empty_xml_str("Representation@id", &rep.id)?;
                 validate_rates(rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
+                validate_audio_channels(&rep.audio_channel_configurations)?;
                 if let Some(ref codecs) = rep.codecs {
                     check_xml_str("Representation@codecs", codecs)?;
                 }
@@ -277,6 +295,30 @@ fn write_rates<W: Write>(
     Ok(())
 }
 
+fn write_audio_channels<W: Write>(
+    out: &mut W,
+    indent: &str,
+    descriptors: &[AudioChannelConfiguration],
+) -> std::fmt::Result {
+    for descriptor in descriptors {
+        write!(out, "{indent}<AudioChannelConfiguration schemeIdUri=\"")?;
+        write_escaped(out, &descriptor.scheme_id_uri)?;
+        out.write_char('"')?;
+        if let Some(value) = &descriptor.value {
+            out.write_str(" value=\"")?;
+            write_escaped(out, value)?;
+            out.write_char('"')?;
+        }
+        if let Some(id) = &descriptor.id {
+            out.write_str(" id=\"")?;
+            write_escaped(out, id)?;
+            out.write_char('"')?;
+        }
+        out.write_str("/>\n")?;
+    }
+    Ok(())
+}
+
 fn write_adaptation_set<W: Write>(out: &mut W, aset: &AdaptationSet) -> std::fmt::Result {
     out.write_str("    <AdaptationSet")?;
     if let Some(id) = aset.id {
@@ -310,6 +352,7 @@ fn write_adaptation_set<W: Write>(out: &mut W, aset: &AdaptationSet) -> std::fmt
         out.write_char('"')?;
     }
     out.write_str(">\n")?;
+    write_audio_channels(out, "      ", &aset.audio_channel_configurations)?;
     if let Some(ref base) = aset.base_url {
         write_text_elem(out, "      ", "BaseURL", base)?;
     }
@@ -344,11 +387,14 @@ fn write_representation<W: Write>(out: &mut W, rep: &Representation) -> std::fmt
     }
     write_rates(out, rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
 
-    let has_children = rep.base_url.is_some() || rep.segment_template.is_some();
+    let has_children = !rep.audio_channel_configurations.is_empty()
+        || rep.base_url.is_some()
+        || rep.segment_template.is_some();
     if !has_children {
         return out.write_str("/>\n");
     }
     out.write_str(">\n")?;
+    write_audio_channels(out, "        ", &rep.audio_channel_configurations)?;
     if let Some(ref base) = rep.base_url {
         write_text_elem(out, "        ", "BaseURL", base)?;
     }

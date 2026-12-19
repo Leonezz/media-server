@@ -40,6 +40,20 @@ pub enum FLVError {
     UnknownChannelOrder(u8),
     #[error("unknown audio channel: {0}")]
     UnknownAudioChannel(u8),
+    #[error("invalid channel count {count} for audio channel order {order}, expected 1..={max}")]
+    InvalidChannelCount { order: u8, count: usize, max: usize },
+    #[error(
+        "channel {channel} at index {index} cannot be represented in audio channel order {order}"
+    )]
+    InvalidChannelMapping {
+        order: u8,
+        index: usize,
+        channel: u8,
+    },
+    #[error("unsupported reserved bits in native audio channel mask: {0:#04x}")]
+    ReservedChannelFlags(u8),
+    #[error("native audio channel mask has {actual} speakers, declared {declared}")]
+    ChannelCountMismatch { declared: u8, actual: u8 },
     #[error("unknown audio packet mod ex type: {0}")]
     UnknownAudioPacketModExType(u8),
     #[error("unknown video packet mod ex type: {0}")]
@@ -75,6 +89,20 @@ impl Diagnostic for FLVError {
             Self::UnknownMultiTrackType(value) => reason!("flv.multitrack_type", value),
             Self::UnknownChannelOrder(value) => reason!("flv.channel_order", value),
             Self::UnknownAudioChannel(channel) => reason!("flv.audio_channel", channel),
+            Self::InvalidChannelCount { order, count, max } => {
+                reason!("flv.channel_count", order, count, max)
+            }
+            Self::InvalidChannelMapping {
+                order,
+                index,
+                channel,
+            } => {
+                reason!("flv.channel_mapping", order, index, channel)
+            }
+            Self::ReservedChannelFlags(flags) => reason!("flv.reserved_channel_flags", flags),
+            Self::ChannelCountMismatch { declared, actual } => {
+                reason!("flv.native_channel_count", declared, actual)
+            }
             Self::UnknownAudioPacketModExType(value) => reason!("flv.audio_modex_type", value),
             Self::UnknownVideoPacketModExType(value) => reason!("flv.video_modex_type", value),
             Self::UnknownVideoCommandType(value) => reason!("flv.video_command", value),

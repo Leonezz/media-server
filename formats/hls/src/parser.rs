@@ -4,7 +4,7 @@ mod master;
 mod media;
 mod tags;
 
-pub(crate) use attributes::uint;
+pub(crate) use attributes::{uint, validate_channels};
 use wire_codec::{FieldSpec, TextCursor, TextInspect};
 
 use crate::{

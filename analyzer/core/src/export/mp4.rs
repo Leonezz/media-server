@@ -148,6 +148,11 @@ pub(super) fn emit(
                     AudioConfig::Opus(opus) => {
                         opus.pre_skip = edit.map_or(0, |e| e.skip_samples as u16);
                     }
+                    AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => {
+                        return Err(AnalyzerError::InvalidRange(
+                            "unsupported audio configuration for MP4 export".into(),
+                        ));
+                    }
                 }
             }
             mux.write_frame(&header)?;

@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireDecodeWith, WireInspect,
-    WireInspectWith,
+    BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireInspect,
 };
 
 use crate::{
@@ -18,18 +17,26 @@ use crate::{
 
 use super::{
     ex_audio_body::{
-        AudioChannel, AudioChannelOrder, AudioMultichannelConfig, read_channels_from_mask,
+        AUDIO_CHANNEL_INDEXES, AudioChannel, AudioChannelOrder, AudioMultichannelConfig,
     },
     ex_audio_header::{AudioModEx, ExAudioTagHeader},
 };
 
-impl WireInspectWith<u8> for ExAudioTagHeader {
+impl WireInspect for ExAudioTagHeader {
     type Error = FLVError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire_with<C: ByteCursor>(cursor: &mut C, header: u8) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let mut audio_packet_type: AudioPacketType = (header & 0b1111).try_into()?;
+        let mut audio_packet_type = cursor.msb_fields::<1, _, _, FLVError, _>(f.flags, |b| {
+            b.try_map_bits(f.sound_format, 4, |raw| {
+                if raw as u8 != Self::SOUND_FORMAT_EX_HEADER {
+                    return Err(FLVError::UnknownAudioSoundFormat(raw as u8));
+                }
+                Ok(())
+            })?;
+            b.try_map_bits(f.packet_type, 4, |raw| AudioPacketType::try_from(raw as u8))
+        })?;
         let mut timestamp_nano: Option<u32> = None;
         let mut audio_four_cc: AudioFourCC = AudioFourCC::AAC;
         let mut audio_multi_track_type: Option<AvMultiTrackType> = None;
@@ -134,14 +141,42 @@ impl WireInspectWith<u8> for ExAudioTagHeader {
     }
 }
 
-impl WireDecodeWith<u8> for ExAudioTagHeader {
+impl WireDecode for ExAudioTagHeader {
     type Error = FLVError;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-        header: u8,
-    ) -> Result<Self, Self::Error> {
-        Self::decode_wire_with(reader, header)
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl AudioMultichannelConfig {
+    fn native_channels(b: &mut impl BitCursor, count: u8) -> Result<Vec<AudioChannel>, FLVError> {
+        let f = &Self::F;
+        // audioChannelFlags is UI32, with speakers assigned to bits 0..=23.
+        // The stream carries the highest-numbered speaker first.
+        b.try_map_bits(f.reserved, 8, |v| match v {
+            0 => Ok(()),
+            _ => Err(FLVError::ReservedChannelFlags(v as u8)),
+        })?;
+        let mut channels = Vec::with_capacity(count as usize);
+        for &speaker in AUDIO_CHANNEL_INDEXES.iter().rev() {
+            b.scope_indexed(f.speaker, speaker as u32, |b| {
+                b.try_map_bit(f.present, |present| {
+                    if present {
+                        channels.push(speaker);
+                    }
+                    Ok::<_, FLVError>(speaker)
+                })
+            })?;
+        }
+        if channels.len() != count as usize {
+            return Err(FLVError::ChannelCountMismatch {
+                declared: count,
+                actual: channels.len() as u8,
+            });
+        }
+        channels.reverse();
+        Ok(channels)
     }
 }
 
@@ -153,18 +188,22 @@ impl WireInspect for AudioMultichannelConfig {
         let f = &Self::F;
         let audio_channel_order =
             cursor.try_map_u8(f.channel_order, AudioChannelOrder::try_from)?;
-        let channel_cnt = cursor.u8(f.channel_count)? as usize;
+        let channel_cnt = cursor.try_map_u8(f.channel_count, |raw| {
+            audio_channel_order.checked_count(raw as usize)
+        })?;
         let mapping = match audio_channel_order {
-            AudioChannelOrder::Unspecified => vec![AudioChannel::Unknown; channel_cnt],
+            AudioChannelOrder::Unspecified => vec![AudioChannel::Unknown; channel_cnt as usize],
             AudioChannelOrder::Native => {
-                let channel_mask = cursor.u32_be(f.channel_mask)?;
-                read_channels_from_mask(channel_mask)
+                cursor.msb_bits(f.channel_mask, cursor.remaining().min(4), |b| {
+                    Self::native_channels(b, channel_cnt)
+                })?
             }
             AudioChannelOrder::Custom => {
-                let channels = cursor.bytes(f.channel_mapping, channel_cnt)?;
-                let mut channel_mapping = Vec::with_capacity(channel_cnt);
-                for v in channels {
-                    channel_mapping.push(v.try_into()?);
+                let mut channel_mapping = Vec::with_capacity(channel_cnt as usize);
+                for i in 0..channel_cnt {
+                    channel_mapping.push(cursor.scope_indexed(f.channel, u32::from(i), |c| {
+                        c.try_map_u8(f.channel_mapping, AudioChannel::try_from)
+                    })?);
                 }
                 channel_mapping
             }

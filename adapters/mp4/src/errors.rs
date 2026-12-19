@@ -33,6 +33,15 @@ pub enum Mp4AdapterError {
     #[error("opus codec error: {0}")]
     Opus(#[from] codec_opus::errors::OpusCodecError),
 
+    #[error("invalid AC-3 configuration: {0}")]
+    Ac3(#[from] codec_ac3::Ac3Error),
+
+    #[error("audio sample rate mismatch: declared {declared} Hz, got {actual} Hz")]
+    AudioRateMismatch { declared: u32, actual: u32 },
+
+    #[error("audio sample contradicts its {codec} description")]
+    AudioConfigMismatch { codec: &'static str },
+
     #[error("codec common error: {0}")]
     CodecCommon(#[from] codec_common::errors::CodecCommonError),
 
@@ -58,6 +67,10 @@ pub enum Mp4AdapterError {
     #[context]
     #[error("could not decode MP4 video sample")]
     DecodeVideoSample,
+
+    #[context]
+    #[error("could not decode MP4 audio sample")]
+    DecodeAudioSample,
 
     #[error("track {track_id} is not a {expected} track")]
     TrackHandlerMismatch {
@@ -104,10 +117,19 @@ impl Diagnostic for Mp4AdapterError {
             Self::Vp8(ref error) => return error.diagnostic(),
             Self::Aac(ref error) => return error.diagnostic(),
             Self::Opus(ref error) => return error.diagnostic(),
+            Self::Ac3(ref error) => return error.diagnostic(),
+            Self::AudioRateMismatch { declared, actual } => reason!(
+                "mp4.audio_rate_mismatch",
+                declared_hz = declared,
+                actual_hz = actual
+            ),
+            Self::AudioConfigMismatch { codec } => reason!("mp4.audio_config_mismatch", codec),
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
-            Self::DecodeVideoSample(ref e) => return e.diagnostic(),
+            Self::DecodeVideoSample(ref e) | Self::DecodeAudioSample(ref e) => {
+                return e.diagnostic();
+            }
             Self::DecodeTrack(_) => reason!("mp4.decode_track"),
             Self::DecodeDescription(_) => reason!("mp4.decode_description"),
             Self::TrackHandlerMismatch { track_id, expected } => {

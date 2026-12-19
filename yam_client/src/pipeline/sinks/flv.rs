@@ -1,7 +1,7 @@
 use std::{io::Write, path::PathBuf};
 
-use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use flv_adapter::{FlvMuxState, errors::FlvAdapterError};
+use codec_common::video::VideoCodecCommon;
+use flv_adapter::{FlvMuxOptions, FlvMuxState, errors::FlvAdapterError};
 use flv_formats::header::FLVHeader;
 use media_core::MediaFrame;
 use tokio_util::sync::CancellationToken;
@@ -47,14 +47,18 @@ fn write_flv(
     let mut skipped = 0u64;
     let mut filtered = 0u64;
     let mut first_skip = None;
-    let emit_mod_ex = matches!(mode, FlvOutputMode::EnhancedModex);
+    let options = match mode {
+        FlvOutputMode::Standard => FlvMuxOptions::STANDARD,
+        FlvOutputMode::Enhanced => FlvMuxOptions::enhanced(false),
+        FlvOutputMode::EnhancedModex => FlvMuxOptions::enhanced(true),
+    };
 
     for frame in frames {
         if matches!(mode, FlvOutputMode::Standard) && !is_standard_flv_compatible(&frame) {
             filtered += 1;
             continue;
         }
-        let tag = match mux_state.mux(&frame, emit_mod_ex) {
+        let tag = match mux_state.mux(&frame, options) {
             Err(err @ FlvAdapterError::NaluTooLarge(_)) => {
                 skipped += 1;
                 first_skip.get_or_insert(err);
@@ -72,6 +76,7 @@ fn write_flv(
                 .with_reason(err.diagnostic())
             })?,
         };
+        let Some(tag) = tag else { continue };
         let tag_bytes = tag.encode_to_bytes().ctx(ClientError::FlvFormat, |err| {
             frame!(
                 "recording.flv_tag",
@@ -178,15 +183,9 @@ fn is_standard_flv_compatible(frame: &MediaFrame) -> bool {
         MediaFrame::Video { frame_info, .. } => {
             matches!(frame_info.codec_id, VideoCodecCommon::AVC)
         }
-        MediaFrame::AudioConfig { config, .. } => {
-            matches!(
-                AudioCodecCommon::from(config.as_ref()),
-                AudioCodecCommon::AAC
-            )
-        }
-        MediaFrame::Audio { frame_info, .. } => {
-            matches!(frame_info.codec_id, AudioCodecCommon::AAC)
-        }
+        // Audio admission belongs to FlvMuxOptions. An unsupported audio
+        // track must fail explicitly even if a video track would be playable.
+        MediaFrame::AudioConfig { .. } | MediaFrame::Audio { .. } => true,
         MediaFrame::Metadata { .. } => true,
     }
 }

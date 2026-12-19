@@ -203,6 +203,7 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         bytes: Bytes::from_static(b"init"),
         video_codec_rfc6381: Some("vp08".into()),
         audio_codec_rfc6381: None,
+        audio_config: None,
         video_dimensions: Some((320, 180)),
         has_video: true,
         has_audio: false,

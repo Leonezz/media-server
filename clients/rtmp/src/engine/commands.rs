@@ -114,7 +114,7 @@ impl RtmpClientEngine {
                     four_cc::VP8,
                     four_cc::AVC,
                 ];
-                let a_list = [four_cc::OPUS, four_cc::AAC];
+                let a_list = [four_cc::OPUS, four_cc::AAC, four_cc::MP3, four_cc::AC3];
                 let mut four_ccs = Vec::with_capacity(v_list.len() + a_list.len());
                 let mut v_map = HashMap::with_capacity(v_list.len());
                 let mut a_map = HashMap::with_capacity(a_list.len());

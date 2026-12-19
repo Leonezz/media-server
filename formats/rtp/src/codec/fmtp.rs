@@ -22,7 +22,7 @@ pub struct RtpFmtpSdpInspector;
 impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpInspector {
     fn inspect_fmtp_params<'a>(
         &self,
-        _fmt: u8,
+        fmt: u8,
         encoding_name: Option<&str>,
         params: &'a str,
         c: &mut wire_codec::InspectTextReader<'a>,
@@ -48,6 +48,11 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
             expand::<super::rtx::RtxFmtp>(c, params);
             return true;
         }
+        // Static MPA also carries fmtp when the sender omits a=rtpmap:14.
+        let encoding_name = encoding_name.or_else(|| {
+            iana_formats::rtp_parameters::from_static_payload_type(fmt)
+                .map(|entry| entry.encoding_name)
+        });
         let Some(Ok(codec)) = encoding_name.map(str::parse::<RtpCodec>) else {
             return false;
         };
@@ -59,6 +64,10 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
             RtpCodec::Video(RtpVideoCodec::Av1) => expand::<RtpAv1Fmtp>(c, params),
             RtpCodec::Audio(RtpAudioCodec::Mpeg4Generic) => expand::<RtpMpeg4Fmtp>(c, params),
             RtpCodec::Audio(RtpAudioCodec::Opus) => expand::<RtpOpusFmtp>(c, params),
+            RtpCodec::Audio(RtpAudioCodec::Mpa) => {
+                expand::<super::framed_audio::MpaFmtp>(c, params)
+            }
+            RtpCodec::Audio(RtpAudioCodec::Ac3) => return false,
         }
         true
     }
@@ -277,6 +286,12 @@ mod tests {
             ("video", "AV1/90000", "profile", "rtp_av1_fmtp.profile"),
             (
                 "audio",
+                "MPA/90000",
+                "samplerate",
+                "rtp_mpa_fmtp.samplerate",
+            ),
+            (
+                "audio",
                 "opus/48000/2",
                 "minptime",
                 "rtp_opus_fmtp.minptime",
@@ -327,6 +342,29 @@ mod tests {
             .unwrap();
         assert_eq!(&sdp[raw.span.byte_range()], "x=PRIVATE_BAD");
         assert!(!format!("{:?}", tree.diagnostics).contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn implicit_mpa_mapping_preserves_the_fmtp_value_position() {
+        use sdp_formats::session::Sdp;
+        use wire_codec::TextInspectWith;
+        let text = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n\
+            m=audio 0 RTP/AVP 14\r\na=fmtp:14 layer=3;samplerate=44100\r\n";
+        let report = Sdp::inspect_text_with(text, &RtpFmtpSdpInspector);
+        assert_eq!(
+            report.parsed.unwrap().to_string(),
+            Sdp::parse(text).unwrap().to_string()
+        );
+        let node = report
+            .tree
+            .find_by_path("media_description[0].attributes[0].fmtp.rtp_mpa_fmtp.samplerate")
+            .unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(44_100));
+        assert_eq!(&text[node.span.byte_range()], "44100");
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
     }
 
     #[test]

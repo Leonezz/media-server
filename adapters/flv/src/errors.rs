@@ -95,6 +95,12 @@ pub enum FlvAdapterError {
     },
     #[error("unsupported FLV MPEG-2 TS sequence header on track {track_id}")]
     UnsupportedMpeg2Ts { track_id: u8 },
+    #[error("unsupported FLV audio codec {0:?} for this delivery")]
+    UnsupportedAudioCodec(AudioCodecCommon),
+    #[error("FLV audio configuration disagrees with {0:?} media")]
+    AudioConfigMismatch(AudioCodecCommon),
+    #[error("FLV audio tag exceeds {limit} frames")]
+    AudioFrameLimit { limit: usize },
     #[error("unsupported FLV audio sequence header for {0:?}")]
     UnsupportedAudioConfig(AudioCodecCommon),
     #[error("unsupported FLV video sequence header for {0:?}")]
@@ -190,6 +196,17 @@ impl Diagnostic for FlvAdapterError {
             )),
             Self::UnsupportedMpeg2Ts { track_id } => {
                 Some(reason!("flv.unsupported_mpeg2ts", track_id = *track_id))
+            }
+            Self::UnsupportedAudioCodec(codec) => Some(reason!(
+                "flv.unsupported_audio_codec",
+                codec = codec.get_codec_name()
+            )),
+            Self::AudioConfigMismatch(codec) => Some(reason!(
+                "flv.audio_config_mismatch",
+                codec = codec.get_codec_name()
+            )),
+            Self::AudioFrameLimit { limit } => {
+                Some(reason!("flv.audio_frame_limit", limit = *limit))
             }
             Self::UnsupportedAudioConfig(codec) => Some(reason!(
                 "flv.unsupported_audio_config",

@@ -82,6 +82,19 @@ fn pps_heap(pps: &codec_h264::pps::Pps) -> usize {
 }
 
 impl MediaFrame {
+    /// Derive the effective format from the checked codec configuration. Container
+    /// placeholders must never override the sample rate or speaker layout.
+    pub fn audio_config(
+        timestamp_nano: u64,
+        config: AudioConfig,
+    ) -> codec_common::errors::CodecCommonResult<Self> {
+        Ok(Self::AudioConfig {
+            timestamp_nano,
+            audio_format: config.audio_format()?,
+            config: Box::new(config),
+        })
+    }
+
     /// Logical memory retained by one consumer. Count shared payloads once per
     /// holder, including the descriptor storage of fragmented access units.
     pub fn retained_bytes(&self) -> usize {
@@ -132,6 +145,7 @@ impl MediaFrame {
                 size_of::<AudioConfig>()
                     + match config.as_ref() {
                         AudioConfig::AAC(c) => size_of_val(c.as_ref()),
+                        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => 0,
                         AudioConfig::Opus(c) => c.channel_mapping.as_ref().map_or(0, |mapping| {
                             use codec_opus::head::OpusChannelMapping::*;
                             match mapping {

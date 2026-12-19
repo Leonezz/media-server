@@ -108,7 +108,9 @@ pub(crate) fn record_session_result(
                 session_id = session_id
             );
         }
-        RtmpServerError::AuthDenied(_) | RtmpServerError::InvalidStreamParam(_) => {
+        RtmpServerError::AuthDenied(_)
+        | RtmpServerError::InvalidStreamParam(_)
+        | RtmpServerError::UnsupportedPlaybackAudio(_) => {
             log_failure!(
                 DEBUG,
                 "rtmp.session",
