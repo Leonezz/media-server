@@ -1,15 +1,16 @@
 //! Single-loop TURN 5-tuple Session driver backed by Sans-I/O [`TurnServerSessionEngine`].
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use iana_formats::address_family::AddressFamily;
 use observability::ObservabilityHub;
-use server_utils::auth::{SharedStunProvider, StunAction};
+use server_utils::auth::{StunAction, StunAuthError, StunDecision};
 use stun_formats::{
     builder::{MessageBuilder, Signing},
     message::Message as StunMessage,
     methods::StunMethod,
 };
+use stun_server::{auth::StunAuthenticator, errors::StunAuthFailure};
 use tokio::sync::{mpsc, oneshot};
 use turn_formats::{message::Message, methods};
 use yams_diagnostics::{
@@ -35,7 +36,7 @@ pub struct Session {
     alloc_event_tx: mpsc::Sender<AllocationEvent>,
     alloc_event_rx: mpsc::Receiver<AllocationEvent>,
     workers: tokio::task::JoinSet<AddressFamily>,
-    auth: SharedStunProvider,
+    auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
     to_allocation_dropped: FailureCount,
     to_client_dropped: FailureCount,
@@ -66,7 +67,7 @@ async fn allocation_call<T>(
 impl Session {
     pub(crate) fn new(
         fivetuple: FiveTuple,
-        auth: SharedStunProvider,
+        auth: Arc<StunAuthenticator>,
         addresses: RelayAddresses,
         reservations: Reservations,
         message_tx: mpsc::Sender<Message>,
@@ -256,25 +257,40 @@ impl Session {
         message: &StunMessage,
         action: StunAction,
     ) -> TurnSessionResult<TurnAuthVerdict> {
-        let Ok(auth_req) = self.engine.build_auth_request(message, action) else {
-            observability::counter!("yams_turn_invalid_credentials_total").increment(1);
-            return Ok(TurnAuthVerdict::SilentDrop);
-        };
-        let auth_res = match tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            self.auth.lookup(&auth_req),
-        )
-        .await
-        {
-            Ok(Ok(server_utils::auth::StunDecision::Verify(material))) => Ok(material),
-            Ok(Ok(server_utils::auth::StunDecision::OpenBinding)) => {
-                Err(server_utils::auth::StunAuthError::Forbidden)
+        let request = match self.engine.build_auth_request(message, action) {
+            Ok(request) => request,
+            Err(error) => {
+                observability::counter!("yams_turn_invalid_credentials_total").increment(1);
+                self.auth.invalid_credential("turn", action, &error);
+                return Ok(TurnAuthVerdict::SilentDrop);
             }
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(server_utils::auth::StunAuthError::Unavailable),
         };
-        self.engine
-            .verify_authenticated_request(message, auth_req.credential.username, auth_res)
+        let result = match self.auth.lookup(&request).await {
+            Ok(decision) => {
+                let material = decision.and_then(|policy| match policy {
+                    StunDecision::Verify(secret) => Ok(secret),
+                    StunDecision::OpenBinding => Err(StunAuthError::Forbidden),
+                });
+                self.engine.verify_authenticated_request(
+                    message,
+                    request.credential.username,
+                    material,
+                )
+            }
+            Err(error) => Err(TurnSessionError::Authentication(error)),
+        };
+        if let Err(TurnSessionError::Authentication(error)) = result {
+            // A local lookup or reply failure affects this request, not an
+            // existing allocation or its pinned username.
+            if matches!(error, StunAuthFailure::Rejection(_)) {
+                observability::counter!("yams_turn_auth_rejection_failed_total").increment(1);
+            } else {
+                observability::counter!("yams_turn_lookup_failed_total").increment(1);
+            }
+            self.auth.failed("turn", action, &error);
+            return Ok(TurnAuthVerdict::SilentDrop);
+        }
+        result
     }
 
     fn process_send(&mut self, message: &StunMessage) -> TurnSessionResult<()> {

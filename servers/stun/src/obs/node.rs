@@ -19,6 +19,9 @@ pub struct StunServerNode {
     pub dropped_bad_fingerprint: Counter,
     pub dropped_malformed: Counter,
     pub dropped_non_request: Counter,
+    pub lookup_timeout: Counter,
+    pub lookup_unavailable: Counter,
+    pub rejection_failed: Counter,
 }
 
 impl StunServerNode {
@@ -37,6 +40,9 @@ impl StunServerNode {
             dropped_bad_fingerprint: Counter::new(),
             dropped_malformed: Counter::new(),
             dropped_non_request: Counter::new(),
+            lookup_timeout: Counter::new(),
+            lookup_unavailable: Counter::new(),
+            rejection_failed: Counter::new(),
         }
     }
 }
@@ -64,6 +70,9 @@ impl Introspectable for StunServerNode {
             dropped_bad_fingerprint: self.dropped_bad_fingerprint.get(),
             dropped_malformed: self.dropped_malformed.get(),
             dropped_non_request: self.dropped_non_request.get(),
+            lookup_timeout: self.lookup_timeout.get(),
+            lookup_unavailable: self.lookup_unavailable.get(),
+            rejection_failed: self.rejection_failed.get(),
         }
     }
 }

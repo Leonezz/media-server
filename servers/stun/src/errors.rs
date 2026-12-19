@@ -63,3 +63,28 @@ impl Diagnostic for StunRequestError {
         })
     }
 }
+
+/// Local failures never justify a 401/403 response or a malformed-packet count.
+#[with_context]
+#[derive(Debug, Error)]
+pub enum StunAuthFailure {
+    #[context]
+    #[error("STUN credential lookup timed out")]
+    LookupTimeout,
+    #[context]
+    #[error("STUN credential provider unavailable")]
+    Unavailable,
+    #[context]
+    #[error("STUN authentication response could not be encoded")]
+    Rejection,
+}
+
+impl Diagnostic for StunAuthFailure {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::LookupTimeout(_) => reason!("stun.lookup_timeout"),
+            Self::Unavailable(_) => reason!("stun.provider_unavailable"),
+            Self::Rejection(e) => e.diagnostic_or("stun.rejection_failed"),
+        })
+    }
+}

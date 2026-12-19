@@ -46,7 +46,7 @@ fn session(port: u16, pool: &Reservations) -> Session {
     };
     Session::new(
         tuple,
-        std::sync::Arc::new(RequireIntegrity),
+        Arc::new(StunAuthenticator::new(Arc::new(RequireIntegrity))),
         addresses,
         pool.clone(),
         mpsc::channel(1).0,
@@ -407,6 +407,67 @@ async fn malformed_turn_credentials_are_silent_before_allocation_or_management()
         let malformed = StunMessage::decode(&raw).unwrap();
         assert!(s.process_message(&malformed).await.unwrap().is_none());
         assert_installed(&s, &[]);
+    }
+}
+
+#[tokio::test]
+async fn local_auth_failures_drop_only_the_request_and_allow_retry() {
+    use stun_formats::attributes::rfc8489::Username;
+
+    #[derive(Debug)]
+    struct FailingAuth;
+    impl StunCredentialProvider for FailingAuth {
+        fn lookup<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+            Box::pin(async move {
+                match request.credential.username.as_deref() {
+                    Some("offline") => Err(StunAuthError::Unavailable),
+                    Some("oversized") => Err(StunAuthError::challenge(
+                        "PRIVATE_REALM".repeat(6000),
+                        "PRIVATE_NONCE",
+                    )),
+                    _ => Err(StunAuthError::Unauthorized),
+                }
+            })
+        }
+    }
+
+    let mut s = session(9999, &Reservations::default());
+    s.auth = Arc::new(StunAuthenticator::new(Arc::new(FailingAuth)));
+    for user in ["offline", "oversized"] {
+        let message = allocate()
+            .attr(&Username(user.into()))
+            .unwrap()
+            .finish(Signing::fingerprint())
+            .unwrap();
+        assert!(s.process_message(&message).await.unwrap().is_none());
+        assert_installed(&s, &[]);
+    }
+    let retry = allocate().finish(Signing::fingerprint()).unwrap();
+    let reply = s.process_message(&retry).await.unwrap().unwrap();
+    assert_eq!(reply.get_attr::<ErrorCode>().unwrap().unwrap().code, 401);
+    assert_installed(&s, &[]);
+
+    // Seed only the engine's committed state. Failed lookups must never
+    // reach a relay worker, even on a zero-lifetime refresh.
+    let success = StunMessage::success_response(&retry)
+        .finish(Signing::fingerprint())
+        .unwrap();
+    s.engine.commit_allocate(
+        Some("pinned".into()),
+        std::iter::once("127.0.0.1:4000".parse().unwrap()),
+        &success,
+    );
+    for user in ["offline", "oversized"] {
+        let refresh = StunMessage::request(methods::REFRESH, TransactionId::new_random())
+            .attr(&Username(user.into()))
+            .unwrap()
+            .attr(&Lifetime::new(0))
+            .unwrap()
+            .finish(Signing::fingerprint())
+            .unwrap();
+        assert!(s.process_message(&refresh).await.unwrap().is_none());
+        assert!(s.engine.has_family(IPv4::ADDRESS_FAMILY));
+        assert_eq!(s.engine.authenticated_username(), Some("pinned"));
     }
 }
 

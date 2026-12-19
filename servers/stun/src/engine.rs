@@ -12,7 +12,6 @@ use stun_formats::{
         rfc8489::{Fingerprint, Nonce, Realm, Username},
     },
     error_codes::{ERROR_CODE_FORBIDDEN, ERROR_CODE_UNAUTHENTICATED},
-    errors::StunMessageResult,
     header::MessageClass,
     message::Message,
 };
@@ -22,9 +21,9 @@ pub use stun_proto::validation::{
     validate_stun_request,
 };
 
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
-use crate::errors::StunRequestError;
+use crate::errors::{StunAuthFailure, StunRequestError};
 
 #[track_caller]
 fn credential_field<A: StunAttributeExt>(
@@ -116,25 +115,31 @@ impl StunServerEngine {
     /// STUN Error Response (`401` with optional `REALM`/`NONCE` challenge, or `403 Forbidden`).
     pub fn build_auth_rejection(
         request: &Message,
-        decision: &StunAuthError,
-    ) -> StunMessageResult<(StunErrorKind, Vec<u8>)> {
-        let (code, kind, realm_nonce) = match decision {
-            StunAuthError::Unavailable | StunAuthError::Forbidden => {
-                (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None)
+        decision: StunAuthError,
+    ) -> Result<(StunErrorKind, Vec<u8>), StunAuthFailure> {
+        let (code, kind, realm_nonce) = match &decision {
+            StunAuthError::Unavailable => {
+                return Err(decision).ctx(StunAuthFailure::Unavailable, |_| {
+                    frame!("stun.lookup").with_reason(reason!("stun.provider_unavailable"))
+                });
             }
-            StunAuthError::Unauthorized | StunAuthError::Challenge { .. } => (
+            StunAuthError::Forbidden => (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None),
+            StunAuthError::Unauthorized => (
                 ERROR_CODE_UNAUTHENTICATED,
                 StunErrorKind::Unauthenticated401,
-                match decision {
-                    StunAuthError::Challenge { realm, nonce } => {
-                        Some((realm.as_str(), nonce.as_str()))
-                    }
-                    _ => None,
-                },
+                None,
+            ),
+            StunAuthError::Challenge { realm, nonce } => (
+                ERROR_CODE_UNAUTHENTICATED,
+                StunErrorKind::Unauthenticated401,
+                Some((realm.as_str(), nonce.as_str())),
             ),
         };
         let bytes =
-            stun_proto::validation::encode_stun_error(request, code, None, realm_nonce, None)?;
+            stun_proto::validation::encode_stun_error(request, code, None, realm_nonce, None)
+                .ctx(StunAuthFailure::Rejection, |e| {
+                    frame!("stun.encode_rejection", status = code).with_reason(e.diagnostic())
+                })?;
         Ok((kind, bytes))
     }
 

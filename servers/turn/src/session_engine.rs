@@ -218,18 +218,14 @@ impl TurnServerSessionEngine {
         req_username: Option<String>,
         auth_result: Result<StunSecret, StunAuthError>,
     ) -> TurnSessionResult<TurnAuthVerdict> {
-        let raw = message.encode()?;
         match auth_result {
-            Err(StunAuthError::Unavailable) => {
-                observability::counter!("yams_turn_lookup_failed_total").increment(1);
-                Ok(TurnAuthVerdict::SilentDrop)
-            }
             Err(decision) => {
-                let (_, bytes) = StunServerEngine::build_auth_rejection(message, &decision)?;
+                let (_, bytes) = StunServerEngine::build_auth_rejection(message, decision)?;
                 let err_msg = StunMessage::decode(&bytes)?;
                 Ok(TurnAuthVerdict::Reject(err_msg))
             }
             Ok(secret) => {
+                let raw = message.encode()?;
                 let integrity =
                     stun_server::engine::integrity_from_secret(req_username, Some(secret));
                 match StunServerEngine::validate_request(

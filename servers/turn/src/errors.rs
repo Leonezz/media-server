@@ -38,6 +38,8 @@ pub enum TurnSessionError {
     UnsupportedAddressFamily(iana_formats::address_family::AddressFamily),
     #[error("peer address family not match: {0}")]
     PeerAddressFamilyNotMatch(iana_formats::address_family::AddressFamily),
+    #[error("TURN authentication failed")]
+    Authentication(#[from] stun_server::errors::StunAuthFailure),
     #[error("stun session error: {0}")]
     StunSessionError(#[from] stun_server::errors::STUNSessionError),
     #[error("stun format error: {0}")]
@@ -76,6 +78,7 @@ impl Diagnostic for TurnSessionError {
             Self::CommandClosed(_) => reason!("turn.command_closed"),
             Self::ReplyLost(_) => reason!("turn.reply_lost"),
             Self::Worker(_) => reason!("turn.worker"),
+            Self::Authentication(error) => return error.diagnostic(),
             Self::StunSessionError(error) => return error.diagnostic(),
             Self::StunFormatError(error) => return error.diagnostic(),
             Self::TurnFormatError(error) => return error.diagnostic(),
@@ -116,6 +119,7 @@ impl TurnSessionError {
             | Self::Worker(_)
             | Self::ExpectRequest
             | Self::ExpectIndication
+            | Self::Authentication(_)
             | Self::StunSessionError(_) => return Err(self),
             Self::StunFormatError(_) | Self::TurnFormatError(_) | Self::InvalidAllocate => {
                 ErrorCode::new(stun_formats::error_codes::ERROR_CODE_BAD_REQUEST)

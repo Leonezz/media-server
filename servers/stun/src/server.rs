@@ -16,8 +16,9 @@ use utils::net::protocol::Protocol;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, log_task_exit};
 
 use crate::{
+    auth::StunAuthenticator,
     engine::{StunDatagramAction, StunDiscardReason, StunServerEngine},
-    errors::{STUNSessionError, STUNSessionResult},
+    errors::{STUNSessionError, STUNSessionResult, StunAuthFailure},
     obs::StunServerObs,
 };
 
@@ -25,7 +26,7 @@ pub struct STUNServer {
     protocol: Protocol,
     address: SocketAddr,
     engine: StunServerEngine,
-    auth: SharedStunProvider,
+    auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
 }
 
@@ -35,7 +36,7 @@ impl STUNServer {
             protocol,
             address,
             engine: StunServerEngine::default(),
-            auth,
+            auth: Arc::new(StunAuthenticator::new(auth)),
             obs_hub: ObservabilityHub::noop(),
         }
     }
@@ -79,7 +80,7 @@ impl STUNServer {
                         Ok((id,(peer,action)))=>{
                             peers.remove(&id);
                             match action {
-                                StunDatagramAction::Reply{bytes,error}=>{
+                                Ok(StunDatagramAction::Reply{bytes,error})=>{
                                     match socket.send_to(&bytes, peer).await {
                                         Ok(n) => obs.on_reply(n, error),
                                         Err(cause) => if let Some(count) = send_failures.record() {
@@ -89,7 +90,8 @@ impl STUNServer {
                                         },
                                     }
                                 }
-                                StunDatagramAction::Discard(reason)=>obs.on_discard(reason)
+                                Ok(StunDatagramAction::Discard(reason))=>obs.on_discard(reason),
+                                Err(error) => drop_failed_request(&self.auth, &obs, &error),
                             }
                         }
                         Err(error) => {
@@ -186,54 +188,52 @@ pub(crate) async fn process_stun_packet(
     raw: &[u8],
     peer_addr: SocketAddr,
     engine: &StunServerEngine,
-    auth: &SharedStunProvider,
-) -> StunDatagramAction {
-    let (msg, cred) =
+    auth: &StunAuthenticator,
+) -> Result<StunDatagramAction, StunAuthFailure> {
+    let (msg, credential) =
         match StunServerEngine::decode_request_credential(raw, engine.require_fingerprint) {
             Ok(pair) => pair,
-            Err(error) => return StunDatagramAction::Discard(error.discard_reason()),
+            Err(error) => {
+                auth.invalid_credential("stun", StunAction::Bind, &error);
+                return Ok(StunDatagramAction::Discard(error.discard_reason()));
+            }
         };
 
-    let req_username = cred.username.clone();
-    let auth_req = StunAuthRequest {
+    let request = StunAuthRequest {
         meta: RequestMeta::new(AuthProtocol::Stun, Some(peer_addr), None),
         action: StunAction::Bind,
-        credential: cred,
+        credential,
     };
-
-    match tokio::time::timeout(std::time::Duration::from_secs(3), auth.lookup(&auth_req))
-        .await
-        .unwrap_or(Err(server_utils::auth::StunAuthError::Unavailable))
-    {
+    match auth.lookup(&request).await? {
         Ok(decision) => {
             let secret = match decision {
                 server_utils::auth::StunDecision::OpenBinding => None,
                 server_utils::auth::StunDecision::Verify(secret) => Some(secret),
             };
-            let integrity = crate::engine::integrity_from_secret(req_username, secret);
-            engine.handle_binding_with_integrity(raw, peer_addr, &integrity)
-        }
-        Err(server_utils::auth::StunAuthError::Unavailable) => {
-            observability::counter!("yams_stun_lookup_failed_total").increment(1);
-            StunDatagramAction::Discard(StunDiscardReason::Malformed)
+            let integrity =
+                crate::engine::integrity_from_secret(request.credential.username, secret);
+            Ok(engine.handle_binding_with_integrity(raw, peer_addr, &integrity))
         }
         Err(decision) => {
-            let Ok((kind, bytes)) = StunServerEngine::build_auth_rejection(&msg, &decision) else {
-                return StunDatagramAction::Discard(crate::engine::StunDiscardReason::Malformed);
-            };
-            StunDatagramAction::Reply {
+            let (kind, bytes) = StunServerEngine::build_auth_rejection(&msg, decision)?;
+            Ok(StunDatagramAction::Reply {
                 bytes,
                 error: Some(kind),
-            }
+            })
         }
     }
+}
+
+fn drop_failed_request(auth: &StunAuthenticator, obs: &StunServerObs, error: &StunAuthFailure) {
+    obs.on_auth_failure(error);
+    auth.failed("stun", StunAction::Bind, error);
 }
 
 async fn handle_tcp_client(
     stream: TcpStream,
     peer_addr: SocketAddr,
     engine: &StunServerEngine,
-    auth: &SharedStunProvider,
+    auth: &StunAuthenticator,
     obs: &StunServerObs,
 ) -> STUNSessionResult<()> {
     const READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -259,7 +259,7 @@ async fn handle_tcp_client(
         let raw = msg.encode()?;
         obs.on_rx_bytes(raw.len());
         match process_stun_packet(&raw, peer_addr, engine, auth).await {
-            StunDatagramAction::Reply { bytes, error } => {
+            Ok(StunDatagramAction::Reply { bytes, error }) => {
                 let tx_len = bytes.len();
                 let resp_msg = Message::decode(&bytes)?;
                 tokio::time::timeout(WRITE_TIMEOUT, framed.send(resp_msg))
@@ -272,9 +272,8 @@ async fn handle_tcp_client(
                     })?;
                 obs.on_reply(tx_len, error);
             }
-            StunDatagramAction::Discard(reason) => {
-                obs.on_discard(reason);
-            }
+            Ok(StunDatagramAction::Discard(reason)) => obs.on_discard(reason),
+            Err(error) => drop_failed_request(auth, obs, &error),
         }
     }
     Ok(())
@@ -294,6 +293,19 @@ mod tests {
         methods::StunMethod,
     };
 
+    use yams_diagnostics::{DiagnosticReport, find_source, testing::LogBuffer};
+
+    fn capture_logs() -> (LogBuffer, impl Drop) {
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
     #[derive(Debug)]
     struct UnexpectedLookup;
 
@@ -307,9 +319,9 @@ mod tests {
     async fn malformed_credentials_are_silent_and_never_anonymous() {
         use crate::errors::StunRequestError;
         use stun_formats::errors::StunMessageError;
-        use yams_diagnostics::{DiagnosticReport, find_source};
 
-        let auth: SharedStunProvider = Arc::new(UnexpectedLookup);
+        let (logs, _guard) = capture_logs();
+        let auth = StunAuthenticator::new(Arc::new(UnexpectedLookup));
         let peer = "127.0.0.1:50000".parse().unwrap();
         let engine = StunServerEngine::default();
         let marker = "PRIVATE_CREDENTIAL";
@@ -347,9 +359,110 @@ mod tests {
             assert!(!text.contains("80, 82, 73, 86"));
             assert!(matches!(
                 process_stun_packet(&raw, peer, &engine, &auth).await,
-                StunDatagramAction::Discard(StunDiscardReason::Malformed)
+                Ok(StunDatagramAction::Discard(StunDiscardReason::Malformed))
             ));
         }
+        let text = logs.contents();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("stun.invalid_utf8"))
+                .count(),
+            2
+        );
+        assert!(!text.contains("PRIVATE_"));
+        assert!(!text.contains("80, 82, 73, 86"));
+    }
+
+    #[derive(Debug)]
+    struct FailingLookup;
+
+    impl StunCredentialProvider for FailingLookup {
+        fn lookup<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+            Box::pin(async move {
+                match request.credential.username.as_deref() {
+                    Some("PRIVATE_TIMEOUT") => std::future::pending().await,
+                    Some("PRIVATE_UNAVAILABLE") => Err(StunAuthError::Unavailable),
+                    Some("PRIVATE_OVERSIZED") => Err(StunAuthError::challenge(
+                        "PRIVATE_REALM".repeat(6000),
+                        "PRIVATE_NONCE",
+                    )),
+                    _ => Err(StunAuthError::Unauthorized),
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_auth_failures_are_sampled_independently_and_never_count_as_bad_packets() {
+        use stun_formats::errors::StunMessageError;
+
+        let (logs, _guard) = capture_logs();
+        let hub = ObservabilityHub::with_defaults();
+        let peer = "127.0.0.1:50000".parse().unwrap();
+        let (obs, guard) = StunServerObs::register(&hub, peer, "udp");
+        let engine = StunServerEngine::default();
+        let auth = Arc::new(StunAuthenticator::new(Arc::new(FailingLookup)));
+        let challenge = StunAuthError::challenge("PRIVATE_REALM", "PRIVATE_NONCE");
+        assert!(!format!("{challenge} {challenge:#?}").contains("PRIVATE"));
+        for (name, code) in [
+            ("PRIVATE_TIMEOUT", "stun.lookup_timeout"),
+            ("PRIVATE_UNAVAILABLE", "stun.provider_unavailable"),
+            ("PRIVATE_OVERSIZED", "stun.message_too_long"),
+        ] {
+            let request = Message::request(StunMethod::BINDING, TransactionId::new_random())
+                .attr(&Username(name.into()))
+                .unwrap()
+                .finish(Signing::fingerprint())
+                .unwrap()
+                .encode()
+                .unwrap();
+            for _ in 0..5 {
+                let auth = auth.clone();
+                let Err(error) = process_stun_packet(&request, peer, &engine, &auth).await else {
+                    panic!("local authentication failure produced a wire action");
+                };
+                let report = DiagnosticReport::capture(&error);
+                assert_eq!(report.code(), code);
+                match &error {
+                    StunAuthFailure::LookupTimeout(_) => {
+                        assert!(find_source::<tokio::time::error::Elapsed>(&error).is_some());
+                        assert!(report.to_string().contains("timeout_s=3"));
+                    }
+                    StunAuthFailure::Unavailable(_) => {
+                        assert_eq!(
+                            find_source::<StunAuthError>(&error),
+                            Some(&StunAuthError::Unavailable)
+                        );
+                    }
+                    StunAuthFailure::Rejection(_) => {
+                        assert!(matches!(
+                            find_source::<StunMessageError>(&error),
+                            Some(StunMessageError::MessageTooLong)
+                        ));
+                        assert!(report.to_string().contains("status=401"));
+                    }
+                }
+                assert!(!format!("{error} {error:#?} {report}").contains("PRIVATE"));
+                drop_failed_request(&auth, &obs, &error);
+            }
+            let text = logs.contents();
+            let sampled: Vec<_> = text.lines().filter(|line| line.contains(code)).collect();
+            assert_eq!(sampled.len(), 3, "{text}");
+            for (line, count) in sampled.into_iter().zip([1, 2, 4]) {
+                assert!(line.contains(&format!("count={count}")), "{line}");
+            }
+            assert!(!text.contains("PRIVATE"));
+        }
+        let snapshots = hub.list_nodes(Some("stun_server"), true);
+        assert_eq!(snapshots.len(), 1);
+        let stats = &snapshots[0].snapshot;
+        for field in ["lookup_timeout", "lookup_unavailable", "rejection_failed"] {
+            assert_eq!(stats[field], 5, "{field}");
+        }
+        for field in ["dropped_malformed", "binding_ok", "err_401", "err_403"] {
+            assert_eq!(stats[field], 0, "{field}");
+        }
+        guard.close("stopped");
     }
 
     #[derive(Debug)]
@@ -449,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn test_stun_auth_middleware_challenge_success_and_forbidden() {
         let engine = StunServerEngine::default();
-        let auth: SharedStunProvider = Arc::new(TestStunAuth);
+        let auth = StunAuthenticator::new(Arc::new(TestStunAuth));
         let peer: SocketAddr = "198.51.100.42:50000".parse().unwrap();
 
         // 1. Unauthenticated Binding request -> 401 with REALM + NONCE challenge
@@ -459,7 +572,9 @@ mod tests {
             .encode()
             .unwrap();
         let StunDatagramAction::Reply { bytes, error } =
-            process_stun_packet(&unauth_req, peer, &engine, &auth).await
+            process_stun_packet(&unauth_req, peer, &engine, &auth)
+                .await
+                .unwrap()
         else {
             panic!("expected 401 reply");
         };
@@ -484,7 +599,9 @@ mod tests {
             .encode()
             .unwrap();
         let StunDatagramAction::Reply { bytes, .. } =
-            process_stun_packet(&banned_req, peer, &engine, &auth).await
+            process_stun_packet(&banned_req, peer, &engine, &auth)
+                .await
+                .unwrap()
         else {
             panic!("expected 403 reply");
         };
@@ -511,7 +628,9 @@ mod tests {
             .encode()
             .unwrap();
         let StunDatagramAction::Reply { bytes, error } =
-            process_stun_packet(&ok_req, peer, &engine, &auth).await
+            process_stun_packet(&ok_req, peer, &engine, &auth)
+                .await
+                .unwrap()
         else {
             panic!("expected 200 reply");
         };
