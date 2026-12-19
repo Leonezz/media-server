@@ -1,7 +1,7 @@
-use std::{cell::Cell, sync::Arc};
+use std::{cell::Cell, num::ParseIntError, sync::Arc};
 
 use analyzer_app::SessionState;
-use analyzer_core::{AnalysisSession, ExportCapability, ExportPlan, ExportRange};
+use analyzer_core::{AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange};
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, div, px,
@@ -43,34 +43,63 @@ impl Presets {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum PreviewError {
+    #[error("当前来源没有可导出的媒体记录。")]
+    Empty,
+    #[error("请输入{0}。")]
+    Missing(&'static str),
+    #[error("{0}须为非负整数，可带 # 前缀。")]
+    Invalid(&'static str),
+    #[error("{name}超出了可用范围，请输入 0 至 {max}。")]
+    Overflow {
+        name: &'static str,
+        max: usize,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("{name}超出了可用范围，请输入 0 至 {max}。")]
+    Outside {
+        name: &'static str,
+        max: usize,
+        value: usize,
+    },
+    #[error("结束记录不能小于起始记录。")]
+    Reversed { start: usize, end: usize },
+    #[error("{0}")]
+    Plan(#[from] AnalyzerError),
+}
+
 fn preview(
     session: &AnalysisSession,
     first: &str,
     last: &str,
     align: bool,
-) -> Result<ExportPlan, String> {
+) -> Result<ExportPlan, PreviewError> {
     let Some(max) = session.frames.len().checked_sub(1) else {
-        return Err("当前来源没有可导出的媒体记录。".into());
+        return Err(PreviewError::Empty);
     };
-    let parse = |name: &str, text: &str| {
+    let parse = |name: &'static str, text: &str| {
         let text = text.trim();
         let digits = text.strip_prefix('#').unwrap_or(text);
         if digits.is_empty() {
-            return Err(format!("请输入{name}。"));
+            return Err(PreviewError::Missing(name));
         }
         if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("{name}须为非负整数，可带 # 前缀。"));
+            return Err(PreviewError::Invalid(name));
         }
-        digits
+        let value = digits
             .parse::<usize>()
-            .ok()
-            .filter(|&n| n <= max)
-            .ok_or_else(|| format!("{name}超出了可用范围，请输入 0 至 {max}。"))
+            .map_err(|source| PreviewError::Overflow { name, max, source })?;
+        if value > max {
+            return Err(PreviewError::Outside { name, max, value });
+        }
+        Ok(value)
     };
     let start = parse("起始记录", first)?;
     let end = parse("结束记录", last)?;
     if start > end {
-        return Err("结束记录不能小于起始记录。".into());
+        return Err(PreviewError::Reversed { start, end });
     }
     session
         .export_plan(ExportRange {
@@ -78,7 +107,7 @@ fn preview(
             end_frame: end,
             snap_to_gop_idr: align,
         })
-        .map_err(|err| err.to_string())
+        .map_err(PreviewError::Plan)
 }
 
 fn source_hint(tab: &SessionState) -> String {
@@ -326,7 +355,7 @@ impl ExportDialog {
         }
     }
 
-    fn preview(&self, cx: &App) -> Result<ExportPlan, String> {
+    fn preview(&self, cx: &App) -> Result<ExportPlan, PreviewError> {
         preview(
             &self.session,
             &self.start.read(cx).value(),
@@ -371,11 +400,14 @@ impl Render for ExportDialog {
         ];
         let details = match preview {
             Ok(plan) => plan_details(&self.session, plan),
-            Err(message) => div().child(
-                readout("invalid-range", message.clone())
-                    .text_color(colors::danger())
-                    .child(message),
-            ),
+            Err(error) => {
+                let message = error.to_string();
+                div().child(
+                    readout("invalid-range", message.clone())
+                        .text_color(colors::danger())
+                        .child(message),
+                )
+            }
         };
         let input = |label: &'static str, state: &Entity<InputState>| {
             div()
@@ -492,7 +524,11 @@ mod tests {
     use analyzer_app::SessionId;
     use analyzer_core::{EntityAnchor, FrameId, SessionOrigin, demo, export_sample_bytes};
 
-    fn preview(session: &AnalysisSession, first: &str, last: &str) -> Result<ExportPlan, String> {
+    fn preview(
+        session: &AnalysisSession,
+        first: &str,
+        last: &str,
+    ) -> Result<ExportPlan, PreviewError> {
         super::preview(session, first, last, true)
     }
 
@@ -538,6 +574,43 @@ mod tests {
         assert_eq!(Presets::new(&tab).initial(), (0, 6));
         Arc::make_mut(&mut tab.session).origin = SessionOrigin::LiveTransport;
         assert!(!available(&tab));
+        let error = preview(&tab.session, "0", "1").unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<AnalyzerError>(&error),
+            Some(AnalyzerError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_preview_retains_safe_fields_and_numeric_causes_until_render() {
+        let tab = tab();
+        let max = tab.session.frames.len() - 1;
+        let overflow = format!("{}0", usize::MAX);
+        let error = preview(&tab.session, "0", &overflow).unwrap_err();
+        assert!(
+            matches!(&error, PreviewError::Overflow { name: "结束记录", max: n, .. } if *n == max)
+        );
+        assert_eq!(
+            yams_diagnostics::find_source::<ParseIntError>(&error)
+                .unwrap()
+                .kind(),
+            &std::num::IntErrorKind::PosOverflow
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("结束记录超出了可用范围，请输入 0 至 {max}。")
+        );
+        let invalid = preview(&tab.session, "#private-value", "0").unwrap_err();
+        assert!(matches!(invalid, PreviewError::Invalid("起始记录")));
+        assert!(!format!("{invalid:?} {invalid}").contains("private-value"));
+        assert!(matches!(
+            preview(&tab.session, "0", &(max + 1).to_string()),
+            Err(PreviewError::Outside { name: "结束记录", max: n, value }) if n == max && value == max + 1
+        ));
+        assert!(matches!(
+            preview(&tab.session, "#3", "2"),
+            Err(PreviewError::Reversed { start: 3, end: 2 })
+        ));
     }
 
     #[test]
