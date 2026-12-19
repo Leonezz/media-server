@@ -100,12 +100,7 @@ impl RtpTrivialPacketPacketizer for RtpOpusPacketizer {
     fn packetize(&mut self, item: RtpPacketizerItem) -> Result<(), RtpError> {
         let frames = match item {
             RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Opus(opus)) => opus.frames,
-            other => {
-                return Err(RtpError::OpusPacketizationFailed(format!(
-                    "expected opus audio item, got {:?}",
-                    other
-                )));
-            }
+            _ => return Err(RtpError::WrongPacketizer { expected: "opus" }),
         };
 
         let base_wc = self.origin_ns.unwrap_or(self.frame_timestamp_ns);

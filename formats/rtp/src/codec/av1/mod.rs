@@ -465,12 +465,7 @@ impl RtpTrivialPacketPacketizer for RtpAv1Packetizer {
     fn packetize(&mut self, item: RtpPacketizerItem) -> Result<(), RtpError> {
         let frames = match item {
             RtpPacketizerItem::Video(RtpPacketizerVideoItem::Av1(av1_item)) => av1_item.frames,
-            other => {
-                return Err(RtpError::Av1PacketizationFailed(format!(
-                    "expected av1 video item, got {:?}",
-                    other
-                )));
-            }
+            _ => return Err(RtpError::WrongPacketizer { expected: "av1" }),
         };
         for frame_bytes in frames {
             if frame_bytes.is_empty() {

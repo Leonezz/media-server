@@ -417,12 +417,7 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
     fn packetize(&mut self, item: RtpPacketizerItem) -> Result<(), RtpError> {
         let nalus = match item {
             RtpPacketizerItem::Video(RtpPacketizerVideoItem::Hevc(hevc_item)) => hevc_item.nalus,
-            other => {
-                return Err(RtpError::HevcPacketizationFailed(format!(
-                    "expected hevc video item, got {:?}",
-                    other
-                )));
-            }
+            _ => return Err(RtpError::WrongPacketizer { expected: "hevc" }),
         };
         let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
         for nalu in nalus {

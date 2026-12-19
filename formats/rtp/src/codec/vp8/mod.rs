@@ -108,12 +108,7 @@ impl RtpTrivialPacketPacketizer for RtpVp8Packetizer {
     fn packetize(&mut self, item: RtpPacketizerItem) -> Result<(), RtpError> {
         let frames = match item {
             RtpPacketizerItem::Video(RtpPacketizerVideoItem::Vp8(vp8)) => vp8.frames,
-            other => {
-                return Err(RtpError::Vp8PacketizationFailed(format!(
-                    "expected vp8 video item, got {:?}",
-                    other
-                )));
-            }
+            _ => return Err(RtpError::WrongPacketizer { expected: "vp8" }),
         };
 
         let max_slice_len =

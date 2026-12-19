@@ -128,3 +128,54 @@ mod media {
         fn build(&mut self) -> Result<Vec<RtpTrivialPacket>, RtpError>;
     }
 }
+
+#[cfg(all(test, feature = "codecs"))]
+mod tests {
+    use super::*;
+    use crate::{
+        codec::{
+            av1::RtpAv1Packetizer, hevc::RtpHevcPacketizer, opus::RtpOpusPacketizer,
+            vp8::RtpVp8Packetizer, vp9::RtpVp9Packetizer,
+        },
+        errors::RtpError,
+    };
+    use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
+    #[test]
+    fn packetizer_mismatch_never_retains_media_in_an_error() {
+        let cases: [(&str, Box<dyn RtpTrivialPacketPacketizer>); 5] = [
+            (
+                "vp8",
+                Box::new(RtpVp8Packetizer::with_mtu_and_ssrc(1200, 42)),
+            ),
+            (
+                "vp9",
+                Box::new(RtpVp9Packetizer::with_mtu_and_ssrc(1200, 42)),
+            ),
+            (
+                "av1",
+                Box::new(RtpAv1Packetizer::with_mtu_and_ssrc(1200, 42)),
+            ),
+            (
+                "hevc",
+                Box::new(RtpHevcPacketizer::with_mtu_and_ssrc(1200, 42)),
+            ),
+            ("opus", Box::new(RtpOpusPacketizer::with_ssrc(42))),
+        ];
+        for (codec, mut packetizer) in cases {
+            let before = packetizer.rtp_header().sequence_number;
+            let item = RtpPacketizerItem::Audio(RtpPacketizerAudioItem::AAC(
+                RtpTrivialPacketizerAACItem {
+                    access_units: vec![Bytes::from_static(b"PRIVATE_MEDIA")],
+                },
+            ));
+            let err = packetizer.packetize(item).unwrap_err();
+            let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic().unwrap());
+            assert!(!format!("{err} {err:?} {report}").contains("PRIVATE_MEDIA"));
+            assert!(matches!(err, RtpError::WrongPacketizer { expected } if expected == codec));
+            assert_eq!(report.code(), "rtp.wrong_packetizer");
+            assert!(packetizer.build().unwrap().is_empty());
+            assert_eq!(packetizer.rtp_header().sequence_number, before);
+        }
+    }
+}
