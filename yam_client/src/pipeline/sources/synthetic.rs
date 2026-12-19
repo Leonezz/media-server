@@ -401,7 +401,7 @@ pub fn spawn_synthetic_source(
                                 kind: "synthetic".into(),
                                 target: None,
                                 frames_emitted,
-                                bytes_received: 0,
+                                bytes_received: None,
                                 elapsed_ms: started.elapsed().as_millis() as u64,
                                 detail: None,
                             });
@@ -470,7 +470,7 @@ pub fn spawn_synthetic_source(
             kind: "synthetic".into(),
             target: None,
             frames_emitted,
-            bytes_received: 0,
+            bytes_received: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: None,
         })

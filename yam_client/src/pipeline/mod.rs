@@ -26,7 +26,8 @@ pub struct SourceReport {
     pub kind: String,
     pub target: Option<String>,
     pub frames_emitted: u64,
-    pub bytes_received: u64,
+    /// Measured input wire/file bytes, or `None` when the source has no byte stream (e.g. `synthetic`).
+    pub bytes_received: Option<u64>,
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,

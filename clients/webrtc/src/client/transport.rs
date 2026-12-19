@@ -31,6 +31,7 @@ pub(super) struct Transport {
     previous: Option<Udp>,
     tcp: Tcp,
     outbound: WriteQueue,
+    udp_bytes_received: u64,
 }
 
 impl Transport {
@@ -43,7 +44,19 @@ impl Transport {
             previous: None,
             tcp: Tcp::new(config.write_timeout),
             outbound: WriteQueue::with_timed_tcp_writer(config.write_timeout),
+            udp_bytes_received: 0,
         })
+    }
+
+    pub(super) fn bytes_received(&self) -> u64 {
+        self.udp_bytes_received
+            .saturating_add(self.tcp.bytes_received())
+    }
+
+    pub(super) fn bytes_sent(&self) -> u64 {
+        self.outbound
+            .udp_bytes_sent()
+            .saturating_add(self.tcp.bytes_sent())
     }
 
     pub(super) fn rebind(
@@ -93,6 +106,7 @@ impl Transport {
                 return self.check_write(result, selected_path(engine));
             },
         };
+        self.udp_bytes_received = self.udp_bytes_received.saturating_add(data.len() as u64);
         engine.handle_packet(
             tokio::time::Instant::now().into_std(),
             transport,

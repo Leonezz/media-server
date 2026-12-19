@@ -146,15 +146,21 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     with_ctrl_c(&cancel, pipeline).await
 }
 
+fn format_rx_bytes(value: Option<u64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |v| v.to_string())
+}
+
 pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
     let format = global.format;
     let writes_to_stdout = args.outputs.iter().any(|o| o == "-");
     let report = execute(global, args).await?;
     super::emit_report("pipe", writes_to_stdout, format, &report, |out| {
+        let rx_bytes = format_rx_bytes(report.source.bytes_received);
         writeln!(
             out,
-            "pipe complete: source={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
+            "pipe complete: source={} rx_bytes={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
             report.source.kind,
+            rx_bytes,
             report.sinks.len(),
             report.frames_forwarded,
             report.elapsed_ms,
@@ -214,5 +220,12 @@ mod tests {
             err,
             crate::errors::ClientError::InvalidArgument(_)
         ));
+    }
+
+    #[test]
+    fn rx_bytes_text_distinguishes_unavailable_from_zero() {
+        assert_eq!(format_rx_bytes(None), "n/a");
+        assert_eq!(format_rx_bytes(Some(0)), "0");
+        assert_eq!(format_rx_bytes(Some(42)), "42");
     }
 }
