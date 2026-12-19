@@ -195,7 +195,8 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                             kind.default_publisher_priority(),
                         );
                         for obj in srv_egress.latest_cached_group(kind) {
-                            moqt.send_subgroup_object(alias, &obj, GroupOrder::Ascending);
+                            moqt.send_subgroup_object(alias, &obj, GroupOrder::Ascending)
+                                .unwrap();
                         }
                     }
                 }
@@ -520,9 +521,11 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                             PublisherPriority(0),
                         );
                         if request.track.name == FullTrackName::CATALOG_TRACK_NAME {
-                            moqt.send_subgroup_object(alias, &cat_obj, GroupOrder::Ascending);
+                            moqt.send_subgroup_object(alias, &cat_obj, GroupOrder::Ascending)
+                                .unwrap();
                         } else if request.track.name == "video_low" {
-                            moqt.send_subgroup_object(alias, &low_idr_obj, GroupOrder::Ascending);
+                            moqt.send_subgroup_object(alias, &low_idr_obj, GroupOrder::Ascending)
+                                .unwrap();
                         }
                     }
                 }

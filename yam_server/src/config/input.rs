@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use config::{File, FileFormat, Source};
 
@@ -23,6 +24,16 @@ struct Input {
 }
 
 fn invalid(field: &str, origin: &'static str, reason: &'static str) -> AppError {
+    // Unknown keys and section names can themselves be user-controlled.
+    let field = if field.len() <= 96
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        field
+    } else {
+        "config"
+    };
     AppError::InvalidConfig {
         field: field.into(),
         origin,
@@ -33,8 +44,9 @@ fn invalid(field: &str, origin: &'static str, reason: &'static str) -> AppError 
 type Sections = BTreeMap<String, config::Map<String, config::Value>>;
 
 fn read_file(path: &Path, origin: &'static str) -> AppResult<Sections> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|_| invalid("config", origin, "cannot read configuration file"))?;
+    let contents = std::fs::read_to_string(path).ctx(AppError::ReadConfig, |error| {
+        frame!("server.read_config", origin).with_reason(error.diagnostic())
+    })?;
     let format = match path.extension().and_then(|v| v.to_str()) {
         Some("ini") => FileFormat::Ini,
         Some("toml") => FileFormat::Toml,

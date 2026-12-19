@@ -16,6 +16,7 @@ use rtmp_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
+use yams_diagnostics::{ResultExt, frame};
 
 use super::{ChunkUnits, RtmpClientEngine, RtmpClientEvent, RtmpClientPhase};
 use crate::errors::{RtmpClientError, RtmpClientResult};
@@ -36,8 +37,26 @@ impl RtmpClientEngine {
         };
 
         let emit_mod_ex = self.config.enable_enhanced_rtmp && self.config.emit_mod_ex;
-        let tag = self.flv_mux.mux(frame, emit_mod_ex)?;
-        let payload = tag.body_with_filter.encode_to_bytes()?;
+        let tag = self
+            .flv_mux
+            .mux(frame, emit_mod_ex)
+            .ctx(RtmpClientError::FlvAdapter, |_| {
+                frame!(
+                    "rtmp.mux",
+                    dts_ns = frame.get_decode_timestamp_ns(),
+                    payload_bytes = frame.payload_bytes_len()
+                )
+            })?;
+        let payload =
+            tag.body_with_filter
+                .encode_to_bytes()
+                .ctx(RtmpClientError::FlvFormat, |_| {
+                    frame!(
+                        "rtmp.encode_tag",
+                        tag_type = u8::from(tag.tag_header.tag_type),
+                        timestamp_ms = tag.tag_header.timestamp
+                    )
+                })?;
         let ts = tag.tag_header.timestamp;
 
         let (chunk_csid, msg_type, body) = match tag.tag_header.tag_type {
@@ -132,9 +151,18 @@ impl RtmpClientEngine {
             return Ok(());
         }
 
+        let payload_bytes = payload.len();
         let frames = self
             .flv_demux_state
-            .demux_body(tag_type, timestamp_ms, payload)?;
+            .demux_body(tag_type, timestamp_ms, payload)
+            .ctx(RtmpClientError::FlvAdapter, |_| {
+                frame!(
+                    "rtmp.demux",
+                    tag_type = u8::from(tag_type),
+                    timestamp_ms,
+                    payload_bytes
+                )
+            })?;
         for mut frame in frames {
             frame.set_ingested_at(now);
             let frame_seq = self.sequencer.next_frame_seq();

@@ -138,12 +138,12 @@ impl FromStr for Addr {
         }
 
         let (first, second) = s.split_once(':').unwrap();
-        let port = second.parse::<u16>().map_err(|err| {
-            RtspMessageError::InvalidRtspMessageFormat(format!(
-                "parse u16 port number failed: {}, {}",
-                second, err
-            ))
-        })?;
+        let port = second
+            .parse::<u16>()
+            .map_err(|err| RtspMessageError::InvalidInteger {
+                field: "transport.port",
+                source: err,
+            })?;
         if first.is_empty() {
             return Ok(Self::Port(port));
         }
@@ -388,10 +388,10 @@ impl wire_codec::TextInspect for TransportHeader {
                 "layers" => {
                     result.layers =
                         Some(cursor.parse_uint_str::<u8, _, _>(f.layers, v, |err| {
-                            RtspMessageError::InvalidRtspMessageFormat(format!(
-                                "[transport header] parsed layers as u8 value failed, {}, {}",
-                                v, err
-                            ))
+                            RtspMessageError::InvalidInteger {
+                                field: "transport.port",
+                                source: err,
+                            }
                         })?);
                 }
                 "dest_addr" => {
@@ -424,10 +424,10 @@ impl wire_codec::TextInspect for TransportHeader {
                     cursor.try_map_str(f.interleaved, v, |raw| {
                         result.interleaved =
                             Some(parse_number_range::<u8>(raw).map_err(|err| {
-                                RtspMessageError::InvalidRtspMessageFormat(format!(
-                                    "[transport header] parse interleaved failed: {}, {}",
-                                    raw, err
-                                ))
+                                RtspMessageError::InvalidInteger {
+                                    field: "transport.interleaved",
+                                    source: err,
+                                }
                             })?);
                         Ok::<_, RtspMessageError>(())
                     })?;
@@ -439,10 +439,10 @@ impl wire_codec::TextInspect for TransportHeader {
                 }
                 "ttl" => {
                     result.ttl = Some(cursor.parse_uint_str::<u8, _, _>(f.ttl, v, |err| {
-                        RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] parse ttl failed: {}, {}",
-                            v, err,
-                        ))
+                        RtspMessageError::InvalidInteger {
+                            field: "transport.ttl",
+                            source: err,
+                        }
                     })?);
                 }
                 "ssrc" => {
@@ -457,11 +457,9 @@ impl wire_codec::TextInspect for TransportHeader {
                                 } else {
                                     token.parse::<u32>()
                                 };
-                                parsed.map_err(|err| {
-                                    RtspMessageError::InvalidRtspMessageFormat(format!(
-                                        "[transport header] parse ssrc failed: {}, {}",
-                                        raw, err
-                                    ))
+                                parsed.map_err(|err| RtspMessageError::InvalidInteger {
+                                    field: "transport.ssrc",
+                                    source: err,
                                 })
                             })?);
                     }
@@ -475,10 +473,9 @@ impl wire_codec::TextInspect for TransportHeader {
                         "active" => Ok(Setup::Active),
                         "passive" => Ok(Setup::Passive),
                         "actpass" => Ok(Setup::Actpass),
-                        _ => Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] invalid setup: {}",
-                            raw
-                        ))),
+                        _ => Err(RtspMessageError::InvalidRtspMessageFormat(
+                            "invalid transport setup",
+                        )),
                     })?);
                 }
                 "connection" => {
@@ -486,10 +483,9 @@ impl wire_codec::TextInspect for TransportHeader {
                         Some(cursor.try_map_str(f.connection, v, |raw| match raw {
                             "new" => Ok(Connection::New),
                             "existing" => Ok(Connection::Existing),
-                            _ => Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                                "[transport header] invalid connection: {}",
-                                raw
-                            ))),
+                            _ => Err(RtspMessageError::InvalidRtspMessageFormat(
+                                "invalid transport connection",
+                            )),
                         })?);
                 }
                 "destination" => {
@@ -506,33 +502,35 @@ impl wire_codec::TextInspect for TransportHeader {
                 "port" => {
                     cursor.try_map_str(f.port, v, |raw| {
                         result.port = Some(parse_number_range::<u16>(raw).map_err(|err| {
-                            RtspMessageError::InvalidRtspMessageFormat(format!(
-                                "[transport header] parse port range for port failed: {}, {}",
-                                raw, err
-                            ))
+                            RtspMessageError::InvalidInteger {
+                                field: "transport.port",
+                                source: err,
+                            }
                         })?);
                         Ok::<_, RtspMessageError>(())
                     })?;
                 }
                 "client_port" => {
                     cursor.try_map_str(f.client_port, v, |raw| {
-                        result.client_port = Some(parse_number_range::<u16>(raw).map_err(|err| {
-                            RtspMessageError::InvalidRtspMessageFormat(format!(
-                                "[transport header] parse port range for client_port failed: {}, {}",
-                                raw, err
-                            ))
-                        })?);
+                        result.client_port =
+                            Some(parse_number_range::<u16>(raw).map_err(|err| {
+                                RtspMessageError::InvalidInteger {
+                                    field: "transport.client_port",
+                                    source: err,
+                                }
+                            })?);
                         Ok::<_, RtspMessageError>(())
                     })?;
                 }
                 "server_port" => {
                     cursor.try_map_str(f.server_port, v, |raw| {
-                        result.server_port = Some(parse_number_range::<u16>(raw).map_err(|err| {
-                            RtspMessageError::InvalidRtspMessageFormat(format!(
-                                "[transport header] parse port range for server_port failed: {}, {}",
-                                raw, err
-                            ))
-                        })?);
+                        result.server_port =
+                            Some(parse_number_range::<u16>(raw).map_err(|err| {
+                                RtspMessageError::InvalidInteger {
+                                    field: "transport.server_port",
+                                    source: err,
+                                }
+                            })?);
                         Ok::<_, RtspMessageError>(())
                     })?;
                 }

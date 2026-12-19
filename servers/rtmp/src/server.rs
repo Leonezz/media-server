@@ -2,10 +2,14 @@ use observability::ObservabilityHub;
 use server_utils::{auth::AdmissionService, tcp::serve_tcp};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::log_failure;
 
 use crate::{config::RtmpSessionConfig, obs::RtmpSessionObs};
 
-use super::{errors::RtmpServerResult, session::RtmpSession};
+use super::{
+    errors::{RtmpServerError, RtmpServerResult},
+    session::RtmpSession,
+};
 
 #[derive(Debug)]
 pub struct RtmpServer {
@@ -70,13 +74,23 @@ impl RtmpServer {
                             "graceful"
                         }
                         Err(err) => {
-                            tracing::error!(%err, "rtmp session failed");
+                            match &err {
+                                RtmpServerError::AuthDenied(_) | RtmpServerError::InvalidStreamParam(_) => {
+                                    log_failure!(DEBUG, "rtmp.session", &err, err.reason(),
+                                        "RTMP request rejected", session_id = session.session_id());
+                                }
+                                _ => log_failure!(ERROR, "rtmp.session", &err, err.reason(),
+                                    "RTMP session failed", session_id = session.session_id()),
+                            }
                             "error"
                         }
                     }
                 };
                 session.log_stats().await;
-                let _ = session.clean_up_with_reason(close_reason).await;
+                if let Err(error) = session.clean_up_with_reason(close_reason).await {
+                    log_failure!(WARN, "rtmp.cleanup", &error, error.reason(),
+                        "RTMP role closure was not confirmed", session_id = session.session_id(), close_reason = close_reason);
+                }
             }
         })
         .await?;

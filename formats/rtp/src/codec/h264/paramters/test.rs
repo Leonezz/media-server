@@ -5,6 +5,32 @@ mod tests {
     };
 
     #[test]
+    fn extension_keeps_the_typed_parameter_set_failure_without_echoing_it() {
+        use sdp_formats::attributes::fmtp::FormatParameters;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let field = FormatParameters {
+            fmt: 97,
+            params: "sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,PRIVATE_PARAM"
+                .into(),
+        };
+        let err = RtpH264Fmtp::try_from(&field).unwrap_err();
+        assert!(find_source::<base64::DecodeError>(&err).is_some());
+        let report = DiagnosticReport::capture(&err);
+        assert_eq!(report.code(), "h264.invalid_base64");
+        let output = format!("{report} {err} {err:?}");
+        for part in [
+            "sdp.parse_extension",
+            "h264.fmtp",
+            "h264.decode_sprop",
+            "index=1",
+        ] {
+            assert!(output.contains(part), "{output}");
+        }
+        assert!(!output.contains("PRIVATE_"));
+    }
+
+    #[test]
     fn test_simple() {
         let parameters = "profile-level-id=42e016;max-mbps=108000;max-fs=3600";
         let parsed: RtpH264Fmtp = parameters.parse().unwrap();

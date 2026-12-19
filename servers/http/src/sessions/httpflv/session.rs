@@ -115,14 +115,20 @@ impl HttpFlvSession {
                 return Err(err.into());
             }
         };
-        let stream_key = subscription.publication().stream_id.to_string();
         let mode = self.config.mode;
         let mut probe = CodecLookahead::new(&subscription, &options);
         if probe.want_video
             && probe.video.is_none_or(|codec| supports_video(mode, codec))
             && let Err(error) = subscription.request_keyframe()
         {
-            tracing::debug!(%error, "HTTP-FLV keyframe request was not delivered");
+            yams_diagnostics::log_failure!(
+                DEBUG,
+                "http.flv.keyframe",
+                &error,
+                error.reason(),
+                "HTTP-FLV keyframe request was not delivered",
+                subscription_id = tracing::field::display(subscription.id())
+            );
         }
         if mode == FlvMode::Standard {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
@@ -195,7 +201,6 @@ impl HttpFlvSession {
             engine,
             pending,
             subscription: Some(subscription),
-            stream_key,
             obs: self.obs,
         })
     }
@@ -208,7 +213,6 @@ pub struct HttpFlvBodyStream {
     engine: FlvStreamMuxEngine,
     subscription: Option<Subscription>,
     pending: VecDeque<MediaFrame>,
-    stream_key: String,
     obs: HttpFlvSessionObs,
 }
 
@@ -262,11 +266,6 @@ impl Stream for HttpFlvBodyStream {
                             continue;
                         }
                         Err(err) => {
-                            tracing::error!(
-                                stream = %this.stream_key,
-                                "http-flv mux engine error: {}",
-                                err
-                            );
                             this.teardown("mux_error");
                             return Poll::Ready(Some(Err(err)));
                         }

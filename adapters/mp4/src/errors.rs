@@ -1,6 +1,7 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum Mp4AdapterError {
@@ -70,3 +71,41 @@ pub enum Mp4AdapterError {
 }
 
 pub type Mp4AdapterResult<T> = Result<T, Mp4AdapterError>;
+
+impl Diagnostic for Mp4AdapterError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Io(_) => reason!("mp4.io"),
+            Self::Format(_) => reason!("mp4.format"),
+            Self::Wire(ref error) => return error.diagnostic(),
+            Self::CodecCommon(ref error) => return error.diagnostic(),
+            Self::H264(_) => reason!("mp4.h264"),
+            Self::Hevc(_) => reason!("mp4.hevc"),
+            Self::Av1(_) => reason!("mp4.av1"),
+            Self::Vp8(_) => reason!("mp4.vp8"),
+            Self::Aac(_) => reason!("mp4.aac"),
+            Self::Opus(_) => reason!("mp4.opus"),
+            Self::MissingMoov => reason!("mp4.missing_moov"),
+            Self::MissingMoof => reason!("mp4.missing_moof"),
+            Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
+            Self::NoSupportedTracks => reason!("mp4.no_supported_tracks"),
+            Self::TrackNotFound(track_id) => reason!("mp4.track_not_found", track_id),
+            Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
+            Self::InvalidSampleTable(_) => reason!("mp4.invalid_sample_table"),
+            Self::SampleOutOfBounds {
+                track_id,
+                sample_index,
+                offset,
+                size,
+                file_len,
+            } => reason!(
+                "mp4.sample_out_of_bounds",
+                track_id,
+                sample_index,
+                offset,
+                size,
+                file_len
+            ),
+        })
+    }
+}

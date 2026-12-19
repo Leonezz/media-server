@@ -5,11 +5,52 @@ use crate::{Context, ContextError, Field, Reason, Value};
 /// Count all sources, including third-party wrappers. This also bounds cycles.
 pub const MAX_CHAIN_DEPTH: usize = 32;
 
+fn next_source<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    // io::Error::source() skips its immediate payload.
+    match error
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::get_ref)
+    {
+        Some(inner) => Some(inner),
+        None => error.source(),
+    }
+}
+
+/// Inspect typed causes, including the error itself and I/O payloads. The
+/// same depth limit protects consumers from cyclic third-party chains.
+pub fn causes<'a>(
+    error: &'a (dyn Error + 'static),
+) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
+    std::iter::successors(Some(error), |&current| next_source(current)).take(MAX_CHAIN_DEPTH)
+}
+
+fn downcast<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a E> {
+    // Box and Arc forward source() and would otherwise skip the wrapped type.
+    error
+        .downcast_ref::<E>()
+        .or_else(|| error.downcast_ref::<Box<E>>().map(Box::as_ref))
+        .or_else(|| error.downcast_ref::<Arc<E>>().map(Arc::as_ref))
+}
+
+/// Iterate over every matching cause, including nested variants of one error
+/// enum. This also recognizes concrete types behind Box and Arc.
+pub fn typed_causes<'a, E: Error + 'static>(
+    error: &'a (dyn Error + 'static),
+) -> impl Iterator<Item = &'a E> {
+    causes(error).filter_map(downcast::<E>)
+}
+
+/// Find the first matching concrete cause without formatting the chain.
+pub fn find_source<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a E> {
+    typed_causes::<E>(error).next()
+}
+
 /// An owned snapshot suitable for a logging or telemetry boundary. It contains
 /// no error objects and never invokes their `Display` or `Debug` implementations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticReport {
     frames: Vec<Context>,
+    fallback: Option<Reason>,
     truncated: bool,
 }
 
@@ -22,31 +63,27 @@ impl DiagnosticReport {
         let mut current = Some(error);
         for _ in 0..MAX_CHAIN_DEPTH {
             let Some(error) = current else { break };
-            // io::Error::source() also skips its immediate payload. Count it
-            // as a separate step, including when I/O errors are nested.
-            if let Some(inner) = error
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::get_ref)
-            {
-                current = Some(inner);
-                continue;
-            }
-            // Box and Arc forward source() to their contents, so the wrapped
-            // context itself would otherwise be skipped.
-            let link = error
-                .downcast_ref::<ContextError>()
-                .or_else(|| error.downcast_ref::<Box<ContextError>>().map(Box::as_ref))
-                .or_else(|| error.downcast_ref::<Arc<ContextError>>().map(Arc::as_ref));
-            if let Some(link) = link {
+            if let Some(link) = downcast::<ContextError>(error) {
                 truncated |= link.context().truncated();
                 frames.push(link.context().clone());
             }
-            current = error.source();
+            current = next_source(error);
         }
         Self {
             frames,
+            fallback: None,
             truncated: truncated || current.is_some(),
         }
+    }
+
+    /// Classify failures that have no more specific attached reason.
+    #[must_use]
+    pub fn with_fallback(mut self, reason: Reason) -> Self {
+        if self.reason().is_none() {
+            self.truncated |= reason.truncated();
+            self.fallback = Some(reason);
+        }
+        self
     }
 
     /// Contexts in source-chain order, from the outer boundary to the cause.
@@ -56,7 +93,11 @@ impl DiagnosticReport {
 
     /// Prefer the most specific (innermost) explicit classification.
     pub fn reason(&self) -> Option<&Reason> {
-        self.frames.iter().rev().find_map(Context::reason)
+        self.frames
+            .iter()
+            .rev()
+            .find_map(Context::reason)
+            .or(self.fallback.as_ref())
     }
 
     pub fn code(&self) -> &'static str {
@@ -109,6 +150,68 @@ impl fmt::Display for DiagnosticReport {
         }
         Ok(())
     }
+}
+
+/// A per-owner counter for a single class of recurring failures. Logging at
+/// powers of two preserves the first failure and bounds the event rate without
+/// timers or shared state. Counters live as long as the operation or session.
+#[derive(Debug, Default)]
+pub struct FailureCount(u64);
+
+impl FailureCount {
+    /// Count every occurrence. Return the cumulative count when a log is due.
+    #[must_use]
+    pub fn record(&mut self) -> Option<u64> {
+        self.0 = self.0.saturating_add(1);
+        self.0.is_power_of_two().then_some(self.0)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Emit one structured event at the boundary that handles a failure. The
+/// caller supplies `tracing` and owns its subscriber, level and public fields.
+/// Neither the error nor the fallback expression is evaluated when disabled.
+/// Non-tracing hosts can use [FailureSink] or [DiagnosticReport] directly.
+///
+/// ```
+/// use yams_diagnostics::{log_failure, reason};
+/// let error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+/// log_failure!(WARN, "session.flush", &error, reason!("session.io"),
+///              "session flush failed", session_id = 42);
+/// ```
+#[macro_export]
+macro_rules! log_failure {
+    ($level:ident, $operation:literal, $error:expr, $fallback:expr,
+        $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
+        if ::tracing::enabled!(::tracing::Level::$level) {
+            let report = $crate::DiagnosticReport::capture($error).with_fallback($fallback);
+            ::tracing::event!(
+                ::tracing::Level::$level,
+                operation = $operation, code = report.code(),
+                truncated = report.truncated(), error = %report,
+                $($key = $value,)* $message
+            );
+        }
+    }};
+}
+
+/// Report a task exit to the caller's tracing subscriber. A Tokio JoinError's
+/// Display and Debug may contain the panic payload. Neither is inspected here.
+#[macro_export]
+macro_rules! log_task_exit {
+    ($operation:literal, $error:expr) => {{
+        let error = $error;
+        if error.is_cancelled() {
+            ::tracing::debug!(operation = $operation, task_id = %error.id(),
+                code = "task.cancelled", "task cancelled");
+        } else {
+            ::tracing::error!(operation = $operation, task_id = %error.id(),
+                code = "task.panicked", "task panicked");
+        }
+    }};
 }
 
 /// A synchronous owner-side destination for reports. Propagating or dropping

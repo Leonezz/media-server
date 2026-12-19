@@ -29,11 +29,7 @@ impl SdpAttributeExtension for RtcpMux {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => Ok(Self),
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }
@@ -66,11 +62,7 @@ impl SdpAttributeExtension for RtcpRsize {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => Ok(Self),
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }

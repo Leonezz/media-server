@@ -6,7 +6,7 @@ use std::{
 
 use yams_diagnostics::{
     ContextError, DiagnosticReport, FailureSink, MAX_CHAIN_DEPTH, MAX_FIELDS,
-    MAX_PROPAGATION_SITES, ResultExt, SourceLocation, Value, frame, reason,
+    MAX_PROPAGATION_SITES, ResultExt, SourceLocation, Value, causes, find_source, frame, reason,
 };
 
 #[test]
@@ -26,9 +26,14 @@ fn standard_wrappers_preserve_each_context_once() {
         assert_eq!(report.frames().len(), 1);
     }
     let nested = ContextError::new(boxed);
-    let report = DiagnosticReport::capture(&nested);
+    let report = DiagnosticReport::capture(&nested).with_fallback(reason!("outer"));
     assert_eq!(report.frames().len(), 2);
     assert_eq!(report.code(), "io.eof");
+    let wrapped = io::Error::other(Box::new(Private("cause")));
+    assert_eq!(find_source::<Private>(&wrapped).unwrap().0, "cause");
+    let report = DiagnosticReport::capture(&wrapped).with_fallback(reason!("outer"));
+    assert_eq!(report.code(), "outer");
+    assert!(report.frames().is_empty());
 }
 
 struct Private(&'static str);
@@ -46,6 +51,81 @@ impl fmt::Debug for Private {
 }
 
 impl Error for Private {}
+
+#[test]
+fn recurring_failures_are_counted_per_owner_and_sampled() {
+    let mut failures = yams_diagnostics::FailureCount::default();
+    let samples: Vec<_> = (0..10).filter_map(|_| failures.record()).collect();
+    assert_eq!(samples, [1, 2, 4, 8]);
+    assert_eq!(failures.total(), 10);
+    assert_eq!(yams_diagnostics::FailureCount::default().record(), Some(1));
+}
+
+#[test]
+fn tracing_owner_records_once_and_disabled_events_skip_capture() {
+    use std::sync::{Arc, Mutex};
+    use yams_diagnostics::log_failure;
+
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let buffer = bytes.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || Writer(buffer.clone()))
+        .finish();
+    let captures = AtomicUsize::new(0);
+    let err = ContextError::with_frame(
+        Private("PRIVATE_INPUT"),
+        frame!("read").with_reason(reason!("io.eof")),
+    );
+    let get_error = || {
+        captures.fetch_add(1, Ordering::Relaxed);
+        &err
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        log_failure!(
+            DEBUG,
+            "session.close",
+            get_error(),
+            reason!("disconnect"),
+            "disconnected"
+        );
+        log_failure!(
+            WARN,
+            "session.read",
+            get_error(),
+            reason!("session.io"),
+            "read failed",
+            session_id = 42
+        );
+    });
+    assert_eq!(captures.load(Ordering::Relaxed), 1);
+    let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    assert_eq!(output.lines().count(), 1);
+    for token in [
+        "operation=\"session.read\"",
+        "code=\"io.eof\"",
+        "session_id=42",
+        "truncated=false",
+        "read failed",
+    ] {
+        assert!(output.contains(token), "{output}");
+    }
+    assert!(!output.contains("PRIVATE_"));
+}
 
 #[test]
 fn formatting_and_recording_never_touch_private_sources() {
@@ -151,6 +231,7 @@ fn cyclic_and_long_source_chains_terminate_at_the_budget() {
     let report = DiagnosticReport::capture(&cycle);
     assert!(report.truncated());
     assert!(cycle.0.load(Ordering::Relaxed) <= MAX_CHAIN_DEPTH);
+    assert_eq!(causes(&cycle).count(), MAX_CHAIN_DEPTH);
 
     let mut error = ContextError::new(io::Error::from(io::ErrorKind::BrokenPipe));
     for _ in 2..MAX_CHAIN_DEPTH {

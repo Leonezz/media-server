@@ -4,6 +4,8 @@ use wire_codec::{
     nalu::{split_annexb_nalus, split_length_prefixed_nalus},
 };
 
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
 use crate::errors::{CodecCommonError, CodecCommonResult};
 
 use super::{VideoCodecCommon, VideoFrameUnit};
@@ -12,8 +14,14 @@ pub fn parse_to_avc_nal_units(
     bytes: Vec<Bytes>,
 ) -> CodecCommonResult<Vec<codec_h264::nalu::NalUnit>> {
     let mut nal_units = Vec::with_capacity(bytes.len());
-    for nalu_bytes in bytes {
-        nal_units.push(codec_h264::nalu::NalUnit::decode_exact(nalu_bytes)?);
+    for (nalu_index, nalu_bytes) in bytes.into_iter().enumerate() {
+        let size_bytes = nalu_bytes.len();
+        nal_units.push(
+            codec_h264::nalu::NalUnit::decode_exact(nalu_bytes)
+                .ctx(CodecCommonError::ParseH264NaluFailed, |_| {
+                    frame!("codec.decode_nalu", codec = "AVC", nalu_index, size_bytes)
+                })?,
+        );
     }
     Ok(nal_units)
 }
@@ -22,8 +30,14 @@ pub fn parse_to_hevc_nal_units(
     bytes: Vec<Bytes>,
 ) -> CodecCommonResult<Vec<codec_hevc::nalu::HevcNalUnit>> {
     let mut nal_units = Vec::with_capacity(bytes.len());
-    for nalu_bytes in bytes {
-        nal_units.push(codec_hevc::nalu::HevcNalUnit::decode_exact(nalu_bytes)?);
+    for (nalu_index, nalu_bytes) in bytes.into_iter().enumerate() {
+        let size_bytes = nalu_bytes.len();
+        nal_units.push(
+            codec_hevc::nalu::HevcNalUnit::decode_exact(nalu_bytes)
+                .ctx(CodecCommonError::HevcCodec, |_| {
+                    frame!("codec.decode_nalu", codec = "HEVC", nalu_index, size_bytes)
+                })?,
+        );
     }
     Ok(nal_units)
 }
@@ -38,7 +52,19 @@ fn split_nalu_payload(bytes: Bytes, packaging: NaluPackaging) -> CodecCommonResu
                 ));
             }
             let mut reader = ByteReader::from_bytes(bytes);
-            Ok(split_length_prefixed_nalus(&mut reader, len_bytes)?)
+            let payload_bytes = reader.remaining();
+            split_length_prefixed_nalus(&mut reader, len_bytes).ctx(
+                CodecCommonError::SplitNalus,
+                |error| {
+                    frame!(
+                        "codec.split_nalus",
+                        len_bytes,
+                        payload_bytes,
+                        byte_offset = payload_bytes - reader.remaining()
+                    )
+                    .with_reason(error.diagnostic())
+                },
+            )
         }
     }
 }

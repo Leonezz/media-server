@@ -238,6 +238,7 @@ stun_server = { path = "stun_server" }
 turn_server = { path = "turn_server" }
 
 [dependencies]
+yams-diagnostics = { workspace = true }
 tracing-subscriber = { workspace = true, features = [
     "time",
     "local-time",

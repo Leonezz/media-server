@@ -22,8 +22,10 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::bytes::{Bytes, BytesMut};
 
+use yams_diagnostics::{ContextError, ResultExt, frame, reason};
+
 use crate::{
-    errors::{ClientUtilsError, ClientUtilsResult},
+    errors::{ClientUtilsError, ClientUtilsResult, HttpProtocolError},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
         HttpResponseHead, HttpStreamingUpload, UploadProgress, message::response_header_value,
@@ -31,6 +33,58 @@ use crate::{
     tap::{TapHttpHeadIo, WireTap},
     tls::ClientTlsConfig,
 };
+
+fn checked_header(
+    index: usize,
+    name: &str,
+    value: &str,
+) -> Result<(HeaderName, HeaderValue), HttpProtocolError> {
+    let name = HeaderName::from_bytes(name.as_bytes()).ctx(HttpProtocolError::Header, |_| {
+        frame!("http.header_name", index).with_reason(reason!("http.invalid_header_name"))
+    })?;
+    let value = HeaderValue::from_str(value).ctx(HttpProtocolError::Header, |_| {
+        frame!("http.header_value", index).with_reason(reason!("http.invalid_header_value"))
+    })?;
+    Ok((name, value))
+}
+
+#[track_caller]
+fn hyper_failure(
+    variant: fn(ContextError) -> HttpProtocolError,
+    operation: &'static str,
+    error: hyper::Error,
+) -> ClientUtilsError {
+    let reason = if error.is_incomplete_message() {
+        reason!("http.incomplete")
+    } else if error.is_parse() {
+        reason!("http.parse")
+    } else if error.is_timeout() {
+        reason!("http.timeout")
+    } else if error.is_closed() {
+        reason!("http.closed")
+    } else {
+        reason!("http.transport")
+    };
+    variant(ContextError::with_frame(
+        error,
+        frame!(operation).with_reason(reason),
+    ))
+    .into()
+}
+
+#[test]
+fn invalid_headers_do_not_disclose_keys_or_values() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+    let err = checked_header(2, "PRIVATE_NAME bad", "ok").unwrap_err();
+    assert!(find_source::<http::header::InvalidHeaderName>(&err).is_some());
+    let value = checked_header(3, "authorization", "PRIVATE_VALUE\n").unwrap_err();
+    assert!(find_source::<http::header::InvalidHeaderValue>(&value).is_some());
+    for (error, index) in [(err, 2), (value, 3)] {
+        let report = DiagnosticReport::capture(&error);
+        assert!(report.to_string().contains(&format!("index={index}")));
+        assert!(!format!("{error} {error:?} {report}").contains("PRIVATE_"));
+    }
+}
 
 /// Allows resetting [`TapHttpHeadIo`]'s per-exchange header sniffers across Keep-Alive requests
 /// while `hyper::client::conn::http1::Connection` owns the inner I/O stream.
@@ -246,7 +300,7 @@ impl HttpClientBackend for HyperHttpBackend {
             .title_case_headers(true)
             .handshake(TokioIo::new(tap_io))
             .await
-            .map_err(|e| ClientUtilsError::HttpProtocol(format!("hyper handshake failed: {e}")))?;
+            .map_err(|e| hyper_failure(HttpProtocolError::Handshake, "http.handshake", e))?;
 
         Ok(HyperHttpConnection {
             sender,
@@ -283,17 +337,12 @@ impl HttpClientBackend for HyperHttpBackend {
         let progress = tap_io.progress.clone();
         let method = to_hyper_method(req_head.method);
         let mut builder = Request::builder().method(method).uri(&req_head.target);
-        for (k, v) in &req_head.headers {
+        for (index, (k, v)) in req_head.headers.iter().enumerate() {
             if k.eq_ignore_ascii_case("content-length") {
                 continue;
             }
-            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ClientUtilsError::HttpProtocol(format!("invalid header name '{k}': {e}"))
-            })?;
-            let val = HeaderValue::from_str(v).map_err(|e| {
-                ClientUtilsError::HttpProtocol(format!("invalid header value for '{k}': {e}"))
-            })?;
-            builder = builder.header(name, val);
+            let (name, value) = checked_header(index, k, v)?;
+            builder = builder.header(name, value);
         }
 
         let state = Arc::new(Mutex::new(ChannelBodyState {
@@ -305,7 +354,9 @@ impl HttpClientBackend for HyperHttpBackend {
             .body(ChannelBody {
                 state: state.clone(),
             })
-            .map_err(|e| ClientUtilsError::HttpProtocol(format!("build upload request: {e}")))?;
+            .ctx(HttpProtocolError::Request, |_| {
+                frame!("http.build_request", upload = true)
+            })?;
 
         tokio::time::timeout_at(deadline, async move {
             let (mut sender, conn) = http1::Builder::new()
@@ -314,7 +365,7 @@ impl HttpClientBackend for HyperHttpBackend {
                 .handshake::<_, ChannelBody>(TokioIo::new(tap_io))
                 .await
                 .map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper upload handshake failed: {e}"))
+                    hyper_failure(HttpProtocolError::Handshake, "http.upload_handshake", e)
                 })?;
             let mut conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>> = Box::pin(conn);
             let mut conn_done = false;
@@ -322,7 +373,7 @@ impl HttpClientBackend for HyperHttpBackend {
             std::future::poll_fn(|cx| {
                 if let Poll::Ready(res) = sender.poll_ready(cx) {
                     return Poll::Ready(res.map_err(|e| {
-                        ClientUtilsError::HttpProtocol(format!("hyper upload not ready: {e}"))
+                        hyper_failure(HttpProtocolError::Connection, "http.upload_ready", e)
                     }));
                 }
                 if !conn_done {
@@ -330,16 +381,18 @@ impl HttpClientBackend for HyperHttpBackend {
                         Poll::Ready(Ok(())) => conn_done = true,
                         Poll::Ready(Err(e)) => {
                             conn_done = true;
-                            return Poll::Ready(Err(ClientUtilsError::HttpProtocol(format!(
-                                "hyper upload connection error: {e}"
-                            ))));
+                            return Poll::Ready(Err(hyper_failure(
+                                HttpProtocolError::Connection,
+                                "http.upload_connection",
+                                e,
+                            )));
                         }
                         Poll::Pending => {}
                     }
                 }
                 if let Poll::Ready(res) = sender.poll_ready(cx) {
                     return Poll::Ready(res.map_err(|e| {
-                        ClientUtilsError::HttpProtocol(format!("hyper upload closed: {e}"))
+                        hyper_failure(HttpProtocolError::Connection, "http.upload_closed", e)
                     }));
                 }
                 Poll::Pending
@@ -487,9 +540,11 @@ impl<T: WireTap> HyperHttpUpload<T> {
                 Poll::Ready(Ok(())) => self.conn_done = true,
                 Poll::Ready(Err(e)) => {
                     self.conn_done = true;
-                    return Err(ClientUtilsError::HttpProtocol(format!(
-                        "hyper upload connection error: {e}"
-                    )));
+                    return Err(hyper_failure(
+                        HttpProtocolError::Connection,
+                        "http.upload_connection",
+                        e,
+                    ));
                 }
                 Poll::Pending => {}
             }
@@ -529,7 +584,7 @@ impl<T: WireTap> HyperHttpUpload<T> {
                         return Ok(Some(head));
                     }
                     return Err(conn_err.unwrap_or_else(|| {
-                        ClientUtilsError::HttpProtocol(format!("hyper upload response error: {e}"))
+                        hyper_failure(HttpProtocolError::Response, "http.upload_response", e)
                     }));
                 }
             }
@@ -681,7 +736,7 @@ impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
                 {
                     self.resp_fut = None;
                     let resp = res.map_err(|e| {
-                        ClientUtilsError::HttpProtocol(format!("hyper upload response error: {e}"))
+                        hyper_failure(HttpProtocolError::Response, "http.upload_response", e)
                     })?;
                     let (parts, body) = resp.into_parts();
                     let head = parse_hyper_response_head(&parts)?;
@@ -723,9 +778,11 @@ impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
             match frame {
                 None => break,
                 Some(Err(e)) => {
-                    return Err(ClientUtilsError::HttpProtocol(format!(
-                        "hyper upload response body error: {e}"
-                    )));
+                    return Err(hyper_failure(
+                        HttpProtocolError::Body,
+                        "http.upload_body",
+                        e,
+                    ));
                 }
                 Some(Ok(f)) => {
                     if let Ok(data) = f.into_data() {
@@ -752,9 +809,11 @@ impl<T: WireTap> HyperHttpConnection<T> {
                 }
                 Poll::Ready(Err(e)) => {
                     self.conn_done = true;
-                    return Err(ClientUtilsError::HttpProtocol(format!(
-                        "hyper connection error: {e}"
-                    )));
+                    return Err(hyper_failure(
+                        HttpProtocolError::Connection,
+                        "http.connection",
+                        e,
+                    ));
                 }
                 Poll::Pending => {}
             }
@@ -778,17 +837,17 @@ impl<T: WireTap> HttpClientConnection for HyperHttpConnection<T> {
         // Wait for `SendRequest::poll_ready` while driving `self.conn` inline.
         std::future::poll_fn(|cx| {
             if let Poll::Ready(res) = self.sender.poll_ready(cx) {
-                return Poll::Ready(res.map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper connection not ready: {e}"))
-                }));
+                return Poll::Ready(
+                    res.map_err(|e| hyper_failure(HttpProtocolError::Connection, "http.ready", e)),
+                );
             }
             if let Err(err) = self.poll_conn_progress(cx) {
                 return Poll::Ready(Err(err));
             }
             if let Poll::Ready(res) = self.sender.poll_ready(cx) {
-                return Poll::Ready(res.map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper connection closed: {e}"))
-                }));
+                return Poll::Ready(
+                    res.map_err(|e| hyper_failure(HttpProtocolError::Connection, "http.closed", e)),
+                );
             }
             Poll::Pending
         })
@@ -805,24 +864,21 @@ impl<T: WireTap> HttpClientConnection for HyperHttpConnection<T> {
         };
 
         let mut builder = Request::builder().method(method).uri(&req.target);
-        for (k, v) in &req.headers {
-            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                ClientUtilsError::HttpProtocol(format!("invalid header name '{k}': {e}"))
-            })?;
-            let val = HeaderValue::from_str(v).map_err(|e| {
-                ClientUtilsError::HttpProtocol(format!("invalid header value for '{k}': {e}"))
-            })?;
-            builder = builder.header(name, val);
+        for (index, (k, v)) in req.headers.iter().enumerate() {
+            let (name, value) = checked_header(index, k, v)?;
+            builder = builder.header(name, value);
         }
         let hyper_req = builder
             .body(Full::new(req.body))
-            .map_err(|e| ClientUtilsError::HttpProtocol(format!("build request failed: {e}")))?;
+            .ctx(HttpProtocolError::Request, |_| {
+                frame!("http.build_request", upload = false)
+            })?;
 
         let mut resp_fut = Box::pin(self.sender.send_request(hyper_req));
         let resp = std::future::poll_fn(|cx| {
             if let Poll::Ready(res) = resp_fut.as_mut().poll(cx) {
                 return Poll::Ready(res.map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper send_request failed: {e}"))
+                    hyper_failure(HttpProtocolError::Response, "http.await_response", e)
                 }));
             }
             if let Err(err) = self.poll_conn_progress(cx) {
@@ -830,7 +886,7 @@ impl<T: WireTap> HttpClientConnection for HyperHttpConnection<T> {
             }
             if let Poll::Ready(res) = resp_fut.as_mut().poll(cx) {
                 return Poll::Ready(res.map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper send_request failed: {e}"))
+                    hyper_failure(HttpProtocolError::Response, "http.await_response", e)
                 }));
             }
             Poll::Pending
@@ -897,9 +953,7 @@ impl<T: WireTap> HttpClientConnection for HyperHttpConnection<T> {
                 }
                 Some(Err(e)) => {
                     self.active_body = None;
-                    return Err(ClientUtilsError::HttpProtocol(format!(
-                        "hyper body stream error: {e}"
-                    )));
+                    return Err(hyper_failure(HttpProtocolError::Body, "http.read_body", e));
                 }
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data()

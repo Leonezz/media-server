@@ -1,7 +1,26 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{
+    ContextError, Diagnostic, DiagnosticReport, Reason, find_source, frame, reason, typed_causes,
+    with_context,
+};
 
+use client_utils::errors::ClientUtilsError;
+
+#[derive(Debug, Error)]
+pub enum RollbackFailure {
+    #[error("prior recording retained at {backup:?}")]
+    Retained {
+        backup: std::path::PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to remove new recording during rollback")]
+    Remove(#[source] io::Error),
+}
+
+#[with_context]
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error("invalid argument: {0}")]
@@ -10,11 +29,14 @@ pub enum ClientError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
-    #[error("recording publication failed: {source}. Rollback errors: {}", .failures.join(", "))]
+    #[error("recording publication failed with {} rollback error(s)", .failures.len())]
     RecordingRollback {
         source: io::Error,
-        failures: Vec<String>,
+        failures: Vec<RollbackFailure>,
     },
+    #[context]
+    #[error("failed to resolve recording directory")]
+    OutputDirectory,
 
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
@@ -73,11 +95,28 @@ pub enum ClientError {
     #[error("wire codec error: {0}")]
     Wire(#[from] wire_codec::WireCodecError),
 
-    #[error("encoder error: {0}")]
-    Encoder(String),
-
-    #[error("server discovery error: {0}")]
-    Discovery(String),
+    #[error("sink closed during delivery")]
+    SinkClosed,
+    #[context]
+    #[error("video encoder failed")]
+    VideoEncoder,
+    #[context]
+    #[error("audio encoder failed")]
+    AudioEncoder,
+    #[context]
+    #[error("client task failed")]
+    Task,
+    #[context]
+    #[error("invalid TURN server address")]
+    TurnAddress,
+    #[context]
+    #[error("invalid --ca-cert")]
+    Certificate,
+    #[error("server discovery returned HTTP {status}")]
+    DiscoveryStatus { status: u16 },
+    #[context]
+    #[error("invalid discovery response")]
+    DiscoveryJson,
 
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -96,16 +135,155 @@ pub type ClientResult<T> = Result<T, ClientError>;
 
 impl ClientError {
     pub fn is_cancelled(&self) -> bool {
-        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(self);
-        while let Some(err) = cur {
-            if matches!(
-                err.downcast_ref::<client_utils::errors::ClientUtilsError>(),
-                Some(client_utils::errors::ClientUtilsError::Cancelled)
-            ) {
-                return true;
+        typed_causes::<ClientUtilsError>(self)
+            .any(|source| matches!(source, ClientUtilsError::Cancelled))
+    }
+
+    #[track_caller]
+    pub(crate) fn task_failure(error: tokio::task::JoinError) -> Self {
+        let frame = frame!(
+            "client.join_task",
+            panic = error.is_panic(),
+            cancelled = error.is_cancelled()
+        );
+        Self::Task(ContextError::with_frame(error, frame))
+    }
+
+    /// The CLI and matrix share this projection. Never format a protocol
+    /// error, an HTTP response reason, a join payload or a foreign source.
+    pub fn public_message(&self) -> String {
+        match self {
+            // These messages are composed locally from validated options,
+            // identifiers and counters, never from protocol error text.
+            Self::InvalidArgument(_)
+            | Self::InvalidUrl(_)
+            | Self::Timeout(_)
+            | Self::MatrixFailed(_)
+            | Self::AssertionFailed(_)
+            | Self::SinkClosed
+            | Self::DiscoveryStatus { .. } => return self.to_string(),
+            Self::RecordingRollback { source, failures } => {
+                // The operator needs the retained backup locations to recover files.
+                let mut message = format!("recording publication failed ({:?})", source.kind());
+                for failure in failures {
+                    use std::fmt::Write;
+                    write!(message, ". {failure}").expect("write to String");
+                }
+                return message;
             }
-            cur = err.source();
+            _ => {}
         }
-        false
+        let reason = if let Some(utils) = find_source::<ClientUtilsError>(self) {
+            utils.reason()
+        } else if let Some(reason) =
+            find_source::<wire_codec::WireCodecError>(self).and_then(Diagnostic::diagnostic)
+        {
+            reason
+        } else if let Some(err) = find_source::<io::Error>(self) {
+            return format!(
+                "{} ({:?})",
+                DiagnosticReport::capture(self).with_fallback(reason!("client.io")),
+                err.kind()
+            );
+        } else {
+            self.reason()
+        };
+        DiagnosticReport::capture(self)
+            .with_fallback(reason)
+            .to_string()
+    }
+
+    fn reason(&self) -> Reason {
+        use cmaf_client::errors::CmafClientError;
+        use dash_client::errors::DashClientError;
+        use hls_client::errors::HlsClientError;
+        use httpflv_client::errors::HttpFlvClientError;
+        use httpfmp4_client::errors::HttpFmp4ClientError;
+        use rtsp_client::errors::RtspClientError;
+        use webrtc_client::errors::WebRtcClientError;
+
+        match self {
+            Self::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status })
+            | Self::HttpFmp4(HttpFmp4ClientError::UnexpectedHttpStatus { status })
+            | Self::Cmaf(CmafClientError::UnexpectedHttpStatus { status })
+            | Self::Hls(HlsClientError::UnexpectedHttpStatus { status })
+            | Self::Dash(DashClientError::UnexpectedHttpStatus { status })
+            | Self::WebRtc(WebRtcClientError::UnexpectedHttpStatus { status }) => {
+                reason!("http.status", status = *status)
+            }
+            Self::Rtsp(RtspClientError::UnexpectedStatus { status, method }) => {
+                reason!("rtsp.status", status = u16::from(*status), method = *method)
+            }
+            Self::Rtsp(RtspClientError::AuthenticationFailed { method, .. }) => {
+                reason!("rtsp.authentication", method = *method)
+            }
+            Self::HttpFlv(HttpFlvClientError::ReadIdleTimeout(_))
+            | Self::HttpFmp4(HttpFmp4ClientError::ReadIdleTimeout(_))
+            | Self::Hls(HlsClientError::ReadIdleTimeout(_))
+            | Self::Dash(DashClientError::ReadIdleTimeout(_))
+            | Self::Rtsp(RtspClientError::ReadIdleTimeout(_))
+            | Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
+                reason!("client.read_timeout")
+            }
+            Self::WebRtc(WebRtcClientError::Timeout(_))
+            | Self::Moq(moq_client::errors::MoqClientError::Timeout(_)) => {
+                reason!("client.timeout")
+            }
+            Self::HttpFlv(_) => reason!("client.httpflv"),
+            Self::HttpFmp4(_) => reason!("client.httpfmp4"),
+            Self::Cmaf(_) => reason!("client.cmaf"),
+            Self::Hls(_) => reason!("client.hls"),
+            Self::Dash(_) => reason!("client.dash"),
+            Self::Rtsp(_) => reason!("client.rtsp"),
+            Self::Rtmp(_) => reason!("client.rtmp"),
+            Self::WebRtc(_) => reason!("client.webrtc"),
+            Self::Moq(_) => reason!("client.moq"),
+            Self::Turn(_) => reason!("client.turn"),
+            Self::TurnAddress(_) => reason!("turn.invalid_server_address"),
+            Self::OutputDirectory(_) => reason!("recording.output_directory"),
+            Self::Task(_) => reason!("client.task"),
+            Self::H264(_)
+            | Self::OpusCodec(_)
+            | Self::CodecCommon(_)
+            | Self::VideoEncoder(_)
+            | Self::AudioEncoder(_) => reason!("client.codec"),
+            Self::FlvAdapter(_) | Self::FlvFormat(_) => reason!("client.flv"),
+            Self::Mp4Adapter(_) => reason!("client.mp4"),
+            Self::Certificate(_) => reason!("client.ca_certificate"),
+            Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
+            _ => reason!("client.failure"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client_utils::errors::ClientUtilsError;
+
+    #[test]
+    fn public_output_keeps_status_codes_and_excludes_unreviewed_sources() {
+        let err = ClientError::ClientUtils(ClientUtilsError::HttpStatus {
+            status: 401,
+            reason: "PRIVATE_CHALLENGE".into(),
+        });
+        assert_eq!(err.public_message(), "http.status status=401");
+        let err = ClientError::Io(io::Error::other("PRIVATE_URL"));
+        assert!(!err.public_message().contains("PRIVATE_"));
+        let err = ClientError::Rtsp(rtsp_client::errors::RtspClientError::AuthenticationFailed {
+            method: "DESCRIBE",
+            detail: "PRIVATE_USER".into(),
+        });
+        assert_eq!(err.public_message(), "rtsp.authentication method=DESCRIBE");
+    }
+
+    #[test]
+    fn cancellation_survives_an_io_payload_and_dial_wrapper() {
+        let inner = ClientUtilsError::Dial {
+            stage: client_utils::dial::DialStage::Connect,
+            source: Box::new(ClientUtilsError::Cancelled),
+        };
+        assert!(ClientError::Io(io::Error::other(inner)).is_cancelled());
+        assert!(!ClientError::Io(io::Error::other("cancelled")).is_cancelled());
     }
 }

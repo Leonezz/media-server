@@ -15,6 +15,7 @@ framed = ["dep:tokio-util"]
 xml = ["dep:quick-xml"]
 
 [dependencies]
+yams-diagnostics = { workspace = true }
 bytes = { workspace = true }
 quick-xml = { workspace = true, optional = true }
 thiserror = { workspace = true }

@@ -1,61 +1,89 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::with_context;
 
+#[derive(Debug, Error)]
+pub enum FmtpNumberError {
+    #[error("invalid integer")]
+    Integer(#[from] std::num::ParseIntError),
+    #[error("expected {expected} ASCII hex digits, received {actual} bytes")]
+    HexLength { expected: usize, actual: usize },
+    #[error("{value} exceeds {max}")]
+    OutOfRange { value: u64, max: u64 },
+}
+
+#[with_context]
 #[derive(Debug, Error)]
 pub enum H264SDPError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
-    #[error("invalid format: {0}")]
-    InvalidFormat(String),
+    #[error("missing H.264 fmtp key/value separator")]
+    InvalidFormat,
     #[error("invalid profile_level_id: {0}")]
-    InvalidProfileLevelId(String),
+    InvalidProfileLevelId(#[source] FmtpNumberError),
     #[error("invalid max_recv_level: {0}")]
-    InvalidMaxRecvLevel(String),
-    #[error("invalid packetization mode: {0}")]
-    InvalidPacketizationMode(String),
+    InvalidMaxRecvLevel(#[source] FmtpNumberError),
+    #[context]
+    #[error("invalid packetization mode")]
+    InvalidPacketizationMode,
     #[error("invalid sprop-deint-buf-req: {0}")]
-    InvalidSpropDeintBufReq(String),
+    InvalidSpropDeintBufReq(#[source] FmtpNumberError),
     #[error("invalid sprop-interleaving-depth: {0}")]
-    InvalidSpropInterleavingDepth(String),
+    InvalidSpropInterleavingDepth(#[source] FmtpNumberError),
     #[error("invalid sprop-max-don-diff: {0}")]
-    InvalidSpropMaxDonDiff(String),
+    InvalidSpropMaxDonDiff(#[source] FmtpNumberError),
     #[error("invalid sprop-init-buf-time: {0}")]
-    InvalidSpropInitBufTime(String),
+    InvalidSpropInitBufTime(#[source] FmtpNumberError),
     #[error("invalid max-mbps: {0}")]
-    InvalidMaxMbps(String),
+    InvalidMaxMbps(#[source] FmtpNumberError),
     #[error("invalid max-smbps: {0}")]
-    InvalidMaxSmbps(String),
+    InvalidMaxSmbps(#[source] FmtpNumberError),
     #[error("invalid max-fs: {0}")]
-    InvalidMaxFs(String),
+    InvalidMaxFs(#[source] FmtpNumberError),
     #[error("invalid max-cpb: {0}")]
-    InvalidMaxCpb(String),
+    InvalidMaxCpb(#[source] FmtpNumberError),
     #[error("invalid max-dpb: {0}")]
-    InvalidMaxDpb(String),
+    InvalidMaxDpb(#[source] FmtpNumberError),
     #[error("invalid max-br: {0}")]
-    InvalidMaxBr(String),
+    InvalidMaxBr(#[source] FmtpNumberError),
     #[error("invalid redundant-pic-cap: {0}")]
-    InvalidRedundantPicCap(String),
+    InvalidRedundantPicCap(#[source] FmtpNumberError),
     #[error("invalid deint-buf-cap: {0}")]
-    InvalidDeintBufCap(String),
+    InvalidDeintBufCap(#[source] FmtpNumberError),
     #[error("invalid max-rcmd-nalu-size: {0}")]
-    InvalidMaxRcmdNaluSize(String),
+    InvalidMaxRcmdNaluSize(#[source] FmtpNumberError),
     #[error("invalid sar-understood: {0}")]
-    InvalidSarUnderstood(String),
+    InvalidSarUnderstood(#[source] FmtpNumberError),
     #[error("invalid sar-supported: {0}")]
-    InvalidSarSupported(String),
+    InvalidSarSupported(#[source] FmtpNumberError),
     #[error("invalid in-band-parameter-sets: {0}")]
-    InvalidInBandParameterSets(String),
+    InvalidInBandParameterSets(#[source] FmtpNumberError),
     #[error("invalid use-level-src-parameter-sets: {0}")]
-    InvalidUseLevelSrcParameterSets(String),
+    InvalidUseLevelSrcParameterSets(#[source] FmtpNumberError),
     #[error("invalid level-asymmetry-allowed: {0}")]
-    InvalidLevelAsymmetryAllowed(String),
-    #[error("invalid sprop-parameter-sets: {0}")]
-    InvalidSpropParameterSets(String),
-    #[error("invalid sprop-level-parameter-sets: {0}")]
-    InvalidSpropLevelParameterSets(String),
-    #[error("convert from h264 fmtp parameter to avc decoder configuration record failed: {0}")]
-    FmptToAvcDecoderConfigurationRecordError(String),
+    InvalidLevelAsymmetryAllowed(#[source] FmtpNumberError),
+    #[context]
+    #[error("invalid base64 in H.264 parameter set")]
+    DecodeBase64,
+    #[context]
+    #[error("invalid H.264 parameter set NAL unit")]
+    DecodeNalu,
+    #[context]
+    #[error("invalid sequence parameter set")]
+    DecodeSps,
+    #[context]
+    #[error("invalid picture parameter set")]
+    DecodePps,
+    #[error("unexpected H.264 parameter set type {kind} at index {index}")]
+    UnexpectedParameterSet { index: usize, kind: u8 },
+    #[error("unpaired sprop-level-parameter-sets entry")]
+    InvalidSpropLevelParameterSets,
+    #[error("missing H.264 decoder configuration field {0}")]
+    MissingDecoderField(&'static str),
+    #[context]
+    #[error("invalid AVC decoder configuration")]
+    BuildDecoderConfig,
 }
 
 pub type H264SDPResult<T> = Result<T, H264SDPError>;

@@ -32,6 +32,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wire_codec::{WireDecode, nalu::split_annexb_nalus};
 
+use yams_diagnostics::{ResultExt, frame};
+
 use crate::{
     cli::{SimulcastSpec, SyntheticArgs, SyntheticAudioChoice, SyntheticVideoChoice},
     errors::{ClientError, ClientResult},
@@ -74,8 +76,19 @@ impl LayerEncoder {
             .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
             .profile(Profile::Baseline)
             .skip_frames(false);
-        let encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config)
-            .map_err(|e| ClientError::Encoder(format!("openh264 init failed: {e}")))?;
+        let encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config).ctx(
+            ClientError::VideoEncoder,
+            |_| {
+                frame!(
+                    "client.open_h264",
+                    width,
+                    height,
+                    fps,
+                    gop,
+                    bitrate = bps_u32
+                )
+            },
+        )?;
         let w = width as usize;
         let h = height as usize;
         let uv_len = (w / 2) * (h / 2);
@@ -112,7 +125,15 @@ impl LayerEncoder {
         let bs = self
             .encoder
             .encode(&slices)
-            .map_err(|e| ClientError::Encoder(format!("openh264 encode failed: {e}")))?;
+            .ctx(ClientError::VideoEncoder, |_| {
+                frame!(
+                    "client.encode_h264",
+                    frame_idx,
+                    ts_ns,
+                    width = self.width,
+                    height = self.height
+                )
+            })?;
         let mut annexb = Vec::with_capacity(4096);
         bs.write_vec(&mut annexb);
 
@@ -271,9 +292,13 @@ pub fn spawn_synthetic_source(
 
     let mut opus_encoder = if args.audio == SyntheticAudioChoice::Opus {
         let mut enc = OpusEncoder::new(OPUS_SAMPLE_RATE, OpusChannels::Stereo, Application::Audio)
-            .map_err(|e| ClientError::Encoder(format!("opus encoder init failed: {e}")))?;
+            .ctx(ClientError::AudioEncoder, |_| {
+                frame!("client.open_opus", sample_rate = OPUS_SAMPLE_RATE)
+            })?;
         enc.set_bitrate(OpusBitrate::Bits(64_000))
-            .map_err(|e| ClientError::Encoder(format!("opus bitrate failed: {e}")))?;
+            .ctx(ClientError::AudioEncoder, |_| {
+                frame!("client.configure_opus", bitrate = 64_000)
+            })?;
         Some(enc)
     } else {
         None
@@ -380,9 +405,15 @@ pub fn spawn_synthetic_source(
                     pcm[sample_idx * 2 + 1] = s;
                     phase = (phase + phase_step) % TAU;
                 }
-                let encoded_len = enc
-                    .encode(&pcm, &mut opus_out)
-                    .map_err(|e| ClientError::Encoder(format!("opus encode failed: {e}")))?;
+                let encoded_len =
+                    enc.encode(&pcm, &mut opus_out)
+                        .ctx(ClientError::AudioEncoder, |_| {
+                            frame!(
+                                "client.encode_opus",
+                                timestamp_ns = next_audio_ns,
+                                samples = OPUS_FRAME_SAMPLES
+                            )
+                        })?;
                 let frame = MediaFrame::Audio {
                     frame_info: AudioFrameInfo::new(
                         AudioCodecCommon::OPUS,

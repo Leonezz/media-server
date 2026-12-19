@@ -5,8 +5,8 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 fn main() {
     let cli = yam_client::cli::ClientCli::parse();
-    let filter = EnvFilter::try_new(&cli.global.log_level).unwrap_or_else(|err| {
-        eprintln!("invalid --log-level '{}': {err}", cli.global.log_level);
+    let filter = EnvFilter::try_new(&cli.global.log_level).unwrap_or_else(|_| {
+        eprintln!("invalid --log-level, expected a tracing filter");
         process::exit(2);
     });
     fmt().with_env_filter(filter).with_writer(io::stderr).init();
@@ -15,10 +15,13 @@ fn main() {
         .enable_all()
         .thread_name("yam-client-worker")
         .build()
-        .expect("failed to build tokio runtime");
+        .unwrap_or_else(|error| {
+            eprintln!("failed to build client runtime ({:?})", error.kind());
+            process::exit(1);
+        });
 
     if let Err(err) = runtime.block_on(yam_client::run(cli)) {
-        eprintln!("yam_client failed: {err}");
+        eprintln!("yam_client failed: {}", err.public_message());
         process::exit(1);
     }
 }

@@ -1,5 +1,6 @@
 use rtp_formats::errors::RtpError;
 use thiserror::Error;
+use yams_diagnostics::{Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum RtspServerError {
@@ -33,6 +34,32 @@ pub enum RtspServerError {
     RtpPacketizeFailed(#[from] RtpError),
     #[error("gracefully exit")]
     GracefulExit,
+}
+
+impl RtspServerError {
+    pub(crate) fn reason(&self) -> Reason {
+        match self {
+            Self::OutputLimit => reason!("rtsp.output_limit"),
+            Self::IoError(err) => match err.kind() {
+                std::io::ErrorKind::TimedOut => reason!("rtsp.timeout"),
+                std::io::ErrorKind::UnexpectedEof => reason!("rtsp.truncated"),
+                std::io::ErrorKind::WriteZero => reason!("rtsp.write_zero"),
+                _ => reason!("rtsp.io"),
+            },
+            Self::RtspMessageError(_) => reason!("rtsp.invalid_message"),
+            Self::Parameters(_) => reason!("rtsp.invalid_parameters"),
+            Self::Authorization(_) => reason!("rtsp.authorization"),
+            Self::StreamCenterError(error) => error.reason(),
+            Self::Publish(error) => error.reason(),
+            Self::SdpError(_) | Self::InvalidMediaDescription(_) => reason!("rtsp.invalid_sdp"),
+            Self::RtpSession(_) => reason!("rtsp.rtp_session"),
+            Self::RtpAdapter(_) => reason!("rtsp.rtp_adapter"),
+            Self::InvalidRequest(_) => reason!("rtsp.invalid_request"),
+            Self::InvalidTransport(_) => reason!("rtsp.invalid_transport"),
+            Self::RtpPacketizeFailed(_) => reason!("rtsp.packetize"),
+            Self::GracefulExit => reason!("rtsp.graceful_exit"),
+        }
+    }
 }
 
 pub type RtspServerResult<T> = Result<T, RtspServerError>;

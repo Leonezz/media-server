@@ -21,6 +21,8 @@ use rustls::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::bytes::{Buf as _, Bytes, BytesMut};
 
+use yams_diagnostics::{ResultExt, frame, reason};
+
 use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     tap::{TapEvent, TapHandshakeEvent, WireTap},
@@ -156,10 +158,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsClientStream<S> {
         rustls_cfg: Arc<ClientConfig>,
         tap: &mut T,
     ) -> ClientUtilsResult<Self> {
-        let server_name = ServerName::try_from(host.to_owned())
-            .map_err(|e| ClientUtilsError::Tls(format!("invalid TLS server name '{host}': {e}")))?;
-        let conn = ClientConnection::new(rustls_cfg, server_name)
-            .map_err(|e| ClientUtilsError::Tls(format!("TLS client init failed: {e}")))?;
+        let server_name = ServerName::try_from(host.to_owned()).at(ClientUtilsError::ServerName)?;
+        let conn = ClientConnection::new(rustls_cfg, server_name).at(ClientUtilsError::TlsInit)?;
 
         let mut stream = Self {
             io,
@@ -215,7 +215,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsClientStream<S> {
     async fn complete_handshake(&mut self) -> ClientUtilsResult<()> {
         std::future::poll_fn(|cx| self.poll_handshake(cx))
             .await
-            .map_err(|e| ClientUtilsError::Tls(format!("TLS handshake failed: {e}")))
+            .ctx(ClientUtilsError::TlsHandshake, |err| {
+                frame!("tls.handshake").with_reason(match err.kind() {
+                    io::ErrorKind::UnexpectedEof => reason!("tls.eof"),
+                    io::ErrorKind::InvalidData => reason!("tls.invalid_data"),
+                    _ => reason!("tls.io"),
+                })
+            })
     }
 
     fn drain_conn_writes(&mut self) -> io::Result<()> {

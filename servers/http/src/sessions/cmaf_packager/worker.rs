@@ -86,7 +86,7 @@ pub(super) async fn run_packager_loop(
                 StreamCenterError::InvalidLayer(_) => "invalid_layer",
                 _ => "subscribe_failed",
             };
-            handle.set_failed(TerminalReason::from_stream_center(err));
+            handle.set_failed(TerminalReason::from_stream_center(err, "subscribe"));
             guard.exit = PackagerExit::Failed(close_reason);
             return;
         }
@@ -129,7 +129,7 @@ pub(super) async fn run_packager_loop(
             return;
         }
         Err(InitialCodecError::Probe(LookaheadError::StreamCenter(err))) => {
-            handle.set_failed(TerminalReason::from_stream_center(err));
+            handle.set_failed(TerminalReason::from_stream_center(err, "lookahead"));
             guard.exit = PackagerExit::Failed("stream_error");
             return;
         }
@@ -152,7 +152,7 @@ pub(super) async fn run_packager_loop(
     let mut segmenter = match CmafSegmenter::new(seg_cfg) {
         Ok(s) => s,
         Err(err) => {
-            handle.set_failed(TerminalReason::from_mp4_adapter(err));
+            handle.set_failed(TerminalReason::from_mp4_adapter(err, "initialize"));
             guard.exit = PackagerExit::Failed("segmenter_init_failed");
             return;
         }
@@ -168,7 +168,7 @@ pub(super) async fn run_packager_loop(
                 let _ = apply_events(handle, &guard.obs, events);
             }
             Err(err) => {
-                handle.set_failed(TerminalReason::from_mp4_adapter(err));
+                handle.set_failed(TerminalReason::from_mp4_adapter(err, "lookahead"));
                 guard.exit = PackagerExit::Failed("mux_error");
                 return;
             }
@@ -207,11 +207,15 @@ pub(super) async fn run_packager_loop(
                                     && last_keyframe_req.elapsed() >= KEYFRAME_RECOVERY_COOLDOWN
                                 {
                                     last_keyframe_req = tokio::time::Instant::now();
-                                    let _ = subscription.request_keyframe();
+                                    if let Err(error) = subscription.request_keyframe() {
+                                        yams_diagnostics::log_failure!(DEBUG, "cmaf.request_keyframe", &error,
+                                            error.reason(), "CMAF keyframe request was not delivered",
+                                            instance_id = handle.instance_id(), active_parts = active_parts);
+                                    }
                                 }
                             }
                             Err(err) => {
-                                handle.set_failed(TerminalReason::from_mp4_adapter(err));
+                                handle.set_failed(TerminalReason::from_mp4_adapter(err, "live"));
                                 guard.exit = PackagerExit::Failed("mux_error");
                                 break;
                             }
@@ -236,14 +240,14 @@ pub(super) async fn run_packager_loop(
                                     && !handle.config().eos_grace().is_zero();
                             }
                             Err(err) => {
-                                handle.set_failed(TerminalReason::from_mp4_adapter(err));
+                                handle.set_failed(TerminalReason::from_mp4_adapter(err, "eof"));
                                 guard.exit = PackagerExit::Failed("mux_eos_error");
                             }
                         }
                         break;
                     }
                     Err(err) => {
-                        handle.set_failed(TerminalReason::from_stream_center(err));
+                        handle.set_failed(TerminalReason::from_stream_center(err, "receive"));
                         guard.exit = PackagerExit::Failed("stream_error");
                         break;
                     }

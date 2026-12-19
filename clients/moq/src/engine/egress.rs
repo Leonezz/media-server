@@ -179,7 +179,7 @@ impl Publisher {
 impl<T: WireTap> MoqClientEngine<T> {
     pub(super) fn fail_publish(&mut self, error: PublishFailure) {
         if self.publisher.failure.is_none() {
-            self.publisher.failure = Some(error);
+            self.publisher.failure = Some(error.clone());
             self.pending_events
                 .push(MoqClientEngineEvent::PublishFailed(error));
         }
@@ -310,7 +310,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Push a [`MediaFrame`] for outbound packaging and transmission (in `MoqSessionMode::Push`).
     pub fn push_frame(&mut self, now: Instant, frame: &MediaFrame) -> MoqClientResult<()> {
-        if let Some(error) = self.publisher.failure {
+        if let Some(error) = self.publisher.failure.clone() {
             return Err(error.into());
         }
         if self.publisher.drain.is_some() {
@@ -397,7 +397,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             } else {
                 let ended = matches!(ev, MoqEgressEvent::GroupEnded { .. });
                 if let Err(error) = self.dispatch_egress_event(now, ev) {
-                    self.publisher.failure = Some(error);
+                    self.publisher.failure = Some(error.clone());
                     return Err(error.into());
                 }
                 if ended {
@@ -406,7 +406,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
         }
         self.drive(now);
-        if let Some(error) = self.publisher.failure {
+        if let Some(error) = self.publisher.failure.clone() {
             return Err(error.into());
         }
         Ok(())
@@ -555,16 +555,23 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
         ) && obj.track == MoqStandardTrackKind::Audio;
 
-        let accepted = self.driver.moqt_mut().is_some_and(|moqt| {
+        let accepted = self.driver.moqt_mut().map(|moqt| {
             if use_datagram {
                 moqt.send_datagram_object(alias, obj)
             } else {
                 moqt.send_subgroup_object(alias, obj, group_order)
             }
         });
-        if !accepted {
-            self.fail_publish(PublishFailure::ObjectUnavailable);
-            return;
+        match accepted {
+            Some(Ok(true)) => {}
+            Some(Err(error)) => {
+                self.fail_publish(PublishFailure::Encoding(error.into()));
+                return;
+            }
+            Some(Ok(false)) | None => {
+                self.fail_publish(PublishFailure::ObjectUnavailable);
+                return;
+            }
         }
         self.publisher.submitted.insert(
             obj.track,

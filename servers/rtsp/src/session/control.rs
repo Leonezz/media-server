@@ -27,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::Instrument;
 use utils::random::{random_u32, uniform_random_f64};
 use uuid::Uuid;
+use yams_diagnostics::{ContextError, frame, log_failure};
 
 use super::{ActiveRtspRole, RtspSession, udp::UdpPair};
 use crate::{
@@ -57,7 +58,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             self.cleanup_stream_role().await?;
             Err(AuthError::forbidden("expired grant").into())
         } else {
-            result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RTSP control timed out"))?
+            result.map_err(|elapsed| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    ContextError::with_frame(
+                        elapsed,
+                        frame!(
+                            "rtsp.control",
+                            method = <&'static str>::from(&request.method())
+                        ),
+                    ),
+                )
+            })?
         };
         let response = match res {
             Ok(resp) => resp,
@@ -77,12 +89,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             Err(RtspServerError::Parameters(_)) => {
                 rtsp_server_simple_response(RtspStatus::BadRequest)
             }
-            Err(RtspServerError::StreamCenterError(StreamCenterError::StreamNotFound(s))) => {
-                tracing::error!("rtsp stream not found: {:?}", s);
+            Err(RtspServerError::StreamCenterError(StreamCenterError::StreamNotFound(_))) => {
                 rtsp_server_simple_response(RtspStatus::NotFound)
             }
-            Err(RtspServerError::StreamCenterError(StreamCenterError::DuplicateStream(err))) => {
-                tracing::error!("rtsp stream already published: {:?}", err);
+            Err(RtspServerError::StreamCenterError(StreamCenterError::DuplicateStream(_))) => {
                 rtsp_server_simple_response(RtspStatus::BadRequest)
             }
             Err(RtspServerError::StreamCenterError(StreamCenterError::Busy)) => {
@@ -97,8 +107,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             Err(RtspServerError::RtpAdapter(_)) if request.method() == RtspMethod::Setup => {
                 rtsp_server_simple_response(RtspStatus::UnsupportedMediaType)
             }
-            Err(_) => {
-                tracing::error!("error processing rtsp control request");
+            Err(error) => {
+                log_failure!(
+                    ERROR,
+                    "rtsp.control",
+                    &error,
+                    error.reason(),
+                    "RTSP control request failed",
+                    session_id = self.session_id(),
+                    method = tracing::field::display(request.method()),
+                    cseq = request.headers().cseq(),
+                    status = 500
+                );
                 rtsp_server_simple_response(RtspStatus::InternalServerError)
             }
         };
@@ -113,7 +133,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 self.flush_tcp(),
             )
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PLAY response stalled"))??;
+            .map_err(|elapsed| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    ContextError::with_frame(elapsed, frame!("rtsp.flush_play")),
+                )
+            })??;
         }
         Ok(())
     }

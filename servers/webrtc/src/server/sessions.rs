@@ -182,7 +182,7 @@ impl Sessions {
         let task = match result {
             Ok((id, ())) => id,
             Err(err) => {
-                tracing::warn!(%err,"WebRTC session failed");
+                yams_diagnostics::log_task_exit!("webrtc.session", &err);
                 err.id()
             }
         };

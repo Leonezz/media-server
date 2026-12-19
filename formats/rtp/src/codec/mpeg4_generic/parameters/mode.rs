@@ -21,7 +21,7 @@ impl FromStr for Mode {
             "celp-vbr" => Ok(Self::CELPvbr),
             "aac-lbr" => Ok(Self::AAClbr),
             "aac-hbr" => Ok(Self::AAChbr),
-            _ => Err(RtpMpeg4Error::InvalidMode(s.to_owned())),
+            _ => Err(RtpMpeg4Error::InvalidMode),
         }
     }
 }

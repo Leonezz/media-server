@@ -774,7 +774,9 @@ async fn publication_rejects_oversize_before_waiting_and_preserves_the_frame() {
         publisher.reserve(&frame).await,
         Err(ReserveError::FrameTooLarge)
     ));
-    let Err(PublishError::FrameTooLarge(frame)) = publisher.try_send(frame) else {
+    let rejected = publisher.try_send(frame).unwrap_err();
+    assert_eq!(format!("{rejected:?}"), "frame exceeds publication budget");
+    let PublishError::FrameTooLarge(frame) = rejected else {
         panic!("missing frame-too-large error")
     };
     assert_eq!(frame.payload_bytes_len(), 16 * 1024 * 1024);

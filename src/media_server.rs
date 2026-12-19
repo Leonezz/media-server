@@ -14,7 +14,7 @@ fn main() {
     let config = yam_server::config::AppConfig::load(yam_server::cli::AppCli::parse())
         .and_then(|config| config.validate().map(|()| config))
         .unwrap_or_else(|err| {
-            eprintln!("invalid configuration: {err}");
+            eprintln!("invalid configuration: {}", err.public_message());
             process::exit(1);
         });
     let worker_idx = AtomicUsize::new(0);
@@ -25,7 +25,10 @@ fn main() {
             format!("yams-worker-{id}")
         })
         .build()
-        .expect("failed to build tokio multi-thread runtime");
+        .unwrap_or_else(|error| {
+            eprintln!("failed to build the server runtime ({:?})", error.kind());
+            process::exit(1);
+        });
 
     runtime.block_on(async_main(config));
 }
@@ -41,13 +44,23 @@ async fn async_main(config: yam_server::config::AppConfig) {
         });
     if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
         eprintln!("logger initialization failed: {err}");
+        otlp.shutdown().await;
         process::exit(1);
     }
 
     let outcome = yam_server::app_run_with_observability(config, obs_hub).await;
+    if let Err(error) = &outcome {
+        yams_diagnostics::log_failure!(
+            ERROR,
+            "server.run",
+            error,
+            error.reason(),
+            "Media server terminated unexpectedly"
+        );
+        eprintln!("media server failed: {}", error.public_message());
+    }
     otlp.shutdown().await;
-    if let Err(err) = outcome {
-        eprintln!("media server failed: {err}");
+    if outcome.is_err() {
         process::exit(1);
     }
 }

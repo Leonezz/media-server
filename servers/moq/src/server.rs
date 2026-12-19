@@ -58,7 +58,7 @@ fn reap_session(
     let generation = match result {
         Ok((id, ())) => id,
         Err(error) => {
-            tracing::warn!(%error, "MoQ session task failed");
+            yams_diagnostics::log_task_exit!("moq.session", &error);
             error.id()
         }
     };
@@ -236,7 +236,7 @@ impl PreparedMoqServer {
         drop(ep_rx);
         while let Some(result) = tasks.join_next().await {
             if let Err(err) = result {
-                tracing::warn!(%err, "MoQ session shutdown failed");
+                yams_diagnostics::log_task_exit!("moq.shutdown", &err);
             }
         }
         shutdown_result

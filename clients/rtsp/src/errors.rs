@@ -6,7 +6,9 @@ use rtp_formats::errors::RtpError;
 use rtp_session::errors::RtpSessionError;
 use rtsp_formats::{consts::status::RtspStatus, errors::RtspMessageError};
 use thiserror::Error;
+use yams_diagnostics::with_context;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum RtspClientError {
     #[error("io error: {0}")]
@@ -21,8 +23,17 @@ pub enum RtspClientError {
     #[error("rtsp framing error: {0}")]
     RtspMessage(#[from] RtspMessageError),
 
+    #[context]
     #[error("invalid RTSP session description")]
-    InvalidSdp,
+    ParseSdp,
+
+    #[context]
+    #[error("invalid RTSP track description")]
+    SelectTrack,
+
+    #[context]
+    #[error("could not construct the RTSP session description")]
+    BuildSdp,
 
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] RtpError),

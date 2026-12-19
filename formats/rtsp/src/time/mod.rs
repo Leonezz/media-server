@@ -47,12 +47,9 @@ impl FromStr for TimeRange {
     type Err = RtspMessageError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (first, second) = s.split_once('=').unwrap_or((s, ""));
-        let (start, end) = second.split_once('-').ok_or_else(|| {
-            RtspMessageError::InvalidSdpRangeAttribute(format!(
-                "invalid npt time format: {}",
-                second
-            ))
-        })?;
+        let (start, end) = second
+            .split_once('-')
+            .ok_or(RtspMessageError::InvalidSdpRangeAttribute)?;
         match first {
             "npt" => Ok(Self {
                 start_time: if start.is_empty() {

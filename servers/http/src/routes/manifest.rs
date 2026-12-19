@@ -99,7 +99,7 @@ where
         match load(authorized).await.map_err(HttpServerError::from) {
             Ok(item) => prepared.push(item),
             // A missing layer must not hide a more specific failure from another layer.
-            Err(HttpServerError::Request(StatusCode::NOT_FOUND)) if failure.is_some() => {}
+            Err(error) if error.status() == StatusCode::NOT_FOUND && failure.is_some() => {}
             Err(err) => failure = Some(err),
         }
     }

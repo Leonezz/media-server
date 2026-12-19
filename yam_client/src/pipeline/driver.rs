@@ -112,7 +112,7 @@ impl Outcomes {
             return Err(err);
         }
         if self.premature_close {
-            return Err(ClientError::Encoder("sink closed during delivery".into()));
+            return Err(ClientError::SinkClosed);
         }
         if let Some(err) = self.cancelled {
             return Err(err);

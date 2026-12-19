@@ -6,6 +6,46 @@ use tokio_util::bytes::Bytes;
 use super::*;
 
 #[test]
+fn malformed_video_retains_the_adapter_error_and_safe_rtmp_position() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/cam?token=PRIVATE_TOKEN").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    let error = engine
+        .handle_inbound_media(
+            now,
+            123,
+            RtmpUserMessageBody::Video {
+                payload: Bytes::from_static(&[0x17]),
+            },
+            &ChunkUnits::new(),
+            &mut NoopTap,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::errors::RtmpClientError::FlvAdapter(_)
+    ));
+    assert!(find_source::<flv_adapter::errors::FlvAdapterError>(&error).is_some());
+    let output = DiagnosticReport::capture(&error).to_string();
+    for expected in [
+        "rtmp.demux",
+        "tag_type=9",
+        "timestamp_ms=123",
+        "payload_bytes=1",
+        "media.rs",
+    ] {
+        assert!(output.contains(expected), "{output}");
+    }
+    assert!(!output.contains("PRIVATE_"));
+}
+
+#[test]
 fn peer_command_errors_never_echo_request_fields() {
     use crate::errors::RtmpClientError;
     use rtmp_formats::commands::{OnStatusCommand, RtmpS2CCommands};

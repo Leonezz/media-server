@@ -16,6 +16,7 @@ cpu-profiling = ["cpu-stats", "observability/cpu-profiling", "http-server/cpu-pr
 otlp = ["observability/otlp", "http-server/otlp"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["net", "rt", "signal", "sync", "time", "macros"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

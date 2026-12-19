@@ -140,8 +140,12 @@ fn spawn_cancel_bridge<C: Send + 'static>(
     }))
 }
 
+#[track_caller]
 fn join_result<T>(res: Result<ClientResult<T>, tokio::task::JoinError>) -> ClientResult<T> {
-    res.map_err(|e| ClientError::Encoder(format!("pipeline task failed: {e}")))?
+    match res {
+        Ok(result) => result,
+        Err(error) => Err(ClientError::task_failure(error)),
+    }
 }
 
 async fn finish_sinks(

@@ -17,8 +17,9 @@ use flv_formats::tag::{
     },
 };
 use media_core::MediaFrame;
-use tracing::debug_span;
 use wire_codec::{NaluPackaging, WireEncode, WireEncodeWith};
+
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     errors::{FlvAdapterError, FlvAdapterResult},
@@ -123,7 +124,6 @@ fn encode_frame(
                 audio_format.channels,
                 dts_ns,
             );
-            let _span = debug_span!("audio_config", ?frame_info).entered();
             FLVTagBody::Audio {
                 header: audio_header(&frame_info, mod_ex)?,
                 body: match config.as_ref() {
@@ -151,10 +151,14 @@ fn encode_frame(
                 .encode_with_to_bytes(NaluPackaging::LengthPrefixed {
                     len_bytes: nalu_size_length,
                 })
-                .map_err(|err| {
-                    FlvAdapterError::RemuxFailed(format!(
-                        "remux from video frame to flv video tag failed: {err}"
-                    ))
+                .ctx(FlvAdapterError::EncodeVideo, |err| {
+                    frame!(
+                        "flv.encode_video",
+                        dts_ns,
+                        len_bytes = nalu_size_length,
+                        codec = frame_info.codec_id.get_codec_name()
+                    )
+                    .with_reason(err.diagnostic())
                 })?;
             FLVTagBody::Video { header, body }
         }
@@ -232,7 +236,6 @@ fn video_config(
         FrameType::SequenceStart,
         MediaFrameTimestamp::with_timestamp_nano(dts_ns),
     );
-    let _span = debug_span!("video_config", ?frame_info).entered();
     let header = match config {
         VideoConfig::H264(_) => video_header(&frame_info, mod_ex)?,
         _ => VideoTagHeader::Enhanced(ExVideoTagHeader::single_track(

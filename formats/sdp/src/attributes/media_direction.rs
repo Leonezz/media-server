@@ -32,10 +32,7 @@ impl FromStr for MediaDirection {
             "recvonly" => Ok(Self::RecvOnly),
             "sendonly" => Ok(Self::SendOnly),
             "inactive" => Ok(Self::Inactive),
-            _ => Err(SDPError::InvalidAttributeLine(format!(
-                "unknown media direction: {}",
-                s,
-            ))),
+            _ => Err(SDPError::InvalidAttributeLine("direction")),
         }
     }
 }

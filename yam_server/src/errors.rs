@@ -1,5 +1,9 @@
 use thiserror::Error;
+use yams_diagnostics::{
+    ContextError, Diagnostic, DiagnosticReport, Reason, find_source, frame, reason, with_context,
+};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("invalid {field} ({origin}): {reason}")]
@@ -8,29 +12,70 @@ pub enum AppError {
         origin: &'static str,
         reason: &'static str,
     },
-    #[error("{name} failed: {source}")]
+    #[context]
+    #[error("cannot read configuration file")]
+    ReadConfig,
+    #[error("{name} failed")]
     Service {
         name: &'static str,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: ContextError,
     },
     #[error("{0} exited unexpectedly")]
     UnexpectedExit(&'static str),
-    #[error("service task failed: {0}")]
-    Task(#[from] tokio::task::JoinError),
-    #[error("shutdown signal failed: {0}")]
-    Signal(std::io::Error),
+    #[context(from = tokio::task::JoinError)]
+    #[error("service task failed")]
+    Task,
+    #[context]
+    #[error("shutdown signal failed")]
+    Signal,
     #[error("timed out shutting down services")]
     ShutdownTimeout,
 }
 
 impl AppError {
-    pub(crate) fn service<E: std::error::Error + Send + Sync + 'static>(
+    #[track_caller]
+    pub(crate) fn service(
         name: &'static str,
-    ) -> impl FnOnce(E) -> Self {
-        move |source| Self::Service {
+        stage: &'static str,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::Service {
             name,
-            source: Box::new(source),
+            source: ContextError::with_frame(
+                source,
+                frame!("server.service", service = name, stage),
+            ),
+        }
+    }
+
+    pub fn reason(&self) -> Reason {
+        if let Some(reason) = find_source::<std::io::Error>(self).and_then(Diagnostic::diagnostic) {
+            return reason;
+        }
+        match self {
+            Self::InvalidConfig { .. } => reason!("server.invalid_config"),
+            Self::ReadConfig(_) => reason!("server.read_config"),
+            Self::Service { .. } => reason!("server.service"),
+            Self::UnexpectedExit(name) => reason!("server.unexpected_exit", service = *name),
+            Self::Task(_) => match find_source::<tokio::task::JoinError>(self) {
+                Some(error) if error.is_cancelled() => reason!("task.cancelled"),
+                Some(_) => reason!("task.panicked"),
+                None => reason!("task.failure"),
+            },
+            Self::Signal(_) => reason!("server.signal"),
+            Self::ShutdownTimeout => reason!("server.shutdown_timeout"),
+        }
+    }
+
+    /// Command-line text never formats an arbitrary service error or panic payload.
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::InvalidConfig { .. } => self.to_string(),
+            _ => format!(
+                "{} ({})",
+                self,
+                DiagnosticReport::capture(self).with_fallback(self.reason())
+            ),
         }
     }
 }

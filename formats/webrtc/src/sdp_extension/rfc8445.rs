@@ -101,11 +101,7 @@ impl SdpAttributeExtension for IceLite {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => Ok(Self),
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }
@@ -132,16 +128,13 @@ impl SdpAttributeExtension for IceUfrag {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for ice-ufrag".to_owned())
-                })?;
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
                 Ok(Self(raw.trim().to_owned()))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }
@@ -168,16 +161,13 @@ impl SdpAttributeExtension for IcePwd {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for ice-pwd".to_owned())
-                })?;
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
                 Ok(Self(raw.trim().to_owned()))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }
@@ -271,20 +261,17 @@ impl SdpAttributeExtension for IceOptions {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for ice-options".to_owned())
-                })?;
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
                 let opts = raw
                     .split_whitespace()
                     .map(|tok| tok.parse::<IceOption>().expect("infallible"))
                     .collect();
                 Ok(Self(opts))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }
@@ -792,16 +779,14 @@ impl SdpAttributeExtension for Candidate {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for candidate".to_owned())
-                })?;
-                raw.parse().map_err(SDPError::InvalidAttributeExtension)
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
+                raw.parse()
+                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }

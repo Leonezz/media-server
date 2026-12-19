@@ -16,6 +16,8 @@ use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 use wire_codec::{NaluPackaging, WireDecode};
 
+use yams_diagnostics::{Diagnostic, ResultExt, find_source, frame};
+
 use super::{FlvDemuxState, VideoTracks, timestamp_ns};
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
 
@@ -103,8 +105,33 @@ impl FlvDemuxState {
         let codec_id = info.codec_id;
         match info.packet_type {
             VideoPacketType::SequenceStart => {
-                let config = decode_config(codec_id, body)?;
-                config.validate_parameter_sets()?;
+                let config = decode_config(codec_id, body).ctx(
+                    FlvAdapterError::DecodeVideoConfig,
+                    |err| {
+                        frame!(
+                            "flv.decode_video_config",
+                            track_id,
+                            dts_ms,
+                            codec = codec_id.get_codec_name()
+                        )
+                        .with_reason(
+                            find_source::<wire_codec::WireCodecError>(err)
+                                .and_then(Diagnostic::diagnostic),
+                        )
+                    },
+                )?;
+                config.validate_parameter_sets().ctx(
+                    FlvAdapterError::DecodeVideoConfig,
+                    |err| {
+                        frame!(
+                            "flv.validate_video_config",
+                            track_id,
+                            dts_ms,
+                            codec = codec_id.get_codec_name()
+                        )
+                        .with_reason(err.diagnostic())
+                    },
+                )?;
                 Ok(Some(MediaFrame::VideoConfig {
                     timestamp_nano,
                     config: Box::new(config),
@@ -133,11 +160,14 @@ impl FlvDemuxState {
                         len_bytes: self.video_nalu_length_for(track_id),
                     },
                 )
-                .map_err(|err| {
-                    FlvAdapterError::RemuxFailed(format!(
-                        "demux video nalus for codec id: {:?} failed: {}",
-                        codec_id, err
-                    ))
+                .ctx(FlvAdapterError::DecodeVideo, |err| {
+                    frame!(
+                        "flv.decode_video",
+                        track_id,
+                        dts_ms,
+                        codec = codec_id.get_codec_name()
+                    )
+                    .with_reason(err.diagnostic())
                 })?;
                 let frame_type = if info.packet_type == VideoPacketType::SequenceEnd {
                     FrameType::SequenceEnd
@@ -191,6 +221,5 @@ fn decode_config(codec_id: VideoCodecCommon, body: Bytes) -> FlvAdapterResult<Vi
             )));
         }
     };
-    tracing::debug!("got video config: {:#?}", video_config);
     Ok(video_config)
 }

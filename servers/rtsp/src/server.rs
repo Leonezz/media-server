@@ -2,6 +2,7 @@ use observability::ObservabilityHub;
 use server_utils::{auth::AdmissionService, tcp::serve_tcp};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::log_failure;
 
 use crate::{
     errors::{RtspServerError, RtspServerResult},
@@ -61,7 +62,6 @@ impl RtspServer {
         let listener = self.listener;
         self.auth.check_listener(listener.local_addr()?.ip())?;
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
-            let _ = tcp_stream.set_nodelay(true);
             tracing::info!("got new rtsp connection, peer addr: {}", addr);
 
             let session_obs = RtspSessionObs::register(&self.obs_hub, addr);
@@ -77,7 +77,8 @@ impl RtspServer {
                 let reason = tokio::select! {
                     _ = shutdown.cancelled() => {
                         if let Err(error) = session.cleanup_stream_role().await {
-                            tracing::warn!(%error, %addr, "rtsp role closure was not confirmed");
+                            log_failure!(WARN, "rtsp.cleanup", &error, error.reason(), "RTSP role closure was not confirmed",
+                                session_id = session.session_id());
                         }
                         "server_shutdown"
                     }
@@ -88,10 +89,11 @@ impl RtspServer {
                                 tracing::info!(%addr, "rtsp session gracefully closed");
                             }
                             Err(error) if is_peer_disconnect(&error) => {
-                                tracing::info!(%error, %addr, "rtsp session closed by peer");
+                                tracing::debug!(session_id = session.session_id(), "RTSP peer closed");
                             }
                             Err(error) => {
-                                tracing::error!(%error, %addr, "rtsp session exit with error");
+                                log_failure!(ERROR, "rtsp.session", &error, error.reason(), "RTSP session failed",
+                                    session_id = session.session_id());
                             }
                         }
                         reason

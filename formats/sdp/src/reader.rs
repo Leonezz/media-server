@@ -67,10 +67,7 @@ impl SessionDescriptionReader {
     ) -> SDPResult<Sdp> {
         let text = c.remaining_str();
         if text.is_empty() {
-            return Err(SDPError::InvalidPayload(format!(
-                "payload is empty: {}",
-                text
-            )));
+            return Err(SDPError::InvalidPayload("payload is empty"));
         }
 
         let mut line_count = 0usize;
@@ -80,18 +77,12 @@ impl SessionDescriptionReader {
                 continue;
             }
             if trimmed.len() < 3 && raw_line.trim_start().trim_end_matches('\r') != "s= " {
-                return Err(SDPError::InvalidPayload(format!(
-                    "too short lines found in payload, {}",
-                    text
-                )));
+                return Err(SDPError::InvalidPayload("line too short"));
             }
             line_count += 1;
         }
         if line_count < 4 {
-            return Err(SDPError::InvalidPayload(format!(
-                "too few lines: {}, {}",
-                line_count, text
-            )));
+            return Err(SDPError::InvalidPayload("too few lines"));
         }
 
         let mut session_attr_idx = 0u32;
@@ -134,17 +125,7 @@ impl SessionDescriptionReader {
     fn expect_prefix<'a>(line: &'a str, expected: &[u8; 2]) -> SDPResult<&'a str> {
         let bytes = line.as_bytes();
         if bytes.len() < 2 || &bytes[..2] != expected {
-            let (g0, g1) = (
-                bytes.first().copied().unwrap_or(b'?'),
-                bytes.get(1).copied().unwrap_or(b'?'),
-            );
-            return Err(SDPError::SyntaxError(format!(
-                "expect line type: {}{}, got: {}{}",
-                std::ascii::escape_default(expected[0]),
-                std::ascii::escape_default(expected[1]),
-                std::ascii::escape_default(g0),
-                std::ascii::escape_default(g1),
-            )));
+            return Err(SDPError::SyntaxError("unexpected line prefix"));
         }
         Ok(&line[2..])
     }
@@ -162,9 +143,11 @@ impl SessionDescriptionReader {
         c: &mut C,
         expected: &[u8; 2],
     ) -> SDPResult<(&'a str, &'a str)> {
-        let line = c.next_non_empty_trimmed_line().ok_or_else(|| {
-            SDPError::InvalidPayload("unexpected EOF while reading SDP line".to_owned())
-        })?;
+        let line = c
+            .next_non_empty_trimmed_line()
+            .ok_or(SDPError::InvalidPayload(
+                "unexpected EOF while reading SDP line",
+            ))?;
         let val = Self::expect_prefix(line, expected)?;
         Ok((line, val))
     }
@@ -179,11 +162,7 @@ impl SessionDescriptionReader {
             return Ok(());
         };
         if !expected_types.contains(&&line_type) {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid line type: {}{} in current context",
-                std::ascii::escape_default(line_type[0]),
-                std::ascii::escape_default(line_type[1])
-            )));
+            return Err(SDPError::SyntaxError("line out of order"));
         }
         self.read_state = match &line_type {
             b"i=" => SessionDescriptionReadState::SessionInformation,
@@ -196,12 +175,8 @@ impl SessionDescriptionReader {
             b"k=" => SessionDescriptionReadState::SessionKey,
             b"a=" => SessionDescriptionReadState::SessionAttribute,
             b"m=" => SessionDescriptionReadState::MediaField,
-            t => {
-                return Err(SDPError::SyntaxError(format!(
-                    "invalid line type: {}{} in current context",
-                    std::ascii::escape_default(t[0]),
-                    std::ascii::escape_default(t[1])
-                )));
+            _ => {
+                return Err(SDPError::SyntaxError("line out of order"));
             }
         };
         Ok(())
@@ -211,9 +186,7 @@ impl SessionDescriptionReader {
         let f = &Sdp::F;
         let (_line, val) = Self::next_line_with_prefix(c, b"v=")?;
         self.session_description.version =
-            c.parse_uint_str::<u32, _, _>(f.version, val, |err| {
-                SDPError::SyntaxError(format!("parse version failed: {}, {}", val, err))
-            })?;
+            c.parse_uint_str::<u32, _, _>(f.version, val, |err| SDPError::integer("version", err))?;
         self.read_state = SessionDescriptionReadState::Origin;
         Ok(())
     }
@@ -225,21 +198,15 @@ impl SessionDescriptionReader {
         let origin = c.scope_str(f.origin, line, |oc| {
             let fields: Vec<&'a str> = val.split_whitespace().collect();
             if fields.len() != 6 {
-                return Err(SDPError::SyntaxError(format!(
-                    "invalid origin line, fields count is not 6: {}",
-                    val,
-                )));
+                return Err(SDPError::SyntaxError("invalid origin line"));
             }
             let user_name = oc.record_str(of.user_name, fields[0]).to_owned();
             let session_id = oc.parse_uint_str::<u64, _, _>(of.session_id, fields[1], |err| {
-                SDPError::SyntaxError(format!("parse session id failed: {}, {}", fields[1], err))
+                SDPError::integer("session_id", err)
             })?;
             let session_version =
                 oc.parse_uint_str::<u64, _, _>(of.session_version, fields[2], |err| {
-                    SDPError::SyntaxError(format!(
-                        "parse session version failed: {}, {}",
-                        fields[2], err
-                    ))
+                    SDPError::integer("session_version", err)
                 })?;
             let net_type = oc.try_map_str(of.net_type, fields[3], |s| {
                 Ok::<_, SDPError>(SDPNetType::from(s))
@@ -323,10 +290,7 @@ impl SessionDescriptionReader {
         let cf = &SDPConnectionInformation::F;
         let fields: Vec<&'a str> = text.split_whitespace().collect();
         if fields.len() < 3 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid connection information line, too few fields: {}",
-                text
-            )));
+            return Err(SDPError::SyntaxError("invalid connection information line"));
         }
 
         let net_type = c.try_map_str(cf.net_type, fields[0], |s| {
@@ -347,10 +311,7 @@ impl SessionDescriptionReader {
         }
         let addr_parts: Vec<&'a str> = fields[2].split('/').collect();
         if addr_parts.len() < 2 || addr_parts.len() > 3 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid connection address field: {}, full line: {}",
-                fields[2], text
-            )));
+            return Err(SDPError::SyntaxError("invalid connection address field"));
         }
         result.connection_address.address = c.record_str(cf.address, addr_parts[0]).to_owned();
         if result
@@ -360,19 +321,13 @@ impl SessionDescriptionReader {
             .is_ok()
         {
             let ttl = c.parse_uint_str::<u8, _, _>(cf.ttl, addr_parts[1], |err| {
-                SDPError::SyntaxError(format!(
-                    "parse connection ttl failed: {}, {}",
-                    addr_parts[1], err
-                ))
+                SDPError::integer("connection_ttl", err)
             })?;
             result.connection_address.ttl = Some(ttl.into());
             if addr_parts.len() == 3 {
                 let number_addr =
                     c.parse_uint_str::<u64, _, _>(cf.range, addr_parts[2], |err| {
-                        SDPError::SyntaxError(format!(
-                            "parse connection address range failed: {}, {}",
-                            addr_parts[2], err
-                        ))
+                        SDPError::integer("connection_address_range", err)
                     })?;
                 result.connection_address.range = Some(number_addr);
             }
@@ -383,16 +338,10 @@ impl SessionDescriptionReader {
             .is_ok()
         {
             if addr_parts.len() == 3 {
-                return Err(SDPError::SyntaxError(format!(
-                    "invalid connection address field: {}, full line: {}",
-                    fields[2], text
-                )));
+                return Err(SDPError::SyntaxError("invalid connection address field"));
             }
             let number_addr = c.parse_uint_str::<u64, _, _>(cf.range, addr_parts[1], |err| {
-                SDPError::SyntaxError(format!(
-                    "parse connection address range failed: {}, {}",
-                    addr_parts[1], err
-                ))
+                SDPError::integer("connection_address_range", err)
             })?;
             result.connection_address.range = Some(number_addr);
         }
@@ -417,14 +366,11 @@ impl SessionDescriptionReader {
         let bf = &SDPBandWidthInformation::F;
         let parts: Vec<&'a str> = text.split(':').collect();
         if parts.len() != 2 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid bandwidth line: {}",
-                text
-            )));
+            return Err(SDPError::SyntaxError("invalid bandwidth line"));
         }
         let bw_type = c.parse_from_str::<SDPBandwidthType, _, _>(bf.bw_type, parts[0], |e| e)?;
         let bandwidth = c.parse_uint_str::<u64, _, _>(bf.bandwidth, parts[1], |err| {
-            SDPError::SyntaxError(format!("parse bandwidth failed: {}, {}", parts[1], err))
+            SDPError::integer("bandwidth", err)
         })?;
         Ok(SDPBandWidthInformation { bw_type, bandwidth })
     }
@@ -442,45 +388,32 @@ impl SessionDescriptionReader {
 
     fn parse_typed_time(text: &str) -> SDPResult<i64> {
         if text.is_empty() {
-            return Err(SDPError::SyntaxError(
-                "empty str should not be typed time".to_owned(),
-            ));
+            return Err(SDPError::SyntaxError("empty str should not be typed time"));
         }
         const TYPED_TIME_OFFSETS: [char; 4] = ['d', 'h', 'm', 's'];
         let last_char = text.chars().last().unwrap();
         if !TYPED_TIME_OFFSETS.contains(&last_char) {
-            return text.parse().map_err(|err| {
-                SDPError::SyntaxError(format!("parse time field failed: {}, {}", text, err))
-            });
+            return text
+                .parse()
+                .map_err(|err| SDPError::integer("time_field", err));
         }
 
         let unit_number: i64 = text
             .strip_suffix(TYPED_TIME_OFFSETS)
             .unwrap()
             .parse()
-            .map_err(|err| {
-                SDPError::SyntaxError(format!("parse time unit number failed: {}, {}", text, err))
-            })?;
+            .map_err(|err| SDPError::integer("time_unit_number", err))?;
 
         match last_char {
-            'd' => unit_number.checked_mul(86400).ok_or_else(|| {
-                SDPError::IntegerOverflow(format!(
-                    "multiply {} with {} as i64 overflow",
-                    unit_number, 86400
-                ))
-            }),
-            'h' => unit_number.checked_mul(3600).ok_or_else(|| {
-                SDPError::IntegerOverflow(format!(
-                    "multiply {} with {} as i64 overflow",
-                    unit_number, 3600
-                ))
-            }),
-            'm' => unit_number.checked_mul(60).ok_or_else(|| {
-                SDPError::IntegerOverflow(format!(
-                    "multiply {} with {} as i64 overflow",
-                    unit_number, 60
-                ))
-            }),
+            'd' => unit_number
+                .checked_mul(86400)
+                .ok_or(SDPError::IntegerOverflow(86400)),
+            'h' => unit_number
+                .checked_mul(3600)
+                .ok_or(SDPError::IntegerOverflow(3600)),
+            'm' => unit_number
+                .checked_mul(60)
+                .ok_or(SDPError::IntegerOverflow(60)),
             's' => Ok(unit_number),
             _ => unreachable!(),
         }
@@ -489,10 +422,7 @@ impl SessionDescriptionReader {
     fn parse_repeat(text: &str) -> SDPResult<SDPRepeatTime> {
         let repeat_fields: Vec<&str> = text.split_whitespace().collect();
         if repeat_fields.len() < 2 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid repeat description line: {}",
-                text
-            )));
+            return Err(SDPError::SyntaxError("invalid repeat description line"));
         }
         let mut offsets: Vec<i64> = Vec::with_capacity(repeat_fields.len() - 2);
         for item in &repeat_fields[2..] {
@@ -509,19 +439,13 @@ impl SessionDescriptionReader {
     fn parse_zone(text: &str) -> SDPResult<Vec<SDPTimeZoneAdjustment>> {
         let zone_fields: Vec<&str> = text.split_whitespace().collect();
         if zone_fields.len() % 2 != 0 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid zone line: {}",
-                text
-            )));
+            return Err(SDPError::SyntaxError("invalid zone line"));
         }
         let mut result: Vec<SDPTimeZoneAdjustment> = Vec::with_capacity(zone_fields.len() / 2);
         for item in zone_fields.chunks(2) {
-            let adjust: i64 = item[0].parse().map_err(|err| {
-                SDPError::SyntaxError(format!(
-                    "parse time zone adjustment failed: {}, {}",
-                    item[0], err
-                ))
-            })?;
+            let adjust: i64 = item[0]
+                .parse()
+                .map_err(|err| SDPError::integer("time_zone_adjustment", err))?;
             result.push(SDPTimeZoneAdjustment {
                 adjustment_time: adjust,
                 offset: Self::parse_typed_time(item[1])?,
@@ -537,20 +461,14 @@ impl SessionDescriptionReader {
         let mut time = c.scope_str_indexed(f.time_information, idx, t_line, |tc| {
             let time_fields: Vec<&'a str> = val.split_whitespace().collect();
             if time_fields.len() != 2 {
-                return Err(SDPError::SyntaxError(format!("invalid time line: {}", val)));
+                return Err(SDPError::SyntaxError("invalid time line"));
             }
             let start_time =
                 tc.parse_uint_str::<u64, _, _>(f.start_time, time_fields[0], |err| {
-                    SDPError::SyntaxError(format!(
-                        "parse start time failed: {}, {}",
-                        time_fields[0], err
-                    ))
+                    SDPError::integer("start_time", err)
                 })?;
             let stop_time = tc.parse_uint_str::<u64, _, _>(f.stop_time, time_fields[1], |err| {
-                SDPError::SyntaxError(format!(
-                    "parse stop time failed: {}, {}",
-                    time_fields[1], err
-                ))
+                SDPError::integer("stop_time", err)
             })?;
             Ok(SDPTimeInformation {
                 start_time,
@@ -574,7 +492,7 @@ impl SessionDescriptionReader {
                 b"z=" => {
                     if time.repeat_times.is_empty() {
                         return Err(SDPError::SyntaxError(
-                            "got zone line without time information or repeat lines".to_owned(),
+                            "got zone line without time information or repeat lines",
                         ));
                     }
                     if !time
@@ -585,7 +503,7 @@ impl SessionDescriptionReader {
                         .is_empty()
                     {
                         return Err(SDPError::SyntaxError(
-                            "got multiple zone line for one repeat line".to_owned(),
+                            "got multiple zone line for one repeat line",
                         ));
                     }
                     let (_z_line, z_val) = Self::next_line_with_prefix(c, b"z=")?;
@@ -619,7 +537,7 @@ impl SessionDescriptionReader {
                 key: Some(key_fields[1].to_owned()),
             });
         }
-        Err(SDPError::SyntaxError(format!("invalid key line: {}", text)))
+        Err(SDPError::SyntaxError("invalid key line"))
     }
 
     fn read_session_key_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
@@ -708,10 +626,7 @@ impl SessionDescriptionReader {
             let media_line = mc.scope_str(mf.media_line, m_line, |mlc| {
                 let fields: Vec<&'a str> = m_val.split_whitespace().collect();
                 if fields.len() < 4 {
-                    return Err(SDPError::SyntaxError(format!(
-                        "invalid media field line: {}",
-                        m_val
-                    )));
+                    return Err(SDPError::SyntaxError("invalid media field line"));
                 }
                 let media_type = mlc.try_map_str(mlf.media_type, fields[0], |s| {
                     Ok::<_, SDPError>(SDPMediaType::from(s))
@@ -744,11 +659,7 @@ impl SessionDescriptionReader {
             let mut attr_idx = 0u32;
             while let Some(prefix) = Self::peek_prefix(mc) {
                 if !allowed.contains(&&prefix) {
-                    return Err(SDPError::SyntaxError(format!(
-                        "invalid line type: {}{} in current context",
-                        std::ascii::escape_default(prefix[0]),
-                        std::ascii::escape_default(prefix[1])
-                    )));
+                    return Err(SDPError::SyntaxError("line out of order"));
                 }
                 match &prefix {
                     b"i=" => {

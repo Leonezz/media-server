@@ -42,16 +42,14 @@ impl SdpAttributeExtension for Fingerprint {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for fingerprint".to_owned())
-                })?;
-                raw.parse().map_err(SDPError::InvalidAttributeExtension)
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
+                raw.parse()
+                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }
@@ -143,18 +141,15 @@ impl SdpAttributeExtension for Setup {
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
             SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t.value.as_deref().ok_or_else(|| {
-                    SDPError::InvalidAttributeExtension("missing value for setup".to_owned())
-                })?;
+                let raw = t
+                    .value
+                    .as_deref()
+                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
                 raw.parse::<SetupRole>()
                     .map(Self)
-                    .map_err(SDPError::InvalidAttributeExtension)
+                    .map_err(|_| SDPError::InvalidAttributeExtension(Self::attr_name()))
             }
-            _ => Err(SDPError::InvalidAttributeExtension(format!(
-                "{} not match {} extension",
-                attr,
-                Self::attr_name()
-            ))),
+            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
 }

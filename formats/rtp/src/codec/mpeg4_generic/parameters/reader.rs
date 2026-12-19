@@ -2,7 +2,7 @@ use crate::codec::mpeg4_generic::{
     errors::RtpMpeg4Error,
     parameters::{mode::Mode, rfc3640::RtpMpeg4Fmtp},
 };
-use std::{fmt::Display, str::FromStr};
+use std::str::FromStr;
 use tokio_util::bytes::Bytes;
 use wire_codec::{StructSchema, TextCursor, TextInspect};
 
@@ -13,15 +13,17 @@ impl TextInspect for RtpMpeg4Fmtp {
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut result = Self::default();
-        fn parse_from_str<E: Display, T: FromStr<Err = E>>(
-            key: &str,
-            value: &str,
-        ) -> Result<T, RtpMpeg4Error> {
-            value.parse().map_err(|err| {
-                RtpMpeg4Error::ParseFromFmtpFailed(format!(
-                    "parse {} from {} failed: {}",
-                    key, value, err
-                ))
+        fn number<
+            'a,
+            N: FromStr<Err = std::num::ParseIntError> + Copy + Into<u64> + wire_codec::InspectLabel,
+        >(
+            cursor: &mut impl TextCursor<'a>,
+            field: wire_codec::FieldSpec,
+            value: &'a str,
+        ) -> Result<N, RtpMpeg4Error> {
+            cursor.parse_uint_str(field, value, |source| RtpMpeg4Error::InvalidInteger {
+                field: field.descriptor().name,
+                source,
             })
         }
         let s = cursor.remaining_str();
@@ -29,22 +31,15 @@ impl TextInspect for RtpMpeg4Fmtp {
             let (key, value) = key_value
                 .trim()
                 .split_once('=')
-                .ok_or_else(|| RtpMpeg4Error::ParseFromFmtpFailed(s.to_owned()))?;
+                .ok_or(RtpMpeg4Error::InvalidFmtp)?;
             match key.to_lowercase().as_str() {
                 "profile-level-id" => {
-                    result.profile_level_id =
-                        cursor
-                            .try_map_str(f.profile_level_id, value, |v| parse_from_str(key, v))?;
+                    result.profile_level_id = number(cursor, f.profile_level_id, value)?;
                 }
                 "config" => {
                     result.config = cursor.try_map_str(f.config, value, |v| {
                         Ok::<_, RtpMpeg4Error>(Bytes::from_owner(
-                            utils::bytes::hex_to_bytes(v).ok_or(
-                                RtpMpeg4Error::ParseFromFmtpFailed(format!(
-                                    "parse fmtp.config from hex string failed: {}",
-                                    v
-                                )),
-                            )?,
+                            utils::bytes::hex_to_bytes(v).ok_or(RtpMpeg4Error::InvalidConfig)?,
                         ))
                     })?;
                 }
@@ -52,92 +47,56 @@ impl TextInspect for RtpMpeg4Fmtp {
                     result.mode = cursor.try_map_str(f.mode, value, |v| v.parse())?;
                 }
                 "objecttype" => {
-                    result.object_type =
-                        Some(cursor.try_map_str(f.object_type, value, |v| parse_from_str(key, v))?);
+                    result.object_type = Some(number(cursor, f.object_type, value)?);
                 }
                 "constantsize" => {
-                    result.constant_size = Some(cursor.try_map_str(
-                        f.constant_size,
-                        value,
-                        |v| parse_from_str(key, v),
-                    )?);
+                    result.constant_size = Some(number(cursor, f.constant_size, value)?);
                 }
                 "constantduration" => {
-                    result.constant_duration = Some(cursor.try_map_str(
-                        f.constant_duration,
-                        value,
-                        |v| parse_from_str(key, v),
-                    )?);
+                    result.constant_duration = Some(number(cursor, f.constant_duration, value)?);
                 }
                 "maxdisplacement" => {
-                    result.max_displacement = Some(cursor.try_map_str(
-                        f.max_displacement,
-                        value,
-                        |v| parse_from_str(key, v),
-                    )?);
+                    result.max_displacement = Some(number(cursor, f.max_displacement, value)?);
                 }
                 "de-interleavebuffersize" => {
                     result.de_interleave_buffer_size =
-                        Some(cursor.try_map_str(f.de_interleave_buffer_size, value, |v| {
-                            parse_from_str(key, v)
-                        })?);
+                        Some(number(cursor, f.de_interleave_buffer_size, value)?);
                 }
                 "sizelength" => {
-                    result.size_length =
-                        Some(cursor.try_map_str(f.size_length, value, |v| parse_from_str(key, v))?);
+                    result.size_length = Some(number(cursor, f.size_length, value)?);
                 }
                 "indexlength" => {
-                    result.index_length = Some(
-                        cursor.try_map_str(f.index_length, value, |v| parse_from_str(key, v))?,
-                    );
+                    result.index_length = Some(number(cursor, f.index_length, value)?);
                 }
                 "indexdeltalength" => {
-                    result.index_delta_length =
-                        Some(cursor.try_map_str(f.index_delta_length, value, |v| {
-                            parse_from_str(key, v)
-                        })?);
+                    result.index_delta_length = Some(number(cursor, f.index_delta_length, value)?);
                 }
                 "ctsdeltalength" => {
-                    result.cts_delta_length = Some(cursor.try_map_str(
-                        f.cts_delta_length,
-                        value,
-                        |v| parse_from_str(key, v),
-                    )?);
+                    result.cts_delta_length = Some(number(cursor, f.cts_delta_length, value)?);
                 }
                 "dtsdeltalength" => {
-                    result.dts_delta_length = Some(cursor.try_map_str(
-                        f.dts_delta_length,
-                        value,
-                        |v| parse_from_str(key, v),
-                    )?);
+                    result.dts_delta_length = Some(number(cursor, f.dts_delta_length, value)?);
                 }
                 "randomaccessindication" => {
                     result.random_access_indication =
                         Some(cursor.try_map_str(f.random_access_indication, value, |v| {
-                            parse_from_str(key, v)
+                            v.parse().map_err(RtpMpeg4Error::InvalidRandomAccess)
                         })?);
                 }
                 "streamstateindication" => {
                     result.stream_state_indication =
-                        Some(cursor.try_map_str(f.stream_state_indication, value, |v| {
-                            parse_from_str(key, v)
-                        })?);
+                        Some(number(cursor, f.stream_state_indication, value)?);
                 }
                 "auxiliarydatasizelength" => {
-                    result.auxiliary_data_size_length = Some(cursor.try_map_str(
-                        f.auxiliary_data_size_length,
-                        value,
-                        |v| parse_from_str(key, v),
-                    )?);
+                    result.auxiliary_data_size_length =
+                        Some(number(cursor, f.auxiliary_data_size_length, value)?);
                 }
                 _ => {}
             }
         }
         result.validate()?;
         if result.mode == Mode::Generic {
-            return Err(RtpMpeg4Error::InvalidMode(
-                "generic mode is not supported".to_owned(),
-            ));
+            return Err(RtpMpeg4Error::UnsupportedGenericMode);
         }
         Ok(result)
     }
@@ -148,5 +107,35 @@ impl FromStr for RtpMpeg4Fmtp {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse_text(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::NodeStatus;
+
+    #[test]
+    fn invalid_numeric_parameter_preserves_the_field_and_source_without_the_value() {
+        let text = "mode=AAC-hbr;sizeLength=PRIVATE_FIELD";
+        let report = RtpMpeg4Fmtp::inspect_text(text);
+        assert_eq!(
+            report.tree.find_by_path("size_length").unwrap().status,
+            NodeStatus::Invalid
+        );
+        for error in [
+            report.parsed.unwrap_err(),
+            RtpMpeg4Fmtp::parse_text(text).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                RtpMpeg4Error::InvalidInteger {
+                    field: "size_length",
+                    ..
+                }
+            ));
+            assert!(yams_diagnostics::find_source::<std::num::ParseIntError>(&error).is_some());
+            assert!(!format!("{error} {error:?}").contains("PRIVATE_"));
+        }
     }
 }

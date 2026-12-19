@@ -15,20 +15,17 @@ pub struct AbsoluteTimeFormat {
 impl FromStr for AbsoluteTimeFormat {
     type Err = RtspMessageError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() < 16 || !s.ends_with('Z') || s.as_bytes()[8] != b'T' {
-            return Err(RtspMessageError::InvalidAbsoluteTime(format!(
-                "invalid format: {}",
-                s
-            )));
+        if !s.is_ascii() || s.len() < 16 || !s.ends_with('Z') || s.as_bytes()[8] != b'T' {
+            return Err(RtspMessageError::InvalidAbsoluteTime);
         }
 
-        let parse = |start: usize, end: usize, part: &str| {
-            s[start..end].parse().map_err(|err| {
-                RtspMessageError::InvalidAbsoluteTime(format!(
-                    "parse {} failed: {}, {}",
-                    part, s, err
-                ))
-            })
+        let parse = |start: usize, end: usize, part: &'static str| {
+            s[start..end]
+                .parse()
+                .map_err(|err| RtspMessageError::InvalidInteger {
+                    field: part,
+                    source: err,
+                })
         };
 
         Ok(Self {
@@ -38,10 +35,10 @@ impl FromStr for AbsoluteTimeFormat {
             hour: parse(9, 11, "hour")? as u8,
             minute: parse(11, 13, "minute")? as u8,
             second: s.strip_suffix('Z').unwrap()[13..].parse().map_err(|err| {
-                RtspMessageError::InvalidAbsoluteTime(format!(
-                    "parse second failed: {}, {}",
-                    s, err
-                ))
+                RtspMessageError::InvalidDecimal {
+                    field: "absolute.seconds",
+                    source: err,
+                }
             })?,
         })
     }

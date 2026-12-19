@@ -3,15 +3,19 @@
 use std::time::Duration;
 
 use thiserror::Error;
+use yams_diagnostics::with_context;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum HttpFlvClientError {
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
-    #[error("flv format error: {0}")]
-    FlvFormat(#[from] flv_formats::errors::FLVError),
-    #[error("flv adapter error: {0}")]
-    FlvAdapter(#[from] flv_adapter::errors::FlvAdapterError),
+    #[context(from = flv_formats::errors::FLVError)]
+    #[error("invalid FLV stream")]
+    FlvFormat,
+    #[context(from = flv_adapter::errors::FlvAdapterError)]
+    #[error("FLV tag conversion failed")]
+    FlvAdapter,
     #[error("wire codec error: {0}")]
     WireCodec(#[from] wire_codec::WireCodecError),
     #[error("invalid FLV header data_offset {actual} (expected 9..={max})")]

@@ -6,6 +6,7 @@ use axum::body::Body;
 use futures::StreamExt;
 use observability::ObservabilityHub;
 use uuid::Uuid;
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame, reason};
 
 use mp4_adapter::live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine};
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, Grant, PublishIntent};
@@ -118,22 +119,24 @@ impl CmafIngestSession {
                             if pre_init_bytes > MAX_PRE_INIT_BYTES {
                                 obs.close("init_too_large");
                                 return Err(CmafIngestSessionError::InvalidStream(
-                                    "CMAF initialization header exceeded 1 MiB limit".into(),
+                                    "CMAF initialization header exceeded 1 MiB limit",
                                 ));
                             }
-                            if let Err(err) = demux.push_bytes(&chunk, &mut pending_frames) {
+                            if let Err(err) = demux.push_bytes(&chunk, &mut pending_frames).ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
+                    frame!("cmaf.demux", stage = "init", pre_init_bytes).with_reason(error.diagnostic())
+                }) {
                                 obs.close("invalid_init");
-                                return Err(err.into());
+                                return Err(err);
                             }
                         }
                         Some(Err(err)) => {
                             obs.close("body_error");
-                            return Err(CmafIngestSessionError::BodyRead(err.to_string()));
+                            return Err(ContextError::with_frame(err, frame!("cmaf.read_body", stage = "init", pre_init_bytes).with_reason(reason!("cmaf.body_read"))).into_variant(CmafIngestSessionError::BodyRead));
                         }
                         None => {
                             obs.close("eof_before_moov");
                             return Err(CmafIngestSessionError::InvalidStream(
-                                "CMAF ingest ended before receiving moov init segment".into(),
+                                "CMAF ingest ended before receiving moov init segment",
                             ));
                         }
                     }
@@ -143,12 +146,12 @@ impl CmafIngestSession {
 
         let Some(info) = demux.file_info().cloned() else {
             obs.close("missing_moov");
-            return Err(CmafIngestSessionError::InvalidStream("missing moov".into()));
+            return Err(CmafIngestSessionError::InvalidStream("missing moov"));
         };
         if info.video_codec.is_none() && info.audio_codec.is_none() {
             obs.close("no_tracks");
             return Err(CmafIngestSessionError::InvalidStream(
-                "CMAF stream contains neither video nor audio tracks".into(),
+                "CMAF stream contains neither video nor audio tracks",
             ));
         }
 
@@ -202,9 +205,11 @@ impl CmafIngestSession {
                                 obs.on_bytes_received(chunk.len() as u64);
                                 bytes_since_last_frame =
                                     bytes_since_last_frame.saturating_add(chunk.len());
-                                if let Err(err) = demux.push_bytes(&chunk, &mut pending_frames) {
+                                if let Err(err) = demux.push_bytes(&chunk, &mut pending_frames).ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
+                    frame!("cmaf.demux", stage = "media", bytes_since_last_frame).with_reason(error.diagnostic())
+                }) {
                                     obs.close("demux_error");
-                                    return Err(err.into());
+                                    return Err(err);
                                 }
                                 if !pending_frames.is_empty() {
                                     bytes_since_last_frame = 0;
@@ -222,20 +227,21 @@ impl CmafIngestSession {
                                 } else if bytes_since_last_frame > MAX_UNPRODUCTIVE_BYTES {
                                     obs.close("unproductive_bytes_limit");
                                     return Err(CmafIngestSessionError::InvalidStream(
-                                        "CMAF ingest exceeded 16 MiB without producing a media frame"
-                                            .into(),
+                                        "CMAF ingest exceeded 16 MiB without producing a media frame",
                                     ));
                                 }
                             }
                         }
                         Some(Err(err)) => {
                             obs.close("body_error");
-                            return Err(CmafIngestSessionError::BodyRead(err.to_string()));
+                            return Err(ContextError::with_frame(err, frame!("cmaf.read_body", stage = "media", bytes_since_last_frame).with_reason(reason!("cmaf.body_read"))).into_variant(CmafIngestSessionError::BodyRead));
                         }
                         None => {
-                            if let Err(err) = demux.finish_eof() {
+                            if let Err(err) = demux.finish_eof().ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
+                    frame!("cmaf.demux", stage = "eof", bytes_since_last_frame).with_reason(error.diagnostic())
+                }) {
                                 obs.close("truncated_eof");
-                                return Err(err.into());
+                                return Err(err);
                             }
                             if let Err(err) = publication.close().await {
                                 obs.close("close_error");
@@ -274,9 +280,15 @@ async fn publish_one_frame(
                     obs.close("frame_too_large");
                     Err(CmafIngestSessionError::FrameTooLarge(rejected.retained_bytes()))
                 }
-                Err(err) => {
+                // Release the rejected frame here. Propagating PublishError would keep
+                // its encoded media alive for as long as the response error.
+                Err(PublishError::Closed(_)) => {
                     obs.close("stream_closed");
-                    Err(CmafIngestSessionError::PublishClosed(err.to_string()))
+                    Err(CmafIngestSessionError::PublishClosed)
+                }
+                Err(PublishError::Full(_)) => {
+                    obs.close("publish_full");
+                    Err(CmafIngestSessionError::PublishFull)
                 }
             }
         }

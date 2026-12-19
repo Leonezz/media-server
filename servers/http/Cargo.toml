@@ -16,6 +16,7 @@ cpu-profiling = ["cpu-stats", "observability/cpu-profiling"]
 otlp = ["observability/otlp"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

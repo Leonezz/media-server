@@ -12,6 +12,7 @@ use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, ResultExt, find_source, frame};
 
 use super::{FlvDemuxState, timestamp_ns};
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
@@ -52,7 +53,21 @@ impl FlvDemuxState {
 
         let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano);
         let frame = if info.is_sequence_header() {
-            let (audio_format, config) = decode_config(info.codec_id, payload)?;
+            let (audio_format, config) = decode_config(info.codec_id, payload).ctx(
+                FlvAdapterError::DecodeAudioConfig,
+                |err| {
+                    frame!(
+                        "flv.decode_audio_config",
+                        track_id,
+                        dts_ms,
+                        codec = info.codec_id.get_codec_name()
+                    )
+                    .with_reason(
+                        find_source::<wire_codec::WireCodecError>(err)
+                            .and_then(Diagnostic::diagnostic),
+                    )
+                },
+            )?;
             self.audio_format = Some((info.codec_id, audio_format));
             MediaFrame::AudioConfig {
                 timestamp_nano,
@@ -124,6 +139,5 @@ fn decode_config(
             )));
         }
     };
-    tracing::debug!("got audio config: {:?}", audio_config);
     Ok((audio_format, audio_config))
 }

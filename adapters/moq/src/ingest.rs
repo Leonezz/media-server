@@ -23,6 +23,7 @@ use moq_formats::{
     primitives::{FullTrackName, GroupId, ObjectId},
 };
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{FailureCount, log_failure};
 
 use crate::{
     codec_bridge::{
@@ -270,6 +271,7 @@ impl MoqIngestEngine {
             );
         }
         candidate.catalog = Some(snap);
+        let mut dropped = FailureCount::default();
         for item in self.pre_catalog_queue.drain(..) {
             match candidate.on_media_object(
                 &item.track_name,
@@ -280,7 +282,18 @@ impl MoqIngestEngine {
             ) {
                 Ok(frames) => out.extend(frames),
                 Err(error) => {
-                    tracing::warn!(%error, track = %item.track_name, group = item.group_id.0, object = item.object_id.0, "dropped invalid early MoQ object")
+                    if let Some(count) = dropped.record() {
+                        log_failure!(
+                            WARN,
+                            "moq.replay_early_object",
+                            &error,
+                            error.reason(),
+                            "invalid early MoQ object dropped",
+                            group_id = item.group_id.0,
+                            object_id = item.object_id.0,
+                            dropped = count
+                        );
+                    }
                 }
             }
         }
@@ -575,9 +588,8 @@ impl MoqIngestEngine {
                     payload,
                 });
             }
-            other => {
-                tracing::debug!("ignoring non-A/V MSF track role {:?}", other);
-            }
+            // Non-media roles do not emit frames.
+            _ => {}
         }
 
         binding.progress = state;

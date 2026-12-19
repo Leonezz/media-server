@@ -65,7 +65,9 @@ pub use context::{
     Context, ContextError, HasContext, MAX_PROPAGATION_SITES, ResultExt, SourceLocation,
 };
 pub use fields::{ContextFrame, Diagnostic, Field, MAX_FIELDS, Reason, Value};
-pub use report::{DiagnosticReport, FailureSink, MAX_CHAIN_DEPTH};
+pub use report::{
+    DiagnosticReport, FailureCount, FailureSink, MAX_CHAIN_DEPTH, causes, find_source, typed_causes,
+};
 
 #[cfg(feature = "macros")]
 /// A transparent wrapper would skip the context in `Error::source`.

@@ -15,11 +15,15 @@ impl FromStr for Smpte {
     type Err = RtspMessageError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut parts = s.split(':');
-        let mut parse = |part: &str| {
-            parts.next().unwrap_or("0").parse().map_err(|err| {
-                RtspMessageError::InvalidSMPTE(format!("parse {} failed: {}, {}", part, s, err))
-            })
-        };
+        let mut parse =
+            |part: &'static str| {
+                parts.next().unwrap_or("0").parse().map_err(|err| {
+                    RtspMessageError::InvalidInteger {
+                        field: part,
+                        source: err,
+                    }
+                })
+            };
         Ok(Self {
             hours: parse("hours")?,
             minutes: parse("minutes")?,

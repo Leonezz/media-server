@@ -3,7 +3,7 @@ use std::fmt;
 use tokio_util::bytes::Bytes;
 use url::Url;
 
-use crate::errors::{ClientUtilsError, ClientUtilsResult};
+use crate::errors::{ClientUtilsError, ClientUtilsResult, HttpProtocolError};
 
 /// The protocol suggested by an HTTP entry point. Child requests use the
 /// manifest's resource role, never extension-based detection.
@@ -263,7 +263,9 @@ impl HttpResponseHead {
         let mut values = self.header_values("Location");
         let location = values.next();
         if values.next().is_some() {
-            return Err(ClientUtilsError::HttpProtocol("ambiguous Location".into()));
+            return Err(ClientUtilsError::HttpProtocol(
+                HttpProtocolError::AmbiguousLocation,
+            ));
         }
         Ok(location)
     }

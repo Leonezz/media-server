@@ -240,7 +240,7 @@ impl WebRtcServer {
                 Some(done) = sessions.cleanup.next() => sessions.released(&mut routes, done),
                 Some(result) = tcp_tasks.join_next() => {
                     if let Err(err) = result {
-                        tracing::warn!(%err, "ICE TCP task failed");
+                        yams_diagnostics::log_task_exit!("webrtc.ice_tcp", &err);
                     }
                 }
                 recv4 = recv_udp_opt(udp_sockets.v4.as_deref(), &mut recv_buf_v4) => {

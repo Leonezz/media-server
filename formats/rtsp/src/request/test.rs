@@ -22,6 +22,25 @@ mod tests {
     }
 
     #[test]
+    fn malformed_start_lines_and_headers_never_echo_the_request() {
+        use wire_codec::{ByteReader, WireDecode};
+
+        for text in [
+            "DESCRIBE rtsp://host/live?token=PRIVATE_URI\r\n\r\n",
+            "PRIVATE_METHOD rtsp://host/stream RTSP/1.0\r\n\r\n",
+            "DESCRIBE rtsp://host/stream PRIVATE_VERSION\r\n\r\n",
+            "DESCRIBE rtsp://host/live RTSP/1.0\r\nAuthorization PRIVATE_HEADER\r\n\r\n",
+        ] {
+            let mut reader = ByteReader::from_slice(text.as_bytes());
+            let error = crate::RtspMessage::decode(&mut reader).unwrap_err();
+            assert_eq!(reader.remaining(), text.len());
+            for err in [error, RtspRequest::parse(text).unwrap_err()] {
+                assert!(!format!("{err} {err:?}").contains("PRIVATE_"));
+            }
+        }
+    }
+
+    #[test]
     fn options() {
         let request = RtspRequest::builder(
             crate::consts::methods::RtspMethod::Options,

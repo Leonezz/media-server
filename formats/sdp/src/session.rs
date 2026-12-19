@@ -459,25 +459,27 @@ impl std::str::FromStr for SDPRangedPort {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if !value.contains('/') {
             return Ok(Self {
-                port: value.parse().map_err(|err| {
-                    SDPError::SyntaxError(format!("parse port failed: {}, {}", value, err))
-                })?,
+                port: value
+                    .parse()
+                    .map_err(|err| SDPError::integer("port", err))?,
                 range: None,
             });
         }
 
         let fields: Vec<&str> = value.split('/').collect();
         if fields.len() != 2 {
-            return Err(SDPError::SyntaxError("invalid ranged port".to_owned()));
+            return Err(SDPError::SyntaxError("invalid ranged port"));
         }
 
         Ok(Self {
-            port: fields[0].parse().map_err(|err| {
-                SDPError::SyntaxError(format!("parse port failed: {}, {}", fields[0], err))
-            })?,
-            range: Some(fields[1].parse().map_err(|err| {
-                SDPError::SyntaxError(format!("parse port range failed: {}, {}", fields[1], err))
-            })?),
+            port: fields[0]
+                .parse()
+                .map_err(|err| SDPError::integer("port", err))?,
+            range: Some(
+                fields[1]
+                    .parse()
+                    .map_err(|err| SDPError::integer("port_range", err))?,
+            ),
         })
     }
 }
@@ -643,17 +645,19 @@ impl SDPMediaDescription {
                                 || prev.encoding_params != m.encoding_params
                                 || !prev.encoding_name.eq_ignore_ascii_case(&m.encoding_name)
                         }) {
-                            return Err(SDPError::InvalidAttributeLine(format!(
-                                "conflicting rtpmap for PT {pt}"
-                            )));
+                            return Err(SDPError::ConflictingPayload {
+                                attribute: "rtpmap",
+                                payload_type: pt,
+                            });
                         }
                         map = Some(m);
                     }
                     SDPAttribute::Fmtp(f) if f.fmt == pt => {
                         if fmtp.is_some_and(|prev| prev.params != f.params) {
-                            return Err(SDPError::InvalidAttributeLine(format!(
-                                "conflicting fmtp for PT {pt}"
-                            )));
+                            return Err(SDPError::ConflictingPayload {
+                                attribute: "fmtp",
+                                payload_type: pt,
+                            });
                         }
                         fmtp = Some(f);
                     }

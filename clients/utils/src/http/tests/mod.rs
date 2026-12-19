@@ -76,7 +76,9 @@ async fn reject_ambiguous_redirect<B: HttpClientBackend>() {
     let (result, ()) = tokio::join!(send, serve);
     assert!(matches!(
         result,
-        Err(ClientUtilsError::HttpProtocol(reason)) if reason == "ambiguous Location"
+        Err(ClientUtilsError::HttpProtocol(
+            crate::errors::HttpProtocolError::AmbiguousLocation
+        ))
     ));
 }
 

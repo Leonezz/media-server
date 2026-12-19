@@ -7,6 +7,21 @@ use crate::{
     },
 };
 
+#[tokio::test]
+async fn join_failure_keeps_the_typed_cause_but_not_the_panic_text() {
+    let task = tokio::spawn(async {
+        panic!("PRIVATE_PANIC");
+        #[allow(unreachable_code)]
+        Ok::<(), ClientError>(())
+    });
+    let error = join_result(task.await).unwrap_err();
+    let join = yams_diagnostics::find_source::<tokio::task::JoinError>(&error).unwrap();
+    assert!(join.is_panic());
+    let message = error.public_message();
+    assert!(message.contains("panic=true"));
+    assert!(!format!("{error:?} {message}").contains("PRIVATE_"));
+}
+
 async fn close_sink(
     sink: MediaSinkHandle,
     cancel: &CancellationToken,
@@ -191,7 +206,7 @@ async fn requested_stop_during_reservation_is_not_an_unexpected_sink_close() {
 async fn unexpected_sink_close_and_protocol_failure_survive_shutdown() {
     assert!(matches!(
         close_during_reservation(false, Ok(())).await,
-        Err(ClientError::Encoder(message)) if message == "sink closed during delivery"
+        Err(ClientError::SinkClosed)
     ));
     assert!(matches!(
         close_during_reservation(true, Err(ClientError::Timeout("publish drain"))).await,
@@ -252,7 +267,7 @@ async fn source_failure_immediately_aborts_sibling_push_sinks_and_preserves_root
         keyframe_tx: None,
         task: tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            Err(ClientError::Discovery("upstream pull broke".into()))
+            Err(ClientError::InvalidArgument("upstream pull broke".into()))
         }),
     };
 
@@ -293,7 +308,7 @@ async fn source_failure_immediately_aborts_sibling_push_sinks_and_preserves_root
         "sibling network push sink must NOT send graceful protocol EOF when source failed"
     );
     assert!(
-        matches!(err, ClientError::Discovery(ref msg) if msg == "upstream pull broke"),
+        matches!(err, ClientError::InvalidArgument(ref msg) if msg == "upstream pull broke"),
         "expected primary source error, got {err:?}"
     );
 }
@@ -397,7 +412,7 @@ async fn sink_failure_aborts_earlier_indexed_sibling_and_preserves_non_cancelled
             );
         } else {
             assert!(
-                matches!(err, ClientError::Encoder(ref m) if m == "sink closed during delivery"),
+                matches!(err, ClientError::SinkClosed),
                 "Sink 0's Cancelled error must not overwrite unexpected close: {err:?}"
             );
         }
@@ -480,7 +495,7 @@ async fn later_sink_failure_while_waiting_for_the_first_permit() {
         task: tokio::spawn(async move {
             go.await.unwrap();
             drop(rx1);
-            Err(ClientError::Discovery("second sink failed".into()))
+            Err(ClientError::InvalidArgument("second sink failed".into()))
         }),
     };
     let pump = run_fanout_pump(source, vec![sink0, sink1], None, None, cancel.clone());
@@ -493,7 +508,9 @@ async fn later_sink_failure_while_waiting_for_the_first_permit() {
         abort0.is_cancelled(),
         "a failed output must interrupt a blocked sibling"
     );
-    assert!(matches!(result,Ok(Err(ClientError::Discovery(msg))) if msg == "second sink failed"));
+    assert!(
+        matches!(result,Ok(Err(ClientError::InvalidArgument(msg))) if msg == "second sink failed")
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -526,11 +543,11 @@ async fn cleanup_timeout_should_not_hide_first_failure() {
         },
         task: tokio::spawn(async move {
             assert!(rx1.recv().await.is_none());
-            Err(ClientError::Discovery("second sink failed".into()))
+            Err(ClientError::InvalidArgument("second sink failed".into()))
         }),
     };
     let result = run_fanout_pump(source, vec![sink0, sink1], None, None, cancel).await;
-    assert!(matches!(result,Err(ClientError::Discovery(msg)) if msg == "second sink failed"));
+    assert!(matches!(result,Err(ClientError::InvalidArgument(msg)) if msg == "second sink failed"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -555,7 +572,7 @@ async fn failed_output_reaps_a_source_stuck_during_shutdown() {
         },
         task: tokio::spawn(async move {
             drop(rx);
-            Err(ClientError::Discovery("publisher refused".into()))
+            Err(ClientError::InvalidArgument("publisher refused".into()))
         }),
     };
     let result = tokio::time::timeout(
@@ -565,7 +582,7 @@ async fn failed_output_reaps_a_source_stuck_during_shutdown() {
     .await
     .expect("source shutdown must be bounded");
     assert!(
-        matches!(result, Err(ClientError::Discovery(message)) if message == "publisher refused")
+        matches!(result, Err(ClientError::InvalidArgument(message)) if message == "publisher refused")
     );
     assert!(source_task.is_finished());
 }

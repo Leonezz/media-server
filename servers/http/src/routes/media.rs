@@ -34,15 +34,33 @@ pub(super) fn live_response<S, E>(
 ) -> axum::response::Response
 where
     S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Send + 'static,
-    E: Into<axum::BoxError> + 'static,
+    E: Into<HttpServerError> + 'static,
 {
     use axum::response::IntoResponse;
+    use futures::TryStreamExt;
+
+    // After headers are committed the status can no longer change. Both live
+    // streams terminate on their first error and tear down before yielding it.
+    let header_id = session_id.clone();
+    let stream = stream.map_err(move |source| {
+        let error: HttpServerError = source.into();
+        yams_diagnostics::log_failure!(
+            ERROR,
+            "http.live_body",
+            &error,
+            error.reason(),
+            "Live response body terminated",
+            session_id = session_id.as_str(),
+            content_type = content_type
+        );
+        error
+    });
     (
         axum::Extension(lifetime),
         [
             (header::CONTENT_TYPE, content_type.to_owned()),
             (header::CACHE_CONTROL, "private, no-store".to_owned()),
-            (HeaderName::from_static("x-yams-session-id"), session_id),
+            (HeaderName::from_static("x-yams-session-id"), header_id),
         ],
         axum::body::Body::from_stream(stream),
     )

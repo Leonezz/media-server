@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

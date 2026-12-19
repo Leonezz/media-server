@@ -348,7 +348,7 @@ pub(super) fn build_rejected_media(
     let format = line
         .format
         .first()
-        .ok_or_else(|| SDPError::SyntaxError("missing offered media format".into()))?;
+        .ok_or(SDPError::SyntaxError("missing offered media format"))?;
     Ok(SdpMediaBuilder::new(
         line.media_type.clone(),
         0.into(),

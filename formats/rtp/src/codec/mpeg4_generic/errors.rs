@@ -13,10 +13,27 @@ pub enum RtpMpeg4Error {
     Wire(#[from] WireCodecError),
     #[error("invalid stream type: {0}")]
     InvalidStreamType(u8),
-    #[error("invalid mode: {0}")]
-    InvalidMode(String),
-    #[error("parse from fmtp failed: {0}")]
-    ParseFromFmtpFailed(String),
+    #[error("invalid MPEG4-generic mode")]
+    InvalidMode,
+    #[error("generic mode is not supported")]
+    UnsupportedGenericMode,
+    #[error("missing MPEG4-generic fmtp key/value separator")]
+    InvalidFmtp,
+    #[error("invalid hexadecimal MPEG4-generic config")]
+    InvalidConfig,
+    #[error("invalid integer in MPEG4-generic {field}")]
+    InvalidInteger {
+        field: &'static str,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("invalid randomAccessIndication")]
+    InvalidRandomAccess(#[source] std::str::ParseBoolError),
+    #[error("incompatible {mode} format parameters: {reason}")]
+    IncompatibleFmtp {
+        mode: super::parameters::mode::Mode,
+        reason: &'static str,
+    },
     #[error("Syntax error: {0}")]
     SyntaxError(String),
     #[error("Auxiliary data should be empty")]

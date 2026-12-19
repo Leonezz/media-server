@@ -22,10 +22,7 @@ impl FromStr for ConferenceType {
             "moderated" => Ok(Self::Moderated),
             "test" => Ok(Self::Test),
             "H332" => Ok(Self::H332),
-            _ => Err(SDPError::InvalidAttributeLine(format!(
-                "unknown conference type: {}",
-                s
-            ))),
+            _ => Err(SDPError::InvalidAttributeLine("conference")),
         }
     }
 }
