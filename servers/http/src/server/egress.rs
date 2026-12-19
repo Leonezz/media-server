@@ -292,7 +292,10 @@ mod tests {
             ]);
             let response = Response::new(Body::from_stream(frames));
             let pending = PendingRequest::new(Protocol::Dash, Some(stats.clone()), Some("segment"));
-            pending.window().unwrap().bind(&window, Arc::default());
+            pending
+                .window()
+                .unwrap()
+                .bind(&window, "win-1", Arc::default());
             let response = observe_response(response, pending, Instant::now(), None);
             assert!(to_bytes(response.into_body(), 1024).await.is_err());
         }

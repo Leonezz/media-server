@@ -49,7 +49,8 @@ impl CmafPackagerHandle {
         self.wait_ready(grant).await?;
 
         let mut watch_rx = self.subscribe_cursor();
-        let deadline = tokio::time::Instant::now().checked_add(self.config().block_timeout());
+        let wait_deadline = tokio::time::Instant::now().checked_add(self.config().block_timeout());
+        let mut waited_rollover = false;
         let styp = loop {
             let _ = watch_rx.borrow_and_update();
             let styp = {
@@ -77,10 +78,11 @@ impl CmafPackagerHandle {
                 break styp;
             }
 
+            waited_rollover = true;
             tokio::select! {
                 biased;
                 _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
-                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::BlockTimeout),
+                _ = sleep_until_optional(wait_deadline) => return Err(CmafPackagerError::BlockTimeout),
                 changed = watch_rx.changed() => {
                     if changed.is_err() {
                         return Err(CmafPackagerError::NotFound);
@@ -88,6 +90,11 @@ impl CmafPackagerHandle {
                 }
             }
         };
+
+        if waited_rollover {
+            self.touch();
+        }
+        let chunk_deadline = tokio::time::Instant::now().checked_add(self.config().block_timeout());
 
         struct ChunkedState {
             handle: Arc<CmafPackagerHandle>,
@@ -109,7 +116,7 @@ impl CmafPackagerHandle {
             next_part_idx: 0,
             styp: (!styp.is_empty()).then_some(styp),
             pending: VecDeque::new(),
-            deadline,
+            deadline: chunk_deadline,
             done: false,
         };
 

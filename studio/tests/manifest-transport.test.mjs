@@ -145,6 +145,7 @@ test('DASH pending transfers terminate once on reset, individual abort or player
 
 test('classifyDashError maps dash.js errors to reviewed messages without leaking URLs or secrets', () => {
   assert.equal(classifyDashError({ error: { code: 25, data: { response: { status: 404 } } } }, true), null);
+  assert.equal(classifyDashError({ error: { code: 1 } }, false), null);
 
   const manifest404 = classifyDashError({ error: { code: 25, data: { response: { status: 404 } } } }, false);
   assert.equal(manifest404.code, 'dashManifest');
@@ -153,6 +154,22 @@ test('classifyDashError maps dash.js errors to reviewed messages without leaking
   const manifestReq404 = classifyDashError({ error: { code: 11 }, request: { status: 404 } }, false);
   assert.equal(manifestReq404.code, 'dashManifest');
   assert.equal(MediaFailure.text(manifestReq404), `${messages.dashManifest} (HTTP 404)`);
+
+  for (const event of [
+    { error: { code: 2 } },
+  ]) {
+    const failure = classifyDashError(event, false);
+    assert.equal(failure.code, 'dashTransport');
+    assert.equal(MediaFailure.text(failure), messages.dashTransport);
+  }
+
+  for (const event of [
+    { error: { code: 2, data: { response: { status: 502 } } } },
+  ]) {
+    const failure = classifyDashError(event, false);
+    assert.equal(failure.code, 'dashTransport');
+    assert.equal(MediaFailure.text(failure), `${messages.dashTransport} (HTTP 502)`);
+  }
 
   for (const event of [
     { error: { code: 27, data: { response: { status: 404 } } } },
@@ -165,6 +182,7 @@ test('classifyDashError maps dash.js errors to reviewed messages without leaking
   }
 
   for (const event of [
+    { error: { code: 22 } },
     { error: { code: 31 } },
     { error: { code: 32 } },
     { error: 'manifestError' },
@@ -175,7 +193,11 @@ test('classifyDashError maps dash.js errors to reviewed messages without leaking
   }
 
   for (const event of [
+    { error: { code: 4 } },
+    { error: { code: 5 } },
     { error: { code: 23 } },
+    { error: { code: 24 } },
+    { error: { code: 36 } },
     { error: 'capability' },
   ]) {
     const failure = classifyDashError(event, false);
@@ -184,6 +206,7 @@ test('classifyDashError maps dash.js errors to reviewed messages without leaking
   }
 
   for (const event of [
+    { error: { code: 3 } },
     { error: { code: 20 } },
     { error: { code: 35 } },
     { error: 'mediasource' },
