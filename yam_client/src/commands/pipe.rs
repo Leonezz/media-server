@@ -3,7 +3,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{FileInputFormat, GlobalOpts, OutputFormat, PipeArgs},
+    cli::{FileInputFormat, GlobalOpts, PipeArgs},
     commands::with_ctrl_c,
     errors::ClientResult,
     pipeline::{
@@ -150,45 +150,27 @@ pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
     let format = global.format;
     let writes_to_stdout = args.outputs.iter().any(|o| o == "-");
     let report = execute(global, args).await?;
-    match format {
-        OutputFormat::Json => {
-            let json = serde_json::to_string_pretty(&report)?;
-            if writes_to_stdout {
-                eprintln!("{json}");
-            } else {
-                println!("{json}");
-            }
+    super::emit_report("pipe", writes_to_stdout, format, &report, |out| {
+        writeln!(
+            out,
+            "pipe complete: source={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
+            report.source.kind,
+            report.sinks.len(),
+            report.frames_forwarded,
+            report.elapsed_ms,
+        )?;
+        for (idx, sink) in report.sinks.iter().enumerate() {
+            writeln!(
+                out,
+                "  sink[{idx}]: kind={} target={} frames={} bytes={}",
+                sink.kind,
+                sink.target.as_deref().unwrap_or("-"),
+                sink.frames_consumed,
+                sink.bytes_sent,
+            )?;
         }
-        OutputFormat::Text => {
-            let summary = format!(
-                "pipe complete: source={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
-                report.source.kind,
-                report.sinks.len(),
-                report.frames_forwarded,
-                report.elapsed_ms,
-            );
-            if writes_to_stdout {
-                eprintln!("{summary}");
-            } else {
-                println!("{summary}");
-            }
-            for (idx, sink) in report.sinks.iter().enumerate() {
-                let sink_line = format!(
-                    "  sink[{idx}]: kind={} target={} frames={} bytes={}",
-                    sink.kind,
-                    sink.target.as_deref().unwrap_or("-"),
-                    sink.frames_consumed,
-                    sink.bytes_sent,
-                );
-                if writes_to_stdout {
-                    eprintln!("{sink_line}");
-                } else {
-                    println!("{sink_line}");
-                }
-            }
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]

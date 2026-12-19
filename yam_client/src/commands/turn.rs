@@ -9,7 +9,7 @@ use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use crate::{
-    cli::{GlobalOpts, OutputFormat, TurnArgs},
+    cli::{GlobalOpts, TurnArgs},
     errors::{ClientError, ClientResult},
 };
 
@@ -206,25 +206,21 @@ pub async fn run(global: GlobalOpts, args: TurnArgs) -> ClientResult<()> {
     super::reject_tap_out(&global, "turn")?;
     let format = global.format;
     let report = execute(args).await?;
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        OutputFormat::Text => {
-            println!(
-                "turn ok: server={} mapped={:?} relayed={} peer={} echo={}/{} avg_rtt_ms={:?} elapsed_ms={}",
-                report.server,
-                report.mapped_addr,
-                report.relayed_addr,
-                report.peer,
-                report.packets_received,
-                report.packets_sent,
-                report.rtt_avg_ms,
-                report.elapsed_ms,
-            );
-        }
-    }
-    Ok(())
+    super::emit_report("turn", false, format, &report, |out| {
+        writeln!(
+            out,
+            "turn ok: server={} mapped={:?} relayed={} peer={} echo={}/{} avg_rtt_ms={:?} elapsed_ms={}",
+            report.server,
+            report.mapped_addr,
+            report.relayed_addr,
+            report.peer,
+            report.packets_received,
+            report.packets_sent,
+            report.rtt_avg_ms,
+            report.elapsed_ms,
+        )?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]

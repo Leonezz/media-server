@@ -1,6 +1,13 @@
 //! Host logging can fail before there is a subscriber to receive the error.
 use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source, reason, with_context};
 
+/// Last-resort diagnostics must never replace the exit status with a panic
+/// when stderr has gone away. There is no other reliable sink at this boundary.
+pub fn stderr(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 #[with_context]
 #[derive(Debug, thiserror::Error)]
 pub enum LoggerError {

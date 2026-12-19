@@ -7,6 +7,9 @@ pub enum AppError {
     #[context]
     #[error("could not initialize STUN client logging")]
     Logger,
+    #[context]
+    #[error("could not write STUN result")]
+    Report,
     #[error("unknown STUN transport")]
     UnknownProtocol,
     #[error("STUN server must be a host and port")]
@@ -42,6 +45,7 @@ impl AppError {
     pub fn reason(&self) -> Reason {
         match self {
             Self::Logger(_) => reason!("logger.subscriber"),
+            Self::Report(_) => reason!("stun.report"),
             Self::UnknownProtocol => reason!("stun.protocol"),
             Self::InvalidServer => reason!("stun.server"),
             Self::Resolve(_) => reason!("stun.resolve"),

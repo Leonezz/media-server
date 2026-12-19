@@ -1,7 +1,7 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{GlobalOpts, OutputFormat, PullArgs},
+    cli::{GlobalOpts, PullArgs},
     commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -105,59 +105,48 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
         None => Ok(()),
     };
 
-    match format {
-        OutputFormat::Json => {
-            let out = serde_json::json!({
-                "pipeline": report,
-                "assertions_passed": assertion_res.is_ok(),
-                "assertion_failures": assertion_res.as_ref().err(),
-            });
-            let json = serde_json::to_string_pretty(&out)?;
-            if writes_to_stdout {
-                eprintln!("{json}");
-            } else {
-                println!("{json}");
-            }
-        }
-        OutputFormat::Text => {
-            if let Some(s) = stats {
-                let summary = format!(
-                    "pull complete: source={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
-                    report.source.kind,
-                    s.ttff_ms,
-                    s.video_codec,
-                    s.video_frames,
-                    s.video_keyframes,
-                    s.audio_codec,
-                    s.audio_frames,
-                    s.layers_seen,
-                    s.bytes_total,
-                    report.elapsed_ms,
-                );
-                if writes_to_stdout {
-                    eprintln!("{summary}");
-                } else {
-                    println!("{summary}");
-                }
-            }
-            if let Some(capture_sink) = report.sinks.get(1) {
-                let capture_line = format!(
-                    "{} capture: target={} frames={} bytes={}",
-                    capture_sink.kind,
-                    capture_sink.target.as_deref().unwrap_or("-"),
-                    capture_sink.frames_consumed,
-                    capture_sink.bytes_sent,
-                );
-                if writes_to_stdout {
-                    eprintln!("{capture_line}");
-                } else {
-                    println!("{capture_line}");
-                }
-            }
-        }
+    #[derive(serde::Serialize)]
+    struct PullReport<'a> {
+        pipeline: &'a PipelineReport,
+        assertions_passed: bool,
+        assertion_failures: Option<&'a [String]>,
     }
 
-    assertion_res.map_err(ClientError::AssertionFailed)
+    let result = PullReport {
+        pipeline: &report,
+        assertions_passed: assertion_res.is_ok(),
+        assertion_failures: assertion_res.as_ref().err().map(Vec::as_slice),
+    };
+    let output = super::emit_report("pull", writes_to_stdout, format, &result, |out| {
+        if let Some(s) = stats {
+            writeln!(
+                out,
+                "pull complete: source={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
+                report.source.kind,
+                s.ttff_ms,
+                s.video_codec,
+                s.video_frames,
+                s.video_keyframes,
+                s.audio_codec,
+                s.audio_frames,
+                s.layers_seen,
+                s.bytes_total,
+                report.elapsed_ms,
+            )?;
+        }
+        if let Some(capture_sink) = report.sinks.get(1) {
+            writeln!(
+                out,
+                "{} capture: target={} frames={} bytes={}",
+                capture_sink.kind,
+                capture_sink.target.as_deref().unwrap_or("-"),
+                capture_sink.frames_consumed,
+                capture_sink.bytes_sent,
+            )?;
+        }
+        Ok(())
+    });
+    super::finish_report(assertion_res.map_err(ClientError::AssertionFailed), output)
 }
 
 #[cfg(test)]

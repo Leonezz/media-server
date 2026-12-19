@@ -136,8 +136,15 @@ pub enum ClientError {
     #[error("invalid discovery response")]
     DiscoveryJson,
 
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
+    #[context]
+    #[error("could not encode command report")]
+    ReportJson,
+    #[context]
+    #[error("could not write command report")]
+    ReportWrite,
+    #[context]
+    #[error("could not flush command report")]
+    ReportFlush,
 
     #[error("pipeline timed out: {0}")]
     Timeout(&'static str),
@@ -263,7 +270,8 @@ impl ClientError {
             Self::Mp4Input(_) => reason!("mp4.input"),
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
-            Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
+            Self::DiscoveryJson(_) => reason!("client.invalid_json"),
+            Self::ReportJson(_) => reason!("client.report_json"),
             Self::SinkClosed => reason!("client.sink_closed"),
             Self::IceServer { source, .. } => source.diagnostic_or("client.ice_server"),
             Self::InvalidArgument(_) => reason!("client.invalid_argument"),
