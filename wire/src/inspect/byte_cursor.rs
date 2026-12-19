@@ -137,6 +137,16 @@ pub trait ByteCursor {
         map(self.bytes(field, len)?)
     }
 
+    /// Decode one bounded UTF-8 field with its own text grammar. The raw field
+    /// owns the byte range and every child keeps the original byte coordinates.
+    fn text<T: crate::TextInspect>(&mut self, field: FieldSpec, len: usize) -> Result<T, T::Error>
+    where
+        T::Error: From<WireCodecError>,
+    {
+        let bytes = self.bytes(field, len)?;
+        T::parse_text(std::str::from_utf8(&bytes).map_err(WireCodecError::InvalidUtf8)?)
+    }
+
     fn scope<Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
     where
         Sc: ScopeTarget,

@@ -12,7 +12,7 @@ use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
-use yams_diagnostics::{Diagnostic, ResultExt, find_source, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{FlvDemuxState, timestamp_ns};
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
@@ -62,11 +62,7 @@ impl FlvDemuxState {
                         dts_ms,
                         codec = info.codec_id.get_codec_name()
                     )
-                    .with_reason(match err {
-                        FlvAdapterError::AacCodec(error) => error.diagnostic(),
-                        _ => find_source::<wire_codec::WireCodecError>(err)
-                            .and_then(Diagnostic::diagnostic),
-                    })
+                    .with_reason(err.diagnostic())
                 },
             )?;
             self.audio_format = Some((info.codec_id, audio_format));

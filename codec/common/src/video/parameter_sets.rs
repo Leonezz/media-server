@@ -11,36 +11,72 @@ use codec_hevc::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{H264VideoConfig, HevcVideoConfig, VideoConfig, VideoFrameUnit};
-use crate::errors::{CodecCommonError::InvalidParameterSets, CodecCommonResult};
+use crate::errors::{
+    CodecCommonError::{EncodeH264ParameterSet, InvalidParameterSets},
+    CodecCommonResult,
+};
 
 impl VideoConfig {
     pub fn validate_parameter_sets(&self) -> CodecCommonResult<()> {
         match self {
             VideoConfig::H264(c) => c.validate_parameter_sets(),
             VideoConfig::Hevc(c) => c.validate_parameter_sets(),
+            VideoConfig::Av1(c) => {
+                let embedded = super::Av1VideoConfig::parse_header(&c.av1c)?;
+                if let (Some(raw), Some(parsed)) = (&embedded, &c.sequence_header)
+                    && raw != parsed
+                {
+                    return Err(InvalidParameterSets("conflicting AV1 sequence header"));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
 }
 
-fn avc_bits(value: &impl BitEncode<Error = H264CodecError>) -> CodecCommonResult<Bytes> {
+fn avc_bits(value: &impl BitEncode<Error = H264CodecError>) -> Result<Bytes, H264CodecError> {
     let mut writer = MsbBitWriter::with_capacity(32);
     value.encode_bits(&mut writer)?;
     writer.write_rbsp_trailing_bits();
     Ok(writer.into_ebsp_bytes())
 }
 
+pub(super) fn same_avc_bits<T: BitEncode<Error = H264CodecError>>(
+    a: &Option<T>,
+    b: &Option<T>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => matches!((avc_bits(a), avc_bits(b)), (Ok(a), Ok(b)) if a == b),
+        _ => false,
+    }
+}
+
+#[track_caller]
+fn checked_avc_bits(
+    value: &impl BitEncode<Error = H264CodecError>,
+    kind: &'static str,
+    id: u64,
+) -> CodecCommonResult<Bytes> {
+    avc_bits(value).ctx(EncodeH264ParameterSet, |e| {
+        frame!("codec.encode_avc_parameter", kind, id).with_reason(e.diagnostic())
+    })
+}
+
 fn avc_sets<'a, T: BitEncode<Error = H264CodecError> + 'a>(
     sets: impl Iterator<Item = &'a T>,
     parsed: Option<&T>,
+    kind: &'static str,
     id: impl Fn(&T) -> u64,
     conflict: &'static str,
 ) -> CodecCommonResult<HashMap<u64, Bytes>> {
     let mut seen = HashMap::new();
     for set in sets {
-        let raw = avc_bits(set)?;
+        let raw = checked_avc_bits(set, kind, id(set))?;
         if let Some(old) = seen.insert(id(set), raw.clone())
             && old != raw
         {
@@ -48,7 +84,7 @@ fn avc_sets<'a, T: BitEncode<Error = H264CodecError> + 'a>(
         }
     }
     if let Some(set) = parsed
-        && seen.get(&id(set)) != Some(&avc_bits(set)?)
+        && seen.get(&id(set)) != Some(&checked_avc_bits(set, kind, id(set))?)
     {
         return Err(InvalidParameterSets(conflict));
     }
@@ -72,6 +108,15 @@ impl H264VideoConfig {
             ));
         }
         let Some(record) = &self.avc_decoder_configuration_record else {
+            if let Some(sps) = &self.sps {
+                checked_avc_bits(sps, "sps", u64::from(sps.seq_parameter_set_id))?;
+            }
+            if let Some(pps) = &self.pps {
+                checked_avc_bits(pps, "pps", u64::from(pps.pic_parameter_set_id))?;
+            }
+            if let Some(ext) = &self.sps_ext {
+                checked_avc_bits(ext, "sps_ext", ext.seq_parameter_set_id)?;
+            }
             return Ok(());
         };
         if !matches!(record.length_size_minus_one, 0 | 1 | 3) {
@@ -85,6 +130,7 @@ impl H264VideoConfig {
                 .iter()
                 .map(|entry| &entry.parameter_set),
             self.sps.as_ref(),
+            "sps",
             |s| u64::from(s.seq_parameter_set_id),
             "conflicting AVC SPS",
         )?;
@@ -94,6 +140,7 @@ impl H264VideoConfig {
                 .iter()
                 .map(|entry| &entry.parameter_set),
             self.pps.as_ref(),
+            "pps",
             |p| u64::from(p.pic_parameter_set_id),
             "conflicting AVC PPS",
         )?;
@@ -104,6 +151,7 @@ impl H264VideoConfig {
         avc_sets(
             extensions.iter(),
             self.sps_ext.as_ref(),
+            "sps_ext",
             |e| e.seq_parameter_set_id,
             "conflicting AVC SPS extension",
         )?;

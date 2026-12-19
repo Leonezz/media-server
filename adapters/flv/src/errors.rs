@@ -1,6 +1,6 @@
 use std::io;
 use thiserror::Error;
-use yams_diagnostics::with_context;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -42,6 +42,29 @@ pub enum FlvAdapterError {
     MultipleTracks(&'static str),
     #[error("remux failed: {0}")]
     RemuxFailed(String),
+}
+
+impl Diagnostic for FlvAdapterError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::DecodeBody(e)
+            | Self::DecodeAudioConfig(e)
+            | Self::DecodeVideoConfig(e)
+            | Self::DecodeVideo(e)
+            | Self::EncodeVideo(e) => e.diagnostic(),
+            Self::Io(e) => e.diagnostic(),
+            Self::Flv(e) => e.diagnostic(),
+            Self::H264Codec(e) => e.diagnostic(),
+            Self::HevcCodec(e) => e.diagnostic(),
+            Self::AacCodec(e) => e.diagnostic(),
+            Self::OpusCodec(e) => e.diagnostic(),
+            Self::Vp8Codec(e) => e.diagnostic(),
+            Self::Av1Codec(e) => e.diagnostic(),
+            Self::CodecCommon(e) => e.diagnostic(),
+            Self::MultipleTracks(_) => Some(reason!("flv.multiple_tracks")),
+            Self::RemuxFailed(_) => Some(reason!("flv.remux")),
+        }
+    }
 }
 
 pub type FlvAdapterResult<T> = Result<T, FlvAdapterError>;

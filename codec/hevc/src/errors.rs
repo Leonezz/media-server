@@ -1,5 +1,6 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum HevcCodecError {
@@ -40,7 +41,43 @@ pub enum HevcCodecError {
     InvalidNaluLengthSizeMinusOne(u8),
 
     #[error("invalid HEVC RFC 6381 codec string: {0}")]
-    InvalidCodecString(String),
+    InvalidCodecString(#[from] wire_codec::TextFieldError),
+}
+
+impl Diagnostic for HevcCodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::InvalidCodecString(ref e) => {
+                return e.diagnostic().map(|r| r.field("codec", "hevc"));
+            }
+            Self::TruncatedNalHeader => reason!("hevc.truncated_nal_header"),
+            Self::NonZeroForbiddenBit => reason!("hevc.forbidden_bit"),
+            Self::InvalidNaluType(value) => reason!("hevc.nalu_type", value),
+            Self::InvalidLayerId(layer_id) => reason!("hevc.layer_id", layer_id),
+            Self::InvalidTemporalIdPlus1(temporal_id_plus_one) => {
+                reason!("hevc.temporal_id", temporal_id_plus_one)
+            }
+            Self::UnexpectedNaluType { expected, actual } => reason!(
+                "hevc.unexpected_nalu_type",
+                expected = u8::from(expected),
+                actual = u8::from(actual)
+            ),
+            Self::InvalidParameterSet { context, .. } => {
+                let field = match context {
+                    "SPS chroma_format_idc" => "sps.chroma_format_idc",
+                    "SPS pic_width_in_luma_samples" => "sps.pic_width_in_luma_samples",
+                    "SPS pic_height_in_luma_samples" => "sps.pic_height_in_luma_samples",
+                    other => other,
+                };
+                reason!("hevc.parameter_set", field)
+            }
+            Self::UnsupportedHvccVersion(version) => reason!("hevc.config_version", version),
+            Self::InvalidNaluLengthSizeMinusOne(length_minus_one) => {
+                reason!("hevc.length_size", length_minus_one)
+            }
+        })
+    }
 }
 
 pub type HevcCodecResult<T> = Result<T, HevcCodecError>;

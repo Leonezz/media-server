@@ -585,9 +585,9 @@ mod tests {
         };
         let av1_cfg = MediaFrame::VideoConfig {
             timestamp_nano: 40_000_000,
-            config: Box::new(VideoConfig::from(Av1VideoConfig::from_sequence_header(
-                &av1_seq, None,
-            ))),
+            config: Box::new(VideoConfig::from(
+                Av1VideoConfig::from_sequence_header(&av1_seq, None).unwrap(),
+            )),
             layer_id: None,
         };
         let vp9_cfg = MediaFrame::VideoConfig {

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat};
+use codec_common::errors::CodecCommonError;
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use media_core::MediaFrame;
 use rtp_formats::{
@@ -56,6 +57,8 @@ pub struct RtpIngestOutput {
     pub frames: Vec<RtpIngestFrame>,
     /// Recoverable per-packet failures, alongside other completed access units.
     pub rejected_packets: Vec<(u16, rtp_formats::errors::RtpError)>,
+    /// Completed units rejected before configuration or clock updates, by RTP timestamp.
+    pub rejected_units: Vec<(u32, CodecCommonError)>,
     pub inband_config_updated: bool,
 }
 
@@ -80,6 +83,7 @@ struct IngestSourceConfig {
 pub struct RtpIngestTrackEngine {
     source_config: Box<IngestSourceConfig>,
     rejected: FailureCount,
+    rejected_config: FailureCount,
     invalid_time: FailureCount,
     ssrc: Option<u32>,
     retired_source: Option<(u32, Instant)>,
@@ -133,6 +137,7 @@ impl RtpIngestTrackEngine {
             }),
             ssrc: None,
             rejected: FailureCount::default(),
+            rejected_config: FailureCount::default(),
             invalid_time: FailureCount::default(),
             retired_source: None,
             latest_pts_ns: 0,
@@ -211,6 +216,7 @@ impl RtpIngestTrackEngine {
             next.timestamp_offset_ns = self.latest_pts_ns.max(self.timestamp_offset_ns);
             // A source switch resets decoding state, not this track's log budget.
             next.rejected = std::mem::take(&mut self.rejected);
+            next.rejected_config = std::mem::take(&mut self.rejected_config);
             next.invalid_time = std::mem::take(&mut self.invalid_time);
             *self = next;
         }
@@ -275,30 +281,29 @@ impl RtpIngestTrackEngine {
             }
         }
 
-        let ready_items = self.depacketizer.try_dump();
-        if ready_items.is_empty() {
-            return out;
-        }
-
-        if self.clock.is_none() {
-            self.clock = Some(crate::RtpMediaClock::new(
-                ready_items[0].rtp_timestamp(),
-                self.timestamp_offset_ns,
-            ));
-            if let Some(initial_cfg) = self.pending_initial_config.take() {
-                out.frames.push(RtpIngestFrame {
-                    frame: initial_cfg,
-                    rtp_timestamp: None,
-                });
-            }
-        }
-        let clock = self
-            .clock
-            .as_mut()
-            .expect("clock initialized by the first access unit");
-
-        for item in ready_items {
+        for item in self.depacketizer.try_dump() {
             let item_rtp_ts = item.rtp_timestamp();
+            let inband = match extract_inband_video_config(&item) {
+                Ok(config) => config,
+                Err(error) => {
+                    if let Some(count) = self.rejected_config.record() {
+                        log_failure!(
+                            WARN,
+                            "rtp.read_configuration",
+                            &error,
+                            error.diagnostic_or("rtp.configuration"),
+                            "RTP discarded an access unit with invalid video configuration",
+                            rtp_timestamp = item_rtp_ts,
+                            count = count
+                        );
+                    }
+                    out.rejected_units.push((item_rtp_ts, error));
+                    continue;
+                }
+            };
+            let clock = self.clock.get_or_insert_with(|| {
+                crate::RtpMediaClock::new(item_rtp_ts, self.timestamp_offset_ns)
+            });
             let Some(pts_ns) = clock.presentation_ns(item_rtp_ts, self.clock_rate) else {
                 if let Some(count) = self.invalid_time.record() {
                     tracing::debug!(
@@ -313,7 +318,13 @@ impl RtpIngestTrackEngine {
                 continue;
             };
             self.latest_pts_ns = self.latest_pts_ns.max(pts_ns);
-            if let Some((sig, config_frame)) = extract_inband_video_config(&item) {
+            if let Some(initial_cfg) = self.pending_initial_config.take() {
+                out.frames.push(RtpIngestFrame {
+                    frame: initial_cfg,
+                    rtp_timestamp: None,
+                });
+            }
+            if let Some((sig, config_frame)) = inband {
                 if let MediaFrame::VideoConfig { ref config, .. } = config_frame
                     && let Some(dims) = config.dimensions()
                 {
@@ -893,6 +904,39 @@ mod tests {
     }
 
     #[test]
+    fn malformed_sps_rejects_only_its_access_unit_without_starting_the_clock() {
+        let map = RtpMap {
+            payload_type: 96,
+            encoding_name: "H264".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let mut ingest =
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, None, 64, Duration::ZERO)
+                .unwrap();
+        let mut sps = rtp_packet(5, 10, 9000, 96, &[0x67, 0x42]);
+        let mut pps = rtp_packet(5, 11, 9000, 96, &[0x68, 0xcb, 0x83, 0xcb, 0x20]);
+        sps.header.marker = false;
+        pps.header.marker = false;
+        let bad = rtp_packet(5, 12, 9000, 96, &[0x65, 0x88, 0x84]);
+        let good = rtp_packet(5, 13, 12000, 96, &[0x41, 0x80]);
+        let out = ingest.feed_ordered_packets(vec![sps, pps, bad, good]);
+        assert!(!out.inband_config_updated);
+        assert_eq!(ingest.last_dimensions(), None);
+        assert!(out.rejected_packets.is_empty());
+        assert_eq!(out.rejected_units.len(), 1);
+        let (ts, error) = &out.rejected_units[0];
+        assert_eq!(*ts, 9000);
+        assert!(
+            yams_diagnostics::find_source::<codec_h264::errors::H264CodecError>(error).is_some()
+        );
+        assert_eq!(ingest.rejected_config.total(), 1);
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.frames[0].rtp_timestamp, Some(12000));
+        assert_eq!(out.frames[0].frame.get_presentation_timestamp_ns(), 0);
+    }
+
+    #[test]
     fn h264_incomplete_access_unit_keeps_only_complete_parameter_sets_for_next_idr() {
         const SPS: &[u8] = &[
             0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3,
@@ -1000,6 +1044,23 @@ mod tests {
         let VideoConfig::H264(mut bad) = config else {
             unreachable!()
         };
+        let mut unencodable = pps.clone();
+        unencodable.weighted_bipred_idc = 4;
+        let invalid = VideoConfig::from(H264VideoConfig {
+            sps: Some(sps),
+            pps: Some(unencodable),
+            sps_ext: None,
+            avc_decoder_configuration_record: None,
+        });
+        let err = packetizer
+            .cache_config(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(invalid.clone()),
+                layer_id: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.diagnostic().unwrap().code(), "wire.length_overflow");
+        assert!(crate::sdp::RtpMediaParameters::from_video_config(&invalid).is_err());
         pps.seq_parameter_set_id = 1;
         bad.pps = Some(pps);
         let bad = VideoConfig::H264(bad);

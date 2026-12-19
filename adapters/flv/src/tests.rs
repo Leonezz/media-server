@@ -354,6 +354,49 @@ fn test_enhanced_flv_hevc_sequence_header_and_coded_frame_wire_roundtrip() {
 }
 
 #[test]
+fn malformed_av1_config_reports_track_and_nested_obu_without_installing_it() {
+    use codec_av1::errors::Av1CodecError;
+    use yams_diagnostics::{DiagnosticReport, typed_causes};
+
+    let mut state = FlvDemuxState::default();
+    state
+        .demux_body(
+            FLVTagType::Video,
+            50,
+            Bytes::from_static(b"\x96\x00avc1\x07\x01\x42\x00\x1e\xfc\xe0\x00"),
+        )
+        .unwrap();
+    assert_eq!(state.video_nalu_length_for(7), 1);
+    let error = state
+        .demux_body(
+            FLVTagType::Video,
+            57,
+            Bytes::from_static(b"\x96\x00av01\x07\x81\x08\x0c\x00\x12\x00\x0a\x01\xe0"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        typed_causes::<Av1CodecError>(&error).last(),
+        Some(Av1CodecError::InvalidProfile(7))
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "av1.profile");
+    assert_eq!(report.frames()[0].operation(), "flv.decode_video_config");
+    let path = report.to_string();
+    assert!(path.contains("track_id=7 dts_ms=57"));
+    assert!(path.contains("index=1 offset=2"));
+    assert_eq!(state.video_nalu_length_for(7), 1);
+    let frames = state
+        .demux_body(
+            FLVTagType::Video,
+            60,
+            Bytes::from_static(b"\x96\x00av01\x07\x81\x08\x0c\x00"),
+        )
+        .unwrap();
+    assert_eq!(frames[0].video_layer(), Some("7"));
+    assert!(frames[0].is_sequence_header());
+}
+
+#[test]
 fn test_enhanced_flv_av1_sequence_header_and_coded_frame_wire_roundtrip() {
     let mut state = FlvDemuxState::default();
     use std::num::NonZeroU32;
@@ -376,7 +419,7 @@ fn test_enhanced_flv_av1_sequence_header_and_coded_frame_wire_roundtrip() {
         color_config: Av1ColorConfig::default(),
         film_grain_params_present: false,
     };
-    let av1_cfg = Av1VideoConfig::from_sequence_header(&seq, None);
+    let av1_cfg = Av1VideoConfig::from_sequence_header(&seq, None).unwrap();
     let cfg_frame = MediaFrame::VideoConfig {
         timestamp_nano: 0,
         config: Box::new(VideoConfig::from(av1_cfg)),

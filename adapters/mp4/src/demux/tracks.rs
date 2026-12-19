@@ -154,7 +154,19 @@ impl SelectedTrack {
                     NaluPackaging::LengthPrefixed {
                         len_bytes: nalu_len_size.unwrap_or(4),
                     },
-                )?;
+                )
+                .ctx(Mp4AdapterError::DecodeVideoSample, |error| {
+                    frame!(
+                        "mp4.decode_sample",
+                        track_id = self.frag.track_id,
+                        description_index = sample.sample_description_index,
+                        codec = codec.get_codec_name(),
+                        file_offset = sample.file_offset,
+                        bytes = sample.size,
+                        dts_ns
+                    )
+                    .with_reason(error.diagnostic())
+                })?;
                 if changed {
                     self.inband_config = None;
                     self.parameters = None;

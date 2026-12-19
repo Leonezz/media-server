@@ -14,7 +14,7 @@ mod tests {
 
     use tokio_util::bytes::Bytes;
     use wire_codec::{
-        BitHit, BitPos, ByteReader, WireCodecError, WireDecode, WireEncode, WireInspect,
+        BitHit, BitPos, ByteReader, WireDecode, WireEncode, WireInspect,
         cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
     };
 
@@ -30,6 +30,89 @@ mod tests {
             Av1Profile, Av1SequenceHeader, Av1SequenceState, Av1Tier, inspect_av1_sample,
         },
     };
+
+    #[test]
+    fn av01_fields_have_source_offsets_without_echoing_the_codec_string() {
+        use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
+        use yams_diagnostics::{Diagnostic, find_source};
+        let valid = " av01.0.13H.10.0.112.09.16.09.0 ";
+        let report = Av01CodecStringParams::inspect_text(valid);
+        assert_eq!(report.parsed.unwrap(), valid.parse().unwrap());
+        let mut end = 0;
+        for node in &report.tree.nodes[1..] {
+            let range = node.span.byte_range();
+            assert_eq!(range.start, end);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            end = range.end;
+        }
+        assert_eq!(end, valid.len());
+        for (name, range, value) in [
+            ("level", 8..10, 13),
+            ("chroma_sample_position", 19..20, 2),
+            ("color_primaries", 21..23, 9),
+            ("matrix_coefficients", 27..29, 9),
+        ] {
+            let node = report.tree.find_by_path(name).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.value, SyntaxValue::UInt(value));
+        }
+        for (input, field, range, code) in [
+            ("av01.0.05H.08", "tier", 9..10, "av1.high_tier"),
+            ("av01.0.中.08", "level_tier", 7..10, "wire.invalid_text"),
+            ("0.08M.08.0.中", "chroma", 11..14, "wire.invalid_text"),
+            (
+                "0.08M.08.0.1x2",
+                "subsampling_y",
+                12..13,
+                "wire.invalid_text",
+            ),
+            (
+                "0.08M.08.0.114",
+                "chroma_sample_position",
+                13..14,
+                "av1.sequence_header",
+            ),
+            (
+                "0.08M.08.0.110.PRIVATE",
+                "color_primaries",
+                15..22,
+                "wire.invalid_integer",
+            ),
+            (
+                "0.08M.08.0.110.01.01.01.2",
+                "full_range",
+                24..25,
+                "wire.invalid_text",
+            ),
+            (
+                "0.08M.08.0.110.01.01.01.0.0",
+                "extra",
+                26..27,
+                "wire.invalid_text",
+            ),
+        ] {
+            let report = Av01CodecStringParams::inspect_text(input);
+            for err in [
+                input.parse::<Av01CodecStringParams>().unwrap_err(),
+                report.parsed.unwrap_err(),
+            ] {
+                let reason = err.diagnostic().unwrap();
+                assert_eq!(reason.code(), code);
+                if code == "wire.invalid_integer" {
+                    assert!(find_source::<std::num::ParseIntError>(&err).is_some());
+                    assert!(reason.origin().unwrap().file().ends_with("av1c.rs"));
+                }
+                assert!(!format!("{err:?} {err} {reason:?}").contains("PRIVATE"));
+            }
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        }
+    }
 
     #[test]
     fn test_av1_obu_framing_extension_and_forbidden_bit_validation() {
@@ -107,11 +190,31 @@ mod tests {
             Av1CodecConfigurationRecord::decode_exact(raw.clone()).unwrap(),
             truncated
         );
-        let child = Av1ObuStream::inspect_bytes(truncated.config_obus);
+        let child = Av1ObuStream::inspect_bytes(truncated.config_obus.clone());
         let bad = Av1CodecConfigurationRecord::inspect_bytes(raw);
+        for err in [
+            bad.parsed.unwrap_err(),
+            child.parsed.unwrap_err(),
+            truncated.parse_sequence_header().unwrap_err(),
+            truncated.rfc6381_codec_suffix().unwrap_err(),
+            inspect_av1_sample(truncated.config_obus.clone()).unwrap_err(),
+        ] {
+            assert!(matches!(err, Av1CodecError::StreamObu(_)));
+            assert!(matches!(
+                yams_diagnostics::typed_causes::<Av1CodecError>(&err).last(),
+                Some(Av1CodecError::TruncatedObu {
+                    declared_len: 3,
+                    remaining: 1
+                })
+            ));
+            let report = yams_diagnostics::DiagnosticReport::capture(&err);
+            assert_eq!(report.code(), "av1.truncated_obu");
+            assert_eq!(report.frames()[0].operation(), "av1.decode_obu");
+            assert!(report.to_string().contains("index=1 offset=2"));
+        }
         assert_eq!(
-            bad.parsed.unwrap_err().to_string(),
-            child.parsed.unwrap_err().to_string()
+            bad.tree.find_by_path("rfc6381_codec").unwrap().value,
+            wire_codec::SyntaxValue::Incomplete
         );
         let tail = bad
             .tree
@@ -125,6 +228,40 @@ mod tests {
     }
 
     #[test]
+    fn missing_and_broken_sequence_headers_are_distinct() {
+        use yams_diagnostics::{Diagnostic, typed_causes};
+        for config_obus in [Bytes::new(), Bytes::from_static(&[0x7a, 1, 0])] {
+            let record = Av1CodecConfigurationRecord {
+                config_obus,
+                ..Default::default()
+            };
+            assert_eq!(record.parse_sequence_header().unwrap(), None);
+            assert!(record.rfc6381_codec_suffix().is_ok());
+        }
+        for bytes in [
+            Bytes::from_static(&[0x0a, 1, 0xe0]),
+            Bytes::from_static(&[0x0a, 0]),
+        ] {
+            let parsed = inspect_av1_sample(bytes.clone()).unwrap_err();
+            let report = Av1ObuStream::inspect_bytes(bytes.clone());
+            let traced = report.parsed.unwrap_err();
+            assert_eq!(
+                parsed.diagnostic().unwrap().code(),
+                traced.diagnostic().unwrap().code()
+            );
+            for error in [parsed, traced] {
+                let cause = typed_causes::<Av1CodecError>(&error).last().unwrap();
+                if bytes.len() == 3 {
+                    assert!(matches!(cause, Av1CodecError::InvalidProfile(7)));
+                } else {
+                    assert!(matches!(cause, Av1CodecError::Wire(_)));
+                }
+            }
+            assert!(!report.tree.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
     fn obu_inspection_stops_at_the_unit_limit() {
         for count in [16_384, 16_385] {
             let mut cursor = ByteReader::from_bytes([0x12, 0].repeat(count).into());
@@ -134,9 +271,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(WireCodecError::InvalidData(
-                        "AV1 OBU inspection limit exceeded"
-                    ))
+                    Err(Av1CodecError::ObuLimit { max: 16_384 })
                 ));
             }
             assert!(cursor.is_empty());
@@ -176,6 +311,14 @@ mod tests {
         assert!(!summary.is_keyframe);
         assert!(!state.is_keyframe(&frame));
         assert!(state.is_keyframe(&Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0]))));
+    }
+
+    #[test]
+    fn av01_non_ascii_level_does_not_split_a_utf8_character() {
+        assert!(matches!(
+            "av01.0.中.08".parse::<Av01CodecStringParams>(),
+            Err(Av1CodecError::InvalidCodecString(_))
+        ));
     }
 
     #[test]
@@ -257,9 +400,18 @@ mod tests {
         );
         let decoded_av1c = Av1CodecConfigurationRecord::decode_exact(av1c_bytes).unwrap();
         assert_eq!(decoded_av1c, av1c);
-        assert_eq!(decoded_av1c.parse_sequence_header().as_ref(), Some(&seq));
+        assert_eq!(
+            decoded_av1c.parse_sequence_header().unwrap().as_ref(),
+            Some(&seq)
+        );
 
-        let suffix = decoded_av1c.rfc6381_codec_suffix();
+        let mut damaged = decoded_av1c.clone();
+        damaged.config_obus = [damaged.config_obus.as_ref(), &[0x7a, 1]].concat().into();
+        assert!(matches!(
+            damaged.parse_sequence_header(),
+            Err(Av1CodecError::StreamObu(_))
+        ));
+        let suffix = decoded_av1c.rfc6381_codec_suffix().unwrap();
         assert_eq!(suffix, "0.13H.10.0.112.09.16.09.0");
         let parsed_params: Av01CodecStringParams = format!("av01.{suffix}").parse().unwrap();
         assert_eq!(parsed_params.to_string(), suffix);

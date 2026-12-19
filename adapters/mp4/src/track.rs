@@ -102,7 +102,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             visual, av1c, btrt, ..
         } => {
             let rec = Av1CodecConfigurationRecord::decode_exact(av1c.clone())?;
-            let mut config = VideoConfig::from(rec);
+            let mut config = VideoConfig::try_from(rec)?;
             let w = (visual.width > 0).then(|| u32::from(visual.width));
             let h = (visual.height > 0).then(|| u32::from(visual.height));
             if let VideoConfig::Av1(ref mut av1_cfg) = config {

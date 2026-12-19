@@ -308,9 +308,7 @@ async fn cache_control_headers_and_shared_packager_subscription_privacy() {
                     MediaFrameTimestamp::with_timestamp_nano(ts),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                    ]),
+                    frame: vp8_sample(key, (320, 180)),
                 },
             })
             .await
@@ -479,9 +477,7 @@ async fn simulcast_sub_play_binds_authorized_rid_tracks_and_options_to_subscript
             .send(MediaFrame::Video {
                 frame_info: vinfo,
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                    ]),
+                    frame: vp8_sample(true, (w, h)),
                 },
             })
             .await

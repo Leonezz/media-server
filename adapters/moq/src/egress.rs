@@ -5,7 +5,7 @@ use codec_common::{
     audio::AudioConfig,
     video::{Av1VideoConfig, VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
 };
-use codec_vp8::frame::Vp8FrameHeader;
+use codec_vp8::frame::Vp8Frame;
 use codec_vp9::config::inspect_vp9_sample;
 use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
@@ -15,7 +15,7 @@ use moq_formats::{
     transport::{messages::FetchMode, params::SubscriptionFilter},
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::{NaluPackaging, WireEncodeWith};
+use wire_codec::{NaluPackaging, WireDecode, WireEncodeWith};
 
 use crate::{
     codec_bridge::{build_audio_msf_track, build_video_msf_track},
@@ -322,38 +322,33 @@ impl MoqEgressEngine {
                 if self.config.video_config.is_none() {
                     match payload {
                         VideoFrameUnit::Vp8 { frame: vp8_raw } => {
-                            let cfg = Vp8FrameHeader::inspect(vp8_raw)
-                                .ok()
-                                .and_then(|h| {
-                                    h.keyframe().map(Vp8VideoConfig::from_keyframe_header)
-                                })
+                            let cfg = Vp8Frame::decode_exact(vp8_raw.clone())?
+                                .header
+                                .keyframe()
+                                .map(Vp8VideoConfig::from_keyframe_header)
                                 .unwrap_or_default();
                             out.extend(self.update_catalog(|c| {
                                 c.video_config = Some(VideoConfig::Vp8(cfg))
                             })?);
                         }
                         VideoFrameUnit::Vp9 { frame: vp9_raw } => {
-                            let cfg = inspect_vp9_sample(vp9_raw)
-                                .ok()
-                                .and_then(|h| {
-                                    h.intra_info()
-                                        .map(|i| Vp9VideoConfig::from_intra_info(h.profile, i))
-                                })
+                            let header = inspect_vp9_sample(vp9_raw)?;
+                            let cfg = header
+                                .intra_info()
+                                .map(|i| Vp9VideoConfig::from_intra_info(header.profile, i))
                                 .unwrap_or_default();
                             out.extend(self.update_catalog(|c| {
                                 c.video_config = Some(VideoConfig::Vp9(cfg))
                             })?);
                         }
                         VideoFrameUnit::Av1 { frame: av1_raw } => {
-                            let cfg = inspect_av1_sample(av1_raw.clone())
-                                .ok()
-                                .and_then(|info| {
-                                    let seq = info.sequence_header?;
-                                    let obus =
-                                        info.sequence_header_obu.map(|o| encode_av1_obus(&[o]));
-                                    Some(Av1VideoConfig::from_sequence_header(&seq, obus))
-                                })
-                                .unwrap_or_default();
+                            let info = inspect_av1_sample(av1_raw.clone())?;
+                            let cfg = if let Some(seq) = info.sequence_header {
+                                let obus = info.sequence_header_obu.map(|o| encode_av1_obus(&[o]));
+                                Av1VideoConfig::from_sequence_header(&seq, obus)?
+                            } else {
+                                Av1VideoConfig::default()
+                            };
                             out.extend(self.update_catalog(|c| {
                                 c.video_config = Some(VideoConfig::from(cfg))
                             })?);
@@ -686,7 +681,7 @@ mod tests {
                     MediaFrameTimestamp::with_timestamp_ms(10),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(b"video"),
+                    frame: Bytes::from_static(&[0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0]),
                 },
             })
             .unwrap();

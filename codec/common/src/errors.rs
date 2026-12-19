@@ -21,17 +21,23 @@ pub enum CodecCommonError {
     #[context(from = codec_h264::errors::H264CodecError)]
     #[error("H.264 NAL unit decode failed")]
     ParseH264NaluFailed,
+    #[context]
+    #[error("H.264 parameter set encode failed")]
+    EncodeH264ParameterSet,
     #[context(from = codec_hevc::errors::HevcCodecError)]
     #[error("HEVC decode failed")]
     HevcCodec,
     #[error("opus codec error: {0}")]
     OpusCodec(#[from] codec_opus::errors::OpusCodecError),
-    #[error("vp8 codec error: {0}")]
-    Vp8Codec(#[from] codec_vp8::errors::Vp8CodecError),
-    #[error("vp9 codec error: {0}")]
-    Vp9Codec(#[from] codec_vp9::errors::Vp9CodecError),
-    #[error("av1 codec error: {0}")]
-    Av1Codec(#[from] codec_av1::errors::Av1CodecError),
+    #[context(from = codec_vp8::errors::Vp8CodecError)]
+    #[error("VP8 sample failed")]
+    Vp8Codec,
+    #[context(from = codec_vp9::errors::Vp9CodecError)]
+    #[error("VP9 sample failed")]
+    Vp9Codec,
+    #[context(from = codec_av1::errors::Av1CodecError)]
+    #[error("AV1 codec operation failed")]
+    Av1Codec,
     #[context]
     #[error("audio configuration encode failed")]
     WriteAudioConfigFailed,
@@ -41,9 +47,6 @@ pub enum CodecCommonError {
 
 impl Diagnostic for CodecCommonError {
     fn diagnostic(&self) -> Option<Reason> {
-        if let Some(wire) = find_source::<WireCodecError>(self) {
-            return wire.diagnostic();
-        }
         Some(match self {
             Self::InvalidParameterSets(_) => reason!("codec.invalid_parameter_sets"),
             Self::InvalidCodecId(id) => reason!("codec.invalid_id", id = *id),
@@ -53,14 +56,32 @@ impl Diagnostic for CodecCommonError {
             Self::InvalidSamplingFrequencyIndex(index) => {
                 reason!("codec.invalid_sampling_frequency", index = *index)
             }
-            Self::WriteAudioConfigFailed(_) => reason!("codec.encode_audio_config"),
-            Self::SplitNalus(_) | Self::ParseH264NaluFailed(_) | Self::HevcCodec(_) => {
-                reason!("codec.invalid_nalu")
+            Self::WriteAudioConfigFailed(e) => e.diagnostic_or("codec.encode_audio_config"),
+            Self::ParseH264NaluFailed(e) | Self::EncodeH264ParameterSet(e) => {
+                return find_source::<codec_h264::errors::H264CodecError>(e)
+                    .and_then(Diagnostic::diagnostic);
             }
-            Self::Io(_) => reason!("codec.io"),
-            Self::Wire(wire) => return wire.diagnostic(),
-            Self::OpusCodec(_) | Self::Vp8Codec(_) | Self::Vp9Codec(_) | Self::Av1Codec(_) => {
-                reason!("codec.invalid_sample")
+            Self::SplitNalus(_) => find_source::<WireCodecError>(self)
+                .and_then(Diagnostic::diagnostic)
+                .unwrap_or_else(|| reason!("codec.invalid_nalu")),
+            Self::Io(e) => return e.diagnostic(),
+            Self::Wire(e) => return e.diagnostic(),
+            Self::OpusCodec(e) => return e.diagnostic(),
+            Self::HevcCodec(e) => {
+                return find_source::<codec_hevc::errors::HevcCodecError>(e)
+                    .and_then(Diagnostic::diagnostic);
+            }
+            Self::Vp8Codec(e) => {
+                return find_source::<codec_vp8::errors::Vp8CodecError>(e)
+                    .and_then(Diagnostic::diagnostic);
+            }
+            Self::Vp9Codec(e) => {
+                return find_source::<codec_vp9::errors::Vp9CodecError>(e)
+                    .and_then(Diagnostic::diagnostic);
+            }
+            Self::Av1Codec(e) => {
+                return find_source::<codec_av1::errors::Av1CodecError>(e)
+                    .and_then(Diagnostic::diagnostic);
             }
         })
     }

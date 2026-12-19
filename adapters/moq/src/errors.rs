@@ -1,7 +1,7 @@
 use std::io;
 
 use thiserror::Error;
-use yams_diagnostics::{Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum MoqAdapterError {
@@ -56,8 +56,15 @@ impl MoqAdapterError {
             Self::PreCatalogLimit => reason!("moq.pre_catalog_limit"),
             Self::Catalog(_) => reason!("moq.invalid_catalog"),
             Self::UnsupportedCodec(_) => reason!("moq.unsupported_codec"),
-            Self::Wire(_) => reason!("moq.wire"),
-            _ => reason!("moq.codec"),
+            Self::Wire(e) => e.diagnostic_or("moq.wire"),
+            Self::CodecCommon(e) => e.diagnostic_or("moq.codec"),
+            Self::H264(e) => e.diagnostic_or("moq.h264"),
+            Self::Hevc(e) => e.diagnostic_or("moq.hevc"),
+            Self::Aac(e) => e.diagnostic_or("moq.aac"),
+            Self::Opus(e) => e.diagnostic_or("moq.opus"),
+            Self::Vp8(e) => e.diagnostic_or("moq.vp8"),
+            Self::Vp9(e) => e.diagnostic_or("moq.vp9"),
+            Self::Av1(e) => e.diagnostic_or("moq.av1"),
         }
     }
 }

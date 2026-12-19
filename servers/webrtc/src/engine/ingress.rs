@@ -5,7 +5,10 @@ use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
 use rtp_formats::{
     codec::opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusSequencer},
     header::decode_transport_wide_cc,
-    packet::{RtpTrivialPacket, sequencer::RtpBufferedSequencer},
+    packet::{
+        RtpTrivialPacket,
+        sequencer::{RtpBufferItem, RtpBufferedSequencer},
+    },
     payload_types::RtpVideoCodec,
 };
 use rtp_session::{
@@ -14,6 +17,7 @@ use rtp_session::{
 };
 use stream_center::gop::MediaFrame;
 use wire_codec::WireEncode;
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use super::{WebRtcPeerEngine, WebRtcPeerEvent, tracks::InboundVideoLayer};
 use crate::{
@@ -27,9 +31,36 @@ pub(super) struct WhipIngress {
     pub(super) remote_audio_ssrc: Option<u32>,
     pub(super) twcc_receiver: TwccReceiver,
     audio_sequencer: Option<RtpOpusSequencer>,
+    rejected_audio: FailureCount,
     session_media_epoch: Option<Instant>,
     audio_ts_anchor: Option<rtp_adapter::RtpMediaClock>,
     initial_remb_sent: bool,
+}
+
+/// A reorder window may release several packets at once. A rejected packet
+/// does not invalidate other complete access units from the same drain.
+fn depacketize(
+    sequencer: &mut dyn RtpBufferedSequencer,
+    packet: RtpTrivialPacket,
+    failures: &mut FailureCount,
+    video_layer: Option<usize>,
+) -> Vec<RtpBufferItem> {
+    let sequence = packet.header.sequence_number;
+    if let Err(error) = sequencer.enqueue(packet)
+        && let Some(count) = failures.record()
+    {
+        log_failure!(
+            DEBUG,
+            "whip.depacketize",
+            &error,
+            error.diagnostic_or("rtp.rejected"),
+            "WHIP depacketizer rejected a packet",
+            trigger_sequence = sequence,
+            video_layer = video_layer,
+            count = count
+        );
+    }
+    sequencer.try_dump()
 }
 
 impl WhipIngress {
@@ -95,6 +126,7 @@ impl WhipIngress {
             remote_audio_ssrc: negotiated.audio.as_ref().and_then(|a| a.remote_ssrc),
             twcc_receiver: TwccReceiver::with_epoch(now),
             audio_sequencer,
+            rejected_audio: FailureCount::default(),
             session_media_epoch: None,
             audio_ts_anchor: None,
             initial_remb_sent: false,
@@ -382,10 +414,8 @@ impl WebRtcPeerEngine {
                 )
             });
 
-            if let Some(sequencer) = &mut self.ingress.audio_sequencer
-                && sequencer.enqueue(pkt).is_ok()
-            {
-                for item in sequencer.try_dump() {
+            if let Some(sequencer) = &mut self.ingress.audio_sequencer {
+                for item in depacketize(sequencer, pkt, &mut self.ingress.rejected_audio, None) {
                     let Some(frame) = clock.frame(item, OPUS_RTP_CLOCK_RATE) else {
                         continue;
                     };
@@ -424,14 +454,35 @@ impl WebRtcPeerEngine {
             let layer_tag = self.ingress.video_layers[layer_idx].layer_id.clone();
             let items = {
                 let layer = &mut self.ingress.video_layers[layer_idx];
-                if layer.video_sequencer.enqueue(pkt).is_ok() {
-                    layer.video_sequencer.try_dump()
-                } else {
-                    Vec::new()
-                }
+                depacketize(
+                    layer.video_sequencer.as_mut(),
+                    pkt,
+                    &mut layer.rejected_packets,
+                    Some(layer_idx),
+                )
             };
             for item in items {
-                if let Some((sig, config_frame)) = rtp_adapter::extract_inband_video_config(&item) {
+                let config = match rtp_adapter::extract_inband_video_config(&item) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        if let Some(count) =
+                            self.ingress.video_layers[layer_idx].rejected_units.record()
+                        {
+                            log_failure!(
+                                WARN,
+                                "whip.read_configuration",
+                                &error,
+                                error.diagnostic_or("rtp.configuration"),
+                                "WHIP discarded an access unit with invalid video configuration",
+                                video_layer = layer_idx,
+                                rtp_timestamp = item.rtp_timestamp(),
+                                count = count
+                            );
+                        }
+                        continue;
+                    }
+                };
+                if let Some((sig, config_frame)) = config {
                     if let MediaFrame::VideoConfig { ref config, .. } = config_frame
                         && let Some((w, h)) = config.dimensions()
                     {
@@ -459,5 +510,38 @@ impl WebRtcPeerEngine {
                     .push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rtp_formats::{codec::vp8::RtpVp8Sequencer, header::RtpHeaderBuilder};
+    use tokio_util::bytes::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn buffered_whip_release_reports_the_error_and_delivers_the_good_frame() {
+        let mut sequencer = RtpVp8Sequencer::new(16, 2);
+        let mut failures = FailureCount::default();
+        let packet = |sequence, payload| {
+            RtpTrivialPacket::new(
+                RtpHeaderBuilder::new(Default::default())
+                    .sequence_number(sequence)
+                    .timestamp(u32::from(sequence))
+                    .marker(true)
+                    .build(),
+                Bytes::from_static(payload),
+            )
+        };
+        let bad = packet(5, &[0x80]);
+        let good = packet(6, &[0x10, 0x31, 0, 0, 0x55]);
+        assert!(depacketize(&mut sequencer, bad, &mut failures, Some(0)).is_empty());
+        assert_eq!(failures.total(), 0);
+        let ready = depacketize(&mut sequencer, good, &mut failures, Some(0));
+        assert_eq!(failures.total(), 1);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].get_sequence_number(), 6);
+        assert!(sequencer.try_dump().is_empty());
     }
 }

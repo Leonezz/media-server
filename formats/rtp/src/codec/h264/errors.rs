@@ -14,9 +14,9 @@ pub enum RtpH264Error {
     Io(#[from] io::Error),
     #[error("wire error: {0}")]
     Wire(#[from] WireCodecError),
-    #[error("h264 codec error: {0:?}")]
+    #[error("H.264 codec error")]
     H264CodecError(#[from] H264CodecError),
-    #[error("RTP error: {0:?}")]
+    #[error("RTP framing error")]
     RtpError(#[from] RtpError),
     #[error("invalid mtu: {0}")]
     InvalidMTU(usize),
@@ -45,7 +45,7 @@ impl Diagnostic for RtpH264Error {
             Self::Io(ref e) => return e.diagnostic(),
             Self::Wire(ref e) => return e.diagnostic(),
             Self::RtpError(ref e) => return e.diagnostic(),
-            Self::H264CodecError(_) => reason!("rtp.h264_codec"),
+            Self::H264CodecError(ref e) => return e.diagnostic(),
             Self::InvalidMTU(mtu) => reason!("rtp.mtu", mtu),
             Self::UnknownPacketizationMode => reason!("rtp.h264_unknown_mode"),
             Self::ParameterSetTooLarge { bytes, mtu } => {

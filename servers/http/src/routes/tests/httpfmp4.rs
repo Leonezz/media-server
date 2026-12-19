@@ -47,7 +47,7 @@ use crate::{
     },
 };
 
-use super::{build_cmaf_vp8_aac_wire, inspect_fmp4_fragments, request};
+use super::{build_cmaf_vp8_aac_wire, inspect_fmp4_fragments, request, vp8_sample};
 
 #[tokio::test]
 async fn failure_after_headers_preserves_the_source_and_logs_only_once() {
@@ -480,9 +480,7 @@ async fn httpfmp4_every_keyframe_and_low_latency_follow_engine_deadlines() {
                     MediaFrameTimestamp::with_timestamp_nano(ts_ns),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01,
-                    ]),
+                    frame: vp8_sample(is_key, (640, 360)),
                 },
             })
             .await
@@ -566,9 +564,7 @@ async fn httpfmp4_every_keyframe_and_low_latency_follow_engine_deadlines() {
                     MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                    ]),
+                    frame: vp8_sample(is_key, (320, 180)),
                 },
             })
             .await

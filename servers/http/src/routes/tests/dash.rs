@@ -34,7 +34,9 @@ use stream_types::{PlaybackOptions, StreamIdentifier};
 
 use crate::sessions::cmaf_packager::{CmafPackagerConfig, CmafPackagerManager, DashSegmentStream};
 
-use super::{PACKAGER_KIND, cmaf_router, extract_hls_instance_prefix, request, spawn_center};
+use super::{
+    PACKAGER_KIND, cmaf_router, extract_hls_instance_prefix, request, spawn_center, vp8_sample,
+};
 
 #[tokio::test]
 async fn dash_validation_auth_and_missing_stream() {
@@ -190,9 +192,7 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
                 MediaFrameTimestamp::with_timestamp_nano(ts_ns),
             ),
             payload: VideoFrameUnit::Vp8 {
-                frame: Bytes::from_static(&[
-                    0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                ]),
+                frame: vp8_sample(key, (320, 180)),
             },
         };
         let af = MediaFrame::Audio {
@@ -451,9 +451,10 @@ async fn dash_simulcast_manifest_routes_layer_representations() {
                 .send(MediaFrame::Video {
                     frame_info: info,
                     payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(&[
-                            0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                        ]),
+                        frame: vp8_sample(
+                            is_key,
+                            if rid == "h" { (1280, 720) } else { (640, 360) },
+                        ),
                     },
                 })
                 .await
@@ -608,9 +609,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
                     MediaFrameTimestamp::with_timestamp_nano(ts_ns),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[
-                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
-                    ]),
+                    frame: vp8_sample(key, (320, 180)),
                 },
             })
             .await

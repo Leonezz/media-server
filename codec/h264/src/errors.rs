@@ -2,6 +2,7 @@ use std::io;
 
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum H264CodecError {
@@ -25,6 +26,27 @@ pub enum H264CodecError {
     UnknownAvcDecoderConfigurationVersion(u8),
     #[error("invalid length size minus one: {0}")]
     InvalidLengthSizeMinusOne(u8),
+}
+
+impl Diagnostic for H264CodecError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Io(ref e) => return e.diagnostic(),
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::ForbiddenZeroBitSet(_) => reason!("h264.forbidden_bit"),
+            Self::UnknownNaluType(kind) => reason!("h264.nalu_type", kind),
+            Self::InvalidExpGolombCode(_) => reason!("h264.exp_golomb"),
+            Self::SyntaxError(_) => reason!("h264.syntax"),
+            Self::UnknownVideoFormat(format) => reason!("h264.video_format", format),
+            Self::UnknownChromaFormatIdc(idc) => reason!("h264.chroma_format", idc),
+            Self::UnknownAvcDecoderConfigurationVersion(version) => {
+                reason!("h264.config_version", version)
+            }
+            Self::InvalidLengthSizeMinusOne(length_minus_one) => {
+                reason!("h264.nalu_width", length_minus_one)
+            }
+        })
+    }
 }
 
 pub type H264CodecResult<T> = Result<T, H264CodecError>;

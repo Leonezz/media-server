@@ -238,7 +238,7 @@ fn build_video_generator(
                 color_config: Av1ColorConfig::default(),
                 film_grain_params_present: false,
             };
-            let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
+            let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None).unwrap());
             let obus = encode_av1_obus(&[
                 seq.to_obu().unwrap(),
                 // show_existing_frame = 0, frame_type = KEY_FRAME.

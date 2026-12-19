@@ -20,12 +20,12 @@ pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
 pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
 pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
 pub use byte_writer::ByteWriter;
-pub use errors::{WireCodecError, WireCodecResult};
+pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::{
     BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos, BitReadCursor,
-    BitSpan, ByteCursor, ComputedSpec, DisplayHint, FieldDescriptor, FieldRole, FieldSpec,
-    InspectBitReader, InspectByteReader, InspectLabel, InspectReport, InspectTextReader, NodeId,
-    NodeStatus, PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema,
+    BitSpan, ByteCursor, ComputedSpec, DelimitedFields, DisplayHint, FieldDescriptor, FieldRole,
+    FieldSpec, InspectBitReader, InspectByteReader, InspectLabel, InspectReport, InspectTextReader,
+    NodeId, NodeStatus, PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema,
     SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, TextCursor,
     TextInspect, TextInspectWith, WireInspect, WireInspectWith, inspect_rbsp, subslice_byte_range,
 };
