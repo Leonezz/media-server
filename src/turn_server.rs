@@ -40,12 +40,12 @@ async fn main() -> ExitCode {
                 .with_line_number(true)
                 .compact()
                 .with_ansi(false)
-                .with_writer(nonblocking_writer),
+                .with_writer(nonblocking_writer)
+                .log_internal_errors(false),
         )
-        .with(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("debug,tokio=trace,runtime=trace")),
-        );
+        .with(observability::env_filter_or(|| {
+            EnvFilter::new("debug,tokio=trace,runtime=trace")
+        }));
 
     if let Err(error) = registry.try_init() {
         let error = LoggerError::from(error);

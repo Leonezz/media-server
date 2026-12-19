@@ -1,6 +1,7 @@
 use std::{
     io::{self, Write},
     path::PathBuf,
+    process::ExitCode,
     time::{Duration, Instant},
 };
 
@@ -12,6 +13,9 @@ use analyzer_core::{
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
+use tracing_subscriber::{
+    EnvFilter, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
+};
 use yams_diagnostics::{DiagnosticReport, reason, with_context};
 
 #[derive(Parser)]
@@ -111,6 +115,9 @@ enum ProbeError {
     Capture(#[from] LiveCaptureError),
     #[error("capture duration exceeds the clock range")]
     DurationOverflow,
+    #[context(from = tracing_subscriber::util::TryInitError)]
+    #[error("could not initialize logging")]
+    Logger,
     #[context(from = io::Error, diagnostic)]
     #[error("could not write the report")]
     Output,
@@ -120,6 +127,11 @@ impl ProbeError {
     fn public_message(&self) -> String {
         match self {
             Self::Analyze(error) => error.public_message(),
+            Self::Logger(_) => {
+                let report =
+                    DiagnosticReport::capture(self).with_fallback(reason!("logger.subscriber"));
+                format!("{self} ({report})")
+            }
             Self::Output(_) => {
                 let report = DiagnosticReport::capture(self).with_fallback(reason!("probe.output"));
                 format!("{self} ({report})")
@@ -129,17 +141,24 @@ impl ProbeError {
     }
 }
 
-fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(io::stderr)
-        .init();
-
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Err(err) = run(cli, io::stdout()) {
-        eprintln!("error: {}", err.public_message());
-        std::process::exit(1);
+    if let Err(error) = setup_logger().and_then(|()| run(cli, io::stdout())) {
+        let _ = writeln!(io::stderr().lock(), "error: {}", error.public_message());
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+fn setup_logger() -> Result<(), ProbeError> {
+    tracing_subscriber::fmt()
+        .with_env_filter(observability::env_filter_or(|| EnvFilter::new("error")))
+        .with_writer(io::stderr)
+        .log_internal_errors(false)
+        .finish()
+        .with(filter_fn(observability::allow_transport_log))
+        .try_init()?;
+    Ok(())
 }
 
 fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
