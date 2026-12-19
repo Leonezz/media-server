@@ -103,6 +103,7 @@ fn cmaf_router(
         client_ice_servers: Vec::new(),
         cmaf_packager,
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     })
 }
 
@@ -121,6 +122,7 @@ pub(super) fn router(
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     })
 }
 
@@ -422,6 +424,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
         )],
         cmaf_packager: Default::default(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
     let mut req = request(
         Method::POST,
@@ -1186,6 +1189,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
     let fetch = |path| {
         app.clone()

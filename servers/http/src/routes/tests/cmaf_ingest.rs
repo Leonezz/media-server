@@ -42,6 +42,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
     let denied_push = app
         .clone()
@@ -76,6 +77,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
     assert_eq!(
         dev_app
@@ -148,6 +150,7 @@ async fn cmaf_ingest_rejects_reinit_moov_and_observability_respects_noop_and_dom
         client_ice_servers: Vec::new(),
         cmaf_packager: packager.clone(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
 
     // 1. Concatenating two full fMP4 streams (second `moov` mid-stream) must fail with 400 Bad Request!

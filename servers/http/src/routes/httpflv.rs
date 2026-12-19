@@ -17,7 +17,7 @@ pub(crate) async fn serve(
     let shutdown = shutdown.map(|Extension(stop)| stop);
     let session = HttpFlvSession::new(
         HttpFlvSessionConfig {
-            chunk_size: 4096,
+            chunk_size: ctx.httpflv_chunk_size.get(),
             mode,
         },
         ctx.stream_center,

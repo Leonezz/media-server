@@ -35,6 +35,9 @@ use super::{
     obs::HttpFlvSessionObs,
 };
 
+pub const DEFAULT_HTTPFLV_CHUNK_SIZE: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(4096).unwrap();
+
 #[derive(Debug, Clone)]
 pub struct HttpFlvSessionConfig {
     pub chunk_size: u32,
