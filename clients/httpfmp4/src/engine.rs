@@ -69,29 +69,14 @@ impl HttpFmp4DemuxEngine {
     }
 
     #[inline]
-    pub fn declared_preroll_ns(&self) -> i128 {
-        self.demux.declared_preroll_ns()
-    }
-
-    #[inline]
-    pub fn timeline_shift_ns(&self) -> Option<i128> {
-        self.demux.timeline_shift_ns()
-    }
-
-    #[inline]
     pub(crate) fn last_batch_in_mdat(&self) -> &[bool] {
         &self.raw_in_mdat
     }
 
     /// Both initialization segments belong to one presentation. Before either
-    /// demuxer has decoded media, recompute the maximum declared preroll.
+    /// demuxer starts a media fragment, recompute the maximum declared preroll.
     pub fn pair_timelines(&mut self, audio: &mut Self) {
-        if self.media_samples_received == 0 && audio.media_samples_received == 0 {
-            self.demux.reset_timeline();
-            audio.demux.reset_timeline();
-        }
-        self.align_timeline_with(audio);
-        audio.align_timeline_with(self);
+        self.demux.pair_timelines(&mut audio.demux);
     }
 
     /// A pending rendition may read the active clock without modifying it.

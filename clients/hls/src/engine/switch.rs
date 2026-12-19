@@ -373,6 +373,11 @@ impl HlsPullEngine {
                 && let Some(progress) = &mut track.progress
             {
                 progress.samples = progress.samples.audio_only();
+            } else if role == HlsTrackRole::Primary
+                && video
+                && let Some(progress) = &mut track.progress
+            {
+                progress.samples.begin_video_switch();
             }
             if !self.require_complete || role == HlsTrackRole::Audio {
                 track.remap_partial_cursor(source, media);

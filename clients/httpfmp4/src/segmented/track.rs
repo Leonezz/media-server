@@ -11,16 +11,78 @@ use media_core::{
     delivery::{DeliveryPolicy, QueueLimits},
 };
 use mp4_adapter::errors::Mp4AdapterError;
+use smallvec::SmallVec;
 
 use crate::{engine::HttpFmp4DemuxEngine, errors::HttpFmp4ClientResult};
 
+const SUB_SAMPLE_TOLERANCE_NS: i128 = 1_000_000;
+const MAX_NEGATIVE_DECODE_PREROLL_NS: i128 = 2_000_000_000;
+
+fn timestamp_out_of_range() -> Mp4AdapterError {
+    Mp4AdapterError::InvalidFragment("shifted sample timestamp out of range".into())
+}
+
+fn shift_timestamp_ns(raw: u64, shift_ns: i128) -> Result<i128, Mp4AdapterError> {
+    if shift_ns < -i128::from(u64::MAX) {
+        return Err(timestamp_out_of_range());
+    }
+    let shifted = i128::from(raw)
+        .checked_add(shift_ns)
+        .ok_or_else(timestamp_out_of_range)?;
+    if shifted > i128::from(u64::MAX) {
+        return Err(timestamp_out_of_range());
+    }
+    Ok(shifted)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DtsTransition {
+    origin_dts: i128,
+    floor_dts: u64,
+    catchup_dts: u64,
+}
+
+impl DtsTransition {
+    fn map(self, raw_dts: i128, prev_emitted_dts: u64) -> (u64, Option<Self>) {
+        if let Ok(raw_u64) = u64::try_from(raw_dts)
+            && raw_u64 >= self.catchup_dts
+            && raw_u64 > prev_emitted_dts
+        {
+            return (raw_u64, None);
+        }
+        let floor = prev_emitted_dts.saturating_add(1);
+        let span_in = (i128::from(self.catchup_dts) - self.origin_dts).max(0) as u128;
+        let span_out = u128::from(self.catchup_dts.saturating_sub(self.floor_dts));
+        if span_in == 0 || span_out == 0 {
+            return (floor, Some(self));
+        }
+        let rem = ((i128::from(self.catchup_dts) - raw_dts).max(0) as u128).min(span_in);
+        let backoff = (rem * span_out) / (2 * span_in);
+        let mapped = self
+            .catchup_dts
+            .saturating_sub(u64::try_from(backoff).unwrap_or(u64::MAX))
+            .max(floor);
+        (mapped, Some(self))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoProgress {
+    source_dts: i128,
+    emitted_dts: u64,
+    max_pts: u64,
+    switching: bool,
+    transition: Option<DtsTransition>,
+}
+
 /// A complete fragment may repackage the samples of several previously
-/// streamed chunks. Compare decode times per track, never interleaved order
-/// or presentation times (which can go backwards).
-#[derive(Clone, Copy, Default)]
+/// streamed chunks. Compare decode times per track within a representation,
+/// and presentation boundaries across video representation switches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MediaProgress {
-    audio: Option<u64>,
-    video: Option<u64>,
+    audio: Option<i128>,
+    audio_emitted: Option<u64>,
+    video: Option<VideoProgress>,
 }
 
 impl MediaProgress {
@@ -28,6 +90,7 @@ impl MediaProgress {
     pub fn audio_only(self) -> Self {
         Self {
             audio: self.audio,
+            audio_emitted: self.audio_emitted,
             video: None,
         }
     }
@@ -35,28 +98,28 @@ impl MediaProgress {
     /// Merge samples already delivered by an external audio rendition.
     pub fn include_audio(&mut self, other: Self) {
         self.audio = self.audio.max(other.audio);
+        self.audio_emitted = self.audio_emitted.max(other.audio_emitted);
     }
 
-    fn position(&mut self, frame: &MediaFrame) -> Option<&mut Option<u64>> {
-        match frame {
-            MediaFrame::Audio { .. } => Some(&mut self.audio),
-            MediaFrame::Video { .. } => Some(&mut self.video),
-            _ => None,
+    /// Mark the video cursor as awaiting the random access point of a newly
+    /// selected video representation (which may have a larger decode preroll).
+    pub fn begin_video_switch(&mut self) {
+        if let Some(video) = &mut self.video {
+            video.switching = true;
         }
     }
 }
-
-const SUB_SAMPLE_TOLERANCE_NS: i128 = 1_000_000;
 
 /// Only compare against positions committed *before* this response. A response
 /// may itself contain distinct samples with identical decode times.
 #[derive(Default)]
 pub struct SegmentContinuation<'a> {
     after: MediaProgress,
+    pending: MediaProgress,
     progress: Option<&'a mut MediaProgress>,
     timestamp_shift_ns: i128,
-    video_preroll_allowance_ns: i128,
-    video_dts_floor: Option<u64>,
+    switch_entered: bool,
+    switch_entry_source_dts: i128,
     discontinuity_sequence: Option<u64>,
     probe: Option<&'a mut AccessPointProbe>,
 }
@@ -69,22 +132,17 @@ impl<'a> SegmentContinuation<'a> {
     /// Map a representation's raw decode and presentation clocks into the same
     /// coordinates as the last delivered samples, preserving signed CTS.
     pub fn resume_at(progress: &'a mut MediaProgress, timestamp_shift_ns: i128) -> Self {
+        let snapshot = *progress;
         Self {
-            after: *progress,
+            after: snapshot,
+            pending: snapshot,
             progress: Some(progress),
             timestamp_shift_ns,
-            video_preroll_allowance_ns: 0,
-            video_dts_floor: None,
+            switch_entered: false,
+            switch_entry_source_dts: 0,
             discontinuity_sequence: None,
             probe: None,
         }
-    }
-
-    /// Allow a higher-preroll replacement video representation to admit its
-    /// access point while keeping transition DTS monotonic and PTS aligned.
-    pub fn with_video_preroll_allowance(mut self, allowance_ns: i128) -> Self {
-        self.video_preroll_allowance_ns = allowance_ns.max(0);
-        self
     }
 
     /// Identify this response's source clock without retiming its samples.
@@ -124,86 +182,237 @@ impl<'a> SegmentContinuation<'a> {
     }
 
     fn map_inband_config(&self, frame: &mut MediaFrame) -> Result<(), Mp4AdapterError> {
-        if self.timestamp_shift_ns == 0 {
+        let floor = match frame {
+            MediaFrame::VideoConfig { .. } => self.pending.video.map_or(0, |v| v.emitted_dts),
+            MediaFrame::AudioConfig { .. } => self.pending.audio_emitted.unwrap_or(0),
+            _ => return Ok(()),
+        };
+        if self.timestamp_shift_ns == 0 && floor == 0 {
             return Ok(());
         }
-        let overflow =
-            || Mp4AdapterError::InvalidFragment("shifted sample timestamp out of range".into());
-        let shift = |t: u64| -> Result<u64, Mp4AdapterError> {
-            let shifted = i128::from(t)
-                .checked_add(self.timestamp_shift_ns)
-                .ok_or_else(overflow)?;
-            if shifted > i128::from(u64::MAX) {
-                return Err(overflow());
-            }
-            Ok(u64::try_from(shifted.max(0)).expect("clamped within u64"))
-        };
         match frame {
             MediaFrame::VideoConfig { timestamp_nano, .. }
             | MediaFrame::AudioConfig { timestamp_nano, .. } => {
-                *timestamp_nano = shift(*timestamp_nano)?;
+                let shifted = shift_timestamp_ns(*timestamp_nano, self.timestamp_shift_ns)?;
+                if shifted < -MAX_NEGATIVE_DECODE_PREROLL_NS {
+                    return Err(timestamp_out_of_range());
+                }
+                let clamped = u64::try_from(shifted.max(0)).expect("clamped within u64");
+                *timestamp_nano = clamped.max(floor);
             }
             _ => {}
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn map_sample(&mut self, frame: &mut MediaFrame) -> Result<bool, Mp4AdapterError> {
-        let is_video = matches!(frame, MediaFrame::Video { .. });
-        let Some(last) = self.after.position(frame) else {
-            return Ok(true);
-        };
-        let overflow =
-            || Mp4AdapterError::InvalidFragment("shifted sample timestamp out of range".into());
-        let shift = |t| {
-            let shifted = i128::from(t)
-                .checked_add(self.timestamp_shift_ns)
-                .ok_or_else(overflow)?;
-            if shifted > i128::from(u64::MAX) {
-                return Err(overflow());
+        self.map_sample_with_gate(frame, true, false, false)
+    }
+
+    fn map_sample_with_gate(
+        &mut self,
+        frame: &mut MediaFrame,
+        active: bool,
+        awaiting_video_keyframe: bool,
+        require_complete: bool,
+    ) -> Result<bool, Mp4AdapterError> {
+        match frame {
+            MediaFrame::Audio { .. } => self.map_audio_sample(frame),
+            MediaFrame::Video { .. } => {
+                self.map_video_sample(frame, active, awaiting_video_keyframe, require_complete)
             }
-            Ok(shifted)
-        };
-        let mut dts = shift(frame.get_decode_timestamp_ns())?;
-        let pts = shift(frame.get_presentation_timestamp_ns())?;
-        let mut adjusted_dts = false;
-        if let Some(last_dts) = *last {
-            let allowance = if is_video {
-                self.video_preroll_allowance_ns
-            } else {
-                0
-            };
-            if allowance > 0 {
-                if dts.saturating_add(allowance) <= i128::from(last_dts) {
-                    return Ok(false);
-                }
-                let floor = self.video_dts_floor.unwrap_or(last_dts);
-                if dts <= i128::from(floor) {
-                    dts = i128::from(floor.saturating_add(1));
-                    adjusted_dts = true;
-                }
-                self.video_dts_floor = Some(u64::try_from(dts.max(0)).map_err(|_| overflow())?);
-            } else if dts <= i128::from(last_dts) {
+            _ => Ok(true),
+        }
+    }
+
+    fn map_audio_sample(&mut self, frame: &mut MediaFrame) -> Result<bool, Mp4AdapterError> {
+        let dts = shift_timestamp_ns(frame.get_decode_timestamp_ns(), self.timestamp_shift_ns)?;
+        let pts = shift_timestamp_ns(
+            frame.get_presentation_timestamp_ns(),
+            self.timestamp_shift_ns,
+        )?;
+        if let Some(last_dts) = self.after.audio {
+            if dts <= last_dts {
                 return Ok(false);
             }
-        } else if dts < -SUB_SAMPLE_TOLERANCE_NS && pts < -SUB_SAMPLE_TOLERANCE_NS {
-            // Genuine pre-Period lead-in packet straddling the Period origin.
-            return Ok(false);
+            if pts < -SUB_SAMPLE_TOLERANCE_NS || dts < -MAX_NEGATIVE_DECODE_PREROLL_NS {
+                return Err(timestamp_out_of_range());
+            }
+        } else {
+            if pts < -SUB_SAMPLE_TOLERANCE_NS {
+                return Ok(false);
+            }
+            if dts < -MAX_NEGATIVE_DECODE_PREROLL_NS {
+                return Err(timestamp_out_of_range());
+            }
         }
-        if self.timestamp_shift_ns != 0 || adjusted_dts {
-            let dts = u64::try_from(dts.max(0)).map_err(|_| overflow())?;
-            let pts = u64::try_from(pts.max(0)).map_err(|_| overflow())?;
-            frame.set_decode_timestamp_ns(dts);
-            frame.set_presentation_timestamp_ns(pts);
+        let emitted_dts = u64::try_from(dts.max(0)).map_err(|_| timestamp_out_of_range())?;
+        let emitted_pts = u64::try_from(pts.max(0)).map_err(|_| timestamp_out_of_range())?;
+        if self.timestamp_shift_ns != 0 || dts < 0 || pts < 0 {
+            frame.set_decode_timestamp_ns(emitted_dts);
+            frame.set_presentation_timestamp_ns(emitted_pts);
         }
+        self.pending.audio = Some(self.pending.audio.map_or(dts, |prev| prev.max(dts)));
+        self.pending.audio_emitted = Some(
+            self.pending
+                .audio_emitted
+                .map_or(emitted_dts, |prev| prev.max(emitted_dts)),
+        );
         Ok(true)
     }
 
-    fn record(&mut self, frame: &MediaFrame) {
-        if let Some(progress) = &mut self.progress
-            && let Some(last) = progress.position(frame)
-        {
-            *last = (*last).max(Some(frame.get_decode_timestamp_ns()));
+    fn map_video_sample(
+        &mut self,
+        frame: &mut MediaFrame,
+        active: bool,
+        awaiting_video_keyframe: bool,
+        require_complete: bool,
+    ) -> Result<bool, Mp4AdapterError> {
+        let dts = shift_timestamp_ns(frame.get_decode_timestamp_ns(), self.timestamp_shift_ns)?;
+        let pts = shift_timestamp_ns(
+            frame.get_presentation_timestamp_ns(),
+            self.timestamp_shift_ns,
+        )?;
+        let is_keyframe = frame.is_video_key_frame();
+
+        let Some(after_v) = self.after.video else {
+            if pts < -SUB_SAMPLE_TOLERANCE_NS {
+                return Ok(false);
+            }
+            if dts < -MAX_NEGATIVE_DECODE_PREROLL_NS {
+                return Err(timestamp_out_of_range());
+            }
+            if active && awaiting_video_keyframe && !is_keyframe {
+                if require_complete {
+                    return Err(Mp4AdapterError::InvalidFragment(
+                        "dependent video at a required random access boundary".into(),
+                    ));
+                }
+                return Ok(false);
+            }
+            let emitted_dts = u64::try_from(dts.max(0)).map_err(|_| timestamp_out_of_range())?;
+            let emitted_pts = u64::try_from(pts.max(0)).map_err(|_| timestamp_out_of_range())?;
+            if self.timestamp_shift_ns != 0 || dts < 0 || pts < 0 {
+                frame.set_decode_timestamp_ns(emitted_dts);
+                frame.set_presentation_timestamp_ns(emitted_pts);
+            }
+            self.pending.video = Some(match self.pending.video {
+                Some(prev) => VideoProgress {
+                    source_dts: prev.source_dts.max(dts),
+                    emitted_dts: prev.emitted_dts.max(emitted_dts),
+                    max_pts: prev.max_pts.max(emitted_pts),
+                    switching: false,
+                    transition: None,
+                },
+                None => VideoProgress {
+                    source_dts: dts,
+                    emitted_dts,
+                    max_pts: emitted_pts,
+                    switching: false,
+                    transition: None,
+                },
+            });
+            return Ok(true);
+        };
+
+        if after_v.switching && !self.switch_entered {
+            if pts <= i128::from(after_v.max_pts) {
+                return Ok(false);
+            }
+            if dts < -MAX_NEGATIVE_DECODE_PREROLL_NS {
+                return Err(timestamp_out_of_range());
+            }
+            let emitted_pts = u64::try_from(pts.max(0)).map_err(|_| timestamp_out_of_range())?;
+            if !is_keyframe {
+                if active && awaiting_video_keyframe {
+                    if require_complete {
+                        return Err(Mp4AdapterError::InvalidFragment(
+                            "dependent video at a required random access boundary".into(),
+                        ));
+                    }
+                    return Ok(false);
+                }
+                // Keep the dependent candidate visible to `AccessPointProbe::gate`
+                // so the probe rejects immediately without committing switch state.
+                let unentered_dts =
+                    u64::try_from(dts.max(0)).map_err(|_| timestamp_out_of_range())?;
+                if self.timestamp_shift_ns != 0 || dts < 0 || pts < 0 {
+                    frame.set_decode_timestamp_ns(unentered_dts);
+                    frame.set_presentation_timestamp_ns(emitted_pts);
+                }
+                return Ok(true);
+            }
+
+            let (emitted_dts, transition) = match u64::try_from(dts) {
+                Ok(raw_u64) if raw_u64 > after_v.emitted_dts => (raw_u64, None),
+                _ => DtsTransition {
+                    origin_dts: dts,
+                    floor_dts: after_v.emitted_dts,
+                    catchup_dts: emitted_pts,
+                }
+                .map(dts, after_v.emitted_dts),
+            };
+            if self.timestamp_shift_ns != 0 || i128::from(emitted_dts) != dts || pts < 0 {
+                frame.set_decode_timestamp_ns(emitted_dts);
+                frame.set_presentation_timestamp_ns(emitted_pts);
+            }
+            self.switch_entered = true;
+            self.switch_entry_source_dts = dts;
+            self.pending.video = Some(VideoProgress {
+                source_dts: dts,
+                emitted_dts,
+                max_pts: after_v.max_pts.max(emitted_pts),
+                switching: false,
+                transition,
+            });
+            return Ok(true);
+        }
+
+        if self.switch_entered {
+            if dts < self.switch_entry_source_dts || pts <= i128::from(after_v.max_pts) {
+                return Ok(false);
+            }
+        } else if dts <= after_v.source_dts {
+            return Ok(false);
+        }
+        if pts < -SUB_SAMPLE_TOLERANCE_NS || dts < -MAX_NEGATIVE_DECODE_PREROLL_NS {
+            return Err(timestamp_out_of_range());
+        }
+        if active && awaiting_video_keyframe && !is_keyframe {
+            if require_complete {
+                return Err(Mp4AdapterError::InvalidFragment(
+                    "dependent video at a required random access boundary".into(),
+                ));
+            }
+            return Ok(false);
+        }
+
+        let emitted_pts = u64::try_from(pts.max(0)).map_err(|_| timestamp_out_of_range())?;
+        let cur = self.pending.video.unwrap_or(after_v);
+        let (emitted_dts, transition) = if let Some(trans) = cur.transition {
+            trans.map(dts, cur.emitted_dts)
+        } else {
+            let clamped = u64::try_from(dts.max(0)).map_err(|_| timestamp_out_of_range())?;
+            (clamped, None)
+        };
+        if self.timestamp_shift_ns != 0 || i128::from(emitted_dts) != dts || pts < 0 {
+            frame.set_decode_timestamp_ns(emitted_dts);
+            frame.set_presentation_timestamp_ns(emitted_pts);
+        }
+        self.pending.video = Some(VideoProgress {
+            source_dts: cur.source_dts.max(dts),
+            emitted_dts: cur.emitted_dts.max(emitted_dts),
+            max_pts: cur.max_pts.max(emitted_pts),
+            switching: false,
+            transition,
+        });
+        Ok(true)
+    }
+
+    fn commit(&mut self) {
+        if let Some(progress) = &mut self.progress {
+            **progress = self.pending;
         }
     }
 }
@@ -338,80 +547,119 @@ impl TrackInput<'_> {
             tap,
             out,
         );
-        if self.demux.init_boxes_received() > init_before
-            && self
-                .demux
-                .file_info()
-                .is_some_and(|info| info.video_codec.is_none())
-        {
-            *self.awaiting_video_keyframe = false;
-        }
-
         let audio_only = self
             .demux
             .file_info()
             .is_some_and(|info| info.video_codec.is_none());
+        if self.demux.init_boxes_received() > init_before && audio_only {
+            *self.awaiting_video_keyframe = false;
+        }
+
         let in_mdat = self.demux.last_batch_in_mdat();
-        let mut valid = Ok(());
-        let mut index = 0;
         let active = self.continuation.active();
-        out.retain_mut(|item| {
-            index += 1;
-            if index <= initial {
-                return true;
-            }
-            if valid.is_err() {
-                return false;
-            }
-            let rel_idx = index - initial - 1;
-            if in_mdat.get(rel_idx).copied().unwrap_or(false)
+        let saved_pending = (
+            self.continuation.pending,
+            self.continuation.switch_entered,
+            self.continuation.switch_entry_source_dts,
+            *self.awaiting_video_keyframe,
+        );
+        let batch_len = out.len() - initial;
+        let mut keep = SmallVec::<[bool; 16]>::with_capacity(batch_len);
+        let mut pending_inband_video_cfg: Option<usize> = None;
+        let mut pending_inband_audio_cfg: Option<usize> = None;
+
+        for rel_idx in 0..batch_len {
+            let abs_idx = initial + rel_idx;
+            let from_mdat = in_mdat.get(rel_idx).copied().unwrap_or(false);
+            if from_mdat
                 && matches!(
-                    item.frame,
+                    out[abs_idx].frame,
                     MediaFrame::VideoConfig { .. } | MediaFrame::AudioConfig { .. }
                 )
             {
-                if let Err(err) = self.continuation.map_inband_config(&mut item.frame) {
-                    valid = Err(err);
-                    return false;
+                if let Err(err) = self.continuation.map_inband_config(&mut out[abs_idx].frame) {
+                    (
+                        self.continuation.pending,
+                        self.continuation.switch_entered,
+                        self.continuation.switch_entry_source_dts,
+                        *self.awaiting_video_keyframe,
+                    ) = saved_pending;
+                    out.truncate(initial);
+                    return Err(err.into());
                 }
-                return true;
+                match out[abs_idx].frame {
+                    MediaFrame::VideoConfig { .. } => pending_inband_video_cfg = Some(abs_idx),
+                    MediaFrame::AudioConfig { .. } => pending_inband_audio_cfg = Some(abs_idx),
+                    _ => {}
+                }
+                keep.push(true);
+                continue;
             }
-            match self.continuation.map_sample(&mut item.frame) {
-                Ok(false) => return false,
-                Ok(true) => {}
+
+            let accepted = match self.continuation.map_sample_with_gate(
+                &mut out[abs_idx].frame,
+                active,
+                *self.awaiting_video_keyframe,
+                self.require_complete,
+            ) {
+                Ok(accepted) => accepted,
                 Err(err) => {
-                    valid = Err(err);
-                    return false;
+                    (
+                        self.continuation.pending,
+                        self.continuation.switch_entered,
+                        self.continuation.switch_entry_source_dts,
+                        *self.awaiting_video_keyframe,
+                    ) = saved_pending;
+                    out.truncate(initial);
+                    return Err(err.into());
                 }
+            };
+            if !accepted {
+                keep.push(false);
+                continue;
             }
             if active
                 && *self.awaiting_video_keyframe
-                && matches!(item.frame, MediaFrame::Video { .. })
+                && matches!(out[abs_idx].frame, MediaFrame::Video { .. })
             {
-                if !item.frame.is_video_key_frame() {
-                    if self.require_complete {
-                        valid = Err(Mp4AdapterError::InvalidFragment(
-                            "dependent video at a required random access boundary".into(),
-                        ));
-                    }
-                    return false;
-                }
                 *self.awaiting_video_keyframe = false;
             }
-            true
-        });
-        if let Err(err) = valid {
-            out.truncate(initial);
-            return Err(err.into());
+            match &out[abs_idx].frame {
+                MediaFrame::Video { .. } => {
+                    let dts = out[abs_idx].frame.get_decode_timestamp_ns();
+                    if let Some(cfg_idx) = pending_inband_video_cfg.take()
+                        && out[cfg_idx].frame.get_decode_timestamp_ns() < dts
+                    {
+                        out[cfg_idx].frame.set_decode_timestamp_ns(dts);
+                    }
+                }
+                MediaFrame::Audio { .. } => {
+                    let dts = out[abs_idx].frame.get_decode_timestamp_ns();
+                    if let Some(cfg_idx) = pending_inband_audio_cfg.take()
+                        && out[cfg_idx].frame.get_decode_timestamp_ns() < dts
+                    {
+                        out[cfg_idx].frame.set_decode_timestamp_ns(dts);
+                    }
+                }
+                _ => {}
+            }
+            keep.push(true);
         }
+
+        let mut index = 0;
+        out.retain(|_| {
+            index += 1;
+            index <= initial || keep[index - initial - 1]
+        });
+
         if let Some(probe) = &mut self.continuation.probe {
             probe.gate(out, initial, now, audio_only);
             if probe.is_accepted() {
                 *self.awaiting_video_keyframe = false;
             }
         }
-        for item in &out[initial..] {
-            self.continuation.record(&item.frame);
+        if self.continuation.active() {
+            self.continuation.commit();
         }
         decoded
     }
@@ -439,6 +687,23 @@ mod tests {
         lead_in.set_presentation_timestamp_ns(1_000_000);
         let mut input = SegmentContinuation::resume_at(&mut progress, -21_333_333);
         assert!(!input.map_sample(&mut lead_in).unwrap());
+        // One-sided negative PTS precede PeriodStart and are dropped, while extreme
+        // negative DTS beyond bounded decode preroll fail range validation.
+        let mut neg_pts = build_240_frame_4s_60fps_batch().remove(1).frame;
+        neg_pts.set_decode_timestamp_ns(10_000_000_000);
+        neg_pts.set_presentation_timestamp_ns(0);
+        let mut input = SegmentContinuation::resume_at(&mut progress, -10_000_000_000);
+        assert!(!input.map_sample(&mut neg_pts).unwrap());
+        let mut extreme_neg_dts = build_240_frame_4s_60fps_batch().remove(1).frame;
+        extreme_neg_dts.set_decode_timestamp_ns(0);
+        extreme_neg_dts.set_presentation_timestamp_ns(10_000_000_000);
+        let mut input = SegmentContinuation::resume_at(&mut progress, -10_000_000_000);
+        assert!(input.map_sample(&mut extreme_neg_dts).is_err());
+        assert_eq!(extreme_neg_dts.get_decode_timestamp_ns(), 0);
+        assert_eq!(
+            extreme_neg_dts.get_presentation_timestamp_ns(),
+            10_000_000_000
+        );
         // Sub-sample rounding (-6_803 ns) clamps cleanly to 0 instead of failing.
         let mut sub_sample = build_240_frame_4s_60fps_batch().remove(1).frame;
         sub_sample.set_decode_timestamp_ns(10_000);
@@ -455,42 +720,71 @@ mod tests {
         assert!(input.map_sample(&mut frame).unwrap());
         assert_eq!(frame.get_decode_timestamp_ns(), 30);
         assert_eq!(frame.get_presentation_timestamp_ns(), 10);
-        input.record(&frame);
+        input.commit();
         let mut input = SegmentContinuation::resume_at(&mut progress, -70);
         assert!(!input.map_sample(&mut frame).unwrap());
-        // Overflow (i128 / u64::MAX) fails without mutating the sample.
-        let mut input = SegmentContinuation::resume_at(&mut progress, i128::MAX);
-        assert!(input.map_sample(&mut frame).is_err());
-        assert_eq!(frame.get_decode_timestamp_ns(), 30);
-        assert_eq!(frame.get_presentation_timestamp_ns(), 10);
-        let mut input = SegmentContinuation::resume_at(&mut progress, i128::from(u64::MAX));
-        assert!(input.map_sample(&mut frame).is_err());
-        assert_eq!(frame.get_decode_timestamp_ns(), 30);
-        assert_eq!(frame.get_presentation_timestamp_ns(), 10);
+        // Overflow (i128::MAX / i128::MIN / > u64::MAX) fails without mutating the sample.
+        for bad_shift in [i128::MAX, i128::MIN, i128::from(u64::MAX)] {
+            let mut input = SegmentContinuation::resume_at(&mut progress, bad_shift);
+            assert!(input.map_sample(&mut frame).is_err());
+            assert_eq!(frame.get_decode_timestamp_ns(), 30);
+            assert_eq!(frame.get_presentation_timestamp_ns(), 10);
+        }
     }
 
     #[test]
-    fn higher_preroll_video_continuation_keeps_idr_monotonic_with_aligned_pts() {
+    fn higher_preroll_video_switch_drops_overlaps_and_persists_across_short_segments() {
+        let batch = build_240_frame_4s_60fps_batch();
+        let key_template = batch[1].frame.clone();
+        let dep_template = batch[2].frame.clone();
         let mut progress = MediaProgress::default();
-        let mut prev = build_240_frame_4s_60fps_batch().remove(1).frame;
+
+        let mut prev = key_template.clone();
         prev.set_decode_timestamp_ns(1_950_000_000);
         prev.set_presentation_timestamp_ns(1_950_000_000);
         let mut first = SegmentContinuation::resume(&mut progress);
         assert!(first.map_sample(&mut prev).unwrap());
-        first.record(&prev);
+        first.commit();
 
-        let mut idr = build_240_frame_4s_60fps_batch().remove(1).frame;
+        progress.begin_video_switch();
+        let mut switch_seg = SegmentContinuation::resume_at(&mut progress, 0);
+        // Overlapping already-presented samples (even with smaller CTS than elst) are dropped.
+        let mut stale_dep = dep_template.clone();
+        stale_dep.set_decode_timestamp_ns(1_900_000_000);
+        stale_dep.set_presentation_timestamp_ns(1_950_000_000);
+        assert!(!switch_seg.map_sample(&mut stale_dep).unwrap());
+
+        // Short 1-frame switch segment containing only the IDR (`raw_dts = 1900ms, pts = 2000ms`).
+        let mut idr = key_template.clone();
         idr.set_decode_timestamp_ns(1_900_000_000);
         idr.set_presentation_timestamp_ns(2_000_000_000);
-        let mut switch = SegmentContinuation::resume_at(&mut progress, 0)
-            .with_video_preroll_allowance(100_000_000);
-        assert!(switch.map_sample(&mut idr).unwrap());
-        assert!(idr.get_decode_timestamp_ns() > 1_950_000_000);
+        assert!(switch_seg.map_sample(&mut idr).unwrap());
+        let idr_dts = idr.get_decode_timestamp_ns();
+        assert!(idr_dts > 1_950_000_000 && idr_dts < 2_000_000_000);
         assert_eq!(idr.get_presentation_timestamp_ns(), 2_000_000_000);
+        switch_seg.commit();
+
+        // Next segment begins at `raw_dts = 1950ms` (still `<= idr_dts`): MUST be kept and paced!
+        let mut next_seg = SegmentContinuation::resume_at(&mut progress, 0);
+        let mut p_frame = dep_template.clone();
+        p_frame.set_decode_timestamp_ns(1_950_000_000);
+        p_frame.set_presentation_timestamp_ns(2_150_000_000);
+        assert!(next_seg.map_sample(&mut p_frame).unwrap());
+        let p_dts = p_frame.get_decode_timestamp_ns();
+        assert!(p_dts > idr_dts && p_dts < 2_000_000_000);
+        assert_eq!(p_frame.get_presentation_timestamp_ns(), 2_150_000_000);
+
+        let mut b_frame = dep_template;
+        b_frame.set_decode_timestamp_ns(2_000_000_000);
+        b_frame.set_presentation_timestamp_ns(2_050_000_000);
+        assert!(next_seg.map_sample(&mut b_frame).unwrap());
+        assert_eq!(b_frame.get_decode_timestamp_ns(), 2_000_000_000);
+        assert_eq!(b_frame.get_presentation_timestamp_ns(), 2_050_000_000);
+        next_seg.commit();
     }
 
     #[test]
-    fn audio_only_probe_accepts_first_audio_and_inband_config_shifts() {
+    fn audio_only_probe_accepts_coded_audio_and_inband_config_validates_bounds() {
         use codec_common::{
             FrameType,
             audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
@@ -502,7 +796,7 @@ mod tests {
             frame: MediaFrame::Audio {
                 frame_info: AudioFrameInfo::new(
                     AudioCodecCommon::OPUS,
-                    FrameType::KeyFrame,
+                    FrameType::CodedFrames,
                     SampleRate::Hz48000,
                     SampleFormat::S16,
                     ChannelLayout::Stereo,
@@ -523,6 +817,12 @@ mod tests {
         let cont = SegmentContinuation::resume_at(&mut progress, 250_000_000);
         cont.map_inband_config(&mut cfg).unwrap();
         assert_eq!(cfg.get_decode_timestamp_ns(), 750_000_000);
+
+        for bad_shift in [i128::MAX, i128::MIN, -10_000_000_000] {
+            let cont = SegmentContinuation::resume_at(&mut progress, bad_shift);
+            assert!(cont.map_inband_config(&mut cfg).is_err());
+            assert_eq!(cfg.get_decode_timestamp_ns(), 750_000_000);
+        }
     }
 
     #[test]
@@ -562,5 +862,370 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn attach_track_elst(init: &[u8], track_idx: usize, media_time: i64) -> Vec<u8> {
+        use mp4_formats::{
+            boxes::{EditBox, EditListBox, EditListEntry, MovieBox},
+            fourcc::FourCC,
+            header::{BoxHeader, FullBoxHeader, encode_box},
+        };
+        use wire_codec::{ByteReader, WireDecode};
+
+        let mut reader = ByteReader::from_slice(init);
+        let mut out = Vec::new();
+        while reader.has_remaining() {
+            let start = init.len() - reader.remaining();
+            let hdr = BoxHeader::decode(&mut reader).unwrap();
+            let body_len = hdr.payload_size.unwrap() as usize;
+            let body = reader.read_bytes(body_len).unwrap();
+            if hdr.box_type == FourCC::MOOV {
+                let mut movie = MovieBox::decode_exact(body).unwrap();
+                movie.tracks[track_idx].edts = Some(EditBox {
+                    elst: EditListBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        entries: vec![EditListEntry {
+                            segment_duration: 0,
+                            media_time,
+                            media_rate_integer: 1,
+                            media_rate_fraction: 0,
+                        }],
+                    },
+                });
+                out.extend_from_slice(&encode_box(FourCC::MOOV, &movie).unwrap());
+            } else {
+                let end = init.len() - reader.remaining();
+                out.extend_from_slice(&init[start..end]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn track_input_shifts_mdat_inband_configs_leaves_moov_at_zero_and_truncates_on_error() {
+        use client_utils::tap::{NoopTap, TapEvent};
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+        };
+        use codec_h264::{
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+            nalu::NalUnit,
+            pps::Pps,
+            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+        };
+        use mp4_adapter::live::{Fmp4StreamDemuxConfig, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+        use tokio_util::bytes::Bytes;
+        use wire_codec::WireDecode;
+
+        const SPS: &[u8] = &[
+            0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+        ];
+        const PPS: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
+        const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+
+        #[derive(Default)]
+        struct EnabledTap(usize);
+        impl WireTap for EnabledTap {
+            const ENABLED: bool = true;
+            fn on_event(&mut self, _now: Instant, _event: TapEvent) {
+                self.0 += 1;
+            }
+        }
+
+        let sps_nal = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+        let pps_nal = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+        let mut sps2_raw = SPS.to_vec();
+        sps2_raw[3] += 1;
+        let sps2_nal = NalUnit::decode_exact(Bytes::from(sps2_raw)).unwrap();
+        assert_eq!(Sps::try_from(&sps2_nal).unwrap().level_idc, SPS[3] + 1);
+
+        let avcc = AvcDecoderConfigurationRecord::try_from((
+            &Sps::try_from(&sps_nal).unwrap(),
+            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap(),
+        ))
+        .unwrap();
+        let idr_nal = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+
+        let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: true,
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        mux.push_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(avcc)),
+            layer_id: None,
+        })
+        .unwrap();
+        let mut wire = Vec::new();
+        for (ts_ns, nals) in [
+            (0, vec![idr_nal.clone()]),
+            (500_000_000, vec![sps2_nal, pps_nal, idr_nal]),
+        ] {
+            if let Some(chunk) = mux
+                .push_frame(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+                    ),
+                    payload: VideoFrameUnit::H264 { nal_units: nals },
+                })
+                .unwrap()
+            {
+                wire.extend_from_slice(&chunk);
+            }
+        }
+        if let Some(tail) = mux.flush().unwrap() {
+            wire.extend_from_slice(&tail);
+        }
+        let avc1_pos = wire.windows(4).position(|w| w == b"avc1").unwrap();
+        wire[avc1_pos..avc1_pos + 4].copy_from_slice(b"avc3");
+
+        let now = Instant::now();
+        for traced in [false, true] {
+            let mut demux = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+            let mut seq = TapSequencer::new();
+            let mut progress = MediaProgress::default();
+            let mut awaiting_kf = true;
+            let mut out = Vec::new();
+            let mut input = TrackInput {
+                primary: true,
+                require_complete: true,
+                continuation: SegmentContinuation::resume_at(&mut progress, 250_000_000),
+                demux: &mut demux,
+                sequencer: &mut seq,
+                awaiting_video_keyframe: &mut awaiting_kf,
+                chunk_counter: None,
+            };
+            if traced {
+                let mut tap = EnabledTap::default();
+                input.push(&wire, now, &mut tap, &mut out).unwrap();
+                assert!(tap.0 > 0);
+            } else {
+                let mut tap = NoopTap;
+                input.push(&wire, now, &mut tap, &mut out).unwrap();
+            }
+            assert!(!awaiting_kf);
+            // `[Metadata(0), moov VideoConfig(0), Video(250ms), mdat VideoConfig(750ms), Video(750ms)]`
+            assert_eq!(out.len(), 5);
+            assert_eq!(out[0].frame.get_decode_timestamp_ns(), 0);
+            assert!(matches!(
+                out[1].frame,
+                MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    ..
+                }
+            ));
+            assert_eq!(out[2].frame.get_decode_timestamp_ns(), 250_000_000);
+            assert!(matches!(
+                out[3].frame,
+                MediaFrame::VideoConfig {
+                    timestamp_nano: 750_000_000,
+                    ..
+                }
+            ));
+            assert_eq!(out[4].frame.get_decode_timestamp_ns(), 750_000_000);
+        }
+
+        // Error truncation: overflow in `TrackInput::push` preserves existing `out[..initial]`,
+        // leaves `progress` uncommitted, and does not accept an attached probe.
+        let mut demux = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut seq = TapSequencer::new();
+        let mut progress = MediaProgress::default();
+        let mut awaiting_kf = true;
+        let mut probe = AccessPointProbe::default();
+        let sentinel = build_240_frame_4s_60fps_batch().remove(0);
+        let mut out = vec![sentinel];
+        let mut tap = NoopTap;
+        let mut bad_input = TrackInput {
+            primary: true,
+            require_complete: true,
+            continuation: SegmentContinuation::resume_at(&mut progress, i128::MAX)
+                .with_access_point_probe(&mut probe),
+            demux: &mut demux,
+            sequencer: &mut seq,
+            awaiting_video_keyframe: &mut awaiting_kf,
+            chunk_counter: None,
+        };
+        assert!(bad_input.push(&wire, now, &mut tap, &mut out).is_err());
+        assert_eq!(out.len(), 1);
+        assert!(!probe.is_accepted());
+        assert_eq!(progress, MediaProgress::default());
+    }
+
+    #[test]
+    fn pair_timelines_recomputes_before_media_and_guards_pending_moof() {
+        use client_utils::tap::NoopTap;
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            audio::{
+                AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig,
+                SampleFormat, SampleRate,
+            },
+            video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+        };
+        use codec_h264::{
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+            nalu::NalUnit,
+            pps::Pps,
+            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+        };
+        use mp4_adapter::live::{Fmp4StreamDemuxConfig, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+        use tokio_util::bytes::Bytes;
+        use wire_codec::WireDecode;
+
+        const SPS: &[u8] = &[
+            0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+        ];
+        const PPS: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
+        const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+
+        let sps_nal = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+        let pps_nal = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+        let avcc = AvcDecoderConfigurationRecord::try_from((
+            &Sps::try_from(&sps_nal).unwrap(),
+            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap(),
+        ))
+        .unwrap();
+        let idr_nal = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+
+        let mut vmux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: true,
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vmux.push_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(avcc)),
+            layer_id: None,
+        })
+        .unwrap();
+        let mut v_init = Vec::new();
+        let mut v_frag = Vec::new();
+        for ch in vmux
+            .push_frame_traced(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::new(100_000_000, 0),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![idr_nal],
+                },
+            })
+            .unwrap()
+            .into_chunks()
+        {
+            if ch.is_init {
+                v_init.extend_from_slice(&ch.bytes);
+            } else {
+                v_frag.extend_from_slice(&ch.bytes);
+            }
+        }
+        for ch in vmux.flush_traced().unwrap() {
+            if ch.is_init {
+                v_init.extend_from_slice(&ch.bytes);
+            } else {
+                v_frag.extend_from_slice(&ch.bytes);
+            }
+        }
+        let v_high_init = attach_track_elst(&v_init, 0, 9_000);
+
+        let mut amux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: false,
+            expect_audio: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let opus_cfg = AudioConfig::Opus(OpusConfig::default());
+        amux.push_frame(&MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: opus_cfg.audio_format().unwrap(),
+            config: Box::new(opus_cfg),
+        })
+        .unwrap();
+        let mut a_init = Vec::new();
+        let mut a_frag = Vec::new();
+        for ch in amux
+            .push_frame_traced(&MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    0,
+                ),
+                payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+            })
+            .unwrap()
+            .into_chunks()
+        {
+            if ch.is_init {
+                a_init.extend_from_slice(&ch.bytes);
+            } else {
+                a_frag.extend_from_slice(&ch.bytes);
+            }
+        }
+        for ch in amux.flush_traced().unwrap() {
+            if ch.is_init {
+                a_init.extend_from_slice(&ch.bytes);
+            } else {
+                a_frag.extend_from_slice(&ch.bytes);
+            }
+        }
+        let a_init = attach_track_elst(&a_init, 0, 960);
+
+        let now = Instant::now();
+        let mut tap = NoopTap;
+
+        // 1. Recompute max preroll (`20ms -> 100ms`) when switching video init before any media fragment.
+        let mut video = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut audio = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut out = Vec::new();
+        video.push_bytes(&v_init, now, &mut tap, &mut out).unwrap();
+        audio.push_bytes(&a_init, now, &mut tap, &mut out).unwrap();
+        video.pair_timelines(&mut audio);
+        video
+            .push_bytes(&v_high_init, now, &mut tap, &mut out)
+            .unwrap();
+        video.pair_timelines(&mut audio);
+        out.clear();
+        audio.push_bytes(&a_frag, now, &mut tap, &mut out).unwrap();
+        assert_eq!(out[0].frame.get_decode_timestamp_ns(), 80_000_000);
+
+        // 2. When `audio` already parsed a `moof` (`pending_moof.is_some()`, `media_samples_received == 0`),
+        //    `pair_timelines` MUST NOT reset `audio`'s 20ms clock or desynchronize `video`.
+        let mdat_pos = a_frag.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+        let (a_moof_only, a_mdat_only) = a_frag.split_at(mdat_pos);
+        let mut video = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut audio = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        out.clear();
+        video.push_bytes(&v_init, now, &mut tap, &mut out).unwrap();
+        audio.push_bytes(&a_init, now, &mut tap, &mut out).unwrap();
+        video.pair_timelines(&mut audio);
+        audio
+            .push_bytes(a_moof_only, now, &mut tap, &mut out)
+            .unwrap();
+        assert_eq!(audio.media_samples_received(), 0);
+        video
+            .push_bytes(&v_high_init, now, &mut tap, &mut out)
+            .unwrap();
+        video.pair_timelines(&mut audio);
+        out.clear();
+        audio
+            .push_bytes(a_mdat_only, now, &mut tap, &mut out)
+            .unwrap();
+        video.push_bytes(&v_frag, now, &mut tap, &mut out).unwrap();
+        // Both stay locked to the already-in-flight `20ms` shift (`audio` = 0ms,
+        // `video` edited PTS `100ms - 100ms = 0ms` shifted by `20ms` = `20ms`).
+        assert_eq!(out[0].frame.get_decode_timestamp_ns(), 0);
+        assert_eq!(out[1].frame.get_presentation_timestamp_ns(), 20_000_000);
     }
 }

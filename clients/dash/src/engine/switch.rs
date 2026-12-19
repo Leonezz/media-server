@@ -60,7 +60,6 @@ pub(super) struct LayerProbe {
     fallback: ProbeFallback,
     demux: HttpFmp4DemuxEngine,
     access: AccessPointProbe,
-    video_preroll_allowance_ns: i128,
 }
 
 enum ProbeFallback {
@@ -85,9 +84,6 @@ impl LayerProbe {
 
     pub(super) fn note_init_fetched(&mut self, url: &Url, active: &HttpFmp4DemuxEngine) {
         self.candidate.primary.committed_init_url = Some(url.clone());
-        let active_shift = active.timeline_shift_ns().unwrap_or(0);
-        let candidate_preroll = self.demux.declared_preroll_ns();
-        self.video_preroll_allowance_ns = candidate_preroll.saturating_sub(active_shift).max(0);
         self.demux.align_timeline_with(active);
     }
 
@@ -105,7 +101,6 @@ impl LayerProbe {
                 &mut track.progress,
                 track.timestamp_shift_ns,
             )
-            .with_video_preroll_allowance(self.video_preroll_allowance_ns)
             .with_access_point_probe(&mut self.access),
             demux: &mut self.demux,
             sequencer,
@@ -208,7 +203,6 @@ impl DashPullEngine {
                 fallback,
                 demux: HttpFmp4DemuxEngine::new(self.demux_config.clone()),
                 access: AccessPointProbe::default(),
-                video_preroll_allowance_ns: 0,
             })));
         } else {
             self.preferred_layer = layer;

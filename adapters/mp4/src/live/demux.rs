@@ -72,26 +72,35 @@ impl Fmp4StreamDemuxEngine {
         self.file_info.as_ref()
     }
 
-    #[inline]
-    pub fn declared_preroll_ns(&self) -> i128 {
-        self.tracks.declared_preroll_ns()
+    fn active_tracks(&self) -> &DemuxTracks {
+        self.pending_moof
+            .as_ref()
+            .map_or(&self.tracks, |pending| &pending.tracks)
     }
 
-    #[inline]
-    pub fn timeline_shift_ns(&self) -> Option<i128> {
-        self.tracks.timeline_shift_ns()
-    }
-
-    /// Clear the committed timeline shift before recomputing preroll pairing.
-    pub fn reset_timeline(&mut self) {
-        self.tracks.reset_timeline();
+    /// Pair two initialized renditions on one presentation clock. Before either
+    /// demuxer starts a media fragment, recompute the maximum declared preroll;
+    /// once either has started media, inherit the committed clock.
+    pub fn pair_timelines(&mut self, peer: &mut Self) {
+        if self.file_info.is_some()
+            && peer.file_info.is_some()
+            && self.pending_moof.is_none()
+            && peer.pending_moof.is_none()
+            && !self.tracks.timeline_committed()
+            && !peer.tracks.timeline_committed()
+        {
+            self.tracks.pair_uncommitted(&mut peer.tracks);
+            return;
+        }
+        self.align_timeline_with(peer);
+        peer.align_timeline_with(self);
     }
 
     /// Bind a newly initialized rendition to a companion or previous decoder
     /// on the same timeline. Never change a clock after media has started.
     pub fn align_timeline_with(&mut self, peer: &Self) {
         if self.file_info.is_some() && peer.file_info.is_some() && self.pending_moof.is_none() {
-            self.tracks.align_timeline_with(&peer.tracks);
+            self.tracks.align_timeline_with(peer.active_tracks());
         }
     }
 

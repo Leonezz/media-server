@@ -776,4 +776,78 @@ mod tests {
         ));
         assert_eq!(start.elapsed(), limits.max_age());
     }
+
+    #[tokio::test]
+    async fn unactivated_media_probe_at_eof_returns_probe_rejected() {
+        use client_utils::tap::{NoopTap, TapSequencer};
+        use mp4_adapter::live::Fmp4StreamDemuxConfig;
+
+        use crate::{
+            engine::HttpFmp4DemuxEngine,
+            segmented::{MediaProgress, ResourceBody, ResourceResponse},
+        };
+
+        struct OnceBody(Option<Bytes>);
+        impl ResourceBody for OnceBody {
+            async fn next_chunk(&mut self) -> ClientUtilsResult<Option<Bytes>> {
+                Ok(self.0.take())
+            }
+        }
+
+        struct StaticSource(Bytes);
+        impl<T: WireTap> SegmentSource<T> for StaticSource {
+            type Body = OnceBody;
+            async fn fetch(
+                &mut self,
+                request: ResourceRequest<'_>,
+                _tap: Arc<Mutex<T>>,
+            ) -> ClientUtilsResult<ResourceResponse<Self::Body>> {
+                Ok(ResourceResponse::Complete {
+                    final_url: request.url.clone(),
+                    body: OnceBody(Some(self.0.clone())),
+                })
+            }
+        }
+
+        let styp = Bytes::from_static(b"\x00\x00\x00\x10stypmsdh\x00\x00\x00\x00");
+        let session = SessionOptions::ordered();
+        let config = SegmentedConfig {
+            session: &session,
+            extra_headers: &[],
+            manifest: ManifestKind::DashMpd,
+            segment_accept: "",
+            idle_timeout: Duration::from_secs(5),
+            max_manifest_bytes: 1024,
+            max_segment_bytes: 4096,
+        };
+        let (mut sink, _rx) = client_utils::sink::frame_channel(4);
+        let mut driver =
+            SegmentedDriver::new(config, StaticSource(styp), NoopTap, &mut sink, None).unwrap();
+        let mut demux = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut seq = TapSequencer::new();
+        let mut progress = MediaProgress::default();
+        let mut probe = AccessPointProbe::default();
+        let mut awaiting_kf = true;
+        let url = Url::parse("https://example.org/probe.m4s").unwrap();
+        let outcome = driver
+            .segment(
+                &url,
+                None,
+                SegmentKind::Media,
+                TrackInput {
+                    primary: true,
+                    require_complete: true,
+                    continuation: SegmentContinuation::resume(&mut progress)
+                        .with_access_point_probe(&mut probe),
+                    demux: &mut demux,
+                    sequencer: &mut seq,
+                    awaiting_video_keyframe: &mut awaiting_kf,
+                    chunk_counter: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SegmentStreamOutcome::ProbeRejected(None)));
+        assert!(!probe.is_accepted());
+    }
 }
