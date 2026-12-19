@@ -608,6 +608,84 @@ mod tests {
     }
 
     #[test]
+    fn catalog_errors_retain_safe_track_coordinates_and_leave_the_old_binding_live() {
+        use crate::codec_bridge::{build_audio_msf_track, build_video_msf_track};
+        use std::num::ParseIntError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let mut ingest = MoqIngestEngine::new();
+        let (mut audio, _) =
+            build_audio_msf_track(&AudioConfig::Opus(OpusConfig::default()), None).unwrap();
+        let (video, _) =
+            build_video_msf_track(&make_test_video_config(), None, None, None, None).unwrap();
+        audio.name = "track?token=PRIVATE".to_owned();
+        audio.channel_config = None;
+        let catalog = MsfCatalog {
+            tracks: vec![video, audio],
+            ..Default::default()
+        };
+        let encode = |c| MsfCatalogDocument::Snapshot(c).to_json_vec().unwrap();
+        ingest.on_catalog_object(&encode(catalog.clone())).unwrap();
+        let track = &catalog.tracks[1].name;
+        assert!(
+            matches!(ingest.track_config(track).unwrap().as_ref(), MediaFrame::AudioConfig { audio_format, .. }
+            if audio_format.channels == ChannelLayout::Stereo)
+        );
+
+        for value in ["0", "256", "PRIVATE", ""] {
+            let mut next = catalog.clone();
+            next.tracks[1].channel_config = Some(value.to_owned());
+            let err = ingest.on_catalog_object(&encode(next)).unwrap_err();
+            assert!(find_source::<ParseIntError>(&err).is_some());
+            let report = DiagnosticReport::capture(&err);
+            assert_eq!(report.code(), "moq.channel_count");
+            for part in [
+                "moq.configure_track",
+                "index=1",
+                "role=audio",
+                "moq.channel_config",
+            ] {
+                assert!(report.to_string().contains(part), "{report}");
+            }
+            assert!(!format!("{err} {err:?} {report}").contains("PRIVATE"));
+            assert_eq!(ingest.catalog(), Some(&catalog));
+        }
+        let mut invalid = catalog.clone();
+        invalid.tracks[1].init_data = Some("PRIVATE!".into());
+        let err = ingest.on_catalog_object(&encode(invalid)).unwrap_err();
+        assert_eq!(err.reason().code(), "moq.init_base64");
+        assert!(find_source::<moq_formats::errors::MoqFormatError>(&err).is_some());
+        assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+
+        let mut duplicate = catalog.clone();
+        duplicate.tracks.push(duplicate.tracks[1].clone());
+        let err = ingest.on_catalog_object(&encode(duplicate)).unwrap_err();
+        assert_eq!(err.reason().code(), "moq.invalid_track");
+        assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+        let err = ingest
+            .on_media_object(
+                "PRIVATE",
+                GroupId(12),
+                ObjectId(2),
+                &[],
+                Bytes::from_static(b"PRIVATE"),
+            )
+            .unwrap_err();
+        assert_eq!(err.reason().code(), "moq.unknown_track");
+        assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+        let frames = ingest
+            .on_media_object(
+                track,
+                GroupId(12),
+                ObjectId(2),
+                &[LocProperty::Timestamp(4)],
+                Bytes::from_static(&[0x84, 0xff, 0xfe]),
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
     fn test_moq_multichannel_opus_head_init_data_roundtrip() {
         let surround_opus = AudioConfig::Opus(OpusConfig {
             sample_rate: SampleRate::Hz48000,
@@ -627,6 +705,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fmt.channels, ChannelLayout::Channels(6));
+        let mut conflict = track.clone();
+        conflict.channel_config = Some("2".to_owned());
+        assert!(matches!(
+            crate::codec_bridge::decode_audio_config_from_track(&conflict),
+            Err(crate::errors::MoqAdapterError::ChannelMismatch {
+                declared: 2,
+                actual: 6
+            })
+        ));
+        let invalid = AudioConfig::Opus(OpusConfig {
+            channels: ChannelLayout::Channels(0),
+            ..Default::default()
+        });
+        let err = crate::codec_bridge::build_audio_msf_track(&invalid, None).unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_opus::errors::OpusCodecError>(&err),
+            Some(codec_opus::errors::OpusCodecError::InvalidChannelCount(0))
+        ));
         match decoded_cfg {
             AudioConfig::Opus(c) => {
                 assert_eq!(c.pre_skip, 384);

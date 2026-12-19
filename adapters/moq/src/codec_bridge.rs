@@ -1,7 +1,7 @@
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
 use codec_common::{
-    audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
+    audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleRate},
     video::{Av1VideoConfig, H264VideoConfig, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_h264::{
@@ -25,7 +25,7 @@ use moq_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::errors::{MoqAdapterError, MoqAdapterResult};
 
@@ -46,15 +46,11 @@ pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264
     } else if let (Some(sps), Some(pps)) = (&cfg.sps, &cfg.pps) {
         AvcDecoderConfigurationRecord::try_from((sps, pps))?
     } else {
-        return Err(MoqAdapterError::UnsupportedCodec(
-            "H264VideoConfig lacks both AvcDecoderConfigurationRecord and SPS/PPS".to_owned(),
-        ));
+        return Err(MoqAdapterError::UnsupportedCodec("missing_avcc"));
     };
 
     if !matches!(record.length_size_minus_one, 0 | 1 | 3) {
-        return Err(MoqAdapterError::UnsupportedCodec(
-            "invalid source AVC NAL width".into(),
-        ));
+        return Err(MoqAdapterError::UnsupportedCodec("avc_nal_width"));
     }
     record.length_size_minus_one = MOQ_NAL_WIDTH - 1;
     let raw = record.encode_to_vec()?;
@@ -118,11 +114,9 @@ pub fn build_video_msf_track(
             Ok((track, Some(Bytes::from(raw_avcc))))
         }
         VideoConfig::Hevc(hevc) => {
-            let mut hvcc = hevc.to_or_get_hvcc()?.ok_or_else(|| {
-                MoqAdapterError::UnsupportedCodec(
-                    "HevcVideoConfig lacks both HevcDecoderConfigurationRecord and SPS".to_owned(),
-                )
-            })?;
+            let mut hvcc = hevc
+                .to_or_get_hvcc()?
+                .ok_or(MoqAdapterError::UnsupportedCodec("missing_hvcc"))?;
             hvcc.length_size = codec_hevc::hvcc::HevcNaluLengthSize::FourBytes;
             let raw_hvcc = hvcc.encode_to_bytes()?;
             let sps_dims = match &hevc.sps {
@@ -274,6 +268,7 @@ pub fn build_audio_msf_track(
             Ok((track, Some(raw)))
         }
         AudioConfig::Opus(opus) => {
+            let head = opus.to_opus_head()?;
             let mut track = MsfTrack {
                 namespace: None,
                 name: FullTrackName::AUDIO_TRACK_NAME.to_owned(),
@@ -295,7 +290,7 @@ pub fn build_audio_msf_track(
                 depends: Vec::new(),
             };
             if opus.requires_extradata() {
-                let raw = opus.to_opus_head()?.encode_to_bytes()?;
+                let raw = head.encode_to_bytes()?;
                 track = track.with_init_data_bytes(&raw);
                 Ok((track, Some(raw)))
             } else {
@@ -404,50 +399,54 @@ pub fn decode_audio_config_from_track(
     let Some(codec) = &track.codec else {
         return Ok(None);
     };
-    match codec {
+    let config = match codec {
         WebCodecsCodec::Opus => {
+            let declared = channel_count(track)?;
             if let Some(raw) = track.decoded_init_data()? {
                 let head = OpusHead::decode_exact(&raw[..])?;
-                let cfg = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
-                let fmt = cfg.audio_format()?;
-                return Ok(Some((fmt, cfg)));
+                let actual = head.output_channel_count.get();
+                if let Some(declared) = declared
+                    && declared != actual
+                {
+                    return Err(MoqAdapterError::ChannelMismatch { declared, actual });
+                }
+                AudioConfig::Opus(OpusConfig::from_opus_head(&head))
+            } else {
+                AudioConfig::Opus(OpusConfig {
+                    sample_rate: track
+                        .samplerate
+                        .map_or(SampleRate::Hz48000, SampleRate::from_hz),
+                    channels: declared.map_or(ChannelLayout::Stereo, ChannelLayout::from_count),
+                    ..Default::default()
+                })
             }
-            let sample_rate = track
-                .samplerate
-                .map_or(SampleRate::Hz48000, SampleRate::from_hz);
-            let channels = track
-                .channel_config
-                .as_deref()
-                .and_then(|s| s.parse::<u8>().ok())
-                .map_or(ChannelLayout::Stereo, ChannelLayout::from_count);
-            let cfg = AudioConfig::Opus(OpusConfig {
-                sample_rate,
-                channels,
-                ..Default::default()
-            });
-            let fmt = AudioFormat {
-                sample_rate,
-                sample_format: SampleFormat::S16,
-                channels,
-            };
-            Ok(Some((fmt, cfg)))
         }
         WebCodecsCodec::Mp4a { .. } => {
-            let Some(raw) = track.decoded_init_data()? else {
-                return Err(MoqAdapterError::UnsupportedCodec(
-                    "AAC (mp4a) MSF track requires Base64 initData (AudioSpecificConfig)"
-                        .to_owned(),
-                ));
-            };
-            let asc = AudioSpecificConfig::parse(&raw)?;
-            let cfg = AudioConfig::from(asc);
-            let fmt = cfg.audio_format()?;
-            Ok(Some((fmt, cfg)))
+            let raw = track
+                .decoded_init_data()?
+                .ok_or(MoqAdapterError::UnsupportedCodec("missing_asc"))?;
+            AudioConfig::from(AudioSpecificConfig::parse(&raw)?)
         }
-        other => Err(MoqAdapterError::UnsupportedCodec(format!(
-            "unsupported audio codec '{other}' in MSF catalog"
-        ))),
-    }
+        _ => return Err(MoqAdapterError::UnsupportedCodec("audio_codec")),
+    };
+    let format = config.audio_format()?;
+    Ok(Some((format, config)))
+}
+
+fn channel_count(track: &MsfTrack) -> MoqAdapterResult<Option<u8>> {
+    track
+        .channel_config
+        .as_deref()
+        .map(|value| {
+            value
+                .parse::<std::num::NonZeroU8>()
+                .map(std::num::NonZeroU8::get)
+                .ctx(MoqAdapterError::ParseChannelCount, |_| {
+                    frame!("moq.channel_config", bytes = value.len())
+                        .with_reason(reason!("moq.channel_count"))
+                })
+        })
+        .transpose()
 }
 
 pub(crate) const MOQ_NAL_WIDTH: u8 = 4;
@@ -461,21 +460,17 @@ fn split_nalus(payload: Bytes, length: Option<u8>) -> MoqAdapterResult<Vec<Bytes
             wire_codec::nalu::split_length_prefixed_nalus(&mut reader, len)?
         }
         Some(_) => {
-            return Err(MoqAdapterError::UnsupportedCodec(
-                "invalid NAL width".into(),
-            ));
+            return Err(MoqAdapterError::UnsupportedCodec("nal_width"));
         }
         None if payload.starts_with(&[0, 0, 1]) || payload.starts_with(&[0, 0, 0, 1]) => {
             wire_codec::nalu::split_annexb_nalus(payload)
         }
         None => {
-            return Err(MoqAdapterError::UnsupportedCodec(
-                "expected Annex B without a decoder record".into(),
-            ));
+            return Err(MoqAdapterError::UnsupportedCodec("expected_annex_b"));
         }
     };
     if nalus.is_empty() || nalus.iter().any(Bytes::is_empty) {
-        return Err(MoqAdapterError::UnsupportedCodec("empty NAL unit".into()));
+        return Err(MoqAdapterError::UnsupportedCodec("empty_nalu"));
     }
     Ok(nalus)
 }

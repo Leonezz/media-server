@@ -365,7 +365,7 @@ impl MoqEgressEngine {
                     != Some(frame_info.codec_id)
                 {
                     return Err(crate::errors::MoqAdapterError::UnsupportedCodec(
-                        "missing matching video configuration".into(),
+                        "missing_video_config",
                     ));
                 }
                 // Prepare all fallible bytes before allocating a location or ending a group.
