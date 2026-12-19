@@ -160,6 +160,22 @@ impl BitstreamView {
             })
             .or_else(|| view.error_message.clone())
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
+        let partial_msg = view.tree.is_partial().then(|| {
+            let entries = view.tree.omitted_entry_count();
+            let ranges = view.tree.omitted_ranges().len();
+            if ranges > 0 && view.tree.output_budget_exhausted {
+                t!("bitstream_partial_both", entries = entries, ranges = ranges).into_owned()
+            } else if ranges > 0 {
+                t!(
+                    "bitstream_partial_omitted",
+                    entries = entries,
+                    ranges = ranges
+                )
+                .into_owned()
+            } else {
+                t!("bitstream_partial_budget").into_owned()
+            }
+        });
 
         let min_body = if self.compact {
             px(62.) + crate::design::metrics().row * 2.35
@@ -185,6 +201,21 @@ impl BitstreamView {
                         .text_color(colors::danger())
                         .truncate()
                         .child(err),
+                )
+            })
+            .when_some(partial_msg, |el, msg| {
+                el.child(
+                    crate::components::readout("syntax-partial-coverage", msg.clone())
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .bg(colors::bg_surface())
+                        .border_b_1()
+                        .border_color(colors::border())
+                        .text_xs()
+                        .text_color(colors::text_secondary())
+                        .truncate()
+                        .child(msg),
                 )
             })
             .child(

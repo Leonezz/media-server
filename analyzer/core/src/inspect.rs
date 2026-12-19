@@ -389,17 +389,32 @@ fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option
 /// Format a [`SyntaxTree`] into indented human-readable lines with byte/bit coordinates.
 pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
     let mut out = String::new();
+    let mut has_child = vec![false; tree.nodes.len()];
+    for node in &tree.nodes {
+        if let Some(pid) = node.parent
+            && let Some(slot) = has_child.get_mut(pid.index())
+        {
+            *slot = true;
+        }
+    }
     for nid in tree.preorder_ids() {
         let Some(node) = tree.get(nid) else {
             continue;
         };
         let indent = "  ".repeat(node.depth as usize);
         let span = node.span;
-        let meaning = node
-            .meaning
-            .as_ref()
-            .map(|m| format!(" ({m})"))
-            .unwrap_or_default();
+        let meaning = if matches!(node.value, wire_codec::SyntaxValue::OmittedRange { .. }) {
+            if has_child[nid.index()] {
+                " (expanded)".to_owned()
+            } else {
+                " (omitted from initial tree; decoded and validated)".to_owned()
+            }
+        } else {
+            node.meaning
+                .as_ref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default()
+        };
         let unit = node.unit().map(|u| format!(" {u}")).unwrap_or_default();
         let _ = writeln!(
             out,
@@ -422,6 +437,31 @@ pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
                 "Diagnostic [@{}:{}]: {}",
                 diag.span.start.byte, diag.span.start.bit, diag.message
             );
+        }
+    }
+    if tree.is_partial() {
+        let range_count = tree.omitted_ranges().len();
+        let omitted_entries = tree.omitted_entry_count();
+        match (range_count > 0, tree.output_budget_exhausted) {
+            (true, true) => {
+                let _ = writeln!(
+                    out,
+                    "Coverage: partial ({omitted_entries} table entries omitted across {range_count} range(s); inspection output budget exhausted; all bytes decoded and validated — not media corruption)"
+                );
+            }
+            (true, false) => {
+                let _ = writeln!(
+                    out,
+                    "Coverage: partial ({omitted_entries} table entries omitted across {range_count} range(s); all entries decoded and validated — expand on demand)"
+                );
+            }
+            (false, true) => {
+                let _ = writeln!(
+                    out,
+                    "Coverage: partial (inspection output budget exhausted; trailing syntax nodes omitted — valid decode, not media corruption)"
+                );
+            }
+            (false, false) => {}
         }
     }
     for att in &tree.attachments {

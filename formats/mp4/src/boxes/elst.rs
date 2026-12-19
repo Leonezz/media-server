@@ -92,13 +92,11 @@ impl WireInspect for EditListBox {
             });
         }
 
-        let mut entries = Vec::with_capacity(entry_count);
-        for idx in 0..entry_count {
-            let entry = c.scope_indexed(f.entries, idx as u32, |ec| {
-                EditListEntry::decode_wire_with(ec, full_header.version)
-            })?;
-            entries.push(entry);
-        }
+        let entries = c.table_entries(f.entries, entry_count, |ec, idx| {
+            ec.scope_indexed(f.entries, idx, |sc| {
+                EditListEntry::decode_wire_with(sc, full_header.version)
+            })
+        })?;
 
         Ok(Self {
             full_header,
