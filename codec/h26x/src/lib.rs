@@ -747,11 +747,15 @@ mod tests {
             message.extend([0xfc, 1, 2]);
         }
         message.push(0xff);
-        let mut rbsp = message.repeat(400);
+        // Each of the 31 caption constructs contributes five fields.
+        // Leave at least one more message after the budget is exhausted.
+        let mut rbsp = message.repeat(SyntaxTree::MAX_NODES / (31 * 5) + 2);
         rbsp.push(0x80);
         let tree = inspect_sei(&rbsp);
         let root = tree.root().unwrap();
         let end = root.span.end.byte as usize;
+        assert!(tree.output_budget_exhausted);
+        assert_eq!(tree.nodes.len(), SyntaxTree::MAX_NODES);
         assert_eq!(tree.diagnostics.len(), 1);
         assert!(tree.diagnostics[0].message.contains("budget"));
         assert_eq!(tree.diagnostics[0].node_id, root.id);
