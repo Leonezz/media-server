@@ -2,9 +2,7 @@
 use std::time::Instant;
 
 use client_utils::tap::{TapDir, TapEvent, TapQosEvent, WireTap};
-use rtp_formats::rtcp::{
-    RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket,
-};
+use rtp_formats::rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket};
 use rtp_session::mux::{RtpFeedbackEvent, RtpMuxedEngine};
 use smallvec::SmallVec;
 
@@ -27,22 +25,25 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Ok(());
         };
 
-        self.mux_engine.record_pli_sent(local_v_ssrc);
-        if T::ENABLED {
-            self.tap.on_event(
-                now,
-                TapEvent::Qos(TapQosEvent::Feedback {
-                    kind: "PLI",
-                    direction: TapDir::Tx,
-                    detail: format!("sender_ssrc={local_v_ssrc} media_ssrc={media_ssrc}"),
-                }),
-            );
-        }
         let pli = RtpMuxedEngine::build_pli(local_v_ssrc, media_ssrc);
-        let compound = RtcpCompoundPacket::builder()
-            .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
-            .build_reduced()?;
-        self.send_rtcp_compound(now, &compound)
+        if let Some(compound) = self.mux_engine.build_feedback_packet(
+            local_v_ssrc,
+            RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)),
+        )? && self.send_rtcp_compound(now, &compound)?
+        {
+            self.mux_engine.record_pli_sent(local_v_ssrc);
+            if T::ENABLED {
+                self.tap.on_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::Feedback {
+                        kind: "PLI",
+                        direction: TapDir::Tx,
+                        detail: format!("sender_ssrc={local_v_ssrc} media_ssrc={media_ssrc}"),
+                    }),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn handle_rtcp_feedback(
@@ -137,25 +138,29 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         }
 
         if let Some(nack) = maybe_nack {
-            if T::ENABLED {
-                self.tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::Feedback {
-                        kind: "NACK",
-                        direction: TapDir::Tx,
-                        detail: format!(
-                            "media_ssrc={media_ssrc} lost={:?}",
-                            nack.lost_sequence_numbers()
-                        ),
-                    }),
-                );
+            let detail = T::ENABLED.then(|| {
+                format!(
+                    "media_ssrc={media_ssrc} lost={:?}",
+                    nack.lost_sequence_numbers()
+                )
+            });
+            if let Some(compound) = self.mux_engine.build_feedback_packet(
+                local_v_ssrc,
+                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)),
+            )? && self.send_rtcp_compound(now, &compound)?
+            {
+                self.mux_engine.record_nack_sent(local_v_ssrc);
+                if let Some(detail) = detail {
+                    self.tap.on_event(
+                        now,
+                        TapEvent::Qos(TapQosEvent::Feedback {
+                            kind: "NACK",
+                            direction: TapDir::Tx,
+                            detail,
+                        }),
+                    );
+                }
             }
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
-                    nack,
-                )))
-                .build_reduced()?;
-            self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
     }
@@ -175,31 +180,33 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         else {
             return Ok(());
         };
-        let sender_ssrc = self
+        let Some(sender_ssrc) = self
             .negotiated
             .video
             .as_ref()
             .map(|v| v.ssrc)
             .or_else(|| self.negotiated.audio.as_ref().map(|a| a.ssrc))
-            .unwrap_or(1);
+        else {
+            return Ok(());
+        };
 
         if let Some(twcc) = rx.twcc.build_feedback(sender_ssrc, media_ssrc) {
-            if T::ENABLED {
+            let base_seq = twcc.base_sequence_number;
+            if let Some(compound) = self.mux_engine.build_feedback_packet(
+                sender_ssrc,
+                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc)),
+            )? && self.send_rtcp_compound(now, &compound)?
+                && T::ENABLED
+            {
                 self.tap.on_event(
                     now,
                     TapEvent::Qos(TapQosEvent::Feedback {
                         kind: "TWCC",
                         direction: TapDir::Tx,
-                        detail: format!("base_seq={}", twcc.base_sequence_number),
+                        detail: format!("base_seq={base_seq}"),
                     }),
                 );
             }
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
-                    twcc,
-                )))
-                .build_reduced()?;
-            self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
     }
@@ -227,7 +234,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         sources.extend(self.negotiated.audio.as_ref().map(|a| a.ssrc));
         for ssrc in sources {
             if let Some(compound) = self.mux_engine.build_rtcp_report(ssrc, now, Vec::new())? {
-                self.send_rtcp_compound(now, &compound)?;
+                let _ = self.send_rtcp_compound(now, &compound)?;
             }
         }
         Ok(())

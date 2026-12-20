@@ -25,13 +25,14 @@ use moq_formats::{
         params::{AuthToken, GroupOrder, SubscriptionFilter},
     },
 };
-use moq_proto::{tls::MoqCertVerification, underlay_engine::MoqUnderlayKind};
+use moq_proto::underlay_engine::MoqUnderlayKind;
 use tokio::{sync::mpsc, time};
 
 use self::control::{PendingControls, SetupOutcome, await_setup_with_controls};
 use crate::{
     engine::{MoqFetchBatch, MoqPublishMode, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
+    url::MoqTargetUrl,
 };
 
 impl MoqSessionMode {
@@ -42,6 +43,27 @@ impl MoqSessionMode {
             Self::Push { .. } => TimeoutStage::PublishSetup,
         }
     }
+}
+
+/// Measured I/O summary returned when a MoQ pull or push session completes.
+///
+/// - `frames_delivered`: frames (`Video`, `Audio`, and MSF-catalog-derived `VideoConfig` /
+///   `AudioConfig` / `Metadata`) accepted and flushed by the playback `FrameSink` via
+///   `DeliveryDriver` (excludes live-backlog drops, un-flushed items on `Stop`, and
+///   `SinkClosed`-rejected items).
+/// - `frames_published`: unique `Video` and `Audio` media objects actually submitted to outbound
+///   MOQT streams or datagrams (excludes MSF `catalog` updates, rejected input, frames dropped
+///   under `PUBLISH_OK(forward = false)` or without an active `PublishNamespace` subscriber, and
+///   frames still queued awaiting `PUBLISH_OK` when interrupted by `Stop` or cancellation).
+/// - `bytes_received` / `bytes_sent`: actual QUIC/UDP wire datagram bytes read from or written to
+///   the session socket across both Raw QUIC and WebTransport/HTTP/3 (includes handshake, control
+///   and catalog streams, LOC object headers/payloads, ACKs, and terminal `CONNECTION_CLOSE`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoqSessionReport {
+    pub frames_delivered: u64,
+    pub frames_published: u64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
 }
 
 /// Underlay selection policy when establishing a QUIC connection to a MoQ server.
@@ -84,6 +106,47 @@ impl From<ClientControl> for MoqControl {
     }
 }
 
+/// Server certificate verification policy for outbound [`MoqClient`] QUIC / WebTransport connections.
+#[derive(Debug, Clone, Default)]
+pub enum MoqCertVerification {
+    /// Standard X.509 chain verification against the operating system's native root store.
+    #[default]
+    SystemRoots,
+    /// Standard X.509 chain verification against the supplied [`rustls::RootCertStore`].
+    RootStore(Arc<rustls::RootCertStore>),
+    /// Pin the server leaf certificate's SHA-256 digest against one or more 64-character hex digests.
+    PinnedSha256Hex(Vec<String>),
+    /// Disable server certificate verification (explicit opt-in for local testing / diagnostics only).
+    SkipVerification,
+}
+
+impl From<moq_proto::tls::MoqCertVerification> for MoqCertVerification {
+    fn from(value: moq_proto::tls::MoqCertVerification) -> Self {
+        match value {
+            moq_proto::tls::MoqCertVerification::RootStore(roots) => Self::RootStore(roots),
+            moq_proto::tls::MoqCertVerification::PinnedSha256Hex(hashes) => {
+                Self::PinnedSha256Hex(hashes)
+            }
+            moq_proto::tls::MoqCertVerification::SkipVerification => Self::SkipVerification,
+        }
+    }
+}
+
+impl MoqCertVerification {
+    pub(crate) fn resolve(&self) -> MoqClientResult<moq_proto::tls::MoqCertVerification> {
+        Ok(match self {
+            Self::SystemRoots => moq_proto::tls::MoqCertVerification::RootStore(
+                client_utils::tls::try_system_root_store()?,
+            ),
+            Self::RootStore(roots) => moq_proto::tls::MoqCertVerification::RootStore(roots.clone()),
+            Self::PinnedSha256Hex(hashes) => {
+                moq_proto::tls::MoqCertVerification::PinnedSha256Hex(hashes.clone())
+            }
+            Self::SkipVerification => moq_proto::tls::MoqCertVerification::SkipVerification,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MoqClientConfig {
     pub session: client_utils::sink::SessionOptions,
@@ -110,7 +173,7 @@ impl Default for MoqClientConfig {
         Self {
             session: Default::default(),
             underlay: MoqUnderlayPreference::AutoUrl,
-            cert_verification: MoqCertVerification::SkipVerification,
+            cert_verification: MoqCertVerification::SystemRoots,
             sni_server_name_override: None,
             bind_address: None,
             auth: None,
@@ -138,6 +201,12 @@ impl MoqClientConfig {
     /// Configure standard X.509 CA chain verification against `roots`.
     pub fn with_root_store(mut self, roots: Arc<rustls::RootCertStore>) -> Self {
         self.cert_verification = MoqCertVerification::RootStore(roots);
+        self
+    }
+
+    /// Explicitly disable server certificate verification (local testing / diagnostics only).
+    pub fn insecure(mut self) -> Self {
+        self.cert_verification = MoqCertVerification::SkipVerification;
         self
     }
 }
@@ -182,7 +251,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         frame_tx: mpsc::Sender<MediaFrame>,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.pull_into_sink(url, TokioMpscMediaSink::new(frame_tx), control_rx)
             .await
     }
@@ -193,7 +262,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         sink: S,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.pull_loop(url, sink, control_rx).await
     }
 
@@ -202,15 +271,23 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         sink: S,
         control_rx: Option<mpsc::Receiver<MoqControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.pull_loop(url, sink, control_rx).await
     }
 
     fn setup_deadline(&self) -> MoqClientResult<Instant> {
+        media_core::delivery::validate_duration(self.config.setup_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        media_core::delivery::validate_duration(self.config.idle_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        if let Some(keep_alive) = self.config.keep_alive_interval {
+            media_core::delivery::validate_duration(keep_alive)
+                .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        }
         time::Instant::now()
             .checked_add(self.config.setup_timeout)
             .map(time::Instant::into_std)
-            .ok_or_else(|| moq_proto::errors::MoqProtoError::TimeoutOverflow("setup").into())
+            .ok_or_else(|| client_utils::errors::ClientUtilsError::InvalidTimeout.into())
     }
 
     async fn pull_loop<S: FrameSink, C: Into<MoqControl> + Send>(
@@ -218,16 +295,18 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         sink: S,
         mut control_rx: Option<mpsc::Receiver<C>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
+        let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
         let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
+        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullSubscribe {
             want_video: self.config.want_video,
             want_audio: self.config.want_audio,
             filter: self.config.subscription_filter,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let session = match await_setup_with_controls(
             setup_deadline,
@@ -235,14 +314,14 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(url, mode, setup_deadline),
+            Box::pin(self.bind_and_connect(target, mode, cert_verification, setup_deadline)),
         )
         .await?
         {
             SetupOutcome::Connected(session) => session,
-            SetupOutcome::Stopped => return Ok(()),
+            SetupOutcome::Stopped => return Ok(MoqSessionReport::default()),
         };
-        session.pull(delivery, control_rx, controls).await
+        Box::pin(session.pull(delivery, control_rx, controls)).await
     }
 
     /// Execute a standalone MOQT `FETCH` for `track_name` in `[start, end]` inclusive, returning both
@@ -256,24 +335,36 @@ impl<T: WireTap> MoqClient<T> {
         start: Location,
         end: Location,
     ) -> MoqClientResult<MoqFetchBatch> {
+        let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
+        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullFetch {
             track_name: track_name.to_owned(),
             start,
             end,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let stage = mode.setup_stage();
         let mut session = time::timeout_at(
             time::Instant::from_std(setup_deadline),
             self.config
                 .session
-                .until_cancelled(self.bind_and_connect(url, mode, setup_deadline)),
+                .until_cancelled(Box::pin(self.bind_and_connect(
+                    target,
+                    mode,
+                    cert_verification,
+                    setup_deadline,
+                ))),
         )
         .await
         .map_err(|_| MoqClientError::Timeout(stage))??;
-        let result = session.fetch().await;
-        session.finish(result).await
+        let result = Box::pin(session.fetch()).await;
+        let (result, bytes_received, bytes_sent) = Box::pin(session.finish_io(result)).await;
+        result.map(|mut batch| {
+            batch.bytes_received = bytes_received;
+            batch.bytes_sent = bytes_sent;
+            batch
+        })
     }
 
     /// Push live [`MediaFrame`]s (`PUBLISH` per track or `PUBLISH_NAMESPACE`) to a MoQ server.
@@ -282,7 +373,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         frame_rx: mpsc::Receiver<MediaFrame>,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.push_with_keyframe_notify(url, frame_rx, control_rx, None)
             .await
     }
@@ -295,12 +386,14 @@ impl<T: WireTap> MoqClient<T> {
         frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
         keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
+        let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
+        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::Push {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let mut session = match await_setup_with_controls(
             setup_deadline,
@@ -308,14 +401,74 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(url, mode, setup_deadline),
+            Box::pin(self.bind_and_connect(target, mode, cert_verification, setup_deadline)),
         )
         .await?
         {
             SetupOutcome::Connected(session) => session,
-            SetupOutcome::Stopped => return Ok(()),
+            SetupOutcome::Stopped => return Ok(MoqSessionReport::default()),
         };
-        let result = session.publish(frame_rx, control_rx, keyframe_req_tx).await;
-        session.finish(result).await
+        let result = Box::pin(session.publish(frame_rx, control_rx, keyframe_req_tx)).await;
+        Box::pin(session.finish_report(result, 0)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_urls_are_rejected_before_tls_root_loading_or_socket_setup() {
+        let client = MoqClient::default();
+        let (tx, rx) = mpsc::channel(1);
+        let pull_err = client.pull("http://127.0.0.1/moq/live/s", tx, None).await;
+        assert!(matches!(pull_err, Err(MoqClientError::InvalidUrl(_))));
+
+        let push_err = client.push("://bad", rx, None).await;
+        assert!(matches!(push_err, Err(MoqClientError::ParseTarget(_))));
+
+        let fetch_err = client
+            .fetch(
+                "rtmp://127.0.0.1/live/s",
+                "video",
+                Location::ZERO,
+                Location::ZERO,
+            )
+            .await;
+        assert!(matches!(fetch_err, Err(MoqClientError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn top_level_session_futures_stay_bounded_for_debug_stacks() {
+        const MAX_BYTES: usize = 16 * 1024;
+        let client = MoqClient::default();
+        let (tx, rx) = mpsc::channel(1);
+        let sink = TokioMpscMediaSink::new(tx.clone());
+
+        let pull = client.pull("moqt://127.0.0.1/moq/live/s", tx, None);
+        let pull_size = std::mem::size_of_val(&pull);
+        let pull_sink = client.pull_into_sink("moqt://127.0.0.1/moq/live/s", sink, None);
+        let pull_sink_size = std::mem::size_of_val(&pull_sink);
+        let fetch = client.fetch(
+            "moqt://127.0.0.1/moq/live/s",
+            "video",
+            Location::ZERO,
+            Location::ZERO,
+        );
+        let fetch_size = std::mem::size_of_val(&fetch);
+        let push = client.push("moqt://127.0.0.1/moq/live/s", rx, None);
+        let push_size = std::mem::size_of_val(&push);
+
+        for (name, size) in [
+            ("pull", pull_size),
+            ("pull_into_sink", pull_sink_size),
+            ("fetch", fetch_size),
+            ("push", push_size),
+        ] {
+            assert!(
+                size <= MAX_BYTES,
+                "MoqClient::{name} future is {size} bytes (limit {MAX_BYTES})"
+            );
+        }
     }
 }

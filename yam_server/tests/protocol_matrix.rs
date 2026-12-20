@@ -136,20 +136,24 @@ impl Player {
             match self {
                 Self::Rtsp => {
                     let url = format!("rtsp://127.0.0.1:{}/live/matrix", services.rtsp);
-                    RtspClient::default()
-                        .with_tap(tap.clone())
-                        .pull(&url, &mut sink, Some(&mut control))
-                        .await
-                        .unwrap();
+                    Box::pin(RtspClient::default().with_tap(tap.clone()).pull(
+                        &url,
+                        &mut sink,
+                        Some(&mut control),
+                    ))
+                    .await
+                    .unwrap();
                     check_sdp(&tap, "describe", expected);
                 }
                 Self::Whep => {
                     let url = format!("http://127.0.0.1:{http}/webrtc/v1/whep/live/matrix");
-                    WebRtcClient::default()
-                        .with_tap(tap.clone())
-                        .pull_into_sink(&url, &mut sink, Some(control))
-                        .await
-                        .unwrap();
+                    Box::pin(
+                        WebRtcClient::default()
+                            .with_tap(tap.clone())
+                            .pull_into_sink(&url, &mut sink, Some(control)),
+                    )
+                    .await
+                    .unwrap();
                     check_sdp(&tap, "whep-answer", expected);
                 }
                 Self::Flv | Self::StandardFlv => {
@@ -160,21 +164,27 @@ impl Player {
                     };
                     let url =
                         format!("http://127.0.0.1:{http}/live_stream/v1/live/matrix.flv{query}");
-                    let report = HttpFlvClient::<DefaultHttpBackend>::default()
-                        .pull(&url.parse().unwrap(), &mut sink, Some(&mut control))
-                        .await
-                        .unwrap();
+                    let report = Box::pin(HttpFlvClient::<DefaultHttpBackend>::default().pull(
+                        &url.parse().unwrap(),
+                        &mut sink,
+                        Some(&mut control),
+                    ))
+                    .await
+                    .unwrap();
                     let header = report.flv_header.unwrap();
                     assert!(header.has_video());
                     assert_eq!(header.has_audio(), expected.is_some(), "{self:?}");
                 }
                 Self::Moq => {
                     let url = format!("moqt://127.0.0.1:{}/moq/live/matrix", services.moq);
-                    MoqClient::new(
-                        MoqClientConfig::default().with_pinned_sha256_hashes(services.pins.clone()),
+                    Box::pin(
+                        MoqClient::new(
+                            MoqClientConfig::default()
+                                .with_pinned_sha256_hashes(services.pins.clone()),
+                        )
+                        .with_tap(tap.clone())
+                        .pull_into_sink(&url, sink, Some(control)),
                     )
-                    .with_tap(tap.clone())
-                    .pull_into_sink(&url, sink, Some(control))
                     .await
                     .unwrap();
                     check_catalog(&tap, audio);
@@ -241,7 +251,7 @@ impl Player {
             }
         };
         time::timeout(Duration::from_secs(12), async {
-            tokio::join!(pull, consume);
+            tokio::join!(Box::pin(pull), consume);
         })
         .await
         .unwrap_or_else(|_| panic!("{self:?} did not finish for {audio:?}"));
@@ -312,7 +322,7 @@ async fn verify_publication(audio_config: AudioConfig) {
     let center = StreamCenter::new();
     let tx = center.handle();
     let mut tasks = ServiceTasks::new(center);
-    let services = Services::start(tx.clone(), &mut tasks).await;
+    let services = Box::pin(Services::start(tx.clone(), &mut tasks)).await;
     let id = StreamIdentifier::new("live".into(), "matrix".into()).unwrap();
     let publisher = tx
         .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
@@ -387,7 +397,7 @@ async fn verify_publication(audio_config: AudioConfig) {
         join_all(
             [Rtsp, Flv, StandardFlv, Whep, Moq]
                 .into_iter()
-                .map(|player| player.verify(&services, audio)),
+                .map(|player| Box::pin(player.verify(&services, audio))),
         )
         .await;
         loop {

@@ -33,6 +33,7 @@ hyper-util = { workspace = true, optional = true, features = ["tokio", "client",
 md-5 = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
 sha2 = { workspace = true }
 smallvec = { workspace = true }

@@ -358,10 +358,10 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PushArgs {
-    /// Target ingest URL (`rtmp://`, `rtsp://`, `http(s)://.../cmaf/...`, `http(s)://.../whip/...`, `moqt://`, `https://.../moq`)
+    /// Target ingest URL (`rtmp(s)://`, `rtsp(s)://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
     pub target: String,
 
-    /// Override target protocol detection
+    /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
@@ -458,10 +458,10 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PullArgs {
-    /// Source playback URL (`http(s)://.../*.{flv,mp4,fmp4,m3u8,mpd}`, `rtmp://`, `rtsp://`, `http(s)://.../whep/...`, `moqt://`, `https://.../moq`)
+    /// Source playback URL (`rtmp(s)://`, `rtsp(s)://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
     pub source: String,
 
-    /// Override source protocol detection
+    /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
@@ -567,11 +567,11 @@ pub struct PipeArgs {
     #[arg(long, value_enum)]
     pub out_format: Option<FileOutputFormat>,
 
-    /// Override input URL protocol detection
+    /// Input URL protocol (required for `http://` and `https://` input URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub in_protocol: Option<ProtocolChoice>,
 
-    /// Override output URL protocol detection (applied to URL outputs)
+    /// Output URL protocol (required for `http://` and `https://` output URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub out_protocol: Option<ProtocolChoice>,
 
@@ -787,6 +787,8 @@ pub enum DurationParseError {
     OutOfRange(#[from] TryFromFloatSecsError),
     #[error("duration must be greater than 0")]
     Zero,
+    #[error("duration exceeds representable clock range")]
+    TooLarge,
 }
 
 pub fn parse_duration(s: &str) -> Result<Duration, DurationParseError> {
@@ -812,6 +814,7 @@ pub fn parse_duration(s: &str) -> Result<Duration, DurationParseError> {
     if dur.is_zero() {
         return Err(DurationParseError::Zero);
     }
+    media_core::delivery::validate_duration(dur).map_err(|_| DurationParseError::TooLarge)?;
     Ok(dur)
 }
 
@@ -1241,9 +1244,18 @@ mod tests {
     fn value_parsers_keep_legal_limits_units_and_delimiters() {
         assert_eq!(parse_duration("1e-9").unwrap(), Duration::from_nanos(1));
         assert_eq!(
-            parse_duration("18446744073709551615ms").unwrap(),
-            Duration::from_millis(u64::MAX)
+            parse_duration("86400000ms").unwrap(),
+            Duration::from_millis(86_400_000)
         );
+        assert_eq!(parse_duration("3600s").unwrap(), Duration::from_secs(3600));
+        assert!(matches!(
+            parse_duration("18446744073709551615ms"),
+            Err(DurationParseError::TooLarge)
+        ));
+        assert!(matches!(
+            parse_duration("1e18s"),
+            Err(DurationParseError::TooLarge)
+        ));
         assert_eq!(parse_bitrate("18446744073709551615").unwrap(), u64::MAX);
         assert_eq!(
             parse_bitrate("18446744073709551 K").unwrap(),

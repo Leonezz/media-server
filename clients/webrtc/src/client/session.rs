@@ -31,7 +31,7 @@ use webrtc_proto::{
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
-    WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
+    WebRtcClient, WebRtcControl, WebRtcSessionReport, WhepSignalingMode, WhipPublishSpec,
     control::{ControlQueue, Inbox, Request},
     signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource, decode_sdp},
     transport::{Transport, selected_route},
@@ -69,6 +69,12 @@ pub(super) trait Media: Send {
     fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         std::future::ready(Ok(()))
     }
+    fn settle_delivery(&mut self) -> ClientUtilsResult<()> {
+        Ok(())
+    }
+    fn frames_delivered(&self) -> u64 {
+        0
+    }
 }
 
 enum DriveEnd {
@@ -78,7 +84,8 @@ enum DriveEnd {
 
 struct Session<T: WireTap, M, C> {
     transport: Transport,
-    engine: WebRtcClientEngine<Arc<Mutex<T>>>,
+    // Keep the WebRTC engine off async state-machine stacks in debug builds.
+    engine: Box<WebRtcClientEngine<Arc<Mutex<T>>>>,
     controls: Inbox<C>,
     media: M,
 }
@@ -129,33 +136,43 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         Ok(Some(offer))
     }
 
+    pub(super) fn prepare_signaling(
+        &self,
+        url: &str,
+    ) -> WebRtcClientResult<(Url, Arc<HttpClient<B>>)> {
+        let target = Url::parse(url)?;
+        media_core::delivery::validate_duration(self.config.http.connect_timeout)
+            .map_err(|_| ClientUtilsError::InvalidTimeout)?;
+        media_core::delivery::validate_duration(self.config.ice_timeout)
+            .map_err(|_| ClientUtilsError::InvalidTimeout)?;
+        let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
+        Ok((target, http))
+    }
+
     pub(super) async fn run_session<M: Media, C: Into<WebRtcControl> + Send>(
         &self,
         url: &str,
         media: M,
         controls: Option<mpsc::Receiver<C>>,
-    ) -> WebRtcClientResult<()> {
-        let target = Url::parse(url)?;
-        time::Instant::now()
-            .checked_add(self.config.ice_timeout)
-            .ok_or(WebRtcClientError::Timeout("ICE establishment"))?;
-        let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
+        let (target, http) = self.prepare_signaling(url)?;
         // OPTIONS, POST and answer processing share a signaling deadline.
         // Keep the resource owner outside this timeout so an incomplete
         // response body still results in exactly one bounded DELETE.
         let deadline = time::Instant::now()
             .checked_add(self.config.http.connect_timeout)
-            .ok_or(WebRtcClientError::Timeout("signaling"))?;
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let mut controls = Inbox::new(controls);
         let Some(options_servers) = self
             .config
             .session
-            .until_cancelled(
-                controls.during_setup(deadline, self.discover_ice_servers(&http, &target)),
-            )
+            .until_cancelled(controls.during_setup(
+                deadline,
+                Box::pin(self.discover_ice_servers(&http, &target)),
+            ))
             .await?
         else {
-            return Ok(());
+            return Ok(WebRtcSessionReport::default());
         };
         let cert = WebRtcCertificate::generate()?;
         let transport = Transport::bind(&self.config)?;
@@ -163,7 +180,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let ice_now = time::Instant::now();
         ice_now
             .checked_add(self.config.ice_timeout)
-            .ok_or(WebRtcClientError::Timeout("ICE establishment"))?;
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let mut ice = self.build_initial_ice_agent(
             ice_now.into_std(),
             IceRole::Controlling,
@@ -181,15 +198,15 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .session
             .until_cancelled(controls.during_setup(
                 deadline,
-                self.post_sdp_offer(
+                Box::pin(self.post_sdp_offer(
                     http,
                     &target,
                     offer.as_ref().map(|s| (s.role, s.local_sdp.as_str())),
-                ),
+                )),
             ))
             .await?
         else {
-            return Ok(());
+            return Ok(WebRtcSessionReport::default());
         };
 
         // All fallible work after POST shares one teardown path, including
@@ -260,16 +277,18 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .await
         {
             Ok(Some(engine)) => {
-                Session {
-                    transport,
-                    engine,
-                    controls,
-                    media,
-                }
-                .drive(self, &mut resource)
+                Box::pin(
+                    Session {
+                        transport,
+                        engine: Box::new(engine),
+                        controls,
+                        media,
+                    }
+                    .drive(self, &mut resource),
+                )
                 .await
             }
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(WebRtcSessionReport::default()),
             Err(error) => Err(error),
         };
         // Dropping close still schedules the single bounded DELETE in Resource.
@@ -286,9 +305,15 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
         mut self,
         client: &WebRtcClient<B, T>,
         resource: &mut Resource<B, T>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         let input = self.drive_transport(client, resource).await;
-        self.finish(client, input).await
+        self.finish(client, input).await?;
+        Ok(WebRtcSessionReport {
+            frames_delivered: self.media.frames_delivered(),
+            frames_published: self.engine.frames_published(),
+            bytes_received: self.transport.bytes_received(),
+            bytes_sent: self.transport.bytes_sent(),
+        })
     }
 
     // End the HTTP exchange and stop accepting packets before draining the
@@ -301,7 +326,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     ) -> WebRtcClientResult<()> {
         let playback = self.media.spec().is_none();
         let upstream = match input {
-            Ok(DriveEnd::Complete) => return Ok(()),
+            Ok(DriveEnd::Complete) => {
+                return settle_delivery("whep.settle", Ok(()), self.media.settle_delivery());
+            }
             Ok(DriveEnd::EngineClosed(Some("dtls_close_notify"))) if playback => Ok(()),
             Ok(DriveEnd::EngineClosed(reason)) => Err(match reason {
                 Some("dtls_close_notify") => WebRtcClientError::Protocol(
@@ -323,7 +350,8 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             .config
             .session
             .until_cancelled(drain_until_stop(&mut self.controls, self.media.finish()))
-            .await;
+            .await
+            .and_then(|()| self.media.settle_delivery());
         settle_delivery("whep.drain", upstream, drained)
     }
 
@@ -461,7 +489,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                     result = self.media.drive_media(), if ready => match result? {
                         MediaAction::Continue => {},
                         MediaAction::RequestKeyFrame => self.engine.request_keyframe(time::Instant::now().into_std())?,
-                        MediaAction::Frame(frame) => self.engine.push_media_frame(time::Instant::now().into_std(), *frame)?,
+                        MediaAction::Frame(frame) => {
+                            self.engine.push_media_frame(time::Instant::now().into_std(), *frame)?;
+                        }
                         MediaAction::End if playback => return Ok(DriveEnd::Complete),
                         MediaAction::End => {
                             let drain = self.transport.finish(selected_route(&self.engine));
@@ -705,7 +735,7 @@ mod tests {
         .unwrap();
         Session {
             transport,
-            engine,
+            engine: Box::new(engine),
             controls: Inbox::new(None),
             media,
         }
@@ -1199,27 +1229,61 @@ mod tests {
 
     #[tokio::test]
     async fn ice_timeout_overflow_is_rejected_cleanly_before_signaling() {
-        let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
-            transport_policy: IceTransportPolicy::TcpOnly,
-            ice_timeout: Duration::MAX,
-            ..Default::default()
-        });
-        let (_tx, rx) = mpsc::channel(1);
-        let err = client
-            .push_with_spec(
-                "http://127.0.0.1:8000/whip/live/overflow",
-                WhipPublishSpec {
-                    video_codec: Some(RtpVideoCodec::Vp8),
+        for bad in [Duration::ZERO, Duration::MAX] {
+            for cfg in [
+                WebRtcClientConfig {
+                    transport_policy: IceTransportPolicy::TcpOnly,
+                    ice_timeout: bad,
                     ..Default::default()
                 },
-                rx,
-                None,
-            )
-            .await
-            .expect_err("overflowing ice_timeout must be rejected");
-        assert!(
-            matches!(err, WebRtcClientError::Timeout("ICE establishment")),
-            "expected Timeout(\"ICE establishment\"), got {err:?}"
-        );
+                WebRtcClientConfig {
+                    transport_policy: IceTransportPolicy::TcpOnly,
+                    http: client_utils::http::HttpClientConfig {
+                        connect_timeout: bad,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ] {
+                let client = WebRtcClient::<MockHttpBackend>::with_backend(cfg);
+                let (_tx, rx) = mpsc::channel(1);
+                let err = client
+                    .push_with_spec(
+                        "http://127.0.0.1:8000/whip/live/overflow",
+                        WhipPublishSpec {
+                            video_codec: Some(RtpVideoCodec::Vp8),
+                            ..Default::default()
+                        },
+                        rx,
+                        None,
+                    )
+                    .await
+                    .expect_err("invalid timeout must be rejected before signaling");
+                assert!(
+                    matches!(
+                        err,
+                        WebRtcClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                    ),
+                    "expected InvalidTimeout, got {err:?}"
+                );
+
+                // Auto-probing `push` must also reject immediately without waiting on an idle channel.
+                let (_held_tx, idle_rx) = mpsc::channel(1);
+                let err = time::timeout(
+                    Duration::from_millis(100),
+                    client.push("http://127.0.0.1:8000/whip/live/overflow", idle_rx, None),
+                )
+                .await
+                .expect("invalid timeout must fail before publication::probe")
+                .expect_err("invalid timeout must be rejected");
+                assert!(
+                    matches!(
+                        err,
+                        WebRtcClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                    ),
+                    "expected InvalidTimeout, got {err:?}"
+                );
+            }
+        }
     }
 }

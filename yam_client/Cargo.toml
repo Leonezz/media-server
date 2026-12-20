@@ -19,7 +19,6 @@ openh264 = { workspace = true }
 openh264-sys2 = { workspace = true }
 opus = { workspace = true }
 rustls = { workspace = true }
-rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
 same-file = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

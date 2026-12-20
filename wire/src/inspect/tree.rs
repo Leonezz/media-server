@@ -1,5 +1,6 @@
 //! Syntax nodes, tree navigation and inspection reports.
 mod builder;
+mod graft;
 mod schema;
 mod span;
 #[cfg(test)]
@@ -10,6 +11,7 @@ use std::{borrow::Cow, fmt};
 use bytes::Bytes;
 
 pub(crate) use builder::SyntaxTreeBuilder;
+pub use graft::{Graft, GraftError, PendingNode};
 pub use schema::{
     ComputedSpec, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, InspectLabel, ScopeSpec,
     ScopeTarget, StructSchema,
@@ -25,8 +27,20 @@ pub enum SyntaxValue {
     UInt(u64),
     Int(i64),
     Float(f64),
-    BytesRange { start: u32, len: u32 },
+    BytesRange {
+        start: u32,
+        len: u32,
+    },
     Text(Cow<'static, str>),
+    /// Contiguous range of repeated table entries omitted from initial tree materialization.
+    ///
+    /// All underlying bytes are still decoded and validated identically to `WireDecode`; this node
+    /// tracks the exact wire span and index bounds so callers can expand on demand.
+    OmittedRange {
+        start_index: u32,
+        end_index: u32,
+        total: u32,
+    },
 }
 
 impl SyntaxValue {
@@ -73,6 +87,17 @@ impl fmt::Display for SyntaxValue {
             Self::Float(v) => write!(f, "{v}"),
             Self::BytesRange { start, len } => write!(f, "<{len} bytes @ {start}>"),
             Self::Text(s) => write!(f, "\"{s}\""),
+            Self::OmittedRange {
+                start_index,
+                end_index,
+                total,
+            } => {
+                let count = end_index.saturating_sub(*start_index);
+                write!(
+                    f,
+                    "<{count} entries [{start_index}..{end_index} of {total}]>"
+                )
+            }
         }
     }
 }
@@ -140,8 +165,16 @@ impl SyntaxNode {
         self.desc.doc
     }
 
-    /// Format `name` or `name[index]` when indexed.
+    /// Format `name`, `name[index]`, or `name[start..end]` for omitted table ranges.
     pub fn display_name(&self) -> Cow<'static, str> {
+        if let SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } = self.value
+        {
+            return Cow::Owned(format!("{}[{start_index}..{end_index}]", self.desc.name));
+        }
         match self.index {
             Some(idx) => Cow::Owned(format!("{}[{idx}]", self.desc.name)),
             None => Cow::Borrowed(self.desc.name),
@@ -195,6 +228,31 @@ pub struct SyntaxAttachment {
     pub tree: SyntaxTree,
 }
 
+/// Diagnostic message recorded once on the root when output hits a safety budget.
+pub(crate) const BUDGET_EXHAUSTED_MESSAGE: &str = "inspection output budget exhausted";
+
+/// Facts about how much of the decoded input a [`SyntaxTree`] currently shows.
+///
+/// This carries no wording: presentation layers decide what to claim from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Coverage {
+    /// Table entries covered by unexpanded [`SyntaxValue::OmittedRange`] nodes.
+    pub omitted_entries: u64,
+    /// Number of unexpanded [`SyntaxValue::OmittedRange`] nodes.
+    pub omitted_ranges: usize,
+    /// Output hit a syntax tree safety budget.
+    pub budget_exhausted: bool,
+    /// The root node reports [`NodeStatus::Ok`], i.e. the record decoded without error.
+    pub root_ok: bool,
+}
+
+impl Coverage {
+    #[inline]
+    pub const fn is_partial(&self) -> bool {
+        self.budget_exhausted || self.omitted_ranges > 0
+    }
+}
+
 /// Arena-allocated syntax tree produced by on-demand wire/bitstream/text inspection.
 #[derive(Debug, Default, Clone)]
 pub struct SyntaxTree {
@@ -204,6 +262,9 @@ pub struct SyntaxTree {
     pub diagnostics: Vec<SyntaxDiagnostic>,
     /// Transformed-buffer child syntax trees (e.g. Base64-decoded SPS NALUs inside SDP `a=fmtp`).
     pub attachments: Vec<SyntaxAttachment>,
+    /// True when output hit a syntax-tree safety budget (`MAX_NODES`, `MAX_DEPTH`,
+    /// `MAX_DIAGNOSTIC_BYTES`, or `MAX_DISPLAY_BYTES`). Decoding itself is unaffected.
+    pub output_budget_exhausted: bool,
 }
 
 impl SyntaxTree {
@@ -215,6 +276,62 @@ impl SyntaxTree {
     #[inline]
     pub fn get(&self, id: NodeId) -> Option<&SyntaxNode> {
         self.nodes.get(id.index())
+    }
+
+    /// Return all currently unexpanded [`SyntaxValue::OmittedRange`] nodes.
+    ///
+    /// Once an omitted range is lazily expanded into sub-ranges or leaf entries it gains children
+    /// and is no longer counted here, preventing double-counting.
+    pub fn omitted_ranges(&self) -> Vec<&SyntaxNode> {
+        let mut has_child = vec![false; self.nodes.len()];
+        for node in &self.nodes {
+            if let Some(pid) = node.parent
+                && let Some(slot) = has_child.get_mut(pid.index())
+            {
+                *slot = true;
+            }
+        }
+        self.nodes
+            .iter()
+            .filter(|node| {
+                matches!(node.value, SyntaxValue::OmittedRange { .. })
+                    && !has_child[node.id.index()]
+            })
+            .collect()
+    }
+
+    /// True when at least one table entry range remains unexpanded in this tree.
+    #[inline]
+    pub fn has_omitted_ranges(&self) -> bool {
+        !self.omitted_ranges().is_empty()
+    }
+
+    /// Summarize omitted ranges, budget state and root decode status in one pass.
+    pub fn coverage(&self) -> Coverage {
+        let omitted = self.omitted_ranges();
+        Coverage {
+            omitted_entries: omitted.iter().map(|n| omitted_len(n)).sum(),
+            omitted_ranges: omitted.len(),
+            budget_exhausted: self.output_budget_exhausted,
+            root_ok: self.root().is_some_and(|r| r.status == NodeStatus::Ok),
+        }
+    }
+
+    pub(crate) fn has_budget_diagnostic(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.message == BUDGET_EXHAUSTED_MESSAGE)
+    }
+
+    /// Total number of repeated table entries covered by unexpanded omitted ranges.
+    pub fn omitted_entry_count(&self) -> u64 {
+        self.omitted_ranges().into_iter().map(omitted_len).sum()
+    }
+
+    /// True when this tree omits content due to either table pagination or an output budget.
+    #[inline]
+    pub fn is_partial(&self) -> bool {
+        self.output_budget_exhausted || self.has_omitted_ranges()
     }
 
     /// Reverse hit-test: locate the deepest leaf node (or `0x03` escape byte) owning `pos`.
@@ -264,8 +381,29 @@ impl SyntaxTree {
         segments.join(".")
     }
 
-    /// Look up a node by canonical dot-separated path (accepts paths with or without the root node name,
-    /// and falls back to unique suffix match when subtrees are mounted inside a container).
+    /// Logical dot-separated path omitting any intermediate [`SyntaxValue::OmittedRange`] wrapper
+    /// ancestors created by lazy table expansion.
+    pub fn logical_node_path(&self, id: NodeId) -> String {
+        let mut segments = Vec::new();
+        let mut is_target = true;
+        let mut cur = self.get(id);
+        while let Some(node) = cur {
+            if node.parent.is_none() {
+                break;
+            }
+            if is_target || !matches!(node.value, SyntaxValue::OmittedRange { .. }) {
+                segments.push(node.display_name());
+            }
+            is_target = false;
+            cur = node.parent.and_then(|pid| self.get(pid));
+        }
+        segments.reverse();
+        segments.join(".")
+    }
+
+    /// Look up a node by canonical or logical dot-separated path (accepts paths with or without
+    /// the root node name, and falls back to suffix match when subtrees are mounted inside a
+    /// container or lazily expanded under omitted range wrappers).
     pub fn find_by_path(&self, query: &str) -> Option<&SyntaxNode> {
         let trimmed = query.trim();
         let stripped = self
@@ -289,10 +427,26 @@ impl SyntaxTree {
             return Some(exact);
         }
         let suffix = format!(".{stripped}");
-        self.nodes
+        if let Some(found) = self
+            .nodes
             .iter()
             .skip(1)
             .find(|n| self.node_path(n.id).ends_with(&suffix))
+        {
+            return Some(found);
+        }
+        if let Some(exact) = self
+            .nodes
+            .iter()
+            .skip(1)
+            .find(|n| self.logical_node_path(n.id) == stripped)
+        {
+            return Some(exact);
+        }
+        self.nodes
+            .iter()
+            .skip(1)
+            .find(|n| self.logical_node_path(n.id).ends_with(&suffix))
     }
 
     /// Return all node IDs in visual pre-order DFS order (correctly nesting subtrees added via
@@ -401,6 +555,7 @@ impl SyntaxTree {
             att.parent_node = NodeId(att.parent_node.0 + id_shift);
             self.attachments.push(att);
         }
+        self.output_budget_exhausted |= subtree.output_budget_exhausted;
         (Some(NodeId(id_shift)), newly_inserted_before)
     }
 
@@ -430,7 +585,10 @@ impl SyntaxTree {
 
 impl fmt::Display for SyntaxTree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for node in &self.nodes {
+        for id in self.preorder_ids() {
+            let Some(node) = self.get(id) else {
+                continue;
+            };
             for _ in 0..node.depth {
                 f.write_str("  ")?;
             }
@@ -491,4 +649,15 @@ pub(crate) fn record_escape_sorted(escapes: &mut Vec<u32>, wire_byte: u32) -> bo
         return true;
     }
     false
+}
+
+fn omitted_len(node: &SyntaxNode) -> u64 {
+    match node.value {
+        SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } => u64::from(end_index.saturating_sub(start_index)),
+        _ => 0,
+    }
 }

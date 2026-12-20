@@ -1,4 +1,5 @@
 use super::*;
+use rust_i18n::t;
 
 pub(super) fn render_syntax_row(
     services: &AppServices,
@@ -19,6 +20,15 @@ pub(super) fn render_syntax_row(
     let mounted = enclosing && tab.packet_branch.as_ref().is_some_and(|b| b.node == nid);
     let is_selected = !enclosing && tab.selection.selected_node_id == Some(nid);
     let is_scope = matches!(node.value, SyntaxValue::Group);
+    let omitted_range = match node.value {
+        SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            total,
+        } => Some((start_index, end_index, total)),
+        _ => None,
+    };
+    let is_omitted_range = omitted_range.is_some();
     let path = view.tree.node_path(nid);
     let name = node.display_name().into_owned();
     let packet = view.transport_packet(nid);
@@ -50,21 +60,43 @@ pub(super) fn render_syntax_row(
     let is_payload = view.transport_payload() == Some(nid) && row.has_children;
     let value = if is_payload {
         let unit = if tab.session.format == analyzer_core::InputFormat::Mp4 {
-            "MP4 box"
+            "MP4 box".into()
         } else {
-            "FLV 包"
+            t!("bitstream_flv")
         };
-        format!("{} 个 {unit}", view.transport_packet_nodes().count())
+        t!(
+            "bitstream_units",
+            unit = unit,
+            count = view.transport_packet_nodes().count()
+        )
+        .into_owned()
     } else if let Some((_, false)) = packet {
-        "跨分块".to_owned()
+        t!("bitstream_spans").into_owned()
+    } else if let Some((start_index, end_index, total)) = omitted_range {
+        let count = end_index.saturating_sub(start_index);
+        if row.has_children {
+            t!("bitstream_omitted_expanded", count = count, total = total).into_owned()
+        } else {
+            t!("bitstream_omitted_entries", count = count, total = total).into_owned()
+        }
     } else if is_scope {
         String::new()
     } else {
         ctx_val.clone()
     };
-    let meaning = node.meaning.as_deref().unwrap_or("").to_owned();
+    let meaning = if is_omitted_range {
+        if view.mp4_range_blocked(nid) {
+            t!("bitstream_expand_blocked").into_owned()
+        } else if lazy_node {
+            t!("bitstream_expand_range").into_owned()
+        } else {
+            String::new()
+        }
+    } else {
+        node.meaning.as_deref().unwrap_or("").to_owned()
+    };
     let pos = if bits == 0 {
-        "派生值".into()
+        t!("bitstream_derived").into()
     } else {
         format!("{offset} · {length} · {bits} bits")
     };
@@ -74,7 +106,7 @@ pub(super) fn render_syntax_row(
         FieldRole::Computed => colors::config(),
         _ => colors::text_primary(),
     };
-    let error = node.status != NodeStatus::Ok;
+    let error = !is_omitted_range && node.status != NodeStatus::Ok;
     let svc_sel = services.clone();
     let svc_tog = services.clone();
     let svc_pin = services.clone();
@@ -127,6 +159,8 @@ pub(super) fn render_syntax_row(
                             colors::danger()
                         } else if is_selected {
                             colors::accent()
+                        } else if is_omitted_range {
+                            colors::text_secondary()
                         } else {
                             role_color
                         })
@@ -151,6 +185,8 @@ pub(super) fn render_syntax_row(
                     .truncate()
                     .text_color(if error {
                         colors::danger()
+                    } else if is_omitted_range {
+                        colors::text_muted()
                     } else {
                         colors::field()
                     })
@@ -185,9 +221,9 @@ pub(super) fn render_syntax_row(
                     .id(("pin-node", row_id))
                     .role(gpui::Role::Button)
                     .aria_label(if ctx_pinned {
-                        "取消关注字段"
+                        t!("bitstream_unwatch_field")
                     } else {
-                        "关注字段"
+                        t!("bitstream_watch_field")
                     })
                     .flex_none()
                     .size(m.icon + px(2.))
@@ -208,11 +244,11 @@ pub(super) fn render_syntax_row(
                     )
                     .hover(|el| el.opacity(1.).text_color(colors::accent()))
                     .tooltip(move |w, cx| {
-                        Tooltip::new(if ctx_pinned {
-                            "取消关注字段"
+                        Tooltip::new(gpui::SharedString::from(if ctx_pinned {
+                            t!("bitstream_unwatch_field")
                         } else {
-                            "关注字段"
-                        })
+                            t!("bitstream_watch_field")
+                        }))
                         .build(w, cx)
                     })
                     .on_click(move |_, w, cx| {
@@ -257,9 +293,9 @@ pub(super) fn render_syntax_row(
             let watch_path = ctx_path.clone();
             menu = menu.item(
                 PopupMenuItem::new(if ctx_pinned {
-                    "取消关注字段"
+                    t!("bitstream_unwatch_field")
                 } else {
-                    "关注字段"
+                    t!("bitstream_watch_field")
                 })
                 .on_click(move |_, w, cx| {
                     svc_w.dispatch(AppCommand::ToggleWatchPath(watch_path.clone()), Some(w), cx);
@@ -268,12 +304,14 @@ pub(super) fn render_syntax_row(
             let copy_path = ctx_path.clone();
             let copy_val = ctx_val.clone();
             menu.item(
-                PopupMenuItem::new("复制字段路径").on_click(move |_, _, cx| {
+                PopupMenuItem::new(t!("bitstream_copy_path")).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                 }),
             )
-            .item(PopupMenuItem::new("复制字段值").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-            }))
+            .item(
+                PopupMenuItem::new(t!("bitstream_copy_value")).on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                }),
+            )
         })
 }

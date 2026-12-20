@@ -1,4 +1,5 @@
 use super::*;
+use rust_i18n::t;
 
 impl BitstreamView {
     pub(super) fn render_breadcrumb_bar(&self, tab: &SessionState) -> impl IntoElement {
@@ -40,7 +41,7 @@ impl BitstreamView {
                             .text_color(colors::field())
                             .font_weight(gpui::FontWeight::SEMIBOLD);
                         span_readout = Some(if node.span.effective_bits == 0 {
-                            "派生值 · 无存储字节".to_string()
+                            t!("hex_derived").into_owned()
                         } else if let Some(byte) =
                             projection.to_display(node.span.start.byte as usize)
                         {
@@ -51,20 +52,21 @@ impl BitstreamView {
                                 node.span.effective_bits
                             )
                         } else {
-                            format!(
-                                "无 {} 偏移 · {} bit",
-                                projection.domain.label(),
-                                node.span.effective_bits
+                            t!(
+                                "bitstream_no_offset",
+                                domain = projection.domain.label(),
+                                bit = node.span.effective_bits
                             )
+                            .into_owned()
                         });
                     }
                     breadcrumb = breadcrumb.child(item);
                 }
             } else {
-                breadcrumb = breadcrumb.child(BreadcrumbItem::new("选择一个字段或字节"));
+                breadcrumb = breadcrumb.child(BreadcrumbItem::new(t!("bitstream_select")));
             }
         } else {
-            breadcrumb = breadcrumb.child(BreadcrumbItem::new("语法路径"));
+            breadcrumb = breadcrumb.child(BreadcrumbItem::new(t!("bitstream_path")));
         }
 
         div()
@@ -116,7 +118,9 @@ impl BitstreamView {
             let previous = tab.prev_watch_values.get(path);
             let changed = matches!((&current, previous), (Some(c), Some(p)) if c != p);
             let value = match (current, previous, changed) {
-                (Some(c), Some(p), true) => format!("{c} (先前 {p})"),
+                (Some(c), Some(p), true) => {
+                    t!("bitstream_changed", value = c, previous = p).into_owned()
+                }
                 (Some(c), _, _) => c,
                 _ => "—".to_owned(),
             };
@@ -127,9 +131,9 @@ impl BitstreamView {
                 .map(|n| n.display_name().into_owned())
                 .unwrap_or_else(|| path.clone());
             let tooltip = if node.is_some() {
-                format!("定位 {path}")
+                t!("bitstream_locate", target = path).into_owned()
             } else {
-                format!("当前记录没有 {path}")
+                t!("bitstream_missing_path", path = path).into_owned()
             };
             let row = KeyValueRow::new(format!("{label} ="), value).accent(if changed {
                 colors::warning()
@@ -156,7 +160,7 @@ impl BitstreamView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
-                        .tooltip("取消关注")
+                        .tooltip(t!("bitstream_unwatch"))
                         .on_click(move |_, window, cx| {
                             unpin.dispatch(
                                 AppCommand::ToggleWatchPath(path.clone()),
@@ -182,7 +186,7 @@ impl BitstreamView {
                 div()
                     .text_xs()
                     .text_color(colors::text_muted())
-                    .child("关注"),
+                    .child(t!("bitstream_watch")),
             )
             .children(items)
     }
@@ -254,10 +258,10 @@ pub(super) fn comparison_strip(job: &ComparedField) -> gpui::Stateful<gpui::Div>
         .border_color(colors::border())
         .bg(colors::bg_panel());
     let Some(report) = &job.result else {
-        return strip.child("正在读取同路径字段…");
+        return strip.child(t!("bitstream_loading"));
     };
     let Some((first, rest)) = report.readings.split_first() else {
-        return strip.child("没有同轨相邻记录或同类分块可供对照");
+        return strip.child(t!("bitstream_no_comparison"));
     };
     let cell = |label: String, value: String, ink: gpui::Hsla| {
         let hint = format!("{}\n{label} · {value}", report.path);
@@ -284,23 +288,23 @@ pub(super) fn comparison_strip(job: &ComparedField) -> gpui::Stateful<gpui::Div>
     };
     strip
         .child(cell(
-            "当前值".to_owned(),
+            t!("bitstream_value").into_owned(),
             report.current.clone(),
             colors::accent(),
         ))
         .children(std::iter::once(first).chain(rest).map(|row| {
             let relation = match row.peer {
-                FieldPeer::Previous => "上一条",
-                FieldPeer::Next => "下一条",
-                FieldPeer::Candidate => "候选参考",
+                FieldPeer::Previous => t!("bitstream_previous"),
+                FieldPeer::Next => t!("bitstream_next"),
+                FieldPeer::Candidate => t!("bitstream_candidate"),
             };
             let label = match (row.anchor, row.chunk) {
                 (EntityAnchor::Frame(id), _) => format!("{relation} #{}", id.0),
                 (_, Some(number)) => format!("{relation} Chunk #{number}"),
-                _ => relation.to_owned(),
+                _ => relation.into_owned(),
             };
             let Some(value) = row.value.as_deref() else {
-                return cell(label, "无匹配字段".into(), colors::text_muted());
+                return cell(label, t!("bitstream_no_field").into(), colors::text_muted());
             };
             let changed = value != report.current;
             let bits = row

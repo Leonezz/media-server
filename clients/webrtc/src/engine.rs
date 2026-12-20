@@ -19,10 +19,7 @@ use client_utils::{
     },
 };
 use rtp_formats::{packet::RtpTrivialPacket, rtcp::compound_packet::RtcpCompoundPacket};
-use rtp_session::{
-    clock::ClockAnchor,
-    mux::{MuxedPacketOutput, RtpMuxedEngine},
-};
+use rtp_session::{clock::ClockAnchor, mux::RtpMuxedEngine};
 use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::{
     rfc8122::SetupRole, rfc8445::Candidate, rfc8840::TrickleIceSdpFrag,
@@ -38,7 +35,7 @@ use webrtc_proto::{
     transport::TransportId,
 };
 use wire_codec::WireEncode;
-use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::errors::{WebRtcClientError, WebRtcClientResult};
 
@@ -102,6 +99,7 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     events: VecDeque<WebRtcClientEvent>,
     invalid_srtp: FailureCount,
     invalid_rtp: FailureCount,
+    invalid_rtcp: FailureCount,
 }
 
 impl<T: WireTap> WebRtcClientEngine<T> {
@@ -127,6 +125,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         };
 
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
+        mux_engine.set_rtcp_rsize(negotiated.rtcp_rsize);
         let cname = format!("yams-cli-{}", ice.local_ufrag());
 
         let media = ClientMedia::new(now, &negotiated, &mut mux_engine, &cname, mtu)?;
@@ -151,6 +150,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             events: VecDeque::new(),
             invalid_srtp: FailureCount::default(),
             invalid_rtp: FailureCount::default(),
+            invalid_rtcp: FailureCount::default(),
         };
 
         let candidates = engine.negotiated.remote_candidates.clone();
@@ -545,69 +545,82 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             );
         }
 
-        let out = match self.mux_engine.on_incoming_packet(&plaintext, now) {
-            Ok(out) => out,
-            Err(e) => {
-                if let Some(count) = self.invalid_rtp.record() {
-                    log_failure!(
-                        DEBUG,
-                        "webrtc.demux",
-                        &e,
-                        reason!("webrtc.rtp"),
-                        "Dropping malformed decrypted packet",
-                        is_rtcp = is_rtcp,
-                        bytes = plaintext.len(),
-                        count = count
-                    );
+        if is_rtcp {
+            let (_, feedback_events) = match self.mux_engine.on_incoming_rtcp(&plaintext, now) {
+                Ok(out) => out,
+                Err(e) => {
+                    if let Some(count) = self.invalid_rtcp.record() {
+                        log_failure!(
+                            DEBUG,
+                            "webrtc.demux",
+                            &e,
+                            e.diagnostic_or("webrtc.rtcp"),
+                            "Dropping malformed decrypted packet",
+                            is_rtcp = true,
+                            bytes = plaintext.len(),
+                            count = count
+                        );
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+            };
+            for ev in feedback_events {
+                self.handle_rtcp_feedback(now, ev)?;
             }
-        };
-        match out {
-            MuxedPacketOutput::Rtp(rtp_pkt) => {
-                let is_rtx = self
-                    .negotiated
-                    .video
-                    .as_ref()
-                    .and_then(|v| v.rtx)
-                    .is_some_and(|r| rtp_pkt.header.payload_type() == r.payload_type);
+        } else {
+            let rtp_pkt = match self.mux_engine.on_incoming_rtp(&plaintext, now) {
+                Ok(Some(pkt)) => pkt,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    if let Some(count) = self.invalid_rtp.record() {
+                        log_failure!(
+                            DEBUG,
+                            "webrtc.demux",
+                            &e,
+                            e.diagnostic_or("webrtc.rtp"),
+                            "Dropping malformed decrypted packet",
+                            is_rtcp = false,
+                            bytes = plaintext.len(),
+                            count = count
+                        );
+                    }
+                    return Ok(());
+                }
+            };
+            let is_rtx = self
+                .negotiated
+                .video
+                .as_ref()
+                .and_then(|v| v.rtx)
+                .is_some_and(|r| rtp_pkt.header.payload_type() == r.payload_type);
 
-                let unit_id = if T::ENABLED {
-                    let id = self.tap_seq.next_unit_id();
-                    self.tap.on_event(
-                        now,
-                        TapEvent::TransportUnit {
-                            id,
-                            direction: TapDir::Rx,
-                            kind: TapTransportKind::Rtp {
-                                transport: wire_transport,
-                                ssrc: rtp_pkt.header.ssrc,
-                                payload_type: rtp_pkt.header.payload_type(),
-                                seq: rtp_pkt.header.sequence_number,
-                                timestamp: rtp_pkt.header.timestamp,
-                                marker: rtp_pkt.header.marker,
-                                is_rtx,
-                            },
-                            payload: Bytes::copy_from_slice(&plaintext),
+            let unit_id = if T::ENABLED {
+                let id = self.tap_seq.next_unit_id();
+                self.tap.on_event(
+                    now,
+                    TapEvent::TransportUnit {
+                        id,
+                        direction: TapDir::Rx,
+                        kind: TapTransportKind::Rtp {
+                            transport: wire_transport,
+                            ssrc: rtp_pkt.header.ssrc,
+                            payload_type: rtp_pkt.header.payload_type(),
+                            seq: rtp_pkt.header.sequence_number,
+                            timestamp: rtp_pkt.header.timestamp,
+                            marker: rtp_pkt.header.marker,
+                            is_rtx,
                         },
-                    );
-                    id
-                } else {
-                    TapUnitId(0)
-                };
+                        payload: Bytes::copy_from_slice(&plaintext),
+                    },
+                );
+                id
+            } else {
+                TapUnitId(0)
+            };
 
-                if self.negotiated.role == SessionRole::WhepPlay {
-                    self.handle_incoming_whep_rtp(now, rtp_pkt, is_rtx, unit_id)?;
-                }
+            if self.negotiated.role == SessionRole::WhepPlay {
+                self.handle_incoming_whep_rtp(now, rtp_pkt, is_rtx, unit_id)?;
             }
-            MuxedPacketOutput::Rtcp {
-                feedback_events, ..
-            } => {
-                for ev in feedback_events {
-                    self.handle_rtcp_feedback(now, ev)?;
-                }
-            }
-            MuxedPacketOutput::Incomplete => {}
         }
 
         Ok(())
@@ -619,9 +632,9 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         pkt: &RtpTrivialPacket,
         record_history: bool,
         is_rtx: bool,
-    ) -> WebRtcClientResult<Option<TapUnitId>> {
+    ) -> WebRtcClientResult<(bool, Option<TapUnitId>)> {
         if !self.can_send_media() {
-            return Ok(None);
+            return Ok((false, None));
         }
         let raw = pkt.encode_to_bytes()?;
         if self
@@ -629,7 +642,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             .send_media_packet(now, &raw, self.mtu, record_history.then_some(pkt))?
             .is_none()
         {
-            return Ok(None);
+            return Ok((false, None));
         }
         let unit_id = if T::ENABLED {
             let id = self.tap_seq.next_unit_id();
@@ -656,19 +669,20 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             None
         };
 
-        Ok(unit_id)
+        Ok((true, unit_id))
     }
 
     fn send_rtcp_compound(
         &mut self,
         now: Instant,
         compound: &RtcpCompoundPacket,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<bool> {
         if !self.can_send_media() {
-            return Ok(());
+            return Ok(false);
         }
         let raw = compound.encode_to_bytes()?;
-        if T::ENABLED {
+        let sent = self.transport.send_rtcp(now, &raw)?;
+        if sent && T::ENABLED {
             let id = self.tap_seq.next_unit_id();
             let transport = self.active_wire_transport();
             self.tap.on_event(
@@ -677,12 +691,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     id,
                     direction: TapDir::Tx,
                     kind: TapTransportKind::Rtcp { transport },
-                    payload: Bytes::copy_from_slice(&raw),
+                    payload: raw,
                 },
             );
         }
-        self.transport.send_rtcp(now, &raw)?;
-        Ok(())
+        Ok(sent)
     }
 
     /// Reference to the session's self-signed DTLS certificate.

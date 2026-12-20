@@ -254,7 +254,7 @@ mod tests {
 
         let transport = StageDataKind::Transport {
             id: analyzer_core::TransportId(0),
-            direction: "Server → Client",
+            direction: "Server → Client".into(),
             protocol: "HTTP".into(),
             headline: "Chunk #1".into(),
             sections: vec![],
@@ -270,7 +270,10 @@ mod tests {
         };
         assert_eq!(reg.stage_for(&signaling).unwrap().key(), "signaling");
 
-        assert!(reg.stage_for(&StageDataKind::Empty { hint: "" }).is_none());
+        assert!(
+            reg.stage_for(&StageDataKind::Empty { hint: "".into() })
+                .is_none()
+        );
 
         // Style override + fallback
         let base_key = reg.style.resolve(&StyleTarget::Frame {

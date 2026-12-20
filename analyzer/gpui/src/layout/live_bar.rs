@@ -1,17 +1,23 @@
-use analyzer_app::{AppCommand, LiveState, SessionId, TransportView, messages::TEXT};
-use analyzer_live::{CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, redact_url};
+use std::borrow::Cow;
+
+use analyzer_app::{AppCommand, LiveState, SessionId, TransportView};
+use analyzer_live::{
+    CaptureIssue, CaptureUsage, LiveProtocol, LiveStatus, LiveUrlResolution, resolve_url_for_ui,
+};
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div,
-    prelude::FluentBuilder, px,
+    Anchor, App, AppContext as _, Context, Entity, Focusable as _, Hsla, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, Window,
+    assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::ButtonVariants as _,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
 };
+use rust_i18n::t;
 
 use crate::{
     components::{StatusBadge, action, primary, readout, tool},
@@ -19,21 +25,19 @@ use crate::{
     stores::AppServices,
 };
 
-// As the user types, a partial username can parse as the hostname until the
-// "@" arrives. Only show the protocol while editing, even for a valid URL.
-fn stream_protocol(raw: &str) -> Option<LiveProtocol> {
+fn connect_command(
+    raw: &str,
+    selected_http: Option<LiveProtocol>,
+    strip_transport: bool,
+) -> Option<AppCommand> {
     let trimmed = raw.trim();
-    if redact_url(trimmed) == "[invalid stream URL]" {
+    let LiveUrlResolution::Ready { protocol, .. } = resolve_url_for_ui(trimmed, selected_http)
+    else {
         return None;
-    }
-    let (protocol, _) = LiveProtocol::from_url(trimmed).ok()?;
-    Some(protocol)
-}
-
-fn connect_command(raw: &str, strip_transport: bool) -> Option<AppCommand> {
-    let protocol = stream_protocol(raw)?;
+    };
     Some(AppCommand::StartLiveCapture {
-        url: raw.trim().to_owned(),
+        url: trimmed.to_owned(),
+        protocol: Some(protocol),
         strip_transport: strip_transport && protocol.supports_strip(),
     })
 }
@@ -59,7 +63,7 @@ fn capacity(bytes: usize) -> String {
 }
 
 fn counts(frames: usize, packets: usize) -> String {
-    format!("{frames} 条记录 · {packets} 个包")
+    t!("live_counts", records = frames, packets = packets).into_owned()
 }
 
 fn budget(usage: CaptureUsage) -> (u32, String) {
@@ -77,34 +81,21 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
         percent(usage.bytes, limits.max_bytes).max(percent(usage.records, limits.max_records));
     (
         used,
-        format!(
-            "{} / {} · {} / {} 条记录（含元数据）。待处理数据、保留的协议字节和重组的媒体都占用采集额度。任一上限触发后停止采集，已收部分仍可查看。",
-            capacity(usage.bytes),
-            capacity(limits.max_bytes),
-            usage.records,
-            limits.max_records
-        ),
+        t!(
+            "live_limits",
+            bytes = capacity(usage.bytes),
+            limit = capacity(limits.max_bytes),
+            records = usage.records,
+            max_records = limits.max_records
+        )
+        .into_owned(),
     )
 }
 
 // Never put free-form protocol errors (which may quote a signed URL or server
 // response) in a label or tooltip.
 fn failure_reason(error: &CaptureIssue) -> String {
-    match error {
-        CaptureIssue::MissingInit => TEXT.capture_init,
-        CaptureIssue::MissingFragment => TEXT.capture_fragment,
-        CaptureIssue::HttpStatus(code) => {
-            return TEXT.capture_status.replace("{status}", &code.to_string());
-        }
-        CaptureIssue::Timeout => TEXT.capture_timeout,
-        CaptureIssue::Refused => TEXT.capture_refused,
-        CaptureIssue::Authentication => TEXT.capture_auth,
-        CaptureIssue::Tls => TEXT.capture_tls,
-        CaptureIssue::Resolve => TEXT.capture_host,
-        CaptureIssue::Limit { .. } => TEXT.capture_limit,
-        CaptureIssue::Other => TEXT.capture_failed,
-    }
-    .to_owned()
+    crate::stores::engine_store::capture_reason(&rust_i18n::locale(), error)
 }
 
 fn capture_feedback(
@@ -112,13 +103,13 @@ fn capture_feedback(
     live: &LiveState,
     attached: bool,
     snapshot: (usize, usize, usize),
-) -> (&'static str, Hsla, String) {
+) -> (Cow<'static, str>, Hsla, String) {
     // The adapter retains the handle until it has delivered the last snapshot.
     if (!status.is_terminal() && !live.is_live) || (status.is_terminal() && attached) {
         return (
-            "正在收尾",
+            t!("live_finishing"),
             colors::warning(),
-            "正在发布最后一份快照…".into(),
+            t!("live_publishing").into(),
         );
     }
     // LiveStatus.bytes is the capture budget, which can count a chunk and
@@ -127,13 +118,19 @@ fn capture_feedback(
     let (indexed_frames, indexed_packets, indexed_bytes) = snapshot;
     let size = capacity(indexed_bytes);
     let retained = || {
-        format!(
-            "{} · 已索引 {size}",
-            counts(indexed_frames, indexed_packets)
+        t!(
+            "live_indexed",
+            size = size,
+            received = counts(indexed_frames, indexed_packets)
         )
+        .into_owned()
     };
     match status {
-        LiveStatus::Connecting => ("正在连接", colors::warning(), "正在等待媒体数据…".into()),
+        LiveStatus::Connecting => (
+            t!("live_connecting"),
+            colors::warning(),
+            t!("live_waiting").into(),
+        ),
         LiveStatus::Streaming {
             frames, packets, ..
         }
@@ -143,38 +140,49 @@ fn capture_feedback(
             let received = counts(*frames, *packets);
             if live.paused {
                 (
-                    "已冻结",
+                    t!("live_frozen"),
                     colors::warning(),
-                    format!("仍在接收 · {received}  /  快照 {indexed_frames} 条 · 已索引 {size}"),
+                    t!(
+                        "live_frozen_progress",
+                        received = received,
+                        frames = indexed_frames,
+                        size = size
+                    )
+                    .into_owned(),
                 )
             } else if live.following {
                 (
-                    "实时跟随",
+                    t!("live_following"),
                     colors::audio(),
-                    format!("已接收 {received} · 已索引 {size}"),
+                    t!("live_progress", received = received, size = size).into_owned(),
                 )
             } else {
                 (
-                    "位置已固定",
+                    t!("live_held"),
                     colors::accent(),
-                    format!("仍在接收 · {received} · 已索引 {size}"),
+                    t!("live_held_progress", received = received, size = size).into_owned(),
                 )
             }
         }
         LiveStatus::Stopped { .. } => (
-            "已停止",
+            t!("live_stopped"),
             colors::text_secondary(),
-            format!("保留 {}", retained()),
+            t!("live_retained", size = retained()).into_owned(),
         ),
         LiveStatus::Failed(CaptureIssue::Limit { .. }) => (
-            "已达上限",
+            t!("live_full"),
             colors::warning(),
-            format!("已停止采集 · 保留 {}", retained()),
+            t!("live_limited", size = retained()).into_owned(),
         ),
         LiveStatus::Failed(error) => (
-            "接收中断",
+            t!("live_interrupted"),
             colors::danger(),
-            format!("{} · 保留 {}", failure_reason(error), retained()),
+            t!(
+                "live_failure",
+                reason = failure_reason(error),
+                retained = retained()
+            )
+            .into_owned(),
         ),
     }
 }
@@ -206,6 +214,7 @@ enum Control {
 pub struct LiveBar {
     services: AppServices,
     url_input: Entity<InputState>,
+    http_protocol: Option<LiveProtocol>,
     strip_transport: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -214,7 +223,7 @@ impl LiveBar {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴 HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP 或 MoQ 地址")
+                .placeholder(t!("live_placeholder"))
                 .masked(true)
         });
 
@@ -225,6 +234,7 @@ impl LiveBar {
             let pending = engine.live_start_pending();
             let open = engine.live_bar_open;
             if (was_open && !open) || (was_pending && !pending) {
+                this.http_protocol = None;
                 this.strip_transport = false;
                 this.url_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
@@ -236,12 +246,21 @@ impl LiveBar {
             cx.notify();
         });
         let sub_input = cx.subscribe_in(&url_input, window, Self::on_input_event);
+        let language = cx.observe_global_in::<crate::platform::language::LanguageSettings>(
+            window,
+            |this, window, cx| {
+                this.url_input.update(cx, |input, cx| {
+                    input.set_placeholder(t!("live_placeholder"), window, cx);
+                });
+            },
+        );
 
         Self {
             services,
             url_input,
+            http_protocol: None,
             strip_transport: false,
-            _subscriptions: vec![sub_store, sub_input],
+            _subscriptions: vec![sub_store, sub_input, language],
         }
     }
 
@@ -259,8 +278,11 @@ impl LiveBar {
         if self.services.engine.read(cx).engine.live_start_pending() {
             return;
         }
-        let Some(command) = connect_command(&self.url_input.read(cx).value(), self.strip_transport)
-        else {
+        let Some(command) = connect_command(
+            &self.url_input.read(cx).value(),
+            self.http_protocol,
+            self.strip_transport,
+        ) else {
             return;
         };
         self.url_input
@@ -291,8 +313,10 @@ impl LiveBar {
             }
             InputEvent::Change => {
                 if self.strip_transport
-                    && !stream_protocol(&self.url_input.read(cx).value())
-                        .is_some_and(LiveProtocol::supports_strip)
+                    && !matches!(
+                        resolve_url_for_ui(&self.url_input.read(cx).value(), self.http_protocol),
+                        LiveUrlResolution::Ready { protocol, .. } if protocol.supports_strip()
+                    )
                 {
                     self.strip_transport = false;
                 }
@@ -333,63 +357,131 @@ impl LiveBar {
 
     fn editor(&self, pending: bool, cx: &Context<Self>) -> impl IntoElement {
         let url = self.url_input.read(cx).value();
-        let protocol = stream_protocol(&url);
-        let enabled = protocol.is_some() && !pending;
-        let invalid = !url.trim().is_empty() && protocol.is_none();
-        let http = protocol.is_some_and(LiveProtocol::supports_strip);
-        let warning = if self.strip_transport && http {
-            "保留媒体和播放清单。采集后无法恢复 HTTP 请求、响应、分块和尾部字段。"
-        } else if http {
-            "保留完整 HTTP 字节。查看时可随时隐藏传输层。"
+        let trimmed = url.trim();
+        let resolution =
+            (!trimmed.is_empty()).then(|| resolve_url_for_ui(trimmed, self.http_protocol));
+        let resolved_protocol = match resolution {
+            Some(LiveUrlResolution::Ready { protocol, .. }) => Some(protocol),
+            _ => None,
+        };
+        let needs_protocol = matches!(
+            resolution,
+            Some(LiveUrlResolution::NeedsHttpProtocol { .. })
+        );
+        let invalid = matches!(resolution, Some(LiveUrlResolution::Invalid));
+        let strip_supported = resolved_protocol.is_some_and(LiveProtocol::supports_strip);
+        let http_choices = match resolution {
+            Some(LiveUrlResolution::NeedsHttpProtocol { choices }) => Some(choices),
+            Some(LiveUrlResolution::Ready { http_choices, .. }) if !http_choices.is_empty() => {
+                Some(http_choices)
+            }
+            None => Some(LiveProtocol::HTTPS_PROTOCOLS),
+            _ => None,
+        };
+        let enabled = resolved_protocol.is_some() && !pending;
+        let warning = if self.strip_transport && strip_supported {
+            t!("live_strip_help")
+        } else if strip_supported {
+            t!("live_keep_help")
+        } else if needs_protocol {
+            t!("live_protocol_required")
         } else if invalid {
-            "请检查协议和主机名。支持 HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP 和 MoQ。"
+            t!("live_invalid")
         } else {
-            "直播会在新来源中打开。达到容量或记录数上限时停止接收，已收数据仍可查看。"
+            t!("live_help")
         };
         let strip = Checkbox::new("live-strip-transport")
             .small()
             .flex_none()
-            .label("仅采集媒体层")
+            .label(gpui::SharedString::from(t!("live_strip")))
             .checked(self.strip_transport)
             .disabled(pending)
-            .tooltip("Strip transport · 不保存 HTTP 传输层字节，仅对本次连接生效")
+            .tooltip(t!("live_strip_hint"))
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.strip_transport = *checked;
                 cx.notify();
             }));
+        let protocol_control = if let Some(choices) = http_choices {
+            let selected = self.http_protocol.filter(|p| choices.contains(p));
+            let label = selected
+                .map(LiveProtocol::label)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| t!("live_protocol_select"));
+            let btn = action("live-protocol-btn")
+                .outline()
+                .dropdown_caret(true)
+                .label(label)
+                .tooltip(t!("live_protocol_hint"))
+                .disabled(pending);
+            if pending {
+                Some(btn.into_any_element())
+            } else {
+                let owner = cx.weak_entity();
+                Some(
+                    btn.dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                        for &choice in choices {
+                            let owner = owner.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(choice.label())
+                                    .checked(selected == Some(choice))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.http_protocol = Some(choice);
+                                            if !choice.supports_strip() {
+                                                this.strip_transport = false;
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element(),
+                )
+            }
+        } else {
+            resolved_protocol.map(|p| StatusBadge::new(p.label()).config().into_any_element())
+        };
         let header = Self::row()
             .child(
                 div()
                     .flex_none()
                     .text_color(colors::text_secondary())
-                    .child("直播地址"),
+                    .child(t!("live_url")),
             )
             .child(
                 div().flex_1().min_w(px(136.)).child(
                     Input::new(&self.url_input)
-                        .aria_label("直播地址")
+                        .aria_label(t!("live_url"))
                         .small()
                         .mask_toggle()
                         .readonly(pending),
                 ),
             )
-            .when_some(protocol, |el, p| {
-                el.child(StatusBadge::new(p.label()).config())
-            })
+            .when_some(protocol_control, |el, control| el.child(control))
             .child(
                 primary("live-connect-btn")
-                    .label(if pending { "正在连接…" } else { "连接" })
-                    .tooltip("在新来源打开直播 · Enter")
+                    .label(if pending {
+                        t!("live_connecting_progress")
+                    } else {
+                        t!("stage_connection")
+                    })
+                    .tooltip(t!("live_open"))
                     .disabled(!enabled)
                     .on_click(cx.listener(|this, _, w, cx| this.connect_current_url(w, cx))),
             )
             .child(
                 tool("live-cancel-btn")
-                    .label(if pending { "隐藏" } else { "取消" })
-                    .tooltip(if pending {
-                        "在后台继续连接"
+                    .label(if pending {
+                        t!("filter_bar_hide")
                     } else {
-                        "丢弃地址并关闭 · Esc"
+                        t!("export_cancel")
+                    })
+                    .tooltip(if pending {
+                        t!("live_background")
+                    } else {
+                        t!("live_close")
                     })
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
@@ -403,17 +495,24 @@ impl LiveBar {
             .flex_col()
             .child(header)
             .child(
-                Self::row().when(http, |el| el.child(strip)).child(
-                    readout("capture-retention", warning)
-                        .flex_1()
-                        .min_w(px(122.))
-                        .text_color(if invalid || self.strip_transport {
-                            colors::warning()
-                        } else {
-                            colors::text_secondary()
-                        })
-                        .child(warning),
-                ),
+                Self::row()
+                    .when(strip_supported, |el| el.child(strip))
+                    .child(
+                        readout("capture-retention", warning.clone())
+                            .flex_1()
+                            .min_w(px(122.))
+                            .text_color(
+                                if invalid
+                                    || needs_protocol
+                                    || (self.strip_transport && strip_supported)
+                                {
+                                    colors::warning()
+                                } else {
+                                    colors::text_secondary()
+                                },
+                            )
+                            .child(warning),
+                    ),
             )
     }
 
@@ -469,8 +568,10 @@ impl LiveBar {
         let position = tab
             .inspected_frame()
             .filter(|_| running && (live.paused || !live.following));
-        let detail =
-            position.map_or_else(|| detail.clone(), |id| format!("查看 #{} · {detail}", id.0));
+        let detail = position.map_or_else(
+            || detail.clone(),
+            |id| t!("live_view", position = detail, record = id.0).into_owned(),
+        );
         let compact = width < px(980.) * crate::design::current().text_size.factor();
         let at_head = live.following && !live.paused;
         let control = |button: gpui_kit::component::button::Button, act: Control| {
@@ -495,9 +596,9 @@ impl LiveBar {
                     colors::audio()
                 };
                 let label = if percent == 0 {
-                    "采集额度 <1%".to_string()
+                    t!("live_low_usage").into_owned()
                 } else {
-                    format!("采集额度 {percent}%")
+                    t!("live_usage", percent = percent).into_owned()
                 };
                 el.child(
                     readout("live-budget", format!("{label} · {explanation}"))
@@ -529,27 +630,22 @@ impl LiveBar {
             .when_some(transport, |el, view| {
                 if view == TransportView::NotCaptured {
                     return el.child(
-                        readout(
-                            "live-media-only",
-                            "未采集 HTTP，重新连接时关闭仅采集媒体层才能查看",
-                        )
-                        .flex_none()
-                        .child(StatusBadge::new("未采集 HTTP").config())
-                        .tooltip(|w, cx| {
-                            Tooltip::new(
-                                "此来源缺少 HTTP 字节。重新连接时取消「仅采集媒体层」即可保留。",
-                            )
-                            .build(w, cx)
-                        }),
+                        readout("live-media-only", t!("live_no_http_hint"))
+                            .flex_none()
+                            .child(StatusBadge::new(t!("live_no_http")).config())
+                            .tooltip(|w, cx| {
+                                Tooltip::new(gpui::SharedString::from(t!("live_reconnect")))
+                                    .build(w, cx)
+                            }),
                     );
                 }
                 el.child(
                     Checkbox::new(("live-strip-view", id.0 as usize))
                         .small()
                         .flex_none()
-                        .label("隐藏 HTTP")
+                        .label(gpui::SharedString::from(t!("live_hide_http")))
                         .checked(view == TransportView::MediaOnly)
-                        .tooltip("仅影响当前视图。仍会采集 HTTP 字节，取消勾选即可显示。")
+                        .tooltip(t!("live_hide_hint"))
                         .on_click(cx.listener(move |this, checked: &bool, w, cx| {
                             if this.services.engine.read(cx).active_tab().id == id {
                                 this.services.dispatch(
@@ -565,14 +661,14 @@ impl LiveBar {
                 el.child(control(
                     action("live-follow-btn")
                         .label(if at_head {
-                            "固定位置"
+                            t!("live_hold")
                         } else {
-                            "回到实时"
+                            t!("live_resume_live")
                         })
                         .tooltip(if at_head {
-                            "固定当前选择，界面继续更新已收数据"
+                            t!("live_hold_hint")
                         } else {
-                            "恢复界面更新，跟随最新可见帧"
+                            t!("live_resume_hint")
                         })
                         .when(at_head, |btn| btn.outline())
                         .when(!at_head, |btn| btn.primary()),
@@ -587,22 +683,22 @@ impl LiveBar {
                             IconName::Pause
                         })
                         .label(if live.paused {
-                            "恢复更新"
+                            t!("live_resume")
                         } else {
-                            "冻结快照"
+                            t!("live_freeze")
                         })
                         .tooltip(if live.paused {
-                            "显示后台已收数据，保留当前查看位置"
+                            t!("live_resume_data")
                         } else {
-                            "停止更新界面，后台继续接收直到达到上限"
+                            t!("live_freeze_hint")
                         }),
                     Control::Freeze,
                 ))
                 .when(keyframe, |el| {
                     el.child(control(
                         tool("live-idr-btn")
-                            .label("请求关键帧")
-                            .tooltip("向服务器请求一张新的关键帧"),
+                            .label(t!("live_keyframe"))
+                            .tooltip(t!("live_keyframe_hint")),
                         Control::Keyframe,
                     ))
                 })
@@ -612,8 +708,8 @@ impl LiveBar {
                     action("live-stop-btn")
                         .danger()
                         .icon(IconName::Square)
-                        .label("停止采集")
-                        .tooltip("结束接收，保留最后一份快照供回看"),
+                        .label(t!("live_stop"))
+                        .tooltip(t!("live_stop_hint")),
                     Control::Stop,
                 ))
             })
@@ -642,30 +738,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_capture_is_opt_in_for_http_media_protocols() {
-        for scheme in [
-            "http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "moq", "moqt",
+    fn strip_capture_requires_explicit_http_protocol_selection() {
+        for (scheme, expected) in [
+            ("rtmp", LiveProtocol::Rtmp),
+            ("rtmps", LiveProtocol::Rtmp),
+            ("rtsp", LiveProtocol::Rtsp),
+            ("rtsps", LiveProtocol::Rtsp),
+            ("moq", LiveProtocol::Moq),
+            ("moqt", LiveProtocol::Moq),
         ] {
             let url = format!("{scheme}://example.org/live?name=test");
             for checked in [false, true] {
                 assert_eq!(
-                    connect_command(&format!("  {url}  "), checked),
+                    connect_command(&format!("  {url}  "), None, checked),
                     Some(AppCommand::StartLiveCapture {
                         url: url.clone(),
-                        strip_transport: checked && matches!(scheme, "http" | "https"),
+                        protocol: Some(expected),
+                        strip_transport: false,
                     })
                 );
             }
         }
-        assert_eq!(connect_command("invalid", true), None);
+        assert_eq!(
+            connect_command("invalid", Some(LiveProtocol::HttpFlv), true),
+            None
+        );
 
-        for (url, expected) in [
+        for url in [
+            "http://example.org/fmp4/v1/live/cam.mp4",
+            "https://example.org/live/cam.fmp4?token=secret",
+            "http://example.org/hls/v1/live/cam/master.m3u8?token=secret",
+            "http://example.org/dash/v1/live/cam/manifest.mpd?token=secret",
+            "https://example.org:4443/moq/live/cam",
+        ] {
+            assert_eq!(connect_command(url, None, true), None, "{url}");
+        }
+
+        // Plain http:// rejects MoQ; https:// accepts MoQ with strip_transport disabled.
+        assert_eq!(
+            connect_command(
+                "http://example.org:4443/moq/live/cam",
+                Some(LiveProtocol::Moq),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            connect_command(
+                "https://example.org:4443/moq/live/cam",
+                Some(LiveProtocol::Moq),
+                true
+            ),
+            Some(AppCommand::StartLiveCapture {
+                url: "https://example.org:4443/moq/live/cam".to_owned(),
+                protocol: Some(LiveProtocol::Moq),
+                strip_transport: false,
+            })
+        );
+
+        for (url, chosen) in [
             (
                 "http://example.org/fmp4/v1/live/cam.mp4",
-                LiveProtocol::HttpFmp4,
+                LiveProtocol::HttpFlv,
             ),
             (
-                "https://example.org/live/cam.fmp4?token=secret",
+                "https://example.org/live/cam.flv?token=secret",
                 LiveProtocol::HttpFmp4,
             ),
             (
@@ -676,14 +813,13 @@ mod tests {
                 "http://example.org/dash/v1/live/cam/manifest.mpd?token=secret",
                 LiveProtocol::Dash,
             ),
-            ("https://example.org:4443/moq/live/cam", LiveProtocol::Moq),
         ] {
-            assert_eq!(stream_protocol(url), Some(expected));
             assert_eq!(
-                connect_command(url, true),
+                connect_command(url, Some(chosen), true),
                 Some(AppCommand::StartLiveCapture {
                     url: url.to_owned(),
-                    strip_transport: expected != LiveProtocol::Moq,
+                    protocol: Some(chosen),
+                    strip_transport: true,
                 })
             );
         }
@@ -707,18 +843,36 @@ mod tests {
     #[test]
     fn preview_and_failure_feedback_do_not_echo_stream_secrets() {
         let url = "rtsp://viewer:password@[::1]:8554/camera/private?token=secret#key";
-        assert_eq!(stream_protocol(url), Some(LiveProtocol::Rtsp));
-        assert_eq!(stream_protocol("rtsp://viewer"), Some(LiveProtocol::Rtsp));
+        assert_eq!(
+            resolve_url_for_ui(url, None),
+            LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Rtsp,
+                http_choices: &[]
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui("rtsp://viewer", None),
+            LiveUrlResolution::Ready {
+                protocol: LiveProtocol::Rtsp,
+                http_choices: &[]
+            }
+        );
         for invalid in ["", "not a URL", "ftp://example.org/private", "rtsp:///path"] {
-            assert!(stream_protocol(invalid).is_none());
+            assert_eq!(
+                resolve_url_for_ui(invalid, None),
+                LiveUrlResolution::Invalid
+            );
         }
         assert!(failure_reason(&CaptureIssue::MissingInit).contains("moov"));
         assert!(failure_reason(&CaptureIssue::MissingFragment).contains("moof"));
-        assert_eq!(failure_reason(&CaptureIssue::Refused), TEXT.capture_refused);
+        assert_eq!(
+            failure_reason(&CaptureIssue::Refused),
+            t!("capture_refused")
+        );
         for status in [401, 403, 404, 503] {
             assert_eq!(
                 failure_reason(&CaptureIssue::HttpStatus(status)),
-                TEXT.capture_status.replace("{status}", &status.to_string())
+                t!("capture_status", status = status).into_owned()
             );
         }
     }
@@ -776,7 +930,7 @@ mod tests {
         usage.bytes = 1024;
         assert_eq!(budget(usage).0, 100);
         assert!(budget(usage).1.contains("81 / 100"));
-        assert!(budget(usage).1.contains("协议字节"));
+        assert!(budget(usage).1.contains("protocol bytes"));
     }
 
     #[test]
@@ -793,7 +947,7 @@ mod tests {
         for following in [true, false] {
             live.following = following;
             let (_, _, detail) = capture_feedback(&streaming, &live, true, snapshot);
-            assert!(detail.ends_with("已索引 2.4 KiB"));
+            assert!(detail.ends_with("Indexed 2.4 KiB"));
             assert!(!detail.contains("5.1 KiB"));
         }
         live.is_live = false;
@@ -805,7 +959,7 @@ mod tests {
         assert!(
             capture_feedback(&stopped, &live, false, snapshot)
                 .2
-                .ends_with("已索引 2.4 KiB")
+                .ends_with("Indexed 2.4 KiB")
         );
     }
 
@@ -821,9 +975,9 @@ mod tests {
             bytes: 4096,
         };
         let (badge, _, detail) = capture_feedback(&paused, &live, true, snapshot);
-        assert_eq!(badge, "已冻结");
-        assert!(detail.contains("仍在接收") && detail.contains("12 条记录"));
-        assert!(detail.contains("快照 7 条 · 已索引 1.0 KiB"));
+        assert_eq!(badge, "Frozen");
+        assert!(detail.contains("Receiving") && detail.contains("Records: 12"));
+        assert!(detail.contains("Snapshot records: 7 · Indexed 1.0 KiB"));
         let stopped = LiveStatus::Stopped {
             frames: 12,
             packets: 31,
@@ -832,22 +986,25 @@ mod tests {
         live.is_live = false;
         assert_eq!(
             capture_feedback(&paused, &live, true, snapshot).0,
-            "正在收尾"
+            "Finishing"
         );
         assert_eq!(
             capture_feedback(&stopped, &live, true, snapshot).0,
-            "正在收尾"
+            "Finishing"
         );
         let (badge, _, detail) = capture_feedback(&stopped, &live, false, snapshot);
-        assert_eq!(badge, "已停止");
-        assert_eq!(detail, "保留 7 条记录 · 16 个包 · 已索引 1.0 KiB");
+        assert_eq!(badge, "Stopped");
+        assert_eq!(
+            detail,
+            "Retained Records: 7 · Packets: 16 · Indexed 1.0 KiB"
+        );
         let limit = LiveStatus::Failed(CaptureIssue::Limit {
             max_bytes: 123,
             max_records: 20,
         });
         assert_eq!(
             capture_feedback(&limit, &live, false, snapshot).0,
-            "已达上限"
+            "Limit reached"
         );
     }
 }

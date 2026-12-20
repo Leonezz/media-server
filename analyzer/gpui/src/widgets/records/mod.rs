@@ -5,6 +5,8 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
+use std::{cell::Cell, rc::Rc};
+
 use columns::*;
 use rows::*;
 
@@ -24,7 +26,7 @@ use gpui_kit::component::{
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
-use std::{cell::Cell, rc::Rc};
+use rust_i18n::t;
 
 use crate::{
     components::slots::{RowScroll, RowSlot},
@@ -175,21 +177,29 @@ impl Render for RecordList {
 
         let svc_tab = self.services.clone();
         let options = [
-            (ListViewTab::MediaFrames, "帧", frames_cnt),
-            (ListViewTab::Packets, "数据包", packets_cnt),
-            (ListViewTab::Transport, "传输", transport_cnt),
-            (ListViewTab::Signaling, "信令", signaling_cnt),
+            (
+                ListViewTab::MediaFrames,
+                t!("records_frame_type"),
+                frames_cnt,
+            ),
+            (ListViewTab::Packets, t!("interleave_packets"), packets_cnt),
+            (ListViewTab::Transport, t!("layer_transport"), transport_cnt),
+            (
+                ListViewTab::Signaling,
+                t!("present_signaling"),
+                signaling_cnt,
+            ),
         ];
-        let (_, title, count) = options[scroll_idx];
+        let (_, ref title, count) = options[scroll_idx];
         let transport = tab.transport_view == TransportView::Full;
         let picker = tool("record-kind")
             .icon(gpui::assets::IconName::List)
-            .label(title)
-            .accessibility_label(format!("记录列表 · {title} · {count}"))
+            .accessibility_label(t!("records_title", category = title, count = count))
+            .label(title.clone())
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.label("记录类型");
-                for (kind, label, total) in options {
+                let mut menu = menu.label(t!("records_kind"));
+                for (kind, label, total) in options.iter().cloned() {
                     if kind == ListViewTab::Transport && !transport {
                         continue;
                     }
@@ -221,16 +231,16 @@ impl Render for RecordList {
                     div()
                         .text_size(crate::design::metrics().small)
                         .text_color(colors::text_muted())
-                        .child(format!("{count} 条")),
+                        .child(t!("filter_bar_count", count = count).into_owned()),
                 ),
             )
             .when(visible_len == 0, |el| {
                 let hint = match active_tab {
                     ListViewTab::Transport => {
-                        "没有传输记录。采集 HTTP 媒体流时可保留请求、响应和分块。"
+                        t!("records_no_transport")
                     }
-                    ListViewTab::Signaling => "没有协议控制信令。FLV 元数据可在帧或数据包中查看。",
-                    _ => "当前没有可见记录，请检查筛选条件。",
+                    ListViewTab::Signaling => t!("records_no_signal"),
+                    _ => t!("records_none"),
                 };
                 el.child(
                     div()

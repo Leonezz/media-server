@@ -1,4 +1,5 @@
 use super::*;
+use HlsTrackRole::{Audio, Primary};
 
 #[test]
 fn switching_from_muxed_variant_to_external_audio_preserves_playback_position() {
@@ -261,287 +262,207 @@ aseg_12.m4s\n\
     }
 }
 
+fn split_engine(video: &str, audio: &str) -> HlsPullEngine {
+    let master_url = Url::parse("https://example.org/master.m3u8").unwrap();
+    let master = "#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,URI=\"audio/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000,AUDIO=\"aud\"
+layers/split/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000
+layers/muxed/index.m3u8
+";
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        Some("split".into()),
+        Default::default(),
+    );
+    engine
+        .schedule_playlist_for(Primary, &master_url, master)
+        .unwrap();
+    for (expected, body) in [(Primary, video), (Audio, audio)] {
+        let HlsAction::FetchPlaylist { role, url } = engine.next_action() else {
+            panic!("missing playlist")
+        };
+        assert_eq!(role, expected);
+        engine.schedule_playlist_for(role, &url, body).unwrap();
+    }
+    engine
+}
+
+fn window(msn: u64, entries: &str) -> String {
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:{msn}\n#EXT-X-MAP:URI=\"init.mp4\"\n{entries}"
+    )
+}
+
+fn expect_init(engine: &mut HlsPullEngine, expected: HlsTrackRole, disc: u64) {
+    let HlsAction::FetchInit { role, init } = engine.next_action() else {
+        panic!("missing {expected:?} init")
+    };
+    assert_eq!((role, init.discontinuity_sequence), (expected, disc));
+    engine.note_init_fetched(role, init);
+}
+
+fn expect_segment(engine: &mut HlsPullEngine, expected: HlsTrackRole, n: u64) {
+    let HlsAction::FetchSegment { role, msn, .. } = engine.next_action() else {
+        panic!("missing {expected:?} segment {n}")
+    };
+    assert_eq!((role, msn), (expected, n));
+    engine.note_segment_fetched(role, msn);
+}
+
 #[test]
 fn split_renditions_pair_discontinuity_inits_despite_extinf_drift() {
-    let master_url = Url::parse("https://example.org/master.m3u8").unwrap();
-    let master = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,URI=\"audio/index.m3u8\"\n\
-#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"\n\
-video/index.m3u8\n";
-    let video = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-TARGETDURATION:3\n\
-#EXT-X-MEDIA-SEQUENCE:0\n\
-#EXT-X-MAP:URI=\"vinit0.mp4\"\n\
-#EXTINF:2.000,\n\
-v0.m4s\n\
-#EXT-X-DISCONTINUITY\n\
-#EXT-X-MAP:URI=\"vinit1.mp4\"\n\
-#EXTINF:2.000,\n\
-v1.m4s\n\
-#EXT-X-ENDLIST\n";
-    // Audio segment 0 is slightly longer (2.005333s, 94 AAC packets @ 48 kHz).
-    let audio = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-TARGETDURATION:3\n\
-#EXT-X-MEDIA-SEQUENCE:0\n\
-#EXT-X-MAP:URI=\"ainit0.mp4\"\n\
-#EXTINF:2.005333,\n\
-a0.m4s\n\
-#EXT-X-DISCONTINUITY\n\
-#EXT-X-MAP:URI=\"ainit1.mp4\"\n\
-#EXTINF:2.005333,\n\
-a1.m4s\n\
-#EXT-X-ENDLIST\n";
-
-    let mut engine = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default())
-        .with_require_complete(true);
-    engine
-        .schedule_playlist_for(HlsTrackRole::Primary, &master_url, master)
-        .unwrap();
-    let HlsAction::FetchPlaylist {
-        role: HlsTrackRole::Primary,
-        url: v_url,
-    } = engine.next_action()
-    else {
-        panic!()
-    };
-    engine
-        .schedule_playlist_for(HlsTrackRole::Primary, &v_url, video)
-        .unwrap();
-    let HlsAction::FetchPlaylist {
-        role: HlsTrackRole::Audio,
-        url: a_url,
-    } = engine.next_action()
-    else {
-        panic!()
-    };
-    engine
-        .schedule_playlist_for(HlsTrackRole::Audio, &a_url, audio)
-        .unwrap();
-
-    let mut order = Vec::new();
-    loop {
-        match engine.next_action() {
-            HlsAction::Finished => break,
-            HlsAction::FetchInit { role, init } => {
-                order.push((role, "init", init.discontinuity_sequence));
-                engine.note_init_fetched(role, init);
-            }
-            HlsAction::FetchSegment { role, msn, .. } => {
-                order.push((role, "seg", msn));
-                engine.note_segment_fetched(role, msn);
-            }
-            other => panic!("unexpected action: {other:?}"),
-        }
+    let entries = "#EXTINF:2.0,\n0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"next.mp4\"\n#EXTINF:2.0,\n1.m4s\n#EXT-X-ENDLIST\n";
+    let mut engine = split_engine(
+        &window(0, entries),
+        &window(100, &entries.replace("2.0,", "2.005333,")),
+    )
+    .with_require_complete(true);
+    for disc in [0, 1] {
+        expect_init(&mut engine, Primary, disc);
+        expect_init(&mut engine, Audio, disc);
+        expect_segment(&mut engine, Primary, disc);
+        expect_segment(&mut engine, Audio, 100 + disc);
     }
-    let audio_disc1_init = order
-        .iter()
-        .position(|&x| x == (HlsTrackRole::Audio, "init", 1))
-        .expect("missing audio disc=1 init");
-    let primary_disc1_seg = order
-        .iter()
-        .position(|&x| x == (HlsTrackRole::Primary, "seg", 1))
-        .expect("missing primary disc=1 seg");
-    assert!(
-        audio_disc1_init < primary_disc1_seg,
-        "Audio disc=1 init must run before Primary disc=1 segment despite #EXTINF drift: {order:?}"
-    );
+    assert_eq!(engine.next_action(), HlsAction::Finished);
 }
 
 #[test]
 fn initial_empty_gap_and_skip_audio_playlists_pair_init_before_primary_media() {
-    let master_url = Url::parse("https://example.org/master.m3u8").unwrap();
-    let master = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,URI=\"audio/index.m3u8\"\n\
-#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"\n\
-video/index.m3u8\n";
-    let video = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-TARGETDURATION:2\n\
-#EXT-X-MEDIA-SEQUENCE:0\n\
-#EXT-X-MAP:URI=\"vinit.mp4\"\n\
-#EXTINF:2.0,\n\
-v0.m4s\n";
-
-    // Case 1: initial live Audio playlist is empty with #EXT-X-MAP -> emits Init(Audio) immediately.
-    let audio_empty = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-TARGETDURATION:2\n\
-#EXT-X-MEDIA-SEQUENCE:0\n\
-#EXT-X-MAP:URI=\"ainit.mp4\"\n";
-    // Case 2: initial live Audio playlist starts with #EXT-X-GAP -> still emits Init(Audio).
-    let audio_gap = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-TARGETDURATION:2\n\
-#EXT-X-MEDIA-SEQUENCE:0\n\
-#EXT-X-MAP:URI=\"ainit.mp4\"\n\
-#EXT-X-GAP\n\
-#EXTINF:2.0,\n\
-a0.m4s\n";
-    for audio_body in [audio_empty, audio_gap] {
-        let mut engine =
-            HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default());
-        engine
-            .schedule_playlist_for(HlsTrackRole::Primary, &master_url, master)
-            .unwrap();
-        let HlsAction::FetchPlaylist { url: v_url, .. } = engine.next_action() else {
-            panic!()
-        };
-        engine
-            .schedule_playlist_for(HlsTrackRole::Primary, &v_url, video)
-            .unwrap();
-        let HlsAction::FetchPlaylist { url: a_url, .. } = engine.next_action() else {
-            panic!()
-        };
-        engine
-            .schedule_playlist_for(HlsTrackRole::Audio, &a_url, audio_body)
-            .unwrap();
-        let mut saw_audio_init = false;
-        let mut saw_primary_seg = false;
-        for _ in 0..4 {
-            match engine.next_action() {
-                HlsAction::FetchInit { role, init } => {
-                    if role == HlsTrackRole::Audio {
-                        saw_audio_init = true;
-                        assert!(
-                            !saw_primary_seg,
-                            "Primary media dispatched before Audio initial init"
-                        );
-                    }
-                    engine.note_init_fetched(role, init);
-                }
-                HlsAction::FetchSegment {
-                    role: HlsTrackRole::Primary,
-                    ..
-                } => {
-                    assert!(
-                        saw_audio_init,
-                        "Primary media dispatched before Audio initial init"
-                    );
-                    saw_primary_seg = true;
-                    break;
-                }
-                other => panic!("unexpected action: {other:?}"),
-            }
-        }
-        assert!(saw_audio_init && saw_primary_seg);
+    let video = window(0, "#EXTINF:2,\nv0.m4s\n");
+    for entries in ["", "#EXT-X-GAP\n#EXTINF:2,\na0.m4s\n"] {
+        let mut engine = split_engine(&video, &window(0, entries));
+        expect_init(&mut engine, Primary, 0);
+        expect_init(&mut engine, Audio, 0);
+        expect_segment(&mut engine, Primary, 0);
     }
-
-    // Case 3: initial Audio playlist uses #EXT-X-SKIP without MAP -> Primary media waits for reload.
-    let audio_skip = "#EXTM3U\n\
-#EXT-X-VERSION:9\n\
-#EXT-X-TARGETDURATION:2\n\
-#EXT-X-MEDIA-SEQUENCE:0\n\
-#EXT-X-SKIP:SKIPPED-SEGMENTS=2\n\
-#EXTINF:2.0,\n\
-a2.m4s\n";
-    let mut engine = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default());
-    engine
-        .schedule_playlist_for(HlsTrackRole::Primary, &master_url, master)
-        .unwrap();
-    let HlsAction::FetchPlaylist { url: v_url, .. } = engine.next_action() else {
-        panic!()
-    };
-    engine
-        .schedule_playlist_for(HlsTrackRole::Primary, &v_url, video)
-        .unwrap();
-    let HlsAction::FetchPlaylist { url: a_url, .. } = engine.next_action() else {
-        panic!()
-    };
-    engine
-        .schedule_playlist_for(HlsTrackRole::Audio, &a_url, audio_skip)
-        .unwrap();
-    assert!(
-        matches!(
-            engine.next_action(),
-            HlsAction::FetchPlaylist {
-                role: HlsTrackRole::Audio,
-                ..
-            }
-        ),
-        "expected Audio full-playlist reload ahead of Primary media after #EXT-X-SKIP"
+    let mut engine = split_engine(
+        &video,
+        "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:3\n#EXT-X-SKIP:SKIPPED-SEGMENTS=2\n#EXTINF:2,\na2.m4s\n",
     );
+    let HlsAction::FetchPlaylist { role: Audio, url } = engine.next_action() else {
+        panic!("missing full reload")
+    };
+    engine
+        .schedule_playlist_for(Audio, &url, &window(0, "#EXTINF:2,\na0.m4s\n"))
+        .unwrap();
+    expect_init(&mut engine, Primary, 0);
+    expect_init(&mut engine, Audio, 0);
+    expect_segment(&mut engine, Primary, 0);
 }
 
 #[test]
-fn audio_reload_starvation_tracks_consumed_duration_not_raw_msn() {
-    let master_url = Url::parse("https://example.org/master.m3u8").unwrap();
-    let master = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,URI=\"audio/index.m3u8\"\n\
-#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"\n\
-video/index.m3u8\n";
-    // Primary EVENT playlist starts at MSN 0..=5 while live Audio sliding window is at 1000..=1001.
-    let video = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-TARGETDURATION:2\n\
-#EXT-X-MEDIA-SEQUENCE:0\n\
-#EXT-X-MAP:URI=\"vinit.mp4\"\n\
-#EXTINF:2.0,\nv0.m4s\n\
-#EXTINF:2.0,\nv1.m4s\n\
-#EXTINF:2.0,\nv2.m4s\n\
-#EXTINF:2.0,\nv3.m4s\n\
-#EXTINF:2.0,\nv4.m4s\n\
-#EXTINF:2.0,\nv5.m4s\n\
-#EXT-X-ENDLIST\n";
-    let audio = "#EXTM3U\n\
-#EXT-X-VERSION:7\n\
-#EXT-X-TARGETDURATION:2\n\
-#EXT-X-MEDIA-SEQUENCE:1000\n\
-#EXT-X-MAP:URI=\"ainit.mp4\"\n\
-#EXTINF:2.0,\na1000.m4s\n\
-#EXTINF:2.0,\na1001.m4s\n";
-
-    let mut engine = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default());
-    engine
-        .schedule_playlist_for(HlsTrackRole::Primary, &master_url, master)
-        .unwrap();
-    let HlsAction::FetchPlaylist { url: v_url, .. } = engine.next_action() else {
-        panic!()
-    };
-    engine
-        .schedule_playlist_for(HlsTrackRole::Primary, &v_url, video)
-        .unwrap();
-    let HlsAction::FetchPlaylist { url: a_url, .. } = engine.next_action() else {
-        panic!()
-    };
-    engine
-        .schedule_playlist_for(HlsTrackRole::Audio, &a_url, audio)
-        .unwrap();
-
-    let mut promoted_audio_reload = false;
-    let mut primary_after_audio_1001 = 0usize;
-    let mut audio_1001_done = false;
-    for _ in 0..12 {
-        match engine.next_action() {
-            HlsAction::FetchInit { role, init } => engine.note_init_fetched(role, init),
-            HlsAction::FetchSegment { role, msn, .. } => {
-                engine.note_segment_fetched(role, msn);
-                if role == HlsTrackRole::Audio && msn == 1001 {
-                    audio_1001_done = true;
-                } else if role == HlsTrackRole::Primary && audio_1001_done {
-                    primary_after_audio_1001 += 1;
-                }
+fn independent_msns_do_not_delay_audio_reload_or_skip_ordered_audio_drain() {
+    let video = "#EXTINF:2,\n0.m4s\n#EXTINF:2,\n1.m4s\n#EXTINF:2,\n2.m4s\n#EXT-X-ENDLIST\n";
+    let audio = "#EXTINF:2,\na.m4s\n";
+    for (v, a) in [(0, 1000), (1000, 0)] {
+        for switching in [false, true] {
+            let mut engine =
+                split_engine(&window(v, video), &window(a, audio)).with_require_complete(true);
+            expect_init(&mut engine, Primary, 0);
+            expect_init(&mut engine, Audio, 0);
+            expect_segment(&mut engine, Primary, v);
+            if switching {
+                assert!(engine.set_preferred_layer(Some("muxed".into())));
             }
-            HlsAction::WaitThenReload {
-                role: HlsTrackRole::Audio,
-                ..
+            expect_segment(&mut engine, Audio, a);
+            if switching {
+                assert!(
+                    matches!(engine.next_action(),HlsAction::FetchPlaylist{role:Primary,url} if url.path().contains("muxed"))
+                );
+            } else {
+                assert!(matches!(
+                    engine.next_action(),
+                    HlsAction::WaitThenReload { role: Audio, .. }
+                ));
             }
-            | HlsAction::FetchPlaylist {
-                role: HlsTrackRole::Audio,
-                ..
-            } => {
-                promoted_audio_reload = true;
-                break;
-            }
-            other => panic!("unexpected action: {other:?}"),
         }
     }
+}
+
+#[test]
+fn stale_companion_wait_is_bounded_and_endlist_releases_the_other_track() {
+    let video = window(
+        0,
+        "#EXTINF:2,\n0.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\n1.m4s\n#EXT-X-ENDLIST\n",
+    );
+    let audio = window(0, "#EXTINF:2.005333,\na0.m4s\n");
+    for ordered in [false, true] {
+        for ended in [false, true] {
+            let mut engine = split_engine(&video, &audio).with_require_complete(ordered);
+            expect_init(&mut engine, Primary, 0);
+            expect_init(&mut engine, Audio, 0);
+            expect_segment(&mut engine, Primary, 0);
+            expect_segment(&mut engine, Audio, 0);
+            for attempt in 1..=MAX_STALE_INIT_RELOADS {
+                let HlsAction::WaitThenReload {
+                    role: Audio,
+                    url,
+                    delay,
+                } = engine.next_action()
+                else {
+                    panic!("expected audio reload")
+                };
+                assert!(!delay.is_zero());
+                if ended {
+                    engine
+                        .schedule_playlist_for(Audio, &url, &format!("{audio}#EXT-X-ENDLIST\n"))
+                        .unwrap();
+                    expect_init(&mut engine, Primary, 1);
+                    expect_segment(&mut engine, Primary, 1);
+                    assert_eq!(engine.next_action(), HlsAction::Finished);
+                    break;
+                }
+                let result = engine.schedule_playlist_for(Audio, &url, &audio);
+                if attempt == MAX_STALE_INIT_RELOADS {
+                    assert!(matches!(
+                        result,
+                        Err(HlsClientError::InvalidPlaylist(
+                            PlaylistError::MissingRenditionInit { discontinuity: 1 }
+                        ))
+                    ));
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_media_duration_does_not_install_a_snapshot() {
+    let url = Url::parse("https://example.org/live.m3u8").unwrap();
+    for entries in [
+        "#EXTINF:18446744073709551616,\n0.m4s\n",
+        "#EXT-X-PART:DURATION=18446744073709551616,URI=\"0.m4s\"\n",
+    ] {
+        let mut engine = HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default());
+        assert!(matches!(
+            engine.schedule_playlist_for(Primary, &url, &window(0, entries)),
+            Err(HlsClientError::InvalidPlaylist(
+                PlaylistError::MediaDurationOverflow
+            ))
+        ));
+        assert!(engine.primary.last_media.is_none());
+    }
+}
+
+#[test]
+fn ordered_handoff_does_not_drain_audio_from_the_next_discontinuity_to_cover_rounding() {
+    let next =
+        "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"next.mp4\"\n#EXTINF:2,\n1.m4s\n#EXT-X-ENDLIST\n";
+    let mut engine = split_engine(
+        &window(10, &format!("#EXTINF:2.005333,\n0.m4s\n{next}")),
+        &window(20, &format!("#EXTINF:2,\n0.m4s\n{next}")),
+    )
+    .with_require_complete(true);
+    expect_init(&mut engine, Primary, 0);
+    expect_init(&mut engine, Audio, 0);
+    expect_segment(&mut engine, Primary, 10);
+    expect_segment(&mut engine, Audio, 20);
+    assert!(engine.set_preferred_layer(Some("muxed".into())));
     assert!(
-        promoted_audio_reload && primary_after_audio_1001 <= 1,
-        "expected Audio reload promoted promptly despite MSN 1001 > Primary MSN 1 (promoted={promoted_audio_reload}, primary_after={primary_after_audio_1001})"
+        matches!(engine.next_action(),HlsAction::FetchPlaylist {role:Primary,url} if url.path().contains("muxed"))
     );
 }

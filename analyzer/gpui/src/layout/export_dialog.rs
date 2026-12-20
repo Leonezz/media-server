@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::{cell::Cell, num::ParseIntError, sync::Arc};
 
-use analyzer_app::{SessionState, messages::TEXT};
+use analyzer_app::SessionState;
 use analyzer_core::{AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange};
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
@@ -10,6 +11,7 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     input::{Input, InputEvent, InputState},
 };
+use rust_i18n::t;
 
 use crate::{
     components::{action, bytes, primary, readout, tool},
@@ -50,10 +52,10 @@ enum RecordField {
 }
 
 impl RecordField {
-    fn label(self) -> &'static str {
+    fn label(self) -> Cow<'static, str> {
         match self {
-            Self::First => TEXT.first_record,
-            Self::Last => TEXT.last_record,
+            Self::First => t!("first_record"),
+            Self::Last => t!("last_record"),
         }
     }
 }
@@ -88,15 +90,16 @@ enum PreviewError {
 impl PreviewError {
     fn user_message(&self) -> String {
         match self {
-            Self::Empty => TEXT.preview_empty.to_owned(),
-            Self::Missing(field) => TEXT.preview_missing.replace("{field}", field.label()),
-            Self::Invalid(field) => TEXT.preview_invalid.replace("{field}", field.label()),
-            Self::Overflow { name, max, .. } | Self::Outside { name, max, .. } => TEXT
-                .preview_range
-                .replace("{field}", name.label())
-                .replace("{max}", &max.to_string()),
-            Self::Reversed { .. } => TEXT.preview_reversed.to_owned(),
-            Self::Plan(error) => error.to_string(),
+            Self::Empty => t!("preview_empty").into_owned(),
+            Self::Missing(field) => t!("preview_missing", field = field.label()).into_owned(),
+            Self::Invalid(field) => t!("preview_invalid", field = field.label()).into_owned(),
+            Self::Overflow { name, max, .. } | Self::Outside { name, max, .. } => {
+                t!("preview_range", field = name.label(), max = max).into_owned()
+            }
+            Self::Reversed { .. } => t!("preview_reversed").into_owned(),
+            Self::Plan(error) => {
+                analyzer_app::messages::analyzer_error(error, &rust_i18n::locale())
+            }
         }
     }
 }
@@ -145,52 +148,59 @@ fn source_hint(tab: &SessionState) -> String {
     let session = &tab.session;
     let format = session.format.short_label();
     let source = match session.export_capability() {
-        ExportCapability::ReconstructedFlv => "从采集快照重建 FLV",
-        ExportCapability::RemuxMp4 => "按原编码重新封装为 MP4，保留音视频时间关系",
-        ExportCapability::Original => "使用原始媒体记录",
-        ExportCapability::Unavailable => "此来源不支持导出媒体，可导出分析报告",
+        ExportCapability::ReconstructedFlv => t!("export_flv"),
+        ExportCapability::RemuxMp4 => t!("export_mp4"),
+        ExportCapability::Original => t!("export_original"),
+        ExportCapability::Unavailable => t!("export_report_only"),
     };
     let scope = if tab.coverage.is_some() {
-        " · 仅限当前已索引部分"
+        t!("export_indexed")
     } else if tab.live.is_live {
-        " · 仅限打开表单时的快照"
+        t!("export_snapshot")
     } else {
-        ""
+        "".into()
     };
     let layer = if session
         .http_stream(analyzer_core::HttpDirection::Rx)
         .is_some()
     {
-        " · 排除 HTTP 头和分块"
+        t!("export_strip")
     } else {
-        ""
+        "".into()
     };
     format!("{format} · {source}{layer}{scope}")
 }
 
 fn range_label(first: usize, last: usize) -> String {
     if first == last {
-        format!("#{first} · 1 条")
+        t!("export_one", record = first).into_owned()
     } else {
-        format!("#{first}–#{last} · {} 条", last - first + 1)
+        t!(
+            "export_range",
+            first = first,
+            last = last,
+            count = last - first + 1
+        )
+        .into_owned()
     }
 }
 
 fn plan_warnings(session: &AnalysisSession, plan: &ExportPlan) -> Vec<String> {
     let mut warnings = vec![];
     if let Some(first) = plan.first_damaged {
-        warnings.push(format!(
-            "从 #{} 起共 {} 条记录受损或受前序错误影响，导出会保留原内容。",
-            first.0, plan.damaged_records
-        ));
+        warnings.push(
+            t!(
+                "export_damaged",
+                record = first.0,
+                count = plan.damaged_records
+            )
+            .into_owned(),
+        );
     }
     if let Some(first) = plan.first_picture.and_then(|id| session.frame(id))
         && first.kind == analyzer_core::FrameKind::VideoDelta
     {
-        warnings.push(format!(
-            "首张画面 #{} 可能依赖片段之前的参考帧，无法保证独立解码。",
-            first.id.0
-        ));
+        warnings.push(t!("export_dependent", frame = first.id.0).into_owned());
     }
     warnings
 }
@@ -200,8 +210,8 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
     let end = plan.output.end_frame;
     let requested = plan.requested_start;
     let mut configs = match plan.config_count {
-        0 => "无".to_owned(),
-        n if plan.flv_configs().is_empty() => format!("{n} 条配置记录"),
+        0 => t!("stage_none").into_owned(),
+        n if plan.flv_configs().is_empty() => t!("export_configs", count = n).into_owned(),
         _ => plan
             .flv_configs()
             .iter()
@@ -211,10 +221,10 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
             .join("  ·  "),
     };
     if plan.prefix_units > 0 {
-        configs.push_str(&format!(" · {} 个前缀单元", plan.prefix_units));
+        configs.push_str(&t!("export_prefixes", count = plan.prefix_units));
     }
-    let row = |label: &'static str, value: String, emphasis: bool| {
-        readout(label, format!("{label} · {value}"))
+    let row = |id: &'static str, label: Cow<'static, str>, value: String, emphasis: bool| {
+        readout(id, format!("{label} · {value}"))
             .w_full()
             .flex()
             .gap_2()
@@ -256,30 +266,48 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_1()
-        .child(row("请求范围", range_label(requested, end), false))
-        .child(row("实际范围", range_label(start, end), true));
+        .child(row(
+            "export-requested",
+            t!("export_requested"),
+            range_label(requested, end),
+            false,
+        ))
+        .child(row(
+            "export-actual",
+            t!("export_actual"),
+            range_label(start, end),
+            true,
+        ));
     if start < requested {
         details = details.child(row(
-            "关键帧对齐",
-            format!("起点提前 {} 条，至 #{start}", requested - start),
+            "export-alignment",
+            t!("export_alignment"),
+            t!(
+                "export_aligned",
+                frame = start,
+                distance = requested - start
+            )
+            .into_owned(),
             false,
         ));
     }
     details
         .child(row(
+            "export-config",
             if plan.is_remux() {
-                "轨道配置"
+                t!("export_track_config")
             } else {
-                "另带配置"
+                t!("export_extra_config")
             },
             configs,
             false,
         ))
         .child(row(
+            "export-size",
             if plan.is_remux() {
-                "样本净大小"
+                t!("export_payload")
             } else {
-                "预计大小"
+                t!("export_estimate")
             },
             size,
             false,
@@ -352,7 +380,7 @@ pub(crate) fn open(
             focus_input(&start, window, cx);
         }
         dialog
-            .title("导出媒体片段")
+            .title(t!("export_title"))
             .centered()
             .w(px(522.) * crate::design::current().text_size.factor())
             .overlay_closable(false)
@@ -425,9 +453,17 @@ impl Render for ExportDialog {
         let preview = self.preview(cx);
         let enabled = preview.is_ok() && self.complete.is_some();
         let presets = [
-            ("全部记录", Some(self.presets.all)),
-            ("当前记录", self.presets.selected),
-            ("时间轴选区", self.presets.marked),
+            ("export-all", t!("export_all"), Some(self.presets.all)),
+            (
+                "export-current",
+                t!("export_current"),
+                self.presets.selected,
+            ),
+            (
+                "export-timeline",
+                t!("export_timeline"),
+                self.presets.marked,
+            ),
         ];
         let details = match preview {
             Ok(plan) => plan_details(&self.session, plan),
@@ -440,14 +476,14 @@ impl Render for ExportDialog {
                 )
             }
         };
-        let input = |label: &'static str, state: &Entity<InputState>| {
+        let input = |label: Cow<'static, str>, state: &Entity<InputState>| {
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_xs().child(label))
+                .child(div().text_xs().child(label.clone()))
                 .child(Input::new(state).small().aria_label(label))
         };
         let source = format!("{} · #0–#{}", self.source_hint, self.presets.all.1);
@@ -475,9 +511,9 @@ impl Render for ExportDialog {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .children(presets.into_iter().filter_map(|(label, range)| {
+                    .children(presets.into_iter().filter_map(|(id, label, range)| {
                         let range = range?;
-                        Some(action(label).outline().label(label).on_click(cx.listener(
+                        Some(action(id).outline().label(label).on_click(cx.listener(
                             move |this, _, window, cx| this.set_range(range, window, cx),
                         )))
                     })),
@@ -486,17 +522,14 @@ impl Render for ExportDialog {
                 div()
                     .flex()
                     .gap_3()
-                    .child(input("起始记录（含）", &self.start))
-                    .child(input("结束记录（含）", &self.end)),
+                    .child(input(t!("export_start"), &self.start))
+                    .child(input(t!("export_end"), &self.end)),
             )
             .child(
-                readout(
-                    "export-rules",
-                    "两端都包含，写入范围内的全部轨道。预览不会修改当前选择或标记。",
-                )
-                .text_size(metrics().small)
-                .text_color(colors::text_secondary())
-                .child("两端都包含，写入范围内的全部轨道。预览不会修改当前选择或标记。"),
+                readout("export-rules", t!("export_help"))
+                    .text_size(metrics().small)
+                    .text_color(colors::text_secondary())
+                    .child(t!("export_help")),
             )
             .children(
                 self.session
@@ -507,9 +540,9 @@ impl Render for ExportDialog {
                         let form = cx.entity();
                         crate::components::segmented(
                             "export-align",
-                            "写入起点",
+                            t!("export_start_mode"),
                             self.align,
-                            &[("回退到关键帧", true), ("精确到记录", false)],
+                            &[(t!("export_keyframe"), true), (t!("export_exact"), false)],
                             move |value, _, cx| {
                                 form.update(cx, |this, cx| {
                                     this.align = value;
@@ -536,12 +569,12 @@ impl Render for ExportDialog {
                     .gap_2()
                     .child(
                         tool("cancel-export")
-                            .label("取消")
+                            .label(t!("export_cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         primary("save-export")
-                            .label("选择保存位置…")
+                            .label(t!("export_save"))
                             .disabled(!enabled)
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
@@ -583,7 +616,7 @@ mod tests {
         assert!(tab.inspected_packet().is_some());
         assert_eq!(Presets::new(tab).initial(), (9, 9));
         assert!(source_hint(tab).contains("HTTP"));
-        assert!(source_hint(tab).contains("重建 FLV"));
+        assert!(source_hint(tab).contains("Rebuild FLV"));
         assert_eq!(tab.effective_export_range().unwrap().end_frame, 9);
     }
 
@@ -632,7 +665,7 @@ mod tests {
             format!("Last record number must be between 0 and {max}")
         );
         let message = error.user_message();
-        assert!(message.contains(TEXT.last_record));
+        assert!(message.contains(t!("last_record").as_ref()));
         assert!(message.contains(&max.to_string()));
         assert!(!message.contains('{'));
         let invalid = preview(&tab.session, "#private-value", "0").unwrap_err();
@@ -694,7 +727,7 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .any(|s| s.contains(&format!("首张画面 #{}", first.0)))
+                .any(|s| s.contains(&format!("First picture #{}", first.0)))
         );
         assert!(warnings.iter().any(|s| s.contains("#9")));
         assert!(plan_warnings(&s, &preview(&s, "4", "7").unwrap()).is_empty());

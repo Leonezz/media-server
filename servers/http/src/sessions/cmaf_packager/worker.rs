@@ -73,11 +73,14 @@ pub(super) async fn run_packager_loop(
             guard.exit = PackagerExit::Closed("shutdown");
             return;
         }
-        res = center.subscribe(request) => res,
+        res = tokio::time::timeout(
+            crate::sessions::STREAM_CENTER_CONTROL_TIMEOUT,
+            center.subscribe(request),
+        ) => res,
     };
     let mut subscription = match subscribe_res {
-        Ok(sub) => sub,
-        Err(err) => {
+        Ok(Ok(sub)) => sub,
+        Ok(Err(err)) => {
             let close_reason = match &err {
                 StreamCenterError::StreamNotFound(_) | StreamCenterError::PublicationChanged => {
                     "stream_not_found"
@@ -88,6 +91,11 @@ pub(super) async fn run_packager_loop(
             };
             handle.set_failed(TerminalReason::from_stream_center(err, "subscribe"));
             guard.exit = PackagerExit::Failed(close_reason);
+            return;
+        }
+        Err(elapsed) => {
+            handle.set_failed(TerminalReason::from_subscribe_timeout(elapsed));
+            guard.exit = PackagerExit::Failed("subscribe_timeout");
             return;
         }
     };
@@ -224,15 +232,18 @@ pub(super) async fn run_packager_loop(
                     Ok(None) => {
                         match segmenter.finish() {
                             Ok(events) => {
-                                let _ = apply_events(handle, &guard.obs, events);
-                                let (next, has_media_output) = {
+                                let (update, next, has_media_output) = {
                                     let mut win = handle
                                         .window()
                                         .write()
                                         .unwrap_or_else(|e| e.into_inner());
+                                    let update = (!events.is_empty()).then(|| win.apply(events));
                                     win.mark_ended();
-                                    (win.cursor, win.cursor.media_ready())
+                                    (update, win.cursor, win.cursor.media_ready())
                                 };
+                                if let Some(update) = &update {
+                                    guard.obs.on_output(update);
+                                }
                                 guard.exit = PackagerExit::Closed("eos");
                                 guard.obs.on_ended(next);
                                 handle.notify_cursor(next);

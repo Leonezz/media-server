@@ -12,6 +12,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     separator::Separator,
 };
+use rust_i18n::t;
 
 use crate::{
     components::segmented,
@@ -37,19 +38,27 @@ impl FilterBar {
 
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("筛选记录 (⌘F)  ·  frame.type == \"key\"")
+                .placeholder(t!("filter_bar_placeholder"))
                 .default_value(initial_value)
         });
 
         let sub_store = cx.observe(&services.engine, |_, _, cx| cx.notify());
         let sub_input = cx.subscribe_in(&filter_input, window, Self::on_input_event);
+        let language = cx.observe_global_in::<crate::platform::language::LanguageSettings>(
+            window,
+            |this, window, cx| {
+                this.filter_input.update(cx, |input, cx| {
+                    input.set_placeholder(t!("filter_bar_placeholder"), window, cx);
+                });
+            },
+        );
 
         Self {
             services,
             filter_input,
             last_sync_rev,
             selected_suggestion: 0,
-            _subscriptions: vec![sub_store, sub_input],
+            _subscriptions: vec![sub_store, sub_input, language],
         }
     }
 
@@ -140,6 +149,7 @@ impl FilterBar {
             TrackKind::Audio => ("A", IconName::AudioLines),
             TrackKind::Script => ("M", IconName::Layers),
             TrackKind::Signaling => ("S", IconName::Layers),
+            TrackKind::Unknown => ("?", IconName::Layers),
         };
         let detail = match (track.width, track.height, track.sample_rate) {
             (Some(w), Some(h), _) => format!(" {w}×{h}"),
@@ -152,14 +162,14 @@ impl FilterBar {
         let button = Button::new(("filter-track", id.0 as usize))
             .xsmall()
             .icon(icon)
-            .accessibility_label(format!("{label} · 轨道可见性"))
+            .accessibility_label(t!("filter_bar_visibility", track = label).into_owned())
             .label(label)
             .selected(visible)
             .toggled(visible)
             .tooltip(if visible {
-                "在列表和时间轴隐藏该轨道 · 右键查看配置"
+                t!("filter_bar_hide_help")
             } else {
-                "在列表和时间轴显示该轨道 · 右键查看配置"
+                t!("filter_bar_show_help")
             })
             .on_click(move |_, w, cx| {
                 toggle.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx)
@@ -176,15 +186,15 @@ impl FilterBar {
                 let change = services.clone();
                 let inspect = services.clone();
                 let toggle = if visible {
-                    "隐藏轨道"
+                    t!("filter_bar_hide_track")
                 } else {
-                    "显示轨道"
+                    t!("filter_bar_show_track")
                 };
                 menu.item(PopupMenuItem::new(toggle).on_click(move |_, w, cx| {
                     change.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx);
                 }))
                 .item(
-                    PopupMenuItem::new("查看轨道配置").on_click(move |_, w, cx| {
+                    PopupMenuItem::new(t!("filter_bar_config")).on_click(move |_, w, cx| {
                         inspect.dispatch(
                             AppCommand::OpenInView {
                                 view: analyzer_app::AnalysisView::Bitstream,
@@ -200,10 +210,10 @@ impl FilterBar {
 
     fn presets(&self, filter: &FilterState) -> impl IntoElement + use<> {
         let presets = [
-            ("关键帧", FilterPreset::Keyframes),
-            ("错误", FilterPreset::Errors),
-            ("视频", FilterPreset::VideoOnly),
-            ("CTS != 0", FilterPreset::NonZeroCts),
+            (t!("filter_bar_keyframes"), FilterPreset::Keyframes),
+            (t!("filter_bar_errors"), FilterPreset::Errors),
+            (t!("action_video"), FilterPreset::VideoOnly),
+            ("CTS != 0".into(), FilterPreset::NonZeroCts),
         ];
         let has_text = !filter.filter_input.is_empty();
         let can_reset =
@@ -212,21 +222,22 @@ impl FilterBar {
         let label = presets
             .iter()
             .find(|(_, value)| *value == active && has_text)
-            .map(|(name, _)| *name);
+            .map(|(name, _)| name.clone());
+        let has_preset = label.is_some();
         let services = self.services.clone();
         let button = Button::new("filter-presets-btn")
             .icon(IconName::Funnel)
-            .label(label.unwrap_or("预设"))
+            .label(label.unwrap_or(t!("filter_bar_presets")))
             .dropdown_caret(true)
             .xsmall()
-            .tooltip("应用预设或重置筛选");
-        let button = if label.is_some() {
+            .tooltip(t!("filter_bar_preset_help"));
+        let button = if has_preset {
             button.primary()
         } else {
             button.outline()
         };
         button.dropdown_menu(move |mut menu, _, _| {
-            for (name, preset) in presets {
+            for (name, preset) in presets.iter().cloned() {
                 let svc = services.clone();
                 menu = menu.item(
                     PopupMenuItem::new(name)
@@ -240,7 +251,7 @@ impl FilterBar {
             let reset = services.clone();
             menu.separator()
                 .item(
-                    PopupMenuItem::new("清空表达式")
+                    PopupMenuItem::new(t!("filter_bar_clear"))
                         .disabled(!has_text)
                         .on_click(move |_, w, cx| {
                             clear.dispatch(
@@ -251,7 +262,7 @@ impl FilterBar {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("重置全部筛选")
+                    PopupMenuItem::new(t!("filter_bar_reset"))
                         .disabled(!can_reset)
                         .on_click(move |_, w, cx| {
                             reset.dispatch(AppCommand::ClearFilter, Some(w), cx);
@@ -269,15 +280,15 @@ impl FilterBar {
                 (
                     "match-next-btn",
                     IconName::ChevronDown,
-                    "下一匹配项",
-                    "下一项 · Enter",
+                    t!("filter_bar_next"),
+                    t!("filter_bar_next_key"),
                 )
             } else {
                 (
                     "match-prev-btn",
                     IconName::ChevronUp,
-                    "上一匹配项",
-                    "上一项 · Shift+Enter",
+                    t!("filter_bar_prev"),
+                    t!("filter_bar_prev_key"),
                 )
             };
             Button::new(id)
@@ -292,11 +303,11 @@ impl FilterBar {
         let svc = self.services.clone();
         let mode_control = segmented(
             "filter-mode",
-            "不匹配的记录",
+            t!("filter_bar_unmatched"),
             mode,
             &[
-                ("隐藏", FilterMode::Filter),
-                ("淡化", FilterMode::Highlight),
+                (t!("filter_bar_hide"), FilterMode::Filter),
+                (t!("filter_bar_dim"), FilterMode::Highlight),
             ],
             move |value, w, cx| {
                 if value != mode {
@@ -312,9 +323,9 @@ impl FilterBar {
             .text_color(colors::text_secondary())
             .when(filter.has_active_query(), |el| {
                 let label = match (count, filter.filter_match_cursor) {
-                    (0, _) => "没有匹配项".to_owned(),
+                    (0, _) => t!("filter_bar_empty").into_owned(),
                     (_, Some(i)) => format!("{}/{count}", i + 1),
-                    _ => format!("{count} 条"),
+                    _ => t!("filter_bar_count", count = count).into_owned(),
                 };
                 el.child(label)
                     .child(
@@ -327,7 +338,7 @@ impl FilterBar {
                     )
                     .child(Separator::vertical().h(px(14.)))
             })
-            .child("未匹配")
+            .child(t!("filter_bar_no_match"))
             .child(mode_control)
     }
 
@@ -352,7 +363,7 @@ impl FilterBar {
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.filter_input)
-                        .aria_label("筛选媒体记录")
+                        .aria_label(t!("filter_bar_title"))
                         .small()
                         .cleanable(true),
                 ),
@@ -452,17 +463,18 @@ impl Render for FilterBar {
             .when(editing || filter_error.is_some(), |el| {
                 let (hint, color) = match filter_error {
                     Some(error) => (
-                        format!("表达式无效，保留上次结果 · {error}"),
+                        t!(
+                            "filter_bar_invalid",
+                            reason = analyzer_app::messages::analyzer_error(
+                                &error,
+                                &rust_i18n::locale()
+                            )
+                        )
+                        .into_owned(),
                         colors::danger(),
                     ),
-                    None if has_matches => (
-                        "Enter 下一项 · Shift+Enter 上一项 · Esc 退出输入".into(),
-                        colors::text_muted(),
-                    ),
-                    None => (
-                        "输入字段或选择预设 · Esc 退出输入".into(),
-                        colors::text_muted(),
-                    ),
+                    None if has_matches => (t!("filter_bar_navigate").into(), colors::text_muted()),
+                    None => (t!("filter_bar_help").into(), colors::text_muted()),
                 };
                 el.child(
                     div()
@@ -477,7 +489,7 @@ impl Render for FilterBar {
                                 div()
                                     .flex_none()
                                     .text_color(colors::text_muted())
-                                    .child("↑ ↓ 选择 · Tab 补全"),
+                                    .child(t!("filter_bar_complete")),
                             )
                         })
                         .children(suggestions.into_iter().enumerate().map(|(i, sug)| {

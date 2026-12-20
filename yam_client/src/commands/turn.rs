@@ -142,6 +142,9 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
     if args.timeout.is_zero() {
         return Err(TurnConfigError::ZeroTimeout.into());
     }
+    if media_core::delivery::validate_duration(args.timeout).is_err() {
+        return Err(TurnConfigError::TimeoutTooLarge.into());
+    }
     let (echo_peer, socket) = if let Some(peer) = args.peer {
         (peer, None)
     } else {
@@ -340,6 +343,13 @@ mod tests {
             (
                 TurnArgs {
                     timeout: Duration::ZERO,
+                    ..valid.clone()
+                },
+                "turn.timeout_value",
+            ),
+            (
+                TurnArgs {
+                    timeout: Duration::MAX,
                     ..valid.clone()
                 },
                 "turn.timeout_value",

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -71,7 +71,54 @@ impl SessionBuilder {
         self.published = None;
     }
 
-    fn advance(&mut self, draft: &mut IngestDraft, index: &SessionIndex) {
+    fn can_extend(s: &AnalysisSession, source: &ByteSource, draft: &IngestDraft) -> bool {
+        s.container_header_range == draft.container_header_range
+            && draft.tracks.starts_with(&s.tracks)
+            && s.sub_units.len() <= draft.sub_units.len()
+            && s.transport.len() <= draft.transport.len()
+            && s.signaling.len() <= draft.signaling.len()
+            && s.source.len() <= source.len()
+    }
+
+    fn matches_published(s: &AnalysisSession, source: &ByteSource, draft: &IngestDraft) -> bool {
+        s.container_header_range == draft.container_header_range
+            && s.tracks == draft.tracks
+            && s.frames.len() == draft.frames.len()
+            && s.packets.len() == draft.packets.len()
+            && s.sub_units.len() == draft.sub_units.len()
+            && s.transport.len() == draft.transport.len()
+            && s.signaling.len() == draft.signaling.len()
+            && s.source.len() == source.len()
+    }
+
+    fn build_diagnostics(
+        &self,
+        draft: &IngestDraft,
+        base: Option<&AnalysisSession>,
+    ) -> (SnapshotVec<DiagnosticIssue>, bool) {
+        let mut diagnostics = base.map(|s| s.diagnostics.clone()).unwrap_or_default();
+        let mut stable = true;
+        for issue in &self.issues[diagnostics.len()..] {
+            let linked = link_issue(issue.clone(), draft);
+            if let Some(s) = base
+                && (linked.frame_id.is_some_and(|id| s.frame(id).is_some())
+                    || linked.packet_id.is_some_and(|id| s.packet(id).is_some()))
+            {
+                // The old media rows acquire a new issue marker.
+                stable = false;
+            }
+            diagnostics.push(linked);
+        }
+        (diagnostics, stable)
+    }
+
+    fn advance(
+        &mut self,
+        source: &ByteSource,
+        draft: &mut IngestDraft,
+        index: &SessionIndex,
+        finalize: bool,
+    ) {
         let previous = if std::mem::take(&mut self.replay_pending) {
             self.frames_seen = 0;
             self.packets_seen = 0;
@@ -83,13 +130,24 @@ impl SessionBuilder {
         // Keep just the rule's originating entity internally. A frame's first packet
         // may change as earlier fragments arrive, and a packet may gain a frame.
         let before_frames = self.issues.len();
+        let config = DoctorConfig::default();
+        let context = crate::doctor::DoctorContext {
+            format: self.format,
+            source,
+            index,
+            containers: &draft.container_configs,
+            frame_times: &draft.frame_times,
+        };
         self.doctor.push_indexed_frames(
             &draft.tracks,
             draft.frames.tail_mut(self.frames_seen),
-            &DoctorConfig::default(),
-            Some((&index.references, self.format)),
+            &config,
+            Some(&context),
             &mut self.issues,
         );
+        if finalize {
+            self.doctor.finish(&config, &mut self.issues);
+        }
         // Annex B has a fixed one-to-one NAL/packet mapping, so retain the
         // offending slice packet even when an AUD or SEI precedes it.
         if !self.format.is_annex_b() {
@@ -102,7 +160,7 @@ impl SessionBuilder {
             draft
                 .container_configs
                 .mp4
-                .report_box_only(&mut self.issues);
+                .report_index_warnings(&mut self.issues);
         }
         self.doctor
             .push_packets(draft.packets.range(self.packets_seen..), &mut self.issues);
@@ -113,26 +171,32 @@ impl SessionBuilder {
             // Late damage can replace a missing-reference warning with a
             // corruption error. Reserve surviving anchors before filling gaps
             // with new events, since IDs are dense offsets in each snapshot.
-            let old_ids: HashMap<_, _> = previous
-                .iter()
-                .map(|d| ((d.code.as_str(), d.frame_id, d.packet_id), d.id.0 as usize))
-                .collect();
             let len = self.issues.len();
-            let old_id = |d: &DiagnosticIssue| {
-                old_ids
-                    .get(&(d.code.as_str(), d.frame_id, d.packet_id))
-                    .copied()
-                    .filter(|&id| id < len)
-            };
-            let mut reserved = vec![false; len];
-            for id in self.issues.iter().filter_map(old_id) {
-                reserved[id] = true;
+            let mut old_ids: HashMap<_, VecDeque<usize>> = HashMap::new();
+            for d in &previous {
+                let id = d.id.0 as usize;
+                if id < len {
+                    old_ids
+                        .entry((d.code.as_str(), d.frame_id, d.packet_id))
+                        .or_default()
+                        .push_back(id);
+                }
             }
+            let mut reserved = vec![false; len];
+            let assigned: Vec<Option<usize>> = self
+                .issues
+                .iter()
+                .map(|d| {
+                    let id = old_ids
+                        .get_mut(&(d.code.as_str(), d.frame_id, d.packet_id))
+                        .and_then(VecDeque::pop_front)?;
+                    reserved[id] = true;
+                    Some(id)
+                })
+                .collect();
             let mut free = (0..len).filter(|&id| !reserved[id]);
-            for issue in &mut self.issues {
-                let id = old_id(issue)
-                    .or_else(|| free.next())
-                    .expect("one ID per issue");
+            for (issue, saved) in self.issues.iter_mut().zip(assigned) {
+                let id = saved.or_else(|| free.next()).expect("one ID per issue");
                 issue.id = DiagnosticId(id as u32);
             }
             self.issues.sort_unstable_by_key(|d| d.id);
@@ -159,35 +223,78 @@ impl SessionBuilder {
             .expect("an unobserved snapshot cannot be cancelled")
     }
 
+    pub fn snapshot_final(
+        &mut self,
+        source: ByteSource,
+        draft: &mut IngestDraft,
+    ) -> AnalysisSession {
+        self.snapshot_observed_inner(source, draft, &mut (), true)
+            .expect("an unobserved snapshot cannot be cancelled")
+    }
+
+    pub fn finish_diagnostics_if_changed(
+        &mut self,
+        source: ByteSource,
+        draft: &mut IngestDraft,
+    ) -> Option<AnalysisSession> {
+        if self.replay_pending
+            || self.frames_seen != draft.frames.len()
+            || self.packets_seen != draft.packets.len()
+            || self
+                .published
+                .as_ref()
+                .is_none_or(|s| !Self::matches_published(s, &source, draft))
+        {
+            return Some(self.snapshot_final(source, draft));
+        }
+        let before = self.issues.len();
+        self.doctor
+            .finish(&DoctorConfig::default(), &mut self.issues);
+        if self.issues.len() == before {
+            return None;
+        }
+        if !self.format.is_annex_b() {
+            for issue in &mut self.issues[before..] {
+                issue.packet_id = None;
+            }
+        }
+        self.revision += 1;
+        let previous = self.published.take();
+        let base = previous
+            .as_ref()
+            .filter(|s| Self::can_extend(s, &source, draft));
+        let index = base
+            .expect("checked extendable snapshot above")
+            .index
+            .clone();
+        let (diagnostics, stable) = self.build_diagnostics(draft, base);
+        let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
+        self.published = Some(session.clone());
+        Some(session)
+    }
+
     pub(crate) fn snapshot_observed(
         &mut self,
         source: ByteSource,
         draft: &mut IngestDraft,
         observer: &mut dyn crate::IndexObserver,
     ) -> crate::AnalyzerResult<AnalysisSession> {
+        self.snapshot_observed_inner(source, draft, observer, false)
+    }
+
+    fn snapshot_observed_inner(
+        &mut self,
+        source: ByteSource,
+        draft: &mut IngestDraft,
+        observer: &mut dyn crate::IndexObserver,
+        finalize: bool,
+    ) -> crate::AnalyzerResult<AnalysisSession> {
         let previous = self.published.take();
-        let base = previous.as_ref().filter(|s| {
-            s.container_header_range == draft.container_header_range
-                && draft.tracks.starts_with(&s.tracks)
-                && s.sub_units.len() <= draft.sub_units.len()
-                && s.transport.len() <= draft.transport.len()
-                && s.signaling.len() <= draft.signaling.len()
-                && s.source.len() <= source.len()
-        });
-        let index = self.index_records(&source, draft, base, observer)?;
-        let mut diagnostics = base.map(|s| s.diagnostics.clone()).unwrap_or_default();
-        let mut stable = true;
-        for issue in &self.issues[diagnostics.len()..] {
-            let linked = link_issue(issue.clone(), draft);
-            if let Some(s) = base
-                && (linked.frame_id.is_some_and(|id| s.frame(id).is_some())
-                    || linked.packet_id.is_some_and(|id| s.packet(id).is_some()))
-            {
-                // The old media rows acquire a new issue marker.
-                stable = false;
-            }
-            diagnostics.push(linked);
-        }
+        let base = previous
+            .as_ref()
+            .filter(|s| Self::can_extend(s, &source, draft));
+        let index = self.index_records(&source, draft, base, observer, finalize)?;
+        let (diagnostics, stable) = self.build_diagnostics(draft, base);
         let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
         self.published = Some(session.clone());
         Ok(session)
@@ -203,12 +310,13 @@ impl SessionBuilder {
         mut draft: IngestDraft,
         observer: &mut dyn crate::IndexObserver,
     ) -> crate::AnalyzerResult<AnalysisSession> {
-        let index = self.index_records(&source, &mut draft, None, observer)?;
-        let mut diagnostics = SnapshotVec::default();
-        for issue in std::mem::take(&mut self.issues) {
-            diagnostics.push(link_issue(issue, &draft));
-        }
-        Ok(self.publish(source, draft, index, diagnostics, None, false))
+        let previous = self.published.take();
+        let base = previous
+            .as_ref()
+            .filter(|s| Self::can_extend(s, &source, &draft));
+        let index = self.index_records(&source, &mut draft, base, observer, true)?;
+        let (diagnostics, stable) = self.build_diagnostics(&draft, base);
+        Ok(self.publish(source, draft, index, diagnostics, base, stable))
     }
 
     fn index_records(
@@ -217,6 +325,7 @@ impl SessionBuilder {
         draft: &mut IngestDraft,
         base: Option<&AnalysisSession>,
         observer: &mut dyn crate::IndexObserver,
+        finalize: bool,
     ) -> crate::AnalyzerResult<SessionIndex> {
         let mut index = SessionIndex::build_media(
             self.format,
@@ -227,7 +336,7 @@ impl SessionBuilder {
             observer,
         )?;
         observer.checkpoint(crate::IndexPhase::Diagnostics)?;
-        self.advance(draft, &index);
+        self.advance(source, draft, &index, finalize);
         // The doctor sets is_error_propagated. Full export blocks and
         // partial blocks must count exactly the same post-diagnostic flags.
         // Incremental publication processes only the newly appended suffix.
@@ -250,6 +359,7 @@ impl SessionBuilder {
         stable: bool,
     ) -> AnalysisSession {
         index.append_issues(diagnostics.range(base.map_or(0, |s| s.diagnostics.len())..));
+        index.rebuild_groups(&diagnostics, &draft.frames, &draft.packets);
         let summary = index.summary(self.format, source.len(), &draft);
         AnalysisSession {
             stable_revisions: base

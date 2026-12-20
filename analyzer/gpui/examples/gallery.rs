@@ -10,7 +10,7 @@ use analyzer_gpui::{
         divider, heading, icon_button, keycap, outline, primary, segmented,
         slots::RowSlot,
         toggle, tool,
-        workspace::{masthead, navigation_bar, status_strip, view_name, view_tabs},
+        workspace::{masthead, navigation_bar, status_strip, view_tabs},
     },
     design::{
         self, colors,
@@ -292,7 +292,7 @@ impl Render for Gallery {
                 .p_4()
                 .flex()
                 .flex_col()
-                .child(fact("视图", view_name(view)))
+                .child(fact("视图", view.label()))
                 .child(fact(
                     "记录列表",
                     if visible.open(Panel::Records) {

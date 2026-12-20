@@ -58,6 +58,7 @@ pub struct WebRtcSessionNode {
     pub srtp_rtp_fail: Counter,
     pub srtp_rtcp_ok: Counter,
     pub srtp_rtcp_fail: Counter,
+    pub rtcp_parse_fail: Counter,
 
     pub bytes_rate: RateWindow,
     pub sps_pps_updates: Counter,
@@ -87,6 +88,7 @@ impl WebRtcSessionNode {
         WebRtcSignalingSnapshot {
             dtls_setup,
             transport_cc: negotiated.transport_cc,
+            rtcp_rsize: negotiated.rtcp_rsize,
             extmap: WebRtcExtMapSnapshot {
                 mid: negotiated.extmap.mid,
                 abs_send_time: negotiated.extmap.abs_send_time,
@@ -160,6 +162,7 @@ impl WebRtcSessionNode {
             srtp_rtp_fail: Counter::new(),
             srtp_rtcp_ok: Counter::new(),
             srtp_rtcp_fail: Counter::new(),
+            rtcp_parse_fail: Counter::new(),
             bytes_rate: RateWindow::new(),
             sps_pps_updates: Counter::new(),
             twcc_pkts_rx: Counter::new(),
@@ -225,6 +228,7 @@ impl Introspectable for WebRtcSessionNode {
             rtp_auth_fail: self.srtp_rtp_fail.get(),
             rtcp_ok: self.srtp_rtcp_ok.get(),
             rtcp_auth_fail: self.srtp_rtcp_fail.get(),
+            rtcp_parse_fail: self.rtcp_parse_fail.get(),
         });
 
         let rate_kbps = self.bytes_rate.snapshot(now).kbps();

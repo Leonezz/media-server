@@ -80,6 +80,7 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features otlp-config
           check_deps stream-types 'media-core|stream-center|server-utils|codec-[a-z0-9-]+|http|hyper|tower|tokio'
           check_deps stun-server 'webrtc-proto|turn-client|stream-center|codec-common'
+          check_deps moq-proto 'rustls-native-certs|stream-center'
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof'
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof' --features linux-desktop
           cargo check -p analyzer-gpui --no-default-features

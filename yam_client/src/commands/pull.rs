@@ -11,12 +11,33 @@ use crate::{
             stats::{evaluate_assertions, spawn_stats_sink},
         },
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+        validate_timeout,
     },
-    target::{Direction, detect_protocol},
+    target::{Direction, resolve_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<PipelineReport> {
-    let protocol = detect_protocol(&args.source, args.protocol, Direction::Pull)?;
+    let protocol = resolve_protocol(&args.source, args.protocol, Direction::Pull)?;
+    validate_timeout("connect_timeout", global.connect_timeout)?;
+    validate_timeout("idle_timeout", global.idle_timeout)?;
+    if let Some(d) = args.duration {
+        validate_timeout("duration", d)?;
+    }
+    if let Some(d) = args.timeout {
+        validate_timeout("timeout", d)?;
+    }
+    if let Some(d) = args.auto_layer_after {
+        validate_timeout("auto_layer_after", d)?;
+    }
+    if let Some(d) = args.request_keyframe_after {
+        validate_timeout("request_keyframe_after", d)?;
+    }
+    if let Some(d) = args.ice_restart_after {
+        validate_timeout("ice_restart_after", d)?;
+    }
+    for switch in &args.switch_layer_after {
+        validate_timeout("switch_layer_after", switch.after)?;
+    }
     let file = args
         .output
         .as_deref()
@@ -28,6 +49,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         global.tap_out.as_deref(),
     )?;
     let cancel = CancellationToken::new();
+    let setup_guard = cancel.clone().drop_guard();
 
     let pull_cfg = ProtocolPullConfig {
         url: args.source.clone(),
@@ -57,6 +79,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     if let Some(file) = file {
         sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
+    let _ = setup_guard.disarm();
     let pipeline = run_with_tap(
         source,
         sinks,
@@ -118,35 +141,46 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
         assertion_failures: assertion_res.as_ref().err().map(Vec::as_slice),
     };
     let output = super::emit_report("pull", writes_to_stdout, format, &result, |out| {
-        if let Some(s) = stats {
-            writeln!(
-                out,
-                "pull complete: source={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
-                report.source.kind,
-                s.ttff_ms,
-                s.video_codec,
-                s.video_frames,
-                s.video_keyframes,
-                s.audio_codec,
-                s.audio_frames,
-                s.layers_seen,
-                s.bytes_total,
-                report.elapsed_ms,
-            )?;
-        }
-        if let Some(capture_sink) = report.sinks.get(1) {
-            writeln!(
-                out,
-                "{} capture: target={} frames={} bytes={}",
-                capture_sink.kind,
-                capture_sink.target.as_deref().unwrap_or("-"),
-                capture_sink.frames_consumed,
-                capture_sink.bytes_sent,
-            )?;
-        }
-        Ok(())
+        write_pull_summary(out, &report)
     });
     super::finish_report(assertion_res.map_err(ClientError::AssertionFailed), output)
+}
+
+fn write_pull_summary(
+    out: &mut dyn std::io::Write,
+    report: &PipelineReport,
+) -> std::io::Result<()> {
+    let stats = report.sinks[0].stats.as_ref();
+    let rx_bytes = super::format_optional_bytes(report.source.bytes_received);
+    if let Some(s) = stats {
+        writeln!(
+            out,
+            "pull complete: source={} rx_frames={} rx_bytes={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
+            report.source.kind,
+            report.source.frames_emitted,
+            rx_bytes,
+            s.ttff_ms,
+            s.video_codec,
+            s.video_frames,
+            s.video_keyframes,
+            s.audio_codec,
+            s.audio_frames,
+            s.layers_seen,
+            s.bytes_total,
+            report.elapsed_ms,
+        )?;
+    }
+    if let Some(capture_sink) = report.sinks.get(1) {
+        writeln!(
+            out,
+            "{} capture: target={} frames={} bytes={}",
+            capture_sink.kind,
+            capture_sink.target.as_deref().unwrap_or("-"),
+            capture_sink.frames_consumed,
+            capture_sink.bytes_sent,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -243,5 +277,44 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"previous");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pull_text_summary_reports_rx_frames_and_rx_bytes() {
+        use crate::pipeline::{SinkReport, SourceReport, sinks::stats::StatsSnapshot};
+
+        let report = PipelineReport {
+            source: SourceReport {
+                kind: "whep".into(),
+                frames_emitted: 12,
+                bytes_received: Some(4096),
+                ..Default::default()
+            },
+            sinks: vec![SinkReport {
+                kind: "stats".into(),
+                frames_consumed: 10,
+                bytes_sent: 2048,
+                stats: Some(StatsSnapshot {
+                    ttff_ms: Some(45),
+                    video_codec: Some("H264".into()),
+                    video_frames: 5,
+                    video_keyframes: 1,
+                    audio_codec: Some("OPUS".into()),
+                    audio_frames: 5,
+                    bytes_total: 2048,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            frames_forwarded: 10,
+            elapsed_ms: 300,
+        };
+        let mut buf = Vec::new();
+        write_pull_summary(&mut buf, &report).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains("source=whep rx_frames=12 rx_bytes=4096"),
+            "{text}"
+        );
     }
 }

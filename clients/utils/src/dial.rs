@@ -54,10 +54,14 @@ impl<'a> Dialer<'a> {
         port: u16,
         tap: &mut T,
     ) -> ClientUtilsResult<ConnectedStream> {
+        let tls_cfg = self
+            .tls
+            .map(ClientTlsConfig::build_rustls_config)
+            .transpose()?;
         let start = Instant::now();
         let deadline = tokio::time::Instant::now()
             .checked_add(self.timeout)
-            .ok_or(ClientUtilsError::DialTimeout(DialStage::Resolve))?;
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let addresses: Vec<_> = stage(deadline, DialStage::Resolve, lookup_host((host, port)))
             .await?
             .collect();
@@ -82,11 +86,11 @@ impl<'a> Dialer<'a> {
                 }),
             );
         }
-        let stream = if let Some(tls) = self.tls {
+        let stream = if let Some(rustls_cfg) = tls_cfg {
             let tls = stage(
                 deadline,
                 DialStage::Tls,
-                RustlsClientStream::connect_with_tap(tcp, host, tls.build_rustls_config(), tap),
+                RustlsClientStream::connect_with_tap(tcp, host, rustls_cfg, tap),
             )
             .await?;
             TransportStream::Tls(Box::new(tls))
@@ -273,5 +277,13 @@ mod tests {
             err,
             Err(ClientUtilsError::DialTimeout(DialStage::Resolve))
         ));
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_timeout_returns_invalid_timeout_not_dns_timeout() {
+        let err = Dialer::new(Duration::MAX, None)
+            .connect("127.0.0.1", 1, &mut NoopTap)
+            .await;
+        assert!(matches!(err, Err(ClientUtilsError::InvalidTimeout)));
     }
 }

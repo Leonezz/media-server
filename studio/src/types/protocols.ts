@@ -244,17 +244,41 @@ export type RtspTrackTransportSnapshot =
       rtcp_channel: number;
     };
 
+export type RtspUdpDropReason = 'queue_expired' | 'send_timeout' | 'short' | 'failed';
+
+export interface RtspUdpDropSample {
+  reason: RtspUdpDropReason;
+  track_index: number;
+  is_rtcp: boolean;
+  ssrc?: number;
+  sequence_number?: number;
+  rtp_timestamp?: number;
+  queue_age_ms: number;
+  queue_depth: number;
+  enqueued_depth: number;
+}
+
+export interface RtspUdpDropStats {
+  queue_expired: number;
+  send_timeout: number;
+  short: number;
+  failed: number;
+  last_drop?: RtspUdpDropSample;
+}
+
 export type RtspTrackDirectionSnapshot =
   | {
       direction: 'record';
       rtp?: RtpInboundTrackSnapshot;
       inband_config_updates: number;
+      udp_drops?: RtspUdpDropStats;
     }
   | {
       direction: 'play';
       rtp?: RtpOutboundTrackSnapshot;
       pipeline_latency: LatencyStats;
       delivery_stall?: StallStats;
+      udp_drops?: RtspUdpDropStats;
     };
 
 export interface RtspTrackSnapshot {

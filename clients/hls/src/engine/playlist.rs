@@ -1,10 +1,15 @@
 //! Reconcile each playlist window with committed segment and part progress.
+use std::{collections::VecDeque, time::Duration};
+
 use super::{
     HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_DELAY, PendingReload,
     PlaylistProgress, Step, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
 };
 use crate::errors::{HlsClientError, HlsClientResult, PlaylistError};
-use hls_formats::{playlist::MediaPlaylist, types::PreloadHintType};
+use hls_formats::{
+    playlist::MediaPlaylist,
+    types::{PartialSegment, PreloadHintType},
+};
 use httpfmp4_client::segmented::reload_duration;
 use url::Url;
 
@@ -26,79 +31,77 @@ impl HlsPullEngine {
     ) -> HlsClientResult<()> {
         let mode = self.mode;
         let ordered = self.require_complete;
+        let split = self.audio.is_some();
         let Some(track) = self.track_mut(role) else {
             return Ok(());
         };
-        let plan = track.plan_playlist(mode, ordered, fetched_url, media);
+        let plan = track.plan_playlist(mode, ordered, split, fetched_url, media)?;
+        if let Some((epoch, stale)) = track.waiting_for_init.take()
+            && plan.actions.is_empty()
+            && !track.is_finished()
+        {
+            if stale + 1 >= super::MAX_STALE_INIT_RELOADS {
+                return Err(PlaylistError::MissingRenditionInit {
+                    discontinuity: epoch,
+                }
+                .into());
+            }
+            track.waiting_for_init = Some((epoch, stale + 1));
+        }
         self.queue.retain(|a| a.role() != Some(role));
-        self.commit_plan(plan?);
+        self.commit_plan(plan);
         Ok(())
     }
 
     pub(super) fn commit_plan(&mut self, plan: TrackPlan) {
         self.segments_skipped += plan.skipped_segments;
         self.parts_skipped += plan.skipped_parts;
-        // Separate queued control requests from media/init steps so a pending
-        // reload or switch request never disables discontinuity-aware merging.
-        let mut requests = Vec::new();
-        let mut queued = std::collections::VecDeque::new();
-        for step in self.queue.drain(..) {
-            if matches!(step, Step::Request(_)) {
-                requests.push(step);
-            } else {
-                queued.push_back(step);
-            }
-        }
-        self.queue.extend(requests);
-        if queued.is_empty() || plan.actions.is_empty() {
-            self.queue.extend(queued);
+        if self.queue.is_empty() || plan.actions.is_empty() {
             self.queue.extend(plan.actions);
             return;
         }
-        // Order merged steps by (discontinuity_sequence, epoch_duration_secs, !is_init),
-        // resetting epoch duration at each discontinuity so #EXTINF micro-drift
-        // cannot schedule media from disc N+1 ahead of the companion init for disc N+1.
-        let step_key = |step: &Step, cur_disc: Option<u64>, epoch_time: f64| -> (u64, f64, bool) {
-            let disc = step.discontinuity_sequence().unwrap_or(0);
-            let eff_time = if cur_disc == Some(disc) {
-                epoch_time
+        // A pending control request keeps priority but does not disable
+        // interleaving of the remaining initialization and media steps.
+        let (requests, queued): (VecDeque<_>, VecDeque<_>) = self
+            .queue
+            .drain(..)
+            .partition(|step| matches!(step, Step::Request(_)));
+        self.queue.extend(requests);
+        self.queue.reserve(queued.len() + plan.actions.len());
+        let mut queued = timed_steps(queued).peekable();
+        let mut incoming = timed_steps(plan.actions).peekable();
+        while let (Some((a, _)), Some((b, _))) = (queued.peek(), incoming.peek()) {
+            let next = if a <= b {
+                queued.next()
             } else {
-                0.0
+                incoming.next()
             };
-            (disc, eff_time, !matches!(step, Step::Init { .. }))
-        };
-        let advance = |step: &Step, cur_disc: &mut Option<u64>, epoch_time: &mut f64| {
-            let disc = step.discontinuity_sequence().unwrap_or(0);
-            if *cur_disc != Some(disc) {
-                *cur_disc = Some(disc);
-                *epoch_time = 0.0;
-            }
-            *epoch_time += step.duration_secs();
-        };
-        let mut incoming = plan.actions.into_iter().peekable();
-        self.queue.reserve(queued.len() + incoming.len());
-        let (mut queued_disc, mut queued_time) = (None, 0.0);
-        let (mut incoming_disc, mut incoming_time) = (None, 0.0);
-        while let (Some(a), Some(b)) = (queued.front(), incoming.peek()) {
-            let (ad, at, ai) = step_key(a, queued_disc, queued_time);
-            let (bd, bt, bi) = step_key(b, incoming_disc, incoming_time);
-            let ord = ad
-                .cmp(&bd)
-                .then_with(|| at.total_cmp(&bt))
-                .then_with(|| ai.cmp(&bi));
-            if ord != std::cmp::Ordering::Greater {
-                let step = queued.pop_front().unwrap();
-                advance(&step, &mut queued_disc, &mut queued_time);
-                self.queue.push_back(step);
-            } else {
-                let step = incoming.next().unwrap();
-                advance(&step, &mut incoming_disc, &mut incoming_time);
-                self.queue.push_back(step);
-            }
+            self.queue.push_back(next.unwrap().1);
         }
-        self.queue.extend(queued);
-        self.queue.extend(incoming);
+        self.queue
+            .extend(queued.chain(incoming).map(|(_, step)| step));
     }
+}
+
+/// EXTINF rounding in one discontinuity cannot affect the next. Both
+/// initializations precede media at the same position in the new epoch.
+fn timed_steps(
+    steps: impl IntoIterator<Item = Step>,
+) -> impl Iterator<Item = ((u64, Duration, bool), Step)> {
+    let mut epoch = None;
+    let mut time = Duration::ZERO;
+    steps.into_iter().map(move |step| {
+        let disc = step
+            .discontinuity_sequence()
+            .expect("control requests precede media");
+        if epoch != Some(disc) {
+            epoch = Some(disc);
+            time = Duration::ZERO;
+        }
+        let key = (disc, time, !matches!(step, Step::Init { .. }));
+        time = time.saturating_add(Duration::from_secs_f64(step.duration_secs()));
+        (key, step)
+    })
 }
 
 impl HlsTrackState {
@@ -106,6 +109,7 @@ impl HlsTrackState {
         &mut self,
         mode: HlsPullMode,
         require_complete: bool,
+        split: bool,
         fetched_url: &Url,
         media: &MediaPlaylist,
     ) -> HlsClientResult<TrackPlan> {
@@ -194,6 +198,17 @@ impl HlsTrackState {
             self.reloaded_for_skip = false;
         }
 
+        // Check the complete window once before installing the snapshot.
+        // Consumption and switches can then use integer durations directly.
+        let valid_parts = |parts: &[PartialSegment]| prefix_duration(parts, parts.len()).is_some();
+        if !valid_parts(&media.trailing_parts)
+            || media.segments.iter().any(|seg| {
+                Duration::try_from_secs_f64(seg.duration).is_err() || !valid_parts(&seg.parts)
+            })
+        {
+            return Err(PlaylistError::MediaDurationOverflow.into());
+        }
+
         self.last_media = Some((fetched_url.clone(), media.clone()));
 
         let mut new_actions: Vec<Step> = Vec::new();
@@ -202,12 +217,6 @@ impl HlsTrackState {
         self.reload_interval = if use_ll { part } else { target };
 
         for seg in &media.segments {
-            self.known_segment_durations
-                .insert(seg.sequence, seg.duration.max(0.0));
-            for (idx, p) in seg.parts.iter().enumerate() {
-                self.known_part_durations
-                    .insert((seg.sequence, idx as u32), p.duration.max(0.0));
-            }
             if !seg.parts.is_empty() {
                 let cnt = seg.parts.len() as u32;
                 self.known_segment_part_counts.insert(seg.sequence, cnt);
@@ -216,11 +225,6 @@ impl HlsTrackState {
                 }
             }
         }
-        for (idx, p) in media.trailing_parts.iter().enumerate() {
-            self.known_part_durations
-                .insert((trailing_msn, idx as u32), p.duration.max(0.0));
-        }
-
         // Detect uncompleted segments or partial segments that slid out of the reloaded
         // playlist window BEFORE pruning retry state!
         if self.initial_sync_done {
@@ -356,12 +360,6 @@ impl HlsTrackState {
             .retain(|&(msn, _)| msn >= min_window_msn);
         self.known_segment_part_counts
             .retain(|&seq, _| seq >= min_window_msn);
-        self.known_segment_durations
-            .retain(|&seq, _| seq >= min_window_msn);
-        self.known_part_durations
-            .retain(|&(msn, _), _| msn >= min_window_msn);
-        self.counted_segment_durations
-            .retain(|&seq, _| seq >= min_window_msn);
         self.missing_segment_attempts
             .retain(|&seq, _| seq >= min_window_msn);
         self.missing_part_attempts
@@ -376,13 +374,13 @@ impl HlsTrackState {
         let advanced = self.last_progress != Some(current_progress);
         self.last_progress = Some(current_progress);
 
-        let mut plan = SegmentPlan::new(fetched_url, media, self)?;
+        let mut plan = SegmentPlan::new(fetched_url, media, self, split)?;
         if use_ll {
             plan.schedule_ll_track(self, media, trailing_msn, &mut new_actions)?;
         } else {
             plan.schedule_standard_track(self, media, &mut new_actions)?;
         }
-        plan.push_initial_map_if_missing(self, media, &mut new_actions);
+        plan.plan_empty_init(self, &mut new_actions);
         let final_disc_seq = plan.discontinuity_sequence();
         plan.finish_map_tracking(self);
         self.observed_discontinuity_sequence =
@@ -418,6 +416,23 @@ impl HlsTrackState {
             skipped_parts: newly_skipped_parts,
         })
     }
+}
+
+pub(super) fn prefix_duration(parts: &[PartialSegment], count: usize) -> Option<Duration> {
+    parts
+        .get(..count)?
+        .iter()
+        .try_fold(Duration::ZERO, |sum, p| {
+            sum.checked_add(Duration::try_from_secs_f64(p.duration).ok()?)
+        })
+}
+
+pub(super) fn parts_at(media: &MediaPlaylist, msn: u64) -> Option<&[PartialSegment]> {
+    if let Ok(index) = media.segments.binary_search_by_key(&msn, |s| s.sequence) {
+        return Some(&media.segments[index].parts);
+    }
+    (!media.trailing_parts.is_empty() && compute_trailing_msn(media) == msn)
+        .then_some(&media.trailing_parts)
 }
 
 pub(super) fn compute_trailing_msn(media: &MediaPlaylist) -> u64 {
