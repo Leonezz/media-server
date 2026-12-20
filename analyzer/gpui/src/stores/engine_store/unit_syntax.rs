@@ -1102,10 +1102,13 @@ mod tests {
         store
             .engine
             .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(0))));
-        let units = store.active_tab().session.frames[0].sub_units.clone();
+        // The record also indexes the sequence header nested inside the
+        // configuration OBU. Only the picture action owns the three coded OBUs.
+        let graph = store.active_tab().session.presentation();
+        let action = graph.action(graph.displays()[0].trigger).unwrap();
+        let [header, left, right]: [_; 3] = action.units.as_slice().try_into().unwrap();
         let original = store.active_tab().inspect_view.clone().unwrap();
-        for (tile, byte) in [(1, 1496), (0, 970)] {
-            let unit = units[3 + tile];
+        for (tile, unit, byte) in [(1, right, 1496), (0, left, 970)] {
             let tab = store.active_tab();
             let pre = tab.inspect_view.as_ref().unwrap();
             let region = pre.region_for_unit(&tab.session, unit).unwrap();
@@ -1115,6 +1118,7 @@ mod tests {
                     .any(|r| r.id == region.branch && r.deferred)
             );
             let pos = BitPos::new(byte, 4);
+            assert!(pre.tree.get(region.branch).unwrap().span.contains_bit(pos));
             store.engine.reduce(AppCommand::SelectBit(pos));
             complete(&mut store);
             let tab = store.active_tab();
@@ -1122,6 +1126,8 @@ mod tests {
             assert_eq!(after.raw_bytes, original.raw_bytes);
             assert!(after.unit_loaded(unit));
             assert_eq!(after.unit_error(unit), None);
+            assert!(!after.unit_loaded(header));
+            assert_eq!(after.unit_loaded(left), tile == 0);
             let selected = after
                 .tree
                 .get(tab.selection.selected_node_id.unwrap())
@@ -1136,8 +1142,7 @@ mod tests {
             );
         }
         let view = store.active_tab().inspect_view.as_ref().unwrap();
-        assert!(units[3..].iter().all(|&unit| view.unit_loaded(unit)));
-        assert!(!view.unit_loaded(units[2]));
+        assert!(view.unit_loaded(left) && view.unit_loaded(right));
     }
 
     #[test]
