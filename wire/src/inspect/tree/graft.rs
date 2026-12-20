@@ -5,9 +5,11 @@
 //! mutation goes through [`SyntaxTree::try_graft`] so these limits keep a single owner.
 use std::{borrow::Cow, ops::Range};
 
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
 use super::{
-    BitCoding, BitSpan, FieldDescriptor, NodeId, NodeStatus, SyntaxAttachment, SyntaxDiagnostic,
-    SyntaxNode, SyntaxTree, SyntaxValue,
+    BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, NodeId, NodeStatus, SyntaxAttachment,
+    SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
     builder::{MAX_DEPTH, Usage, display_bytes},
     record_escape_sorted,
 };
@@ -51,6 +53,17 @@ pub enum GraftError {
     Budget,
 }
 
+impl Diagnostic for GraftError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::UnknownParent => reason!("wire.graft.unknown_parent"),
+            Self::UnknownRoot => reason!("wire.graft.unknown_root"),
+            Self::Depth => reason!("wire.graft.depth_budget"),
+            Self::Budget => reason!("wire.graft.output_budget"),
+        })
+    }
+}
+
 impl SyntaxTree {
     /// Append `graft` beneath `parent` only if the whole batch fits the remaining budgets.
     ///
@@ -65,6 +78,9 @@ impl SyntaxTree {
         let first = NodeId(self.nodes.len() as u32);
         match graft {
             Graft::Nodes(nodes) => {
+                if nodes.is_empty() {
+                    return Ok(first..first);
+                }
                 let depth = parent_depth.saturating_add(1);
                 let mut extra = Usage {
                     nodes: nodes.len(),
@@ -95,6 +111,9 @@ impl SyntaxTree {
                 roots,
                 byte_shift,
             } => {
+                if roots.is_empty() {
+                    return Ok(first..first);
+                }
                 let plan = SelectionPlan::new(tree, roots, parent_depth)?;
                 let mut extra = Usage::default();
                 let mut max_depth = parent_depth;
@@ -181,7 +200,17 @@ impl SyntaxTree {
                 record_escape_sorted(&mut self.ebsp_escapes, esc.saturating_add(byte_shift));
             }
         }
-        self.output_budget_exhausted |= src.output_budget_exhausted;
+        if src.output_budget_exhausted {
+            self.output_budget_exhausted = true;
+            if !self.has_budget_diagnostic() {
+                let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
+                self.diagnostics.push(SyntaxDiagnostic {
+                    node_id: NodeId(0),
+                    span: BitSpan::empty(end, BitOrder::Msb0),
+                    message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
+                });
+            }
+        }
     }
 }
 
@@ -195,6 +224,40 @@ struct SelectionPlan {
 
 impl SelectionPlan {
     fn new(src: &SyntaxTree, roots: &[NodeId], parent_depth: u16) -> Result<Self, GraftError> {
+        let mut requested = vec![false; src.nodes.len()];
+        for &r in roots {
+            if src.get(r).is_none() {
+                return Err(GraftError::UnknownRoot);
+            }
+            requested[r.index()] = true;
+        }
+        // Keep only top-level, deduplicated roots so a nested ancestor+descendant pair stays
+        // attached under its ancestor with consistent depth instead of being reparented.
+        let mut added = vec![false; src.nodes.len()];
+        let mut effective_roots = Vec::with_capacity(roots.len());
+        for &r in roots {
+            if added[r.index()] {
+                continue;
+            }
+            let mut covered_by_ancestor = false;
+            let mut cur = src.nodes[r.index()].parent;
+            let mut steps = 0usize;
+            while let Some(pid) = cur {
+                if steps >= src.nodes.len() {
+                    break;
+                }
+                steps += 1;
+                if requested.get(pid.index()).copied().unwrap_or(false) {
+                    covered_by_ancestor = true;
+                    break;
+                }
+                cur = src.get(pid).and_then(|n| n.parent);
+            }
+            if !covered_by_ancestor {
+                added[r.index()] = true;
+                effective_roots.push(r);
+            }
+        }
         let mut children: Vec<Vec<NodeId>> = vec![Vec::new(); src.nodes.len()];
         for n in &src.nodes {
             if let Some(p) = n.parent
@@ -205,11 +268,8 @@ impl SelectionPlan {
         }
         let mut selected = vec![false; src.nodes.len()];
         let mut order = Vec::new();
-        let mut stack: Vec<(NodeId, u16)> = Vec::with_capacity(roots.len());
-        for &r in roots.iter().rev() {
-            if src.get(r).is_none() {
-                return Err(GraftError::UnknownRoot);
-            }
+        let mut stack: Vec<(NodeId, u16)> = Vec::with_capacity(effective_roots.len());
+        for &r in effective_roots.iter().rev() {
             stack.push((r, parent_depth.saturating_add(1)));
         }
         while let Some((id, depth)) = stack.pop() {
@@ -224,7 +284,7 @@ impl SelectionPlan {
         Ok(Self {
             order,
             selected,
-            roots: roots.to_vec(),
+            roots: effective_roots,
         })
     }
 
@@ -396,5 +456,99 @@ mod tests {
         assert_eq!(tree.diagnostics.len(), 1);
         assert_eq!(tree.diagnostics[0].node_id, NodeId(2));
         assert_eq!(tree.diagnostics[0].span.byte_range(), 104..105);
+    }
+
+    #[test]
+    fn selected_graft_handles_nested_and_duplicate_roots_preserving_depth_invariant() {
+        let mut src = SyntaxTree::default();
+        src.nodes.push(node(0, None, 0));
+        src.nodes.push(node(1, Some(0), 1));
+        src.nodes.push(node(2, Some(1), 2));
+        src.nodes.push(node(3, Some(2), 3));
+
+        for roots in [
+            vec![NodeId(1), NodeId(2)],
+            vec![NodeId(2), NodeId(1)],
+            vec![NodeId(1), NodeId(1), NodeId(3)],
+        ] {
+            let mut tree = SyntaxTree::default();
+            tree.nodes.push(node(0, None, 0));
+            let added = tree
+                .try_graft(
+                    NodeId(0),
+                    Graft::Selected {
+                        tree: &src,
+                        roots: &roots,
+                        byte_shift: 0,
+                    },
+                )
+                .unwrap();
+            assert_eq!(added, NodeId(1)..NodeId(4));
+            for n in &tree.nodes[1..] {
+                let p = tree.get(n.parent.unwrap()).unwrap();
+                assert_eq!(n.depth, p.depth + 1, "broken depth invariant at {:?}", n.id);
+            }
+            assert_eq!(tree.nodes[1].parent, Some(NodeId(0)));
+            assert_eq!(tree.nodes[2].parent, Some(NodeId(1)));
+            assert_eq!(tree.nodes[3].parent, Some(NodeId(2)));
+        }
+    }
+
+    #[test]
+    fn selected_graft_propagates_budget_diagnostic_when_root_is_excluded() {
+        let mut src = SyntaxTree::default();
+        src.nodes.push(node(0, None, 0));
+        src.nodes.push(node(1, Some(0), 1));
+        src.output_budget_exhausted = true;
+        src.diagnostics.push(SyntaxDiagnostic {
+            node_id: NodeId(0),
+            span: BitSpan::empty(BitPos::from_byte(0), BitOrder::Msb0),
+            message: super::super::BUDGET_EXHAUSTED_MESSAGE.into(),
+        });
+
+        let mut tree = SyntaxTree::default();
+        tree.nodes.push(node(0, None, 0));
+        tree.try_graft(
+            NodeId(0),
+            Graft::Selected {
+                tree: &src,
+                roots: &[NodeId(1)],
+                byte_shift: 0,
+            },
+        )
+        .unwrap();
+        assert!(tree.output_budget_exhausted);
+        assert!(tree.has_budget_diagnostic());
+        assert_eq!(
+            tree.diagnostics
+                .iter()
+                .filter(|d| d.message == super::super::BUDGET_EXHAUSTED_MESSAGE)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_graft_at_max_depth_succeeds_without_mutating_tree() {
+        let mut tree = SyntaxTree::default();
+        tree.nodes.push(node(0, None, 0));
+        tree.nodes.push(node(1, Some(0), MAX_DEPTH as u16 - 1));
+        let src = SyntaxTree::default();
+        assert_eq!(
+            tree.try_graft(NodeId(1), Graft::Nodes(&[])),
+            Ok(NodeId(2)..NodeId(2))
+        );
+        assert_eq!(
+            tree.try_graft(
+                NodeId(1),
+                Graft::Selected {
+                    tree: &src,
+                    roots: &[],
+                    byte_shift: 0,
+                }
+            ),
+            Ok(NodeId(2)..NodeId(2))
+        );
+        assert_eq!(tree.nodes.len(), 2);
     }
 }

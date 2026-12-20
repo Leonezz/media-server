@@ -376,7 +376,7 @@ impl SyntaxTreeBuilder {
         before_byte: u32,
         subtree: SyntaxTree,
     ) -> u32 {
-        if parent == OMITTED {
+        if parent == OMITTED || subtree.nodes.is_empty() {
             return 0;
         }
         let Some(parent_depth) = self.tree.get(parent).map(|n| usize::from(n.depth)) else {

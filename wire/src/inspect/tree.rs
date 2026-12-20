@@ -320,7 +320,7 @@ impl SyntaxTree {
     pub(crate) fn has_budget_diagnostic(&self) -> bool {
         self.diagnostics
             .iter()
-            .any(|d| d.node_id == NodeId(0) && d.message == BUDGET_EXHAUSTED_MESSAGE)
+            .any(|d| d.message == BUDGET_EXHAUSTED_MESSAGE)
     }
 
     /// Total number of repeated table entries covered by unexpanded omitted ranges.

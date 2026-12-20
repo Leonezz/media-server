@@ -17,6 +17,7 @@ use wire_codec::{
     InspectOptions, InspectReport, NodeId, NodeStatus, PendingNode, SyntaxTree, SyntaxValue,
     TableSelection, TableWindow, WireInspect, WireInspectWith,
 };
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
     boxes::{
@@ -187,6 +188,24 @@ pub enum ExpandError {
     Graft(#[from] GraftError),
 }
 
+impl Diagnostic for ExpandError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::NotExpandable => reason!("mp4.expand.not_expandable"),
+            Self::OutOfBounds => reason!("mp4.expand.out_of_bounds"),
+            Self::IrregularStride => reason!("mp4.expand.irregular_stride"),
+            Self::UnknownTable => reason!("mp4.expand.unknown_table"),
+            Self::WindowIncomplete { start, end, source } => {
+                if let Some(reason) = source.as_ref().and_then(Diagnostic::diagnostic) {
+                    return Some(reason);
+                }
+                reason!("mp4.expand.window_incomplete", start = *start, end = *end)
+            }
+            Self::Graft(err) => return err.diagnostic(),
+        })
+    }
+}
+
 /// What one successful expansion step added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandOutcome {
@@ -262,13 +281,13 @@ fn uint_child(tree: &SyntaxTree, parent: NodeId, name: &str) -> Option<u64> {
     }
 }
 
-/// The child box that contains a table scope: `child_box > box_payload > <table>`.
-fn enclosing_child_box(tree: &SyntaxTree, table_scope: NodeId) -> Option<NodeId> {
+/// The box that contains a table scope: `(child_box | mp4_box) > box_payload > <table>`.
+fn enclosing_box(tree: &SyntaxTree, table_scope: NodeId) -> Option<NodeId> {
     let payload = tree
         .get(tree.get(table_scope)?.parent?)
         .filter(|n| n.name() == "box_payload")?;
     tree.get(payload.parent?)
-        .filter(|n| n.name() == "child_box")
+        .filter(|n| matches!(n.name(), "child_box" | "mp4_box"))
         .map(|n| n.id)
 }
 
@@ -284,11 +303,11 @@ fn declared_table_range(tree: &SyntaxTree, table_scope: NodeId, raw_len: usize) 
     if scope.parent.is_none() {
         return span.start..raw_len;
     }
-    let Some(child_box) = enclosing_child_box(tree, table_scope) else {
+    let Some(enclosing) = enclosing_box(tree, table_scope) else {
         return span.start..span.end.min(raw_len);
     };
-    let box_start = tree.nodes[child_box.index()].span.byte_range().start;
-    let end = child_named(tree, child_box, "box_header").and_then(|header| {
+    let box_start = tree.nodes[enclosing.index()].span.byte_range().start;
+    let end = child_named(tree, enclosing, "box_header").and_then(|header| {
         let total = match uint_child(tree, header.id, "size")? {
             0 => return Some(raw_len),
             1 => uint_child(tree, header.id, "largesize")?,
@@ -300,7 +319,7 @@ fn declared_table_range(tree: &SyntaxTree, table_scope: NodeId, raw_len: usize) 
 }
 
 fn is_co64_scope(tree: &SyntaxTree, table_scope: NodeId, stride: usize) -> bool {
-    enclosing_child_box(tree, table_scope)
+    enclosing_box(tree, table_scope)
         .and_then(|id| {
             tree.nodes[id.index()]
                 .meaning
@@ -352,6 +371,7 @@ fn plan_expansion(
         .and_then(|abs| abs.checked_sub(table.start))
         .ok_or(ExpandError::IrregularStride)?;
     u32::try_from(table.start).map_err(|_| ExpandError::OutOfBounds)?;
+    u32::try_from(table.end).map_err(|_| ExpandError::OutOfBounds)?;
 
     if count > page.get() {
         // A fan-out of at least two keeps `page == 1` from emitting every entry at once.
@@ -554,6 +574,25 @@ pub enum TableQueryError {
     MissingField { index: u32, field: String },
 }
 
+impl Diagnostic for TableQueryError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::NotATableQuery => reason!("mp4.query.not_a_table_query"),
+            Self::Ambiguous { candidates } => {
+                reason!("mp4.query.ambiguous", candidates = candidates.len())
+            }
+            Self::OutOfRange { start, end, total } => reason!(
+                "mp4.query.out_of_range",
+                start = *start,
+                end = *end,
+                total = *total
+            ),
+            Self::Unavailable { index } => reason!("mp4.query.unavailable", index = *index),
+            Self::MissingField { index, .. } => reason!("mp4.query.missing_field", index = *index),
+        })
+    }
+}
+
 /// Why a path query could not be fully materialized.
 #[derive(Debug, thiserror::Error)]
 pub enum PathExpandError {
@@ -565,6 +604,21 @@ pub enum PathExpandError {
     Expand(#[from] ExpandError),
     #[error("path expansion did not converge")]
     StepLimit,
+}
+
+impl Diagnostic for PathExpandError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::Query(err) => err.diagnostic(),
+            Self::RangeTooLarge { requested, max } => Some(reason!(
+                "mp4.expand.range_too_large",
+                requested = *requested,
+                max = *max
+            )),
+            Self::Expand(err) => err.diagnostic(),
+            Self::StepLimit => Some(reason!("mp4.expand.step_limit")),
+        }
+    }
 }
 
 fn strip_root_prefix<'a>(tree: &SyntaxTree, query: &'a str) -> &'a str {
@@ -718,6 +772,7 @@ fn check_query(
     let children = child_index(tree);
     let len = entries.len();
     let mut found: Vec<Option<NodeId>> = vec![None; len];
+    let mut covered = vec![false; len];
     let mut pending = Vec::new();
     for n in &tree.nodes {
         if n.name() != field || !is_entry_like(n) {
@@ -737,12 +792,18 @@ fn check_query(
                     && entries.start < end_index
                 {
                     pending.push(n.id);
+                    let lo = start_index.max(entries.start);
+                    let hi = end_index.min(entries.end);
+                    for idx in lo..hi {
+                        covered[(idx - entries.start) as usize] = true;
+                    }
                 }
             }
             _ => {
                 let Some(idx) = n.index else { continue };
                 if entries.contains(&idx) {
                     found[(idx - entries.start) as usize] = Some(n.id);
+                    covered[(idx - entries.start) as usize] = true;
                 }
             }
         }
@@ -753,6 +814,11 @@ fn check_query(
             start: entries.start,
             end: entries.end,
             total,
+        });
+    }
+    if let Some(offset) = covered.iter().position(|&ok| !ok) {
+        return Err(TableQueryError::Unavailable {
+            index: entries.start + offset as u32,
         });
     }
     if pending.is_empty() {
@@ -804,6 +870,18 @@ pub fn resolve_table_query(tree: &SyntaxTree, query: &str) -> Result<TableQuery,
                 .copied()
                 .filter(|&s| table_len(tree, s, field) >= end)
                 .collect();
+            if fitting.is_empty() {
+                let max_total = scopes
+                    .iter()
+                    .map(|&s| table_len(tree, s, field))
+                    .max()
+                    .unwrap_or(0);
+                return Err(TableQueryError::OutOfRange {
+                    start,
+                    end,
+                    total: max_total,
+                });
+            }
             if fitting.len() == 1 {
                 scopes = fitting;
             }

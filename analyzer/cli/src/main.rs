@@ -17,7 +17,7 @@ use tracing_subscriber::{
     EnvFilter, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
 };
 use wire_codec::{BitHit, BitPos, DEFAULT_TABLE_INLINE_LIMIT, SyntaxValue};
-use yams_diagnostics::{DiagnosticReport, reason, with_context};
+use yams_diagnostics::{Diagnostic, DiagnosticReport, reason, with_context};
 
 #[derive(Parser)]
 #[command(
@@ -449,15 +449,26 @@ fn render_inspect_report(
 
 /// Render an expansion failure, keeping its typed source chain in the safe report.
 fn expand_error(what: &str, err: &Mp4ExpandError) -> AnalyzerError {
-    let report = DiagnosticReport::capture(err);
+    let report = DiagnosticReport::capture(err)
+        .with_fallback(err.diagnostic_or("analyzer.mp4.expand_failed"));
     AnalyzerError::InvalidRange(format!("{what}: {err} ({report})"))
+}
+
+fn is_box_wrapper_segment(seg: &str) -> bool {
+    seg == "box_payload"
+        || seg == "child_box"
+        || seg
+            .strip_prefix("child_box[")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|idx| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// At most this many qualified `--expand` / `--byte` hints are printed.
 const MAX_HINTS: usize = 3;
 
-/// One hint per table with omitted entries, using the table's full logical path so the
-/// suggested command is unambiguous when several tracks carry large tables.
+/// One hint per table with omitted entries, using the table's full logical path (with
+/// `box_payload` / `child_box[i]` wrappers stripped) so the suggested command is concise
+/// and unambiguous when several tracks carry large tables.
 fn navigation_hints(view: &analyzer_core::InspectView) -> Vec<String> {
     let tree = &view.tree;
     let mut seen = Vec::new();
@@ -484,7 +495,12 @@ fn navigation_hints(view: &analyzer_core::InspectView) -> Vec<String> {
             );
             break;
         }
-        let scope_path = tree.logical_node_path(scope);
+        let scope_path = tree
+            .logical_node_path(scope)
+            .split('.')
+            .filter(|seg| !seg.is_empty() && !is_box_wrapper_segment(seg))
+            .collect::<Vec<_>>()
+            .join(".");
         let prefix = if scope_path.is_empty() {
             range.name().to_owned()
         } else {
@@ -1066,16 +1082,29 @@ mod tests {
         );
         assert!(
             default_txt.lines().any(|l| l.starts_with("Hint:")
-                && l.contains("tracks[0]")
-                && l.contains("ctts.entries[")),
+                && l.contains("tracks[0].mdia.minf.stbl.ctts.entries[")
+                && !l.contains("box_payload")),
             "{default_txt}"
         );
 
-        // A nonexistent trailing field or an out-of-range entry is an error, not silent success.
-        for bad in [
-            "ctts.entries[16242].nonexistent",
-            "ctts.entries[16243]",
-            "ctts.entries[0..5000]",
+        // A nonexistent trailing field or an out-of-range entry is an error with a concrete
+        // cause and diagnostic code, never "unclassified".
+        for (bad, expected_msg, expected_code) in [
+            (
+                "ctts.entries[16242].nonexistent",
+                "has no field 'nonexistent'",
+                "mp4.query.missing_field",
+            ),
+            (
+                "ctts.entries[16243]",
+                "exceed the table length 16243",
+                "mp4.query.out_of_range",
+            ),
+            (
+                "ctts.entries[0..5000]",
+                "at most",
+                "mp4.expand.range_too_large",
+            ),
         ] {
             let err = render_inspect_report(
                 &session,
@@ -1086,7 +1115,11 @@ mod tests {
                 None,
             )
             .unwrap_err();
-            assert!(err.to_string().contains("--expand"), "{bad}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("--expand"), "{bad}: {msg}");
+            assert!(msg.contains(expected_msg), "{bad}: {msg}");
+            assert!(msg.contains(expected_code), "{bad}: {msg}");
+            assert!(!msg.contains("unclassified"), "{bad}: {msg}");
         }
     }
 }

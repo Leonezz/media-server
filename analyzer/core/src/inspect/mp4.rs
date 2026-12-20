@@ -13,6 +13,8 @@ use wire_codec::{
     SyntaxValue, WireCodecError, WireInspect, WireInspectWith, WireSchema,
 };
 
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
 use super::{InspectView, VideoParameters, inspect_target_bytes};
 use crate::{
     AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, MediaFrame, ingest::mp4::Mp4Record,
@@ -435,12 +437,23 @@ impl InspectView {
 pub enum Mp4ExpandError {
     #[error("inspection view belongs to another source")]
     SourceMismatch,
-    #[error("could not expand the omitted table range")]
+    #[error("could not expand omitted table range: {0}")]
     Range(#[from] mp4_inspect::ExpandError),
-    #[error("could not expand the table entries named by the path")]
+    #[error("could not expand table path: {0}")]
     Path(#[from] PathExpandError),
     #[error("path does not name a field in this box")]
     NoMatch,
+}
+
+impl Diagnostic for Mp4ExpandError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::SourceMismatch => Some(reason!("analyzer.mp4.source_mismatch")),
+            Self::Range(err) => err.diagnostic(),
+            Self::Path(err) => err.diagnostic(),
+            Self::NoMatch => Some(reason!("analyzer.mp4.no_match")),
+        }
+    }
 }
 
 #[cfg(test)]

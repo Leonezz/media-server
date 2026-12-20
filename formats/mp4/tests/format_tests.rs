@@ -3234,3 +3234,85 @@ fn review_saiz_and_saio_tables_are_bounded_and_expandable() {
         );
     }
 }
+
+#[test]
+fn review_top_level_sidx_expands_using_mp4_box_header_size() {
+    use mp4_formats::inspect::{DEFAULT_PAGE_SIZE, expand_omitted_ranges_for_path};
+
+    let sidx = SegmentIndexBox {
+        full_header: FullBoxHeader::new(0, 0),
+        reference_id: 1,
+        timescale: 1000,
+        earliest_presentation_time: 0,
+        first_offset: 0,
+        references: (0..150u32)
+            .map(|i| SegmentIndexReference {
+                reference_type: false,
+                referenced_size: 100 + i,
+                subsegment_duration: 1000,
+                starts_with_sap: true,
+                sap_type: 1,
+                sap_delta_time: 0,
+            })
+            .collect(),
+    };
+    let valid_bytes = encode_box(FourCC::SIDX, &sidx).unwrap();
+    let rep = Mp4Box::inspect_bytes(valid_bytes.clone());
+    assert!(rep.is_ok());
+    let mut tree = rep.tree;
+    assert!(
+        expand_omitted_ranges_for_path(
+            &mut tree,
+            &valid_bytes,
+            "references[149]",
+            DEFAULT_PAGE_SIZE
+        )
+        .unwrap()
+        .is_materialized()
+    );
+    assert_eq!(
+        tree.find_by_path("references[149].word0.referenced_size")
+            .unwrap()
+            .value,
+        SyntaxValue::UInt(249)
+    );
+
+    // Trailing byte inside top-level `mp4_box` fails `Mp4Box::inspect_bytes`, yet the valid
+    // prefix expands using the declared size from `mp4_box > box_header`.
+    let mut bad = valid_bytes.to_vec();
+    let new_len = (bad.len() + 1) as u32;
+    bad[0..4].copy_from_slice(&new_len.to_be_bytes());
+    bad.push(0xAA);
+    let bad_bytes = Bytes::from(bad);
+    let rep = Mp4Box::inspect_bytes(bad_bytes.clone());
+    assert!(rep.parsed.is_err());
+    let mut tree = rep.tree;
+    assert!(
+        expand_omitted_ranges_for_path(&mut tree, &bad_bytes, "references[149]", DEFAULT_PAGE_SIZE)
+            .unwrap()
+            .is_materialized()
+    );
+    assert_eq!(
+        tree.find_by_path("references[149].word0.referenced_size")
+            .unwrap()
+            .value,
+        SyntaxValue::UInt(249)
+    );
+}
+
+#[test]
+fn review_multi_track_out_of_range_query_reports_out_of_range_not_ambiguous() {
+    use mp4_formats::inspect::{TableQueryError, resolve_table_query};
+
+    let (moov, _) = build_oversized_three_track_moov(16_243, false);
+    let tree = Mp4Box::inspect_bytes(moov).tree;
+    // Video track has 200 stsc entries, audio tracks have 1 each.
+    assert_eq!(
+        resolve_table_query(&tree, "stsc.entries[500]"),
+        Err(TableQueryError::OutOfRange {
+            start: 500,
+            end: 501,
+            total: 200,
+        })
+    );
+}

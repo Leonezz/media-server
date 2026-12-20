@@ -604,10 +604,14 @@ pub(super) fn report_mp4_expand_failure(
     operation: &'static str,
     err: &analyzer_core::Mp4ExpandError,
 ) {
+    use yams_diagnostics::Diagnostic;
+
     if tracing::enabled!(tracing::Level::WARN) {
-        let report = yams_diagnostics::DiagnosticReport::capture(err);
+        let report = yams_diagnostics::DiagnosticReport::capture(err)
+            .with_fallback(err.diagnostic_or("analyzer.mp4.expand_failed"));
         tracing::warn!(
             operation,
+            code = report.code(),
             truncated = report.truncated(),
             error = %report,
             "MP4 lazy expansion rejected"
