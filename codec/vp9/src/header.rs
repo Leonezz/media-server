@@ -4,8 +4,8 @@ use std::num::NonZeroU32;
 
 use codec_vp8::vpcc::{VpBitDepth, VpChromaSubsampling, VpProfile};
 use wire_codec::{
-    BitCursor, BitWrite, ByteCursor, InspectLabel, MsbBitReader, MsbBitWriter, StructSchema,
-    WireInspect, WireSchema,
+    BitCursor, BitWrite, ByteCursor, ByteReader, InspectLabel, MsbBitReader, MsbBitWriter,
+    StructSchema, WireDecode, WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -366,113 +366,10 @@ impl Vp9FrameHeader {
     }
 
     pub fn decode_bits<C: BitCursor>(b: &mut C) -> Vp9CodecResult<Self> {
-        let f = &Self::F;
-        let _marker = b.try_map_bits(f.frame_marker, 2, |m| {
-            let m = m as u8;
-            if m != VP9_FRAME_MARKER {
-                return Err(Vp9CodecError::InvalidFrameMarker(m));
-            }
-            Ok(m)
-        })?;
-        let profile_low = u8::from(b.bit(f.profile_low_bit)?);
-        let profile_high = u8::from(b.bit(f.profile_high_bit)?);
-        let profile = Vp9Profile::try_from_u8((profile_high << 1) | profile_low)?;
-        if profile == Vp9Profile::Profile3 {
-            let _res = b.try_map_bit(f.reserved_zero, |bit| {
-                if bit {
-                    return Err(Vp9CodecError::NonZeroReservedBit {
-                        context: "profile 3 reserved_zero",
-                    });
-                }
-                Ok(bit)
-            })?;
+        match FrameStart::read(b)? {
+            FrameStart::Existing(h) => Ok(h),
+            FrameStart::Coded(start) => start.read_summary(b).map(|(h, _)| h),
         }
-
-        if b.bit(f.show_existing_frame)? {
-            let idx = b.u8_bits(f.frame_to_show_map_idx, 3)?;
-            return Ok(Self {
-                profile,
-                kind: Vp9FrameHeaderKind::ShowExistingFrame {
-                    frame_to_show_map_idx: idx,
-                },
-            });
-        }
-
-        let is_non_key = b.bit(f.frame_type)?;
-        let show_frame = b.bit(f.show_frame)?;
-        let error_resilient_mode = b.bit(f.error_resilient_mode)?;
-
-        if !is_non_key {
-            verify_sync_code_cursor(b)?;
-            let color_config =
-                b.scope(f.color_config, |cb| read_color_config_cursor(cb, profile))?;
-            let (width, height, render_width, render_height) =
-                read_frame_and_render_size_cursor(b)?;
-            return Ok(Self {
-                profile,
-                kind: Vp9FrameHeaderKind::KeyFrame {
-                    show_frame,
-                    error_resilient_mode,
-                    info: Vp9IntraFrameInfo {
-                        color_config,
-                        width,
-                        height,
-                        render_width,
-                        render_height,
-                    },
-                },
-            });
-        }
-
-        let intra_only = if !show_frame {
-            b.bit(f.intra_only)?
-        } else {
-            false
-        };
-        if !error_resilient_mode {
-            let _reset_frame_context = b.u8_bits(f.reset_frame_context, 2)?;
-        }
-
-        if intra_only {
-            verify_sync_code_cursor(b)?;
-            let color_config = if profile != Vp9Profile::Profile0 {
-                b.scope(f.color_config, |cb| read_color_config_cursor(cb, profile))?
-            } else {
-                Vp9ColorConfig {
-                    bit_depth: VpBitDepth::Bit8,
-                    color_space: Vp9ColorSpace::Bt601,
-                    color_range: Vp9ColorRange::StudioSwing,
-                    subsampling_x: true,
-                    subsampling_y: true,
-                }
-            };
-            let refresh_frame_flags = b.u8_bits(f.refresh_frame_flags, 8)?;
-            let (width, height, render_width, render_height) =
-                read_frame_and_render_size_cursor(b)?;
-            return Ok(Self {
-                profile,
-                kind: Vp9FrameHeaderKind::IntraOnly {
-                    error_resilient_mode,
-                    refresh_frame_flags,
-                    info: Vp9IntraFrameInfo {
-                        color_config,
-                        width,
-                        height,
-                        render_width,
-                        render_height,
-                    },
-                },
-            });
-        }
-
-        Ok(Self {
-            profile,
-            kind: Vp9FrameHeaderKind::InterFrame {
-                show_frame,
-                error_resilient_mode,
-                refresh_frame_flags: b.u8_bits(f.refresh_frame_flags, 8)?,
-            },
-        })
     }
 
     #[inline]
@@ -561,6 +458,232 @@ impl Vp9FrameHeader {
         let mut out = bw.into_vec();
         out.extend_from_slice(payload_tail);
         Ok(out)
+    }
+}
+
+/// The byte-aligned split is shared by the lightweight probe and the stateful
+/// decoder. Frame dimensions may be selected from a previous reference.
+pub(crate) enum FrameStart {
+    Existing(Vp9FrameHeader),
+    Coded(CodedFrame),
+}
+
+pub(crate) struct CodedFrame {
+    pub profile: Vp9Profile,
+    is_non_key: bool,
+    show_frame: bool,
+    error_resilient_mode: Option<bool>,
+}
+
+impl FrameStart {
+    pub(crate) fn read_wire(c: &mut impl ByteCursor) -> Vp9CodecResult<Self> {
+        if !c.has_remaining() {
+            return Err(Vp9CodecError::EmptyFrame);
+        }
+        c.msb_prefix::<2, _, _, _, _>(Vp9FrameHeader::F.header_bits, |b| {
+            let start = Self::read(b)?;
+            if matches!(start, Self::Existing(_)) {
+                b.align_byte(Vp9FrameHeader::F.unparsed_header_bits);
+            }
+            Ok(start)
+        })
+    }
+
+    fn read(b: &mut impl BitCursor) -> Vp9CodecResult<Self> {
+        let f = &Vp9FrameHeader::F;
+        let _marker = b.try_map_bits(f.frame_marker, 2, |m| {
+            let m = m as u8;
+            if m != VP9_FRAME_MARKER {
+                return Err(Vp9CodecError::InvalidFrameMarker(m));
+            }
+            Ok(m)
+        })?;
+        let profile_low = u8::from(b.bit(f.profile_low_bit)?);
+        let profile_high = u8::from(b.bit(f.profile_high_bit)?);
+        let profile = Vp9Profile::try_from_u8((profile_high << 1) | profile_low)?;
+        if profile == Vp9Profile::Profile3 {
+            let _res = b.try_map_bit(f.reserved_zero, |bit| {
+                if bit {
+                    return Err(Vp9CodecError::NonZeroReservedBit {
+                        context: "profile 3 reserved_zero",
+                    });
+                }
+                Ok(bit)
+            })?;
+        }
+
+        if b.bit(f.show_existing_frame)? {
+            let idx = b.u8_bits(f.frame_to_show_map_idx, 3)?;
+            return Ok(Self::Existing(Vp9FrameHeader {
+                profile,
+                kind: Vp9FrameHeaderKind::ShowExistingFrame {
+                    frame_to_show_map_idx: idx,
+                },
+            }));
+        }
+
+        let is_non_key = b.bit(f.frame_type)?;
+        let show_frame = b.bit(f.show_frame)?;
+        // Profile 3 has an extra reserved bit. Leave error_resilient_mode
+        // in the following byte in that profile only.
+        let error_resilient_mode = (profile != Vp9Profile::Profile3)
+            .then(|| b.bit(f.error_resilient_mode))
+            .transpose()?;
+        Ok(Self::Coded(CodedFrame {
+            profile,
+            is_non_key,
+            show_frame,
+            error_resilient_mode,
+        }))
+    }
+}
+
+impl CodedFrame {
+    pub(crate) fn read_summary(
+        self,
+        b: &mut impl BitCursor,
+    ) -> Vp9CodecResult<(Vp9FrameHeader, u8)> {
+        let f = &Vp9FrameHeader::F;
+        let Self {
+            profile,
+            is_non_key,
+            show_frame,
+            error_resilient_mode,
+        } = self;
+        let error_resilient_mode = match error_resilient_mode {
+            Some(mode) => mode,
+            None => b.bit(f.error_resilient_mode)?,
+        };
+        if !is_non_key {
+            verify_sync_code_cursor(b)?;
+            let color_config =
+                b.scope(f.color_config, |cb| read_color_config_cursor(cb, profile))?;
+            let (width, height, render_width, render_height) =
+                read_frame_and_render_size_cursor(b)?;
+            return Ok((
+                Vp9FrameHeader {
+                    profile,
+                    kind: Vp9FrameHeaderKind::KeyFrame {
+                        show_frame,
+                        error_resilient_mode,
+                        info: Vp9IntraFrameInfo {
+                            color_config,
+                            width,
+                            height,
+                            render_width,
+                            render_height,
+                        },
+                    },
+                },
+                0,
+            ));
+        }
+
+        let intra_only = if !show_frame {
+            b.bit(f.intra_only)?
+        } else {
+            false
+        };
+        let reset = if error_resilient_mode {
+            0
+        } else {
+            b.u8_bits(f.reset_frame_context, 2)?
+        };
+
+        if intra_only {
+            verify_sync_code_cursor(b)?;
+            let color_config = if profile != Vp9Profile::Profile0 {
+                b.scope(f.color_config, |cb| read_color_config_cursor(cb, profile))?
+            } else {
+                Vp9ColorConfig {
+                    bit_depth: VpBitDepth::Bit8,
+                    color_space: Vp9ColorSpace::Bt601,
+                    color_range: Vp9ColorRange::StudioSwing,
+                    subsampling_x: true,
+                    subsampling_y: true,
+                }
+            };
+            let refresh_frame_flags = b.u8_bits(f.refresh_frame_flags, 8)?;
+            let (width, height, render_width, render_height) =
+                read_frame_and_render_size_cursor(b)?;
+            return Ok((
+                Vp9FrameHeader {
+                    profile,
+                    kind: Vp9FrameHeaderKind::IntraOnly {
+                        error_resilient_mode,
+                        refresh_frame_flags,
+                        info: Vp9IntraFrameInfo {
+                            color_config,
+                            width,
+                            height,
+                            render_width,
+                            render_height,
+                        },
+                    },
+                },
+                reset,
+            ));
+        }
+
+        Ok((
+            Vp9FrameHeader {
+                profile,
+                kind: Vp9FrameHeaderKind::InterFrame {
+                    show_frame,
+                    error_resilient_mode,
+                    refresh_frame_flags: b.u8_bits(f.refresh_frame_flags, 8)?,
+                },
+            },
+            reset,
+        ))
+    }
+}
+/// One delimited frame. A stateless read exposes the independently
+/// interpretable prefix and owns the entire range of the contextual data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "vp9_frame")]
+#[wire_scope(coded_frame)]
+#[wire_scope(uncompressed_header)]
+#[wire_transient(frame_data)]
+#[wire_transient(padding)]
+pub struct Vp9Frame {
+    #[wire(skip)]
+    pub header: Vp9FrameHeader,
+}
+
+impl WireInspect for Vp9Frame {
+    type Error = Vp9CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Vp9CodecResult<Self> {
+        let header = match FrameStart::read_wire(c)? {
+            FrameStart::Existing(header) => {
+                if c.has_remaining() {
+                    c.remaining_bytes(Self::F.padding);
+                }
+                header
+            }
+            FrameStart::Coded(start) => c.scope(Self::F.coded_frame, |c| {
+                let header = c.msb_prefix::<16, _, _, _, _>(Self::F.uncompressed_header, |b| {
+                    let (header, _) = start.read_summary(b)?;
+                    b.align_byte(Vp9FrameHeader::F.unparsed_header_bits);
+                    Ok::<_, Vp9CodecError>(header)
+                })?;
+                if c.has_remaining() {
+                    c.remaining_bytes(Self::F.frame_data);
+                }
+                Ok::<_, Vp9CodecError>(header)
+            })?,
+        };
+        Ok(Self { header })
+    }
+}
+
+impl WireDecode for Vp9Frame {
+    type Error = Vp9CodecError;
+
+    fn decode<B: tokio_util::bytes::Buf + Clone>(c: &mut ByteReader<B>) -> Vp9CodecResult<Self> {
+        Self::decode_wire(c)
     }
 }
 
