@@ -351,3 +351,62 @@ fn fractional_prediction_reports_the_actual_taps_and_signed_chroma_rounding() {
     assert_eq!(split.chroma(1, false), Vector { x: -5, y: 5 });
     assert_eq!(split.chroma(1, true), Vector { x: -8, y: 0 });
 }
+
+#[test]
+fn empty_partitions_are_valid_only_when_no_symbol_reads_them() {
+    // 8×8 orange, libvpx -slices 8. Only partition 0 has a row (§9.5).
+    // The last length is implicit. Match libvpx when its unused padding
+    // is absent, but never pad a decision from the next partition.
+    const FRAME: &[u8] = &[
+        0xf0, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x08, 0x00, 0x08, 0x00, 0x00, 0x47, 0x08, 0x85, 0x85,
+        0x88, 0x85, 0x84, 0x88, 0xc2, 0x02, 0x02, 0x75, 0xaa, 0x03, 0xf8, 0x03, 0xfa, 0x02, 0x0d,
+        0x4d, 0x18, 0x00, 0x18, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0xfe, 0xfb, 0xe8, 0xff, 0xff, 0xe9,
+        0xf7, 0xd9, 0x83, 0x38, 0xe7, 0xff, 0x4f, 0xc1, 0xff, 0xeb, 0x60, 0x36, 0x40, 0x14, 0xdf,
+        0xf5, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    for end in [FRAME.len(), FRAME.len() - 1] {
+        let mut decoder = Decoder::new();
+        let report =
+            Decoded::inspect_slice_with(&FRAME[..end], request(&mut decoder, 1, &mut || false));
+        let result = report.parsed.unwrap();
+        let last = report.tree.find_by_path("token_partition[7]").unwrap();
+        assert_eq!(last.span.byte_range(), 84..end);
+        assert!(report.tree.diagnostics.is_empty());
+        let picture = result.picture.unwrap();
+        for (plane, value) in [(Component::Y, 165), (Component::U, 42), (Component::V, 179)] {
+            assert!(picture.visible(plane).flatten().all(|&v| v == value));
+        }
+    }
+    let mut empty_first = FRAME.to_vec();
+    empty_first[33..36].fill(0);
+    let mut decoder = Decoder::new();
+    let mut plain = Decoder::new();
+    let mut reader = ByteReader::new(empty_first.as_slice());
+    let result = Decoded::decode_with(&mut reader, request(&mut plain, 2, &mut || false));
+    assert!(matches!(result, Err(DecodeError::Truncated)));
+    assert!(plain.history.is_none());
+    let (report, remaining) = Decoded::inspect_prefix_with(
+        Bytes::from(empty_first.clone()),
+        request(&mut decoder, 2, &mut || false),
+    );
+    assert_eq!(reader.into_inner(), remaining.as_ref());
+    assert!(matches!(report.parsed, Err(DecodeError::Truncated)));
+    let missing = report
+        .tree
+        .find_by_path("token_partition[0].symbols.macroblock[0].transform[24].more_coefficients")
+        .unwrap();
+    assert_eq!(missing.status, NodeStatus::Truncated);
+    assert_eq!(missing.span.byte_range(), 54..54);
+    assert_eq!(report.tree.diagnostics[0].span, missing.span);
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("token_partition[1]")
+            .unwrap()
+            .span
+            .byte_range(),
+        54..55
+    );
+    assert!(decoder.history.is_none());
+}
