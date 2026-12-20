@@ -247,6 +247,52 @@ fn an_arithmetic_code_ending_in_an_index_marker_needs_padding() {
 }
 
 #[test]
+fn cancelling_the_second_filter_row_keeps_the_previous_picture_and_slots() {
+    // Count the checks outside filtering with the same four-tile frame.
+    // Enabling the six-bit loop_filter_level adds one check per 64-pixel row.
+    let count = |data: &[u8], level: u8| {
+        let mut checks = 0;
+        let complete = Decoded::decode_with_exact(
+            data,
+            request(&mut Decoder::new(), 1, &mut || {
+                checks += 1;
+                false
+            }),
+        )
+        .unwrap();
+        assert_eq!(complete.inspection.unwrap().filter_level, level);
+        checks
+    };
+    let mut filtered = TILES.to_vec();
+    filtered[9] |= 2;
+    let total = count(&filtered, 1);
+    assert_eq!(total, count(TILES, 0) + 2);
+
+    let mut d = Decoder::new();
+    let key = Decoded::decode_with_exact(KEY, request(&mut d, 1, &mut || false)).unwrap();
+    let mut checks = 0;
+    let read = Decoded::decode_with_exact(
+        filtered.as_slice(),
+        request(&mut d, 2, &mut || {
+            checks += 1;
+            // Stop before row two, one check before the final commit guard.
+            checks == total - 1
+        }),
+    );
+    assert!(matches!(read, Err(DecodeError::Cancelled)));
+    assert_eq!(checks, total - 1);
+    assert_eq!(d.origins, [Some(1); 8]);
+    assert_eq!((d.previous.width, d.previous.height), (16, 16));
+    assert!(
+        d.frames
+            .iter()
+            .all(|frame| frame.as_ref().is_some_and(|f| Arc::ptr_eq(&key.frame, f)))
+    );
+    let next = Decoded::decode_with_exact(INTER, request(&mut d, 3, &mut || false)).unwrap();
+    assert_eq!(next.after[0], Some(3));
+}
+
+#[test]
 fn failed_or_cancelled_frames_never_replace_the_redisplay_source() {
     let mut d = Decoder::new();
     let show = &[0x8f][..];

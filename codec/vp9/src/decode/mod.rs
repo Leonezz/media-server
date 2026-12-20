@@ -241,7 +241,7 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             ..
         } = candidate;
         let inspection = recording.finish(&frame, refs);
-        filter::apply(&mut frame, &grid, &h.filter);
+        filter::apply(&mut frame, &grid, &h.filter, self.cancelled)?;
         if (self.cancelled)() {
             return Err(DecodeError::Cancelled);
         }

@@ -2,11 +2,16 @@
 //! whole plane vertically before the horizontal pass would change pixels at
 //! superblock boundaries, so each superblock completes both passes in order.
 
-use super::{Filter, Frame, MiInfo};
+use super::{DecodeError, Filter, Frame, MiInfo};
 
-pub(super) fn apply(frame: &mut Frame, grid: &[MiInfo], filter: &Filter) {
+pub(super) fn apply(
+    frame: &mut Frame,
+    grid: &[MiInfo],
+    filter: &Filter,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), DecodeError> {
     if filter.level == 0 {
-        return;
+        return Ok(());
     }
     let cols = frame.width.div_ceil(8);
     let rows = frame.height.div_ceil(8);
@@ -14,6 +19,9 @@ pub(super) fn apply(frame: &mut Frame, grid: &[MiInfo], filter: &Filter) {
     let strengths: [Strength; 64] =
         std::array::from_fn(|level| Strength::new(level as i32, filter.sharpness, depth));
     for row in (0..rows).step_by(8) {
+        if cancelled() {
+            return Err(DecodeError::Cancelled);
+        }
         for col in (0..cols).step_by(8) {
             for (index, plane) in frame.planes.iter_mut().enumerate() {
                 let sub = usize::from(index != 0);
@@ -84,6 +92,7 @@ pub(super) fn apply(frame: &mut Frame, grid: &[MiInfo], filter: &Filter) {
             }
         }
     }
+    Ok(())
 }
 
 fn block_edge(coord: usize, mi: &MiInfo, horizontal: bool, sub: usize) -> bool {
