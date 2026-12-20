@@ -5,6 +5,7 @@ import { isLocalServerInfo, localServerOrigin } from '../src/core/hosted.ts';
 import { PLAYBACK, availablePlayback, mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 import { MediaFailure } from '../src/core/media/media-error.ts';
+import { flvMode, frameAudioCodec, playbackIssue, playbackMedia } from '../src/core/media/audio-codec.ts';
 import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 
 const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
@@ -72,6 +73,83 @@ test('discovery controls advertised players independently from HTTP and MoQ tran
   assert.deepEqual(Object.keys(PLAYBACK).filter((k) => availablePlayback(k, info)).sort(), ['hls', 'httpfmp4']);
   assert.equal(availablePlayback('dash', null), true);
   assert.equal(availablePlayback('moq', { ...info, moq: { enabled: true } }), true);
+});
+
+test('audio eligibility separates server packaging, Studio demuxing and explicit video-only requests', () => {
+  const audioPlaybackIssue = (protocol, audioCodec, options, player) =>
+    playbackIssue(protocol, { audioCodec }, options, player);
+  for (const codec of ['MP3', 'AC3', 'ac-3']) {
+    for (const proto of ['whep', 'moq']) {
+      for (const tracks of ['audio', 'auto']) {
+        const issue = audioPlaybackIssue(proto, codec, { tracks });
+        assert.match(messages[issue], proto === 'moq' ? /MoQ/ : /WebRTC/);
+        assert.match(messages[issue], codec === 'MP3' ? /MP3/ : /AC-3/);
+      }
+    }
+    for (const proto of Object.keys(PLAYBACK)) {
+      assert.equal(audioPlaybackIssue(proto, codec, { tracks: 'video', flv: 'standard' }), undefined);
+      for (const allowed of [undefined, 'AAC', 'OPUS', 'PRIVATE']) {
+        assert.equal(audioPlaybackIssue(proto, allowed), undefined);
+      }
+    }
+    assert.equal(audioPlaybackIssue('httpfmp4', codec), undefined);
+  }
+  for (const proto of ['hls', 'dash']) {
+    assert.equal(audioPlaybackIssue(proto, 'MP3'), 'cmafMp3');
+    assert.equal(audioPlaybackIssue(proto, 'AC3'), undefined);
+  }
+  assert.equal(flvMode({ audioCodec: 'MP3' }), 'standard');
+  assert.equal(flvMode({ audioCodec: 'mp3' }, { tracks: 'audio' }), 'standard');
+  assert.equal(flvMode({ audioCodec: 'mp3' }, { tracks: 'video' }), 'enhanced');
+  assert.equal(flvMode({ audioCodec: 'AC3' }), 'enhanced');
+  assert.equal(flvMode(), 'enhanced');
+  for (const flv of ['standard', 'enhanced', 'enhanced-modex']) {
+    assert.equal(audioPlaybackIssue('httpflv', 'MP3', { flv }), flv === 'standard' ? undefined : 'flvMp3Demux');
+    assert.equal(audioPlaybackIssue('httpflv', 'AC3', { flv }), flv === 'standard' ? 'standardFlvAc3' : 'flvAc3Demux');
+    assert.equal(audioPlaybackIssue('httpflv', 'AC3', { flv }, 'ffplay'), flv === 'standard' ? 'standardFlvAc3' : undefined);
+  }
+});
+
+test('FLV negotiation preserves selected tracks in Studio and ffplay', () => {
+  for (const videoCodec of ['HEVC', 'AV1', 'VP8', 'VP9']) {
+    const media = playbackMedia({ audio_config: { codec: 'MP3', sample_rate: 48000 }, metadata: { video_codec: videoCodec } });
+    assert.equal(flvMode(media), 'enhanced');
+    assert.equal(playbackIssue('httpflv', media), 'flvMp3Video');
+    assert.equal(playbackIssue('httpflv', media, {}, 'ffplay'), undefined);
+    for (const player of ['studio', 'ffplay']) {
+      assert.equal(playbackIssue('httpflv', media, { flv: 'standard' }, player), 'standardFlvVideo');
+      assert.equal(flvMode(media, { tracks: 'audio' }), 'standard');
+      assert.equal(playbackIssue('httpflv', media, { tracks: 'audio' }, player), undefined);
+      assert.equal(flvMode(media, { tracks: 'video' }), 'enhanced');
+      assert.equal(playbackIssue('httpflv', media, { tracks: 'video' }, player),
+        player === 'studio' && videoCodec.startsWith('VP') ? 'flvVp' : undefined);
+    }
+  }
+  const avc = playbackMedia({ video_config: { codec: 'AVC' }, audio_config: { codec: 'MP3', sample_rate: 48000 },
+    metadata: { video_codec: 'HEVC', audio_codec: 'AC3', audio_sample_rate: 8000 } });
+  assert.equal(flvMode(avc), 'standard');
+  assert.equal(playbackIssue('httpflv', avc), undefined);
+  assert.equal(playbackIssue('httpflv', { audioCodec: 'OPUS' }, { flv: 'standard' }), 'standardFlvOpus');
+});
+
+test('MPEG-2.5 rates are rejected only when packaging or playback requires it', () => {
+  for (const audioSampleRate of [8000, 11025, 12000]) {
+    const media = { audioCodec: 'MP3', audioSampleRate };
+    for (const player of ['studio', 'ffplay']) {
+      assert.equal(playbackIssue('httpfmp4', media, {}, player), 'mp4Mpeg25');
+      assert.equal(playbackIssue('httpflv', media, {}, player),
+        player === 'studio' && audioSampleRate === 8000 ? 'flvMp38k' : undefined);
+      for (const protocol of ['httpflv', 'httpfmp4']) {
+        assert.equal(playbackIssue(protocol, media, { tracks: 'video' }, player), undefined);
+      }
+    }
+  }
+  for (const audioCodec of ['mp4a.69', 'mp4a.6B']) {
+    assert.equal(frameAudioCodec(audioCodec), 'MPEG Audio');
+    assert.equal(playbackIssue('moq', { audioCodec }), 'realtimeMpegAudio');
+    assert.equal(playbackIssue('httpfmp4', { audioCodec }), undefined);
+    assert.equal(playbackIssue('hls', { audioCodec }), 'cmafMpegAudio');
+  }
 });
 
 test('reject invalid path segments, credentials, conflicting tracks and invalid replay', () => {

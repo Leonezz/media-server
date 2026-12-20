@@ -48,6 +48,8 @@ export interface AudioConfigSnapshot {
   codec: string;
   sample_rate: number;
   channels: number;
+  channel_layout?: string;
+  samples_per_frame?: number;
   bit_depth: number;
   profile: string;
   update_count: number;

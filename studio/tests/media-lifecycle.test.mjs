@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { BoxParser, createFile } from 'mp4box';
 import { YamsApiClient } from '../src/core/api-client.ts';
 import { useStudioStore } from '../src/core/store.ts';
 import { publishFromBrowser, useBrowserPublishStore } from '../src/components/drawer/browser-publish-store.ts';
@@ -79,6 +80,43 @@ test('the asynchronous fMP4 pump preserves a browser error without displaying it
   const error = await result.promise;
   assert.equal(error.cause, cause);
   assert.equal(MediaFailure.text(error), messages.mp4Playback);
+});
+
+test('fMP4 diagnoses the actual initialization codecs only after MediaSource rejects the combination', async t => {
+  const previous = globalThis.MediaSource;
+  const probes = [];
+  globalThis.MediaSource = class extends EventTarget {
+    static isTypeSupported(mime) { probes.push(mime); return false; }
+  };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.MediaSource;
+    else globalThis.MediaSource = previous;
+  });
+  let source, init;
+  t.mock.method(URL, 'createObjectURL', value => { source = value; return 'blob:media'; });
+  t.mock.method(globalThis, 'fetch', async () => new Response(init));
+  for (const [type, codec, issue] of [
+    ['ac-3', 'ac-3', 'mp4Ac3Codecs'], ['mp4a', 'mp4a.6b', 'mp4MpegAudioCodecs'],
+    ['mp4a', 'mp4a.69', 'mp4MpegAudioCodecs'], ['Opus', 'opus', 'mp4Codecs'],
+  ]) {
+    const file = createFile();
+    const description = type === 'mp4a' ? new BoxParser.box.esds() : undefined;
+    // MPEG-1/2 Audio DecoderConfigDescriptor, without AAC decoder-specific bytes.
+    if (description) description.data = Uint8Array.of(3, 21, 0, 1, 0, 4, 13, codec.endsWith('.69') ? 0x69 : 0x6b, 0x15,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 1, 2);
+    file.addTrack({ type, hdlr: 'soun', timescale: 48000, samplerate: 48000 * 65536, description });
+    init = file.getBuffer().buffer;
+    const result = Promise.withResolvers();
+    const handle = startFmp4(target.httpBaseUrl, {
+      video: { set src(_) { source.dispatchEvent(new Event('sourceopen')); } },
+      signal: new AbortController().signal, onError: result.resolve,
+    });
+    t.after(handle.stop);
+    const error = await result.promise;
+    assert.equal(probes.shift(), `audio/mp4; codecs="${codec}"`);
+    assert.equal(error.code, issue);
+    assert.equal(MediaFailure.text(error), messages[issue]);
+  }
 });
 
 test('MP4 initialization keeps distinct parser failures behind the same reviewed hint', async t => {
@@ -169,6 +207,43 @@ test('HTTP playback commands and the launch controls use the same protocols and 
   for (const { id, protocol } of httpPlaybackCommands) {
     const cmd = buildMediaCommand({ ...options, cliKind: id });
     assert.equal(cmd, 'ffplay ' + shellQuote(mediaUrl(protocol, target, options.playback)));
+  }
+});
+
+test('FFmpeg examples enforce muxer restrictions and let AC-3 packets populate dac3 before moov', () => {
+  const options = {
+    ...target, endpoints: { httpBaseUrl: target.httpBaseUrl, host: 'localhost', rtmpPort: 1935, rtspPort: 8554 },
+    cliVideoCodec: 'h264', cliSource: 'lavfi', cliRes: '640x360', cliFps: 30, cliKbps: 1000,
+    cliProfile: 'main', cliGopSec: 1,
+  };
+  const command = (cliKind, cliAudio) => buildMediaCommand({ ...options, cliKind, cliAudio });
+  for (const kind of ['rtmp_pub', 'rtsp_tcp', 'rtsp_udp']) {
+    const mp3 = command(kind, 'mp3_128k');
+    assert.match(mp3, /-c:a libmp3lame -ar 44100 -ac 2 -b:a 128k/);
+    assert.match(mp3, kind === 'rtmp_pub' ? /-f flv/ : /-f rtsp/);
+    assert.doesNotMatch(mp3, /-c:a aac/);
+  }
+  const ac3 = command('cmaf_pub', 'ac3_192k');
+  assert.match(ac3, /-c:a ac3 -ar 48000 -ac 2 -b:a 192k/);
+  assert.match(ac3, /-movflags \+delay_moov\+default_base_moof\+frag_keyframe -f mp4 -method POST/);
+  assert.match(command('rtmp_pub', 'ac3_192k'), /-c:a ac3.*\n.*-f flv -rtmp_enhanced_codecs ac-3/);
+  const play = (cliKind, tracks) => buildMediaCommand({
+    ...options, cliKind, cliAudio: 'none', media: { audioCodec: 'AC3' }, playback: { tracks, flv: 'standard' },
+  });
+  assert.match(play('rtmp_play', 'auto'), /ffplay -rtmp_enhanced_codecs ac-3 /);
+  assert.doesNotMatch(play('rtmp_play', 'video'), /enhanced_codecs/);
+  assert.throws(() => play('httpflv_play', 'audio'), { code: 'standardFlvAc3' });
+  assert.match(play('httpflv_play', 'video'), /tracks=video/);
+  const flvPlay = (playback, videoCodec = 'HEVC') => buildMediaCommand({
+    ...options, cliKind: 'httpflv_play', cliAudio: 'none', media: { audioCodec: 'MP3', videoCodec }, playback,
+  });
+  assert.match(flvPlay(), /flv=enhanced/);
+  assert.match(flvPlay({}, 'AVC'), /flv=standard/);
+  assert.match(flvPlay({ tracks: 'audio' }), /tracks=audio.*flv=standard/);
+  assert.throws(() => flvPlay({ flv: 'standard' }), { code: 'standardFlvVideo' });
+  assert.throws(() => command('cmaf_pub', 'mp3_128k'), { code: 'cmafMp3' });
+  for (const kind of ['rtsp_tcp', 'rtsp_udp']) {
+    assert.throws(() => command(kind, 'ac3_192k'), { code: 'ffmpegRtpAc3' });
   }
 });
 

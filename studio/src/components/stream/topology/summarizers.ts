@@ -1,6 +1,6 @@
 import { formatBytes, formatKbps } from '../../../lib/utils.ts';
 import { isPackager } from '../../../domains/association.ts';
-import { deliveryFailures, projectNode } from '../../../domains/telemetry.ts';
+import { deliveryFailures, flvAudioHeader, projectNode } from '../../../domains/telemetry.ts';
 import type {
   CmafIngestSessionSnapshot,
   CmafPackagerSnapshot,
@@ -315,7 +315,7 @@ export function summarizePlaySession(
       return {
         ...playback,
         badge: 'HTTP-FLV',
-        subtitle: `序列头 V${f.video_sh_sent ? '✓' : '✗'} A${f.audio_sh_sent ? '✓' : '✗'} · Chunk ${f.chunk_size}B`,
+        subtitle: `${f.has_video ? `视频头${f.video_sh_sent ? '✓' : '✗'}` : '无视频轨'} · ${flvAudioHeader(f).label} · Chunk ${f.chunk_size}B`,
         cells: cells(f.has_video ? progress : { ...progress, value: '无视频轨' }),
         footerRight: `Tag V:${f.video_tags} A:${f.audio_tags}`,
         peerAddr: sub.peer_addr,

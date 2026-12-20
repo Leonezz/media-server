@@ -219,6 +219,70 @@ test('window milestones use measured event times and keep delivery failure separ
   assert.equal(step('failed').detail, 'initialization_timeout');
 });
 
+test('audio milestones keep measured frame sizes, layouts and profile details without assuming AAC headers', () => {
+  const hub = stream('new');
+  hub.snapshot.topology.publisher.protocol = 'rtmp';
+  const event = { kind: 'stream.audio_config_updated', timestamp_unix_ms: 1020 };
+  const configStep = () => buildMilestoneSteps({ report: hub, mergedEvents: [event] }).find(s => s.id === 'a-cfg');
+  assert.equal(configStep().status, 'pending');
+  for (const [codec, profile, sample_rate, channels, channel_layout, samples_per_frame, ms] of [
+    ['MP3', 'MPEG-2 Layer III', 22050, 1, 'mono', 576, '26.12'],
+    ['AC3', 'acmod=7 lfeon=1 bsid=8 320 kbps', 48000, 6, '5.1(side)', 1536, '32.00'],
+  ]) {
+    hub.snapshot.audio_config = { codec, profile, sample_rate, channels, channel_layout, samples_per_frame };
+    const step = configStep();
+    assert.equal(step.status, 'done');
+    assert.equal(step.relMs, 20);
+    assert.doesNotMatch(step.title, /AudioSpecificConfig|Opus/);
+    for (const value of [codec === 'AC3' ? 'AC-3' : codec, profile, sample_rate, channels + 'ch',
+      channel_layout, samples_per_frame, ms + ' ms']) assert.ok(step.detail.includes(value), step.detail);
+  }
+  hub.snapshot.audio_config = { codec: 'AAC', profile: 'LC', sample_rate: 44100, channels: 2 };
+  assert.match(configStep().detail, /AAC.*LC.*44100.*2ch/);
+  assert.doesNotMatch(configStep().detail, /undefined|NaN|采样点|ms/);
+});
+
+test('audio-only RTSP does not report MPA clock ticks or AC-3 packets as video progress', () => {
+  for (const [codec, pt] of [['MPA', 14], ['AC3', 97]]) {
+    const node = report('rtsp_session', 'audio', {
+      state: 'recording', methods: { announce: 1, setup: 1, record: 1, describe: 0, play: 0 },
+      tracks: [{ media_type: 'audio', codec, payload_type: pt, transport: { transport: 'udp' },
+        media: { direction: 'record', rtp: { packets_rx: 12 } } }],
+    });
+    const steps = buildMilestoneSteps({ report: node, mergedEvents: [] });
+    assert.equal(steps.find(s => s.id === 'first-v').status, 'pending');
+    const audio = steps.find(s => s.id === 'first-a');
+    assert.equal(audio.status, 'done');
+    assert.match(audio.detail, new RegExp(codec + ' PT=' + pt));
+  }
+});
+
+test('FLV audio with in-band configuration never waits for a separate sequence header', () => {
+  for (const audio_codec of ['MP3', 'AC3', 'ac-3']) {
+    const node = report('httpflv_session', 'pull', {
+      audio_codec, has_audio: true, has_video: false, audio_sh_sent: false, video_sh_sent: false,
+      audio_tags: 2, video_tags: 0, script_tags: 0, enhanced_flv: audio_codec !== 'MP3',
+    });
+    const header = () => buildMilestoneSteps({ report: node, mergedEvents: [] }).find(s => s.id === 'seq-hdr');
+    assert.equal(header().status, 'done');
+    assert.match(header().detail, /帧内/);
+    assert.doesNotMatch(header().detail, /待发|已发/);
+    node.snapshot.audio_sh_sent = true; // Sequence header from a previous AAC configuration.
+    assert.match(header().detail, /帧内/);
+    assert.doesNotMatch(header().detail, /已发/);
+    node.snapshot.audio_sh_sent = false;
+    const card = summarizePlaySession(stream('new').snapshot.topology.subscribers[1], node, 'httpflv');
+    assert.doesNotMatch(card.subtitle, /A✗/);
+    node.snapshot.has_video = true;
+    assert.equal(header().status, 'active');
+    node.snapshot.video_sh_sent = true;
+    assert.equal(header().status, 'done');
+    node.snapshot.audio_codec = 'AAC';
+    assert.match(header().detail, /待发/);
+    assert.equal(header().status, 'active');
+  }
+});
+
 test('audio-only fMP4 with no measured latency never claims a zero-millisecond stall or latency', () => {
   const node = report('httpfmp4_session', 'pull-new', {
     subscribe_id: 'sub-new', publication_id: 'new', has_video: false,

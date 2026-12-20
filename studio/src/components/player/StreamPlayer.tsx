@@ -7,6 +7,8 @@ import { cn } from '@/lib/utils';
 import { PlayerViewport } from './PlayerViewport';
 import type { ViewportSnapshot } from './player-registry';
 import { availablePlayback, PLAY_PROTOCOLS, PLAYBACK, type PlayProto } from '@/core/media/media-request';
+import { flvMode, playbackIssue, playbackMedia } from '@/core/media/audio-codec';
+import { mediaHint } from '@/core/media/media-error';
 
 export function StreamPlayer({
   app,
@@ -25,22 +27,10 @@ export function StreamPlayer({
   const activePlayerRequest = useStudioStore((s) => s.activePlayerRequest);
   const openDrawer = useStudioStore((s) => s.openDrawer);
 
-  const activeVideoCodec = useMemo(() => {
-    const st = streams.find(
-      (x) => x.meta.key === `${app}/${stream}` && x.lifecycle.state === 'active',
-    );
-    return (
-      st?.snapshot.video_config?.codec?.toUpperCase() ??
-      st?.snapshot.metadata?.video_codec?.toUpperCase()
-    );
-  }, [app, stream, streams]);
-
-  const flvUnsupportedHint = useMemo(() => {
-    if (activeVideoCodec === 'VP8' || activeVideoCodec === 'VP9') {
-      return `mpegts.js 暂不支持 Enhanced FLV ${activeVideoCodec} 解复用，请使用左侧 WHEP / MoQ 播放`;
-    }
-    return undefined;
-  }, [activeVideoCodec]);
+  const snapshot = useMemo(() => streams.find(
+    (x) => x.meta.key === `${app}/${stream}` && x.lifecycle.state === 'active',
+  )?.snapshot, [app, stream, streams]);
+  const media = playbackMedia(snapshot);
 
   const [collapsed, setCollapsed] = useState(false);
   const [showHud, setShowHud] = useState(true);
@@ -60,9 +50,18 @@ export function StreamPlayer({
     activePlayerRequest.app === app && activePlayerRequest.stream === stream
     ? activePlayerRequest
     : null;
-  const playbackProps = (protocol: PlayProto) => request?.protocol === protocol
-    ? { playback: request.options, autoStartNonce: request.nonce }
-    : { autoStartNonce: 0 };
+  const playbackProps = (protocol: PlayProto) => {
+    const selected = request?.protocol === protocol ? request : null;
+    const options = selected?.options;
+    const playback = protocol === 'httpflv' && !options?.flv
+      ? { ...options, flv: flvMode(media, options) }
+      : options;
+    const issue = playbackIssue(protocol, media, playback);
+    let unsupportedHint: string | undefined;
+    if (!availablePlayback(protocol, serverInfo)) unsupportedHint = '当前服务未启用该协议';
+    else if (issue) unsupportedHint = mediaHint(issue);
+    return { playback, autoStartNonce: selected?.nonce ?? 0, unsupportedHint };
+  };
 
   useEffect(() => {
     if (request) setCollapsed(false);
@@ -167,9 +166,7 @@ export function StreamPlayer({
                 app={app}
                 stream={stream}
                 protocol={protocol}
-                preferredVideoCodec={activeVideoCodec}
-                unsupportedHint={!availablePlayback(protocol, serverInfo) ? '当前服务未启用该协议'
-                  : protocol === 'httpflv' && playbackProps(protocol).playback?.tracks !== 'audio' ? flvUnsupportedHint : undefined}
+                preferredVideoCodec={media.videoCodec?.toUpperCase()}
                 showHud={showHud}
                 muted={muted || (playing.length > 0 && playing[0] !== protocol)}
                 {...playbackProps(protocol)}
