@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/yams-release.yml
       - .github/workflows/yams-packages.yml
+      - .github/workflows/yams-desktop.yml
       - analyzer/gpui/assets/analyzer.svg
       - analyzer/gpui/packaging/**
       - analyzer/gpui/src/platform/update.rs

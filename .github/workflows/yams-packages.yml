@@ -82,6 +82,22 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"version={version}", file=output)
           PY
+      # Catch a mismatched export password before starting seven native builds.
+      # macOS still imports the identity and verifies Developer ID at signing.
+      - name: Validate the signing archive before building
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+        env:
+          CERTIFICATE: ${{ secrets.ANALYZER_MAC_CERTIFICATE_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.ANALYZER_MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${CERTIFICATE:?Missing Developer ID Application PKCS12}"
+          # Keychain Access exports can use the legacy PKCS12 provider.
+          if ! printf '%s' "$CERTIFICATE" | base64 --decode |
+            openssl pkcs12 -legacy -noout -passin env:CERT_PASSWORD; then
+            echo "::error::Check the Base64 PKCS12 file and its export password."
+            exit 1
+          fi
       - id: key
         name: Derive the public update key
         if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
@@ -231,141 +247,18 @@ jobs:
             platform: macos-x86_64
           - runner: ubuntu-24.04
             platform: linux-x86_64
-    runs-on: ${{ matrix.runner }}
-    env:
-      YAMS_ANALYZER_VERSION: ${{ needs.prepare.outputs.version }}
-      YAMS_ANALYZER_UPDATE_KEY: ${{ needs.prepare.outputs.public_key }}
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
-      # opusic-sys builds its bundled static library with CMake.
-      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-      CARGO_PROFILE_RELEASE_STRIP: symbols
-      CARGO_BUILD_JOBS: "3"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: yams-build-inputs
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-        with:
-          toolchain: nightly
-      - name: Install Linux desktop dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config cmake \
-            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev \
-            libxcb1-dev libx11-dev desktop-file-utils dpkg-dev
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        if: runner.os == 'macOS'
-        with:
-          python-version: "3.12"
-      - name: Install headless disk image builder
-        if: runner.os == 'macOS'
-        run: python3 -m pip install --require-hashes -r analyzer/gpui/packaging/requirements-macos.txt
-      - name: Build and test the desktop app
-        run: |
-          flags=(--locked --release -p analyzer-gpui --bin yams-analyzer)
-          if [[ "$RUNNER_OS" == Linux ]]; then flags+=(--features linux-desktop); fi
-          cargo build "${flags[@]}"
-          cargo test "${flags[@]}" --lib
-      - name: Package Linux or preview macOS
-        if: runner.os == 'Linux' || github.event_name != 'push' || github.ref_type != 'tag'
-        run: |
-          python3 analyzer/gpui/packaging/package.py --version "$YAMS_ANALYZER_VERSION" \
-            --iconset Analyzer.iconset --background installer.png
-      - name: Package macOS release
-        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-        env:
-          CERTIFICATE: ${{ secrets.ANALYZER_MAC_CERTIFICATE_BASE64 }}
-          CERT_PASSWORD: ${{ secrets.ANALYZER_MAC_CERTIFICATE_PASSWORD }}
-          NOTARY_KEY_BASE64: ${{ secrets.ANALYZER_NOTARY_KEY_BASE64 }}
-          NOTARY_KEY_ID: ${{ secrets.ANALYZER_NOTARY_KEY_ID }}
-          NOTARY_ISSUER: ${{ secrets.ANALYZER_NOTARY_ISSUER }}
-          NOTARY_APPLE_ID: ${{ secrets.ANALYZER_NOTARY_APPLE_ID }}
-          NOTARY_TEAM_ID: ${{ secrets.ANALYZER_NOTARY_TEAM_ID }}
-          NOTARY_APP_PASSWORD: ${{ secrets.ANALYZER_NOTARY_APP_PASSWORD }}
-        run: |
-          set -euo pipefail
-          : "${CERTIFICATE:?Missing Developer ID Application PKCS12}"
-          umask 077
-          keychain="$RUNNER_TEMP/analyzer.keychain-db"
-          cert="$RUNNER_TEMP/analyzer.p12"
-          export NOTARY_KEY="$RUNNER_TEMP/analyzer-notary.p8"
-          trap 'security delete-keychain "$keychain" || true; rm -f "$cert" "$NOTARY_KEY"' EXIT
-          password=$(openssl rand -hex 32)
-          printf '%s' "$CERTIFICATE" | base64 -D > "$cert"
-          security create-keychain -p "$password" "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          security import "$cert" -P "$CERT_PASSWORD" -T /usr/bin/codesign -k "$keychain"
-          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
-          security list-keychains -d user -s "$keychain"
-          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
-          args=(--version "$YAMS_ANALYZER_VERSION" --iconset Analyzer.iconset --background installer.png
-            --identity "${identity:?No Developer ID Application identity}")
-          if [[ -n "$NOTARY_KEY_BASE64$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
-            : "${NOTARY_KEY_BASE64:?Missing App Store Connect P8}"
-            : "${NOTARY_KEY_ID:?Missing key ID}" "${NOTARY_ISSUER:?Missing issuer ID}"
-            printf '%s' "$NOTARY_KEY_BASE64" | base64 -D > "$NOTARY_KEY"
-            args+=(--notarize)
-          else
-            : "${NOTARY_APPLE_ID:?Missing Apple ID}" "${NOTARY_TEAM_ID:?Missing team ID}"
-            : "${NOTARY_APP_PASSWORD:?Missing app-specific password}"
-            xcrun notarytool store-credentials YAMS-Notary --keychain "$keychain" \
-              --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_APP_PASSWORD"
-            export NOTARY_KEYCHAIN="$keychain"
-            args+=(--notary-profile YAMS-Notary)
-          fi
-          unset CERTIFICATE CERT_PASSWORD NOTARY_KEY_BASE64 NOTARY_APPLE_ID NOTARY_TEAM_ID NOTARY_APP_PASSWORD
-          umask 022
-          python3 analyzer/gpui/packaging/package.py "${args[@]}"
-      - name: Verify the installer and exercise the ZIP updater
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          zip="target/analyzer-dist/yams-analyzer-v$YAMS_ANALYZER_VERSION-$PLATFORM.zip"
-          scratch=$(mktemp -d)
-          trap 'rm -rf "$scratch"' EXIT
-          unzip -q "$zip" -d "$scratch"
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            installer="${zip%.zip}.deb"
-            deb_version=$(dpkg-deb -f "$installer" Version)
-            test "$deb_version" = "${YAMS_ANALYZER_VERSION/-alpha./~alpha.}"
-            if [[ "$YAMS_ANALYZER_VERSION" == *-alpha.* ]]; then
-              dpkg --compare-versions "$deb_version" lt "${YAMS_ANALYZER_VERSION%%-*}"
-            fi
-            test "$(dpkg-deb -f "$installer" Architecture)" = amd64
-            sudo apt-get install -y --no-install-recommends "./$installer"
-            desktop-file-validate /usr/share/applications/cc.zhuwenq.yams-analyzer.desktop
-            test -s /usr/share/icons/hicolor/256x256/apps/cc.zhuwenq.yams-analyzer.png
-            test "$(/usr/bin/yams-analyzer --version)" = "YAMS Analyzer $YAMS_ANALYZER_VERSION"
-            cmp /usr/bin/yams-analyzer "$scratch/yams-analyzer/yams-analyzer"
-            HOME="$scratch/home" XDG_DATA_HOME="$scratch/home/.local/share" "$scratch/yams-analyzer/install.sh"
-            desktop-file-validate "$scratch/home/.local/share/applications/cc.zhuwenq.yams-analyzer.desktop"
-            exe="$scratch/home/.local/bin/yams-analyzer"
-          else
-            installer="${zip%.zip}.dmg"
-            plist="$scratch/YAMS Analyzer.app/Contents/Info.plist"
-            test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "${YAMS_ANALYZER_VERSION%%-*}"
-            test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "${YAMS_ANALYZER_VERSION/-alpha./a}"
-            codesign --verify --strict "$scratch/YAMS Analyzer.app"
-            if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_EVENT_NAME" == push ]]; then
-              xcrun stapler validate "$scratch/YAMS Analyzer.app"
-              spctl --assess --type execute "$scratch/YAMS Analyzer.app"
-            fi
-            exe="$scratch/YAMS Analyzer.app/Contents/MacOS/yams-analyzer"
-          fi
-          test "$("$exe" --version)" = "YAMS Analyzer $YAMS_ANALYZER_VERSION"
-          export YAMS_TEST_BINARY="$exe" YAMS_TEST_ARCHIVE="$GITHUB_WORKSPACE/$zip"
-          flags=(--locked --release -p analyzer-gpui --bin yams-analyzer)
-          if [[ "$RUNNER_OS" == Linux ]]; then flags+=(--features linux-desktop); fi
-          cargo test "${flags[@]}" release_archive_roundtrip -- --ignored
-          cd target/analyzer-dist
-          shasum -a 256 "${installer##*/}" "${zip##*/}" > "SHA256SUMS-desktop-$PLATFORM"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: yams-packages-desktop-${{ matrix.platform }}
-          path: target/analyzer-dist/
-          compression-level: 0
-          if-no-files-found: error
+    uses: ./.github/workflows/yams-desktop.yml
+    with:
+      runner: ${{ matrix.runner }}
+      platform: ${{ matrix.platform }}
+      version: ${{ needs.prepare.outputs.version }}
+      public_key: ${{ needs.prepare.outputs.public_key }}
+    secrets:
+      ANALYZER_MAC_CERTIFICATE_BASE64: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_MAC_CERTIFICATE_BASE64 || '' }}
+      ANALYZER_MAC_CERTIFICATE_PASSWORD: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_MAC_CERTIFICATE_PASSWORD || '' }}
+      ANALYZER_NOTARY_KEY_BASE64: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_NOTARY_KEY_BASE64 || '' }}
+      ANALYZER_NOTARY_KEY_ID: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_NOTARY_KEY_ID || '' }}
+      ANALYZER_NOTARY_ISSUER: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_NOTARY_ISSUER || '' }}
+      ANALYZER_NOTARY_APPLE_ID: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_NOTARY_APPLE_ID || '' }}
+      ANALYZER_NOTARY_TEAM_ID: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_NOTARY_TEAM_ID || '' }}
+      ANALYZER_NOTARY_APP_PASSWORD: ${{ startsWith(matrix.platform, 'macos-') && secrets.ANALYZER_NOTARY_APP_PASSWORD || '' }}
