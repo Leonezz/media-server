@@ -2,10 +2,11 @@ import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
+import type { PlaybackMedia } from '@/core/media/audio-codec';
 import type { PlaybackOptions } from '@/core/media/media-request';
 import { mediaHint } from '@/core/media/media-error';
 import {
-  buildMediaCommand, CLI_AUDIO, commandAudioIssue, httpPlaybackCommands, type CliAudioSpec, type CliKind, type CliProfile,
+  buildMediaCommand, CLI_AUDIO, commandMediaIssue, httpPlaybackCommands, type CliAudioSpec, type CliKind, type CliProfile,
   type CliResolution, type CliSourceKind, type CliVideoCodec,
 } from '@/core/media/commands';
 import { ConnectionSteps } from './ConnectionSteps';
@@ -27,14 +28,14 @@ const CLI_PRESETS: Array<{
 export function CliCommandsTab({
   app,
   stream,
-  audioCodec,
+  media,
   endpoints,
   playback,
   onOpenStream,
 }: {
   app: string;
   stream: string;
-  audioCodec?: string;
+  media?: PlaybackMedia;
   endpoints: {
     httpBaseUrl: string;
     host: string;
@@ -61,10 +62,10 @@ export function CliCommandsTab({
     cliKind === 'cmaf_pub' || cliKind === 'rtmp_pub' || cliKind === 'rtsp_tcp' || cliKind === 'rtsp_udp';
   const isPlayCli = cliKind.endsWith('_play');
 
-  const audioIssue = commandAudioIssue(cliKind, cliAudio, audioCodec, playback);
-  const cliText = audioIssue ? '' : buildMediaCommand({
+  const commandIssue = commandMediaIssue(cliKind, cliAudio, media, playback);
+  const cliText = commandIssue ? '' : buildMediaCommand({
     app, stream, endpoints, cliKind, cliSource, cliFilePath, cliRes, cliFps, cliKbps,
-    cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback, audioCodec,
+    cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback, media,
   });
 
   return (
@@ -258,7 +259,7 @@ export function CliCommandsTab({
                   className="w-full h-7 px-1.5 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-200 mono-num"
                 >
                   {(Object.keys(CLI_AUDIO) as CliAudioSpec[]).map((preset) => {
-                    const issue = commandAudioIssue(cliKind, preset);
+                    const issue = commandMediaIssue(cliKind, preset);
                     return (
                       <option key={preset} value={preset} disabled={Boolean(issue)} title={mediaHint(issue)}>
                         {CLI_AUDIO[preset].label}{issue ? '（不可用）' : ''}
@@ -269,8 +270,8 @@ export function CliCommandsTab({
               </div>
             )}
           </div>
-          {isPublishCli && !audioIssue && cliAudio === 'mp3_128k' && (
-            <p className="text-zinc-400">需要 libmp3lame 编码器。HTTP-FLV 预览请选择标准 FLV。</p>
+          {isPublishCli && !commandIssue && cliAudio === 'mp3_128k' && (
+            <p className="text-zinc-400">需要 libmp3lame 编码器。Studio 的标准 FLV 预览可搭配 H.264 视频，其他视频编码请单独预览音频。</p>
           )}
           {cliKind === 'rtmp_pub' && cliAudio === 'ac3_192k' && (
             <p className="text-zinc-400">需要支持 Enhanced RTMP 和 AC-3 封装的 FFmpeg，标准 FLV 无法传输 AC-3。</p>
@@ -292,8 +293,8 @@ export function CliCommandsTab({
         </div>
       )}
 
-      {audioIssue ? (
-        <p role="alert" className="text-amber-300">{mediaHint(audioIssue)}</p>
+      {commandIssue ? (
+        <p role="alert" className="text-amber-300">{mediaHint(commandIssue)}</p>
       ) : <div className="rounded-lg bg-zinc-950 border border-zinc-800 overflow-hidden">
         <div className="px-3 py-1.5 bg-zinc-900/80 border-b border-zinc-800 flex items-center justify-between gap-2">
           <span className="text-[11px] text-zinc-400 mono-num truncate">

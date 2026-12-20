@@ -24,6 +24,7 @@ function initialization() {
     if (!MediaSource.isTypeSupported(mime)) {
       const audio = info.audioTracks.map(track => frameAudioCodec(track.codec));
       if (audio.includes('AC-3')) throw new MediaFailure('mp4Ac3Codecs');
+      if (audio.includes('MPEG Audio')) throw new MediaFailure('mp4MpegAudioCodecs');
       if (audio.includes('MP3')) throw new MediaFailure('mp4Mp3Codecs');
       throw new MediaFailure('mp4Codecs');
     }

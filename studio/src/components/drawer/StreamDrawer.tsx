@@ -8,7 +8,7 @@ import {
   type FlvMode, type PlaybackOptions, type PlayProto, type TrackSelection,
 } from '@/core/media/media-request';
 import { useStudioStore, type DrawerContext } from '@/core/store';
-import { audioPlaybackIssue, defaultFlvMode } from '@/core/media/audio-codec';
+import { flvMode, playbackIssue, playbackMedia } from '@/core/media/audio-codec';
 import { mediaHint } from '@/core/media/media-error';
 import { cn } from '@/lib/utils';
 import { useBrowserPublishStore } from './browser-publish-store';
@@ -92,8 +92,8 @@ export function StreamLaunchPanel({
   );
 
   const validTarget = validSegment(app) && validSegment(stream);
-  const audioCodec = existingStream?.snapshot.audio_config?.codec;
-  const flv = flvOverride ?? defaultFlvMode(audioCodec, tracks);
+  const media = playbackMedia(existingStream?.snapshot);
+  const flv = flvMode(media, { tracks, flv: flvOverride });
   const descriptor = PLAYBACK[playProto];
   const fixedLayer = tracks === 'audio' || !layer ? undefined : layer;
   const validReplay = /^\d+$/.test(replayGops) && Number(replayGops) <= MAX_REPLAY_GOPS;
@@ -104,8 +104,8 @@ export function StreamLaunchPanel({
     layer: descriptor.layer ? fixedLayer : undefined, flv: playProto === 'httpflv' ? flv : undefined,
   };
   const target = { app, stream, httpBaseUrl: endpoints.httpBaseUrl };
-  const audioIssue = audioPlaybackIssue(playProto, audioCodec, playback);
-  const supported = availablePlayback(playProto, serverInfo) && !audioIssue;
+  const issue = playbackIssue(playProto, media, playback);
+  const supported = availablePlayback(playProto, serverInfo) && !issue;
 
   const handleNavigateStream = () => {
     onDoneNavigate?.();
@@ -298,7 +298,7 @@ export function StreamLaunchPanel({
                   ? `${playProto === 'whep' ? 'POST' : 'GET'} ${mediaUrl(playProto, target, playback)}`
                   : '请输入有效的 GOP 数量和视频层 RID'}
             </div>
-            {audioIssue && <p role="status" className="text-amber-300">{mediaHint(audioIssue)}</p>}
+            {issue && <p role="status" className="text-amber-300">{mediaHint(issue)}</p>}
           </div>
 
           <div className="flex gap-2">
@@ -340,7 +340,7 @@ export function StreamLaunchPanel({
 
       {validTarget && mode === 'cli' && (
         <CliCommandsTab
-          audioCodec={audioCodec}
+          media={media}
           playback={validReplay && validRid ? { tracks, replayGops: Number(replayGops), layer: fixedLayer, flv } : { tracks }}
           app={app}
           stream={stream}

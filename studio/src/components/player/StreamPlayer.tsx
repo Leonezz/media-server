@@ -7,7 +7,7 @@ import { cn } from '@/lib/utils';
 import { PlayerViewport } from './PlayerViewport';
 import type { ViewportSnapshot } from './player-registry';
 import { availablePlayback, PLAY_PROTOCOLS, PLAYBACK, type PlayProto } from '@/core/media/media-request';
-import { audioPlaybackIssue, defaultFlvMode } from '@/core/media/audio-codec';
+import { flvMode, playbackIssue, playbackMedia } from '@/core/media/audio-codec';
 import { mediaHint } from '@/core/media/media-error';
 
 export function StreamPlayer({
@@ -30,15 +30,7 @@ export function StreamPlayer({
   const snapshot = useMemo(() => streams.find(
     (x) => x.meta.key === `${app}/${stream}` && x.lifecycle.state === 'active',
   )?.snapshot, [app, stream, streams]);
-  const activeVideoCodec = snapshot?.video_config?.codec?.toUpperCase() ??
-    snapshot?.metadata?.video_codec?.toUpperCase();
-
-  const flvUnsupportedHint = useMemo(() => {
-    if (activeVideoCodec === 'VP8' || activeVideoCodec === 'VP9') {
-      return `mpegts.js 暂不支持 Enhanced FLV ${activeVideoCodec} 解复用，请尝试其他协议`;
-    }
-    return undefined;
-  }, [activeVideoCodec]);
+  const media = playbackMedia(snapshot);
 
   const [collapsed, setCollapsed] = useState(false);
   const [showHud, setShowHud] = useState(true);
@@ -62,13 +54,12 @@ export function StreamPlayer({
     const selected = request?.protocol === protocol ? request : null;
     const options = selected?.options;
     const playback = protocol === 'httpflv' && !options?.flv
-      ? { ...options, flv: defaultFlvMode(snapshot?.audio_config?.codec, options?.tracks) }
+      ? { ...options, flv: flvMode(media, options) }
       : options;
-    const audioIssue = audioPlaybackIssue(protocol, snapshot?.audio_config?.codec, playback);
+    const issue = playbackIssue(protocol, media, playback);
     let unsupportedHint: string | undefined;
     if (!availablePlayback(protocol, serverInfo)) unsupportedHint = '当前服务未启用该协议';
-    else if (audioIssue) unsupportedHint = mediaHint(audioIssue);
-    else if (protocol === 'httpflv' && playback?.tracks !== 'audio') unsupportedHint = flvUnsupportedHint;
+    else if (issue) unsupportedHint = mediaHint(issue);
     return { playback, autoStartNonce: selected?.nonce ?? 0, unsupportedHint };
   };
 
@@ -175,7 +166,7 @@ export function StreamPlayer({
                 app={app}
                 stream={stream}
                 protocol={protocol}
-                preferredVideoCodec={activeVideoCodec}
+                preferredVideoCodec={media.videoCodec?.toUpperCase()}
                 showHud={showHud}
                 muted={muted || (playing.length > 0 && playing[0] !== protocol)}
                 {...playbackProps(protocol)}

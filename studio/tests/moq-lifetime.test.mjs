@@ -211,7 +211,7 @@ for (const [tracks, codec, code] of [
   });
 }
 
-for (const codec of ['mp3', 'mp4a.6B', 'ac-3', 'AC3']) {
+for (const codec of ['mp3', 'mp4a.6B', 'mp4a.69', 'ac-3', 'AC3']) {
   test(`MoQ rejects selected ${codec} from the catalog before configuring a decoder`, async t => {
     const { calls, profile, catalog } = fixture(t);
     const configure = t.mock.method(globalThis.AudioDecoder.prototype, 'configure');
@@ -221,7 +221,7 @@ for (const codec of ['mp3', 'mp4a.6B', 'ac-3', 'AC3']) {
     await setImmediate();
     assert.equal(configure.mock.callCount(), 0);
     assert.equal(calls.errors.length, 1);
-    assert.match(MediaFailure.text(calls.errors[0]), /MoQ.*(MP3|AC-3)/);
+    assert.match(MediaFailure.text(calls.errors[0]), codec.startsWith('mp4a.') ? /MoQ.*MPEG Audio/ : /MoQ.*(MP3|AC-3)/);
     assert.equal(calls.closes, 1);
     assert.equal(calls.audioCloses, 1);
   });

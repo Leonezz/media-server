@@ -11,7 +11,7 @@ import {
 } from '@/components/player/player-registry';
 import { availablePlayback, PLAYBACK, PLAY_PROTOCOLS, compareRequest, type PlayProto, type PlaybackOptions } from '@/core/media/media-request';
 import { projectNode } from '@/domains/telemetry';
-import { audioPlaybackIssue, defaultFlvMode } from '@/core/media/audio-codec';
+import { flvMode, playbackIssue, playbackMedia } from '@/core/media/audio-codec';
 import { mediaHint } from '@/core/media/media-error';
 import { cn, formatKbps } from '@/lib/utils';
 
@@ -40,12 +40,14 @@ function CompareSlotCard({
     ? s.sessions.find(n => n.lifecycle.state === 'active' && n.meta.key === snap.sessionId) : undefined);
   const metric = activeNode ? projectNode(activeNode) : null;
   const serverMetric = metric?.role === 'play' ? metric : null;
-  const audioCodec = useStudioStore((s) => s.streams.find(
+  const streamSnapshot = useStudioStore((s) => s.streams.find(
     n => n.lifecycle.state === 'active' && n.meta.key === `${app}/${stream}`,
-  )?.snapshot.audio_config?.codec);
-  const audioIssue = audioPlaybackIssue(proto, audioCodec, options);
+  )?.snapshot);
+  const media = playbackMedia(streamSnapshot);
+  const flv = proto === 'httpflv' ? flvMode(media, options) : undefined;
+  const issue = playbackIssue(proto, media, options);
   const available = availablePlayback(proto, info);
-  const enabled = available && !audioIssue;
+  const enabled = available && !issue;
   const descriptor = PLAYBACK[proto];
   const videoRef = useRef<HTMLVideoElement>(null);
   const freezeCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -56,10 +58,10 @@ function CompareSlotCard({
       playback: {
         tracks: options?.tracks, layer: descriptor.layer ? options?.layer : undefined,
         replayGops: descriptor.replay ? replayGops : undefined,
-        flv: proto === 'httpflv' ? options?.flv ?? defaultFlvMode(audioCodec, options?.tracks) : undefined,
+        flv,
       },
     });
-  }, [descriptor, enabled, options, proto, replayGops, audioCodec]);
+  }, [descriptor, enabled, options, proto, replayGops, flv]);
 
   // Slots have independent ownership, even with the same protocol and stream.
   useEffect(() => {
@@ -84,7 +86,7 @@ function CompareSlotCard({
       connect();
     }
   }, [connect, reconnectToken]);
-  const err = !snap?.playing && audioIssue ? mediaHint(audioIssue) : snap?.error;
+  const err = !snap?.playing && issue ? mediaHint(issue) : snap?.error;
   const { ttffMs, bufferMs, renderFps: fps } = snap ?? {};
 
   // Freeze frame capture on exact render tick
@@ -137,7 +139,7 @@ function CompareSlotCard({
           ) : (
             <Button size="xs" variant="outline" disabled={!enabled} onClick={connect}>
               <Play className="w-3 h-3" />
-              <span>{!available ? '未启用' : audioIssue ? '音频不兼容' : '连接'}</span>
+              <span>{!available ? '未启用' : issue ? '轨道不兼容' : '连接'}</span>
             </Button>
           )}
         </div>

@@ -267,6 +267,10 @@ test('FLV audio with in-band configuration never waits for a separate sequence h
     assert.equal(header().status, 'done');
     assert.match(header().detail, /帧内/);
     assert.doesNotMatch(header().detail, /待发|已发/);
+    node.snapshot.audio_sh_sent = true; // Sequence header from a previous AAC configuration.
+    assert.match(header().detail, /帧内/);
+    assert.doesNotMatch(header().detail, /已发/);
+    node.snapshot.audio_sh_sent = false;
     const card = summarizePlaySession(stream('new').snapshot.topology.subscribers[1], node, 'httpflv');
     assert.doesNotMatch(card.subtitle, /A✗/);
     node.snapshot.has_video = true;

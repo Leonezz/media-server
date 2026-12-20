@@ -1,5 +1,5 @@
 import { HTTP_PLAYBACK, mediaUrl, playbackQuery, streamPath, type PlaybackOptions, type StreamTarget } from './media-request.ts';
-import { audioPlaybackIssue, frameAudioCodec } from './audio-codec.ts';
+import { flvMode, frameAudioCodec, playbackIssue, type PlaybackMedia } from './audio-codec.ts';
 import { MediaFailure, type MediaIssue } from './media-error.ts';
 
 export type CliKind =
@@ -52,25 +52,25 @@ interface CommandOptions {
   cliProfile: CliProfile;
   cliGopSec: number;
   cliAudio: CliAudioSpec;
-  audioCodec?: string;
+  media?: PlaybackMedia;
   cliPlayLowDelay: boolean;
   playback?: PlaybackOptions;
 }
 
-export function commandAudioIssue(
-  kind: CliKind, preset: CliAudioSpec, audioCodec?: string, playback?: PlaybackOptions,
+export function commandMediaIssue(
+  kind: CliKind, preset: CliAudioSpec, media?: PlaybackMedia, playback?: PlaybackOptions,
 ): MediaIssue | undefined {
   if (kind === 'cmaf_pub' && preset === 'mp3_128k') return 'cmafMp3';
   if ((kind === 'rtsp_tcp' || kind === 'rtsp_udp') && preset === 'ac3_192k') return 'ffmpegRtpAc3';
   const protocol = httpPlaybackCommands.find(entry => entry.id === kind)?.protocol;
-  if (protocol) return audioPlaybackIssue(protocol, audioCodec, playback, 'ffplay');
+  if (protocol) return playbackIssue(protocol, media, playback, 'ffplay');
 }
 
 export function buildMediaCommand({
   app, stream, endpoints, cliKind, cliSource, cliFilePath, cliRes, cliFps, cliKbps,
-  cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback, audioCodec,
+  cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback, media,
 }: CommandOptions): string {
-  const issue = commandAudioIssue(cliKind, cliAudio, audioCodec, playback);
+  const issue = commandMediaIssue(cliKind, cliAudio, media, playback);
   if (issue) throw new MediaFailure(issue);
   if ((cliKind.startsWith('rtmp') || cliKind === 'obs') && !endpoints.rtmpPort) return 'RTMP 服务不可用';
   if (cliKind.startsWith('rtsp') && !endpoints.rtspPort) return 'RTSP 服务不可用';
@@ -169,14 +169,15 @@ export function buildMediaCommand({
     case 'rtsp_play':
       return `ffplay -rtsp_transport tcp ${playFlags}"rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}?${playbackQuery(playback)}"`;
     case 'rtmp_play': {
-      const enhanced = playback?.tracks !== 'video' && frameAudioCodec(audioCodec) === 'AC-3'
+      const enhanced = playback?.tracks !== 'video' && frameAudioCodec(media?.audioCodec) === 'AC-3'
         ? '-rtmp_enhanced_codecs ac-3 ' : '';
       return `ffplay ${enhanced}${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}?${playbackQuery(playback)}"`;
     }
     default: {
       const protocol = httpPlaybackCommands.find(entry => entry.id === cliKind)?.protocol;
       if (!protocol) throw new RangeError('Unknown playback command');
-      return `ffplay ${playFlags}${shellQuote(mediaUrl(protocol, target, playback))}`;
+      const options = protocol === 'httpflv' ? { ...playback, flv: flvMode(media, playback) } : playback;
+      return `ffplay ${playFlags}${shellQuote(mediaUrl(protocol, target, options))}`;
     }
   }
 }

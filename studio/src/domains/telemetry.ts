@@ -86,10 +86,11 @@ export function audioFormat(config: AudioConfigSnapshot) {
 export function flvAudioHeader(s: HttpFlvSessionSnapshot) {
   if (!s.has_audio) return { ready: true, label: '无音频轨' };
   const codec = frameAudioCodec(s.audio_codec);
+  // The sent flag is cumulative and may belong to an earlier AAC track.
+  if (codec === 'MP3' || codec === 'AC-3') return { ready: true, label: `${codec} 帧内配置，无需独立序列头` };
   if (s.audio_sh_sent) {
     return { ready: true, label: '音频序列头已发' + (s.audio_codec ? ` (${codec ?? s.audio_codec})` : '') };
   }
-  if (codec) return { ready: true, label: `${codec} 帧内配置，无需独立序列头` };
   return { ready: false, label: '音频序列头待发' };
 }
 

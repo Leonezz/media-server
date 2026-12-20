@@ -1,5 +1,5 @@
 import { MediaFailure, type MoqTrackRole } from './media-error.ts';
-import { audioPlaybackIssue } from './audio-codec.ts';
+import { playbackIssue } from './audio-codec.ts';
 import { moqNamespace, type StreamTarget, type TrackSelection } from './media-request.ts';
 import {
   MSG_REQUEST_ERROR,
@@ -322,7 +322,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
                 if (video) declared.add('video');
                 if (audio) declared.add('audio');
                 if (available.has('audio')) {
-                  const issue = audioPlaybackIssue('moq', audio?.codec);
+                  const issue = playbackIssue('moq', { audioCodec: audio?.codec });
                   if (issue) return session.fail(issue);
                 }
                 selectTracks();
