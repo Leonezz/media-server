@@ -15,10 +15,10 @@
 //! }
 //! ```
 
-use tokio_util::bytes::Buf;
+use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectReport, StructSchema,
+    WireDecode, WireEncode, WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -300,6 +300,13 @@ impl Default for VpCodecConfigurationRecord {
     }
 }
 
+/// The container selects the codec. A raw vpcC alone cannot distinguish them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpCodec {
+    Vp8,
+    Vp9,
+}
+
 impl VpCodecConfigurationRecord {
     pub const LEN: usize = 8;
 
@@ -329,16 +336,60 @@ impl VpCodecConfigurationRecord {
 
     /// Decode either a 12-byte `FullBox`-prefixed `vpcC` (`[0x01, flags..]` + 8-byte record,
     /// used by FFmpeg/OBS Enhanced FLV) or an 8-byte bare `VPCodecConfigurationRecord`.
-    pub fn decode_vpcc_flexible(raw: &[u8]) -> Vp8CodecResult<Self> {
-        if raw.len() >= VpcCFullBox::LEN && raw[0] == VPCC_FULLBOX_VERSION_1 {
-            // Disambiguate 12-byte FullBox vs 8-byte bare record: in a bare 8-byte record,
-            // byte 2 upper nibble is `bitDepth` (8, 10, or 12), whereas in a v1 FullBox
-            // bytes 1..=3 are 24-bit `flags` (`0x000000`) and total length is 12 bytes.
-            if raw.len() == VpcCFullBox::LEN && (raw[2] >> 4) == 0 {
-                return Ok(VpcCFullBox::decode_exact(raw)?.record);
+    pub fn decode_vpcc_flexible(raw: &[u8], codec: VpCodec) -> Vp8CodecResult<Self> {
+        let record = if raw.len() == Self::LEN {
+            Self::decode_exact(raw)?
+        } else {
+            VpcCFullBox::decode_exact(raw)?.checked_record()?
+        };
+        record.validate_for(codec)?;
+        Ok(record)
+    }
+
+    pub fn inspect_vpcc_flexible(
+        bytes: Bytes,
+        codec: VpCodec,
+    ) -> InspectReport<Self, Vp8CodecError> {
+        let mut report = if bytes.len() == Self::LEN {
+            Self::inspect_bytes(bytes)
+        } else {
+            let InspectReport { parsed, tree } = VpcCFullBox::inspect_bytes(bytes);
+            InspectReport {
+                parsed: parsed.and_then(VpcCFullBox::checked_record),
+                tree,
             }
+        };
+        report.parsed = report.parsed.and_then(|record| {
+            record.validate_for(codec)?;
+            Ok(record)
+        });
+        report
+    }
+
+    /// VP Codec ISO Media File Format Binding, Configuration Box semantics.
+    /// Keep the raw grammar inspectable even for inconsistent declarations.
+    pub fn validate_for(&self, codec: VpCodec) -> Vp8CodecResult<()> {
+        let profile = self.profile.as_u8();
+        let depth = self.bit_depth.as_u8();
+        let chroma = self.chroma_subsampling.as_u8();
+        let matrix = self.matrix_coefficients.as_u8();
+        if (codec == VpCodec::Vp8 && profile != 0)
+            || (profile < 2) != (depth == 8)
+            || (profile & 1 == 0) != (chroma < 2)
+            || (matrix == 0 && chroma != 3)
+        {
+            return Err(Vp8CodecError::IncompatibleVpcc {
+                codec: match codec {
+                    VpCodec::Vp8 => "VP8",
+                    VpCodec::Vp9 => "VP9",
+                },
+                profile,
+                depth,
+                chroma,
+                matrix,
+            });
         }
-        Self::decode_exact(raw)
+        Ok(())
     }
 }
 
@@ -477,6 +528,13 @@ pub struct VpcCFullBox {
 
 impl VpcCFullBox {
     pub const LEN: usize = 4 + VpCodecConfigurationRecord::LEN;
+
+    fn checked_record(self) -> Vp8CodecResult<VpCodecConfigurationRecord> {
+        if self.flags != VpcCFlags::ZERO {
+            return Err(Vp8CodecError::InvalidVpccFlags(self.flags.get()));
+        }
+        Ok(self.record)
+    }
 }
 
 impl From<VpCodecConfigurationRecord> for VpcCFullBox {

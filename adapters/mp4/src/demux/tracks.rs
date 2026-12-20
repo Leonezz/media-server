@@ -161,6 +161,9 @@ impl SelectedTrack {
                     )
                     .with_reason(error.diagnostic())
                 };
+                if *codec == VideoCodecCommon::VP8 {
+                    crate::track::validate_vp8_sample(&raw)?;
+                }
                 let unit = codec_common::video::reader::parse_nal_units_zero_copy(
                     raw,
                     *codec,
@@ -191,10 +194,12 @@ impl SelectedTrack {
                         emit_config = true;
                     }
                 }
+                // A sync flag is a container claim. Inter pictures and
+                // show-existing instructions cannot become restart points.
                 let is_key = unit.is_random_access()
                     || (sample.is_sync
-                        && (flags_explicit
-                            || !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC)));
+                        && flags_explicit
+                        && matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC));
                 let frame_type = if is_key {
                     FrameType::KeyFrame
                 } else {

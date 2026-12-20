@@ -1176,6 +1176,7 @@ mod tests {
                 separate_uv_delta_q: false,
             },
             film_grain_params_present: false,
+            tools: Default::default(),
         };
         let obu_seq = Av1Obu::try_from(&seq_hdr).unwrap();
         let obu_frame = Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x00, 0x11, 0x22]));

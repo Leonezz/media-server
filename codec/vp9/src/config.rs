@@ -6,8 +6,8 @@ use std::{fmt, str::FromStr};
 use tokio_util::bytes::Bytes;
 
 pub use codec_vp8::vpcc::{
-    VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodecConfigurationRecord, VpLevel,
-    VpProfile, VpcCFlags, VpcCFullBox,
+    VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord,
+    VpLevel, VpProfile, VpcCFlags, VpcCFullBox,
 };
 use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
 use wire_codec::{
@@ -28,26 +28,42 @@ pub fn vpcc_from_vp9_intra_info(
     profile: Vp9Profile,
     info: &Vp9IntraFrameInfo,
     level_override: Option<VpLevel>,
-) -> VpCodecConfigurationRecord {
+) -> Vp9CodecResult<VpCodecConfigurationRecord> {
     let (cp, tc, mc) = info.color_config.color_space.to_cicp_triplet();
     let level =
         level_override.unwrap_or_else(|| estimate_vp9_level(info.width.get(), info.height.get()));
-    VpCodecConfigurationRecord {
+    let record = VpCodecConfigurationRecord {
         profile: profile.into(),
         level,
         bit_depth: info.color_config.bit_depth,
-        chroma_subsampling: info.color_config.vpcc_chroma_subsampling(),
+        chroma_subsampling: info.color_config.vpcc_chroma_subsampling()?,
         video_full_range_flag: info.color_config.color_range.is_full_range(),
         colour_primaries: cp,
         transfer_characteristics: tc,
         matrix_coefficients: mc,
-    }
+    };
+    record.validate_for(VpCodec::Vp9)?;
+    Ok(record)
 }
 
 /// Validate every uncompressed header in a VP9 sample, returning the first
 /// for frame classification. A bad indexed frame retains its position.
 pub fn inspect_vp9_sample(raw: &Bytes) -> Vp9CodecResult<Vp9FrameHeader> {
+    visit_vp9_sample(raw, |_, _| {})
+}
+
+/// Visit every proven subframe extent, including those after a damaged
+/// header. The remaining suffix, if present, is the superframe index.
+pub fn visit_vp9_sample(
+    raw: &Bytes,
+    mut visit: impl FnMut(usize, std::ops::Range<usize>),
+) -> Vp9CodecResult<Vp9FrameHeader> {
     let subframes = split_superframe(raw.clone())?;
+    let mut offset = 0;
+    for (index, frame) in subframes.iter().enumerate() {
+        visit(index, offset..offset + frame.len());
+        offset += frame.len();
+    }
     let mut headers = subframes.iter().enumerate().map(|(index, frame)| {
         Vp9FrameHeader::inspect(frame).map_err(|source| {
             if frame.len() == raw.len() {
@@ -252,6 +268,7 @@ impl TextInspect for Vp09CodecStringParams {
             })?;
         }
         parts.finish(c, f.extra)?;
+        VpCodecConfigurationRecord::from(out).validate_for(VpCodec::Vp9)?;
         Ok(out)
     }
 }

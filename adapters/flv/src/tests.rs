@@ -271,7 +271,8 @@ fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
             },
         },
     };
-    let vp9_cfg = Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap());
+    let vp9_cfg =
+        Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap()).unwrap();
     let expected_vpcc = vp9_cfg.vpcc;
     let cfg_frame = MediaFrame::VideoConfig {
         timestamp_nano: 0,
@@ -466,6 +467,7 @@ fn test_enhanced_flv_av1_sequence_header_and_coded_frame_wire_roundtrip() {
         max_frame_height: NonZeroU32::new(1080).unwrap(),
         color_config: Av1ColorConfig::default(),
         film_grain_params_present: false,
+        tools: Default::default(),
     };
     let av1_cfg = Av1VideoConfig::from_sequence_header(&seq, None).unwrap();
     let cfg_frame = MediaFrame::VideoConfig {
@@ -481,7 +483,7 @@ fn test_enhanced_flv_av1_sequence_header_and_coded_frame_wire_roundtrip() {
 
     let kf_obus = encode_av1_obus(&[
         seq.to_obu().unwrap(),
-        Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x00, 0xDE, 0xAD])),
+        Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x10, 0xDE, 0xAD])),
     ]);
     let kf_frame = MediaFrame::Video {
         frame_info: VideoFrameInfo::new(

@@ -23,6 +23,8 @@ pub enum Vp8CodecError {
         header_len: usize,
         declared: usize,
         actual: usize,
+        #[source]
+        source: Option<WireCodecError>,
     },
 
     #[error(
@@ -51,6 +53,17 @@ pub enum Vp8CodecError {
     #[error("invalid VPx chroma subsampling in vpcC: {0} (must be 0..=3)")]
     InvalidChromaSubsampling(u8),
 
+    #[error(
+        "incompatible {codec} vpcC profile {profile}, bit depth {depth}, chroma {chroma}, matrix {matrix}"
+    )]
+    IncompatibleVpcc {
+        codec: &'static str,
+        profile: u8,
+        depth: u8,
+        chroma: u8,
+        matrix: u8,
+    },
+
     #[error("non-zero codecInitializationDataSize {0} in vpcC (MUST be 0 for VP8/VP9)")]
     NonEmptyVpccCodecInitData(u16),
 }
@@ -66,6 +79,7 @@ impl Diagnostic for Vp8CodecError {
                 header_len,
                 declared,
                 actual,
+                ..
             } => reason!("vp8.truncated_partition", header_len, declared, actual),
             Self::InvalidStartCode(..) => reason!("vp8.start_code"),
             Self::InvalidDimension { axis, value } => reason!("vp8.dimension", axis, value),
@@ -75,6 +89,15 @@ impl Diagnostic for Vp8CodecError {
             Self::InvalidVpccFlags(flags) => reason!("vpcc.flags", flags),
             Self::InvalidBitDepth(depth) => reason!("vpcc.bit_depth", depth),
             Self::InvalidChromaSubsampling(value) => reason!("vpcc.chroma_subsampling", value),
+            Self::IncompatibleVpcc {
+                codec,
+                profile,
+                depth,
+                chroma,
+                matrix,
+            } => {
+                reason!("vpcc.incompatible", codec, profile, depth, chroma, matrix)
+            }
             Self::NonEmptyVpccCodecInitData(bytes) => reason!("vpcc.init_data", bytes),
         })
     }

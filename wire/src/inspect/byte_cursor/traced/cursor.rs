@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-use super::{ByteCursor, InspectByteReader};
+use super::{BitExtent, ByteCursor, InspectByteReader};
 
 impl ByteCursor for InspectByteReader {
     const TRACING: bool = true;
@@ -22,6 +22,7 @@ impl ByteCursor for InspectByteReader {
     type Sub = InspectByteReader;
     type MsbArray<const N: usize> = InspectBitReader<OwnedMsbBitReader<[u8; N]>>;
     type LsbArray<const N: usize> = InspectBitReader<OwnedLsbBitReader<[u8; N]>>;
+    type MsbPrefix<'a> = Self::MsbSlice;
     type MsbSlice = InspectBitReader<OwnedMsbBitReader<Bytes>>;
     type RbspSlice = InspectBitReader<OwnedRbspBitReader<Bytes>>;
 
@@ -740,7 +741,7 @@ impl ByteCursor for InspectByteReader {
     {
         self.run_bit_subscope(
             scope.scope_descriptor(),
-            N,
+            BitExtent::Fixed(N),
             |this, start| {
                 let mut arr = [0u8; N];
                 arr.copy_from_slice(&this.root[start..start + N]);
@@ -758,12 +759,27 @@ impl ByteCursor for InspectByteReader {
     {
         self.run_bit_subscope(
             scope.scope_descriptor(),
-            N,
+            BitExtent::Fixed(N),
             |this, start| {
                 let mut arr = [0u8; N];
                 arr.copy_from_slice(&this.root[start..start + N]);
                 OwnedLsbBitReader::new(arr)
             },
+            f,
+        )
+    }
+
+    fn msb_prefix<const N: usize, Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: for<'a> FnOnce(&mut Self::MsbPrefix<'a>) -> Result<T, E>,
+    {
+        let len = self.remaining().min(N);
+        self.run_bit_subscope(
+            scope.scope_descriptor(),
+            BitExtent::Prefix,
+            |this, start| OwnedMsbBitReader::new(this.root.slice(start..start + len)),
             f,
         )
     }
@@ -776,7 +792,7 @@ impl ByteCursor for InspectByteReader {
     {
         self.run_bit_subscope(
             scope.scope_descriptor(),
-            byte_len,
+            BitExtent::Fixed(byte_len),
             |this, start| OwnedMsbBitReader::new(this.root.slice(start..start + byte_len)),
             f,
         )
@@ -790,7 +806,7 @@ impl ByteCursor for InspectByteReader {
     {
         self.run_bit_subscope(
             scope.scope_descriptor(),
-            byte_len,
+            BitExtent::Fixed(byte_len),
             |this, start| OwnedRbspBitReader::new_traced(this.root.slice(start..start + byte_len)),
             f,
         )

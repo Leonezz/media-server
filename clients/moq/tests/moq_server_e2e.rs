@@ -237,6 +237,7 @@ fn build_video_generator(
                 max_frame_height: NonZeroU32::new(360).unwrap(),
                 color_config: Av1ColorConfig::default(),
                 film_grain_params_present: false,
+                tools: Default::default(),
             };
             let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None).unwrap());
             let obus = encode_av1_obus(&[
@@ -280,7 +281,8 @@ fn build_video_generator(
                 },
             };
             let vp9_cfg =
-                Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap());
+                Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap())
+                    .unwrap();
             let raw_vp9 = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x55; 256]).unwrap());
             (
                 VideoConfig::Vp9(vp9_cfg),

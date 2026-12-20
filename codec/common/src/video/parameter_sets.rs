@@ -14,6 +14,7 @@ use codec_hevc::{
     params::{HevcPps, HevcSps, HevcVps},
     slice::HevcParameterSets,
 };
+use codec_vp8::vpcc::VpCodec;
 use tokio_util::bytes::Bytes;
 use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -62,6 +63,9 @@ impl VideoConfig {
             VideoConfig::Hevc(c) => c.validate_parameter_sets(),
             VideoConfig::Av1(c) => {
                 let embedded = super::Av1VideoConfig::parse_header(&c.av1c)?;
+                if let Some(parsed) = &c.sequence_header {
+                    c.av1c.validate_sequence(parsed)?;
+                }
                 if let (Some(raw), Some(parsed)) = (&embedded, &c.sequence_header)
                     && raw != parsed
                 {
@@ -69,7 +73,8 @@ impl VideoConfig {
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            VideoConfig::Vp8(c) => Ok(c.vpcc.validate_for(VpCodec::Vp8)?),
+            VideoConfig::Vp9(c) => Ok(c.vpcc.validate_for(VpCodec::Vp9)?),
         }
     }
 }

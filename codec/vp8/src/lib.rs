@@ -25,8 +25,8 @@ mod tests {
             Vp8KeyFrameHeader, Vp8Partition0Size, Vp8UpscaleFactor, Vp8Version,
         },
         vpcc::{
-            VpBitDepth, VpChromaSubsampling, VpCodecConfigurationRecord, VpLevel, VpProfile,
-            VpcCFullBox,
+            VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord, VpLevel,
+            VpProfile, VpcCFullBox,
         },
     };
 
@@ -89,6 +89,101 @@ mod tests {
     }
 
     #[test]
+    fn partition_size_cannot_overflow_the_19_bit_frame_tag() {
+        use wire_codec::{BitHit, BitPos, WireInspect};
+
+        let header = Vp8FrameHeader {
+            version: Vp8Version::BicubicNormalLoop,
+            show_frame: true,
+            first_partition_size: Vp8Partition0Size::try_new(524_287).unwrap(),
+            kind: Vp8FrameKind::Inter,
+        };
+        let frame = Vp8Frame::new(header, Bytes::from(vec![0; 524_287])).unwrap();
+        let bytes = frame.encode_to_bytes().unwrap();
+        assert_eq!(&bytes[..3], &[0xf1, 0xff, 0xff]);
+        assert_eq!(Vp8Frame::decode_exact(bytes.clone()).unwrap(), frame);
+        let report = Vp8Frame::inspect_bytes(bytes);
+        assert_eq!(report.parsed.unwrap(), frame);
+        let field = report
+            .tree
+            .find_by_path("frame_tag.first_partition_size")
+            .unwrap();
+        assert_eq!(field.span.effective_bits, 19);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(2, 7)),
+            BitHit::Node(field.id)
+        );
+        assert!(matches!(
+            Vp8Partition0Size::try_new(524_288),
+            Err(Vp8CodecError::Partition0SizeOutOfRange(524_288))
+        ));
+    }
+
+    #[test]
+    fn partition_bounds_and_committed_prefix_agree_at_every_split_and_cut() {
+        use std::collections::VecDeque;
+        use wire_codec::{BitHit, BitPos, ByteReader, NodeStatus, WireInspect};
+        use yams_diagnostics::Diagnostic;
+
+        // The first four bytes following the 10-byte header are partition 0.
+        let raw = [
+            0x90, 0, 0, 0x9d, 1, 0x2a, 16, 0, 16, 0, 0, 0, 0x11, 0x22, 0x33,
+        ];
+        for cut in 0..=raw.len() {
+            let (traced, rest) = Vp8Frame::inspect_prefix(Bytes::copy_from_slice(&raw[..cut]));
+            assert_eq!(traced.parsed.is_ok(), cut >= 14, "cut {cut}");
+            if (10..14).contains(&cut) {
+                let field = traced.tree.find_by_path("compressed_partitions").unwrap();
+                assert_eq!(field.status, NodeStatus::Truncated);
+                assert_eq!(field.span.start, BitPos::new(10, 0));
+                assert_eq!(field.span.end, BitPos::new(cut as u32, 0));
+                assert_eq!(&rest[..], &raw[10..cut]);
+                assert_eq!(traced.tree.diagnostics[0].node_id, field.id);
+            }
+            if cut >= 14 {
+                assert!(rest.is_empty());
+                let field = traced.tree.find_by_path("compressed_partitions").unwrap();
+                assert_eq!(field.span.byte_range(), 10..cut);
+                assert_eq!(
+                    traced.tree.node_at_bit(BitPos::new(13, 7)),
+                    BitHit::Node(field.id)
+                );
+                assert_eq!(
+                    traced
+                        .parsed
+                        .as_ref()
+                        .unwrap()
+                        .partition0()
+                        .unwrap()
+                        .as_ref(),
+                    &raw[10..14]
+                );
+            }
+            for split in 0..=cut {
+                let mut input = VecDeque::with_capacity(cut);
+                for &byte in raw[..split].iter().rev() {
+                    input.push_front(byte);
+                }
+                input.extend(&raw[split..cut]);
+                let mut plain = ByteReader::new(input);
+                let result = Vp8Frame::decode(&mut plain);
+                assert_eq!(plain.read_remaining_bytes(), rest);
+                match (result, &traced.parsed) {
+                    (Ok(a), Ok(b)) => assert_eq!(&a, b),
+                    (Err(a), Err(b)) => {
+                        assert_eq!(
+                            a.diagnostic().unwrap().code(),
+                            b.diagnostic().unwrap().code()
+                        );
+                        assert_eq!(a.to_string(), b.to_string());
+                    }
+                    other => panic!("plain/trace divergence at {split}/{cut}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_rfc6386_rejects_invalid_version_start_code_and_zero_dimensions() {
         // Version 5 (`(5 << 1) | 1 = 0x0B`) must fail
         assert!(matches!(
@@ -125,7 +220,7 @@ mod tests {
         let bare = rec.encode_to_bytes().unwrap();
         assert_eq!(bare.len(), 8);
         assert_eq!(
-            VpCodecConfigurationRecord::decode_vpcc_flexible(&bare).unwrap(),
+            VpCodecConfigurationRecord::decode_vpcc_flexible(&bare, VpCodec::Vp8).unwrap(),
             rec
         );
 
@@ -136,7 +231,7 @@ mod tests {
         assert_eq!(&full[..4], &[1, 0, 0, 0]);
         assert_eq!(VpcCFullBox::decode_exact(&full[..]).unwrap().record, rec);
         assert_eq!(
-            VpCodecConfigurationRecord::decode_vpcc_flexible(&full).unwrap(),
+            VpCodecConfigurationRecord::decode_vpcc_flexible(&full, VpCodec::Vp8).unwrap(),
             rec
         );
 
@@ -148,6 +243,39 @@ mod tests {
         assert!(VpBitDepth::try_from(9u8).is_err());
         assert_eq!(u8::from(VpChromaSubsampling::try_from(3u8).unwrap()), 3);
         assert!(VpChromaSubsampling::try_from(4u8).is_err());
+    }
+
+    #[test]
+    fn vp_config_profiles_require_matching_depth_chroma_and_framing() {
+        for (profile, pixel, valid_vp9) in [
+            (0, 0x80, true),
+            (0, 0x82, true),
+            (1, 0x84, true),
+            (1, 0x86, true),
+            (2, 0xa2, true),
+            (3, 0xc6, true),
+            (1, 0x82, false),
+            (2, 0x80, false),
+            (0, 0xa0, false),
+            (3, 0xa2, false),
+        ] {
+            let data = Bytes::from(vec![1, 0, 0, 0, profile, 31, pixel, 1, 1, 1, 0, 0]);
+            for (codec, valid) in [
+                (VpCodec::Vp9, valid_vp9),
+                (VpCodec::Vp8, profile == 0 && valid_vp9),
+            ] {
+                for raw in [data.clone(), data.slice(4..)] {
+                    let plain = VpCodecConfigurationRecord::decode_vpcc_flexible(&raw, codec);
+                    let traced =
+                        VpCodecConfigurationRecord::inspect_vpcc_flexible(raw.clone(), codec);
+                    assert_eq!(plain.is_ok(), valid);
+                    assert_eq!(plain.ok(), traced.parsed.ok());
+                    let field = traced.tree.find_by_path("bitDepth").unwrap();
+                    assert_eq!(field.span.start.byte as usize, raw.len() - 6);
+                    assert_eq!(field.span.effective_bits, 4);
+                }
+            }
+        }
     }
 
     #[test]

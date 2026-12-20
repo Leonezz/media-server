@@ -272,14 +272,13 @@ impl Default for Vp9ColorConfig {
 impl Vp9ColorConfig {
     /// Map `(subsampling_x, subsampling_y)` to `VPCodecConfigurationRecord` [`VpChromaSubsampling`].
     #[inline]
-    pub const fn vpcc_chroma_subsampling(&self) -> VpChromaSubsampling {
-        match (self.subsampling_x, self.subsampling_y) {
+    pub const fn vpcc_chroma_subsampling(&self) -> Vp9CodecResult<VpChromaSubsampling> {
+        Ok(match (self.subsampling_x, self.subsampling_y) {
             (true, true) => VpChromaSubsampling::Yuv420Vertical,
             (true, false) => VpChromaSubsampling::Yuv422,
             (false, false) => VpChromaSubsampling::Yuv444,
-            // 4:4:0 has no distinct 3-bit code in WebM vpcC v1; map to 4:2:2
-            (false, true) => VpChromaSubsampling::Yuv422,
-        }
+            (false, true) => return Err(Vp9CodecError::UnrepresentableChroma440),
+        })
     }
 }
 
@@ -318,6 +317,7 @@ pub enum Vp9FrameHeaderKind {
     InterFrame {
         show_frame: bool,
         error_resilient_mode: bool,
+        refresh_frame_flags: u8,
     },
 }
 
@@ -325,7 +325,7 @@ pub enum Vp9FrameHeaderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "vp9_uncompressed_header")]
 #[wire_scope(header_bits)]
-#[wire_transient(header_bytes)]
+#[wire_transient(unparsed_header_bits)]
 #[wire_scope(color_config)]
 #[wire_transient(frame_marker)]
 #[wire_transient(profile_low_bit)]
@@ -470,6 +470,7 @@ impl Vp9FrameHeader {
             kind: Vp9FrameHeaderKind::InterFrame {
                 show_frame,
                 error_resilient_mode,
+                refresh_frame_flags: b.u8_bits(f.refresh_frame_flags, 8)?,
             },
         })
     }
@@ -542,6 +543,7 @@ impl Vp9FrameHeader {
             Vp9FrameHeaderKind::InterFrame {
                 show_frame,
                 error_resilient_mode,
+                refresh_frame_flags,
             } => {
                 bw.write_bit(false);
                 bw.write_bit(true); // NON_KEY_FRAME = 1
@@ -553,6 +555,7 @@ impl Vp9FrameHeader {
                 if !*error_resilient_mode {
                     bw.write_bits(2, 0)?;
                 }
+                bw.write_bits(8, u64::from(*refresh_frame_flags))?;
             }
         }
         let mut out = bw.into_vec();
@@ -566,25 +569,16 @@ impl WireInspect for Vp9FrameHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let mut buf = [0u8; 16];
-        let n = c.peek_up_to(&mut buf);
-        if n == 0 {
+        if !c.has_remaining() {
             return Err(Vp9CodecError::EmptyFrame);
         }
-        let mut probe = MsbBitReader::new(&buf[..n]);
-        let res = Self::decode_bits(&mut probe);
-        if !C::TRACING {
-            let hdr = res?;
-            let consumed = probe.position_bits().div_ceil(8);
-            c.advance(Self::F.header_bytes, consumed)?;
-            return Ok(hdr);
-        }
-        let slice_len = if res.is_ok() {
-            probe.position_bits().div_ceil(8)
-        } else {
-            n
-        };
-        c.msb_bits(Self::F.header_bits, slice_len, Self::decode_bits)
+        c.msb_prefix::<16, _, _, _, _>(Self::F.header_bits, |bits| {
+            let header = Self::decode_bits(bits)?;
+            // This probe stops inside the uncompressed header. Remaining
+            // bits of the last byte are not necessarily zero padding.
+            bits.align_byte(Self::F.unparsed_header_bits);
+            Ok(header)
+        })
     }
 }
 

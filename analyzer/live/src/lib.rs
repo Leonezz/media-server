@@ -1593,6 +1593,14 @@ mod tests {
         assert!(matches!(handle.status(), LiveStatus::Stopped { .. }));
     }
 
+    // One libvpx black 16x16 keyframe. The lineage tests need a clean
+    // independently decodable sample before injecting transport loss.
+    const VP8_KEY: &[u8] = &[
+        0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00, 0x00, 0x47, 0x08, 0x85, 0x85,
+        0x88, 0x85, 0x84, 0x88, 0x02, 0x02, 0x00, 0x0c, 0x0d, 0x60, 0x00, 0xfe, 0xff, 0xab, 0x50,
+        0x80,
+    ];
+
     fn media(seq: u64) -> SequencedMediaFrame {
         use codec_common::{
             FrameType, MediaFrameTimestamp,
@@ -1608,7 +1616,7 @@ mod tests {
                     MediaFrameTimestamp::with_timestamp_nano(seq * 1_500_000),
                 ),
                 payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[1, 2, 3]),
+                    frame: Bytes::from_static(VP8_KEY),
                 },
             },
         }
@@ -1728,8 +1736,8 @@ mod tests {
             assert_eq!(next_b.append_base_revision(), Some(old_b.revision));
             assert_eq!(next_a.source_id, old_a.source_id);
             assert_eq!(next_b.source_id, old_b.source_id);
-            assert_eq!(old_a.source.len(), i as usize * 7);
-            assert_eq!(old_b.source.len(), i as usize * 3);
+            assert_eq!(old_a.source.len(), i as usize * (4 + VP8_KEY.len()));
+            assert_eq!(old_b.source.len(), i as usize * VP8_KEY.len());
             assert_eq!(next_a.frames[i as usize].packet_ids, [PacketId(i as u32)]);
             assert!(next_b.frames[i as usize].packet_ids.is_empty());
             assert_eq!(
@@ -1738,7 +1746,7 @@ mod tests {
                     .slice_bytes(old_a.source.len()..next_a.source.len())
                     .unwrap()
                     .as_ref(),
-                &[0xc6, 1, 2, 3, 1, 2, 3]
+                [&[0xc6, 1, 2, 3][..], VP8_KEY].concat()
             );
             old_a = next_a;
             old_b = next_b;
@@ -1812,7 +1820,7 @@ mod tests {
         assert_eq!(first.source_id, second.source_id);
         assert!(second.revision > first.revision);
         assert_eq!(second.frame_time(FrameId(0)).unwrap().micros(), 46_500);
-        assert_eq!(first.source.len(), 7);
+        assert_eq!(first.source.len(), 4 + VP8_KEY.len());
         assert!(first.frames[0].packet_ids.is_empty());
         assert_eq!(first.packets[0].frame_id, None);
         assert_eq!(second.frames[0].packet_ids, [PacketId(1), PacketId(0)]);

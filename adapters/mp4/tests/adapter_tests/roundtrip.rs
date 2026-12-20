@@ -243,7 +243,7 @@ fn rfc6381_codec_strings_cover_supported_sample_entries() {
 
     let vp9 = SampleEntry::Vp9 {
         visual: VisualSampleEntryHeader::new(1280, 720),
-        vpcc: Bytes::from_static(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x1F, 0x80]),
+        vpcc: Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0]),
         pasp: None,
         btrt: None,
         visual_ext: VisualSampleExtensions::default(),

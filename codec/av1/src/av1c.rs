@@ -13,7 +13,7 @@ use wire_codec::{
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
-    obu::{Av1Obu, Av1ObuStream, encode_av1_obus},
+    obu::{Av1Obu, Av1ObuStream, Av1ObuType, encode_av1_obus},
     seq::{
         Av1BitDepth, Av1ChromaSamplePosition, Av1InitialDisplayDelay, Av1Level, Av1Profile,
         Av1SequenceHeader, Av1Tier,
@@ -91,9 +91,83 @@ impl Av1CodecConfigurationRecord {
     /// The raw record can preserve damaged payloads for inspection. A consumer
     /// installing a decoder configuration must check the complete OBU stream.
     pub fn parse_sequence_header(&self) -> Av1CodecResult<Option<Av1SequenceHeader>> {
-        Ok(Av1ObuStream::decode_exact(self.config_obus.clone())?
-            .info
-            .sequence_header)
+        let mut invalid = None;
+        let mut index = 0;
+        let stream = Av1ObuStream::visit(self.config_obus.clone(), |range, obu| {
+            let reason = if !obu.header.has_size_field {
+                Some("missing size field")
+            } else if obu.header.obu_type == Av1ObuType::SequenceHeader && index != 0 {
+                Some("a sequence header must be first and unique")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                invalid.get_or_insert(Av1CodecError::InvalidConfigObu {
+                    index,
+                    offset: range.start,
+                    reason,
+                });
+            }
+            index += 1;
+        })?;
+        if let Some(error) = invalid {
+            return Err(error);
+        }
+        if let Some(seq) = &stream.info.sequence_header {
+            self.validate_sequence(seq)?;
+        }
+        Ok(stream.info.sequence_header)
+    }
+
+    /// Initial presentation delay is container metadata, independent of
+    /// initial_display_delay_minus_1 in the sequence's operating point.
+    pub fn validate_sequence(&self, seq: &Av1SequenceHeader) -> Av1CodecResult<()> {
+        let expected = Self::from_sequence_header(seq, Bytes::new());
+        for (field, matches) in [
+            ("seq_profile", self.seq_profile == expected.seq_profile),
+            (
+                "seq_level_idx_0",
+                self.seq_level_idx_0 == expected.seq_level_idx_0,
+            ),
+            ("seq_tier_0", self.seq_tier_0 == expected.seq_tier_0),
+            ("bit_depth", self.bit_depth == expected.bit_depth),
+            ("mono_chrome", self.mono_chrome == expected.mono_chrome),
+            (
+                "chroma_subsampling_x",
+                self.chroma_subsampling_x == expected.chroma_subsampling_x,
+            ),
+            (
+                "chroma_subsampling_y",
+                self.chroma_subsampling_y == expected.chroma_subsampling_y,
+            ),
+            (
+                "chroma_sample_position",
+                self.chroma_sample_position == expected.chroma_sample_position,
+            ),
+        ] {
+            if !matches {
+                return Err(Av1CodecError::ConfigurationMismatch { field });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode_checked(bytes: Bytes) -> Av1CodecResult<Self> {
+        Self::decode_exact(bytes)?.checked()
+    }
+
+    /// Apply admission checks independently of the inspection tree budget.
+    pub fn inspect_checked(bytes: Bytes) -> InspectReport<Self, Av1CodecError> {
+        let InspectReport { parsed, tree } = Self::inspect_bytes(bytes);
+        InspectReport {
+            parsed: parsed.and_then(Self::checked),
+            tree,
+        }
+    }
+
+    fn checked(self) -> Av1CodecResult<Self> {
+        self.parse_sequence_header()?;
+        Ok(self)
     }
 
     /// Build a record with an embedded `OBU_SEQUENCE_HEADER` synthesized from `seq` if `config_obus` is empty.
@@ -150,7 +224,7 @@ impl WireInspect for Av1CodecConfigurationRecord {
 
     fn inspect_bytes(bytes: Bytes) -> InspectReport<Self, Self::Error> {
         let InspectReport { parsed, mut tree } = ConfigFields::inspect_bytes(bytes);
-        let parsed = parsed.and_then(|ConfigFields(record)| {
+        let parsed = parsed.map(|ConfigFields(record)| {
             if !record.config_obus.is_empty()
                 && let Some(field) = tree
                     .nodes
@@ -159,9 +233,9 @@ impl WireInspect for Av1CodecConfigurationRecord {
             {
                 let obus = Av1ObuStream::inspect_bytes(record.config_obus.clone());
                 tree.mount_subtree(field.id, field.span.start.byte, obus.tree);
-                obus.parsed?;
+                // Raw records retain opaque configOBUs even if their own grammar fails.
             }
-            Ok(record)
+            record
         });
         InspectReport { parsed, tree }
     }

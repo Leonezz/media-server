@@ -583,6 +583,7 @@ mod tests {
             max_frame_height: NonZeroU32::new(1080).unwrap(),
             color_config: Av1ColorConfig::default(),
             film_grain_params_present: false,
+            tools: Default::default(),
         };
         let av1_cfg = MediaFrame::VideoConfig {
             timestamp_nano: 40_000_000,

@@ -190,7 +190,7 @@ mod tests {
                 MediaFrameTimestamp::with_timestamp_nano(dts_ns),
             ),
             payload: VideoFrameUnit::Vp8 {
-                frame: Bytes::from_static(&[0x30, 0x01, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xb4, 0]),
+                frame: crate::vp8_sample(key, (320, 180)),
             },
         }
     }

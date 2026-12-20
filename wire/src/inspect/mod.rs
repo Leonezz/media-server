@@ -1133,6 +1133,64 @@ mod tests {
     }
 
     #[test]
+    fn paged_bit_prefixes_commit_only_the_bytes_touched_and_replay_failures() {
+        const COUNT: usize = DEFAULT_TABLE_INLINE_LIMIT + 2;
+        fn read<C: ByteCursor>(c: &mut C) -> Result<(Vec<u64>, u16), WireCodecError> {
+            let f = DemoTable::F;
+            let values = c.table_entries(f.entries, COUNT, |entry, idx| {
+                entry.scope_indexed(f.entries, idx, |ec| {
+                    ec.msb_prefix::<4, _, _, WireCodecError, _>(SubScopeTest::F.bits, |bits| {
+                        let wide = bits.bits(DemoTableEntry::F.id, 1)? != 0;
+                        bits.bits(DemoTableEntry::F.offset, if wide { 11 } else { 3 })
+                    })
+                })
+            })?;
+            Ok((values, c.u16_be(f.tail_tag)?))
+        }
+
+        // The two omitted entries need one byte and two bytes respectively.
+        // The four-byte probe must leave the following marker untouched.
+        let mut data = vec![0x40; COUNT - 1];
+        data.extend_from_slice(&[0xab, 0xcd, 0xca, 0xfe]);
+        let raw = Bytes::from(data);
+        let mut plain = ByteReader::new(raw.clone());
+        let values = read(&mut plain).unwrap();
+        assert_eq!(values.0[COUNT - 2..], [4, 0x2bc]);
+        assert_eq!(values.1, 0xcafe);
+        assert_eq!(plain.remaining(), 0);
+
+        let mut cursor = InspectByteReader::new_root(DemoTable::SCHEMA.root, raw.clone());
+        let result = read(&mut cursor);
+        let (report, tail) = cursor.finish_prefix(result);
+        assert_eq!(report.parsed.unwrap(), values);
+        assert!(tail.is_empty());
+        assert_eq!(report.tree.omitted_entry_count(), 2);
+        assert_eq!(
+            report.tree.omitted_ranges()[0].span.byte_range(),
+            COUNT - 2..COUNT + 1
+        );
+        let marker = report.tree.find_by_path("tail_tag").unwrap();
+        assert_eq!(marker.span.byte_range(), COUNT + 1..COUNT + 3);
+        assert_eq!(marker.value, SyntaxValue::UInt(0xcafe));
+
+        let truncated = raw.slice(..COUNT);
+        let mut plain = ByteReader::new(truncated.clone());
+        let error = read(&mut plain).unwrap_err();
+        let mut cursor = InspectByteReader::new_root(DemoTable::SCHEMA.root, truncated);
+        let result = read(&mut cursor);
+        let (report, tail) = cursor.finish_prefix(result);
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        assert_eq!(tail, plain.into_inner());
+        assert_eq!(&tail[..], &[0xab]);
+        assert_eq!(report.tree.omitted_entry_count(), 1);
+        let path = format!("entries[{}].bits.offset", COUNT - 1);
+        let field = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(field.status, NodeStatus::Truncated);
+        assert_eq!(field.span.byte_range(), COUNT - 1..COUNT);
+        assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+    }
+
+    #[test]
     fn table_entries_preserve_plain_parity_and_keep_small_tables_inline() {
         let raw = build_demo_table_bytes(DEFAULT_TABLE_INLINE_LIMIT, None);
         let plain = DemoTable::decode_exact(raw.clone()).unwrap();

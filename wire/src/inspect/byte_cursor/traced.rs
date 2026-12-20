@@ -20,6 +20,11 @@ use crate::{
 
 use super::ByteCursor;
 
+enum BitExtent {
+    Fixed(usize),
+    Prefix,
+}
+
 /// Zero-copy bounded byte inspector recording full [`SyntaxTree`](crate::inspect::SyntaxTree) spans.
 #[derive(Debug)]
 pub struct InspectByteReader {
@@ -338,7 +343,7 @@ impl InspectByteReader {
     fn run_bit_subscope<S, T, E, F>(
         &mut self,
         desc: &'static FieldDescriptor,
-        byte_len: usize,
+        extent: BitExtent,
         make_source: impl FnOnce(&Self, usize) -> S,
         f: F,
     ) -> Result<T, E>
@@ -347,34 +352,39 @@ impl InspectByteReader {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(&mut InspectBitReader<S>) -> Result<T, E>,
     {
-        let start_byte = match self.slice_raw(desc, None, BitCoding::Group, byte_len) {
-            Ok(s) => s,
-            Err(e) => return Err(E::from(e)),
+        let start_byte = match extent {
+            BitExtent::Fixed(len) => self.slice_raw(desc, None, BitCoding::Group, len)?,
+            BitExtent::Prefix => self.pos,
         };
-        if self.silent {
-            let source = make_source(self, start_byte);
-            let mut bit_reader = InspectBitReader::new_silent(source, start_byte as u32);
-            let res = f(&mut bit_reader);
-            let (mut source_after, _) = bit_reader.into_parts();
+        let trace = (!self.silent).then(|| {
+            let scope_id =
+                self.builder
+                    .enter_scope(desc, None, BitPos::from_byte(start_byte), S::BIT_ORDER);
+            (scope_id, self.builder.diagnostics_len())
+        });
+        let source = make_source(self, start_byte);
+        let mut bit_reader = if self.silent {
+            InspectBitReader::new_silent(source, start_byte as u32)
+        } else {
+            InspectBitReader::new(source, start_byte as u32, std::mem::take(&mut self.builder))
+        };
+        let res = f(&mut bit_reader);
+        let (mut source_after, restored_builder) = bit_reader.into_parts();
+
+        // A paged-out entry must commit exactly the same bytes as a visible one.
+        // Fixed scopes already advanced in slice_raw. Failed prefixes consume nothing.
+        if matches!(extent, BitExtent::Prefix) && res.is_ok() {
+            self.pos += (source_after.logical_bits_read() as usize).div_ceil(8);
+        }
+        let end_byte = self.pos;
+        let byte_len = end_byte - start_byte;
+        let Some((scope_id, diags_before)) = trace else {
             let mut escapes = Vec::new();
             source_after.flush_escapes(start_byte as u32, &mut escapes);
-            let full_slice_logical_bits = (byte_len.saturating_sub(escapes.len()) * 8) as u32;
-            self.logical_bits += full_slice_logical_bits;
+            self.logical_bits += (byte_len.saturating_sub(escapes.len()) * 8) as u32;
             return res;
-        }
-        let end_byte = start_byte + byte_len;
-        let scope_id =
-            self.builder
-                .enter_scope(desc, None, BitPos::from_byte(start_byte), S::BIT_ORDER);
-        let diags_before = self.builder.diagnostics_len();
-
-        let source = make_source(self, start_byte);
-        let taken_builder = std::mem::take(&mut self.builder);
-        let mut bit_reader = InspectBitReader::new(source, start_byte as u32, taken_builder);
-        let res = f(&mut bit_reader);
-        let (source_after, restored_builder) = bit_reader.into_parts();
+        };
         self.builder = restored_builder;
-
         let escapes_in_slice = self
             .builder
             .ebsp_escapes()
