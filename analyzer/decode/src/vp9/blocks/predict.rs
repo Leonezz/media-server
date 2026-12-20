@@ -39,6 +39,8 @@ impl Map {
                 mi.uv_mode
             };
             let mut input = PredictorInputs {
+                component,
+                note: None,
                 picture: None,
                 prediction: None,
                 motion: None,
@@ -74,6 +76,8 @@ impl Map {
                 })
                 .ok_or(EvidenceError::Unverified)?;
             let mut input = PredictorInputs {
+                component,
+                note: None,
                 picture: Some(picture),
                 prediction: Some(cell.inter[list]),
                 motion: Some(motion(pred.mv, 16)),

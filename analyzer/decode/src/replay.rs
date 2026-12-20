@@ -2,7 +2,7 @@
 //! provider owns its decoder and chooses the action at which to stop.
 use analyzer_core::{
     AnalysisSession, FrameId, MediaFrame, SourceId, TrackId,
-    presentation::{DecodeActionId, PictureId, Sample},
+    presentation::{ActionKind, DecodeActionId, PictureId, Sample},
 };
 use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS, VideoError};
 
@@ -17,8 +17,31 @@ pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
 
 pub(super) fn start(session: &AnalysisSession, id: FrameId) -> Option<FrameId> {
     let key = session.nearest_keyframe_before(id)?;
+    continuous(sample(session, key), sample(session, id)).then_some(key)
+}
+
+// A sample starts with the preceding configuration. A sequence header in
+// that same sample can replace it before the first picture is decoded.
+fn sample(session: &AnalysisSession, id: FrameId) -> Option<Sample> {
     let graph = session.presentation();
-    same_stream(graph.sample_for_record(key)?, graph.sample_for_record(id)?).then_some(key)
+    let mut sample = *graph.sample_for_record(id)?;
+    if let Some(first) = graph
+        .actions_for_record(id)
+        .find(|a| !matches!(a.kind, ActionKind::Configure(_)))
+    {
+        sample.configuration = first.configuration;
+    }
+    Some(sample)
+}
+
+fn continuous(a: Option<Sample>, b: Option<Sample>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_stream(&a, &b),
+        // Elementary streams have no container samples. Their indexed
+        // actions carry the configuration and the provider checks each one.
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,10 +130,7 @@ impl Seek<'_> {
                 "Reconstruction is outside the current keyframe interval",
             ));
         }
-        let graph = session.presentation();
-        let key_sample = graph
-            .sample_for_record(key)
-            .ok_or_else(|| fail("Missing keyframe sample"))?;
+        let key_sample = sample(session, key);
         let track = session.track_frames(target.track_id);
         let first = track.partition_point(|&id| id < key);
         let end = track.partition_point(|&id| id <= target.id);
@@ -155,11 +175,7 @@ impl Seek<'_> {
                 if record.is_corrupted || record.is_error_propagated {
                     return Err("Damaged data. A new keyframe is required".into());
                 }
-                if record.codec != target.codec
-                    || !graph
-                        .sample_for_record(id)
-                        .is_some_and(|s| same_stream(key_sample, s))
-                {
+                if record.codec != target.codec || !continuous(key_sample, sample(session, id)) {
                     return Err(
                         "Reference crosses a track, configuration or discontinuity boundary".into(),
                     );

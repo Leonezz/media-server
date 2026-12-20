@@ -894,19 +894,48 @@ mod tests {
             crate::codecs::HEVC,
             crate::codecs::VP8,
             crate::codecs::VP9,
+            crate::codecs::AV1,
         ] {
             assert_eq!(preview_limit(&codec, None), None);
         }
-        for codec in [
-            crate::codecs::AV1,
-            analyzer_core::CodecKind::Unknown("custom".into()),
+        let codec = analyzer_core::CodecKind::Unknown("custom".into());
+        let reason = preview_limit(&codec, None).unwrap();
+        assert_eq!(reason, TrackCapabilityReason::NoPreviewDecoder { codec });
+        assert_eq!(
+            serde_json::to_value(reason).unwrap()["kind"],
+            "no_preview_decoder"
+        );
+    }
+
+    #[test]
+    fn av1_preview_uses_the_effective_profile_and_chroma() {
+        use codec_av1::seq::{Av1BitDepth::*, Av1Profile::*};
+        use codec_common::video::Av1VideoConfig;
+        for (profile, depth, mono, supported) in [
+            (Main, Bit8, false, true),
+            (Main, Bit10, false, true),
+            (Main, Bit8, true, false),
+            (High, Bit10, false, false),
+            (Professional, Bit12, false, false),
         ] {
-            let reason = preview_limit(&codec, None).unwrap();
-            assert_eq!(reason, TrackCapabilityReason::NoPreviewDecoder { codec });
-            assert_eq!(
-                serde_json::to_value(reason).unwrap()["kind"],
-                "no_preview_decoder"
-            );
+            let mut av1 = Av1VideoConfig::default();
+            av1.av1c.seq_profile = profile;
+            av1.av1c.bit_depth = depth;
+            av1.av1c.mono_chrome = mono;
+            let config = Encoded::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(av1.into()),
+                layer_id: None,
+            };
+            let reason = preview_limit(&crate::codecs::AV1, Some(&config));
+            if supported {
+                assert_eq!(reason, None);
+            } else {
+                assert!(matches!(
+                    reason,
+                    Some(TrackCapabilityReason::PreviewLimit(_))
+                ));
+            }
         }
     }
 

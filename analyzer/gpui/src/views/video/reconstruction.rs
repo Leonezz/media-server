@@ -188,7 +188,7 @@ fn matrix_panel(
     let grid = Grid {
         width: GRID,
         height: GRID,
-        side: matrix.side,
+        columns: matrix.side,
         values: matrix.values,
         selected: matrix.selected,
         marker: matrix.marker,

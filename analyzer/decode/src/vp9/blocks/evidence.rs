@@ -91,6 +91,9 @@ impl Map {
             return Err(EvidenceError::Unverified);
         }
         Ok(SampleEvidence {
+            fields: Vec::new(),
+            resampling: None,
+            input_error: None,
             selected,
             inputs,
             stages,

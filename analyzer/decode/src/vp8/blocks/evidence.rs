@@ -134,6 +134,9 @@ impl Observation {
             return Err(EvidenceError::Unverified);
         }
         Ok(SampleEvidence {
+            fields: Vec::new(),
+            resampling: None,
+            input_error: None,
             selected,
             block: ReconstructionBlock {
                 rect,

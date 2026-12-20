@@ -224,16 +224,19 @@ pub(crate) fn render_presentation(services: &AppServices, cx: &App) -> Option<An
     use analyzer_app::{PresentationLink, project_presentation};
     use gpui::StatefulInteractiveElement as _;
     let tab = services.engine.read(cx).active_tab();
-    let panel = project_presentation(&tab.session, tab.selection.selected_frame?)?;
+    let record = tab.selection.selected_frame?;
+    let panel = project_presentation(&tab.session, record)?;
     let active = tab.selection.analysis;
     let button = |link: PresentationLink, order: usize| {
         let handle = services.clone();
         let key = link.key;
         div()
             .id(("presentation-link", order))
+            .role(gpui::Role::Button)
+            .aria_label(link.label.clone())
             .min_w_0()
             .px_2()
-            .py_1()
+            .py(px(2.))
             .rounded_sm()
             .cursor_pointer()
             .truncate()
@@ -268,15 +271,16 @@ pub(crate) fn render_presentation(services: &AppServices, cx: &App) -> Option<An
     });
     Some(
         div()
-            .id("presentation-rows")
+            .id(("presentation-rows", record.0 as usize))
             .w_full()
             .max_h(px(172.))
             .overflow_y_scroll()
             .flex_none()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
+            .gap(px(2.))
+            .px_2()
+            .py_1()
             .bg(colors::bg_surface())
             .text_color(colors::text_muted())
             .text_xs()

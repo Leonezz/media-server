@@ -164,6 +164,36 @@ async fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
         ],
         &[0x1a, 0x01, 0xd8],
     ];
+    // Also use a moving image. Carry its sequence header in av1C only
+    // and leave IVF temporal delimiters out of the MP4 samples.
+    let source = analyzer_inputs::Inputs::from_bytes(
+        "av1.ivf",
+        Bytes::from_static(include_bytes!("../../../decode/tests/av1-ref.ivf")),
+        None,
+    )
+    .unwrap();
+    let mut moving = source
+        .frames
+        .iter()
+        .take(3)
+        .map(|f| {
+            let raw = source.source.slice(f.payload_range.clone()).unwrap();
+            raw.strip_prefix(&[0x12, 0x00]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let (seq, first) = moving[0].split_at(12);
+    assert_eq!(seq[..2], [0x0a, 0x0a]);
+    let mut config = vec![0x81, 0x00, 0x0c, 0x00];
+    config.extend_from_slice(seq);
+    let color_av1 =
+        Av1VideoConfig::from_av1c(WireDecode::decode_exact(Bytes::from(config)).unwrap()).unwrap();
+    moving[0] = first;
+    // The SVT sample was decoded by FFmpeg/libdav1d to limited-range black.
+    let mut black = vec![128; 64 * 64 * 3 / 2 * 3];
+    for frame in black.as_chunks_mut::<{ 64 * 64 * 3 / 2 }>().0 {
+        frame[..64 * 64].fill(16);
+    }
+
     for (config, samples, pictures) in [
         (
             VideoConfig::from(Vp8VideoConfig {
@@ -184,6 +214,7 @@ async fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
             5,
         ),
         (VideoConfig::from(av1), av1_samples, 5),
+        (VideoConfig::from(color_av1), moving.as_slice(), 6),
     ] {
         let codec = VideoCodecCommon::from(&config);
         let mut frames = vec![SequencedMediaFrame {
@@ -227,9 +258,16 @@ async fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
                 98,
                 include_bytes!("../../../decode/tests/vp9-refs.yuv"),
             ),
-            _ => {}
+            VideoCodecCommon::AV1 if pictures == 5 => check_planes(s, 64, 64, &black),
+            VideoCodecCommon::AV1 => check_planes(
+                s,
+                128,
+                96,
+                include_bytes!("../../../decode/tests/av1-ref.yuv"),
+            ),
+            _ => unreachable!(),
         };
-        if matches!(codec, VideoCodecCommon::VP8 | VideoCodecCommon::VP9) {
+        {
             verify(&local);
             let whole = ExportRange {
                 start_frame: 0,
@@ -245,9 +283,10 @@ async fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
         assert_eq!(graph.displays().len(), samples.len());
         if codec == VideoCodecCommon::AV1 {
             let display = graph.displays()[2];
-            assert_eq!(display.target, Ok(PictureId(3)));
+            let producer = PictureId(if pictures == 5 { 3 } else { 4 });
+            assert_eq!(display.target, Ok(producer));
             assert_eq!(graph.action(display.trigger).unwrap().record, FrameId(3));
-            let picture = graph.picture(PictureId(3)).unwrap();
+            let picture = graph.picture(producer).unwrap();
             assert_eq!(graph.action(picture.producer).unwrap().record, FrameId(2));
         }
         let split = local.frames[1].payload_range.start + 1;

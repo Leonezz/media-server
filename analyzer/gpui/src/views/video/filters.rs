@@ -207,7 +207,7 @@ pub(super) fn render(
                 let grid = Grid {
                     width: if depth > 8 { 224. } else { 176. },
                     height: 176.,
-                    side,
+                    columns: side,
                     values: matrix.values,
                     selected,
                     marker: Some(locked),
