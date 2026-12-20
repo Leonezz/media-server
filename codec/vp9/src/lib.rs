@@ -231,6 +231,60 @@ mod tests {
     }
 
     #[test]
+    fn redisplay_requires_zero_alignment_and_only_zero_bytes_after_the_slot() {
+        use crate::{config::inspect_vp9_sample, header::Vp9Frame};
+        use wire_codec::{NodeStatus, WireDecode, WireInspect};
+
+        for (sample, name) in [(&[0x88, 0, 1][..], "padding"), (&[0xb4, 1][..], "zero_bit")] {
+            let report = Vp9Frame::inspect_slice(sample);
+            assert!(matches!(
+                report.parsed,
+                Err(Vp9CodecError::NonZeroReservedBit { .. })
+            ));
+            assert!(matches!(
+                Vp9Frame::decode_exact(sample),
+                Err(Vp9CodecError::NonZeroReservedBit { .. })
+            ));
+            let bytes = Bytes::copy_from_slice(sample);
+            assert!(matches!(
+                inspect_vp9_sample(&bytes),
+                Err(Vp9CodecError::NonZeroReservedBit { .. })
+            ));
+            let tree = report.tree;
+            let diag = &tree.diagnostics[0];
+            let node = &tree.nodes[diag.node_id.index()];
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.name(), name);
+            assert_eq!(node.span, diag.span);
+            assert!(
+                tree.find_by_path("header_bits.frame_to_show_map_idx")
+                    .is_some()
+            );
+        }
+        let data = &[0xb4, 0, 0, 0][..];
+        let report = Vp9Frame::inspect_slice(data);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, Vp9Frame::decode_exact(data).unwrap());
+        assert_eq!(
+            parsed.header.encode_prefix_with_tail(&[0, 0]).unwrap(),
+            data
+        );
+        assert!(matches!(
+            parsed.header.encode_prefix_with_tail(&[1]),
+            Err(Vp9CodecError::NonZeroReservedBit { .. })
+        ));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("padding")
+                .unwrap()
+                .span
+                .byte_range(),
+            2..4
+        );
+    }
+
+    #[test]
     fn vp9_only_wraps_indexed_samples_and_keeps_valid_siblings_after_a_bad_header() {
         let plain = Vp9Superframe::inspect_sample(Bytes::from_static(&[0x88]));
         assert!(plain.parsed.is_ok());

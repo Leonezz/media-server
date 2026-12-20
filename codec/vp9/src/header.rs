@@ -326,6 +326,7 @@ pub enum Vp9FrameHeaderKind {
 #[wire(name = "vp9_uncompressed_header")]
 #[wire_scope(header_bits)]
 #[wire_transient(unparsed_header_bits)]
+#[wire_transient(zero_bit)]
 #[wire_scope(color_config)]
 #[wire_transient(frame_marker)]
 #[wire_transient(profile_low_bit)]
@@ -413,6 +414,9 @@ impl Vp9FrameHeader {
     /// Encode this header prefix into bytes (padded to byte alignment with `payload_tail`),
     /// useful for constructing normative VP9 bitstream test vectors.
     pub fn encode_prefix_with_tail(&self, payload_tail: &[u8]) -> Vp9CodecResult<Vec<u8>> {
+        if matches!(self.kind, Vp9FrameHeaderKind::ShowExistingFrame { .. }) {
+            validate_redisplay_padding(payload_tail)?;
+        }
         let mut bw = MsbBitWriter::with_capacity(16 + payload_tail.len());
         bw.write_bits(2, u64::from(VP9_FRAME_MARKER))?;
         let p = self.profile.as_u8();
@@ -499,18 +503,42 @@ pub(crate) struct CodedFrame {
     error_resilient_mode: Option<bool>,
 }
 
+pub(crate) fn read_trailing_bits(b: &mut impl BitCursor) -> Vp9CodecResult<()> {
+    while !b.is_byte_aligned() {
+        b.try_map_bit(Vp9FrameHeader::F.zero_bit, |bit| {
+            if bit {
+                return Err(Vp9CodecError::NonZeroReservedBit {
+                    context: "zero_bit",
+                });
+            }
+            Ok(bit)
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_redisplay_padding(bytes: &[u8]) -> Vp9CodecResult<()> {
+    if bytes.iter().any(|&byte| byte != 0) {
+        return Err(Vp9CodecError::NonZeroReservedBit {
+            context: "padding_bit",
+        });
+    }
+    Ok(())
+}
+
 impl FrameStart {
     pub(crate) fn read_wire(c: &mut impl ByteCursor) -> Vp9CodecResult<Self> {
         if !c.has_remaining() {
             return Err(Vp9CodecError::EmptyFrame);
         }
-        c.msb_prefix::<2, _, _, _, _>(Vp9FrameHeader::F.header_bits, |b| {
-            let start = Self::read(b)?;
-            if matches!(start, Self::Existing(_)) {
-                b.align_byte(Vp9FrameHeader::F.unparsed_header_bits);
-            }
-            Ok(start)
-        })
+        let start =
+            c.msb_prefix::<2, _, _, _, _>(Vp9FrameHeader::F.header_bits, |b| Self::read(b))?;
+        if matches!(start, Self::Existing(_)) && c.has_remaining() {
+            c.try_map_bytes(Vp9Frame::F.padding, c.remaining(), |bytes| {
+                validate_redisplay_padding(&bytes)
+            })?;
+        }
+        Ok(start)
     }
 
     fn read(b: &mut impl BitCursor) -> Vp9CodecResult<Self> {
@@ -538,6 +566,7 @@ impl FrameStart {
 
         if b.bit(f.show_existing_frame)? {
             let idx = b.u8_bits(f.frame_to_show_map_idx, 3)?;
+            read_trailing_bits(b)?;
             return Ok(Self::Existing(Vp9FrameHeader {
                 profile,
                 kind: Vp9FrameHeaderKind::ShowExistingFrame {
@@ -662,6 +691,7 @@ impl CodedFrame {
         ))
     }
 }
+
 /// One delimited frame. A stateless read exposes the independently
 /// interpretable prefix and owns the entire range of the contextual data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -681,12 +711,7 @@ impl WireInspect for Vp9Frame {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Vp9CodecResult<Self> {
         let header = match FrameStart::read_wire(c)? {
-            FrameStart::Existing(header) => {
-                if c.has_remaining() {
-                    c.remaining_bytes(Self::F.padding);
-                }
-                header
-            }
+            FrameStart::Existing(header) => header,
             FrameStart::Coded(start) => c.scope(Self::F.coded_frame, |c| {
                 let header = c.msb_prefix::<16, _, _, _, _>(Self::F.uncompressed_header, |b| {
                     let (header, _) = start.read_summary(b)?;

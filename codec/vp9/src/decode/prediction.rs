@@ -410,11 +410,7 @@ impl<'a> Inter<'a> {
                 col: mean(mv.map(|v| v.col)),
             }
         } else {
-            mv[if small {
-                ((tx.y & 4) >> 1) | ((tx.x & 4) >> 2)
-            } else {
-                0
-            }]
+            mv[Block::subblock(tx.x, tx.y)]
         };
         let clamp = |v: i32, origin: usize, extent: usize, limit: usize| {
             let low = -16 * (((origin + extent.max(8)) >> sub) as i32 + 4);

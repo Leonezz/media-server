@@ -6,7 +6,7 @@ use wire_codec::{BitCursor, WireCodecError};
 
 use crate::header::{
     CodedFrame, Vp9ColorConfig, Vp9FrameHeader, Vp9FrameHeaderKind,
-    read_frame_and_render_size_cursor, read_render_size,
+    read_frame_and_render_size_cursor, read_render_size, read_trailing_bits,
 };
 
 use super::{
@@ -213,15 +213,7 @@ impl Header {
             }
             Ok(len as u16)
         })? as usize;
-        while !b.is_byte_aligned() {
-            b.try_map_bit(f.zero_bit, |bit| {
-                if bit {
-                    Err(DecodeError::Padding)
-                } else {
-                    Ok(bit)
-                }
-            })?;
-        }
+        read_trailing_bits(b)?;
         Ok(Self {
             summary,
             width,

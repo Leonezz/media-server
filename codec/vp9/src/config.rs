@@ -11,12 +11,12 @@ pub use codec_vp8::vpcc::{
 };
 use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
 use wire_codec::{
-    DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireSchema,
+    DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireDecode, WireSchema,
 };
 
 use crate::{
     errors::{Vp9CodecError, Vp9CodecResult},
-    header::{Vp9FrameHeader, Vp9IntraFrameInfo, Vp9Profile},
+    header::{Vp9Frame, Vp9FrameHeader, Vp9IntraFrameInfo, Vp9Profile},
     superframe::split_superframe,
 };
 
@@ -65,16 +65,18 @@ pub fn visit_vp9_sample(
         offset += frame.len();
     }
     let mut headers = subframes.iter().enumerate().map(|(index, frame)| {
-        Vp9FrameHeader::inspect(frame).map_err(|source| {
-            if frame.len() == raw.len() {
-                source
-            } else {
-                Vp9CodecError::FrameHeader {
-                    index,
-                    source: Box::new(source),
+        Vp9Frame::decode_exact(frame.clone())
+            .map(|frame| frame.header)
+            .map_err(|source| {
+                if frame.len() == raw.len() {
+                    source
+                } else {
+                    Vp9CodecError::FrameHeader {
+                        index,
+                        source: Box::new(source),
+                    }
                 }
-            }
-        })
+            })
     });
     let first = headers.next().ok_or(Vp9CodecError::EmptyFrame)??;
     for header in headers {

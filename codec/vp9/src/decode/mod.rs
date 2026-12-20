@@ -59,7 +59,7 @@ pub enum DecodeError {
     EmptyHeader,
     #[error("nonzero VP9 arithmetic marker")]
     Marker,
-    #[error("nonzero VP9 padding")]
+    #[error("invalid VP9 padding")]
     Padding,
     #[error("VP9 arithmetic partition ran out of bits")]
     Truncated,
@@ -160,15 +160,6 @@ impl<Id: Copy> WireInspectWith<FrameRequest<'_, '_, Id>> for Decoded<Id> {
                 else {
                     unreachable!("redisplay")
                 };
-                if c.has_remaining() {
-                    c.try_map_bytes(Vp9Frame::F.padding, c.remaining(), |bytes| {
-                        if bytes.iter().any(|&byte| byte != 0) {
-                            Err(DecodeError::Padding)
-                        } else {
-                            Ok(())
-                        }
-                    })?;
-                }
                 let frame = ctx.decoder.frames[usize::from(slot)]
                     .as_ref()
                     .ok_or(DecodeError::MissingReference(slot))?;
@@ -250,9 +241,7 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             ..
         } = candidate;
         let inspection = recording.finish(&frame, refs);
-        if h.filter.level != 0 {
-            filter::apply(&mut frame, &grid, &h.filter);
-        }
+        filter::apply(&mut frame, &grid, &h.filter);
         if (self.cancelled)() {
             return Err(DecodeError::Cancelled);
         }

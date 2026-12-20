@@ -3,6 +3,8 @@
 use codec_vp8::bool_decoder::Vp8BoolDecoder;
 use wire_codec::{ArithmeticTrace, ByteCursor, FieldSpec, ScopeSpec, SyntaxValue};
 
+use crate::superframe::{VP9_SUPERFRAME_MARKER_BITS, VP9_SUPERFRAME_MARKER_MASK};
+
 use super::{DecodeError, probabilities::Bin, syntax::Syntax};
 
 pub(super) struct Bool<'a> {
@@ -11,8 +13,8 @@ pub(super) struct Bool<'a> {
     max_shifts: usize,
 }
 
-pub(super) fn partition<T>(
-    c: &mut impl ByteCursor,
+pub(super) fn partition<T, C: ByteCursor>(
+    c: &mut C,
     field: FieldSpec,
     index: Option<u32>,
     len: usize,
@@ -36,10 +38,45 @@ pub(super) fn partition<T>(
     } else {
         read(&mut b).and_then(|value| {
             b.check()?;
+            // §9.2.3. The last eight bits in the decoder window belong
+            // to the arithmetic code. Only subsequent bits are padding.
             let bits = b.coder.shifted_bits() + 8;
-            let mut tail = data[bits / 8..].iter().copied();
-            if tail.next().is_some_and(|byte| byte << (bits % 8) != 0) || tail.any(|byte| byte != 0)
-            {
+            let padding = &data[bits / 8..];
+            let invalid = padding.split_first().is_some_and(|(&first, rest)| {
+                first << (bits % 8) != 0 || rest.iter().any(|&v| v != 0)
+            });
+            let last_tile = index.is_some() && !c.has_remaining();
+            let index_marker = last_tile
+                && (data[len - 1] & VP9_SUPERFRAME_MARKER_MASK) == VP9_SUPERFRAME_MARKER_BITS;
+            if C::TRACING {
+                let offset = bits / 8;
+                let next = padding.first().copied().unwrap_or_default();
+                let window = u16::from_be_bytes([data[offset - 1], next]) >> (8 - bits % 8);
+                b.trace.symbol(
+                    Syntax::F.coder_tail,
+                    SyntaxValue::UInt(u64::from(window as u8)),
+                    bits,
+                    false,
+                );
+                if !padding.is_empty() {
+                    let value = if invalid {
+                        SyntaxValue::BytesRange {
+                            start: offset as u32,
+                            len: padding.len() as u32,
+                        }
+                    } else {
+                        SyntaxValue::UInt(0)
+                    };
+                    b.trace.symbol(Syntax::F.padding, value, len * 8, false);
+                }
+            }
+            if invalid || index_marker {
+                let tail = if padding.is_empty() {
+                    Syntax::F.coder_tail
+                } else {
+                    Syntax::F.padding
+                };
+                b.trace.invalid(tail, "invalid VP9 arithmetic padding");
                 return Err(DecodeError::Padding);
             }
             Ok(value)

@@ -47,7 +47,7 @@ pub(super) fn apply(frame: &mut Frame, grid: &[MiInfo], filter: &Filter) {
                             } else {
                                 mi.uv_tx_size()
                             };
-                            let prediction_edge = block_edge(edge << sub, mi.size, horizontal, sub);
+                            let prediction_edge = block_edge(edge << sub, mi, horizontal, sub);
                             let partial = horizontal
                                 && sub != 0
                                 && cols % 2 == 1
@@ -86,16 +86,11 @@ pub(super) fn apply(frame: &mut Frame, grid: &[MiInfo], filter: &Filter) {
     }
 }
 
-fn block_edge(coord: usize, size: u8, horizontal: bool, sub: usize) -> bool {
+fn block_edge(coord: usize, mi: &MiInfo, horizontal: bool, sub: usize) -> bool {
     // Block dimensions in luma MI units (VP9 §10.1). In 4:2:0 the
     // smallest prediction boundary for chroma spans two luma MIs.
-    const WIDTH: [usize; 13] = [1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8];
-    const HEIGHT: [usize; 13] = [1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8];
-    let units = if horizontal {
-        HEIGHT[size as usize]
-    } else {
-        WIDTH[size as usize]
-    };
+    let (width, height) = mi.mi_size();
+    let units = if horizontal { height } else { width };
     coord.is_multiple_of(8 * units.max(1 << sub))
 }
 

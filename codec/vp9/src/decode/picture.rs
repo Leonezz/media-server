@@ -126,8 +126,24 @@ impl Block {
         self.mode.dimensions()
     }
 
+    pub(super) fn subblock(x: usize, y: usize) -> usize {
+        ((y & 4) >> 1) | ((x & 4) >> 2)
+    }
+
     pub fn mode_at(&self, x: usize, y: usize) -> u8 {
-        self.mode.sub_modes[((y & 4) >> 1) | ((x & 4) >> 2)]
+        self.mode.sub_modes[Self::subblock(x, y)]
+    }
+
+    /// Active reference names (1..=3) and coded eighth-pel vectors at a
+    /// luma position. Prediction can additionally clamp or scale a vector.
+    pub fn motion_at(&self, x: usize, y: usize) -> impl Iterator<Item = (u8, Mv)> + '_ {
+        let index = Self::subblock(x, y);
+        self.mode
+            .ref_frame
+            .into_iter()
+            .zip(&self.mode.mv)
+            .take_while(|(reference, _)| *reference != 0)
+            .map(move |(reference, mv)| (reference, mv[index]))
     }
 }
 

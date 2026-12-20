@@ -203,6 +203,50 @@ fn every_prefix_has_the_same_error_and_committed_cursor() {
 }
 
 #[test]
+fn arithmetic_tail_is_separate_from_the_zero_padding() {
+    let mut d = Decoder::new();
+    let mut payload = KEY.to_vec();
+    payload.extend_from_slice(&[0, 0]);
+    let valid = Decoded::inspect_slice_with(&payload, request(&mut d, 0, &mut || false));
+    valid.parsed.unwrap();
+    let tree = valid.tree;
+    check_coverage(&tree, payload.len());
+    let tail = tree.find_by_path("tile[0].symbols.coder_tail").unwrap();
+    let pad = tree.find_by_path("tile[0].symbols.padding").unwrap();
+    assert_eq!(tail.span.wire_bits(), 8);
+    assert_eq!(tail.span.end, pad.span.start);
+    assert_eq!(pad.span.start, BitPos::new(41, 5));
+    assert_eq!(pad.span.end, BitPos::from_byte(payload.len()));
+    assert_eq!(pad.value, SyntaxValue::UInt(0));
+
+    *payload.last_mut().unwrap() = 1;
+    let bad = Decoded::inspect_slice_with(&payload, request(&mut d, 1, &mut || false));
+    assert!(matches!(bad.parsed, Err(DecodeError::Padding)));
+    let bad_pad = bad.tree.find_by_path("tile[0].symbols.padding").unwrap();
+    assert_eq!(bad_pad.status, NodeStatus::Invalid);
+    assert_eq!(bad_pad.span, pad.span);
+    assert_eq!(bad_pad.value, SyntaxValue::BytesRange { start: 41, len: 3 });
+    assert_eq!(
+        bad.tree.node_at_bit(BitPos::new(43, 7)),
+        BitHit::Node(bad_pad.id)
+    );
+    assert_eq!(bad.tree.diagnostics[0].span, pad.span);
+    assert_eq!(d.origins, [Some(0); 8]);
+}
+
+#[test]
+fn an_arithmetic_code_ending_in_an_index_marker_needs_padding() {
+    let decode = |data: &[u8]| {
+        let mut c = ByteReader::new(data);
+        boolean::partition(&mut c, Syntax::F.tile, Some(0), data.len(), |b| {
+            Ok(b.literal(Syntax::F.tx_mode, 8))
+        })
+    };
+    assert!(matches!(decode(&[0, 0xc0]), Err(DecodeError::Padding)));
+    assert_eq!(decode(&[0, 0xc0, 0]).unwrap(), 1);
+}
+
+#[test]
 fn failed_or_cancelled_frames_never_replace_the_redisplay_source() {
     let mut d = Decoder::new();
     let show = &[0x8f][..];
@@ -221,7 +265,7 @@ fn failed_or_cancelled_frames_never_replace_the_redisplay_source() {
         let report = Decoded::inspect_slice_with(&bad, request(&mut d, 2, &mut || false));
         assert!(matches!(
             report.parsed,
-            Err(DecodeError::Marker | DecodeError::Padding)
+            Err(DecodeError::Marker | DecodeError::Header(Vp9CodecError::NonZeroReservedBit { .. }))
         ));
         let t = report.tree;
         let node = &t.nodes[t.diagnostics[0].node_id.index()];
