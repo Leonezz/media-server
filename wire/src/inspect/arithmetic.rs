@@ -72,7 +72,7 @@ enum Focus {
 }
 
 // Bound both the prefix while seeking and the combined neighboring pages.
-const MAX_UNFOCUSED_NODES: usize = SyntaxTree::MAX_NODES / 4;
+const MAX_UNFOCUSED_NODES: usize = super::tree::MAX_NODES / 4;
 
 /// Retain only the open path, its direct sibling counts and the last
 /// decision. A later error can then be shown at its original path.
