@@ -221,16 +221,30 @@ impl SessionState {
     fn refresh_snapshot_selection(&mut self, previous: &AnalysisSession) -> Vec<AppEffect> {
         let current = &self.session;
         let selection = &self.selection;
+        // Contextual pages (including failures) depend on earlier records.
+        // Stable payload coordinates alone do not validate that history.
+        let stale_units = !current.extends_revision(previous.revision)
+            && (self.unit_request.is_some()
+                || self.unit_failure.is_some()
+                || self
+                    .inspect_view
+                    .as_ref()
+                    .is_some_and(|v| v.has_unit_pages())
+                || self
+                    .packet_branch
+                    .as_ref()
+                    .is_some_and(|b| b.parent.has_unit_pages()));
         // A chunk may be published before its last tag or box is complete. Attach
         // just the new spans, preserving mounted fields, the byte cursor and folds.
         if let EntityAnchor::Transport(id) = selection.anchor {
             // A box can arrive before delivery associates its samples. Its
             // byte coordinates stay stable but the opened tree needs new rows.
-            if current.format.layout() == analyzer_core::RecordLayout::Samples
+            let changed_samples = current.format.layout() == analyzer_core::RecordLayout::Samples
                 && !current.extends_revision(previous.revision)
-                && let Some(packet) = self.inspected_packet()
-                && previous.packet(packet) != current.packet(packet)
-            {
+                && self
+                    .inspected_packet()
+                    .is_some_and(|packet| previous.packet(packet) != current.packet(packet));
+            if stale_units || changed_samples {
                 let field = self.current_position().field;
                 self.refresh_inspect_view();
                 if let Some(field) = field {
@@ -246,6 +260,9 @@ impl SessionState {
                     .or(self.inspect_view.as_mut())
             {
                 Arc::make_mut(view).append_transport_packets(current, previous.packets.len());
+                if self.packet_branch.is_none() {
+                    self.rebind_unit_request();
+                }
             }
             return Vec::new();
         }
@@ -280,7 +297,12 @@ impl SessionState {
         let config_changed = matches!(selection.anchor, EntityAnchor::TrackConfig(id)
             if previous.track(id) != current.track(id)
                 || previous.track_configs(id).first() != current.track_configs(id).first());
-        if !frame_changed && !packet_changed && !issue_changed && !header_changed && !config_changed
+        if !stale_units
+            && !frame_changed
+            && !packet_changed
+            && !issue_changed
+            && !header_changed
+            && !config_changed
         {
             // New video samples can change the A/V offset for pinned audio.
             // The container summary also describes the entire capture so far.
@@ -299,7 +321,8 @@ impl SessionState {
             selection.selected_frame,
         );
         updated.restore_layer(selection, current);
-        let keep_inspector = !header_changed
+        let keep_inspector = !stale_units
+            && !header_changed
             && !(packet_changed && current.format.layout() == analyzer_core::RecordLayout::Samples)
             && updated
                 .inspect_root(current)

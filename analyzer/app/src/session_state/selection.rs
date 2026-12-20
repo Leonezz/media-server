@@ -316,8 +316,9 @@ impl SessionState {
         let id = self.selection.selected_node_id?;
         let (packet, root) = self.mounted_tag(id)?;
         let start = tree.get(root)?.span.byte_range().start;
-        let path = tree.node_path(id);
-        let path = path
+        let field = self.field_position(view, id);
+        let path = field
+            .path
             .strip_prefix(&tree.node_path(root))?
             .trim_start_matches('.')
             .to_owned();
@@ -331,9 +332,8 @@ impl SessionState {
                 target: self.session.packet(packet)?.inspect_target,
                 path,
                 byte,
-                context_byte: self
-                    .context_byte(view, id)
-                    .and_then(|b| b.checked_sub(start)),
+                context_byte: field.context_byte.and_then(|b| b.checked_sub(start)),
+                pending_bit: field.pending_bit,
                 embedded_packet: None,
             },
         ))
@@ -343,17 +343,11 @@ impl SessionState {
     /// node ids, and HTTP packet contents may need to be expanded again.
     pub fn current_position(&self) -> NavEntry {
         let selection = &self.selection;
-        let field = self.inspect_view.as_ref().and_then(|view| {
-            let id = selection.selected_node_id?;
-            let embedded_packet = self.mounted_tag(id).map(|(packet, _)| packet);
-            Some(FieldPosition {
-                target: view.target,
-                path: view.tree.node_path(id),
-                byte: selection.selected_byte_offset,
-                context_byte: self.context_byte(view, id),
-                embedded_packet,
-            })
-        });
+        let field = self
+            .inspect_view
+            .as_ref()
+            .zip(selection.selected_node_id)
+            .map(|(view, id)| self.field_position(view, id));
         NavEntry {
             anchor: selection.anchor,
             role: selection.preferred_role,
@@ -447,6 +441,10 @@ impl SessionState {
                 .as_ref()
                 .is_some_and(|v| v.target == field.target && byte < v.raw_bytes.len())
         {
+            if let Some(bit) = field.pending_bit.filter(|bit| *bit < 8) {
+                self.select_bit(BitPos::new(byte as u32, bit));
+                return;
+            }
             self.reveal_syntax(Expansion::Byte(byte));
             let pos = BitPos::from_byte(byte);
             if let Some(view) = &self.inspect_view
@@ -723,6 +721,9 @@ impl SessionState {
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(id)?;
         self.unit_request = None;
+        if let Some(failure) = &mut self.unit_failure {
+            failure.restore = None;
+        }
         if let Some(parent) = node.parent {
             for ancestor in view.tree.ancestors_and_self(parent) {
                 self.collapsed_paths
@@ -1213,6 +1214,7 @@ mod tests {
             path: "ctts.entries[16242].sample_offset".to_owned(),
             byte: Some(last_offset_byte),
             context_byte: None,
+            pending_bit: None,
             embedded_packet: None,
         };
         tab.restore_field(&logical_field);

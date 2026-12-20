@@ -111,7 +111,7 @@ pub struct SessionState {
     pub packet_branch: Option<PacketBranch>,
     pub(crate) unit_inspectors: analyzer_playback::Playback,
     unit_request: Option<unit::UnitRequest>,
-    unit_failure: Option<(wire_codec::NodeId, String)>,
+    unit_failure: Option<unit::UnitFailure>,
     pub syntax_scope: SyntaxScope,
     pub byte_domain: Option<crate::ByteDomain>,
     pub inspect_error: Option<String>,

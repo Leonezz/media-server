@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 
 use analyzer_core::{AnalysisSession, ExpansionError, InspectView, inspect::UnitRegion};
 use analyzer_playback::{UnitInspector, VideoError};
-use wire_codec::{BitHit, BitPos, NodeId, SyntaxValue};
+use wire_codec::{BitHit, BitPos, InspectFocus, NodeId, SyntaxValue};
 
 use super::SessionState;
 use crate::{AnalysisView, FieldPosition, InspectorTab};
@@ -49,7 +49,8 @@ impl UnitRequest {
             return false;
         };
         self.source == tab.session.source_id
-            && self.revision == tab.session.revision
+            && (self.revision == tab.session.revision
+                || tab.session.extends_revision(self.revision))
             && self.parent.ptr_eq(&Arc::downgrade(view))
             && tab.selection.selected_node_id == Some(self.node)
             && (tab.analysis_view == AnalysisView::Timing
@@ -74,9 +75,57 @@ pub struct UnitJob {
     inspect: UnitInspector,
 }
 
-enum Failure {
+pub(super) enum Failure {
     Read(VideoError),
     Expand(ExpansionError),
+}
+
+pub(super) struct UnitFailure {
+    node: NodeId,
+    message: String,
+    // A temporary loss of reference data must not turn a pinned field into
+    // a pin on its parent. A new user selection supersedes this intent.
+    pub(super) restore: Option<FieldPosition>,
+}
+
+impl Failure {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Read(e) => rust_i18n::t!(
+                "bitstream_field_unavailable",
+                frame = e.frame_id().0,
+                reason = e.summary()
+            )
+            .into_owned(),
+            Self::Expand(e) => {
+                super::inspection::report_expand_failure("inspect.expand_unit", &e);
+                rust_i18n::t!("bitstream_field_missing").into_owned()
+            }
+        }
+    }
+}
+
+pub(super) fn read_page(
+    session: &AnalysisSession,
+    view: &InspectView,
+    region: UnitRegion,
+    inspect: UnitInspector,
+    focus: Option<InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<InspectView>, Failure> {
+    if cancelled() {
+        return Ok(None);
+    }
+    let unit = session
+        .sub_unit(region.unit)
+        .ok_or(Failure::Expand(ExpansionError::NoMatch))?;
+    let detail = inspect(session, unit, focus, cancelled).map_err(Failure::Read);
+    if cancelled() {
+        return Ok(None);
+    }
+    view.with_unit_page(session, region, detail?)
+        .map(Some)
+        .map_err(Failure::Expand)
 }
 
 pub struct UnitResult {
@@ -90,19 +139,18 @@ impl UnitJob {
     }
 
     pub fn run(self) -> Option<UnitResult> {
-        let unit = self.session.sub_unit(self.region.unit)?;
+        let page = read_page(
+            &self.session,
+            &self.view,
+            self.region,
+            self.inspect,
+            self.focus.map(InspectFocus::Byte),
+            &mut || self.cancelled(),
+        )
+        .transpose()?;
         if self.cancelled() {
             return None;
         }
-        let detail = (self.inspect)(&self.session, unit, self.focus, &mut || self.cancelled());
-        if self.cancelled() {
-            return None;
-        }
-        let page = detail.map_err(Failure::Read).and_then(|detail| {
-            self.view
-                .with_unit_page(&self.session, self.region, detail)
-                .map_err(Failure::Expand)
-        });
         Some(UnitResult {
             owner: self.owner,
             page,
@@ -111,7 +159,11 @@ impl UnitJob {
 }
 
 impl SessionState {
-    fn containing_unit(&self, view: &InspectView, mut node: NodeId) -> Option<UnitRegion> {
+    pub(super) fn containing_unit(
+        &self,
+        view: &InspectView,
+        mut node: NodeId,
+    ) -> Option<UnitRegion> {
         loop {
             if let Some(region) = view.unit_region(&self.session, node) {
                 return Some(region);
@@ -132,7 +184,7 @@ impl SessionState {
                     || self
                         .unit_failure
                         .as_ref()
-                        .is_some_and(|(failed, _)| *failed == id)
+                        .is_some_and(|failure| failure.node == id)
                 {
                     return None;
                 }
@@ -150,10 +202,10 @@ impl SessionState {
     }
 
     pub fn unit_problem(&self, id: NodeId) -> Option<&str> {
-        if let Some((node, problem)) = &self.unit_failure
-            && *node == id
+        if let Some(failure) = &self.unit_failure
+            && failure.node == id
         {
-            return Some(problem);
+            return Some(&failure.message);
         }
         let view = self.inspect_view.as_ref()?;
         view.unit_error(view.unit_region(&self.session, id)?.unit)
@@ -161,6 +213,16 @@ impl SessionState {
 
     pub(crate) fn cancel_unit_request(&mut self) {
         self.unit_request = None;
+    }
+
+    /// Appending rows keeps node IDs stable but changes the parent arena.
+    /// A worker that cloned the old parent must not overwrite the new rows.
+    pub(super) fn rebind_unit_request(&mut self) {
+        if let (Some(request), Some(view)) = (&mut self.unit_request, &self.inspect_view) {
+            request.owner = Arc::new(());
+            request.parent = Arc::downgrade(view);
+            request.revision = self.session.revision;
+        }
     }
 
     pub(super) fn expand_unit_node(&mut self, id: NodeId) -> bool {
@@ -202,7 +264,8 @@ impl SessionState {
             path: view.tree.node_path(id),
             byte: self.selection.selected_byte_offset,
             context_byte: Some(view.tree.nodes[id.index()].span.start.byte as usize),
-            embedded_packet: None,
+            pending_bit: None,
+            embedded_packet: self.mounted_tag(id).map(|(packet, _)| packet),
         };
         self.request_unit(region, region.branch, Reveal::Restore(field));
     }
@@ -222,7 +285,7 @@ impl SessionState {
         if self
             .unit_failure
             .as_ref()
-            .is_some_and(|(failed, _)| *failed == region.branch)
+            .is_some_and(|failure| failure.node == region.branch)
         {
             return false;
         }
@@ -321,19 +384,7 @@ impl SessionState {
                 self.refresh_watches();
             }
             Err(failure) => {
-                let message = match failure {
-                    Failure::Read(e) => rust_i18n::t!(
-                        "bitstream_field_unavailable",
-                        frame = e.frame_id().0,
-                        reason = e.summary()
-                    )
-                    .into_owned(),
-                    Failure::Expand(e) => {
-                        super::inspection::report_expand_failure("inspect.expand_unit", &e);
-                        rust_i18n::t!("bitstream_field_missing").into_owned()
-                    }
-                };
-                self.unit_failure = Some((r.node, message));
+                let mut restore = None;
                 // Even with missing prerequisites, a requested field or byte
                 // may be present in the reader's original tree.
                 if let Some(view) = &self.inspect_view
@@ -342,23 +393,61 @@ impl SessionState {
                     let byte = self.selection.selected_byte_offset;
                     self.select_syntax_node(id);
                     self.selection.selected_byte_offset = byte;
+                } else if let Reveal::Restore(field) = r.reveal {
+                    restore = Some(field);
                 }
+                self.unit_failure = Some(UnitFailure {
+                    node: r.node,
+                    message: failure.message(),
+                    restore,
+                });
             }
         }
         true
     }
 
-    pub(super) fn context_byte(&self, view: &InspectView, id: NodeId) -> Option<usize> {
-        if !view.has_unit_pages() {
-            return None;
+    /// While a page is in flight, the selected row is only a temporary
+    /// parent. History must retain what the user actually asked to reveal.
+    pub(super) fn field_position(&self, view: &InspectView, id: NodeId) -> FieldPosition {
+        let mut field = FieldPosition {
+            target: view.target,
+            path: view.tree.node_path(id),
+            byte: self.selection.selected_byte_offset,
+            context_byte: None,
+            pending_bit: None,
+            embedded_packet: self.mounted_tag(id).map(|(packet, _)| packet),
+        };
+        if let Some(r) = self.unit_request.as_ref().filter(|r| r.node == id) {
+            match &r.reveal {
+                Reveal::Restore(saved) => return saved.clone(),
+                Reveal::Bit(pos) => {
+                    field.context_byte = Some(pos.byte as usize);
+                    field.pending_bit = Some(pos.bit);
+                }
+                Reveal::Open => {
+                    field.context_byte = Some(view.tree.nodes[id.index()].span.start.byte as usize)
+                }
+            }
+        } else if let Some(failure) = &self.unit_failure
+            && failure.node == id
+            && let Some(saved) = &failure.restore
+            && !self.is_path_collapsed(view.target, &field.path)
+        {
+            return saved.clone();
+        } else if (view.has_unit_pages() || self.unit_failure.is_some())
+            && let Some(region) = self.containing_unit(view, id)
+            && (view.unit_loaded(region.unit)
+                || self
+                    .unit_failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.node == region.branch))
+            && (id != region.branch || !self.is_path_collapsed(view.target, &field.path))
+        {
+            let branch = &view.tree.nodes[region.branch.index()];
+            let span = view.tree.nodes[id.index()].span;
+            field.context_byte =
+                Some((span.start.byte as usize).min(branch.span.byte_range().end - 1));
         }
-        let region = self.containing_unit(view, id)?;
-        if !view.unit_loaded(region.unit) || id == region.branch {
-            return None;
-        }
-        let span = view.tree.get(id)?.span;
-        Some(
-            (span.start.byte as usize).min(view.tree.get(region.branch)?.span.byte_range().end - 1),
-        )
+        field
     }
 }

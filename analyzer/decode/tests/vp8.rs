@@ -299,6 +299,45 @@ fn vp8_known_intra_and_inter_samples_match_decoder_stages() {
 }
 
 #[test]
+fn truncated_coefficients_keep_the_same_path_on_every_page() {
+    use codec_vp8::decode::{CaptureMode, DecodeError, Decoded, Decoder, FrameRequest};
+    use wire_codec::{InspectOptions, NodeStatus, WireInspectWith};
+
+    // Drop the last 1500 bytes of the first picture, well after page one.
+    let video = include_bytes!("vp8-segments.ivf");
+    let len = u32::from_le_bytes(video[32..36].try_into().unwrap()) as usize - 1500;
+    let input = Bytes::from_static(&video[44..44 + len]);
+    for options in [
+        InspectOptions::new(),
+        InspectOptions::new().with_arithmetic_page(0, 2048),
+        InspectOptions::new().with_arithmetic_page(len - 1, 2048),
+    ] {
+        let report = Decoded::inspect_bytes_with_options(
+            input.clone(),
+            FrameRequest {
+                decoder: &mut Decoder::new(),
+                origin: (),
+                capture: CaptureMode::None,
+                cancelled: &mut || false,
+            },
+            options,
+        );
+        assert!(matches!(report.parsed, Err(DecodeError::Truncated)));
+        let tree = report.tree;
+        assert!(!tree.output_budget_exhausted);
+        let diagnostic = &tree.diagnostics[0];
+        let field = tree.get(diagnostic.node_id).unwrap();
+        assert_eq!(field.status, NodeStatus::Truncated);
+        assert_eq!(field.span, diagnostic.span);
+        assert_eq!(field.span.byte_range(), len - 1..len);
+        assert_eq!(
+            tree.node_path(field.id),
+            "compressed_partitions.token_partitions.token_partition[0].symbols.macroblock[12].transform[22].more_coefficients[12]"
+        );
+    }
+}
+
+#[test]
 fn vp8_segmentation_is_effective_per_macroblock() {
     // First three frames of testsrc2=128x96:rate=24, libvpx realtime,
     // -threads 1 -cpu-used 4 -b:v 150k -minrate 150k -maxrate 150k -bufsize 200k.
@@ -323,6 +362,14 @@ fn vp8_segmentation_is_effective_per_macroblock() {
                     .any(|(k, v)| *k == "segment_id" && v == segment)
             );
             assert!(data.fields.iter().any(|(k, v)| *k == "Q index" && v == q));
+            if index == 0 {
+                // Nonzero mode deltas do not turn on a disabled loop filter.
+                assert!(
+                    data.fields
+                        .iter()
+                        .any(|(k, v)| *k == "level / sharpness" && v == "0 / 0")
+                );
+            }
         }
         assert_eq!(frame.y_plane[4000], [47, 48, 51][index as usize]);
     }

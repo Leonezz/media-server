@@ -7,7 +7,7 @@ use analyzer_core::{
 use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS, VideoError};
 
 use crate::errors::VideoIssue;
-use wire_codec::{InspectOptions, WireCodecError, WireDecodeWith, WireInspectWith};
+use wire_codec::{InspectFocus, InspectOptions, WireCodecError, WireDecodeWith, WireInspectWith};
 
 pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
     a.track == b.track
@@ -234,7 +234,7 @@ pub(super) struct SyntaxInput<'a> {
     session: &'a AnalysisSession,
     unit: &'a SubUnit,
     selected: bool,
-    focus: Option<usize>,
+    focus: Option<InspectFocus>,
 }
 
 impl SyntaxInput<'_> {
@@ -251,7 +251,8 @@ impl SyntaxInput<'_> {
         }
         // Leave space for the enclosing record and the other partitions.
         // A later byte can be resolved directly without building earlier pages.
-        let options = InspectOptions::new().with_arithmetic_page(self.focus.unwrap_or(0), 2048);
+        let options = InspectOptions::new()
+            .with_arithmetic_page(self.focus.unwrap_or(InspectFocus::Byte(0)), 2048);
         let report = T::inspect_bytes_with_options(bytes.clone(), ctx, options);
         let error = report.parsed.err().map(|e| {
             e.into()
@@ -280,7 +281,7 @@ impl SyntaxInput<'_> {
 pub(super) fn inspect_unit<D: Default>(
     session: &AnalysisSession,
     unit: &SubUnit,
-    focus: Option<usize>,
+    focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
     mut read: impl FnMut(
         &mut D,
@@ -296,7 +297,7 @@ pub(super) fn inspect_unit<D: Default>(
     let target = session.frame(action.record).ok_or_else(invalid)?;
     if session.sub_unit(unit.id) != Some(unit)
         || target.track_id != action.track
-        || focus.is_some_and(|byte| byte >= unit.byte_range.len())
+        || matches!(focus, Some(InspectFocus::Byte(byte)) if byte >= unit.byte_range.len())
     {
         return Err(invalid());
     }

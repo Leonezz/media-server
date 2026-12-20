@@ -40,6 +40,7 @@ use crate::{
 type SplitStates = [gpui::Entity<gpui_kit::component::resizable::ResizableState>; 2];
 
 struct ComparedField {
+    owner: Arc<()>,
     session: analyzer_app::SessionId,
     view: Weak<InspectView>,
     node: NodeId,

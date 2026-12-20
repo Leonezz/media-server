@@ -7,6 +7,7 @@ use std::fmt::Write;
 use tokio_util::bytes::Bytes;
 pub use transport::TransportPayload;
 pub use unit::UnitRegion;
+pub use wire_codec::InspectFocus;
 use wire_codec::{
     ByteCursor, Coverage, InspectReport, NodeId, StructSchema, SyntaxTree, WireCodecError,
     WireInspect, WireSchema,

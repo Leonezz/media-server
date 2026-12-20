@@ -26,7 +26,7 @@ pub(crate) struct Vp8Decoder {
 pub(super) fn inspect_unit(
     session: &AnalysisSession,
     unit: &analyzer_core::SubUnit,
-    focus: Option<usize>,
+    focus: Option<wire_codec::InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<analyzer_core::InspectView, VideoError> {
     if unit.kind != analyzer_inputs::units::VP8_FRAME {

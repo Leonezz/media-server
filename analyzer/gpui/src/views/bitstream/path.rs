@@ -212,13 +212,20 @@ impl BitstreamView {
         };
         let session = tab.id;
         let view = Arc::downgrade(tree);
+        let owner = Arc::new(());
+        let current = Arc::downgrade(&owner);
         let task = cx.spawn(async move |this, cx| {
-            let report = cx
+            let worker = current.clone();
+            let Some(report) = cx
                 .background_executor()
-                .spawn(async move { query.run() })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+                .spawn(async move { query.run(|| worker.strong_count() == 0) })
+                .await
+            else {
+                return;
+            };
+            let update = this.update(cx, |this, cx| {
                 if let Some(request) = &mut this.comparison
+                    && current.ptr_eq(&Arc::downgrade(&request.owner))
                     && this
                         .services
                         .engine
@@ -231,8 +238,15 @@ impl BitstreamView {
                     cx.notify();
                 }
             });
+            if update.is_err() {
+                tracing::debug!(
+                    operation = "inspect.compare",
+                    "inspector closed before delivery"
+                );
+            }
         });
         self.comparison = Some(ComparedField {
+            owner,
             session,
             view,
             node,
@@ -308,7 +322,13 @@ pub(super) fn comparison_strip(job: &ComparedField) -> gpui::Stateful<gpui::Div>
                 _ => relation.into_owned(),
             };
             let Some(value) = row.value.as_deref() else {
-                return cell(label, t!("bitstream_no_field").into(), colors::text_muted());
+                return cell(
+                    label,
+                    row.problem
+                        .clone()
+                        .unwrap_or_else(|| t!("bitstream_no_field").into_owned()),
+                    colors::text_muted(),
+                );
             };
             let changed = value != report.current;
             let bits = row

@@ -375,6 +375,9 @@ pub struct FieldPosition {
     /// Local byte used to reveal a folded field, independent of a hex cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_byte: Option<usize>,
+    /// Bit within the requested byte while its semantic path is still unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_bit: Option<u8>,
     pub embedded_packet: Option<PacketId>,
 }
 

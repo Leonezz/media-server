@@ -84,6 +84,9 @@ impl InspectView {
         detail: InspectView,
     ) -> Result<Self, ExpansionError> {
         if self.source != session.source_id
+            || (self.has_unit_pages()
+                && self.revision != session.revision
+                && !session.extends_revision(self.revision))
             || !detail.belongs_to(session)
             || self.unit_region(session, region.branch) != Some(region)
         {
@@ -156,6 +159,36 @@ impl InspectView {
                 },
             )
             .map_err(reject)?;
+        // A partial decode can stop before the next independently framed
+        // field. Keep those siblings in the record's original coordinates.
+        // A failed zero-width read may already own the same field name.
+        let stop = branch.span.end.shifted_bytes(region.start);
+        if stop < old.span.end {
+            let suffix = self
+                .tree
+                .nodes
+                .iter()
+                .filter(|n| n.parent == Some(region.branch) && n.span.start >= stop)
+                .filter(|n| {
+                    !roots.iter().any(|root| {
+                        let replacement = &source.nodes[root.index()];
+                        replacement.desc == n.desc && replacement.index == n.index
+                    })
+                })
+                .map(|n| n.id)
+                .collect::<Vec<_>>();
+            next.tree
+                .try_graft(
+                    region.branch,
+                    Graft::Selected {
+                        tree: &self.tree,
+                        roots: &suffix,
+                        byte_shift: 0,
+                    },
+                )
+                .map_err(reject)?;
+        }
+        next.revision = session.revision;
         next.unit_pages.insert(region.unit, detail.error_message);
         Ok(next)
     }

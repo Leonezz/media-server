@@ -124,7 +124,7 @@ mod tests {
             codec: AV1_ID,
             create: || panic!("syntax capability lookup created a picture decoder"),
             inspect_unit: Some(|_, unit, focus, cancelled| {
-                assert_eq!(focus, Some(0));
+                assert_eq!(focus, Some(wire_codec::InspectFocus::Byte(0)));
                 assert!(cancelled());
                 Err(crate::errors::VideoIssue::Cancelled.at(unit.frame_id, "unit.test"))
             }),
@@ -155,7 +155,13 @@ mod tests {
                 } else {
                     let unit = s.sub_unit(id).unwrap();
                     let inspect = host.unit_inspector(&s, id).unwrap();
-                    let err = inspect(&s, unit, Some(0), &mut || true).unwrap_err();
+                    let err = inspect(
+                        &s,
+                        unit,
+                        Some(wire_codec::InspectFocus::Byte(0)),
+                        &mut || true,
+                    )
+                    .unwrap_err();
                     assert_eq!(err.frame_id(), unit.frame_id);
                     assert_eq!(err.stage(), "unit.test");
                     seen.1 = true;
