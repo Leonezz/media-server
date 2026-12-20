@@ -56,6 +56,7 @@ fn check_coverage(tree: &SyntaxTree, len: usize) {
 fn segmented_decode_and_trace_share_pixels_references_and_fields() {
     let mut normal = Decoder::new();
     let mut traced = Decoder::new();
+    let mut syntax = SyntaxReader::default();
     for (id, input) in [(0, KEY), (1, INTER)] {
         let mut segments = VecDeque::with_capacity(input.len());
         segments.push_front(input[0]);
@@ -67,6 +68,17 @@ fn segmented_decode_and_trace_share_pixels_references_and_fields() {
         let plain = Decoded::decode_with_exact(segments, req).unwrap();
         let report = Decoded::inspect_slice_with(input, request(&mut traced, id, &mut || false));
         let frame = report.parsed.unwrap();
+        let symbols = ParsedFrame::inspect_slice_with(
+            input,
+            SyntaxRequest {
+                reader: &mut syntax,
+                cancelled: &mut || false,
+            },
+        );
+        let parsed = symbols.parsed.unwrap();
+        assert_eq!(parsed.header, frame.header);
+        assert_eq!(parsed.used_slots, frame.used_slots);
+        assert_eq!(symbols.tree.nodes, report.tree.nodes);
         assert_eq!(plain.header, frame.header);
         assert_eq!(frame.header, Vp9FrameHeader::inspect(input).unwrap());
         assert!(plain.inspection.is_none());
@@ -177,6 +189,20 @@ fn every_prefix_has_the_same_error_and_committed_cursor() {
             Bytes::from_static(&KEY[..n]),
             request(&mut traced, 0, &mut || false),
         );
+        let (symbols, left) = ParsedFrame::inspect_prefix_with(
+            Bytes::from_static(&KEY[..n]),
+            SyntaxRequest {
+                reader: &mut SyntaxReader::default(),
+                cancelled: &mut || false,
+            },
+        );
+        assert_eq!(suffix, left, "length {n}");
+        assert_eq!(symbols.tree.nodes, b.tree.nodes, "length {n}");
+        assert_eq!(
+            symbols.parsed.as_ref().err().map(std::mem::discriminant),
+            b.parsed.as_ref().err().map(std::mem::discriminant),
+            "length {n}"
+        );
         assert_eq!(reader.into_inner(), suffix.as_ref(), "length {n}");
         assert_eq!(
             a.as_ref().err().map(std::mem::discriminant),
@@ -282,7 +308,10 @@ fn cancelling_the_second_filter_row_keeps_the_previous_picture_and_slots() {
     assert!(matches!(read, Err(DecodeError::Cancelled)));
     assert_eq!(checks, total - 1);
     assert_eq!(d.origins, [Some(1); 8]);
-    assert_eq!((d.previous.width, d.previous.height), (16, 16));
+    assert_eq!(
+        (d.reader.previous.width, d.reader.previous.height),
+        (16, 16)
+    );
     assert!(
         d.frames
             .iter()
@@ -290,6 +319,66 @@ fn cancelling_the_second_filter_row_keeps_the_previous_picture_and_slots() {
     );
     let next = Decoded::decode_with_exact(INTER, request(&mut d, 3, &mut || false)).unwrap();
     assert_eq!(next.after[0], Some(3));
+}
+
+#[test]
+fn symbol_replay_skips_the_filter_and_rolls_back_cancelled_tile_history() {
+    let mut syntax = SyntaxReader::default();
+    let mut filtered = TILES.to_vec();
+    filtered[9] |= 2;
+    let mut full = 0;
+    let mut decoder = Decoder::new();
+    let report = Decoded::inspect_slice_with(
+        &filtered,
+        request(&mut decoder, 1, &mut || {
+            full += 1;
+            false
+        }),
+    );
+    assert_eq!(report.parsed.unwrap().inspection.unwrap().filter_level, 1);
+    let mut checks = 0;
+    let symbols = ParsedFrame::inspect_slice_with(
+        &filtered,
+        SyntaxRequest {
+            reader: &mut syntax,
+            cancelled: &mut || {
+                checks += 1;
+                false
+            },
+        },
+    );
+    assert!(symbols.parsed.unwrap().header.is_keyframe());
+    assert_eq!(report.tree.nodes, symbols.tree.nodes);
+    assert_eq!(checks + 2, full, "two filter rows are pixel-only");
+    let mut count = 0;
+    let cancelled = ParsedFrame::decode_with_exact(
+        KEY,
+        SyntaxRequest {
+            reader: &mut syntax,
+            cancelled: &mut || {
+                count += 1;
+                count == 3
+            },
+        },
+    );
+    assert!(matches!(cancelled, Err(DecodeError::Cancelled)));
+    assert_eq!((syntax.previous.width, syntax.previous.height), (512, 128));
+    let show = ParsedFrame::decode_with_exact(
+        &[0x8f][..],
+        SyntaxRequest {
+            reader: &mut syntax,
+            cancelled: &mut || false,
+        },
+    )
+    .unwrap();
+    assert_eq!(show.used_slots, 0);
+    assert!(matches!(
+        show.header.kind,
+        Vp9FrameHeaderKind::ShowExistingFrame {
+            frame_to_show_map_idx: 7
+        }
+    ));
+    assert_eq!(syntax.frames[7].unwrap().width, 512);
 }
 
 #[test]

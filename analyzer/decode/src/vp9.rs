@@ -13,7 +13,10 @@ use analyzer_playback::{
 };
 use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use codec_vp9::{
-    decode::{Capture, Decoded, Decoder, Frame, FrameRequest, Inspection},
+    decode::{
+        Capture, Decoded, Decoder, Frame, FrameRequest, Inspection, ParsedFrame, SyntaxReader,
+        SyntaxRequest,
+    },
     header::{Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind},
 };
 use wire_codec::WireDecodeWith;
@@ -44,16 +47,14 @@ pub(super) fn inspect_unit(
             VideoIssue::Invalid("Expected an indexed VP9 frame").at(unit.frame_id, "vp9.inspect")
         );
     }
-    crate::replay::inspect_unit::<Decoder<()>>(
+    crate::replay::inspect_unit::<SyntaxReader>(
         session,
         unit,
         focus,
         cancelled,
-        |decoder, _, input, stop| {
-            input.read::<Decoded<()>, _, _>(FrameRequest {
-                decoder,
-                origin: (),
-                capture: Capture::Off,
+        |reader, _, input, stop| {
+            input.read::<ParsedFrame, _, _>(SyntaxRequest {
+                reader,
                 cancelled: stop,
             })
         },

@@ -81,12 +81,20 @@ struct Previous {
     segments: Vec<u8>,
 }
 
-pub struct Decoder<Id = ()> {
-    frames: [Option<Arc<Frame>>; 8],
-    origins: [Option<Id>; 8],
+/// The state needed for reading later headers and arithmetic partitions.
+/// Reference dimensions and color survive here, without any pixel surfaces.
+#[derive(Default)]
+pub struct SyntaxReader {
+    frames: [Option<picture::Reference>; 8],
     contexts: [Option<Box<Model>>; 4],
     settings: Settings,
     previous: Previous,
+}
+
+pub struct Decoder<Id = ()> {
+    reader: SyntaxReader,
+    frames: [Option<Arc<Frame>>; 8],
+    origins: [Option<Id>; 8],
 }
 
 impl<Id> Default for Decoder<Id> {
@@ -94,9 +102,7 @@ impl<Id> Default for Decoder<Id> {
         Self {
             frames: Default::default(),
             origins: Default::default(),
-            contexts: Default::default(),
-            settings: Settings::default(),
-            previous: Previous::default(),
+            reader: SyntaxReader::default(),
         }
     }
 }
@@ -149,7 +155,90 @@ impl<Id: Copy> WireInspectWith<FrameRequest<'_, '_, Id>> for Decoded<Id> {
         c: &mut C,
         ctx: FrameRequest<'_, '_, Id>,
     ) -> Result<Self, Self::Error> {
-        if (ctx.cancelled)() {
+        let d = ctx.decoder;
+        let render = Render {
+            frames: &d.frames,
+            capture: ctx.capture,
+        };
+        let (parsed, output) = d.reader.read(c, Some(render), ctx.cancelled)?;
+        let Output { frame, inspection } = output.expect("decoding requested a surface");
+        let before = d.origins;
+        let mask = parsed.header.refresh_frame_flags();
+        refresh(&mut d.frames, mask, &frame);
+        refresh(&mut d.origins, mask, &ctx.origin);
+        Ok(Decoded {
+            header: parsed.header,
+            frame,
+            before,
+            after: d.origins,
+            used_slots: parsed.used_slots,
+            inspection,
+        })
+    }
+}
+
+fn refresh<T: Clone>(slots: &mut [Option<T>; 8], mask: u8, value: &T) {
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if mask & (1 << i) != 0 {
+            *slot = Some(value.clone());
+        }
+    }
+}
+
+pub struct SyntaxRequest<'a, 'b> {
+    pub reader: &'a mut SyntaxReader,
+    pub cancelled: &'b mut dyn FnMut() -> bool,
+}
+
+/// One complete frame, including the reference slots actually used by
+/// its coded blocks. A show-existing instruction uses no new prediction.
+#[derive(Debug)]
+pub struct ParsedFrame {
+    pub header: Vp9FrameHeader,
+    pub used_slots: u8,
+}
+
+impl WireDecodeWith<SyntaxRequest<'_, '_>> for ParsedFrame {
+    type Error = DecodeError;
+
+    fn decode_with<B: Buf + Clone>(
+        c: &mut ByteReader<B>,
+        ctx: SyntaxRequest<'_, '_>,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(c, ctx)
+    }
+}
+
+impl WireInspectWith<SyntaxRequest<'_, '_>> for ParsedFrame {
+    type Error = DecodeError;
+    const SCHEMA: &'static StructSchema = &Vp9Frame::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        ctx: SyntaxRequest<'_, '_>,
+    ) -> Result<Self, Self::Error> {
+        Ok(ctx.reader.read(c, None, ctx.cancelled)?.0)
+    }
+}
+
+struct Render<'a> {
+    frames: &'a [Option<Arc<Frame>>; 8],
+    capture: Capture,
+}
+
+struct Output {
+    frame: Arc<Frame>,
+    inspection: Option<Inspection>,
+}
+
+impl SyntaxReader {
+    fn read(
+        &mut self,
+        c: &mut impl ByteCursor,
+        render: Option<Render<'_>>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<(ParsedFrame, Option<Output>), DecodeError> {
+        if cancelled() {
             return Err(DecodeError::Cancelled);
         }
         match FrameStart::read_wire(c)? {
@@ -160,7 +249,7 @@ impl<Id: Copy> WireInspectWith<FrameRequest<'_, '_, Id>> for Decoded<Id> {
                 else {
                     unreachable!("redisplay")
                 };
-                let frame = ctx.decoder.frames[usize::from(slot)]
+                let frame = self.frames[usize::from(slot)]
                     .as_ref()
                     .ok_or(DecodeError::MissingReference(slot))?;
                 if header.profile.allows_non_420()
@@ -168,39 +257,48 @@ impl<Id: Copy> WireInspectWith<FrameRequest<'_, '_, Id>> for Decoded<Id> {
                 {
                     return Err(DecodeError::ReferenceFormat);
                 }
-                Ok(Self {
-                    header,
-                    frame: Arc::clone(frame),
-                    before: ctx.decoder.origins,
-                    after: ctx.decoder.origins,
-                    used_slots: 0,
-                    inspection: None,
-                })
+                let output = if let Some(render) = render {
+                    let frame = render.frames[usize::from(slot)]
+                        .as_ref()
+                        .ok_or(DecodeError::MissingReference(slot))?;
+                    Some(Output {
+                        frame: Arc::clone(frame),
+                        inspection: None,
+                    })
+                } else {
+                    None
+                };
+                Ok((
+                    ParsedFrame {
+                        header,
+                        used_slots: 0,
+                    },
+                    output,
+                ))
             }
-            FrameStart::Coded(start) => {
-                c.scope(Vp9Frame::F.coded_frame, |c| ctx.reconstruct(c, start))
-            }
+            FrameStart::Coded(start) => c.scope(Vp9Frame::F.coded_frame, |c| {
+                self.coded(c, start, render, cancelled)
+            }),
         }
     }
-}
 
-impl<Id: Copy> FrameRequest<'_, '_, Id> {
-    fn reconstruct(
-        self,
+    fn coded(
+        &mut self,
         c: &mut impl ByteCursor,
         start: CodedFrame,
-    ) -> Result<Decoded<Id>, DecodeError> {
-        let d = self.decoder;
-        let mut settings = d.settings;
+        render: Option<Render<'_>>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<(ParsedFrame, Option<Output>), DecodeError> {
+        let mut settings = self.settings;
         // Even a fully populated segmentation, filter and reference header
         // is smaller than 128 bytes. The cursor commits only actual fields.
         let h = c.msb_prefix::<128, _, _, _, _>(Vp9Frame::F.uncompressed_header, |b| {
-            Header::read(start, b, &d.frames, &mut settings)
+            Header::read(start, b, &self.frames, &mut settings)
         })?;
         let mut model = if h.reset_mask & (1 << h.context) != 0 {
             Box::default()
         } else {
-            d.contexts[h.context].clone().unwrap_or_default()
+            self.contexts[h.context].clone().unwrap_or_default()
         };
         let coding = boolean::partition(
             c,
@@ -209,7 +307,7 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             h.compressed_size,
             |b| model.compressed(b, &h),
         )?;
-        let previous = &d.previous;
+        let previous = &self.previous;
         let same_size = (previous.width, previous.height) == (h.width, h.height);
         let independent = h.intra || h.resilient || !same_size;
         let grid = if !independent && previous.shown {
@@ -226,61 +324,70 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             if h.intra {
                 None
             } else {
-                d.frames[usize::from(i)].clone()
+                self.frames[usize::from(i)]
             }
         });
+        let surface = render.map(|render| picture::Surface::new(&h, render));
         let mut candidate =
-            tiles::Picture::new(&h, coding, &mut model, refs, grid, segments, self.capture);
-        candidate.decode(c, self.cancelled)?;
+            tiles::Picture::new(&h, coding, &mut model, refs, grid, segments, surface);
+        candidate.decode(c, cancelled)?;
         let tiles::Picture {
-            mut frame,
+            surface,
             grid,
-            recording,
-            refs,
             used_slots,
             ..
         } = candidate;
-        let inspection = recording.finish(&frame, refs);
-        filter::apply(&mut frame, &grid, &h.filter, self.cancelled)?;
-        if (self.cancelled)() {
+        let output = if let Some(picture::Surface {
+            mut frame,
+            recording,
+            refs,
+        }) = surface
+        {
+            let inspection = recording.finish(&frame, refs);
+            filter::apply(&mut frame, &grid, &h.filter, cancelled)?;
+            Some(Output {
+                frame: Arc::new(frame),
+                inspection,
+            })
+        } else {
+            None
+        };
+        if cancelled() {
             return Err(DecodeError::Cancelled);
         }
-
-        let frame = Arc::new(frame);
-        let before = d.origins;
-        for (i, context) in d.contexts.iter_mut().enumerate() {
+        // No fallible work remains. Both entry points publish the same
+        // entropy, segmentation, motion and reference metadata here.
+        for (i, context) in self.contexts.iter_mut().enumerate() {
             if h.reset_mask & (1 << i) != 0 {
                 *context = None;
             }
         }
         if h.refresh_context {
             model.finish(&h, previous.key);
-            d.contexts[h.context] = Some(model);
+            self.contexts[h.context] = Some(model);
         }
-        for (i, dst) in d.frames.iter_mut().enumerate() {
-            if h.summary.refresh_frame_flags() & (1 << i) != 0 {
-                *dst = Some(Arc::clone(&frame));
-                d.origins[i] = Some(self.origin);
-            }
-        }
+        refresh(
+            &mut self.frames,
+            h.summary.refresh_frame_flags(),
+            &picture::Reference::from(&h),
+        );
         if h.segmentation.update {
-            d.previous.segments = grid.iter().map(|m| m.segment_id).collect();
+            self.previous.segments = grid.iter().map(|m| m.segment_id).collect();
         } else if independent {
-            d.previous.segments.clear();
+            self.previous.segments.clear();
         }
-        d.previous.grid = grid;
-        d.previous.width = h.width;
-        d.previous.height = h.height;
-        d.previous.key = h.summary.is_keyframe();
-        d.previous.shown = h.summary.shown();
-        d.settings = settings;
-        Ok(Decoded {
-            header: h.summary,
-            frame,
-            before,
-            after: d.origins,
-            used_slots,
-            inspection,
-        })
+        self.previous.grid = grid;
+        self.previous.width = h.width;
+        self.previous.height = h.height;
+        self.previous.key = h.summary.is_keyframe();
+        self.previous.shown = h.summary.shown();
+        self.settings = settings;
+        Ok((
+            ParsedFrame {
+                header: h.summary,
+                used_slots,
+            },
+            output,
+        ))
     }
 }

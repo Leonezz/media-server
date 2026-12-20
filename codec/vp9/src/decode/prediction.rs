@@ -2,7 +2,7 @@
 //! same predictors. The latter also records the coordinates, edge extension,
 //! defaults and actual nonzero FIR weights used by a selected sample.
 use super::{
-    BLOCK_8X8, Block, Frame, FramePlane, Inspection, Mv, tables::SUBPEL_FILTERS, tiles::Picture,
+    BLOCK_8X8, Block, Frame, FramePlane, Inspection, Mv, picture::Surface, tables::SUBPEL_FILTERS,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -57,7 +57,7 @@ impl Transform {
     }
 }
 
-impl Picture<'_> {
+impl Surface {
     pub fn predict(&mut self, block: &Block, tx: Transform) {
         let n = tx.side();
         let mut values = [0; 32 * 32];

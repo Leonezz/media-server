@@ -56,7 +56,9 @@ impl Picture<'_> {
                     let area = Transform { plane, x, y, tx };
                     let mut nonzero = false;
                     if x < max_x && y < max_y {
-                        self.predict(block, area);
+                        if let Some(surface) = &mut self.surface {
+                            surface.predict(block, area);
+                        }
                         let start_x = x / 4;
                         let start_y = y / 4 % (16 >> sub);
                         let len_x = side.min(max_x - x) / 4;
@@ -85,10 +87,13 @@ impl Picture<'_> {
     }
 
     fn record_skip(&mut self, area: Transform) {
-        let Some(record) = &mut self.recording.cells else {
+        let Some(surface) = &mut self.surface else {
             return;
         };
-        let plane = &self.frame.planes[area.plane];
+        let Some(record) = &mut surface.recording.cells else {
+            return;
+        };
+        let plane = &surface.frame.planes[area.plane];
         let n = area.side();
         for y in area.y..area.y + n {
             let first = y * plane.stride + area.x;
@@ -141,11 +146,17 @@ impl Picture<'_> {
             values[pos] = level;
         }
         let quant = self.h.dequant[usize::from(block.mode.segment_id)][chroma];
-        let plane = &mut self.frame.planes[area.plane];
-        let offset = area.y * plane.stride + area.x;
-        let stride = plane.stride;
-        let at = |i: usize| offset + i / n * stride + i % n;
-        let cells = &mut self.recording.cells;
+        // Check coefficient ranges for both readers, even when no sample
+        // planes are requested. Only the inverse transform needs a surface.
+        let at = |i: usize, stride| (area.y + i / n) * stride + area.x + i % n;
+        let mut cells = self.surface.as_mut().and_then(|surface| {
+            let stride = surface.frame.planes[area.plane].stride;
+            surface
+                .recording
+                .cells
+                .as_mut()
+                .map(|cells| (&mut cells[area.plane], stride))
+        });
         if nonzero {
             let limit = 1i64 << (depth + 7);
             let divisor = if area.tx == 3 { 2 } else { 1 };
@@ -156,16 +167,23 @@ impl Picture<'_> {
                     return Err(DecodeError::Coefficient);
                 }
                 *value = product as i32;
-                if let Some(cells) = cells {
-                    let cell = &mut cells[area.plane][at(i)];
+                if let Some((cells, stride)) = &mut cells {
+                    let cell = &mut cells[at(i, *stride)];
                     cell.level = level;
                     cell.dequantized = *value;
                 }
             }
+        }
+        let Some(surface) = &mut self.surface else {
+            return Ok(nonzero);
+        };
+        let plane = &mut surface.frame.planes[area.plane];
+        let cells = &mut surface.recording.cells;
+        if nonzero {
             transform::inverse(values, area.tx, kind, lossless, depth);
         }
         for (i, &residual) in values.iter().enumerate() {
-            let dst = at(i);
+            let dst = at(i, plane.stride);
             let prediction = plane.data[dst];
             if let Some(cells) = cells {
                 let cell = &mut cells[area.plane][dst];

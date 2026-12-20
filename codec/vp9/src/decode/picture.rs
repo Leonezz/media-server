@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use crate::header::Vp9ColorConfig;
 
-use super::control::{Dequant, Header};
+use super::{
+    Render,
+    control::{Dequant, Header},
+};
 
 #[derive(Clone)]
 pub struct FramePlane {
@@ -54,12 +57,58 @@ impl Frame {
             planes,
         }
     }
+}
 
+#[derive(Clone, Copy)]
+pub(super) struct Reference {
+    pub width: usize,
+    pub height: usize,
+    pub color: Vp9ColorConfig,
+}
+
+impl From<&Header> for Reference {
+    fn from(h: &Header) -> Self {
+        Self {
+            width: h.width,
+            height: h.height,
+            color: h.color,
+        }
+    }
+}
+
+impl Reference {
     pub(super) fn can_predict(&self, width: usize, height: usize) -> bool {
         self.width <= 2 * width
             && self.height <= 2 * height
             && width <= 16 * self.width
             && height <= 16 * self.height
+    }
+}
+
+/// Created only when the caller asks for pixels. All predictors and
+/// observations use this candidate until filtering and validation finish.
+pub(super) struct Surface {
+    pub frame: Frame,
+    pub refs: [Option<Arc<Frame>>; 3],
+    pub recording: Recording,
+}
+
+impl Surface {
+    pub fn new(h: &Header, render: Render<'_>) -> Self {
+        let frame = Frame::new(h);
+        let recording = Recording::new(h, &frame, render.capture);
+        let refs = h.ref_frame_idx.map(|i| {
+            if h.intra {
+                None
+            } else {
+                render.frames[usize::from(i)].clone()
+            }
+        });
+        Self {
+            frame,
+            refs,
+            recording,
+        }
     }
 }
 

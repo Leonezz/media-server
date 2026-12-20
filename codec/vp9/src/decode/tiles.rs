@@ -1,13 +1,11 @@
 //! VP9 §6.4. Tile columns isolate the left context. The row above an
 //! independently initialized arithmetic tile still supplies spatial modes.
-use std::sync::Arc;
-
 use wire_codec::ByteCursor;
 
 use super::{
-    Block, Capture, DecodeError, Frame, Header, MiInfo, Model,
+    Block, DecodeError, Header, MiInfo, Model,
     boolean::{self, Bool},
-    picture::Recording,
+    picture::{Reference, Surface},
     probabilities::Coding,
     syntax::Syntax,
     tables::KF_PARTITION_PROBS,
@@ -17,17 +15,16 @@ pub(super) struct Picture<'a> {
     pub h: &'a Header,
     pub coding: Coding,
     pub model: &'a mut Model,
-    pub refs: [Option<Arc<Frame>>; 3],
+    pub refs: [Option<Reference>; 3],
     pub previous: &'a [MiInfo],
     pub segments: &'a [u8],
     pub cols: usize,
     pub rows: usize,
     pub tile_start: usize,
     pub tile_end: usize,
-    pub frame: Frame,
+    pub surface: Option<Surface>,
     pub grid: Vec<MiInfo>,
     pub used_slots: u8,
-    pub recording: Recording,
     above_partition: Vec<u8>,
     left_partition: [u8; 8],
     pub above_coeff: [Vec<bool>; 3],
@@ -39,15 +36,13 @@ impl<'a> Picture<'a> {
         h: &'a Header,
         coding: Coding,
         model: &'a mut Model,
-        refs: [Option<Arc<Frame>>; 3],
+        refs: [Option<Reference>; 3],
         previous: &'a [MiInfo],
         segments: &'a [u8],
-        capture: Capture,
+        surface: Option<Surface>,
     ) -> Self {
         let cols = h.width.div_ceil(8);
         let rows = h.height.div_ceil(8);
-        let frame = Frame::new(h);
-        let recording = Recording::new(h, &frame, capture);
         Self {
             h,
             coding,
@@ -59,8 +54,7 @@ impl<'a> Picture<'a> {
             rows,
             tile_start: 0,
             tile_end: cols,
-            frame,
-            recording,
+            surface,
             grid: vec![MiInfo::default(); cols * rows],
             used_slots: 0,
             above_partition: vec![0; cols.next_multiple_of(8)],
@@ -226,7 +220,9 @@ impl<'a> Picture<'a> {
                 let first = y * self.cols + col;
                 self.grid[first..first + width.min(self.cols - col)].fill(block.mode);
             }
-            self.recording.record(block);
+            if let Some(surface) = &mut self.surface {
+                surface.recording.record(block);
+            }
             b.check()
         })
     }

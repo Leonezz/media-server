@@ -1,6 +1,6 @@
 //! VP9 §6.2. Only feature data and loop filter deltas survive a frame.
 //! A failed header or tile leaves those persistent values untouched.
-use std::{num::NonZeroU32, sync::Arc};
+use std::num::NonZeroU32;
 
 use wire_codec::{BitCursor, WireCodecError};
 
@@ -10,7 +10,8 @@ use crate::header::{
 };
 
 use super::{
-    DecodeError, Frame,
+    DecodeError,
+    picture::Reference,
     syntax::Syntax,
     tables::{AC_QLOOKUP, DC_QLOOKUP},
 };
@@ -106,7 +107,7 @@ impl Header {
     pub fn read(
         start: CodedFrame,
         b: &mut impl BitCursor,
-        frames: &[Option<Arc<Frame>>; 8],
+        frames: &[Option<Reference>; 8],
         settings: &mut Settings,
     ) -> Result<Self, DecodeError> {
         let f = Syntax::F;
@@ -153,7 +154,7 @@ impl Header {
                     Ok::<_, DecodeError>(())
                 })?;
             }
-            let refs = ref_frame_idx.map(|slot| frames[usize::from(slot)].as_deref().unwrap());
+            let refs = ref_frame_idx.map(|slot| frames[usize::from(slot)].as_ref().unwrap());
             let color = refs[0].color;
             if refs.iter().any(|r| r.color != color)
                 || summary.profile.is_high_bit_depth() != (color.bit_depth.as_u8() > 8)
@@ -241,7 +242,10 @@ impl Header {
     }
 }
 
-fn inter_size(b: &mut impl BitCursor, refs: [&Frame; 3]) -> Result<(usize, usize), DecodeError> {
+fn inter_size(
+    b: &mut impl BitCursor,
+    refs: [&Reference; 3],
+) -> Result<(usize, usize), DecodeError> {
     for frame in refs {
         if b.bit(Syntax::F.found_ref)? {
             let w = NonZeroU32::new(frame.width as u32).unwrap();
