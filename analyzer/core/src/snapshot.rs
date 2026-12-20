@@ -59,7 +59,7 @@ impl<T: Clone> SnapshotVec<T> {
         self.0.focus().narrow(range).into_iter()
     }
 
-    pub(crate) fn split_off(&mut self, at: usize) -> Vec<T> {
+    pub fn split_off(&mut self, at: usize) -> Vec<T> {
         self.0.split_off(at).into_iter().collect()
     }
 
@@ -75,7 +75,7 @@ impl<T: Clone> SnapshotVec<T> {
         self.0.iter_mut()
     }
 
-    pub(crate) fn tail_mut(&mut self, start: usize) -> impl Iterator<Item = &mut T> {
+    pub fn tail_mut(&mut self, start: usize) -> impl Iterator<Item = &mut T> {
         self.0.focus_mut().narrow(start..).into_iter()
     }
 }

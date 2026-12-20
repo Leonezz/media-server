@@ -1,4 +1,4 @@
-use analyzer_core::demo::{build_demo_flv_bytes, build_demo_flv_from_h264_annexb};
+use analyzer_inputs::demo::{build_demo_flv_bytes, build_demo_flv_from_h264_annexb};
 use openh264::{encoder::Encoder, formats::YUVSlices};
 use tokio_util::bytes::Bytes;
 
@@ -97,4 +97,9 @@ fn render_pattern_yuv420(frame_idx: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     }
 
     (y, u, v)
+}
+
+pub fn example() -> analyzer_core::AnalyzerResult<(&'static str, analyzer_core::AnalysisSession)> {
+    let demo = analyzer_inputs::demo::http_flv_demo(build_decodable_demo_flv_bytes())?;
+    Ok(("demo.flv (built-in HTTP)", demo))
 }

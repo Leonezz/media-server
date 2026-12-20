@@ -75,12 +75,15 @@ impl FilterBar {
             .is_focused(window)
     }
 
-    fn current_suggestions(target_text: &str) -> Vec<analyzer_core::FieldSuggestion> {
+    fn current_suggestions(
+        target_text: &str,
+        tracks: &[analyzer_core::MediaTrack],
+    ) -> Vec<analyzer_core::FieldSuggestion> {
         if target_text.trim().is_empty() {
             return Vec::new();
         }
         FieldRegistry::builtin()
-            .suggest(target_text)
+            .suggest_for(target_text, tracks)
             .into_iter()
             .filter(|s| s.insert_text.trim() != target_text.trim())
             .take(4)
@@ -418,7 +421,10 @@ impl Render for FilterBar {
 
         let editing = self.is_focused(window, cx);
         let suggestions = if editing {
-            Self::current_suggestions(&target_text)
+            Self::current_suggestions(
+                &target_text,
+                &self.services.engine.read(cx).active_tab().session.tracks,
+            )
         } else {
             Vec::new()
         };
@@ -525,9 +531,9 @@ mod tests {
 
     #[test]
     fn completion_only_offers_changes_to_nonempty_queries() {
-        assert!(FilterBar::current_suggestions("   ").is_empty());
-        assert!(FilterBar::current_suggestions(r#"frame.type == "key""#).is_empty());
-        let values = FilterBar::current_suggestions("frame.type == ");
+        assert!(FilterBar::current_suggestions("   ", &[]).is_empty());
+        assert!(FilterBar::current_suggestions(r#"frame.type == "key""#, &[]).is_empty());
+        let values = FilterBar::current_suggestions("frame.type == ", &[]);
         assert_eq!(values[0].insert_text, r#"frame.type == "key""#);
     }
 }

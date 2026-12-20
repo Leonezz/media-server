@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use analyzer_core::{
+use analyzer_playback::{
     dependencies::{DependencyGraph, InputIndex, InputKind, Link, ReadRole, Stage},
     prediction::Weighting,
     reconstruction::Component,

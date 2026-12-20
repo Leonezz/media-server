@@ -1,5 +1,7 @@
 use analyzer_app::{AppCommand, ByteDomain, RecordPartKind, SyntaxLayer, WorkspaceEngine};
-use analyzer_core::{FrameKind, HttpDirection, InspectTarget};
+use analyzer_core::{FrameKind, WireDirection};
+use analyzer_inputs::Movie;
+use analyzer_inputs::MovieInventory;
 
 use super::*;
 
@@ -19,7 +21,7 @@ fn chunked(bytes: &Bytes, split: Option<usize>, strip_transport: bool) -> Analys
     let capture = LiveCaptureHandle::start_with_options(
         url,
         CaptureOptions {
-            protocol: Some(LiveProtocol::HttpFmp4),
+            protocol: Some(analyzer_inputs::protocols::HTTP_FMP4),
             strip_transport,
             ..Default::default()
         },
@@ -31,23 +33,23 @@ fn chunked(bytes: &Bytes, split: Option<usize>, strip_transport: bool) -> Analys
         "{:?}",
         capture.status()
     );
-    let session = capture.snapshot();
+    let session = capture.snapshot().unwrap();
     assert_eq!(session.source.as_slice(), bytes.as_ref());
     if strip_transport {
         assert!(session.transport.is_empty());
-        assert!(session.http_stream(HttpDirection::Rx).is_none());
+        assert!(session.wire_stream(WireDirection::Rx).is_none());
     } else {
         assert_eq!(
-            session.http_stream(HttpDirection::Rx).unwrap().as_slice(),
+            session.wire_stream(WireDirection::Rx).unwrap().as_slice(),
             wire
         );
         for pkt in &session.packets {
-            let spans = session.http_media_spans(pkt.byte_range.clone());
+            let spans = session.wire_media_spans(pkt.byte_range.clone());
             let mut offset = pkt.byte_range.start;
             for span in spans {
                 assert_eq!(span.media.start, offset);
                 let event = session.transport_event(span.record).unwrap();
-                let http = event.http.as_ref().unwrap();
+                let http = event.wire.as_ref().unwrap();
                 let local = http.packet_overlap(pkt).unwrap();
                 assert_eq!(&http.bytes[local.clone()], &bytes[span.media.clone()]);
                 assert_eq!(
@@ -176,7 +178,7 @@ fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
             });
         }
         let bytes = mux_fmp4(frames);
-        let local = AnalysisSession::from_bytes("video.mp4", bytes.clone(), None).unwrap();
+        let local = analyzer_inputs::Inputs::from_bytes("video.mp4", bytes.clone(), None).unwrap();
         let graph = local.presentation();
         assert_eq!(graph.samples().len(), samples.len());
         assert_eq!(graph.pictures().len(), pictures);
@@ -221,13 +223,14 @@ fn late_boxes_cannot_rebind_to_a_new_init_that_reuses_the_track_ids() {
     use client_utils::tap::MemoryTap;
     use httpfmp4_client::engine::HttpFmp4DemuxEngine;
     let raw = sample_fmp4();
-    let local = AnalysisSession::from_bytes("local", raw.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("local", raw.clone(), None).unwrap();
     let mut tap = MemoryTap::new();
     let mut engine = HttpFmp4DemuxEngine::new(Default::default());
     engine
         .push_bytes(&raw, Instant::now(), &mut tap, &mut Vec::new())
         .unwrap();
-    let mut capture = accumulator::LiveSessionAccumulator::new("reinit", InputFormat::Mp4);
+    let mut capture =
+        accumulator::LiveSessionAccumulator::new("reinit", analyzer_inputs::formats::MP4);
     let mut new_init = None;
     let mut media = Vec::new();
     for (at, event) in tap.snapshot() {
@@ -277,14 +280,14 @@ fn late_boxes_cannot_rebind_to_a_new_init_that_reuses_the_track_ids() {
             ));
         }
     }
-    let stale = capture.snapshot();
+    let stale = capture.snapshot().unwrap();
     assert_eq!(stale.tracks.len(), 2 * local.tracks.len());
     assert!(stale.presentation().samples().is_empty());
     assert!(stale.diagnostics.iter().any(|d| d.code == "MP4_STALE_INIT"));
     for (at, event) in media {
         capture.push_tap_event(at, event);
     }
-    let ready = capture.snapshot();
+    let ready = capture.snapshot().unwrap();
     assert_eq!(
         ready.presentation().samples().len(),
         local.presentation().samples().len()
@@ -304,14 +307,15 @@ fn interleaved_streams_keep_independent_offsets_without_any_delivery_callbacks()
     use client_utils::tap::MemoryTap;
     use httpfmp4_client::engine::HttpFmp4DemuxEngine;
     let raw = sample_fmp4();
-    let local = AnalysisSession::from_bytes("local", raw.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("local", raw.clone(), None).unwrap();
     let mut tap = MemoryTap::new();
     let mut engine = HttpFmp4DemuxEngine::new(Default::default());
     let mut frames = Vec::new();
     engine
         .push_bytes(&raw, Instant::now(), &mut tap, &mut frames)
         .unwrap();
-    let mut capture = accumulator::LiveSessionAccumulator::new("two inputs", InputFormat::Mp4);
+    let mut capture =
+        accumulator::LiveSessionAccumulator::new("two inputs", analyzer_inputs::formats::MP4);
     for (at, event) in tap.snapshot() {
         let TapEvent::TransportUnit {
             id,
@@ -346,7 +350,7 @@ fn interleaved_streams_keep_independent_offsets_without_any_delivery_callbacks()
             );
         }
     }
-    let session = capture.snapshot();
+    let session = capture.snapshot().unwrap();
     assert_eq!(session.tracks.len(), 2 * local.tracks.len());
     assert_eq!(session.frames.len(), 2 * local.frames.len());
     for lane in 0..2 {
@@ -397,7 +401,7 @@ fn http_discovery_precedes_codec_admission_with_and_without_transport() {
     let format = stsd + bytes[stsd..].windows(4).position(|w| w == b"avc1").unwrap();
     bytes[format..format + 4].copy_from_slice(b"zzzz");
     let bytes = Bytes::from(bytes);
-    let local = AnalysisSession::from_bytes("mixed", bytes.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("mixed", bytes.clone(), None).unwrap();
     for stripped in [false, true] {
         let live = chunked(&bytes, Some(bytes.len() - 3), stripped);
         assert_eq!(live.tracks, local.tracks);
@@ -421,7 +425,7 @@ fn http_discovery_precedes_codec_admission_with_and_without_transport() {
 #[test]
 fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
     let bytes = sample_fmp4();
-    let full = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let full = analyzer_inputs::Inputs::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
     for (box_type, hint) in [
         (*b"moof", crate::errors::MISSING_INIT),
         (*b"mdat", crate::errors::MISSING_FRAGMENT),
@@ -441,7 +445,7 @@ fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
         let handle = LiveCaptureHandle::start_with_options(
             url,
             CaptureOptions {
-                protocol: Some(LiveProtocol::HttpFmp4),
+                protocol: Some(analyzer_inputs::protocols::HTTP_FMP4),
                 ..Default::default()
             },
         )
@@ -456,14 +460,14 @@ fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
         assert!(
             yams_diagnostics::find_source::<mp4_adapter::errors::Mp4AdapterError>(&error).is_some()
         );
-        assert!(handle.snapshot().frames.is_empty());
+        assert!(handle.snapshot().unwrap().frames.is_empty());
     }
 }
 
 #[test]
 fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
     let raw = sample_fmp4();
-    let local = AnalysisSession::from_bytes("local.m4s", raw.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("local.m4s", raw.clone(), None).unwrap();
     let video = local
         .frames
         .iter()
@@ -494,7 +498,7 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
     );
     let direct = local.resolve_lineage(EntityAnchor::Frame(video.id));
     let coded = inspect_lineage_node(&local, direct.active_node().unwrap()).unwrap();
-    assert_eq!(coded.target, InspectTarget::Mp4Sample);
+    assert_eq!(coded.target, analyzer_inputs::targets::MP4_SAMPLE);
     let length = coded
         .tree
         .nodes
@@ -530,7 +534,7 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
         let full = chunked(&raw, split, false);
         assert_eq!(stripped.frames, full.frames);
         assert_eq!(stripped.frames.len(), local.frames.len());
-        let spans = full.http_media_spans(start..start + length.span.byte_range().len());
+        let spans = full.wire_media_spans(start..start + length.span.byte_range().len());
         assert_eq!(spans.len(), if split.is_some() { 2 } else { 1 });
         let record = spans[0].record;
         let (mut engine, _) = WorkspaceEngine::new(vec![("source".into(), None, full)]);
@@ -551,7 +555,7 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
             view.tree
                 .nodes
                 .iter()
-                .find(|n| view.mp4_sample(n.id) == Some(frame))
+                .find(|n| view.sample_at(n.id) == Some(frame))
                 .unwrap()
                 .id
         };
@@ -595,7 +599,7 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
         let tab = engine.active_tab();
         assert_eq!(tab.selection.anchor, EntityAnchor::Packet(mdat));
         let view = tab.inspect_view.as_ref().unwrap();
-        assert_eq!(view.target, InspectTarget::IsobmffBox);
+        assert_eq!(view.target, analyzer_inputs::targets::ISOBMFF_BOX);
         let field = view
             .tree
             .get(tab.selection.selected_node_id.unwrap())
@@ -626,7 +630,7 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
 #[test]
 fn timing_cells_select_the_requested_track_and_never_invent_timestamp_bytes() {
     use analyzer_app::TimingField;
-    let session = AnalysisSession::from_bytes("local.m4s", sample_fmp4(), None).unwrap();
+    let session = analyzer_inputs::Inputs::from_bytes("local.m4s", sample_fmp4(), None).unwrap();
     let mut engine = WorkspaceEngine::new(vec![("fixture".to_string(), None, session)]).0;
     for kind in [FrameKind::Audio, FrameKind::VideoKey] {
         let frame = engine
@@ -701,7 +705,7 @@ fn manifests(local: &AnalysisSession, size: usize) -> (usize, String, &'static s
 #[tokio::test]
 async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
     let bytes = sample_fmp4();
-    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
     let (boundary, hls, dash) = manifests(&local, bytes.len());
     // This origin serves the entire file for both Range requests. The media
     // view must contain each box once even with both copies on the wire.
@@ -709,14 +713,14 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
         (
             "/hls/live",
             hls.as_str(),
-            InspectTarget::HlsPlaylist,
+            analyzer_inputs::targets::HLS_PLAYLIST,
             ("/hls/object", &bytes[..]),
             ("/hls/object", &bytes[..]),
         ),
         (
             "/dash/live",
             dash,
-            InspectTarget::DashMpd,
+            analyzer_inputs::targets::DASH_MPD,
             ("/dash/init", &bytes[..boundary]),
             ("/dash/1", &bytes[boundary..]),
         ),
@@ -725,8 +729,8 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}{path}", listener.local_addr().unwrap());
             let protocol = match target {
-                InspectTarget::HlsPlaylist => LiveProtocol::Hls,
-                InspectTarget::DashMpd => LiveProtocol::Dash,
+                analyzer_inputs::targets::HLS_PLAYLIST => analyzer_inputs::protocols::HLS,
+                analyzer_inputs::targets::DASH_MPD => analyzer_inputs::protocols::DASH,
                 _ => unreachable!(),
             };
             let capture = LiveCaptureHandle::start_with_options(
@@ -756,7 +760,7 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
                 "{:?}",
                 capture.status()
             );
-            let session = capture.snapshot();
+            let session = capture.snapshot().unwrap();
             assert_eq!(session.signaling.len(), 1);
             let event = &session.signaling[0];
             assert_eq!(event.inspect_target, target);
@@ -783,11 +787,11 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
                     session.source.slice_bytes(p.byte_range.clone()).unwrap(),
                     bytes.slice(expected.byte_range.clone())
                 );
-                let spans = session.http_media_spans(p.byte_range.clone());
+                let spans = session.wire_media_spans(p.byte_range.clone());
                 if strip_transport {
                     assert!(spans.is_empty());
                 } else {
-                    let rx = session.http_stream(HttpDirection::Rx).unwrap();
+                    let rx = session.wire_stream(WireDirection::Rx).unwrap();
                     let mut pos = p.byte_range.start;
                     for span in spans {
                         assert_eq!(pos, span.media.start);
@@ -809,7 +813,7 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
                     assert_eq!(expected.discontinuity_sequence, None);
                     assert_eq!(
                         rec.discontinuity_sequence,
-                        (target == InspectTarget::HlsPlaylist).then_some(0)
+                        (target == analyzer_inputs::targets::HLS_PLAYLIST).then_some(0)
                     );
                 }
             }
@@ -819,23 +823,23 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
 
 #[test]
 fn range_inside_an_ignored_200_response_never_maps_the_prefix_or_suffix() {
-    let mut acc = accumulator::LiveSessionAccumulator::new("range", InputFormat::Mp4);
+    let mut acc = accumulator::LiveSessionAccumulator::new("range", analyzer_inputs::formats::MP4);
     let now = Instant::now();
     acc.begin_http_media(5..13);
     let wire = Bytes::from_static(b"extra\x00\x00\x00\x08freeend");
     acc.push_http_body(now, HttpBodyKind::Body, wire.slice(..7));
     acc.push_http_body(now, HttpBodyKind::Body, wire.slice(7..));
     acc.push_http_box(now, TapUnitId(42), *b"free", 8, None);
-    let session = acc.snapshot();
-    let rx = session.http_stream(HttpDirection::Rx).unwrap();
+    let session = acc.snapshot().unwrap();
+    let rx = session.wire_stream(WireDirection::Rx).unwrap();
     assert_eq!(rx.as_slice(), wire.as_ref());
     assert_eq!(session.source.as_slice(), &wire[5..13]);
     for i in 0..wire.len() {
-        let (record, offset) = session.http_record_at(HttpDirection::Rx, i).unwrap();
+        let (record, offset) = session.wire_record_at(WireDirection::Rx, i).unwrap();
         let http = session
             .transport_event(record)
             .unwrap()
-            .http
+            .wire
             .as_ref()
             .unwrap();
         assert_eq!(
@@ -847,7 +851,7 @@ fn range_inside_an_ignored_200_response_never_maps_the_prefix_or_suffix() {
             (5..13).contains(&i)
         );
     }
-    let spans = session.http_media_spans(0..8);
+    let spans = session.wire_media_spans(0..8);
     assert_eq!(spans[0].wire, 5..7);
     assert_eq!(spans[1].wire, 7..13);
 }
@@ -855,15 +859,16 @@ fn range_inside_an_ignored_200_response_never_maps_the_prefix_or_suffix() {
 #[test]
 fn signed_manifest_is_available_locally_without_copying_it_into_reports_or_logs() {
     let raw = Bytes::from_static(b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.m4s?sig=signed-child-key\n#EXT-X-ENDLIST\n");
-    let mut acc = accumulator::LiveSessionAccumulator::new("manifest", InputFormat::Mp4);
+    let mut acc =
+        accumulator::LiveSessionAccumulator::new("manifest", analyzer_inputs::formats::MP4);
     acc.push_manifest(
         Instant::now(),
         client_utils::tap::ManifestKind::HlsPlaylist,
         raw.clone(),
     );
-    let session = acc.snapshot();
+    let session = acc.snapshot().unwrap();
     let event = &session.signaling[0];
-    assert!(event.transcript.is_none());
+    assert!(event.evidence == analyzer_core::SignalingEvidence::Metadata);
     assert_eq!(
         session.signaling_text(event.id).unwrap().as_bytes(),
         raw.as_ref()
@@ -889,11 +894,11 @@ fn terminal_snapshot_applies_late_mp4_alignment_without_changing_sample_clocks()
         .push_bytes(&sample_fmp4(), Instant::now(), &mut tap, &mut frames)
         .unwrap();
     demux.finish_eof().unwrap();
-    let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::Mp4);
+    let mut acc = accumulator::LiveSessionAccumulator::new("live", analyzer_inputs::formats::MP4);
     for (at, event) in tap.snapshot() {
         acc.push_tap_event(at, event);
     }
-    let prefix = acc.snapshot();
+    let prefix = acc.snapshot().unwrap();
     let key = prefix
         .frames
         .iter()
@@ -909,7 +914,7 @@ fn terminal_snapshot_applies_late_mp4_alignment_without_changing_sample_clocks()
         acc.push_media_frame(item);
     }
     // Terminal status can arrive in the same poll as the last media callback.
-    let final_view = acc.snapshot_final();
+    let final_view = acc.snapshot_final().unwrap();
     let after = final_view.mp4_record(key).unwrap();
     assert!(after.delivered && !before.delivered);
     assert_eq!(after.clock(), before.clock());
@@ -918,7 +923,7 @@ fn terminal_snapshot_applies_late_mp4_alignment_without_changing_sample_clocks()
     assert!(final_view.summary.duration_ms >= 2_000);
     assert_eq!(
         final_view.summary.duration_ms,
-        acc.snapshot().summary.duration_ms
+        acc.snapshot().unwrap().summary.duration_ms
     );
 }
 
@@ -933,7 +938,7 @@ fn fragment_duration_excludes_the_initial_composition_delay() {
         }
     }
     let bytes = mux_fmp4(frames);
-    let file = AnalysisSession::from_bytes("delayed.m4s", bytes.clone(), None).unwrap();
+    let file = analyzer_inputs::Inputs::from_bytes("delayed.m4s", bytes.clone(), None).unwrap();
     let stream = chunked(&bytes, None, true);
     let first = file
         .frames
@@ -951,7 +956,7 @@ fn hls_discontinuities_count_each_presentation_once_without_rewriting_clocks() {
     use std::fs;
 
     let bytes = sample_fmp4();
-    let input = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let input = analyzer_inputs::Inputs::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
     let (_, text, _) = manifests(&input, bytes.len());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("replay.m3u8");
@@ -1052,7 +1057,7 @@ fn local_playlists_keep_unselected_tracks_and_their_source_boxes() {
         .unwrap();
     bytes[entry..entry + 4].copy_from_slice(b"zzzz");
     let bytes = Bytes::from(bytes);
-    let file = AnalysisSession::from_bytes("movie.mp4", bytes.clone(), None).unwrap();
+    let file = analyzer_inputs::Inputs::from_bytes("movie.mp4", bytes.clone(), None).unwrap();
     let (boundary, hls, dash) = manifests(&file, bytes.len());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1118,7 +1123,7 @@ fn recordings_keep_original_resource_offsets_sample_clocks_and_protect_all_files
     use std::fs;
 
     let bytes = sample_fmp4();
-    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
     let (boundary, hls, dash) = manifests(&local, bytes.len());
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
@@ -1136,9 +1141,16 @@ fn recordings_keep_original_resource_offsets_sample_clocks_and_protect_all_files
             &object,
             &object,
             boundary as u64,
-            InspectTarget::HlsPlaylist,
+            analyzer_inputs::targets::HLS_PLAYLIST,
         ),
-        ("vod.mpd", dash, &init, &part, 0, InspectTarget::DashMpd),
+        (
+            "vod.mpd",
+            dash,
+            &init,
+            &part,
+            0,
+            analyzer_inputs::targets::DASH_MPD,
+        ),
     ] {
         let manifest = root.join(name);
         fs::write(&manifest, text).unwrap();
@@ -1213,7 +1225,7 @@ fn master_and_nested_rendition_keep_distinct_local_labels() {
     use std::fs;
 
     let bytes = sample_fmp4();
-    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
     let (_, hls, _) = manifests(&local, bytes.len());
     let dir = tempfile::tempdir().unwrap();
     let nested = dir.path().join("video");
@@ -1250,7 +1262,7 @@ fn master_and_nested_rendition_keep_distinct_local_labels() {
 fn local_manifests_reject_external_resources_missing_files_and_live_or_cyclic_playlists() {
     use std::fs;
     let bytes = sample_fmp4();
-    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let local = analyzer_inputs::Inputs::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
     let (_, hls, dash) = manifests(&local, bytes.len());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("recording");
@@ -1266,7 +1278,7 @@ fn local_manifests_reject_external_resources_missing_files_and_live_or_cyclic_pl
     )
     .unwrap();
     let error = open_recording(&missing).unwrap_err();
-    assert!(matches!(error, analyzer_core::AnalyzerError::LocalHls(_)));
+    assert!(matches!(error, analyzer_core::AnalyzerError::Manifest(_)));
     assert!(yams_diagnostics::find_source::<hls_client::errors::HlsClientError>(&error).is_some());
     let io = yams_diagnostics::find_source::<std::io::Error>(&error).unwrap();
     assert_eq!(io.kind(), std::io::ErrorKind::NotFound);

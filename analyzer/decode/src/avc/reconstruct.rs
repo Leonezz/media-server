@@ -509,7 +509,8 @@ impl Preview<'_> {
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{AnalysisSession, ByteSource, FrameKind, InputFormat};
+    use analyzer_core::{AnalysisSession, ByteSource, FrameKind};
+    use analyzer_inputs::DecoderParameters;
     use tokio_util::bytes::Bytes;
     use yams_diagnostics::{DiagnosticReport, Value, find_source};
 
@@ -517,7 +518,7 @@ mod tests {
 
     fn session(stream: &'static [u8]) -> AnalysisSession {
         let source = ByteSource::from_bytes("sample.h264", Bytes::from_static(stream));
-        AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap()
+        analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B).unwrap()
     }
 
     #[test]

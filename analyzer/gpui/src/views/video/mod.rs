@@ -326,9 +326,10 @@ fn render_video_stage(
         .child(render_viewport_content(services, cx));
     body = body
         .children(render_entity_diagnostics(services, cx))
+        .children(crate::presenters::stage::render_presentation(services, cx))
         .child(image);
     let mut stage = StageShell::new(body);
-    if decoded.is_some_and(|f| f.blocks.is_some()) {
+    if decoded.is_some_and(|f| f.blocks.as_ref().is_some_and(|m| m.motion_grid().is_some())) {
         stage = stage.header_left(blocks::buttons(
             services,
             &vp.video,

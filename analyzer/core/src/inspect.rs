@@ -1,66 +1,21 @@
-mod framing;
-mod http;
-mod mp4;
-
-pub use mp4::Mp4ExpandError;
-
-use std::fmt::Write;
-
-use codec_aac::adts::AdtsFrame;
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_av1::{
-    av1c::Av1CodecConfigurationRecord,
-    frame::{Av1FrameContext, Av1FrameHeaderPrefix},
-    obu::{Av1Obu, Av1ObuStream, Av1ObuType},
-    seq::Av1SequenceHeader,
-};
-use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, avcc::AvccNaluStream,
-    nalu::NalUnit, sps::Sps,
-};
-use codec_hevc::{
-    hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
-    nalu::HevcNalUnit,
-};
-use codec_opus::{head::OpusHead, packet::OpusPacket};
-use codec_vp8::{
-    frame::Vp8Frame,
-    vpcc::{VpCodec, VpCodecConfigurationRecord},
-};
-use codec_vp9::superframe::{Vp9Superframe, Vp9SuperframeIndex};
-use dash_formats::mpd::Mpd;
-use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
-use hls_formats::playlist::HlsPlaylist;
-use rtp_formats::{
-    codec::h264::packet::RtpH264Packet,
-    packet::RtpTrivialPacket,
-    rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
-};
-use rtsp_formats::{
-    interleaved::RtspInterleavedPacket, request::RtspRequest, response::RtspResponse,
-};
-use sdp_formats::session::Sdp;
-use stun_formats::message::Message as StunMessage;
-use tokio_util::bytes::Bytes;
-use turn_formats::channel_data::ChannelData as TurnChannelData;
-use wire_codec::{
-    Coverage, InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireDecode,
-    WireInspect, WireInspectWith, WireSchema,
-};
-
+mod transport;
 use crate::{
-    CodecKind, FrameKind,
-    errors::AnalyzerResult,
-    index::parameters::VideoParameters,
-    ingest::flv::{FlvConfig, classify_audio_header, classify_video_header},
-    lineage::{ByteBacking, LineageNode, PayloadKind},
-    model::{AnalysisSession, InspectTarget},
+    AnalysisSession, AnalyzerResult, ByteBacking, InspectTarget, LineageNode, PayloadKind,
 };
+use std::fmt::Write;
+use tokio_util::bytes::Bytes;
+pub use transport::TransportPayload;
+use wire_codec::{
+    ByteCursor, Coverage, InspectReport, NodeId, StructSchema, SyntaxTree, WireCodecError,
+    WireInspect, WireSchema,
+};
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 /// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageNode`].
 #[derive(Debug, Clone)]
 pub struct InspectView {
     pub target: InspectTarget,
+    pub profile: SyntaxProfile,
     pub label: String,
     pub backing: ByteBacking,
     pub payload_kind: PayloadKind,
@@ -69,9 +24,10 @@ pub struct InspectView {
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
     source: crate::SourceId,
-    transport: Option<http::Payload>,
-    // Grafts only append. A rejected page cannot fit later in this view.
-    blocked_mp4_ranges: std::collections::HashSet<wire_codec::NodeId>,
+    expansion: Option<&'static dyn NodeExpansion>,
+    transport: Option<TransportPayload>,
+    // Grafts only append nodes. A rejected node id is stable within this view.
+    blocked_ranges: std::collections::HashSet<NodeId>,
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -89,415 +45,155 @@ pub fn inspect_lineage_node(
     )
 }
 
-fn inspect_target_bytes(
+/// Immutable, on-demand syntax projection. Inspectors get the exact selected
+/// source coordinates and cannot change the indexed records.
+pub trait Inspector {
+    fn transport_payload(
+        &self,
+        _target: InspectTarget,
+        _tree: &SyntaxTree,
+    ) -> Option<TransportPayload> {
+        None
+    }
+    fn payload_kind(&self, target: InspectTarget, _bytes: &[u8]) -> PayloadKind {
+        self.profile(target).payload
+    }
+    fn packet_label(&self, packet: &crate::PacketRecord) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(packet.protocol.clone())
+    }
+    fn profile(&self, _target: InspectTarget) -> SyntaxProfile {
+        SyntaxProfile::default()
+    }
+    fn unit(&self, _kind: crate::SubUnitKind) -> UnitProfile {
+        UnitProfile::default()
+    }
+    fn packet_role(&self, _session: &AnalysisSession, p: &crate::PacketRecord) -> RecordRole {
+        self.profile(p.inspect_target).role
+    }
+    fn expansion(&self, _target: InspectTarget) -> Option<&'static dyn NodeExpansion> {
+        None
+    }
+    fn inspect(
+        &self,
+        session: &AnalysisSession,
+        target: InspectTarget,
+        label: &str,
+        backing: ByteBacking,
+        frame: Option<crate::FrameId>,
+    ) -> AnalyzerResult<InspectView>;
+}
+
+pub fn inspect_target_bytes(
     session: &AnalysisSession,
     target: InspectTarget,
     label: &str,
-    mut backing: ByteBacking,
+    backing: ByteBacking,
     frame: Option<crate::FrameId>,
 ) -> AnalyzerResult<InspectView> {
-    let slice = match &backing {
-        ByteBacking::StreamSlice { layer_range, .. } => {
-            session.source.slice_bytes(layer_range.clone())?
-        }
-        ByteBacking::Reassembled { bytes, .. }
-        | ByteBacking::Redacted { bytes }
-        | ByteBacking::Http { bytes, .. } => bytes.clone(),
-    };
-    let parameters = match (&backing, target) {
-        (
-            ByteBacking::StreamSlice { layer_range, .. },
-            InspectTarget::FlvTag
-            | InspectTarget::Mp4Sample
-            | InspectTarget::AnnexB
-            | InspectTarget::H264Nalu
-            | InspectTarget::H264Pps
-            | InspectTarget::HevcNalu,
-        ) => session.video_parameters(frame, layer_range.start),
-        _ => &VideoParameters::Missing,
-    };
-    let (raw_bytes, mut tree, mut error_message) = match target {
-        InspectTarget::FlvHeader => {
-            from_report(&slice, framing::FileHeader::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::FlvPreviousTagSize => framing::previous_size(session, &backing, &slice),
-        InspectTarget::FlvTag => {
-            let context = match &backing {
-                ByteBacking::StreamSlice { layer_range, .. } => {
-                    session.flv_config_at(layer_range.start)
-                }
-                _ => FlvConfig::default(),
-            };
-            inspect_flv_tag_tree(&slice, context, parameters)
-        }
-        InspectTarget::AnnexB | InspectTarget::IvfHeader | InspectTarget::IvfFrame => {
-            framing::inspect(session, target, &slice, frame, parameters)
-        }
-        InspectTarget::AacAdtsFrame => from_report(&slice, AdtsFrame::inspect_bytes(slice.clone())),
-        InspectTarget::OpusSpecificBox => from_report(
-            &slice,
-            codec_opus::dops::OpusSpecificBox::inspect_bytes(slice.clone()),
-        ),
-        InspectTarget::VpCodecConfig
-            if let Some(codec) = frame
-                .and_then(|id| session.frame(id))
-                .and_then(|f| vp_codec(&f.codec)) =>
-        {
-            from_report(
-                &slice,
-                VpCodecConfigurationRecord::inspect_vpcc_flexible(slice.clone(), codec),
-            )
-        }
-        InspectTarget::VpCodecConfig if slice.len() == 8 => from_report(
-            &slice,
-            codec_vp8::vpcc::VpCodecConfigurationRecord::inspect_bytes(slice.clone()),
-        ),
-        InspectTarget::VpCodecConfig => from_report(
-            &slice,
-            codec_vp8::vpcc::VpcCFullBox::inspect_bytes(slice.clone()),
-        ),
-        InspectTarget::OpusHead => from_report(&slice, OpusHead::inspect_bytes(slice.clone())),
-        InspectTarget::OpusPacket => from_report(&slice, OpusPacket::inspect_bytes(slice.clone())),
-        InspectTarget::H264Nalu => from_report(
-            &slice,
-            NalUnit::inspect_bytes_with(slice.clone(), parameters.avc()),
-        ),
-        InspectTarget::H264Sps | InspectTarget::H264Pps => {
-            // Standalone parameter-set views use body-relative coordinates.
-            let skip = NalUnit::HEADER_LEN.min(slice.len());
-            if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
-                layer_range.start += skip;
-            }
-            let body = slice.slice(skip..);
-            if target == InspectTarget::H264Sps {
-                from_report(&body, Sps::inspect_bytes(body.clone()))
-            } else {
-                from_report(&body, parameters.avc().inspect_pps(body.clone()))
-            }
-        }
-        InspectTarget::H264AvccConfig => from_report(
-            &slice,
-            AvcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
-        ),
-        InspectTarget::HevcNalu => from_report(
-            &slice,
-            HevcNalUnit::inspect_bytes_with(slice.clone(), parameters.hevc()),
-        ),
-        InspectTarget::HevcHvccConfig => from_report(
-            &slice,
-            HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
-        ),
-        InspectTarget::Av1Config => from_report(
-            &slice,
-            Av1CodecConfigurationRecord::inspect_checked(slice.clone()),
-        ),
-        InspectTarget::Av1Obu => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
-        InspectTarget::Av1SequenceHeader => {
-            from_report(&slice, Av1SequenceHeader::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::Vp8Frame => from_report(&slice, Vp8Frame::inspect_bytes(slice.clone())),
-        InspectTarget::Vp9SuperframeIndex => {
-            from_report(&slice, Vp9SuperframeIndex::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::Vp9FrameHeader => {
-            from_report(&slice, Vp9Superframe::inspect_sample(slice.clone()))
-        }
-        InspectTarget::AacAudioSpecificConfig => {
-            from_report(&slice, AudioSpecificConfig::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::RtpPacket => {
-            from_report(&slice, RtpTrivialPacket::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::RtpH264Packet => {
-            from_report(&slice, RtpH264Packet::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::RtcpCompound => from_report(
-            &slice,
-            RtcpCompoundPacket::inspect_bytes_with(slice.clone(), RtcpValidationMode::ReducedSize),
-        ),
-        InspectTarget::StunMessage => {
-            from_report(&slice, StunMessage::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::TurnChannelData => {
-            from_report(&slice, TurnChannelData::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::RtspInterleaved => {
-            from_report(&slice, RtspInterleavedPacket::inspect_bytes(slice.clone()))
-        }
-        InspectTarget::RtspRequest => inspect_text_bytes::<RtspRequest>(&slice),
-        InspectTarget::RtspResponse => inspect_text_bytes::<RtspResponse>(&slice),
-        InspectTarget::SdpSession => inspect_text_bytes::<Sdp>(&slice),
-        InspectTarget::IsobmffBox => mp4::inspect_box(session, &backing, &slice),
-        InspectTarget::Mp4Sample => mp4::inspect_sample(session, frame, &slice, parameters),
-        InspectTarget::HlsPlaylist => inspect_text_bytes::<HlsPlaylist>(&slice),
-        InspectTarget::DashMpd => inspect_text_bytes::<Mpd>(&slice),
-        InspectTarget::Http(kind) => http::inspect(kind, &slice),
-        InspectTarget::RawBytes => match &backing {
-            ByteBacking::Redacted { .. } => {
-                let tree = transcript_tree(&slice);
-                (slice, tree, None)
-            }
-            _ => from_report(&slice, framing::Raw::inspect_bytes(slice.clone())),
-        },
-    };
-
-    if matches!(
-        target,
-        InspectTarget::Mp4Sample
-            | InspectTarget::IvfFrame
-            | InspectTarget::FlvTag
-            | InspectTarget::Av1Obu
-    ) && let Some(frame) = frame
-        .and_then(|id| session.frame(id))
-        .filter(|f| f.codec == CodecKind::Av1)
-        && let ByteBacking::StreamSlice { layer_range, .. } = &backing
-    {
-        let failure = mount_frame_headers(session, frame, layer_range.start, &raw_bytes, &mut tree);
-        error_message = error_message.or(failure);
+    if let Some(inspector) = session.queries().inspector() {
+        return inspector.inspect(session, target, label, backing, frame);
     }
-    let mut payload_kind = PayloadKind::for_target(target);
-    if let InspectTarget::Http(kind) = target {
-        payload_kind = kind.payload_kind(&raw_bytes);
-    } else if matches!(backing, ByteBacking::Redacted { .. }) {
-        payload_kind = PayloadKind::TextUtf8;
-    } else if payload_kind == PayloadKind::Binary && !tree.ebsp_escapes.is_empty() {
-        payload_kind = PayloadKind::EbspNal;
-    }
-
-    let mut view = InspectView {
-        source: session.source_id,
-        transport: http::Payload::new(target, &tree),
-        blocked_mp4_ranges: Default::default(),
-        target,
-        label: label.to_owned(),
-        backing,
-        payload_kind,
-        raw_bytes,
-        tree,
-        error_message,
-    };
-    view.append_transport_packets(session, 0);
-    Ok(view)
+    inspect_raw(session, label, backing)
 }
 
-/// Only the sequence active at the selected unit can establish its
-/// conditional header fields. A later sequence must not change this view.
-fn mount_frame_headers(
+pub fn inspect_raw(
     session: &AnalysisSession,
-    frame: &crate::MediaFrame,
-    base: usize,
-    raw: &Bytes,
-    tree: &mut SyntaxTree,
-) -> Option<String> {
-    let payloads: std::collections::HashMap<_, _> = tree
-        .nodes
-        .iter()
-        .filter(|n| n.name() == "payload")
-        .map(|n| (n.span.byte_range(), n.id))
-        .collect();
-    let mut error = None;
-    for &id in &frame.sub_units {
-        let Some(unit) = session.sub_unit(id) else {
-            continue;
-        };
-        if !matches!(unit.kind, crate::SubUnitKind::Av1Obu { obu_type: 3 | 6 })
-            || unit.byte_range.start < base
-            || unit.byte_range.end - base > raw.len()
-        {
-            continue;
-        }
-        let Some(seq) = session
-            .presentation()
-            .action_for_unit(id)
-            .and_then(|a| a.configuration)
-            .and_then(|c| session.index.producers.sequence(c))
-        else {
-            continue;
-        };
-        let end = unit.byte_range.end - base;
-        let Ok(obu) = Av1Obu::decode_exact(raw.slice(unit.byte_range.start - base..end)) else {
-            // The outer OBU inspector owns a framing failure.
-            continue;
-        };
-        if !matches!(
-            obu.header.obu_type,
-            Av1ObuType::Frame | Av1ObuType::FrameHeader
-        ) {
-            continue;
-        }
-        let start = end - obu.payload.len();
-        let Some(&parent) = payloads.get(&(start..end)) else {
-            continue;
-        };
-        let (report, _) = Av1FrameHeaderPrefix::inspect_prefix_with(
-            obu.payload,
-            Av1FrameContext {
-                sequence: seq,
-                obu_type: obu.header.obu_type,
-                extension: obu.header.extension,
-            },
-        );
-        if let Err(e) = report.parsed {
-            error.get_or_insert_with(|| e.to_string());
-        }
-        tree.mount_subtree(parent, start as u32, report.tree);
-    }
-    error
+    label: &str,
+    backing: ByteBacking,
+) -> AnalyzerResult<InspectView> {
+    let bytes = backing.bytes(session)?;
+    let (_, tree, error) = from_report(&bytes, Raw::inspect_bytes(bytes.clone()));
+    Ok(InspectView::new(
+        session,
+        InspectTarget::RawBytes,
+        label,
+        backing,
+        bytes,
+        tree,
+        error,
+    ))
 }
 
-fn inspect_flv_tag_tree(
-    slice: &Bytes,
-    config: FlvConfig,
-    parameters: &VideoParameters,
-) -> (Bytes, SyntaxTree, Option<String>) {
-    let report = FLVTag::inspect_bytes(slice.clone());
-    let mut tree = report.tree;
-    let tag = match report.parsed {
-        Ok(tag) => tag,
-        Err(err) => return (slice.clone(), tree, Some(err.to_string())),
-    };
-    // Empty Bytes need not retain a pointer into the input. Video payloads
-    // occupy the remainder of the tag, even after optional ModEx headers.
-    let range = match &tag.body_with_filter.body {
-        _ if tag.tag_header.filter_enabled => None,
-        FLVTagBody::Video { body, .. } if body.is_empty() => Some(slice.len()..slice.len()),
-        FLVTagBody::Video { body, .. } | FLVTagBody::Audio { body, .. } if !body.is_empty() => {
-            wire_codec::subslice_byte_range(slice, body)
+impl ByteBacking {
+    pub fn bytes(&self, session: &AnalysisSession) -> AnalyzerResult<Bytes> {
+        match self {
+            Self::StreamSlice { layer_range, .. } => {
+                session.source.slice_bytes(layer_range.clone())
+            }
+            Self::Reassembled { bytes, .. }
+            | Self::Redacted { bytes }
+            | Self::Transport { bytes, .. } => Ok(bytes.clone()),
         }
-        _ => None,
-    };
-    let Some(range) = range else {
-        return (slice.clone(), tree, None);
-    };
-    let Some(node) = tree
-        .nodes
-        .iter()
-        .find(|n| n.name() == "payload" && n.span.byte_range() == range)
-    else {
-        return (slice.clone(), tree, None);
-    };
-    let Some((child, err)) = inspect_flv_payload(tag.body_with_filter.body, config, parameters)
-    else {
-        return (slice.clone(), tree, None);
-    };
-    tree.mount_subtree(node.id, range.start as u32, child);
-    (slice.clone(), tree, err)
-}
-
-fn trace<T, E: std::fmt::Display>(report: InspectReport<T, E>) -> (SyntaxTree, Option<String>) {
-    (report.tree, report.parsed.err().map(|e| e.to_string()))
-}
-
-/// Length prefixes, in-band parameter changes and codec syntax belong to
-/// the video sample regardless of the enclosing container.
-fn inspect_video_sample(
-    codec: CodecKind,
-    body: Bytes,
-    width: u8,
-    parameters: &VideoParameters,
-) -> Option<(SyntaxTree, Option<String>)> {
-    Some(match codec {
-        CodecKind::H264 => trace(AvccNaluStream::inspect_bytes_with(
-            body,
-            (width, parameters.avc()),
-        )),
-        CodecKind::Hevc => trace(HvccNaluStream::inspect_bytes_with(
-            body,
-            (width, parameters.hevc()),
-        )),
-        CodecKind::Av1 => trace(Av1ObuStream::inspect_bytes(body)),
-        CodecKind::Vp8 => trace(Vp8Frame::inspect_bytes(body)),
-        CodecKind::Vp9 => trace(Vp9Superframe::inspect_sample(body)),
-        _ => return None,
-    })
-}
-
-fn vp_codec(codec: &CodecKind) -> Option<VpCodec> {
-    match codec {
-        CodecKind::Vp8 => Some(VpCodec::Vp8),
-        CodecKind::Vp9 => Some(VpCodec::Vp9),
-        _ => None,
     }
 }
 
-fn inspect_flv_payload(
-    body: FLVTagBody,
-    config: FlvConfig,
-    parameters: &VideoParameters,
-) -> Option<(SyntaxTree, Option<String>)> {
-    Some(match body {
-        FLVTagBody::Video { header, body } => {
-            let (codec, kind, _, sequence, _) = classify_video_header(&header);
-            if kind == FrameKind::Signaling || (!sequence && body.is_empty()) {
-                return None;
-            }
-            if !sequence {
-                let width = config.nalu_length_size(&codec).unwrap_or(0);
-                return inspect_video_sample(codec, body, width, parameters);
-            }
-            match codec {
-                CodecKind::H264 => trace(AvcDecoderConfigurationRecord::inspect_bytes(body)),
-                CodecKind::Hevc => trace(HevcDecoderConfigurationRecord::inspect_bytes(body)),
-                CodecKind::Av1 => trace(Av1CodecConfigurationRecord::inspect_checked(body)),
-                CodecKind::Vp8 | CodecKind::Vp9 => trace(
-                    VpCodecConfigurationRecord::inspect_vpcc_flexible(body, vp_codec(&codec)?),
-                ),
-                _ => return None,
-            }
+impl InspectView {
+    pub fn new(
+        session: &AnalysisSession,
+        target: InspectTarget,
+        label: &str,
+        backing: ByteBacking,
+        raw_bytes: Bytes,
+        tree: SyntaxTree,
+        error_message: Option<String>,
+    ) -> Self {
+        let profile = session.syntax_profile(target);
+        let mut payload_kind = session
+            .queries()
+            .inspector()
+            .map_or(profile.payload, |i| i.payload_kind(target, &raw_bytes));
+        if matches!(backing, ByteBacking::Redacted { .. }) {
+            payload_kind = PayloadKind::TextUtf8;
+        } else if payload_kind == PayloadKind::Binary && !tree.ebsp_escapes.is_empty() {
+            payload_kind = PayloadKind::EbspNal;
         }
-        FLVTagBody::Audio { header, body } => {
-            let audio = classify_audio_header(&header);
-            match (audio.codec, audio.kind) {
-                (CodecKind::Aac, FrameKind::Config) => {
-                    trace(AudioSpecificConfig::inspect_bytes(body))
-                }
-                (CodecKind::Opus, FrameKind::Config) => trace(OpusHead::inspect_bytes(body)),
-                (CodecKind::Opus, FrameKind::Audio) if !config.opus_multistream => {
-                    trace(OpusPacket::inspect_bytes(body))
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    })
-}
 
+        let mut view = InspectView {
+            source: session.source_id,
+            blocked_ranges: Default::default(),
+            expansion: session
+                .queries()
+                .inspector()
+                .and_then(|i| i.expansion(target)),
+            transport: session
+                .queries()
+                .inspector()
+                .and_then(|i| i.transport_payload(target, &tree)),
+            target,
+            profile,
+            label: label.to_owned(),
+            backing,
+            payload_kind,
+            raw_bytes,
+            tree,
+            error_message,
+        };
+        view.append_transport_packets(session, 0);
+        view
+    }
+}
+#[derive(WireSchema)]
+#[wire(name = "source")]
+#[wire_transient(unparsed)]
+pub struct Raw;
+
+impl WireInspect for Raw {
+    type Error = WireCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        if c.has_remaining() {
+            c.remaining_bytes(Self::F.unparsed);
+        }
+        Ok(Self)
+    }
+}
 fn from_report<T, E: std::fmt::Display>(
     buf: &Bytes,
     report: InspectReport<T, E>,
 ) -> (Bytes, SyntaxTree, Option<String>) {
     let err = report.parsed.err().map(|e| e.to_string());
     (buf.clone(), report.tree, err)
-}
-
-#[derive(WireSchema)]
-#[wire(name = "redacted_transcript")]
-#[wire_transient(start_line)]
-#[wire_transient(field)]
-struct RedactedTranscript;
-
-// Trace the retained UTF-8 text, never parse it as a complete RTSP message.
-fn transcript_tree(bytes: &[u8]) -> SyntaxTree {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return SyntaxTree::default();
-    };
-    let mut reader = InspectTextReader::new_root(RedactedTranscript::SCHEMA.root, text);
-    if let Some(line) = reader.next_line() {
-        reader.record_str(RedactedTranscript::F.start_line, line);
-    }
-    let mut index = 0;
-    while let Some(line) = reader.next_line() {
-        reader.record_str_indexed(RedactedTranscript::F.field, index, line);
-        index += 1;
-    }
-    reader.finish(Ok::<_, std::convert::Infallible>(())).tree
-}
-
-fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
-    match std::str::from_utf8(buf) {
-        Ok(text) => from_report(buf, T::inspect_text(text)),
-        Err(err) => (buf.clone(), SyntaxTree::default(), Some(err.to_string())),
-    }
 }
 
 /// Whether the inspected record decoded without error.
@@ -646,6 +342,235 @@ fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> Str
     out
 }
 
+/// A path request validates the selected fields. Restoring a saved selection
+/// may instead stop at an intermediate range without reading its children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expansion<'a> {
+    Node(NodeId),
+    Byte(usize),
+    Path(&'a str),
+    Restore(&'a str),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExpansionError {
+    #[error("inspection view belongs to another source")]
+    SourceMismatch,
+    #[error("path does not name a field in this view")]
+    NoMatch,
+    #[error("{source}")]
+    Rejected {
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+        reason: Option<Box<Reason>>,
+        blocked: Option<NodeId>,
+    },
+}
+
+impl ExpansionError {
+    /// Keep the reader's typed cause. Only a permanent limit on a particular
+    /// range disables automatic retries in the current view.
+    pub fn rejected(
+        cause: impl std::error::Error + Diagnostic + Send + Sync + 'static,
+        blocked: Option<NodeId>,
+    ) -> Self {
+        Self::Rejected {
+            reason: cause.diagnostic().map(Box::new),
+            source: Box::new(cause),
+            blocked,
+        }
+    }
+}
+
+impl Diagnostic for ExpansionError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::SourceMismatch => Some(reason!("analyzer.inspect.source_mismatch")),
+            Self::NoMatch => Some(reason!("analyzer.inspect.no_match")),
+            Self::Rejected { reason, .. } => reason.as_deref().cloned(),
+        }
+    }
+}
+
+/// Resolve and expand lazily mounted syntax without inspecting unrelated samples.
+pub trait NodeExpansion: std::fmt::Debug + Send + Sync {
+    fn sample(&self, _view: &InspectView, _node: NodeId) -> Option<crate::FrameId> {
+        None
+    }
+    fn table_scope(&self, _view: &InspectView, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+    fn path_unambiguous(&self, _view: &InspectView, _path: &str) -> bool {
+        true
+    }
+    /// Test for pending work before copying a shared view for an automatic reveal.
+    fn can_expand(&self, view: &InspectView, request: Expansion<'_>) -> bool;
+    fn expand(
+        &self,
+        view: &mut InspectView,
+        session: &AnalysisSession,
+        request: Expansion<'_>,
+    ) -> Result<bool, ExpansionError>;
+}
+
+impl InspectView {
+    pub fn sample_at(&self, node: NodeId) -> Option<crate::FrameId> {
+        self.expansion?.sample(self, node)
+    }
+    pub fn table_scope(&self, node: NodeId) -> Option<NodeId> {
+        self.expansion?.table_scope(self, node)
+    }
+    pub fn path_unambiguous(&self, path: &str) -> bool {
+        self.expansion
+            .is_none_or(|p| p.path_unambiguous(self, path))
+    }
+    pub fn byte_blocked(&self, offset: usize) -> bool {
+        self.blocked_ranges.iter().any(|&id| {
+            self.tree
+                .get(id)
+                .is_some_and(|n| n.span.byte_range().contains(&offset))
+        })
+    }
+    pub fn range_blocked(&self, node: NodeId) -> bool {
+        self.blocked_ranges.contains(&node)
+    }
+    pub fn expansion_limited(&self) -> bool {
+        !self.blocked_ranges.is_empty()
+    }
+    pub fn expandable(&self, node: NodeId) -> bool {
+        self.can_expand(Expansion::Node(node))
+    }
+    pub fn can_expand(&self, request: Expansion<'_>) -> bool {
+        self.expansion.is_some_and(|p| p.can_expand(self, request))
+    }
+
+    /// Resolve an explicit request even if no work is pending. A path which
+    /// already exists is valid, while an unknown path must still be rejected.
+    pub fn expand(
+        &mut self,
+        session: &AnalysisSession,
+        request: Expansion<'_>,
+    ) -> Result<bool, ExpansionError> {
+        if self.source != session.source_id {
+            return Err(ExpansionError::SourceMismatch);
+        }
+        let Some(provider) = self.expansion else {
+            if let Expansion::Path(path) | Expansion::Restore(path) = request
+                && self.tree.find_by_path(path).is_none()
+            {
+                return Err(ExpansionError::NoMatch);
+            }
+            return Ok(false);
+        };
+        let result = provider.expand(self, session, request);
+        if let Err(ExpansionError::Rejected {
+            blocked: Some(node),
+            ..
+        }) = &result
+        {
+            self.blocked_ranges.insert(*node);
+        }
+        result
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum SyntaxScope {
+    Transport,
+    #[default]
+    Container,
+    Codec,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum RecordRole {
+    Configuration,
+    Video,
+    Audio,
+    Signaling,
+    #[default]
+    Data,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum UnitRole {
+    Nal,
+    Obu,
+    Configuration,
+    Audio,
+    Video,
+    Packet,
+    Control,
+    Metadata,
+    #[default]
+    Data,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct UnitProfile {
+    pub badge: &'static str,
+    pub role: UnitRole,
+}
+impl Default for UnitProfile {
+    fn default() -> Self {
+        Self {
+            badge: "RAW",
+            role: UnitRole::Data,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SyntaxProfile {
+    pub badge: &'static str,
+    pub scope: SyntaxScope,
+    pub role: RecordRole,
+    pub payload: PayloadKind,
+    pub embeds_units: bool,
+    pub paired_units: bool,
+    pub packet_envelope: bool,
+    pub watches: &'static [&'static str],
+    pub codec_roots: &'static [&'static str],
+}
+impl Default for SyntaxProfile {
+    fn default() -> Self {
+        Self {
+            badge: "RAW",
+            scope: SyntaxScope::Container,
+            role: RecordRole::Data,
+            payload: PayloadKind::Binary,
+            embeds_units: false,
+            paired_units: false,
+            packet_envelope: false,
+            watches: &[],
+            codec_roots: &[],
+        }
+    }
+}
+impl AnalysisSession {
+    pub fn syntax_profile(&self, target: InspectTarget) -> SyntaxProfile {
+        self.queries()
+            .inspector()
+            .map_or_else(SyntaxProfile::default, |inspector| {
+                inspector.profile(target)
+            })
+    }
+    pub fn unit_profile(&self, kind: crate::SubUnitKind) -> UnitProfile {
+        self.queries()
+            .inspector()
+            .map_or_else(UnitProfile::default, |inspector| inspector.unit(kind))
+    }
+    pub fn packet_label(&self, packet: &crate::PacketRecord) -> std::borrow::Cow<'static, str> {
+        self.queries().inspector().map_or_else(
+            || std::borrow::Cow::Owned(packet.protocol.clone()),
+            |i| i.packet_label(packet),
+        )
+    }
+    pub fn packet_role(&self, p: &crate::PacketRecord) -> RecordRole {
+        self.queries()
+            .inspector()
+            .map_or(RecordRole::Data, |inspector| inspector.packet_role(self, p))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,203 +609,5 @@ mod tests {
             CoverageSummary::new(&tree, Some("boom")).map(|s| s.decode),
             Some(DecodeState::Failed)
         );
-    }
-    use crate::{AnalysisSession, EntityAnchor, demo};
-
-    #[test]
-    fn unified_flv_tag_inspect_mounts_avcc_nalu_and_sps() {
-        let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
-        let cfg_frame = session
-            .frames
-            .iter()
-            .find(|f| f.kind == crate::FrameKind::Config && f.codec == crate::CodecKind::H264)
-            .expect("demo.flv has H264 config frame");
-
-        let lineage = session.resolve_lineage(EntityAnchor::Frame(cfg_frame.id));
-        let tag_node = &lineage.slots[0].siblings[0];
-        let view = inspect_lineage_node(&session, tag_node).expect("unified FLVTag inspect");
-
-        assert_eq!(view.payload_kind, PayloadKind::EbspNal);
-        assert!(!view.tree.ebsp_escapes.is_empty());
-
-        let names: Vec<&str> = view
-            .tree
-            .preorder_ids()
-            .into_iter()
-            .filter_map(|id| view.tree.get(id).map(|n| n.name()))
-            .collect();
-        assert!(names.contains(&"flv_tag"));
-        assert!(names.contains(&"avc_decoder_configuration_record"));
-        assert!(names.contains(&"nalu_bytes"));
-        assert!(names.contains(&"header"));
-        assert!(names.contains(&"nal_unit_type"));
-        assert!(names.contains(&"h264_sps"));
-        assert!(names.contains(&"profile_idc"));
-
-        let idr_frame = session
-            .frames
-            .iter()
-            .find(|f| f.kind == crate::FrameKind::VideoKey)
-            .expect("demo.flv has H264 IDR frame");
-        let idr_lineage = session.resolve_lineage(EntityAnchor::Frame(idr_frame.id));
-        let idr_view = inspect_lineage_node(&session, &idr_lineage.slots[0].siblings[0])
-            .expect("unified FLVTag IDR inspect");
-        let idr_names: Vec<&str> = idr_view
-            .tree
-            .preorder_ids()
-            .into_iter()
-            .filter_map(|id| idr_view.tree.get(id).map(|n| n.name()))
-            .collect();
-        assert!(idr_names.contains(&"avcc_nalu_stream"));
-        assert!(idr_names.contains(&"nalu_length"));
-        assert!(idr_names.contains(&"nalu"));
-    }
-
-    #[test]
-    fn inspects_isobmff_box_hls_playlist_and_dash_mpd_syntax_trees() {
-        use mp4_formats::{boxes::FileTypeBox, fourcc::FourCC, header::encode_box};
-
-        let ftyp_bytes = encode_box(
-            FourCC::FTYP,
-            &FileTypeBox {
-                major_brand: FourCC::ISOM,
-                minor_version: 512,
-                compatible_brands: vec![FourCC::ISOM, FourCC::ISO6, FourCC::CMFC],
-            },
-        )
-        .unwrap();
-
-        let hls_text = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.000,\nseg_0.m4s\n";
-        let mpd_text = br#"<?xml version="1.0" encoding="UTF-8"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
-  <Period id="0">
-    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
-      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
-      <Representation id="v0" bandwidth="1000000"/>
-    </AdaptationSet>
-  </Period>
-</MPD>"#;
-
-        let mut combined = Vec::new();
-        let ftyp_range = 0..ftyp_bytes.len();
-        combined.extend_from_slice(&ftyp_bytes);
-        let hls_start = combined.len();
-        combined.extend_from_slice(hls_text);
-        let hls_range = hls_start..combined.len();
-        let mpd_start = combined.len();
-        combined.extend_from_slice(mpd_text);
-        let mpd_range = mpd_start..combined.len();
-
-        let session = AnalysisSession::from_assembled(
-            crate::ByteSource::from_bytes("inspect_test.bin", Bytes::from(combined)),
-            crate::InputFormat::Unknown,
-            None,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-
-        let inspect = |target, label, layer_range: std::ops::Range<usize>| {
-            inspect_target_bytes(
-                &session,
-                target,
-                label,
-                ByteBacking::StreamSlice {
-                    outer_range: layer_range.clone(),
-                    layer_range,
-                },
-                None,
-            )
-            .unwrap()
-        };
-        let bmff_view = inspect(InspectTarget::IsobmffBox, "ftyp", ftyp_range);
-        assert_eq!(bmff_view.error_message, None);
-        assert_eq!(bmff_view.payload_kind, PayloadKind::Binary);
-        assert!(bmff_view.tree.nodes.len() > 3);
-        assert!(bmff_view.tree.find_by_path("major_brand").is_some());
-
-        let hls_view = inspect(InspectTarget::HlsPlaylist, "index.m3u8", hls_range);
-        assert_eq!(hls_view.error_message, None);
-        assert_eq!(hls_view.payload_kind, PayloadKind::TextUtf8);
-        assert!(hls_view.tree.nodes.len() > 3);
-
-        let mpd_view = inspect(InspectTarget::DashMpd, "manifest.mpd", mpd_range);
-        assert_eq!(mpd_view.error_message, None);
-        assert_eq!(mpd_view.payload_kind, PayloadKind::TextUtf8);
-        assert!(mpd_view.tree.nodes.len() > 3);
-    }
-
-    #[test]
-    fn inspects_compound_and_reduced_size_rtcp_packets() {
-        use rtp_formats::rtcp::{
-            RtcpPacket, receiver_report::RtcpReceiverReport, sdes::RtcpSourceDescriptionPacket,
-        };
-        use wire_codec::WireEncode;
-
-        let rr =
-            RtcpPacket::ReceiverReport(RtcpReceiverReport::builder().ssrc(0x1234_5678).build());
-        let sdes = RtcpPacket::SourceDescription(
-            RtcpSourceDescriptionPacket::builder()
-                .cname(0x1234_5678, "peer".into())
-                .unwrap()
-                .build()
-                .unwrap(),
-        );
-        let compound = RtcpCompoundPacket::builder()
-            .packet(rr.clone())
-            .packet(sdes)
-            .build()
-            .unwrap()
-            .encode_to_bytes()
-            .unwrap();
-        let standalone_rr = RtcpCompoundPacket::builder()
-            .packet(rr)
-            .build_reduced()
-            .unwrap()
-            .encode_to_bytes()
-            .unwrap();
-        let mut twcc_plus_rr = vec![
-            0x8f, 205, 0x00, 0x05, // V=2, P=0, FMT=15, PT=205, len=5 (24B)
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00,
-            0x01, 0x07, 0x20, 0x01, 0x04, 0x00, // internal zero pad byte
-        ];
-        twcc_plus_rr.extend_from_slice(&standalone_rr);
-
-        for (label, bytes) in [
-            ("compound", compound),
-            ("standalone_rr", standalone_rr),
-            ("twcc_plus_rr", Bytes::from(twcc_plus_rr)),
-        ] {
-            let range = 0..bytes.len();
-            let session = AnalysisSession::from_assembled(
-                crate::ByteSource::from_bytes("rtcp_test.bin", bytes),
-                crate::InputFormat::Unknown,
-                None,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            );
-            let view = inspect_target_bytes(
-                &session,
-                InspectTarget::RtcpCompound,
-                label,
-                ByteBacking::StreamSlice {
-                    outer_range: range.clone(),
-                    layer_range: range,
-                },
-                None,
-            )
-            .unwrap();
-            assert_eq!(view.error_message, None, "failed to inspect {label}");
-            assert!(
-                view.tree.find_by_path("common_header[0]").is_some(),
-                "missing common_header[0] for {label}"
-            );
-        }
     }
 }

@@ -14,8 +14,8 @@ mod residual;
 
 pub(super) use inter::PuMv;
 use crate::prediction::rect;
-use analyzer_core::prediction::Decision;
-use analyzer_core::reconstruction::ResidualSource;
+use analyzer_playback::prediction::Decision;
+use analyzer_playback::reconstruction::ResidualSource;
 use rusty_h265::bits::BitReader;
 use rusty_h265::cabac::*;
 use rusty_h265::decoder::{RefLists, RefPic};

@@ -1,12 +1,15 @@
-use analyzer_core::dependencies::{InputKind, ReadRole};
-use analyzer_core::prediction::{AvcMethod, AvcRule, Decision, TemporalScale, Weight, Weighting};
-use analyzer_core::reconstruction::{
-    Component, FilterSettings, ResidualSource, Scan, TransformKind,
-};
-use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat, SliceKind};
+use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, SliceKind};
+use analyzer_decode::CodecBlocks;
 use analyzer_decode::{
-    AvcLuma, BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, HybridVideoDecoder,
-    MotionVector, Prediction, VideoDecoder,
+    AvcLuma, BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, MotionVector, Prediction,
+    VideoDecoder,
+};
+use analyzer_playback::dependencies::{InputKind, ReadRole};
+use analyzer_playback::prediction::{
+    AvcMethod, AvcRule, Decision, TemporalScale, Weight, Weighting,
+};
+use analyzer_playback::reconstruction::{
+    Component, FilterSettings, ResidualSource, Scan, TransformKind,
 };
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use yams_diagnostics::{DiagnosticReport, Value, find_source};
@@ -34,7 +37,9 @@ const TEMPORAL: &[u8] = include_bytes!("tmvp.h264");
 
 fn stream(bytes: &'static [u8]) -> (AnalysisSession, [FrameId; 3]) {
     let source = ByteSource::from_bytes("sample.h264", Bytes::from_static(bytes));
-    let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+    let session =
+        analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+            .unwrap();
     let ids = session
         .frames
         .iter()
@@ -73,10 +78,17 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
     ];
     let inspect = |data: Bytes, point| {
         let source = ByteSource::from_bytes("edge.h264", data);
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
         let id = session.frames.last().unwrap().id;
-        let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
-        let trace = HybridVideoDecoder::new()
+        let frame = ready(
+            analyzer_decode::playback()
+                .video()
+                .decode_frame(&session, id),
+        );
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, &frame, point, || false)
             .unwrap();
         for (c, plane) in trace.inputs.planes.iter().enumerate() {
@@ -179,8 +191,12 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
 #[test]
 fn cancelling_before_deblocking_discards_the_avc_trace_and_allows_a_retry() {
     let (session, [idr, _, _]) = stream(CABAC);
-    let picture = ready(HybridVideoDecoder::new().decode_frame(&session, idr));
-    let mut replay = HybridVideoDecoder::new();
+    let picture = ready(
+        analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, idr),
+    );
+    let mut replay = analyzer_decode::playback().video();
     // The single IDR checks before OpenH264, before inspection, then before deblocking.
     let mut polls = 0;
     let cancelled = replay.trace_prediction(&session, idr, &picture, (16, 8), || {
@@ -197,8 +213,8 @@ fn cancelling_before_deblocking_discards_the_avc_trace_and_allows_a_retry() {
 #[test]
 fn trace_cabac_records_the_selected_sub_partition_and_predictor_rule() {
     let (session, [_, first, second]) = stream(SPLIT);
-    let mut primary = HybridVideoDecoder::new();
-    let mut replay = HybridVideoDecoder::new();
+    let mut primary = analyzer_decode::playback().video();
+    let mut replay = analyzer_decode::playback().video();
     for (id, dims, sub, rule, difference) in [
         (first, (16, 8), None, AvcRule::Directional(1), [-32, 0]),
         (second, (8, 4), Some(0), AvcRule::Median, [-64, -8]),
@@ -227,8 +243,12 @@ fn trace_cabac_records_the_selected_sub_partition_and_predictor_rule() {
 #[test]
 fn trace_temporal_direct_uses_collocated_motion_and_implicit_bi_weights() {
     let (session, [_, _, id]) = stream(TEMPORAL);
-    let image = ready(HybridVideoDecoder::new().decode_frame(&session, id));
-    let mut replay = HybridVideoDecoder::new();
+    let image = ready(
+        analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id),
+    );
+    let mut replay = analyzer_decode::playback().video();
     let trace = replay
         .trace_prediction(&session, id, &image, (32, 32), || false)
         .unwrap();
@@ -324,14 +344,19 @@ fn cavlc_pcm_retains_raw_samples_without_inventing_predictions() {
     data.extend([96; 64]);
     data.extend([147; 64]);
     data.push(0x80);
-    let session = AnalysisSession::from_source(
+    let session = analyzer_inputs::Inputs::from_source(
         ByteSource::from_bytes("pcm.h264", data.into()),
-        InputFormat::AnnexBH264,
+        analyzer_inputs::formats::AVC_ANNEX_B,
     )
     .unwrap();
     let id = session.frames.last().unwrap().id;
-    let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
-    let trace = HybridVideoDecoder::new()
+    let frame = ready(
+        analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id),
+    );
+    let trace = analyzer_decode::playback()
+        .video()
         .trace_prediction(&session, id, &frame, (15, 15), || false)
         .unwrap();
     assert_eq!(trace.unit.decision, Decision::Pcm);
@@ -359,14 +384,19 @@ fn explicit_biprediction_keeps_both_list_weights_and_the_combined_sample() {
     let b = data.len() - 7;
     assert_eq!(&data[b..], &[1, 0x9e, 0x45, 0x12, 0x2f, 0x53, 0x41]);
     data.splice(b..b + 5, [1, 0x9e, 0x45, 0x1d, 8, 0x50, 0x61, 0x22]);
-    let session = AnalysisSession::from_source(
+    let session = analyzer_inputs::Inputs::from_source(
         ByteSource::from_bytes("explicit.h264", data.into()),
-        InputFormat::AnnexBH264,
+        analyzer_inputs::formats::AVC_ANNEX_B,
     )
     .unwrap();
     let id = session.frames.last().unwrap().id;
-    let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
-    let trace = HybridVideoDecoder::new()
+    let frame = ready(
+        analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id),
+    );
+    let trace = analyzer_decode::playback()
+        .video()
         .trace_prediction(&session, id, &frame, (0, 0), || false)
         .unwrap();
     // FFmpeg raw Y = (16 + 176) / 2 + (4 + 12) / 2.
@@ -403,10 +433,11 @@ fn explicit_biprediction_keeps_both_list_weights_and_the_combined_sample() {
 #[test]
 fn trace_explicit_weight_survives_zero_displacement_skip() {
     let (session, [idr, p, _]) = stream(WEIGHTED);
-    let mut primary = HybridVideoDecoder::new();
+    let mut primary = analyzer_decode::playback().video();
     let reference = ready(primary.decode_frame(&session, idr));
     let image = ready(primary.decode_frame(&session, p));
-    let trace = HybridVideoDecoder::new()
+    let trace = analyzer_decode::playback()
+        .video()
         .trace_prediction(&session, p, &image, (32, 32), || false)
         .unwrap();
     let block = trace.reconstruction.planes[0].as_ref().unwrap();
@@ -444,8 +475,8 @@ fn trace_explicit_weight_survives_zero_displacement_skip() {
 #[test]
 fn trace_keeps_coded_differences_distinct_from_skip_with_identical_motion() {
     let (session, [idr, p, multi]) = stream(CAVLC);
-    let mut primary = HybridVideoDecoder::new();
-    let mut replay = HybridVideoDecoder::new();
+    let mut primary = analyzer_decode::playback().video();
+    let mut replay = analyzer_decode::playback().video();
     let image = ready(primary.decode_frame(&session, idr));
     let intra = replay
         .trace_prediction(&session, idr, &image, (31, 30), || false)
@@ -498,8 +529,8 @@ fn trace_keeps_coded_differences_distinct_from_skip_with_identical_motion() {
 #[test]
 fn trace_cabac_b_skip_records_spatial_direct_and_only_observed_collocated_inputs() {
     let (session, [idr, p, b]) = stream(CABAC);
-    let mut primary = HybridVideoDecoder::new();
-    let mut replay = HybridVideoDecoder::new();
+    let mut primary = analyzer_decode::playback().video();
+    let mut replay = analyzer_decode::playback().video();
     for frame in [idr, p, b] {
         let image = ready(primary.decode_frame(&session, frame));
         let trace = replay
@@ -582,9 +613,15 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
     ];
     for (bytes, large) in [(I4, false), (I8, true)] {
         let source = ByteSource::from_bytes("ramp.h264", Bytes::from_static(bytes));
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
         let id = session.frames.last().unwrap().id;
-        let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
+        let frame = ready(
+            analyzer_decode::playback()
+                .video()
+                .decode_frame(&session, id),
+        );
         assert_eq!(frame.block_error, None);
         // FFmpeg reconstruction of the first luma and chroma rows.
         let expected_y = if large {
@@ -599,7 +636,8 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
         assert_eq!(frame.y_plane[..16], expected_y);
         assert_eq!(frame.u_plane[..8], [74, 79, 89, 94, 106, 111, 121, 126]);
         assert_eq!(frame.v_plane, [160; 64]);
-        let trace = HybridVideoDecoder::new()
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, &frame, (1, 1), || false)
             .unwrap();
         let [y, cb, cr] = trace.reconstruction.planes.map(Result::unwrap);
@@ -638,7 +676,8 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
         assert_eq!(cb.pre_filter[..4], [74, 79, 89, 94]);
         assert_eq!(cr.dc.unwrap().levels, [32, 0, 0, 0]);
         assert_eq!(cr.pre_filter, [160; 16]);
-        let trace = HybridVideoDecoder::new()
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, &frame, (15, 15), || false)
             .unwrap();
         let [y, cb, cr] = trace.reconstruction.planes.map(Result::unwrap);
@@ -696,8 +735,13 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
 fn separate_luma_dc_uses_the_raster_position_of_the_selected_block() {
     for bytes in [CABAC, CAVLC] {
         let (session, [id, ..]) = stream(bytes);
-        let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
-        let trace = HybridVideoDecoder::new()
+        let frame = ready(
+            analyzer_decode::playback()
+                .video()
+                .decode_frame(&session, id),
+        );
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, &frame, (8, 0), || false)
             .unwrap();
         let y = trace.reconstruction.planes[0].as_ref().unwrap();
@@ -731,10 +775,17 @@ fn cavlc_interleaves_four_lists_and_pcm_bypasses_prediction_entirely() {
     ];
     let trace = |bytes: Bytes| {
         let source = ByteSource::from_bytes("one.h264", bytes);
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
         let id = session.frames.last().unwrap().id;
-        let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
-        HybridVideoDecoder::new()
+        let frame = ready(
+            analyzer_decode::playback()
+                .video()
+                .decode_frame(&session, id),
+        );
+        analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, &frame, (0, 0), || false)
             .unwrap()
     };
@@ -815,9 +866,9 @@ fn delayed_stream(filler: usize) -> (AnalysisSession, Vec<FrameId>) {
         bytes.extend_from_slice(&GOP[p..]);
         bytes.into()
     };
-    let session = AnalysisSession::from_source(
+    let session = analyzer_inputs::Inputs::from_source(
         ByteSource::from_bytes("pyramid.h264", data),
-        InputFormat::AnnexBH264,
+        analyzer_inputs::formats::AVC_ANNEX_B,
     )
     .unwrap();
     let ids: Vec<_> = session
@@ -835,7 +886,7 @@ fn unreadable_avc_reference_preserves_its_cause_and_the_seek_target() {
     let slice = session.picture_references(p).unwrap().slices[0].sub_unit_id;
     let end = session.sub_unit(slice).unwrap().byte_range.end;
     session.sub_units[slice.0 as usize].byte_range.end = session.source.len() + 1;
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     let (state, blocked) = decoder.decode_for_scan(&session, b, || false);
     let DecodeState::Undecodable {
         missing_prereq: error,
@@ -860,14 +911,18 @@ fn unreadable_avc_reference_preserves_its_cause_and_the_seek_target() {
     session.sub_units[slice.0 as usize].byte_range.end = end;
     assert_eq!(
         ready(decoder.decode_frame(&session, b)),
-        ready(HybridVideoDecoder::new().decode_frame(&session, b))
+        ready(
+            analyzer_decode::playback()
+                .video()
+                .decode_frame(&session, b)
+        )
     );
 }
 
 #[test]
 fn cancelled_delayed_tail_discards_the_decoder_and_allows_a_retry() {
     let (session, ids) = delayed_stream(0);
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     let last = *ids.last().unwrap();
     // Let every input through. Cancellation arrives while OpenH264 still
     // holds the final reordered output, before draining or returning it.
@@ -881,14 +936,18 @@ fn cancelled_delayed_tail_discards_the_decoder_and_allows_a_retry() {
     );
     assert_eq!(
         ready(decoder.decode_thumbnail(&session, last, || false)),
-        ready(HybridVideoDecoder::new().decode_thumbnail(&session, last, || false))
+        ready(
+            analyzer_decode::playback()
+                .video()
+                .decode_thumbnail(&session, last, || false)
+        )
     );
 }
 
 #[test]
 fn reference_replay_counts_non_picture_records_and_delayed_output() {
     let (session, ids) = delayed_stream(510);
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     assert_eq!(ids[1].0 - ids[0].0, 511);
     let expected = ready(decoder.decode_frame(&session, ids[1]));
     let mut polls = 0;
@@ -902,10 +961,12 @@ fn reference_replay_counts_non_picture_records_and_delayed_output() {
     let tail = damaged.frame(ids[2]).unwrap().sub_units[0];
     damaged.sub_units[tail.0 as usize].byte_range = usize::MAX..usize::MAX;
     let mut retry_polls = 0;
-    let (again, _) = HybridVideoDecoder::new().decode_for_scan(&damaged, ids[1], || {
-        retry_polls += 1;
-        false
-    });
+    let (again, _) = analyzer_decode::playback()
+        .video()
+        .decode_for_scan(&damaged, ids[1], || {
+            retry_polls += 1;
+            false
+        });
     assert_eq!(ready(again), expected);
     assert_eq!(polls, retry_polls);
     assert_eq!(blocked, None);
@@ -926,7 +987,7 @@ fn delayed_output_keeps_the_input_identity_across_a_long_gop() {
     ];
     assert_eq!(ids.len(), order.len());
     for thumbnails in [false, true] {
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = analyzer_decode::playback().video();
         for i in [20, 15, 5].into_iter().chain(0..ids.len()) {
             let image = ready(if thumbnails {
                 decoder.decode_thumbnail(&session, ids[i], || false)
@@ -953,7 +1014,7 @@ fn delayed_output_keeps_the_input_identity_across_a_long_gop() {
 #[test]
 fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
     let (session, [idr, p, b]) = stream(CABAC);
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     // Seek directly to B, then replay in decode order. FFmpeg's trace_headers
     // and -debug qp+mb_type agree on the POC, SliceQPY and all twelve MBs.
     for (id, poc, y, qp) in [
@@ -1049,7 +1110,7 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
 #[test]
 fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
     let (session, [idr, p, _]) = stream(CAVLC);
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     let first = ready(decoder.decode_frame(&session, idr));
     let frame = ready(decoder.decode_frame(&session, p));
     assert_eq!(frame.block_error, None);
@@ -1108,7 +1169,7 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
 #[test]
 fn unsupported_multi_slice_idr_keeps_pixels_and_drops_previous_blocks() {
     let (session, [_, p, multi]) = stream(CAVLC);
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     assert!(ready(decoder.decode_frame(&session, p)).blocks.is_some());
     assert_eq!(session.picture_references(multi).unwrap().slices.len(), 2);
     let frame = ready(decoder.decode_frame(&session, multi));
@@ -1145,7 +1206,7 @@ fn unsupported_multi_slice_idr_keeps_pixels_and_drops_previous_blocks() {
 #[test]
 fn thumbnail_skips_the_map_without_changing_b_frame_pixels() {
     let (session, [_, p, b]) = stream(CABAC);
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     let thumbnail = ready(decoder.decode_thumbnail(&session, b, || false));
     assert!(thumbnail.blocks.is_none());
     assert_eq!(thumbnail.block_error, None);
@@ -1168,7 +1229,7 @@ fn flv_video(tags: &[Vec<u8>]) -> AnalysisSession {
         flv.extend_from_slice(tag);
         flv.put_u32(tag.len() as u32 + 11);
     }
-    AnalysisSession::from_bytes("sample.flv", flv.freeze(), None).unwrap()
+    analyzer_inputs::Inputs::from_bytes("sample.flv", flv.freeze(), None).unwrap()
 }
 
 #[test]
@@ -1194,7 +1255,7 @@ fn flv_tag_with_two_pictures_never_attributes_the_second_to_the_first() {
         let session = flv_video(&[config.clone(), payload]);
         let id = session.frames.last().unwrap().id;
         assert_eq!(session.sub_units_of(id).len(), 2);
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = analyzer_decode::playback().video();
         for result in [
             decoder.decode_frame(&session, id),
             decoder.decode_thumbnail(&session, id, || false),
@@ -1224,11 +1285,15 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
         0x41, 0x99, 0x08, 0xac, 0x10, 0x84, 0x7f, 0xff, 0xfe, 0x4f, 0x27, 0x92,
     ];
     let (original, [_, p, _]) = stream(CAVLC);
-    let expected = ready(HybridVideoDecoder::new().decode_frame(&original, p));
+    let expected = ready(
+        analyzer_decode::playback()
+            .video()
+            .decode_frame(&original, p),
+    );
     let check = |session: &AnalysisSession| {
         let last = session.frames.last().unwrap().id;
         let key = session.nearest_keyframe_before(last).unwrap();
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = analyzer_decode::playback().video();
         for id in [last, key, last] {
             let actual = ready(decoder.decode_frame(session, id));
             assert!(actual.avc_blocks().is_some(), "{:?}", actual.block_error);
@@ -1247,9 +1312,9 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
             bytes.extend_from_slice(&[0, 0, 0, 1]);
             bytes.extend_from_slice(nal);
         }
-        let session = AnalysisSession::from_source(
+        let session = analyzer_inputs::Inputs::from_source(
             ByteSource::from_bytes("switch.h264", bytes.into()),
-            InputFormat::AnnexBH264,
+            analyzer_inputs::formats::AVC_ANNEX_B,
         )
         .unwrap();
         check(&session);
@@ -1287,9 +1352,13 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
 #[test]
 fn damaged_target_never_advances_the_prediction_cursor() {
     let (mut session, [_, p, b]) = stream(CABAC);
-    let good = ready(HybridVideoDecoder::new().decode_frame(&session, p));
+    let good = ready(
+        analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, p),
+    );
     session.frames[p.0 as usize].is_corrupted = true;
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = analyzer_decode::playback().video();
     assert!(
         decoder
             .trace_prediction(&session, p, &good, (0, 0), || false)
@@ -1302,7 +1371,7 @@ fn damaged_target_never_advances_the_prediction_cursor() {
         DecodeState::CorruptedBestEffort { .. }
     ));
     // A cold seek skips the damaged P. A stale cursor would decode just B.
-    let visits = |decoder: &mut HybridVideoDecoder| {
+    let visits = |decoder: &mut analyzer_playback::VideoCursor| {
         let mut polls = 0;
         let _ = decoder.decode_cancellable(&session, b, || {
             polls += 1;
@@ -1310,20 +1379,24 @@ fn damaged_target_never_advances_the_prediction_cursor() {
         });
         polls
     };
-    assert_eq!(visits(&mut decoder), visits(&mut HybridVideoDecoder::new()));
+    assert_eq!(
+        visits(&mut decoder),
+        visits(&mut analyzer_decode::playback().video())
+    );
 }
 
 #[test]
 fn missing_avc_configuration_reports_the_specific_prerequisite() {
     let (session, [idr, _, _]) = stream(CABAC);
     let offset = session.frame(idr).unwrap().byte_range.start;
-    let bare = AnalysisSession::from_source(
+    let bare = analyzer_inputs::Inputs::from_source(
         ByteSource::from_bytes("bare.h264", Bytes::from_static(&CABAC[offset..])),
-        InputFormat::AnnexBH264,
+        analyzer_inputs::formats::AVC_ANNEX_B,
     )
     .unwrap();
-    let DecodeState::Undecodable { missing_prereq, .. } =
-        HybridVideoDecoder::new().decode_frame(&bare, FrameId(0))
+    let DecodeState::Undecodable { missing_prereq, .. } = analyzer_decode::playback()
+        .video()
+        .decode_frame(&bare, FrameId(0))
     else {
         panic!("an IDR alone has no parameter sets")
     };

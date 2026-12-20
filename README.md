@@ -118,7 +118,7 @@ Server 可通过 5 种协议接收推流，通过 8 种协议分发直播。Anal
 ./yams-probe inspect --demo --frame 1 --layer 1
 ```
 
-第一条命令会报告 `DTS_ROLLBACK`。[内置样本](analyzer/core/src/demo.rs) 中的视频解码时间戳从 99 毫秒退到 90 毫秒。第二条可以展开 AVC 配置字段。[查看支持的文件和直播协议](docs/reference.md#29-yams-analyzer-文件直播与诊断报告)
+第一条命令会报告 `DTS_ROLLBACK`。[内置样本](analyzer/inputs/src/demo.rs) 中的视频解码时间戳从 99 毫秒退到 90 毫秒。第二条可以展开 AVC 配置字段。[查看支持的文件和直播协议](docs/reference.md#29-yams-analyzer-文件直播与诊断报告)
 
 ## 怎样在本机开播？
 

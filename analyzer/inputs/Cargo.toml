@@ -1,0 +1,47 @@
+[package]
+name = "analyzer-inputs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+analyzer-core.workspace = true
+yams-diagnostics = { workspace = true, features = ["macros"] }
+thiserror.workspace = true
+tracing.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio-util.workspace = true
+memmap2.workspace = true
+same-file.workspace = true
+tempfile.workspace = true
+imbl.workspace = true
+
+wire-codec.workspace = true
+flv-formats.workspace = true
+amf-formats.workspace = true
+ivf-formats.workspace = true
+mp4-formats.workspace = true
+mp4-adapter.workspace = true
+media-core.workspace = true
+codec-common.workspace = true
+hls-formats.workspace = true
+dash-formats.workspace = true
+codec-h264.workspace = true
+codec-h26x.workspace = true
+codec-hevc.workspace = true
+codec-av1.workspace = true
+codec-vp8.workspace = true
+codec-vp9.workspace = true
+codec-aac.workspace = true
+codec-opus.workspace = true
+rtp-formats = { workspace = true, features = ["codecs"] }
+rtsp-formats.workspace = true
+sdp-formats.workspace = true
+stun-formats.workspace = true
+turn-formats.workspace = true

@@ -60,7 +60,7 @@ impl Column<'_> {
         let frame = self.entry.point.id;
         let current = self.current
             && match field {
-                Some(TimingField::Packet(_) | TimingField::Http(_))
+                Some(TimingField::Packet(_) | TimingField::Wire(_))
                     if self.entry.transport.len() > 2 =>
                 {
                     self.entry

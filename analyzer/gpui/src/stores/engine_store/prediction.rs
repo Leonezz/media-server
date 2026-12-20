@@ -6,12 +6,12 @@ use std::sync::{
 };
 
 use analyzer_app::{ReconstructionSelection, SessionState};
-use analyzer_core::{
-    SourceId,
+use analyzer_core::SourceId;
+use analyzer_decode::{DecodeState, PredictionError};
+use analyzer_playback::{
     dependencies::{DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits},
     prediction::PredictionTrace,
 };
-use analyzer_decode::{DecodeState, PredictionError};
 use analyzer_runtime::{
     Export,
     decode::DecodeKey,
@@ -267,7 +267,11 @@ impl EngineStore {
         let session = self.active_tab().session.clone();
         self.run_dependencies(
             graph.limits,
-            move |stop| trace_input(&session, &graph, input, || stop.load(Ordering::Relaxed)),
+            move |stop| {
+                trace_input(crate::playback(), &session, &graph, input, || {
+                    stop.load(Ordering::Relaxed)
+                })
+            },
             cx,
         );
     }
@@ -294,9 +298,14 @@ impl EngineStore {
         self.run_dependencies(
             limits,
             move |stop| {
-                trace_dependencies(&session, &trace, component, limits, || {
-                    stop.load(Ordering::Relaxed)
-                })
+                trace_dependencies(
+                    crate::playback(),
+                    &session,
+                    &trace,
+                    component,
+                    limits,
+                    || stop.load(Ordering::Relaxed),
+                )
             },
             cx,
         );
@@ -423,7 +432,7 @@ impl EngineStore {
             .prediction_replay
             .take()
             .map(|(_, decoder)| decoder)
-            .unwrap_or_default();
+            .unwrap_or_else(|| crate::playback().video());
         self.prediction = Some(view);
         cx.spawn(async move |this, cx| {
             let (result, decoder) = cx
@@ -454,10 +463,10 @@ impl EngineStore {
 #[cfg(test)]
 mod tests {
     use analyzer_app::{AppCommand, PreparedSession};
-    use analyzer_core::{
-        ByteSource, EntityAnchor, FrameId, InputFormat, SessionBuilder, SessionOrigin, ingest,
+    use analyzer_decode::{ChannelView, VideoDecoder};
+    use analyzer_inputs::{
+        ByteSource, EntityAnchor, FrameId, SessionBuilder, SessionOrigin, ingest,
     };
-    use analyzer_decode::{ChannelView, HybridVideoDecoder, VideoDecoder};
     use analyzer_runtime::decode::DecodeMode;
 
     use super::*;
@@ -495,9 +504,13 @@ mod tests {
         let bytes = include_bytes!("../../../../decode/tests/translation.h265");
         let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
         let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
-        let mut builder =
-            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
-        let input = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut builder = SessionBuilder::new(
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+            SessionOrigin::LiveTransport,
+        );
+        let input = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         let mut store = EngineStore::new(vec![("live".into(), None, PreparedSession::new(input))]);
         store
             .engine
@@ -506,8 +519,11 @@ mod tests {
         let session = store.active_tab().session.clone();
         let view = store.active_prediction().unwrap();
         let id = view.key.frame_id;
-        let state = HybridVideoDecoder::new().decode_frame(&session, id);
-        let trace = HybridVideoDecoder::new()
+        let state = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id);
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, state.frame().unwrap(), view.point, || false)
             .unwrap();
         let component = view.selection.component;
@@ -517,7 +533,15 @@ mod tests {
             depth: 1,
             ..Limits::default()
         };
-        let deeper = trace_dependencies(&session, &trace, component, limits, || false).unwrap();
+        let deeper = trace_dependencies(
+            crate::playback(),
+            &session,
+            &trace,
+            component,
+            limits,
+            || false,
+        )
+        .unwrap();
         store.finish_prediction(Ok(trace));
         store
             .prediction
@@ -560,8 +584,11 @@ mod tests {
                 .error
                 .is_none()
         );
-        store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source.clone(), &mut draft));
+        store.engine.active_tab_mut().session = Arc::new(
+            builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap(),
+        );
         store.finish_dependencies(&next, Ok(deeper.clone()));
         assert_eq!(depth(&store), 1);
         let original = store
@@ -576,7 +603,7 @@ mod tests {
             operation: 0,
             edge: 0,
         };
-        let path = trace_input(&session, &original, chosen, || false).unwrap();
+        let path = trace_input(crate::playback(), &session, &original, chosen, || false).unwrap();
         let state = &mut store.prediction.as_mut().unwrap().dependencies;
         state.selected = 1;
         state.publish(Ok(path));
@@ -589,7 +616,7 @@ mod tests {
         draft.frames[3].is_corrupted = true;
         builder.reset_diagnostics();
         store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source, &mut draft));
+            Arc::new(builder.snapshot_appended(source, &mut draft).unwrap());
         store.finish_dependencies(&damaged, Ok(deeper));
         assert!(store.prediction.is_none());
         assert!(damaged.load(Ordering::Relaxed));
@@ -600,9 +627,13 @@ mod tests {
         let bytes = include_bytes!("../../../../decode/tests/translation.h265");
         let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
         let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
-        let mut builder =
-            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
-        let session = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut builder = SessionBuilder::new(
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+            SessionOrigin::LiveTransport,
+        );
+        let session = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         let mut store =
             EngineStore::new(vec![("live".into(), None, PreparedSession::new(session))]);
         let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(id)));
@@ -620,14 +651,17 @@ mod tests {
         store.finish_prediction(Err("Late".into()));
         assert!(store.prediction.is_none());
         begin(&mut store);
-        store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source.clone(), &mut draft));
+        store.engine.active_tab_mut().session = Arc::new(
+            builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap(),
+        );
         store.reconcile_prediction();
         assert!(store.active_prediction().is_some());
         draft.frames[3].is_corrupted = true;
         builder.reset_diagnostics();
         store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source, &mut draft));
+            Arc::new(builder.snapshot_appended(source, &mut draft).unwrap());
         store.finish_prediction(Err("Invalidated".into()));
         assert!(store.prediction.is_none());
     }

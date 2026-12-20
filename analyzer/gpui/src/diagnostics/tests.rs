@@ -1,7 +1,7 @@
 use std::fs;
 
 use analyzer_app::{AppCommand, DecodeGen, SessionId};
-use analyzer_core::{AnalysisSession, FrameKind};
+use analyzer_core::FrameKind;
 use analyzer_decode::{ChannelView, build_decodable_demo_flv_bytes};
 use analyzer_runtime::decode::{DecodeJob, DecodeKey, DecodeMode, DecodeQueue};
 use gpui::profiler::{
@@ -37,7 +37,7 @@ fn capture_filters_logs_and_strings_without_suppressing_its_own_trace_spans() {
         let _command = command(
             &AppCommand::StartLiveCapture {
                 url: "https://secret.example/token".into(),
-                protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+                protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
                 strip_transport: true,
             },
             SessionId(4),
@@ -114,7 +114,8 @@ fn real_decode_queue_distinguishes_coalescing_and_stale_delivery() {
     let recorder = Recorder::default();
     let (_, rx) = listen(&recorder, 40);
     let session = Arc::new(
-        AnalysisSession::from_bytes("test.flv", build_decodable_demo_flv_bytes(), None).unwrap(),
+        analyzer_inputs::Inputs::from_bytes("test.flv", build_decodable_demo_flv_bytes(), None)
+            .unwrap(),
     );
     let key = DecodeKey {
         session_id: SessionId(42),
@@ -140,7 +141,7 @@ fn real_decode_queue_distinguishes_coalescing_and_stale_delivery() {
     tracing::subscriber::with_default(
         tracing_subscriber::registry().with(recorder.layer()),
         || {
-            let mut queue = DecodeQueue::default();
+            let mut queue = DecodeQueue::new(analyzer_decode::playback());
             queue.enqueue(key, session.clone(), None);
             let done = run(queue.next_job(key.session_id).unwrap());
             for generation in [2, 3] {

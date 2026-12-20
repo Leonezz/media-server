@@ -10,13 +10,15 @@ repository.workspace = true
 diagnostics = ["dep:tracing"]
 
 [dependencies]
+yams-diagnostics.workspace = true
+analyzer-playback.workspace = true
 analyzer-app.workspace = true
 analyzer-core.workspace = true
-analyzer-decode.workspace = true
-analyzer-live.workspace = true
 image.workspace = true
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-yams-diagnostics.workspace = true
+analyzer-decode.workspace = true
+analyzer-live.workspace = true
+analyzer-inputs.workspace = true
 tempfile.workspace = true

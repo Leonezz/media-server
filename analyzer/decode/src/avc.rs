@@ -1,5 +1,7 @@
 //! OpenH264 preview and optional macroblock reconstruction share one AVC replay.
 
+use crate::CodecBlocks;
+use analyzer_inputs::DecoderParameters;
 mod blocks;
 mod deblock;
 mod inputs;
@@ -11,9 +13,9 @@ use crate::{
     BlockError, DecodedVideoFrame, MAX_ANALYSIS_RECORDS, PredictionError, VideoError,
     errors::VideoIssue, video::DecodePurpose,
 };
-use analyzer_core::{
-    AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame,
-    PictureDetails, SourceId, SubUnitKind, TrackId, ingest::pcap::h264_units,
+use analyzer_inputs::{
+    AnalysisSession, ByteBacking, FrameId, FrameKind, MediaFrame, PictureDetails, SourceId,
+    SubUnitKind, TrackId, ingest::pcap::h264_units,
 };
 pub use blocks::{AvcBlock, AvcBlockMap};
 use codec_h264::{
@@ -54,8 +56,8 @@ struct Replay {
     inspection: Option<Result<Reconstructor, BlockError>>,
 }
 
-impl AvcDecoder {
-    pub(crate) fn repeat_probe(
+impl crate::video::PictureDecoder for AvcDecoder {
+    fn repeat_probe(
         &mut self,
         session: &AnalysisSession,
         target: &MediaFrame,
@@ -108,7 +110,7 @@ impl AvcDecoder {
         Ok(true)
     }
 
-    pub(crate) fn decode(
+    fn decode(
         &mut self,
         session: &AnalysisSession,
         target: &MediaFrame,
@@ -162,7 +164,7 @@ impl AvcDecoder {
                         .map_err(|error| error.at(target.id, "avc.init"))?,
                     rtp_parameters: matches!(
                         session.format,
-                        InputFormat::Pcap | InputFormat::PcapNg
+                        analyzer_inputs::formats::PCAP | analyzer_inputs::formats::PCAP_NG
                     )
                     .then(AvcParameterSets::default),
                     source: session.source_id,
@@ -319,7 +321,7 @@ impl Replay {
                         || (self.output.next_input < request.read_ahead_end
                             && !target.is_corrupted
                             && frame.kind == FrameKind::VideoDelta
-                            && frame.codec == CodecKind::H264
+                            && frame.codec == analyzer_inputs::codecs::AVC
                             && !frame.is_corrupted))
             });
             let keep = |id: FrameId| {
@@ -353,7 +355,7 @@ impl Replay {
                 }
                 continue;
             }
-            if frame.codec != CodecKind::H264 {
+            if frame.codec != analyzer_inputs::codecs::AVC {
                 permanent();
                 return Err(
                     VideoIssue::Invalid("Incompatible codec in AVC stream").at(id, "avc.input")
@@ -420,7 +422,7 @@ fn inspect_picture(
     if !selected && !picture.is_reference {
         return Ok(None);
     }
-    let PictureDetails::Avc { prediction_poc, .. } = picture.details else {
+    let PictureDetails::FrameNumber { prediction_poc, .. } = picture.details else {
         return Err(Invalid("Missing AVC picture order count"));
     };
     let [slice] = picture.slices.as_slice() else {
@@ -480,7 +482,7 @@ fn append_access_unit(
                     session.source.slice_bytes(layer_range)?
                 }
                 ByteBacking::Reassembled { bytes, .. } => bytes,
-                ByteBacking::Redacted { .. } | ByteBacking::Http { .. } => {
+                ByteBacking::Redacted { .. } | ByteBacking::Transport { .. } => {
                     return Err("Unavailable AVC RTP payload".into());
                 }
             };
@@ -507,7 +509,7 @@ fn append_access_unit(
         for sub in session.sub_units_of(frame.id) {
             let bytes = session.source.slice(sub.byte_range.clone())?;
             match sub.kind {
-                SubUnitKind::AvcDecoderConfig => {
+                analyzer_inputs::units::AVC_DECODER_CONFIG => {
                     for (kind, _, range) in
                         AvcDecoderConfigurationRecord::parameter_set_ranges(bytes)
                     {
@@ -519,7 +521,10 @@ fn append_access_unit(
                     }
                     break;
                 }
-                SubUnitKind::H264Nalu { .. } => append(bytes),
+                SubUnitKind::Tagged {
+                    schema: analyzer_inputs::units::H264_NALU,
+                    ..
+                } => append(bytes),
                 _ => {}
             }
         }

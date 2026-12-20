@@ -1,7 +1,7 @@
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackKind};
 
 use crate::{
-    errors::{VideoError, VideoIssue},
+    errors::VideoIssue,
     frame::DecodedVideoFrame,
     traits::{DecodeState, VideoDecoder},
 };
@@ -74,7 +74,7 @@ impl VideoDecoder for DiagnosticSoftwareDecoder {
         );
 
         if corrupted {
-            let reason = VideoError::damaged(frame);
+            let reason = crate::errors::VideoIssue::damaged(frame);
             DecodeState::CorruptedBestEffort { frame: yuv, reason }
         } else {
             DecodeState::Ready(yuv)

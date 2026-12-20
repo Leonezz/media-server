@@ -109,13 +109,13 @@ impl FieldRegistry {
                         key: "frame.codec",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Str,
-                        description: "Short codec identifier (h264, hevc, av1, vp8, vp9, aac, opus)",
+                        description: "Codec identifier of the encoded record",
                         example: "frame.codec == \"h264\"",
-                        enum_values: &["h264", "hevc", "av1", "vp8", "vp9", "aac", "opus"],
+                        enum_values: &[],
                     },
                     eval: |frame, _| {
                         Some(FieldValue::Str(
-                            frame.codec.short_name().to_ascii_lowercase(),
+                            frame.codec.id()?.0.as_str().to_ascii_lowercase(),
                         ))
                     },
                 },
@@ -181,7 +181,7 @@ impl FieldRegistry {
                         key: "frame.poc",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Int,
-                        description: "H.264 or HEVC picture order count within the coded sequence",
+                        description: "Picture order count within the coded sequence",
                         example: "frame.poc == 2",
                         enum_values: &[],
                     },
@@ -194,7 +194,7 @@ impl FieldRegistry {
                         key: "frame.reference",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Bool,
-                        description: "Reference picture in H.264 or the current HEVC temporal sub-layer",
+                        description: "Reference picture in the current layer",
                         example: "frame.reference == true",
                         enum_values: &["true", "false"],
                     },
@@ -209,7 +209,7 @@ impl FieldRegistry {
                         key: "frame.missing_refs",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Int,
-                        description: "Unavailable active L0/L1 slots across slices, excluding skipped HEVC RASLs",
+                        description: "Unavailable active L0/L1 slots across slices, excluding skipped leading pictures",
                         example: "frame.missing_refs > 0",
                         enum_values: &[],
                     },
@@ -337,7 +337,7 @@ impl FieldRegistry {
                         category: FieldCategory::Syntax,
                         value_type: FieldValueType::Dynamic,
                         description: "Dynamic lookup into the inspected protocol/bitstream SyntaxTree",
-                        example: "syntax.nal_unit_type == 5",
+                        example: "syntax.unit[0].type == 5",
                         enum_values: &[],
                     },
                     eval: |_, _| None,
@@ -359,7 +359,10 @@ impl FieldRegistry {
         session: &AnalysisSession,
     ) -> Option<FieldValue> {
         if let Some(node_path) = field.strip_prefix("syntax.") {
-            return eval_syntax_field(node_path, frame, session);
+            return match lookup_syntax(node_path, frame, session) {
+                SyntaxLookup::Value(v) => Some(v),
+                SyntaxLookup::Missing | SyntaxLookup::Ambiguous => None,
+            };
         }
         self.builtins
             .iter()
@@ -369,6 +372,12 @@ impl FieldRegistry {
 
     /// Suggest matching field descriptors or enum values given a partial filter expression.
     pub fn suggest(&self, query: &str) -> Vec<FieldSuggestion> {
+        self.suggest_for(query, &[])
+    }
+
+    /// Codec completions come from declared track identities, including
+    /// records for which the host has no preview decoder.
+    pub fn suggest_for(&self, query: &str, tracks: &[crate::MediaTrack]) -> Vec<FieldSuggestion> {
         let mut clause_start = 0usize;
         for delim in ["&&", "||", "("] {
             if let Some(pos) = query.rfind(delim) {
@@ -408,22 +417,34 @@ impl FieldRegistry {
                 .builtins
                 .iter()
                 .find(|e| e.descriptor.key == field_name)
-                && !entry.descriptor.enum_values.is_empty()
+                && (!entry.descriptor.enum_values.is_empty() || field_name == "frame.codec")
             {
+                let mut names = Vec::new();
+                if field_name == "frame.codec" {
+                    for track in tracks {
+                        if let Some(id) = track.codec.id() {
+                            names.push(id.0.as_str().to_ascii_lowercase());
+                        }
+                    }
+                    names.sort_unstable();
+                    names.dedup();
+                }
                 return entry
                     .descriptor
                     .enum_values
                     .iter()
+                    .copied()
+                    .chain(names.iter().map(String::as_str))
                     .filter(|val| {
                         val_needle.is_empty() || val.to_ascii_lowercase().starts_with(&val_needle)
                     })
                     .map(|val| {
                         let insert_token = match entry.descriptor.value_type {
-                            FieldValueType::Bool => (*val).to_owned(),
+                            FieldValueType::Bool => val.to_owned(),
                             _ => format!("\"{val}\""),
                         };
                         FieldSuggestion {
-                            key: (*val).to_owned(),
+                            key: val.to_owned(),
                             insert_text: format!("{prefix_before_val}{insert_token}"),
                             category: entry.descriptor.category,
                             value_type: entry.descriptor.value_type,
@@ -475,32 +496,103 @@ impl FieldRegistry {
     }
 }
 
-fn eval_syntax_field(
-    node_path: &str,
-    frame: &MediaFrame,
-    session: &AnalysisSession,
-) -> Option<FieldValue> {
-    if node_path.is_empty() {
+/// Unqualified lookups never silently choose between different occurrences.
+/// Unit indices are local to the current record, not session-wide IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyntaxLookup {
+    Missing,
+    Ambiguous,
+    Value(FieldValue),
+}
+
+pub(crate) fn split_unit(path: &str) -> Option<(Option<usize>, &str)> {
+    let Some(tail) = path.strip_prefix("unit[") else {
+        return Some((None, path));
+    };
+    let (index, field) = tail.split_once("].")?;
+    if field.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let stack = session.resolve_lineage(EntityAnchor::Frame(frame.id));
-    for slot in &stack.slots {
-        for node in &slot.siblings {
-            let Ok(view) = inspect_lineage_node(session, node) else {
+    Some((Some(index.parse().ok()?), field))
+}
+
+pub fn lookup_syntax(path: &str, frame: &MediaFrame, session: &AnalysisSession) -> SyntaxLookup {
+    let Some((index, path)) = split_unit(path) else {
+        return SyntaxLookup::Missing;
+    };
+    let unit = if let Some(index) = index {
+        let Some(id) = frame.sub_units.get(index) else {
+            return SyntaxLookup::Missing;
+        };
+        Some(*id)
+    } else {
+        None
+    };
+    let Some(leaf) = path.rsplit('.').next().filter(|s| !s.is_empty()) else {
+        return SyntaxLookup::Missing;
+    };
+    let anchor = unit.map_or(EntityAnchor::Frame(frame.id), EntityAnchor::SubUnit);
+    let stack = session.resolve_lineage(anchor);
+    let mut hit = None;
+    for node in stack.slots.iter().flat_map(|s| &s.siblings) {
+        if unit.is_some() && node.sub_unit_id != unit {
+            continue;
+        }
+        let Ok(view) = inspect_lineage_node(session, node) else {
+            continue;
+        };
+        let query = view
+            .tree
+            .root()
+            .and_then(|r| path.strip_prefix(r.name())?.strip_prefix('.'))
+            .unwrap_or(path);
+        for field in view.tree.nodes.iter().skip(1) {
+            if field.display_name() != leaf {
+                continue;
+            }
+            let full = view.tree.node_path(field.id);
+            if full != query
+                && !full
+                    .strip_suffix(query)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+            {
+                continue;
+            }
+            let Some(value) = syntax_value_to_field(&field.value) else {
                 continue;
             };
-            if let Some(found) = view.tree.find_by_path(node_path) {
-                return syntax_value_to_field(&found.value);
+            // The same physical field can appear both mounted in a packet and
+            // in its unit tree. Separate buffers and derived values do not alias.
+            let span = match &view.backing {
+                crate::ByteBacking::StreamSlice { layer_range, .. }
+                    if field.span.start != field.span.end =>
+                {
+                    let start = (layer_range.start as u128) * 8;
+                    Some((
+                        start + u128::from(field.span.start.to_wire_bits()),
+                        start + u128::from(field.span.end.to_wire_bits()),
+                    ))
+                }
+                _ => None,
+            };
+            match &hit {
+                Some((previous, old)) if span.is_some() && *previous == span && *old == value => {
+                    continue;
+                }
+                Some(_) => return SyntaxLookup::Ambiguous,
+                None => hit = Some((span, value)),
             }
         }
     }
-    None
+    hit.map_or(SyntaxLookup::Missing, |(_, value)| {
+        SyntaxLookup::Value(value)
+    })
 }
 
 fn syntax_value_to_field(value: &SyntaxValue) -> Option<FieldValue> {
     match value {
         SyntaxValue::Bool(v) => Some(FieldValue::Bool(*v)),
-        SyntaxValue::UInt(v) => Some(FieldValue::Int(i64::try_from(*v).unwrap_or(i64::MAX))),
+        SyntaxValue::UInt(v) => Some(FieldValue::Int(i64::try_from(*v).ok()?)),
         SyntaxValue::Int(v) => Some(FieldValue::Int(*v)),
         SyntaxValue::Float(v) => Some(FieldValue::Str(format!("{v}"))),
         SyntaxValue::Text(s) => Some(FieldValue::Str(s.to_string())),
@@ -508,61 +600,5 @@ fn syntax_value_to_field(value: &SyntaxValue) -> Option<FieldValue> {
         | SyntaxValue::Incomplete
         | SyntaxValue::BytesRange { .. }
         | SyntaxValue::OmittedRange { .. } => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::demo::build_demo_flv_bytes;
-
-    #[test]
-    fn field_registry_evaluates_builtin_and_syntax_fields() {
-        let session = AnalysisSession::from_bytes("demo.flv", build_demo_flv_bytes(), None)
-            .expect("demo session builds");
-        let frame = session.frames.first().expect("demo has frames");
-        let registry = FieldRegistry::builtin();
-
-        assert_eq!(
-            registry.eval("track.kind", frame, &session),
-            Some(FieldValue::Str("script".to_owned()))
-        );
-
-        let suggestions = registry.suggest("frame.");
-        assert!(suggestions.iter().any(|s| s.key == "frame.pts"));
-        assert!(suggestions.iter().any(|s| s.key == "frame.size"));
-
-        // Enum & bool value completion after operator
-        let type_vals = registry.suggest("frame.type == ");
-        assert!(
-            type_vals
-                .iter()
-                .any(|s| s.key == "key" && s.insert_text == "frame.type == \"key\"")
-        );
-        let key_prefix = registry.suggest("frame.type == \"k");
-        assert_eq!(key_prefix.len(), 1);
-        assert_eq!(key_prefix[0].insert_text, "frame.type == \"key\"");
-
-        let bool_vals = registry.suggest("frame.has_issue == ");
-        assert!(
-            bool_vals
-                .iter()
-                .any(|s| s.insert_text == "frame.has_issue == true")
-        );
-
-        let multi = registry.suggest("frame.codec == \"h264\" && frame.t");
-        assert!(multi.iter().any(|s| s.key == "frame.type"
-            && s.insert_text == "frame.codec == \"h264\" && frame.type == "));
-
-        // Ensure syntax.* dynamic lookup traverses inspected lineage nodes cleanly.
-        let has_avc_profile = session.frames.iter().any(|f| {
-            registry.eval("syntax.AVCProfileIndication", f, &session) == Some(FieldValue::Int(100))
-        });
-        assert!(has_avc_profile);
-        // Also verify filter integration with dynamic syntax.* expression.
-        let expr = crate::filter::FilterExpr::parse("syntax.AVCProfileIndication == 100")
-            .unwrap()
-            .unwrap();
-        assert!(session.frames.iter().any(|f| expr.matches(f, &session)));
     }
 }

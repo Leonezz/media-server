@@ -845,13 +845,13 @@ mod tests {
 
     #[test]
     fn overview_helpers_distinguish_healthy_long_gop_from_grouped_mixed_issues() {
-        use analyzer_core::{
-            AnalysisSession, ByteSource, FrameKind, InputFormat, MediaFrame, SessionBuilder,
-            SessionOrigin, TrackId, demo, ingest,
+        use analyzer_inputs::{
+            ByteSource, FrameKind, MediaFrame, SessionBuilder, SessionOrigin, TrackId, demo, ingest,
         };
         let make_tab = |late_error: bool, add_pts_gaps: bool| {
-            let demo = AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
-                .unwrap();
+            let demo =
+                analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                    .unwrap();
             let key = demo
                 .frames
                 .iter()
@@ -906,8 +906,10 @@ mod tests {
             if late_error {
                 push(ts + 50, FrameKind::VideoDelta, true);
             }
-            let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
-                .finish(ByteSource::from_bytes("gop.flv", Vec::new().into()), draft);
+            let session =
+                SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+                    .finish(ByteSource::from_bytes("gop.flv", Vec::new().into()), draft)
+                    .unwrap();
             SessionState::new(
                 analyzer_app::SessionId(1),
                 "rec".into(),

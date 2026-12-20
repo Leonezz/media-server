@@ -6,7 +6,7 @@ use std::{cell::Cell, rc::Rc};
 
 use crate::{components::segmented, design::colors, stores::AppServices};
 use analyzer_app::ReconstructionSelection;
-use analyzer_core::reconstruction::Component;
+use analyzer_playback::reconstruction::Component;
 use gpui::{
     App, BorderStyle, Bounds, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Pixels, Point, Styled, TextAlign, Window, canvas, div, fill, outline, point, px, rgb, size,

@@ -1,0 +1,148 @@
+use std::path::Path;
+
+use codec_aac::adts::AdtsHeader;
+use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
+use codec_h26x::annexb::start_code_len;
+use codec_hevc::nalu::HevcNaluType;
+use wire_codec::{ByteReader, WireDecode};
+
+use crate::{AnalyzerResult, ByteSource, IndexObserver, formats::*, ingest::*};
+pub use analyzer_core::detect::*;
+
+pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
+    readers().detect(bytes, path)
+}
+
+fn annex_b(bytes: &[u8], hevc: bool) -> bool {
+    let prefix = start_code_len(bytes);
+    prefix != 0
+        && bytes
+            .get(prefix)
+            .is_some_and(|b| HevcNaluType::is_parameter_set_header(*b) == hevc)
+}
+fn av1_obu(bytes: &[u8]) -> bool {
+    Av1ObuHeader::decode(&mut ByteReader::new(bytes)).is_ok_and(|header| {
+        header.has_size_field
+            && matches!(
+                header.obu_type,
+                Av1ObuType::SequenceHeader
+                    | Av1ObuType::TemporalDelimiter
+                    | Av1ObuType::FrameHeader
+                    | Av1ObuType::Frame
+            )
+    })
+}
+
+fn read_flv(
+    source: &ByteSource,
+    observer: &mut dyn IndexObserver,
+    publish: &mut PrefixPublisher<'_, IngestDraft>,
+) -> AnalyzerResult<IngestDraft> {
+    flv::read_tags(source, |end, draft| publish(end, draft, observer))
+}
+
+pub fn readers() -> Readers<'static, IngestDraft> {
+    static BUILTINS: &[FormatReader<IngestDraft>] = &[
+        FormatReader {
+            signature: |b| b.starts_with(b"FLV"),
+            extension: |e| e == "flv",
+            format: FLV,
+            heuristic: |_| false,
+            read: Read::Progressive(read_flv),
+        },
+        FormatReader {
+            signature: |b| b.starts_with(b"DKIF"),
+            extension: |e| e == "ivf",
+            ..FormatReader::new(IVF, ivf::ingest_ivf_observed)
+        },
+        FormatReader {
+            signature: |b| b.starts_with(&[0x0a, 0x0d, 0x0d, 0x0a]),
+            extension: |e| e == "pcapng",
+            ..FormatReader::new(PCAP_NG, pcap::ingest_pcapng_observed)
+        },
+        FormatReader {
+            signature: |b| {
+                matches!(
+                    b.get(..4),
+                    Some(
+                        [0xd4, 0xc3, 0xb2, 0xa1]
+                            | [0xa1, 0xb2, 0xc3, 0xd4]
+                            | [0x4d, 0x3c, 0xb2, 0xa1]
+                            | [0xa1, 0xb2, 0x3c, 0x4d]
+                    )
+                )
+            },
+            extension: |e| e == "pcap",
+            ..FormatReader::new(PCAP, pcap::ingest_pcap_observed)
+        },
+        FormatReader {
+            signature: |bytes| mp4_adapter::demux::looks_like_mp4(bytes),
+            extension: |e| mp4_adapter::Mp4FileKind::from_extension(e).is_some(),
+            ..FormatReader::new(MP4, mp4::ingest_observed)
+        },
+        FormatReader {
+            signature: looks_like_rtsp,
+            extension: |e| e == "rtsp",
+            ..FormatReader::new(RTSP, signaling::ingest_rtsp_observed)
+        },
+        FormatReader {
+            signature: looks_like_sdp,
+            extension: |e| e == "sdp",
+            ..FormatReader::new(SDP, |s, _| signaling::ingest_sdp(s))
+        },
+        FormatReader {
+            heuristic: |b| annex_b(b, false),
+            extension: |e| matches!(e, "h264" | "264" | "avc"),
+            ..FormatReader::new(AVC_ANNEX_B, |s, o| {
+                annexb::ingest_annexb_observed(s, false, o)
+            })
+        },
+        FormatReader {
+            heuristic: |b| annex_b(b, true),
+            extension: |e| matches!(e, "h265" | "265" | "hevc"),
+            ..FormatReader::new(HEVC_ANNEX_B, |s, o| {
+                annexb::ingest_annexb_observed(s, true, o)
+            })
+        },
+        FormatReader {
+            heuristic: |b| b.len() >= AdtsHeader::LEN && AdtsHeader::has_syncword(b),
+            extension: |e| matches!(e, "aac" | "adts"),
+            ..FormatReader::new(ADTS, adts::ingest_aac_adts_observed)
+        },
+        FormatReader {
+            heuristic: av1_obu,
+            extension: |e| matches!(e, "obu" | "av1"),
+            ..FormatReader::new(AV1_OBU, av1::ingest_av1_obu_observed)
+        },
+    ];
+    Readers::try_new(BUILTINS).expect("distinct built-in reader IDs")
+}
+
+fn looks_like_rtsp(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(64)];
+    let Ok(s) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    const RTSP_STARTS: &[&str] = &[
+        "RTSP/1.0",
+        "OPTIONS ",
+        "DESCRIBE ",
+        "ANNOUNCE ",
+        "SETUP ",
+        "PLAY ",
+        "PAUSE ",
+        "TEARDOWN ",
+        "GET_PARAMETER ",
+        "SET_PARAMETER ",
+        "RECORD ",
+    ];
+    RTSP_STARTS.iter().any(|p| s.starts_with(p))
+}
+
+fn looks_like_sdp(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(16)];
+    let Ok(s) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    s.starts_with("v=0\r\n") || s.starts_with("v=0\n")
+}

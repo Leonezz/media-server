@@ -26,7 +26,7 @@ impl InspectorPresenter for RawTextPresenter {
         let text = std::str::from_utf8(&ctx.view.raw_bytes).unwrap_or("<non-utf8>");
         let hl_range = ctx.selected_node.map(|node| node.span.byte_range());
 
-        let is_http = matches!(ctx.view.backing, ByteBacking::Http { .. });
+        let is_transport = matches!(ctx.view.backing, ByteBacking::Transport { .. });
         let mut offset = 0usize;
         let mut lines = Vec::new();
         for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
@@ -114,11 +114,11 @@ impl InspectorPresenter for RawTextPresenter {
                                     })
                                     .child(line),
                             )
-                            .when(is_http && !delimiter.is_empty(), |el| {
+                            .when(is_transport && !delimiter.is_empty(), |el| {
                                 let svc = ctx.services.clone();
                                 el.child(
                                     div()
-                                        .id(("http-eol", idx))
+                                        .id(("transport-eol", idx))
                                         .flex_none()
                                         .text_color(colors::config())
                                         .text_size(px(10.))

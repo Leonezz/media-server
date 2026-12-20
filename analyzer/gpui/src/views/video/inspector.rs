@@ -6,7 +6,7 @@ use crate::{
 };
 use analyzer_app::{AnalysisView, ReferenceSlot};
 use analyzer_core::FrameId;
-use analyzer_decode::{BlockDetails, VideoBlock};
+use analyzer_playback::model::VideoBlock;
 use gpui::Div;
 use rust_i18n::t;
 
@@ -99,6 +99,46 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                 interactive && locked && matches!(state, Some(DecodeState::Ready(_))),
                 cx,
             ));
+        } else if let Some(region) = frame
+            .blocks
+            .as_ref()
+            .and_then(|map| map.region_at(pixel.x, pixel.y))
+        {
+            let rect = region.rect;
+            let mut section = group()
+                .child(heading(format!("{} #{}", region.label, region.index)))
+                .child(value(
+                    t!("pixel_unit"),
+                    format!(
+                        "{} × {} @ ({}, {})",
+                        rect.width, rect.height, rect.x, rect.y
+                    ),
+                ));
+            if let Some(unit) = region
+                .unit
+                .and_then(|u| store.active_tab().session.sub_unit(u))
+                .filter(|u| u.frame_id == id)
+            {
+                let svc = services.clone();
+                let anchor = EntityAnchor::SubUnit(unit.id);
+                section = section.child(
+                    Button::new("inspect-region-unit")
+                        .xsmall()
+                        .outline()
+                        .label(unit.label.clone())
+                        .on_click(move |_, w, cx| {
+                            svc.dispatch(
+                                AppCommand::OpenInView {
+                                    view: AnalysisView::Bitstream,
+                                    anchor,
+                                },
+                                Some(w),
+                                cx,
+                            )
+                        }),
+                );
+            }
+            content = content.child(section);
         }
     } else {
         content = content.child(probe.child(note(if interactive {
@@ -135,10 +175,7 @@ fn block_details(
     let slice = session
         .picture_references(id)
         .and_then(|p| p.slices.get(b.slice_index));
-    let title = match b.details {
-        BlockDetails::Avc { .. } => t!("pixel_macroblock", address = b.address).into_owned(),
-        BlockDetails::Hevc { .. } => format!("CTU #{}", b.address),
-    };
+    let title = analyzer_app::block_title(&b);
     let mut section = group()
         .child(heading(title))
         .child(value(t!("pixel_prediction"), format!("{:?}", b.mode)))

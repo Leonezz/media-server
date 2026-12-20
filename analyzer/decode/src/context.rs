@@ -1,17 +1,17 @@
 //! A bounded PCM timeline and its multiframe waveform and spectrogram.
+use analyzer_playback::Playback;
+pub use analyzer_playback::{AudioChannelPlot, AudioContext, AudioSpan};
 use std::{
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use analyzer_core::{AnalysisSession, CodecKind, FrameId, FrameKind, MediaFrame, TrackId};
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, TrackId};
 use yams_diagnostics::{
     ContextError, Diagnostic, Reason, ResultExt, find_source, frame, reason, with_context,
 };
 
-use crate::{
-    AudioDecoder, DecodeError, DecodedAudioChunk, SessionAudioDecoder, spectrum::SpectrumAnalyzer,
-};
+use crate::{AudioDecoder, DecodeError, DecodedAudioChunk, spectrum::SpectrumAnalyzer};
 
 const FFT_SIZE: usize = 1024;
 const MAX_COLUMNS: usize = 2048;
@@ -86,112 +86,6 @@ impl Diagnostic for AudioContextError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioSpan {
-    pub frame_id: FrameId,
-    /// Offset into the original access unit when its leading samples were
-    /// clipped by the time window or by an overlapping frame.
-    pub first_sample: usize,
-    /// Half-open sample range per channel, relative to the start of this context.
-    pub samples: Range<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AudioChannelPlot {
-    /// Signed extrema in equal per-channel time intervals, at most 8192.
-    pub waveform: Vec<(f32, f32)>,
-    /// Column-major, DC to Nyquist, 0..255 representing −96..0 dBFS.
-    /// Each column contains the peak of all overlapping Hann windows.
-    pub spectrogram: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AudioContext {
-    pub start_us: i64,
-    /// Interleaved samples. Only positions covered by spans were decoded.
-    pub pcm: DecodedAudioChunk,
-    pub spans: Vec<AudioSpan>,
-    /// Separate channel planes share a single sample clock. The view can
-    /// pool them for a heat map without losing the individual measurements.
-    pub channels: Vec<AudioChannelPlot>,
-    pub columns: usize,
-    pub bins: usize,
-    pub skipped: usize,
-}
-
-impl AudioContext {
-    pub fn samples(&self) -> usize {
-        self.pcm
-            .samples
-            .len()
-            .checked_div(usize::from(self.pcm.channels))
-            .unwrap_or(0)
-    }
-
-    pub fn frame_at(&self, sample: usize) -> Option<FrameId> {
-        self.frame_sample(sample).map(|(frame, _)| frame)
-    }
-
-    pub fn frame_sample(&self, sample: usize) -> Option<(FrameId, usize)> {
-        let i = self
-            .spans
-            .partition_point(|span| span.samples.end <= sample);
-        self.spans
-            .get(i)
-            .filter(|span| span.samples.contains(&sample))
-            .map(|span| {
-                (
-                    span.frame_id,
-                    span.first_sample + (sample - span.samples.start),
-                )
-            })
-    }
-
-    /// RMS of just the retained part of a frame. The interval never
-    /// includes the synthetic samples used for playback across a gap.
-    pub fn span_rms(&self, id: FrameId, channel: usize) -> Option<f32> {
-        let range = self.span(id)?;
-        let stride = usize::from(self.pcm.channels);
-        if channel >= stride || range.is_empty() || range.end > self.samples() {
-            return None;
-        }
-        let sum: f64 = self.pcm.samples[range.start * stride..range.end * stride]
-            .chunks_exact(stride)
-            .map(|s| f64::from(s[channel]).powi(2))
-            .sum();
-        Some((sum / range.len() as f64).sqrt() as f32)
-    }
-
-    pub fn frequency_hz(&self, bin: usize) -> Option<f64> {
-        if self.bins < 2 || bin >= self.bins || self.pcm.sample_rate == 0 {
-            return None;
-        }
-        Some(bin as f64 * f64::from(self.pcm.sample_rate) / (2. * (self.bins - 1) as f64))
-    }
-
-    /// Return the measured column containing this sample, never the
-    /// transport padding in a gap. Invert floor(i * samples / columns)
-    /// exactly, including the short columns at non-integer boundaries.
-    pub fn spectrum_at(&self, sample: usize, channel: usize) -> Option<&[u8]> {
-        self.frame_at(sample)?;
-        let count = self.samples();
-        if sample >= count || self.columns == 0 || self.bins == 0 {
-            return None;
-        }
-        let index = ((sample as u64 + 1) * self.columns as u64 - 1) / count as u64;
-        let offset = (index as usize).checked_mul(self.bins)?;
-        self.channels
-            .get(channel)?
-            .spectrogram
-            .get(offset..offset.checked_add(self.bins)?)
-    }
-
-    pub fn span(&self, id: FrameId) -> Option<Range<usize>> {
-        let i = self.spans.binary_search_by_key(&id, |s| s.frame_id).ok()?;
-        Some(self.spans[i].samples.clone())
-    }
-}
-
 fn check_cancelled(flag: &AtomicBool) -> Result<(), AudioContextError> {
     if flag.load(Ordering::Relaxed) {
         Err(AudioContextError::Cancelled)
@@ -221,6 +115,7 @@ impl Stamp {
 // Frame IDs, unlike PTS, are monotonic on a track. Stay on the selected side
 // of clock resets rather than sorting unrelated epochs into the same window.
 fn window(
+    playback: Playback,
     session: &AnalysisSession,
     selected: FrameId,
     seconds: u32,
@@ -232,7 +127,12 @@ fn window(
     if frame.kind != FrameKind::Audio {
         return Err(AudioContextError::NotAudio(selected));
     }
-    if !matches!(frame.codec, CodecKind::Aac | CodecKind::Opus) {
+    if frame
+        .codec
+        .id()
+        .and_then(|id| playback.audio_provider(id))
+        .is_none()
+    {
         return Err(AudioContextError::UnsupportedCodec(selected));
     }
     if !matches!(seconds, 1 | 5 | 10 | 30) {
@@ -297,11 +197,12 @@ fn window(
         // failure keep the indexed bounds. The timeline decodes this packet
         // in sequence and owns its failure and skip count.
         check_cancelled(cancelled)?;
-        if let Ok(chunk) = SessionAudioDecoder::default().decode_audio(session, last.id) {
+        if let Ok(chunk) = playback.audio().decode_audio(session, last.id) {
             let samples = chunk.samples.len() / usize::from(chunk.channels);
             let end = session
-                .mp4_record(last.id)
-                .and_then(|r| r.audible_samples.as_ref())
+                .queries()
+                .container()
+                .and_then(|projection| projection.audible_samples(last.id))
                 .map_or(samples, |r| r.end.min(samples));
             let duration = (end as i64 * 1_000_000) / i64::from(chunk.sample_rate);
             let end = last.us.saturating_add(duration).min(limit);
@@ -329,13 +230,14 @@ struct Timeline {
 }
 
 fn decode_window(
+    playback: Playback,
     session: &AnalysisSession,
     selected: FrameId,
     stamps: &[Stamp],
     bounds: Range<i64>,
     cancelled: &AtomicBool,
 ) -> Result<Timeline, AudioContextError> {
-    let mut decoder = SessionAudioDecoder::default();
+    let mut decoder = playback.audio();
     let mut start_us = stamps[0].us.max(bounds.start);
     let mut spans: Vec<AudioSpan> = Vec::new();
     let mut pcm = DecodedAudioChunk {
@@ -390,8 +292,9 @@ fn decode_window(
         let rate = pcm.sample_rate;
         let length = chunk.samples.len() / stride;
         let audible = session
-            .mp4_record(stamp.id)
-            .and_then(|r| r.audible_samples.as_ref());
+            .queries()
+            .container()
+            .and_then(|projection| projection.audible_samples(stamp.id));
         let first_sample = audible.map_or(0, |r| r.start.min(length));
         let end_sample = audible.map_or(length, |r| r.end.min(length));
         if end_sample <= first_sample {
@@ -470,7 +373,12 @@ fn decode_window(
     if let Some(last) = last_gap {
         let duration = session
             .frame(last.id)
-            .filter(|f| f.codec != CodecKind::Aac) // ADTS duration_ms drops fractional samples.
+            .filter(|f| {
+                f.codec
+                    .id()
+                    .and_then(|id| playback.audio_provider(id))
+                    .is_some_and(|p| p.exact_duration_ms)
+            })
             .and_then(|f| f.duration_ms)
             .filter(|&ms| ms > 0)
             .map_or(last_length as i64, |ms| {
@@ -603,19 +511,20 @@ fn analyze_channels(
 
 /// Analyze a PTS window around the selected packet, shifting it at track edges.
 pub fn analyze_audio_context(
+    playback: Playback,
     session: &AnalysisSession,
     selected: FrameId,
     seconds: u32,
     cancelled: &AtomicBool,
 ) -> Result<AudioContext, AudioContextError> {
     check_cancelled(cancelled)?;
-    let (stamps, bounds) = window(session, selected, seconds, cancelled)?;
+    let (stamps, bounds) = window(playback, session, selected, seconds, cancelled)?;
     let Timeline {
         start_us,
         pcm,
         spans,
         skipped,
-    } = decode_window(session, selected, &stamps, bounds, cancelled)?;
+    } = decode_window(playback, session, selected, &stamps, bounds, cancelled)?;
     let (channels, columns, bins) = analyze_channels(&pcm, &spans, cancelled)?;
     Ok(AudioContext {
         start_us,
@@ -630,7 +539,8 @@ pub fn analyze_audio_context(
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::demo::{DEMO_AAC_ADTS, build_demo_flv_bytes};
+    use analyzer_core::CodecKind;
+    use analyzer_inputs::demo::{DEMO_AAC_ADTS, build_demo_flv_bytes};
     use tokio_util::bytes::Bytes;
     use yams_diagnostics::DiagnosticReport;
 
@@ -638,13 +548,21 @@ mod tests {
     use crate::AudioError;
 
     fn analyze(session: &AnalysisSession, frame: FrameId) -> AudioContext {
-        analyze_audio_context(session, frame, 1, &AtomicBool::new(false)).unwrap()
+        analyze_audio_context(
+            crate::playback(),
+            session,
+            frame,
+            1,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     }
 
     #[test]
     fn edge_selections_use_the_full_duration_when_available() {
         let session =
-            AnalysisSession::from_bytes("long.aac", DEMO_AAC_ADTS.repeat(8).into(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("long.aac", DEMO_AAC_ADTS.repeat(8).into(), None)
+                .unwrap();
         let first = analyze(&session, FrameId(0));
         assert_eq!(first.start_us, 0);
         assert_eq!(first.samples(), 48_000);
@@ -664,7 +582,8 @@ mod tests {
     #[test]
     fn exact_sample_clock_and_clipped_window_are_bidirectional() {
         let session =
-            AnalysisSession::from_bytes("long.aac", DEMO_AAC_ADTS.repeat(8).into(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("long.aac", DEMO_AAC_ADTS.repeat(8).into(), None)
+                .unwrap();
         let center = FrameId(32);
         let context = analyze(&session, center);
         assert_eq!(
@@ -704,7 +623,7 @@ mod tests {
     #[test]
     fn flv_keeps_pts_gaps_but_not_clock_rounding_or_other_epochs() {
         let mut session =
-            AnalysisSession::from_bytes("demo.flv", build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", build_demo_flv_bytes(), None).unwrap();
         let ids: Vec<_> = session
             .frames
             .iter()
@@ -732,9 +651,12 @@ mod tests {
 
     #[test]
     fn damaged_packet_is_not_silence_and_spectrum_does_not_cross_it() {
-        let mut session =
-            AnalysisSession::from_bytes("short.aac", Bytes::from_static(DEMO_AAC_ADTS), None)
-                .unwrap();
+        let mut session = analyzer_inputs::Inputs::from_bytes(
+            "short.aac",
+            Bytes::from_static(DEMO_AAC_ADTS),
+            None,
+        )
+        .unwrap();
         session.frames[2].is_corrupted = true;
         session.frames[7].is_corrupted = true;
         let context = analyze(&session, FrameId(2));
@@ -770,7 +692,7 @@ mod tests {
     #[test]
     fn failed_window_preserves_the_selected_packet_instead_of_the_last_failure() {
         let mut session =
-            AnalysisSession::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
         let selected = FrameId(2);
         for frame in &mut session.frames {
             if frame.id == selected {
@@ -781,7 +703,8 @@ mod tests {
                 frame.is_corrupted = true;
             }
         }
-        let error = analyze_audio_context(&session, selected, 1, &false.into()).unwrap_err();
+        let error = analyze_audio_context(crate::playback(), &session, selected, 1, &false.into())
+            .unwrap_err();
         assert!(matches!(error, AudioContextError::Decode(_)));
         assert!(matches!(
             find_source::<DecodeError>(&error),
@@ -817,11 +740,13 @@ mod tests {
 
     #[test]
     fn a_clipped_window_without_audible_samples_has_no_decoder_failure() {
-        let session = AnalysisSession::from_bytes("tone.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_bytes("tone.aac", DEMO_AAC_ADTS.into(), None).unwrap();
         let stamp = Stamp::new(&session, &session.frames[0]);
         // An access unit straddling the left edge can be entirely clipped.
         assert!(matches!(
             decode_window(
+                crate::playback(),
                 &session,
                 stamp.id,
                 &[stamp],
@@ -835,7 +760,7 @@ mod tests {
     #[test]
     fn opus_skips_config_and_keeps_the_original_packet_boundaries() {
         let data = Bytes::from_static(include_bytes!("test_opus.flv"));
-        let session = AnalysisSession::from_bytes("opus.flv", data, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("opus.flv", data, None).unwrap();
         let context = analyze(&session, FrameId(8));
         assert_eq!(context.pcm.channels, 2);
         assert_eq!(context.samples(), 8 * 960);
@@ -887,7 +812,7 @@ mod tests {
     #[test]
     fn invalid_and_cancelled_requests_do_not_publish_context() {
         let mut session =
-            AnalysisSession::from_bytes("demo.flv", build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", build_demo_flv_bytes(), None).unwrap();
         let first = session
             .frames
             .iter()
@@ -895,23 +820,30 @@ mod tests {
             .unwrap()
             .id;
         assert!(matches!(
-            analyze_audio_context(&session, first, 1, &true.into()),
+            analyze_audio_context(crate::playback(), &session, first, 1, &true.into()),
             Err(AudioContextError::Cancelled)
         ));
         assert!(matches!(
-            analyze_audio_context(&session, first, u32::MAX, &false.into()),
+            analyze_audio_context(crate::playback(), &session, first, u32::MAX, &false.into()),
             Err(AudioContextError::InvalidDuration(u32::MAX))
         ));
         assert!(matches!(
-            analyze_audio_context(&session, FrameId(0), 1, &false.into()),
+            analyze_audio_context(crate::playback(), &session, FrameId(0), 1, &false.into()),
             Err(AudioContextError::NotAudio(FrameId(0)))
         ));
         assert!(matches!(
-            analyze_audio_context(&session, FrameId(u32::MAX), 1, &false.into()),
+            analyze_audio_context(
+                crate::playback(),
+                &session,
+                FrameId(u32::MAX),
+                1,
+                &false.into()
+            ),
             Err(AudioContextError::MissingFrame(FrameId(u32::MAX)))
         ));
         session.frames[first.0 as usize].codec = CodecKind::Unknown("PRIVATE_CODEC".into());
-        let error = analyze_audio_context(&session, first, 1, &false.into()).unwrap_err();
+        let error = analyze_audio_context(crate::playback(), &session, first, 1, &false.into())
+            .unwrap_err();
         assert!(matches!(error, AudioContextError::UnsupportedCodec(id) if id == first));
         let report = DiagnosticReport::capture(&error).with_fallback(error.diagnostic().unwrap());
         assert_eq!(report.code(), "audio.unsupported");

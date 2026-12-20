@@ -642,7 +642,7 @@ mod tests {
     #[test]
     fn palette_previews_share_the_forms_coordinates_and_reject_stale_results() {
         let session =
-            analyzer_core::demo::http_flv_demo(analyzer_core::demo::build_demo_flv_bytes())
+            analyzer_inputs::demo::http_flv_demo(analyzer_inputs::demo::build_demo_flv_bytes())
                 .unwrap();
         let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session.clone());
         let (other, _) = SessionState::new(SessionId(2), "other".into(), None, false, session);
@@ -684,7 +684,7 @@ mod tests {
     fn palette_field_then_recall_restores_a_video_probe_in_one_step() {
         use analyzer_app::{AnalysisView, WorkspaceEngine};
         let session =
-            analyzer_core::demo::http_flv_demo(analyzer_core::demo::build_demo_flv_bytes())
+            analyzer_inputs::demo::http_flv_demo(analyzer_inputs::demo::build_demo_flv_bytes())
                 .unwrap();
         let (mut engine, _) = WorkspaceEngine::new(vec![("demo".into(), None, session)]);
         engine.reduce(AppCommand::OpenInView {
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn preview_resolves_the_visible_domain_and_checks_before_committing() {
         let session =
-            analyzer_core::demo::http_flv_demo(analyzer_core::demo::build_demo_flv_bytes())
+            analyzer_inputs::demo::http_flv_demo(analyzer_inputs::demo::build_demo_flv_bytes())
                 .unwrap();
         let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
         let before = tab.current_position();

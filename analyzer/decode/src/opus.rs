@@ -2,8 +2,7 @@
 //! packet, including any startup samples a player would trim using pre-skip.
 use ::opus::{Channels, Decoder};
 use analyzer_core::{
-    AnalysisSession, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame, SessionOrigin,
-    SourceId, TrackId,
+    AnalysisSession, FrameId, FrameKind, MediaFrame, SessionOrigin, SourceId, TrackId,
 };
 use codec_opus::{
     OPUS_SAMPLE_RATE_HZ,
@@ -47,7 +46,7 @@ struct Packet {
 }
 
 fn packet(session: &AnalysisSession, frame: &MediaFrame) -> Result<Packet, AudioIssue> {
-    if frame.kind != FrameKind::Audio || frame.codec != CodecKind::Opus {
+    if frame.kind != FrameKind::Audio || frame.codec != analyzer_inputs::codecs::OPUS {
         return Err(AudioIssue::Unsupported("Expected an Opus audio frame"));
     }
     let bytes = session.source.slice_bytes(frame.payload_range.clone())?;
@@ -79,7 +78,9 @@ fn layout(
         channels: packet.channels,
         gain: Q7_8Db::UNITY,
     };
-    if session.origin == SessionOrigin::LiveTransport && session.format != InputFormat::Mp4 {
+    if session.origin == SessionOrigin::LiveTransport
+        && session.format != analyzer_inputs::formats::MP4
+    {
         return Ok(inferred);
     }
     let configs = session.track_configs(frame.track_id);
@@ -90,7 +91,7 @@ fn layout(
     let header = session
         .frame(configs[index])
         .ok_or(AudioIssue::MissingHeader)?;
-    if header.codec != CodecKind::Opus {
+    if header.codec != analyzer_inputs::codecs::OPUS {
         return Err(AudioIssue::InvalidHeader(header.id.0));
     }
     let context = || {
@@ -107,7 +108,7 @@ fn layout(
         .ctx(AudioIssue::Data, |error| {
             context().with_reason(error.diagnostic())
         })?;
-    let head = if session.format == InputFormat::Mp4 {
+    let head = if session.format == analyzer_inputs::formats::MP4 {
         codec_opus::dops::OpusSpecificBox::decode_exact(bytes).map(OpusHead::from)
     } else {
         OpusHead::decode_exact(bytes)
@@ -118,7 +119,7 @@ fn layout(
     if header.is_corrupted {
         return Err(AudioIssue::InvalidHeader(header.id.0));
     }
-    if !analyzer_core::model::supports_opus_preview(head.channel_mapping.family()) {
+    if !analyzer_inputs::model::supports_opus_preview(head.channel_mapping.family()) {
         return Err(AudioIssue::Unsupported(
             "Only mono and stereo Opus streams are supported",
         ));
@@ -223,8 +224,10 @@ impl AudioDecoder for OpusDecoder {
         let frame = session
             .frame(frame_id)
             .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
-        if !matches!(session.format, InputFormat::Flv | InputFormat::Mp4)
-            && session.origin != SessionOrigin::LiveTransport
+        if !matches!(
+            session.format,
+            analyzer_inputs::formats::FLV | analyzer_inputs::formats::MP4
+        ) && session.origin != SessionOrigin::LiveTransport
         {
             return Err(AudioIssue::Unsupported(
                 "Opus requires MP4, Enhanced FLV or a demuxed live packet",
@@ -263,7 +266,6 @@ impl AudioDecoder for OpusDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SessionAudioDecoder;
 
     // FFmpeg libopus, 96 kb/s CBR, 20 ms. 140 ms of 500 Hz (L, 0.5) and
     // 1500 Hz (R, 0.25) at 48 kHz. OpusHead and the eight unmodified audio
@@ -271,13 +273,13 @@ mod tests {
     const FLV: &[u8] = include_bytes!("test_opus.flv");
 
     fn session(data: impl Into<Bytes>) -> AnalysisSession {
-        AnalysisSession::from_bytes("stereo.flv", data.into(), None).unwrap()
+        analyzer_inputs::Inputs::from_bytes("stereo.flv", data.into(), None).unwrap()
     }
 
     #[test]
     fn enhanced_flv_levels_match_libopus_and_seeking_restores_history() {
         let source = session(FLV);
-        let mut decoder = SessionAudioDecoder::default();
+        let mut decoder = crate::playback().audio();
         assert!(decoder.decode_audio(&source, FrameId(0)).is_err());
         // Per-channel RMS and peak Hz from libopus and an independent direct DFT.
         // Encoder delay and trailing padding shorten the tones in the end packets.
@@ -326,7 +328,7 @@ mod tests {
     #[test]
     fn gain_is_applied_to_the_selected_packet_and_invalid_data_is_rejected() {
         let source = session(FLV);
-        let mut decoder = SessionAudioDecoder::default();
+        let mut decoder = crate::playback().audio();
         let plain = decoder
             .decode_audio(&source, FrameId(1))
             .unwrap()
@@ -451,8 +453,8 @@ mod tests {
         data[start..start + 3].copy_from_slice(&[0xf8, 0xff, 0xfe]); // mono 20ms digital silence
         let mut live = session(data);
         live.frames[1].payload_range = start..start + 3;
-        live.format = InputFormat::Pcap;
-        let mut decoder = SessionAudioDecoder::default();
+        live.format = analyzer_inputs::formats::PCAP;
+        let mut decoder = crate::playback().audio();
         assert!(decoder.decode_audio(&live, FrameId(1)).is_err());
         live.origin = SessionOrigin::LiveTransport;
         live.frames[0].payload_range = 0..0;

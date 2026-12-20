@@ -1,0 +1,540 @@
+use analyzer_core::{Key, ViewDescriptor, ViewKind};
+mod audio;
+pub(crate) mod parameters;
+pub mod references;
+mod video;
+
+use crate::{
+    AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
+    RecordPolicy,
+    ingest::{ContainerConfigs, IngestDraft},
+};
+use imbl::HashMap;
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SessionIndex {
+    pub(crate) navigation: Navigation,
+    pub(crate) container_configs: ContainerConfigs,
+    pub(crate) format: InputFormat,
+    pub(crate) export: crate::export::ExportIndex,
+    pub(crate) analyzers: crate::TrackAnalyzers,
+}
+
+pub(crate) trait BuiltinSession {
+    fn builtin(&self) -> Option<&SessionIndex>;
+}
+impl BuiltinSession for AnalysisSession {
+    fn builtin(&self) -> Option<&SessionIndex> {
+        (self.queries() as &dyn std::any::Any).downcast_ref()
+    }
+}
+
+fn fragmented(format: InputFormat, frame: &crate::MediaFrame) -> bool {
+    matches!(format, crate::formats::PCAP | crate::formats::PCAP_NG) && frame.packet_ids.len() > 1
+}
+
+impl SessionIndex {
+    /// The same path builds a recording from scratch or extends a frozen live index.
+    pub(crate) fn build_media(
+        format: InputFormat,
+        has_packet_arrivals: bool,
+        analyzers: &crate::TrackAnalyzers,
+        source: &crate::ByteSource,
+        draft: &IngestDraft,
+        base: Option<&AnalysisSession>,
+        observer: &mut dyn crate::IndexObserver,
+    ) -> crate::AnalyzerResult<Self> {
+        let mut index = base
+            .and_then(|s| s.builtin().cloned())
+            .unwrap_or_else(|| Self {
+                analyzers: analyzers.clone(),
+                ..Default::default()
+            });
+        index.format = format;
+        index.navigation = Navigation::link(
+            has_packet_arrivals,
+            draft,
+            base,
+            observer,
+            |presentation, frame| {
+                let record = record_context(format, source, draft, frame);
+                let analyzer_core::RecordAnalysis {
+                    recovered_key,
+                    configuration,
+                } = index.analyzers.observe(record, presentation)?;
+                let dts_us = draft
+                    .container_configs
+                    .mp4
+                    .frames
+                    .get(&frame.id)
+                    .map_or_else(
+                        || frame.dts_ms.saturating_mul(1000),
+                        |r| (r.dts_ns / 1000) as i64,
+                    );
+                Ok(RecordPolicy {
+                    recovered_key,
+                    decode_us: format.has_dts().then_some(dts_us),
+                    clock_period: record.epoch,
+                    presentation: format.has_pts(draft.frame_times.get(&frame.id)),
+                    configuration,
+                    fragmented: fragmented(format, frame),
+                })
+            },
+        )?;
+        Ok(index)
+    }
+}
+
+impl crate::SessionQueries for SessionIndex {
+    fn navigation(&self) -> &Navigation {
+        &self.navigation
+    }
+    fn container(&self) -> Option<&dyn crate::ContainerProjection> {
+        Some(self)
+    }
+    fn inspector(&self) -> Option<&dyn crate::inspect::Inspector> {
+        Some(self)
+    }
+    fn lineage(&self) -> Option<&dyn analyzer_core::lineage::LineageProvider> {
+        Some(self)
+    }
+    fn exporter(&self) -> Option<&dyn crate::export::ClipExporter> {
+        Some(self)
+    }
+    fn analyzers(&self) -> Option<&crate::TrackAnalyzers> {
+        Some(&self.analyzers)
+    }
+    fn audio_duration_us(&self, session: &AnalysisSession, id: FrameId) -> Option<u64> {
+        self.audio_duration_us(
+            &session.source,
+            session.format,
+            &self.container_configs,
+            session.frame(id)?,
+        )
+    }
+    fn decode_time_us(&self, session: &AnalysisSession, id: FrameId) -> Option<i64> {
+        if let Some(record) = self.container_configs.mp4.frames.get(&id) {
+            return Some((record.dts_ns / 1000) as i64);
+        }
+        let frame = session.frame(id)?;
+        (self.format == crate::formats::FLV).then(|| frame.dts_ms.saturating_mul(1000))
+    }
+    fn has_decode_clock(&self) -> bool {
+        self.format == crate::formats::FLV || !self.container_configs.mp4.frames.is_empty()
+    }
+    fn frame_time(&self, session: &AnalysisSession, id: FrameId) -> Option<FrameTime> {
+        if let Some(record) = self.container_configs.mp4.frames.get(&id) {
+            return Some(FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000_000,
+                },
+                ticks: record.pts_ns,
+                elapsed_ticks: record.pts_ns.into(),
+                numerator: 1,
+                denominator: 1_000_000_000,
+            });
+        }
+        let frame = session.frame(id)?;
+        (self.format == crate::formats::FLV).then_some(FrameTime {
+            domain: ClockDomain::MediaPts { timescale: 1000 },
+            ticks: frame.dts_ms as u64,
+            elapsed_ticks: frame.pts_ms.into(),
+            numerator: 1,
+            denominator: 1000,
+        })
+    }
+    fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
+        fragmented(self.format, frame)
+    }
+    fn maps_transport_bytes(&self, origin: crate::SessionOrigin) -> bool {
+        matches!(
+            (origin, self.format),
+            (crate::SessionOrigin::Reconstructed, crate::formats::FLV)
+                | (crate::SessionOrigin::LiveTransport, crate::formats::MP4)
+        )
+    }
+    fn is_text_event(&self, event: &crate::SignalingEvent) -> bool {
+        event.protocol == "MSF"
+    }
+    fn has_backlinks(&self) -> bool {
+        self.format == crate::formats::FLV
+    }
+    fn backlink_packet(&self, packet: &crate::PacketRecord) -> bool {
+        packet.inspect_target == crate::targets::FLV_TAG
+    }
+}
+
+impl crate::ContainerProjection for SessionIndex {
+    fn presentations(&self) -> usize {
+        self.container_configs.mp4.presentation_spans.len()
+    }
+    fn initialization(&self, id: FrameId) -> Option<crate::PacketId> {
+        Some(self.container_configs.mp4.frames.get(&id)?.init)
+    }
+    fn audible_samples(&self, id: FrameId) -> Option<&std::ops::Range<usize>> {
+        self.container_configs
+            .mp4
+            .frames
+            .get(&id)?
+            .audible_samples
+            .as_ref()
+    }
+    fn duration_us(&self, id: FrameId) -> Option<u64> {
+        self.container_configs.mp4.frames.get(&id)?.duration_us()
+    }
+    fn enclosing_packet(
+        &self,
+        s: &AnalysisSession,
+        f: &crate::MediaFrame,
+    ) -> Option<(crate::PacketId, &'static str)> {
+        crate::Movie::mp4_sample_box(s, f)
+    }
+    fn length_width(&self, s: &AnalysisSession, id: FrameId) -> Option<u8> {
+        crate::SampleFraming::sample_nalu_length_size(s, id)
+    }
+    fn truncated_length(&self, s: &AnalysisSession, id: FrameId) -> Option<(u64, usize)> {
+        crate::SampleFraming::truncated_nalu_size(s, id)
+    }
+}
+
+fn record_context<'a>(
+    format: InputFormat,
+    source: &'a crate::ByteSource,
+    draft: &'a IngestDraft,
+    frame: &'a crate::MediaFrame,
+) -> crate::RecordContext<'a> {
+    let mp4 = draft.container_configs.mp4.frames.get(&frame.id);
+    let sample = match format {
+        crate::formats::MP4 => mp4.is_some_and(|m| m.clock().is_some()),
+        crate::formats::IVF => true,
+        crate::formats::FLV | crate::formats::ADTS => matches!(
+            frame.kind,
+            FrameKind::Audio | FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Unit
+        ),
+        _ => false,
+    };
+    crate::RecordContext {
+        format,
+        source,
+        frame,
+        units: &draft.sub_units,
+        sample,
+        epoch: mp4.and_then(|m| m.discontinuity_sequence),
+        description: mp4.map(|m| crate::SampleDescription {
+            index: m.source.description_index,
+            generation: m.source.generation,
+            has_configuration: m.config.is_some(),
+            supported: m.status == crate::ingest::mp4::Mp4DescriptionStatus::Supported,
+            in_band: matches!(m.source.payload, media_core::sample::SamplePayload::InBand),
+        }),
+    }
+}
+
+impl SessionIndex {
+    pub(crate) fn video(&self, codec: crate::CodecId) -> Option<&video::Video> {
+        (self.analyzers.video(codec)? as &dyn std::any::Any).downcast_ref()
+    }
+    pub(crate) fn picture(&self, frame: &crate::MediaFrame) -> Option<&crate::PictureReferences> {
+        self.analyzers
+            .video(frame.codec.id()?)?
+            .references()?
+            .picture(frame.id)
+    }
+}
+
+pub fn analyzers() -> crate::TrackAnalyzers {
+    use crate::codecs::*;
+    use crate::ingest::presentation::{av1, vp8, vp9};
+    use video::Video;
+    let mut providers = crate::TrackAnalyzers::default();
+    providers
+        .register_video(AVC_ID, Video::with_lists())
+        .expect("unique AVC provider");
+    providers
+        .register_video(HEVC_ID, Video::with_lists())
+        .expect("unique HEVC provider");
+    providers
+        .register_video(
+            VP8_ID,
+            Video::temporal(
+                vp8,
+                const {
+                    &[ViewDescriptor {
+                        key: Key::literal("vp8-visibility"),
+                        title: "Frame visibility",
+                        kind: ViewKind::Presentation,
+                    }]
+                },
+            ),
+        )
+        .expect("unique VP8 provider");
+    providers
+        .register_video(
+            VP9_ID,
+            Video::temporal(
+                vp9,
+                const {
+                    &[ViewDescriptor {
+                        key: Key::literal("vp9-superframe"),
+                        title: "Superframe and display order",
+                        kind: ViewKind::Presentation,
+                    }]
+                },
+            ),
+        )
+        .expect("unique VP9 provider");
+    providers
+        .register_video(
+            AV1_ID,
+            Video::temporal(
+                av1,
+                const {
+                    &[ViewDescriptor {
+                        key: Key::literal("av1-pictures"),
+                        title: "Picture assembly and redisplay",
+                        kind: ViewKind::Presentation,
+                    }]
+                },
+            ),
+        )
+        .expect("unique AV1 provider");
+    providers
+        .register_audio(AAC_ID, audio::Aac::default())
+        .expect("unique AAC provider");
+    providers
+        .register_audio(OPUS_ID, audio::Opus::default())
+        .expect("unique Opus provider");
+    providers
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ByteSource, FrameKind, MediaFrame, PacketRecord, SessionBuilder, SessionOrigin, demo,
+        ingest::flv::FlvTagIndexer,
+    };
+    use crate::{EntityAnchor, PacketId};
+    use analyzer_core::TrackId;
+
+    use super::*;
+
+    #[test]
+    fn provider_failure_preserves_the_last_accepted_revision() {
+        #[derive(Clone, Debug)]
+        struct Reject;
+        impl crate::VideoAnalyzer for Reject {
+            fn observe(
+                &mut self,
+                _record: crate::RecordContext<'_>,
+                _graph: &mut crate::presentation::PresentationIndex,
+            ) -> crate::AnalyzerResult<Option<FrameId>> {
+                Err(crate::AnalyzerError::InspectionUnavailable(
+                    "unreadable symbol".into(),
+                ))
+            }
+        }
+        let mut set = crate::TrackAnalyzers::default();
+        set.register_video(crate::codecs::AVC_ID, Reject).unwrap();
+        let format = crate::formats::FLV;
+        let mut builder =
+            SessionBuilder::with_analyzers(format, SessionOrigin::Recording, set.clone());
+        let mut empty = crate::ingest::IngestDraft::default();
+        let initial = ByteSource::from_bytes("partial", Vec::new().into());
+        let before = builder
+            .snapshot_appended(initial.clone(), &mut empty)
+            .unwrap();
+        let source = ByteSource::from_bytes("demo", demo::build_demo_flv_bytes());
+        let mut draft = crate::ingest::ingest_source(&source, format).unwrap();
+        let result = builder.snapshot_appended(source.clone(), &mut draft);
+        assert!(
+            matches!(result,Err(crate::AnalyzerError::InspectionUnavailable(ref s)) if s=="unreadable symbol")
+        );
+        let after = builder.snapshot_appended(initial, &mut empty).unwrap();
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.source_id, before.source_id);
+        assert!(after.frames.is_empty());
+        let builder = SessionBuilder::with_analyzers(format, SessionOrigin::Recording, set);
+        assert!(matches!(
+            builder.finish(source, draft),
+            Err(crate::AnalyzerError::InspectionUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn incremental_flv_matches_a_fresh_parse_after_each_tag() {
+        let bytes = demo::build_demo_flv_bytes();
+        let whole = crate::Inputs::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        assert!(!whole.has_packet_arrivals);
+        assert_eq!(whole.nearest_arrival(0), None);
+        let mut tags = FlvTagIndexer::default();
+        let mut builder = SessionBuilder::new(crate::formats::FLV, SessionOrigin::Reconstructed);
+        let mut draft = IngestDraft {
+            container_header_range: Some(0..9),
+            ..Default::default()
+        };
+        for packet in &whole.packets {
+            let range = packet.byte_range.clone();
+            tags.push_tag(&mut draft, &bytes.slice(range.clone()), range.start)
+                .unwrap();
+            let prefix = bytes.slice(..range.end + 4);
+            let current = builder
+                .snapshot_appended(ByteSource::from_bytes("live", prefix.clone()), &mut draft)
+                .unwrap();
+            let expected = crate::Inputs::from_bytes("prefix.flv", prefix, None).unwrap();
+            assert_eq!(current.summary, expected.summary);
+            assert_eq!(current.diagnostics, expected.diagnostics);
+            assert_eq!(current.frames, expected.frames);
+            for time in [i64::MIN, -1, 0, 16, 33, 65, 82, 250, i64::MAX] {
+                let expected_dts = expected
+                    .frames
+                    .iter()
+                    .min_by_key(|frame| frame.dts_ms.abs_diff(time))
+                    .map(|frame| frame.id);
+                let expected_arrival = expected
+                    .packets
+                    .iter()
+                    .filter(|packet| packet.frame_id.is_some())
+                    .min_by_key(|packet| packet.arrival_us.abs_diff(time.saturating_mul(1000)))
+                    .and_then(|packet| packet.frame_id);
+                assert_eq!(current.nearest_decode_time(time), expected_dts);
+                assert_eq!(
+                    current.nearest_arrival(time.saturating_mul(1000)),
+                    expected_arrival
+                );
+            }
+            for offset in 0..current.source.len() {
+                assert_eq!(
+                    current.anchor_at_offset(offset),
+                    expected.anchor_at_offset(offset)
+                );
+            }
+            for frame in &current.frames {
+                let expected_start = expected
+                    .frames
+                    .range(..=frame.index)
+                    .rposition(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
+                    .unwrap_or(frame.index);
+                assert_eq!(current.export_start_frame(frame.index), expected_start);
+                assert_eq!(
+                    current.issues_for_frame(frame.id),
+                    expected.issues_for_frame(frame.id)
+                );
+                assert_eq!(
+                    current.nearest_keyframe_before(frame.id),
+                    expected.nearest_keyframe_before(frame.id)
+                );
+                assert_eq!(
+                    current.track_frames(frame.track_id),
+                    expected.track_frames(frame.track_id)
+                );
+                assert_eq!(
+                    current.track_configs(frame.track_id),
+                    expected.track_configs(frame.track_id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn append_shares_history_and_orders_repeated_pts_and_overlapping_byte_ranges() {
+        let source = ByteSource::from_bytes("demo.flv", demo::build_demo_flv_bytes());
+        let original = crate::ingest::flv::ingest_flv(&source).unwrap();
+        let template = original
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let track = template.track_id;
+        let mut draft = IngestDraft {
+            tracks: original.tracks.clone(),
+            ..Default::default()
+        };
+        let mut builder = SessionBuilder::new(crate::formats::FLV, SessionOrigin::LiveTransport);
+        for idx in 0..512 {
+            let pts = (idx / 2) as i64;
+            draft.frames.push(MediaFrame {
+                id: FrameId(idx as u32),
+                index: idx,
+                dts_ms: pts,
+                pts_ms: pts,
+                cts_ms: 0,
+                byte_range: idx..idx + 1,
+                payload_range: idx..idx + 1,
+                sub_units: Vec::new(),
+                packet_ids: Vec::new(),
+                ..template.clone()
+            });
+        }
+        let first = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        // A tag arriving later points into the published byte range and
+        // carries an earlier presentation timestamp than the current tail.
+        draft.frames.push(MediaFrame {
+            id: FrameId(512),
+            index: 512,
+            dts_ms: 256,
+            pts_ms: -2,
+            cts_ms: -258,
+            byte_range: 65..67,
+            payload_range: 65..67,
+            sub_units: Vec::new(),
+            packet_ids: Vec::new(),
+            ..template.clone()
+        });
+        draft.packets.push(PacketRecord {
+            byte_range: 64..65,
+            frame_id: None,
+            ..original.packets[0].clone()
+        });
+        let second = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        assert_eq!(second.append_base_revision(), Some(first.revision));
+        assert_eq!(second.nearest_arrival(0), None);
+        assert_eq!(second.nearest_decode_time(23), Some(FrameId(46)));
+        assert!(std::ptr::eq(&first.frames[0], &second.frames[0]));
+        assert!(std::ptr::eq(
+            first.navigation().region_anchor(0).unwrap(),
+            second.navigation().region_anchor(0).unwrap()
+        ));
+        assert!(std::ptr::eq(
+            &first.track_frames(track)[0],
+            &second.track_frames(track)[0]
+        ));
+        assert_eq!(
+            first.anchor_at_offset(64),
+            Some(EntityAnchor::Frame(FrameId(64)))
+        );
+        assert_eq!(
+            second.anchor_at_offset(64),
+            Some(EntityAnchor::Packet(PacketId(0)))
+        );
+        assert_eq!(
+            second.anchor_at_offset(65),
+            Some(EntityAnchor::Frame(FrameId(65)))
+        );
+        assert_eq!(first.presentation_at_or_before(track, -2), None);
+        assert_eq!(
+            second.presentation_at_or_before(track, -1),
+            Some(FrameId(512))
+        );
+        assert_eq!(
+            second.presentation_at_or_before(TrackId(999), i64::MAX),
+            None
+        );
+        assert_eq!(first.nearest_presentation(track, -2), Some(FrameId(0)));
+        assert_eq!(second.nearest_presentation(track, -1), Some(FrameId(512)));
+        assert_eq!(second.nearest_presentation(track, 23), Some(FrameId(46)));
+        assert_eq!(
+            second.nearest_presentation(track, i64::MAX),
+            Some(FrameId(511))
+        );
+        assert_eq!(second.nearest_presentation(TrackId(999), 42), None);
+        draft.tracks[track.0 as usize].width = Some(123);
+        let third = builder.snapshot_appended(source, &mut draft).unwrap();
+        assert_eq!(third.append_base_revision(), None);
+        assert_ne!(second.tracks, third.tracks);
+        assert_eq!(second.summary, third.summary);
+    }
+}

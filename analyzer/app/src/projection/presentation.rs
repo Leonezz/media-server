@@ -50,7 +50,11 @@ pub(super) fn picture_label(
 }
 
 pub(super) fn declared_duration(session: &AnalysisSession, frame: &MediaFrame) -> Option<i64> {
-    if let Some(us) = session.mp4_record(frame.id).and_then(|r| r.duration_us()) {
+    if let Some(us) = session
+        .queries()
+        .container()
+        .and_then(|r| r.duration_us(frame.id))
+    {
         return i64::try_from(us).ok();
     }
     if frame.kind == FrameKind::Audio
@@ -326,12 +330,13 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::demo;
+    use analyzer_inputs::demo;
 
     #[test]
     fn real_gaps_remain_unselectable_and_exact_boundaries_choose_the_next_frame() {
         let mut session =
-            AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("a.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         session.frames[5].pts_ms = 33;
         session.frames[9].pts_ms = 54;
         session.frames[7].pts_ms = 66;

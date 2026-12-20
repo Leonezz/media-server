@@ -2,7 +2,7 @@
 // Modified for yams selected-sample replay. See LICENSE and NOTICE.
 //! CABAC macroblock syntax decoding for I and P slices (ITU-T H.264 Clause 7.3.5 / 9.3).
 
-use analyzer_core::prediction::AvcRule;
+use analyzer_playback::prediction::AvcRule;
 
 mod inter;
 mod intra;

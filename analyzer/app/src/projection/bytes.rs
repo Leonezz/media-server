@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::{ops::Range, sync::Arc};
 
 use analyzer_core::{
-    ByteBacking, ByteSource, EntityAnchor, HttpDirection, InspectView, TransportId,
+    ByteBacking, ByteSource, EntityAnchor, InspectView, TransportId, WireDirection,
 };
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -23,26 +23,26 @@ impl ByteDomain {
     pub fn label(self) -> Cow<'static, str> {
         match self {
             Self::Media => t!("bitstream_media"),
-            Self::Received => "HTTP Rx".into(),
-            Self::Sent => "HTTP Tx".into(),
+            Self::Received => "Wire Rx".into(),
+            Self::Sent => "Wire Tx".into(),
             Self::Local => t!("records_local"),
         }
     }
 
-    pub fn direction(self) -> Option<HttpDirection> {
+    pub fn direction(self) -> Option<WireDirection> {
         match self {
-            Self::Received => Some(HttpDirection::Rx),
-            Self::Sent => Some(HttpDirection::Tx),
+            Self::Received => Some(WireDirection::Rx),
+            Self::Sent => Some(WireDirection::Tx),
             _ => None,
         }
     }
 }
 
-impl From<HttpDirection> for ByteDomain {
-    fn from(dir: HttpDirection) -> Self {
+impl From<WireDirection> for ByteDomain {
+    fn from(dir: WireDirection) -> Self {
         match dir {
-            HttpDirection::Rx => Self::Received,
-            HttpDirection::Tx => Self::Sent,
+            WireDirection::Rx => Self::Received,
+            WireDirection::Tx => Self::Sent,
         }
     }
 }
@@ -174,7 +174,7 @@ impl SessionState {
             return None;
         }
         self.session
-            .http_media_spans(byte..byte + 1)
+            .wire_media_spans(byte..byte + 1)
             .first()
             .map(|s| s.record)
     }
@@ -197,11 +197,11 @@ impl SessionState {
                     layer_range.clone(),
                 );
                 if self.transport_view == TransportView::Full
-                    && let Some(rx) = session.http_stream(HttpDirection::Rx)
+                    && let Some(rx) = session.wire_stream(WireDirection::Rx)
                 {
                     if requested == Some(ByteDomain::Received) {
                         let segments = session
-                            .http_media_spans(layer_range.clone())
+                            .wire_media_spans(layer_range.clone())
                             .into_iter()
                             .map(|s| Segment {
                                 local: s.media.start - layer_range.start
@@ -220,19 +220,19 @@ impl SessionState {
                 }
                 projection
             }
-            ByteBacking::Http { transport_id, .. }
-                if let Some((dir, range)) = session.http_record_span(*transport_id)
-                    && let Some(source) = session.http_stream(dir) =>
+            ByteBacking::Transport { transport_id, .. }
+                if let Some((dir, range)) = session.wire_record_span(*transport_id)
+                    && let Some(source) = session.wire_stream(dir) =>
             {
                 let mut projection = ByteProjection::contiguous(dir.into(), source, range.clone());
                 if let Some(media) = session
                     .transport_event(*transport_id)
-                    .and_then(|e| e.http.as_ref())
+                    .and_then(|e| e.wire.as_ref())
                     .and_then(|h| h.media_range())
                 {
                     if requested == Some(ByteDomain::Media) {
                         let segments = session
-                            .http_media_spans(media)
+                            .wire_media_spans(media)
                             .into_iter()
                             .filter(|s| s.record == *transport_id)
                             .map(|s| Segment {
@@ -303,7 +303,7 @@ impl SessionState {
         if let Some((id, local)) = projection
             .domain
             .direction()
-            .and_then(|dir| self.session.http_record_at(dir, offset))
+            .and_then(|dir| self.session.wire_record_at(dir, offset))
         {
             // A split packet has its own byte mapping. Returning to its
             // enclosing chunk can change trees without changing the anchor.

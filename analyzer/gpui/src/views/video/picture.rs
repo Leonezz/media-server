@@ -9,8 +9,39 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
             missing_prereq,
             nearest_keyframe,
         }) => {
-            let key_opt = *nearest_keyframe;
             let tab = store.active_tab();
+            if let Some(codec) = missing_prereq.unavailable_codec() {
+                return div()
+                    .max_w(px(440.))
+                    .p_4()
+                    .rounded_md()
+                    .bg(colors::bg_panel())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::text_primary())
+                            .child(
+                                t!("overview_track_reason_no_decoder", codec = codec).into_owned(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors::text_secondary())
+                            .child(t!("present_syntax")),
+                    )
+                    .when_some(tab.selection.selected_frame, |el, frame| {
+                        el.child(crate::widgets::evidence::frame_actions(
+                            services, tab, frame,
+                        ))
+                    })
+                    .into_any_element();
+            }
+            let key_opt = *nearest_keyframe;
             let msg = missing_prereq.to_string();
             let svc = services.clone();
             div()

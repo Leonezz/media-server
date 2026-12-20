@@ -219,18 +219,20 @@ pub fn timing_window(tab: &SessionState, count: usize) -> Option<TimingWindow> {
 mod tests {
     use super::*;
     use crate::SessionId;
-    use analyzer_core::{EntityAnchor, demo};
+    use analyzer_inputs::{EntityAnchor, demo};
 
     #[test]
     fn repeated_sequence_header_does_not_report_a_decode_clock_rollback() {
         let bytes = demo::build_demo_flv_bytes();
-        let original = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        let original =
+            analyzer_inputs::Inputs::from_bytes("demo.flv", bytes.clone(), None).unwrap();
         // Include the sequence header's trailing PreviousTagSize.
         let mut repeated = bytes.to_vec();
         repeated.extend_from_slice(
             &bytes[original.frames[1].byte_range.start..original.frames[2].byte_range.start],
         );
-        let session = AnalysisSession::from_bytes("repeat.flv", repeated.into(), None).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_bytes("repeat.flv", repeated.into(), None).unwrap();
         let config = session.frames.last().unwrap();
         assert_eq!(config.kind, FrameKind::Config);
         let id = config.id;

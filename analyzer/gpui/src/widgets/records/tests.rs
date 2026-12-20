@@ -1,10 +1,11 @@
 use super::*;
 use analyzer_app::SessionId;
-use analyzer_core::{TrackKind, demo};
+use analyzer_inputs::{TrackKind, demo};
 
 fn demo_tab() -> SessionState {
     let session =
-        AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+            .unwrap();
     SessionState::new(SessionId(1), "demo".into(), None, false, session).0
 }
 
@@ -45,7 +46,8 @@ fn frame_descriptions_explain_unknown_slices_and_only_report_source_clocks() {
     );
     let sample = include_bytes!("../../../../decode/tests/translation.h265");
     let raw =
-        AnalysisSession::from_bytes("translation.h265", sample.as_slice().into(), None).unwrap();
+        analyzer_inputs::Inputs::from_bytes("translation.h265", sample.as_slice().into(), None)
+            .unwrap();
     let text = describe(&raw, raw.frames.last().unwrap());
     assert!(
         text.contains("No media timestamp") && text.contains("POC 2"),
@@ -84,7 +86,7 @@ fn frame_disclosure_counts_each_rtp_fragment_once() {
             seq, 0, 1, 0x5f, 0x90, 1, 2, 3, 4, 0x7c, fu, 0x88, 0x84,
         ]);
     }
-    let session = AnalysisSession::from_bytes("fragments.pcap", pcap.into(), None).unwrap();
+    let session = analyzer_inputs::Inputs::from_bytes("fragments.pcap", pcap.into(), None).unwrap();
     let (tab, _) = SessionState::new(SessionId(1), "rtp".into(), None, false, session);
     let frame = &tab.session.frames[0];
     assert_eq!(frame.sub_units.len(), 2);
@@ -115,7 +117,7 @@ fn annex_b_packet_disclosure_only_shows_its_own_nal() {
 
 fn assert_paired_disclosure(name: &str, aud: &[u8], idr: &[u8]) {
     let prefix = &[0, 0, 1][..];
-    let session = AnalysisSession::from_bytes(
+    let session = analyzer_inputs::Inputs::from_bytes(
         name,
         [prefix, prefix, aud, prefix, idr].concat().into(),
         Some(std::path::Path::new(name)),
@@ -247,11 +249,12 @@ fn packet_rows_keep_the_header_and_only_index_filtered_gaps() {
 #[test]
 fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_back() {
     use analyzer_app::WorkspaceEngine;
-    use analyzer_core::{HttpPartKind, HttpRecord, InspectTarget, TransportEvent};
+    use analyzer_inputs::{HttpPartKind, TransportEvent, WireRecord};
 
     let mut session =
-        AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
-    session.origin = SessionOrigin::ReconstructedFlv;
+        analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+            .unwrap();
+    session.origin = SessionOrigin::Reconstructed;
     let first = &session.packets[0];
     let last = &session.packets[1];
     let media = first.byte_range.end - 3..last.byte_range.start + 2;
@@ -269,13 +272,13 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
         protocol: "HTTP".into(),
         summary: "Chunk #1".into(),
         byte_range: 0..0,
-        inspect_target: InspectTarget::Http(HttpPartKind::Chunk),
-        http: Some(HttpRecord {
-            kind: HttpPartKind::Chunk,
+        inspect_target: HttpPartKind::Chunk.wire().target,
+        wire: Some(WireRecord {
+            kind: HttpPartKind::Chunk.wire(),
             chunk_number: Some(1),
             bytes: bytes.into(),
             data_range: start..end,
-            media: Some(analyzer_core::HttpMediaMapping {
+            media: Some(analyzer_core::WireMediaMapping {
                 wire_start: end - media.len(),
                 source: media,
             }),
@@ -329,7 +332,7 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
     engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(PacketId(1))));
     assert_eq!(
         engine.active_tab().inspect_view.as_ref().unwrap().target,
-        InspectTarget::FlvTag
+        analyzer_inputs::targets::FLV_TAG
     );
     engine.reduce(AppCommand::NavigateBack);
     assert_eq!(
@@ -385,7 +388,7 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
     assert_eq!(tab.selection.selected_byte_offset, Some(1));
     assert_eq!(
         tab.inspect_view.as_ref().unwrap().target,
-        InspectTarget::FlvTag
+        analyzer_inputs::targets::FLV_TAG
     );
     assert_eq!(tab.session.transport.len(), 1);
 
@@ -403,7 +406,8 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
 #[test]
 fn signaling_rows_insert_only_the_selected_transcript_details() {
     let raw = b"DESCRIBE rtsp://localhost/test RTSP/1.0\r\nCSeq: 1\r\n\r\nRTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n";
-    let session = AnalysisSession::from_bytes("test.rtsp", raw.to_vec().into(), None).unwrap();
+    let session =
+        analyzer_inputs::Inputs::from_bytes("test.rtsp", raw.to_vec().into(), None).unwrap();
     let (mut tab, _) = SessionState::new(SessionId(1), "rtsp".into(), None, false, session);
     tab.list_tab = ListViewTab::Signaling;
     tab.select_anchor(EntityAnchor::Signaling(SignalingId(0)), false);

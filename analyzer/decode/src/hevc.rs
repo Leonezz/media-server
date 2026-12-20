@@ -1,14 +1,15 @@
 //! HEVC picture reconstruction. The codec index owns parameter selection,
 //! access-unit boundaries and open-GOP dependencies, independently of pixels.
 
+use analyzer_inputs::DecoderParameters;
 mod blocks;
 mod inputs;
 mod reconstruct;
 mod trace;
 
 use analyzer_core::{
-    AnalysisSession, CodecKind, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
-    SourceId, TrackId,
+    AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences, SourceId,
+    TrackId,
 };
 use codec_hevc::picture::Reference;
 
@@ -40,7 +41,7 @@ enum Position {
 
 fn decode_start(picture: &PictureReferences) -> Option<FrameId> {
     match picture.details {
-        PictureDetails::Hevc { decode_start, .. } => decode_start,
+        PictureDetails::ReferenceSet { decode_start, .. } => decode_start,
         _ => None,
     }
 }
@@ -54,12 +55,18 @@ fn permanent_failure(error: &VideoIssue) -> bool {
         )
 }
 
-impl HevcDecoder {
-    pub(crate) fn decode(
+impl crate::video::PictureDecoder for HevcDecoder {
+    fn supports_thumbnail(&self, session: &AnalysisSession, id: FrameId) -> bool {
+        session.picture_references(id).is_some_and(|p| {
+            decode_start(p).is_some() && !p.skipped_rasl() && p.missing_slot_count() == 0
+        })
+    }
+
+    fn decode(
         &mut self,
         session: &AnalysisSession,
         target: &MediaFrame,
-        inspect_blocks: bool,
+        purpose: analyzer_playback::DecodePurpose,
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
@@ -142,7 +149,7 @@ impl HevcDecoder {
             if frame.kind == FrameKind::Signaling {
                 continue;
             }
-            if frame.is_corrupted || frame.codec != CodecKind::Hevc {
+            if frame.is_corrupted || frame.codec != analyzer_inputs::codecs::HEVC {
                 permanent();
                 return Err(VideoIssue::Invalid(
                     "Cannot replay HEVC across damaged or incompatible frame",
@@ -170,7 +177,7 @@ impl HevcDecoder {
             })?;
             let output = if id != target.id {
                 Output::ReferenceOnly
-            } else if inspect_blocks {
+            } else if purpose != analyzer_playback::DecodePurpose::Thumbnail {
                 Output::Inspect
             } else {
                 Output::Preview
@@ -231,7 +238,7 @@ fn access_unit<'a>(
     id: FrameId,
     picture: &PictureReferences,
 ) -> Result<AccessUnit<'a>, VideoIssue> {
-    let PictureDetails::Hevc { rps, .. } = &picture.details else {
+    let PictureDetails::ReferenceSet { rps, .. } = &picture.details else {
         return Err("Missing HEVC reference picture set".into());
     };
     let parameters = session
@@ -241,7 +248,17 @@ fn access_unit<'a>(
         .iter()
         .map(|r| Reference {
             id: r.frame_id.map(|id| id.0),
-            target: r.target,
+            target: match r.target {
+                analyzer_core::ReferenceTarget::ShortTerm(n) => {
+                    codec_hevc::picture::ReferenceTarget::ShortTerm(n)
+                }
+                analyzer_core::ReferenceTarget::LongTerm(n) => {
+                    codec_hevc::picture::ReferenceTarget::LongTerm(n)
+                }
+                analyzer_core::ReferenceTarget::LongTermLsb(n) => {
+                    codec_hevc::picture::ReferenceTarget::LongTermLsb(n)
+                }
+            },
             used: r.used,
         })
         .collect();

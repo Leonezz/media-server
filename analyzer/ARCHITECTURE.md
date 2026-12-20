@@ -11,13 +11,20 @@ common `analyzer-` prefix.
 
 | Crate | Imports | Responsibility and entry point |
 | --- | --- | --- |
-| [`analyzer-core`](core/src/lib.rs) | — | Ingest bytes, publish indexed `AnalysisSession` snapshots, resolve lineage, inspect syntax, evaluate queries and export results. |
-| [`analyzer-live`](live/src/capture.rs) | `core` | Own protocol clients and the capture inbox. Join transport events to media and publish snapshots on demand. |
-| [`analyzer-decode`](decode/src/traits.rs) | `core` | Turn a frame reference into a `DecodeState`. Adapt codec backends and expose decoded planes, block maps and pixel operations. |
-| [`analyzer-app`](app/src/engine.rs) | `core` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
-| [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `decode`, `live` | Prepare sessions, poll captures, run decode and thumbnail jobs, and write exports. The caller supplies the executor. |
-| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `live`, `runtime` | Bind the workspace to GPUI. Schedule work, own native resources, compose the workbench and render views. |
-| [`analyzer-cli`](cli/src/main.rs) | `core`, `live` | Run `doctor`, `inspect` and `extract` on recordings. `capture` stops the live client and reports on its final snapshot. |
+| [`analyzer-core`](core/src/lib.rs) | — | Publish immutable sessions, index records and byte ranges, evaluate queries and navigate across layers. |
+| [`analyzer-inputs`](inputs/src/lib.rs) | `core` | Assemble recording readers, track analyzers, inspectors, diagnostic rules and clip writers. |
+| [`analyzer-live`](live/src/capture.rs) | `core`, `inputs` | Own protocol clients and the capture inbox. Join transport events to media and publish snapshots on demand. |
+| [`analyzer-playback`](playback/src/lib.rs) | `core` | Define optional decoder interfaces, decoded media and probe results. |
+| [`analyzer-decode`](decode/src/lib.rs) | `core`, `inputs`, `playback` | Supply video and audio decoders and their sample probes. |
+| [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
+| [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode and thumbnail jobs, and write exports with caller-supplied services. |
+| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
+| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live` | Run `doctor`, `inspect` and `extract` on recordings. Report on a live capture's final snapshot. |
+
+A reader supplies records and their byte ranges. [Track analyzers](core/src/analysis.rs)
+attach optional views to a stable codec ID. A session without a matching analyzer
+still exposes the track, its records and the original bytes. Playback is selected
+separately, so picture history and audio timing can be inspected without decoding.
 
 The AVC and HEVC codec crates own NAL syntax, parameter sets, slice headers,
 picture boundaries and reference lists. Each codec separates `picture/boundary`
@@ -54,8 +61,8 @@ flowchart TD
 
 ## From bytes to queryable facts
 
-1. **Ingest.** [`AnalysisSession::open_file` and `from_bytes`](core/src/model.rs) wrap input in a
-   [`ByteSource`](core/src/source.rs) and detect its `InputFormat`. [`ingest_source`](core/src/ingest/mod.rs)
+1. **Ingest.** [`Inputs::open_file` and `from_bytes`](inputs/src/model.rs) wrap input in a
+   [`ByteSource`](core/src/source.rs) and detect its `InputFormat`. [`ingest_source`](inputs/src/ingest/mod.rs)
    dispatches to a format reader. Its mutable `IngestDraft` contains tracks, frames, timing,
    sub-units, packets and signaling. Live capture grows the same draft across publications.
    The FLV reader keeps its offset-indexed state in `ContainerConfigs`. Tag and HTTP
@@ -64,10 +71,10 @@ flowchart TD
    re-encoding. The wire cursor traces a signed 24-bit field. The frame index adds
    the signed millisecond offset to DTS so the tree, presentation lanes and time
    lookup agree even when PTS precedes DTS.
-2. **Publish.** [`SessionBuilder`](core/src/builder.rs) consumes a recording with `finish` or
-   publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](core/src/doctor.rs)
+2. **Publish.** [`SessionBuilder`](inputs/src/builder.rs) consumes a recording with `finish` or
+   publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](inputs/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or
-   extends [`SessionIndex`](core/src/index.rs) for time, byte offset, track configuration,
+   extends [`SessionIndex`](inputs/src/index.rs) for time, byte offset, track configuration,
    keyframe and issue lookups. Readers retain an immutable `Arc<AnalysisSession>` in the workbench.
 3. **Inspect on demand.** [`resolve_lineage`](core/src/lineage.rs) starts at an `EntityAnchor`
    such as a frame, packet or issue. It groups related nodes into a `LineageStack` with one
@@ -77,9 +84,9 @@ flowchart TD
    `raw_bytes` its bit spans address.
 4. **Query.** [`FilterExpr`](core/src/filter.rs) evaluates against candidate frames.
    [`FieldRegistry`](core/src/schema.rs) describes and evaluates `frame.*`, `track.kind`,
-   `track.id` and `packet.count`. A path such as `syntax.nal_unit_type` inspects the candidate's
-   lineage slots and siblings until it finds the path. This works without an open inspector
-   and costs more than reading a stored field.
+   `track.id` and `packet.count`. A path such as `syntax.nal_unit_type` inspects the candidate’s
+   lineage. An unqualified path must identify a unique field. Use
+   `syntax.unit[1].nal_unit_type` to select a particular unit when a record contains several.
 
 ### Identity, byte ranges and time
 
@@ -97,7 +104,7 @@ flowchart TD
   while `Reassembled` carries logical bytes and their contributing source ranges.
 - **Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
-  selectable. [Sample export](core/src/export.rs) retains the selected picture's prefix
+  selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
   and the parameter sets needed for decoding. Trailing zero bytes belong to the packet.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
@@ -109,7 +116,7 @@ flowchart TD
 
 ### HTTP and nested inspection
 
-[HTTP indexing](core/src/index/http.rs) keeps independent received and sent byte
+[Transport indexing](core/src/index/wire.rs) keeps independent received and sent byte
 streams. A chunk is one transport record including its size line, extensions,
 delimiters and data. The [live accumulator](live/src/accumulator.rs) numbers
 chunks in transmission order, separately from request and response record IDs.
@@ -127,7 +134,7 @@ while opening the complete packet under its payload fragment. The child has
 its own syntax node IDs and local offsets. Use `inspected_frame()` and
 `inspected_packet()` when an action concerns this child. A switch to media
 bytes hides transport framing without deleting captured records. Unmapped bytes
-remain selectable via `SourceBytes`. The [framing inspector](core/src/inspect/framing.rs)
+remain selectable via `SourceBytes`. The [framing inspector](inputs/src/inspect/framing.rs)
 recognizes the FLV file header and previous-tag sizes independently of media tags.
 
 [Selection](app/src/session_state/selection.rs) keeps the transport row distinct
@@ -150,7 +157,7 @@ first prefix after 512 records or 2 MiB if still in the first half of the file.
 Subsequent partial snapshots are demand-driven by a requested track and time.
 Multi-file batches and other formats publish completed recordings.
 
-[MP4 ingest](core/src/ingest/mp4/inventory.rs) lists tracks before interpreting samples.
+[MP4 ingest](inputs/src/ingest/mp4/inventory.rs) lists tracks before interpreting samples.
 When a sample description is unsupported, the track retains its container metadata
 and accessible byte ranges. Browsing the recording does not require a decoder.
 
@@ -223,7 +230,8 @@ comparison instead projects the locked position through its motion vector.
    The main `DecodeQueue` coalesces requests per tab and allows two concurrent jobs.
    [Paired references](#paired-references) use a separate serial queue on demand.
    The worker can cancel a superseded seek during GOP replay.
-   [HybridVideoDecoder](decode/src/video.rs) routes H.264 to
+   A [worker cursor](playback/src/providers.rs) selects the registered decoder by codec ID.
+   The [desktop build](decode/src/lib.rs) routes H.264 to
    [OpenH264](decode/src/avc.rs) and HEVC to
    the [HEVC replay adapter](decode/src/hevc.rs). Both return `Ready`,
    `CorruptedBestEffort` or `Undecodable`.
@@ -238,7 +246,7 @@ comparison instead projects the locked position through its motion vector.
    an ambiguous access unit. Multiple slices of one picture remain valid.
    The [AVC picture tracker](../codec/h264/src/picture.rs)
    supplies the POC before and after reference marking and the active reference slots.
-   The [session index](core/src/index/references.rs) resolves SPS and PPS at the first
+   The [reference index](inputs/src/index/references.rs) resolves SPS and PPS at the first
    slice. The [AVC reconstruction adapter](decode/src/avc/reconstruct.rs)
    runs `h264r-decoder` alongside OpenH264 on the same source, track and GOP.
    Both can reuse a cursor across verified appends. Supplemental reconstruction
@@ -247,7 +255,7 @@ comparison instead projects the locked position through its motion vector.
    before entering the reference buffer. The same checks apply to the selected picture.
 5. For HEVC, the [picture tracker](../codec/hevc/src/picture.rs) determines
    the replay start, reference picture set and per-segment L0/L1 lists. The
-   [session index](core/src/index/references.rs) resolves the active parameter
+   [reference index](inputs/src/index/references.rs) resolves the active parameter
    sets at the first slice. The adapter passes VCL bytes and opaque picture IDs
    to the [HEVC reconstructor](decode/src/hevc/reconstruct.rs) in decoding order. A RASL
    without its preceding GOP remains inspectable but has no preview.
@@ -477,7 +485,7 @@ block map against the displayed picture, then checks the selected reference
 slots, candidate arithmetic and every visible 4×4 cell in the reported
 partition, including partially cropped cells. A missing map, unsupported slice,
 damaged picture or disagreement leaves the ordinary preview intact. A
-[trace](core/src/prediction.rs) retains one decision, the selected reconstruction
+[trace](playback/src/prediction.rs) retains one decision, the selected reconstruction
 blocks, three small filter windows and native input groups at the locked point.
 Frames, decoder scratch and reference handles stay with the decoder.
 
@@ -529,7 +537,7 @@ transforms can share one 4×4 chroma transform per chroma plane.
   zero of the selected 4×4 block.
 
 The [capture](decode/src/reconstruction.rs) retains one
-[owned block](core/src/reconstruction.rs) per component. It copies the
+[owned block](playback/src/reconstruction.rs) per component. It copies the
 predictor and inverse output before addition, then reads the reconstructed
 plane immediately before [AVC deblocking](decode/src/avc/reconstruct.rs)
 or [HEVC in-loop filters](decode/src/hevc/reconstruct.rs). Each sample must
@@ -566,7 +574,7 @@ Changing pages, stages or components uses the same replay. Each page keeps its
 own sample selection because a filter window can span several transforms.
 
 The [capture](decode/src/filters.rs) adds the crop origin before chroma
-subsampling. Each [window](core/src/reconstruction.rs) covers up to 8×8
+subsampling. Each [window](playback/src/reconstruction.rs) covers up to 8×8
 visible samples in coded component coordinates. At the picture edges the
 window shifts inward. The decoder copies just those samples at each boundary.
 
@@ -617,7 +625,7 @@ fit in the export stays at `byte_limit`, or `deferred` if even that label
 would exceed the byte budget.
 
 The [capture](decode/src/dependencies.rs) records logical inputs at native
-precision. The [graph](core/src/dependencies.rs) distinguishes four boundaries.
+precision. The [graph](playback/src/dependencies.rs) distinguishes four boundaries.
 
 | Operation | Input boundary | Meaning of one row |
 | --- | --- | --- |
@@ -728,12 +736,12 @@ protocol records and reassembly. An HTTP chunk and its reconstructed FLV tags
 can therefore both contribute to the budget. Freezing holds the indexed size
 steady while received counts and budget use continue to advance.
 
-- HTTP-FLV shares [`FlvTagIndexer`](core/src/ingest/flv.rs) with file ingest. It reconstructs
+- HTTP-FLV shares [`FlvTagIndexer`](inputs/src/ingest/flv.rs) with file ingest. It reconstructs
   the FLV header and `PreviousTagSize` around accepted tags. RTMP, RTSP and MoQ join
   transport units to media by `TapUnitId` and frame sequence, in either arrival order.
   [`ExportCapability`](core/src/export.rs) distinguishes supported recordings,
   reconstructed FLV and inputs without a playable sample export, including raw live transport.
-- The [parameter timeline](core/src/index/parameters.rs) starts each RTSP track
+- The [parameter timeline](inputs/src/index/parameters.rs) starts each RTSP track
   with its SDP configuration. Later RTP updates replace only the IDs they carry.
   FLV sequence headers replace the full configuration. The picture tracker checks
   the active SPS on the next slice, preserving references across repeated headers.
@@ -751,7 +759,7 @@ already on screen. Each layer checks what it can reuse.
 
 | Layer | Reuse condition and fallback |
 | --- | --- |
-| [Core publication](core/src/builder.rs) | The producer calls `mark_prefix_changed()` for late links and `reset_diagnostics()` to replay rules after late loss. A new issue linked to an old row also invalidates the projection prefix. Replacing or evicting history requires a new builder. |
+| [Core publication](inputs/src/builder.rs) | The producer calls `mark_prefix_changed()` for late links and `reset_diagnostics()` to replay rules after late loss. A new issue linked to an old row also invalidates the projection prefix. Replacing or evicting history requires a new builder. |
 | [Tab preparation](app/src/session_state/live.rs) | `LiveSnapshotBase` uses the last **applied** snapshot and current query. An inline append requires the same source, `append_base_revision() == Some(12)` and at most 1,024 new records across frames, packets, sub-units, signaling and issues. Otherwise the worker prepares a full projection for the new revision. |
 | [Tab application](app/src/session_state/live.rs) | The adapter checks the capture handle. The tab rejects foreign sources, stale revisions and mismatched append bases. On append, [`TimelineModel`](app/src/projection/timeline.rs) finalizes provisional durations and `FilterState` evaluates the new frames. If the query changed during a full rebuild, the current query wins. `LiveEnded` can finalize the tab even with no new bytes. |
 | [View caches](gpui/src/stores/mod.rs) | `PanelCache<T>` retains entries by tab and prunes closed tabs. `ViewRevision` checks source, snapshot and filter history. A panel can reuse rows across several updates if the prefix stayed stable. Timeline reuse also requires the same dimension and categories. |
@@ -977,7 +985,7 @@ bounds. Waveform height adapts to the number of channels while leaving space
 for the frequency and time axes. The [playback controls](gpui/src/views/audio/controls.rs)
 adapt to the width left by the docked panels. A frequency probe can open the corresponding
 single-frame bin. The two spectra use different windows and can have different
-levels at that frequency. [Audio durations](core/src/index/audio.rs) come from
+levels at that frequency. [Audio durations](inputs/src/index/audio.rs) come from
 sample counts and codec configuration. A loss interval stays distinct from
 decoded silence. Playback operates on a bounded sample window with channel and
 loop controls. Leaving the audio task or changing source stops the output.
@@ -986,7 +994,7 @@ loop controls. Leaving the audio task or changing source stops the output.
 
 The [range form](gpui/src/layout/export_dialog.rs) shows the requested inclusive
 record IDs, aligned output range, inserted configurations, damaged records and
-byte count. The [export plan](core/src/export/plan.rs) uses sparse prefix totals
+byte count. The [export plan](inputs/src/export/plan.rs) uses sparse prefix totals
 to bound the work of updating the preview. The builder appends export totals
 after diagnostic propagation so a long range and its partial boundary blocks
 agree on the count of affected frames. The first video frame is checked even
@@ -997,7 +1005,7 @@ a [retry](gpui/src/stores/engine_store/export.rs) on its originating tab. It
 preserves the confirmed data and prompts for a new destination. Each attempt
 checks open recordings and the paths of pending file jobs, including hard links.
 
-For MP4, preview and output share the [selected tracks](core/src/export/mp4.rs).
+For MP4, preview and output share the [selected tracks](inputs/src/export/mp4.rs).
 An ambiguous range requires explicit selection by zero-based Analyzer track number.
 Selecting only video or only audio excludes the other kind.
 
@@ -1005,7 +1013,8 @@ Selecting only video or only audio excludes the other kind.
 
 | Change | Start here | Check |
 | --- | --- | --- |
-| New container or transport | Add [detection](core/src/detect.rs) and an [ingester](core/src/ingest/mod.rs) for files. For live inputs adapt the client in [capture](live/src/capture.rs) and join events in the [accumulator](live/src/accumulator.rs). | Check packet links in both directions, source spans and explicit [sample export support](core/src/export.rs). |
-| New codec syntax or picture decoder | Wire `WireInspect` or `TextInspect` into [inspection](core/src/inspect.rs) for syntax. For pixels add a backend to [HybridVideoDecoder](decode/src/video.rs) and update [thumbnail eligibility](runtime/src/thumbnails.rs). | Test syntax spans independently of picture availability. Exercise cancellation and unsupported inputs. |
-| New query or diagnostic | Use `syntax.<path>` for an existing syntax value. For a stored field add a descriptor and evaluator to [the schema](core/src/schema.rs). Add stream-wide rules to [the doctor](core/src/doctor.rs). | Compare matches and issue links after each append with a fresh analysis. |
+| New container or transport | Supply a [reader](inputs/src/ingest/detect.rs) or a [live driver](live/src/capture/drivers.rs). | Check packet links, source spans and [export support](inputs/src/export.rs). |
+| New codec analysis | Register a [video or audio analyzer](inputs/src/index.rs) and expose its [syntax](inputs/src/inspect.rs). | Verify the track’s own relationships and views with playback disabled. |
+| New preview backend | Register a [decoder](decode/src/lib.rs) with its supported probes. | Test configuration changes, cancellation and unsupported samples. |
+| New query or diagnostic | Use `syntax.<path>` for an existing syntax value. For a stored field add a descriptor and evaluator to [the schema](core/src/schema.rs). Add stream-wide rules to [the doctor](inputs/src/doctor.rs). | Compare matches and issue links after each append with a fresh analysis. |
 | New interaction or view | Define a [command](app/src/command.rs) and reducer behavior for shared state. [`SemanticAction`](app/src/projection/mod.rs) pairs a label with a `ViewTarget`, such as applying a filter or highlighting bytes. For a new stage kind update [the projection](app/src/projection/stage.rs), `stage_for` and [default registration](gpui/src/presenters/registry.rs). | Exercise the reducer without GPUI, then check panel behavior across tab switches, filter changes and late updates. |

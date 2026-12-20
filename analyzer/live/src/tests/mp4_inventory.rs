@@ -1,4 +1,7 @@
-use analyzer_core::{FrameKind, Mp4TrackSelection, TrackId, TrackKind};
+use analyzer_core::{ExportTracks, FrameKind, TrackId, TrackKind};
+use analyzer_inputs::Movie;
+use analyzer_inputs::MovieInventory;
+use analyzer_inputs::SampleFraming;
 use mp4_formats::mp4_box::Mp4Box;
 use wire_codec::{WireDecode, WireEncode};
 
@@ -16,7 +19,7 @@ fn whole(session: &AnalysisSession) -> ExportRange {
 // in mdat. Only moof-relative data offsets move when the test adds a field.
 fn edit_fragmented(mut edit: impl FnMut(&mut Mp4Box)) -> Bytes {
     let raw = sample_fmp4();
-    let original = AnalysisSession::from_bytes("original", raw.clone(), None).unwrap();
+    let original = analyzer_inputs::Inputs::from_bytes("original", raw.clone(), None).unwrap();
     let mut result = Vec::new();
     for packet in &original.packets {
         let bytes = raw.slice(packet.byte_range.clone());
@@ -67,7 +70,7 @@ fn explicit_tracks_control_preview_keyframe_alignment_and_written_samples() {
         }
         _ => {}
     });
-    let session = AnalysisSession::from_bytes("four", raw, None).unwrap();
+    let session = analyzer_inputs::Inputs::from_bytes("four", raw, None).unwrap();
     assert_eq!(session.tracks.len(), 5);
     let ids = |kind| {
         session
@@ -84,7 +87,7 @@ fn explicit_tracks_control_preview_keyframe_alignment_and_written_samples() {
     let range = whole(&session);
     assert!(matches!(
         session.export_plan(range),
-        Err(analyzer_core::AnalyzerError::AmbiguousMp4Tracks { first, second })
+        Err(analyzer_core::AnalyzerError::AmbiguousTracks { first, second })
             if [first, second] == [video[0].0, video[1].0]
                 || [first, second] == [audio[0].0, audio[1].0]
     ));
@@ -95,24 +98,22 @@ fn explicit_tracks_control_preview_keyframe_alignment_and_written_samples() {
             .iter()
             .all(|id| session.frame(*id).unwrap().kind == FrameKind::Config)
     );
-    let video_only = |id| Mp4TrackSelection {
+    let video_only = |id| ExportTracks {
         video: Some(id),
         audio: None,
     };
     for id in [TrackId(4), TrackId(9), audio[0]] {
         assert!(matches!(
-            session.export_plan(range.with_mp4_tracks(video_only(id))),
-            Err(analyzer_core::AnalyzerError::InvalidMp4Selection)
+            session.export_plan(range.with_tracks(video_only(id))),
+            Err(analyzer_core::AnalyzerError::InvalidTrackSelection)
         ));
     }
-    let selected = Mp4TrackSelection {
+    let selected = ExportTracks {
         video: Some(video[0]),
         audio: Some(audio[1]),
     };
-    let plan = session
-        .export_plan(range.with_mp4_tracks(selected))
-        .unwrap();
-    assert_eq!(plan.mp4_tracks(), Some(selected));
+    let plan = session.export_plan(range.with_tracks(selected)).unwrap();
+    assert_eq!(plan.selected_tracks(), Some(selected));
     assert_eq!(plan.config_count, 2);
     let expected = session
         .frames
@@ -133,7 +134,7 @@ fn explicit_tracks_control_preview_keyframe_alignment_and_written_samples() {
         session.clean_keyframes(video[0]).first().copied()
     );
     let output = export_sample_bytes(&session, plan.request()).unwrap();
-    let copied = AnalysisSession::from_bytes("two", output, None).unwrap();
+    let copied = analyzer_inputs::Inputs::from_bytes("two", output, None).unwrap();
     assert_eq!(copied.tracks.len(), 2);
     assert_eq!(copied.frames.len(), expected.len() + 2);
     let later_key = session.clean_keyframes(video[1])[0];
@@ -143,14 +144,14 @@ fn explicit_tracks_control_preview_keyframe_alignment_and_written_samples() {
         ..range
     };
     let plan = session
-        .export_plan(aligned.with_mp4_tracks(video_only(video[0])))
+        .export_plan(aligned.with_tracks(video_only(video[0])))
         .unwrap();
     assert_eq!(
         plan.output.start_frame,
         session.clean_keyframes(video[0])[0].0 as usize
     );
     assert!(plan.output.start_frame < aligned.start_frame);
-    let copied = AnalysisSession::from_bytes(
+    let copied = analyzer_inputs::Inputs::from_bytes(
         "one",
         export_sample_bytes(&session, plan.request()).unwrap(),
         None,
@@ -162,7 +163,7 @@ fn explicit_tracks_control_preview_keyframe_alignment_and_written_samples() {
 
 #[test]
 fn unsupported_and_encrypted_descriptions_cannot_open_an_output() {
-    use analyzer_core::{AnalyzerError, export::write_sample, ingest::mp4::Mp4DescriptionStatus};
+    use analyzer_inputs::{AnalyzerError, export::write_sample, ingest::mp4::Mp4DescriptionStatus};
     let dir = tempfile::tempdir().unwrap();
     let destination = dir.path().join("absent").join("movie.mp4");
     for status in [
@@ -204,7 +205,7 @@ fn unsupported_and_encrypted_descriptions_cannot_open_an_output() {
                 }
             }
         });
-        let session = AnalysisSession::from_bytes("movie", raw, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("movie", raw, None).unwrap();
         let video = session
             .frames
             .iter()
@@ -226,11 +227,11 @@ fn unsupported_and_encrypted_descriptions_cannot_open_an_output() {
             .find(|f| f.kind == FrameKind::Audio)
             .unwrap()
             .track_id;
-        let request = range.with_mp4_tracks(Mp4TrackSelection {
+        let request = range.with_tracks(ExportTracks {
             video: None,
             audio: Some(audio),
         });
-        let out = AnalysisSession::from_bytes(
+        let out = analyzer_inputs::Inputs::from_bytes(
             "audio",
             export_sample_bytes(&session, request).unwrap(),
             None,
@@ -273,7 +274,7 @@ fn explicit_description_changes_and_negative_composition_offsets_keep_their_orig
             }
             _ => {}
         });
-        let session = AnalysisSession::from_bytes("switch", raw, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("switch", raw, None).unwrap();
         let track = session
             .tracks
             .iter()
@@ -348,7 +349,7 @@ fn a_broken_implicit_extent_recovers_only_at_an_independent_offset() {
                 }
             }
         });
-        let session = AnalysisSession::from_bytes("broken base", raw, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("broken base", raw, None).unwrap();
         let mut data = session
             .frames
             .iter()
@@ -383,7 +384,7 @@ fn an_out_of_range_run_cannot_borrow_bytes_or_hide_the_other_track() {
             }
         }
     });
-    let session = AnalysisSession::from_bytes("bad run", raw, None).unwrap();
+    let session = analyzer_inputs::Inputs::from_bytes("bad run", raw, None).unwrap();
     assert!(
         session
             .diagnostics
@@ -402,7 +403,7 @@ fn an_out_of_range_run_cannot_borrow_bytes_or_hide_the_other_track() {
 #[test]
 fn unsupported_and_damaged_video_keep_raw_samples_and_the_audio_track() {
     let source = sample_fmp4();
-    let session = AnalysisSession::from_bytes("good.mp4", source.clone(), None).unwrap();
+    let session = analyzer_inputs::Inputs::from_bytes("good.mp4", source.clone(), None).unwrap();
     let media = |session: &AnalysisSession, kind| {
         let track = session.tracks.iter().find(|t| t.kind == kind).unwrap();
         session
@@ -425,7 +426,7 @@ fn unsupported_and_damaged_video_keep_raw_samples_and_the_audio_track() {
         let start = bytes.windows(4).position(|w| w == b"stsd").unwrap();
         let pos = start + bytes[start..].windows(4).position(|w| w == field).unwrap();
         bytes[pos..pos + 4].copy_from_slice(b"zzzz");
-        let copy = AnalysisSession::from_bytes("damaged.mp4", bytes.into(), None).unwrap();
+        let copy = analyzer_inputs::Inputs::from_bytes("damaged.mp4", bytes.into(), None).unwrap();
         assert_eq!(copy.tracks.len(), 2);
         assert_eq!(media(&copy, TrackKind::Video), video);
         assert_eq!(media(&copy, TrackKind::Audio), audio);
@@ -466,7 +467,7 @@ fn unsupported_and_damaged_video_keep_raw_samples_and_the_audio_track() {
 #[test]
 fn malformed_sample_is_local_to_its_declared_extent() {
     let source = sample_fmp4();
-    let session = AnalysisSession::from_bytes("good.mp4", source.clone(), None).unwrap();
+    let session = analyzer_inputs::Inputs::from_bytes("good.mp4", source.clone(), None).unwrap();
     let samples = |session: &AnalysisSession| {
         session
             .frames
@@ -492,7 +493,7 @@ fn malformed_sample_is_local_to_its_declared_extent() {
     );
     let mut bytes = source.to_vec();
     bytes[first.payload_range.start..first.payload_range.start + 4].fill(255);
-    let copy = AnalysisSession::from_bytes("bad.mp4", bytes.into(), None).unwrap();
+    let copy = analyzer_inputs::Inputs::from_bytes("bad.mp4", bytes.into(), None).unwrap();
     assert_eq!(samples(&copy), samples(&session));
     let failed = copy
         .frames

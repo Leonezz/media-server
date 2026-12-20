@@ -442,10 +442,11 @@ mod tests {
     #[test]
     fn a_listed_frame_without_verified_coverage_stays_unknown() {
         use analyzer_app::SessionId;
-        use analyzer_core::{AnalysisSession, demo};
+        use analyzer_inputs::demo;
 
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
         let addr = ReferenceSlot {
             slice: 1,
@@ -468,17 +469,19 @@ mod tests {
     #[test]
     fn hevc_card_uses_measured_motion_and_the_probe_survives_a_round_trip() {
         use analyzer_app::{AnalysisView, VideoComparison, WorkspaceEngine};
-        use analyzer_core::{AnalysisSession, ByteSource, InputFormat};
-        use analyzer_decode::{HybridVideoDecoder, VideoDecoder};
+        use analyzer_core::ByteSource;
+        use analyzer_decode::VideoDecoder;
         let input = include_bytes!("../../../../decode/tests/translation.h265").as_slice();
-        let session = AnalysisSession::from_source(
+        let session = analyzer_inputs::Inputs::from_source(
             ByteSource::from_bytes("translation.h265", input.into()),
-            InputFormat::AnnexBHevc,
+            analyzer_inputs::formats::HEVC_ANNEX_B,
         )
         .unwrap();
         let from = FrameId(5);
         let probe = (32, 32);
-        let state = HybridVideoDecoder::new().decode_frame(&session, from);
+        let state = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, from);
         let map = state.frame().unwrap().blocks.as_ref().unwrap();
         let cell = map.prediction_at(probe.0, probe.1).unwrap();
         let (mut engine, _) =

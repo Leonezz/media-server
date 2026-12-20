@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use analyzer_core::{
-    AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind, InspectTarget,
-    MediaFrame, PacketId, PacketRecord, TrackId,
+    AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind, MediaFrame, PacketId,
+    PacketRecord, TrackId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +153,7 @@ impl TimelineModel {
         let pts = time.map(|t| self.presentation.push(frame, t, duration_us));
         // In FLV only, the next media DTS on the same track can finalize an
         // otherwise unknown duration. Metadata never closes a sample.
-        if session.format == analyzer_core::InputFormat::Flv && media {
+        if session.format.layout() == analyzer_core::RecordLayout::Tags && media {
             if let Some((previous, dts)) = track.pending_dts.take() {
                 self.frame_items[previous].duration_us = frame
                     .dts_ms
@@ -227,68 +227,12 @@ impl TimelineModel {
                     pkt_severity.into_iter().chain(item.severity).min(),
                 )
             } else {
-                let cat = match pkt.inspect_target {
-                    InspectTarget::FlvHeader
-                    | InspectTarget::FlvPreviousTagSize
-                    | InspectTarget::H264Sps
-                    | InspectTarget::H264Pps
-                    | InspectTarget::H264AvccConfig
-                    | InspectTarget::HevcHvccConfig
-                    | InspectTarget::Av1Config
-                    | InspectTarget::Av1SequenceHeader
-                    | InspectTarget::IvfHeader
-                    | InspectTarget::OpusHead
-                    | InspectTarget::OpusSpecificBox
-                    | InspectTarget::VpCodecConfig
-                    | InspectTarget::AacAudioSpecificConfig => TimelineItemCategory::Config,
-                    InspectTarget::AacAdtsFrame | InspectTarget::OpusPacket => {
-                        TimelineItemCategory::Audio
-                    }
-                    InspectTarget::RtspRequest
-                    | InspectTarget::RtspResponse
-                    | InspectTarget::SdpSession
-                    | InspectTarget::HlsPlaylist
-                    | InspectTarget::DashMpd
-                    | InspectTarget::StunMessage
-                    | InspectTarget::TurnChannelData
-                    | InspectTarget::RtcpCompound => TimelineItemCategory::Signaling,
-                    InspectTarget::H264Nalu
-                    | InspectTarget::AnnexB
-                    | InspectTarget::IvfFrame
-                    | InspectTarget::Mp4Sample
-                    | InspectTarget::HevcNalu
-                    | InspectTarget::Av1Obu
-                    | InspectTarget::Vp8Frame
-                    | InspectTarget::Vp9FrameHeader
-                    | InspectTarget::Vp9SuperframeIndex => TimelineItemCategory::Video,
-                    InspectTarget::IsobmffBox
-                        if pkt.summary.contains("`ftyp`")
-                            || pkt.summary.contains("`styp`")
-                            || pkt.summary.contains("`moov`") =>
-                    {
-                        TimelineItemCategory::Config
-                    }
-                    InspectTarget::FlvTag
-                    | InspectTarget::IsobmffBox
-                    | InspectTarget::RtpPacket
-                    | InspectTarget::RtpH264Packet
-                    | InspectTarget::RtspInterleaved
-                    | InspectTarget::Http(_)
-                    | InspectTarget::RawBytes => {
-                        let p_lc = pkt.protocol.to_ascii_lowercase();
-                        if p_lc.contains("audio") {
-                            TimelineItemCategory::Audio
-                        } else if p_lc.contains("script")
-                            || p_lc.contains("rtsp")
-                            || p_lc.contains("rtcp")
-                            || p_lc.contains("stun")
-                            || p_lc.contains("sdp")
-                        {
-                            TimelineItemCategory::Signaling
-                        } else {
-                            TimelineItemCategory::Video
-                        }
-                    }
+                use analyzer_core::RecordRole;
+                let cat = match session.packet_role(pkt) {
+                    RecordRole::Configuration => TimelineItemCategory::Config,
+                    RecordRole::Audio => TimelineItemCategory::Audio,
+                    RecordRole::Signaling => TimelineItemCategory::Signaling,
+                    RecordRole::Video | RecordRole::Data => TimelineItemCategory::Video,
                 };
                 (cat, false, false, false, pkt_severity)
             };
@@ -442,7 +386,7 @@ impl VideoHistogram {
 mod tests {
     use super::*;
 
-    use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, demo, ingest};
+    use analyzer_inputs::{ByteSource, SessionBuilder, SessionOrigin, demo, ingest};
 
     #[test]
     fn timeline_distinguishes_packet_warnings_from_corruption_and_loss() {
@@ -461,8 +405,9 @@ mod tests {
             pkt.seq = Some(seq);
             pkt.frame_id = (i == 1).then_some(frame);
         }
-        let session =
-            SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(source, draft);
+        let session = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(source, draft)
+            .unwrap();
         let model = build_timeline_model(&session);
         for item in [
             &model.frame_items[frame.0 as usize],
@@ -486,7 +431,8 @@ mod tests {
 
     fn demo_items() -> Vec<TimelineItem> {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         build_timeline_model(&session).frame_items
     }
 
@@ -498,7 +444,7 @@ mod tests {
         // The synthetic deltas have no validated reference index.
         assert_eq!(items[7].video_group, Some(VideoGroup::Other));
         assert_eq!(items[9].video_group, Some(VideoGroup::Other));
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "tmvp.h264",
             include_bytes!("../../../decode/tests/tmvp.h264")
                 .as_slice()

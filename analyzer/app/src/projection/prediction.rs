@@ -4,8 +4,10 @@
 use std::borrow::Cow;
 
 use analyzer_core::{
-    AnalysisSession, FrameId, PictureReferences,
-    model::{BlockDetails, MotionVector, Prediction},
+    AnalysisSession, FrameId, PictureReferences, model::MotionVector, model::Prediction,
+};
+use analyzer_playback::{
+    model::BlockDetails,
     prediction::{
         AvcMethod, AvcPredictor, AvcRule, CandidateOrigin, Decision, PredictionTrace, Weighting,
     },

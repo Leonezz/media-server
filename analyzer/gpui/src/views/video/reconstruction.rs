@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use analyzer_app::{BlockMatrix, MatrixStage, ReconstructionSelection, project_reconstruction};
-use analyzer_core::prediction::PredictionTrace;
+use analyzer_playback::prediction::PredictionTrace;
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement as _,
     Styled, assets::IconName, div, prelude::FluentBuilder, px,

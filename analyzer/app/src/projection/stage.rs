@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 
-use analyzer_core::model::{
-    AvcLuma, AvcSample, BlockDetails, HevcFilters, HevcSao, Prediction, VideoBlock,
-};
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
-    LineageStack, PictureReferences, SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId,
+    AnalysisSession, EntityAnchor, FrameId, FrameKind, LineageStack, PictureReferences,
+    SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId, WireLayout, WireRecord,
+};
+use analyzer_playback::model::{
+    AvcLuma, AvcSample, BlockDetails, HevcFilters, HevcSao, Prediction, VideoBlock,
 };
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -115,19 +115,21 @@ pub enum StageDataKind {
     },
 }
 
-fn http_preview(record: &HttpRecord) -> Option<(Cow<'static, str>, String)> {
-    match record.kind {
-        HttpPartKind::Request | HttpPartKind::Response => Some((
-            t!("stage_http_raw"),
+fn wire_preview(record: &WireRecord) -> Option<(Cow<'static, str>, String)> {
+    match record.kind.layout {
+        WireLayout::Text => Some((
+            t!("stage_wire_raw", protocol = record.kind.protocol),
             std::str::from_utf8(&record.bytes).ok()?.to_owned(),
         )),
-        HttpPartKind::Chunk => {
+        WireLayout::Framed { header_suffix } => {
             // The rest can be binary media. Keep the size line and any extensions verbatim.
             let (line, _) = record.bytes.split_at_checked(record.data_range.start)?;
-            let line = std::str::from_utf8(line).ok()?.strip_suffix("\r\n")?;
+            let line = std::str::from_utf8(line)
+                .ok()?
+                .strip_suffix(header_suffix)?;
             Some((t!("stage_chunk_header"), line.to_owned()))
         }
-        HttpPartKind::Body => None,
+        WireLayout::Payload => None,
     }
 }
 
@@ -142,7 +144,7 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
         "Rx" | "RX" => t!("stage_inbound"),
         _ => t!("stage_connection"),
     };
-    let http = event.http.as_ref();
+    let wire = event.wire.as_ref();
     let size = event.wire_len();
     let mut rows = vec![
         SummaryRow {
@@ -155,8 +157,8 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
             value: size.map_or_else(|| t!("metadata_only").into(), |len| format!("{len} B")),
         },
     ];
-    if let Some(record) = http
-        && record.kind == HttpPartKind::Chunk
+    if let Some(record) = wire
+        && matches!(record.kind.layout, WireLayout::Framed { .. })
     {
         let payload = record.data_range.len();
         rows.push(SummaryRow {
@@ -177,7 +179,7 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
             title: t!("stage_transport").into(),
             rows,
         }],
-        preview: http.and_then(http_preview),
+        preview: wire.and_then(wire_preview),
     }
 }
 
@@ -670,7 +672,7 @@ pub fn project_reference_graph<'a>(
         .slices
         .iter()
         .position(|s| Some(s.sub_unit_id) == selected)
-        .or_else(|| (stack.active_slot == 0 && !session.format.is_annex_b()).then_some(0));
+        .or_else(|| (stack.active_slot == 0 && !session.format.uses_start_codes()).then_some(0));
     Some(ReferenceGraph {
         frame: frame_id,
         picture,
@@ -852,6 +854,13 @@ pub(super) fn describe_sao(sao: HevcSao) -> String {
             t!("block_edge", class = class, direction = direction, offsets = offsets : {:?})
                 .into_owned()
         }
+    }
+}
+
+pub fn block_title(block: &VideoBlock) -> String {
+    match block.details {
+        BlockDetails::Avc { .. } => t!("pixel_macroblock", address = block.address).into_owned(),
+        BlockDetails::Hevc { .. } => format!("CTU #{}", block.address),
     }
 }
 
@@ -1049,7 +1058,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             let sub_units = session
                 .sub_units_of(frame_id)
                 .into_iter()
-                .filter(|s| s.inspect_target != InspectTarget::FlvTag)
+                .filter(|s| !session.syntax_profile(s.inspect_target).packet_envelope)
                 .map(|s| (s.id, s.label.clone()))
                 .collect();
 
@@ -1070,7 +1079,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
         }
         FrameKind::Unit | FrameKind::Script | FrameKind::Signaling => {
             let script = frame.kind != FrameKind::Signaling;
-            let codec_meta = script && session.format.is_annex_b();
+            let codec_meta = script && session.format.uses_start_codes();
             let protocol = frame.codec.short_name().to_owned();
             let headline = frame.summary.clone();
             let sections = vec![SummarySection {
@@ -1134,18 +1143,9 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
             hint: t!("stage_missing_unit"),
         };
     };
-    match sub.inspect_target {
-        InspectTarget::H264Sps
-        | InspectTarget::H264Pps
-        | InspectTarget::H264AvccConfig
-        | InspectTarget::HevcHvccConfig
-        | InspectTarget::Av1Config
-        | InspectTarget::Av1SequenceHeader
-        | InspectTarget::OpusHead
-        | InspectTarget::OpusSpecificBox
-        | InspectTarget::VpCodecConfig
-        | InspectTarget::IvfHeader
-        | InspectTarget::AacAudioSpecificConfig => StageDataKind::Config {
+    let profile = session.syntax_profile(sub.inspect_target);
+    match profile.role {
+        analyzer_core::RecordRole::Configuration => StageDataKind::Config {
             title: sub.label.clone(),
             subtitle: t!("stage_config_unit", size = sub.byte_range.len(), start = sub.byte_range.start : {:06x}, end = sub.byte_range.end : {:06x}).into_owned(),
             sections: vec![SummarySection {
@@ -1163,7 +1163,7 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
             }],
             sub_units: vec![(sub.id, sub.label.clone())],
         },
-        InspectTarget::SdpSession | InspectTarget::RtspRequest | InspectTarget::RtspResponse => {
+        analyzer_core::RecordRole::Signaling if profile.payload==analyzer_core::PayloadKind::TextUtf8 => {
             let preview = session
                 .source
                 .slice_bytes(sub.byte_range.clone())
@@ -1171,7 +1171,7 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
                 .and_then(|b| std::str::from_utf8(&b).ok().map(|s| s.to_owned()));
             StageDataKind::Signaling {
                 direction: SignalingDirection::ServerToClient,
-                protocol: analyzer_core::model::sub_unit_badge(&sub.kind).to_owned(),
+                protocol: session.unit_profile(sub.kind).badge.to_owned(),
                 headline: sub.label.clone(),
                 sections: vec![SummarySection {
                     title: t!("stage_signal_payload").into_owned(),
@@ -1200,7 +1200,7 @@ fn nearest_video_pts(session: &AnalysisSession, audio_pts: i64) -> Option<(Frame
 #[cfg(test)]
 mod order_tests {
     use super::*;
-    use analyzer_core::{ByteSource, InputFormat, demo};
+    use analyzer_inputs::{ByteSource, demo};
 
     fn video(session: &AnalysisSession) -> Vec<FrameId> {
         session
@@ -1218,14 +1218,13 @@ mod order_tests {
             .transport
             .iter()
             .find(|event| {
-                event
-                    .http
-                    .as_ref()
-                    .is_some_and(|r| r.kind == HttpPartKind::Chunk && !r.data_range.is_empty())
+                event.wire.as_ref().is_some_and(|r| {
+                    matches!(r.kind.layout, WireLayout::Framed { .. }) && !r.data_range.is_empty()
+                })
             })
             .unwrap();
         let id = event.id;
-        let record = event.http.as_ref().unwrap();
+        let record = event.wire.as_ref().unwrap();
         let wire = record.bytes.len();
         let data = record.data_range.len();
         assert_eq!(event.wire_len(), Some(wire));
@@ -1257,7 +1256,9 @@ mod order_tests {
     fn open_gop_leading_pictures_precede_cra_and_idr_starts_a_new_order() {
         let bytes = include_bytes!("../../../decode/tests/open_gop.h265");
         let source = ByteSource::from_bytes("raw.h265", bytes.repeat(2).into());
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let ids = video(&session);
         assert_eq!(ids.len(), 20);
         let (basis, order) = project_reference_order(&session, &ids).unwrap();
@@ -1293,7 +1294,8 @@ mod order_tests {
     #[test]
     fn container_presentation_time_precedes_codec_order_and_ties_are_ambiguous() {
         let mut session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let ids = video(&session);
         session.frames[ids[0].0 as usize].pts_ms = 120;
         session.frames[ids[1].0 as usize].pts_ms = 90;
@@ -1420,7 +1422,7 @@ mod block_tests {
                 luma_cbf: None,
                 filters: HevcFilters {
                     bypass,
-                    deblock: Some(analyzer_core::model::HevcDeblock {
+                    deblock: Some(analyzer_playback::model::HevcDeblock {
                         left_bs: 1,
                         top_bs: 2,
                         beta_offset_div2: -2,
@@ -1494,7 +1496,7 @@ mod block_tests {
         let picture = PictureReferences {
             dpb: Default::default(),
             poc: 2,
-            details: PictureDetails::Avc {
+            details: PictureDetails::FrameNumber {
                 frame_num: 3,
                 prediction_poc: 2,
             },

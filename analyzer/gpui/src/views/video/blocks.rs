@@ -1,4 +1,4 @@
-//! AVC and HEVC inspection uses source coordinates. Keep the overlay out of the RGB
+//! Motion grid inspection uses source coordinates. Keep the overlay out of the RGB
 //! texture so toggling it never changes the sampled values or histogram.
 
 use std::borrow::Cow;
@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use analyzer_app::{AppCommand, StageDataKind, project_video_block};
 use analyzer_core::EntityAnchor;
-use analyzer_decode::{
-    BlockDetails, BlockRect, DecodedVideoFrame, MotionVector, Prediction, VideoBlock, VideoBlockMap,
+use analyzer_playback::{
+    DecodedVideoFrame, GridSampling,
+    model::{BlockRect, MotionVector, Prediction, VideoBlock},
 };
 use gpui::{
     Anchor, AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, Hsla, InteractiveElement,
@@ -230,11 +231,10 @@ fn arrow(window: &mut Window, start: Point<Pixels>, delta: Point<Pixels>, color:
 
 // Bound individual fills and outlines. Zoomed-out views use one cached
 // texture and still show the exact coding units under the probe.
-fn sample_step(overlay: BlockOverlay, details: BlockDetails) -> u32 {
-    match (overlay, details) {
-        (BlockOverlay::References | BlockOverlay::Prediction, _) => 4,
-        (_, BlockDetails::Avc { .. }) => 16,
-        (_, BlockDetails::Hevc { .. }) => 8,
+fn sample_step(overlay: BlockOverlay, sampling: GridSampling) -> u32 {
+    match overlay {
+        BlockOverlay::References | BlockOverlay::Prediction => 4,
+        _ => sampling.unit_step.get(),
     }
 }
 
@@ -260,7 +260,7 @@ fn motion_samples(start: u32, length: u32, extent: u32, step: u32) -> impl Itera
 fn paint_motion_field(
     window: &mut Window,
     image: &VideoGeometry,
-    map: &VideoBlockMap,
+    map: &analyzer_playback::BlockMap,
     area: BlockRect,
 ) {
     let step = motion_step(area, image.scale);
@@ -307,8 +307,8 @@ pub(super) fn overview(
     ) {
         return None;
     }
-    let map = frame.blocks.as_ref()?;
-    let step = sample_step(video.blocks, map.at(0, 0)?.details);
+    let map = frame.blocks.as_ref()?.motion_grid()?;
+    let step = sample_step(video.blocks, map.sampling());
     let (w, h) = (frame.width, frame.height);
     if !dense(video.visible_pixels()?, step) {
         return None;
@@ -364,7 +364,7 @@ pub(super) fn paint(
     bounds: Bounds<Pixels>,
     video: &VideoViewport,
     image: &VideoGeometry,
-    map: &VideoBlockMap,
+    map: &analyzer_playback::BlockMap,
     depth: u8,
     overview: Option<Arc<RenderImage>>,
 ) {
@@ -374,7 +374,11 @@ pub(super) fn paint(
     let Some(area) = image.visible_pixels(bounds) else {
         return;
     };
-    let Some(first) = map.at(area.x, area.y) else {
+    let Some(grid) = map.motion_grid() else {
+        return;
+    };
+    let sampling = grid.sampling();
+    let Some(first) = grid.at(area.x, area.y) else {
         return;
     };
     let probe = video
@@ -403,7 +407,7 @@ pub(super) fn paint(
             }
             return;
         }
-        let step = sample_step(video.blocks, first.details);
+        let step = sample_step(video.blocks, sampling);
         let detail = if dense(area, step) {
             if let Some(texture) = overview {
                 let _ = window.paint_image(
@@ -420,8 +424,7 @@ pub(super) fn paint(
             Some(area)
         };
         if let Some(rect) = detail
-            && (video.blocks != BlockOverlay::Grid
-                || matches!(first.details, BlockDetails::Hevc { .. }))
+            && (video.blocks != BlockOverlay::Grid || sampling.subdivides)
         {
             // Adjacent CUs can have different heights. Advance to the nearest
             // lower edge, painting a tall CU only on its first visible row.
@@ -431,7 +434,7 @@ pub(super) fn paint(
                 let mut x = rect.x;
                 let mut next_y = rect.y + rect.height;
                 while x < rect.x + rect.width {
-                    let Some(block) = map.at(x, y) else { return };
+                    let Some(block) = grid.at(x, y) else { return };
                     // A single MB or CU can select several reference lists.
                     // Keep the actual CU edges independent of the color grid.
                     let tile = if step == 4 { block.cell } else { block.unit };
@@ -563,7 +566,7 @@ pub(super) fn readout(
     if video.blocks == BlockOverlay::Off {
         return None;
     }
-    let map = frame.blocks.as_ref()?;
+    let map = frame.blocks.as_ref()?.motion_grid()?;
     let mut row = div()
         .id("video-block-probe")
         .w_full()
@@ -576,7 +579,7 @@ pub(super) fn readout(
         .whitespace_nowrap()
         .overflow_x_scroll();
     let Some(block) = video.probe().and_then(|(x, y)| map.at(x, y)) else {
-        let details = map.at(0, 0)?.details;
+        let details = map.sampling();
         let message = if video.blocks == BlockOverlay::Motion {
             t!("video_motion_help")
         } else if video
@@ -767,21 +770,17 @@ mod tests {
             width: 3840,
             height: 2160,
         };
-        let hevc = BlockDetails::Hevc {
-            tile_id: 0,
-            intra_mode: None,
-            luma_cbf: None,
-            filters: Default::default(),
+        let small_units = GridSampling {
+            unit_step: std::num::NonZeroU32::new(8).unwrap(),
+            subdivides: true,
         };
-        let avc = BlockDetails::Avc {
-            cabac: true,
-            cbp: None,
-            transform_8x8: None,
-            sample: None,
+        let large_units = GridSampling {
+            unit_step: std::num::NonZeroU32::new(16).unwrap(),
+            subdivides: false,
         };
-        let step = sample_step(BlockOverlay::Qp, avc);
+        let step = sample_step(BlockOverlay::Qp, large_units);
         assert!(dense(area, step));
-        assert!(dense(area, sample_step(BlockOverlay::Grid, hevc)));
+        assert!(dense(area, sample_step(BlockOverlay::Grid, small_units)));
         assert_eq!(overview_size(3840, 2160, step), (240, 135));
         assert_eq!(overview_size(16384, 8192, step), (631, 316));
         let small = BlockRect {
@@ -791,7 +790,7 @@ mod tests {
         };
         assert!(!dense(small, step));
         for mode in [BlockOverlay::References, BlockOverlay::Prediction] {
-            for details in [avc, hevc] {
+            for details in [large_units, small_units] {
                 let step = sample_step(mode, details);
                 assert_eq!(step, 4);
                 assert!(dense(small, step));
@@ -834,24 +833,26 @@ mod tests {
 
     #[test]
     fn decoded_probe_and_overview_agree_on_reference_and_prediction_colors() {
-        use analyzer_core::{AnalysisSession, ByteSource, FrameId, InputFormat};
-        use analyzer_decode::{HybridVideoDecoder, VideoDecoder};
+        use analyzer_core::{ByteSource, FrameId};
+        use analyzer_decode::VideoDecoder;
 
         for (input, format, expected) in [
             (
                 include_bytes!("../../../../decode/tests/avc_cabac.h264").as_slice(),
-                InputFormat::AnnexBH264,
+                analyzer_inputs::formats::AVC_ANNEX_B,
                 Band::Both,
             ),
             (
                 include_bytes!("../../../../decode/tests/translation.h265").as_slice(),
-                InputFormat::AnnexBHevc,
+                analyzer_inputs::formats::HEVC_ANNEX_B,
                 Band::L0,
             ),
         ] {
             let source = ByteSource::from_bytes("fixture", input.into());
-            let session = AnalysisSession::from_source(source, format).unwrap();
-            let state = HybridVideoDecoder::new().decode_frame(&session, FrameId(4));
+            let session = analyzer_inputs::Inputs::from_source(source, format).unwrap();
+            let state = analyzer_decode::playback()
+                .video()
+                .decode_frame(&session, FrameId(4));
             let frame = state.frame().unwrap();
             let map = frame.blocks.as_ref().unwrap();
             let cell = map.prediction_at(32, 32).unwrap();

@@ -3,7 +3,7 @@
 //! Preserve the backend's macroblock, direction, edge and lane order. The
 //! next macroblock can still modify this sample on its left or top edge.
 
-use analyzer_core::dependencies::{InputKind, ReadRole, SampleRead};
+use analyzer_playback::dependencies::{InputKind, ReadRole, SampleRead};
 use h264r_common::{
     deblock::{
         compute_bs, deblock_chroma_edge_h, deblock_chroma_edge_v, deblock_luma_edge_h,

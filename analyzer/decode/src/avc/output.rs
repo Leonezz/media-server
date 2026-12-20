@@ -253,18 +253,18 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HybridVideoDecoder;
+
     use tokio_util::bytes::Bytes;
 
     #[test]
     fn only_unreturned_pictures_occupy_decoder_slots() {
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "slices.h264",
             Bytes::from_static(include_bytes!("../../tests/avc_cavlc.h264")),
             None,
         )
         .unwrap();
-        let state = HybridVideoDecoder::new().decode_thumbnail(
+        let state = crate::playback().video().decode_thumbnail(
             &session,
             session.frames.last().unwrap().id,
             || false,

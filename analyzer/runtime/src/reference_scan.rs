@@ -8,10 +8,10 @@ use std::{
 
 use analyzer_app::{ReferenceCoverage, ReferenceSlot, ReferenceUsage, project_reference_point};
 use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, PictureDetails, PictureReferences, SubUnitId,
+    AnalysisSession, FrameId, FrameKind, PictureReferences, SubUnitId,
     model::{BlockRect, PictureGeometry, PredictionCell},
 };
-use analyzer_decode::{DecodeState, HybridVideoDecoder, MAX_ANALYSIS_RECORDS};
+use analyzer_playback::{DecodeState, MAX_ANALYSIS_RECORDS};
 
 pub const MAX_PICTURES: usize = 128;
 
@@ -267,11 +267,10 @@ pub(crate) fn replay_picture(
     let picture = session
         .picture_references(id)
         .ok_or(ScanStatus::Unavailable)?;
-    let start = match picture.details {
-        PictureDetails::Avc { .. } => session.nearest_keyframe_before(id),
-        PictureDetails::Hevc { decode_start, .. } => decode_start,
-    }
-    .ok_or(ScanStatus::MissingReferences)?;
+    let start = session
+        .reference_lists(id)
+        .and_then(|r| r.replay_start(session, id))
+        .ok_or(ScanStatus::MissingReferences)?;
     let track = session.track_frames(frame.track_id);
     let from = track.partition_point(|&f| f < start);
     let to = track.partition_point(|&f| f < id);
@@ -304,12 +303,13 @@ fn first_used_slice(
 /// Blocking work for a background executor. Cancellation retains only complete
 /// measurements and never assigns zero coverage to the unexamined suffix.
 pub fn scan_references(
+    playback: analyzer_playback::Playback,
     session: &AnalysisSession,
     anchor: FrameId,
     region: Option<BlockRect>,
     cancelled: impl Fn() -> bool,
 ) -> ReferenceScan {
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = playback.video();
     scan_with(session, anchor, region, &cancelled, |id| {
         decoder.decode_for_scan(session, id, &cancelled)
     })
@@ -388,6 +388,10 @@ fn scan_with(
             continue;
         };
         let geometry = map.picture_geometry();
+        let Some(map) = map.motion_grid() else {
+            row.status = unavailable;
+            continue;
+        };
         let region = area
             .as_ref()
             .filter(|_| row.edges.iter().any(|e| e.target == anchor));
@@ -443,20 +447,26 @@ mod tests {
     const TRANSLATION: &[u8] = include_bytes!("../../decode/tests/translation.h265");
 
     fn stream(bytes: &'static [u8], format: InputFormat) -> AnalysisSession {
-        AnalysisSession::from_source(ByteSource::from_bytes("sample", bytes.into()), format)
+        analyzer_inputs::Inputs::from_source(ByteSource::from_bytes("sample", bytes.into()), format)
             .unwrap()
     }
 
     #[test]
     fn unused_candidate_is_absent_from_reverse_index() {
-        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let session = stream(TRANSLATION, analyzer_inputs::formats::HEVC_ANNEX_B);
         let region = BlockRect {
             x: 32,
             y: 32,
             width: 4,
             height: 4,
         };
-        let scan = scan_references(&session, FrameId(3), Some(region), || false);
+        let scan = scan_references(
+            analyzer_decode::playback(),
+            &session,
+            FrameId(3),
+            Some(region),
+            || false,
+        );
         assert!(!scan.truncated && !scan.cancelled);
         assert_eq!(scan.frames.len(), 3);
         assert_eq!(scan.frames[0].status, ScanStatus::NoReferences);
@@ -473,14 +483,26 @@ mod tests {
         assert_eq!(unused.coverage.unwrap().used, 0);
         assert_eq!(unused.slice, None);
         assert_eq!(unused.overlap, None);
-        let scan = scan_references(&session, FrameId(4), Some(region), || false);
+        let scan = scan_references(
+            analyzer_decode::playback(),
+            &session,
+            FrameId(4),
+            Some(region),
+            || false,
+        );
         assert_eq!(scan.edge(FrameId(5), FrameId(4)).unwrap().overlap, Some(0));
     }
 
     #[test]
     fn open_gop_keeps_reordered_users_and_targets_outside_the_window() {
-        let session = stream(OPEN_GOP, InputFormat::AnnexBHevc);
-        let scan = scan_references(&session, FrameId(4), None, || false);
+        let session = stream(OPEN_GOP, analyzer_inputs::formats::HEVC_ANNEX_B);
+        let scan = scan_references(
+            analyzer_decode::playback(),
+            &session,
+            FrameId(4),
+            None,
+            || false,
+        );
         let pocs: Vec<_> = scan
             .frames
             .iter()
@@ -491,7 +513,7 @@ mod tests {
         let cra = scan.frames[5].id;
         let rasl = scan.frames[6].id;
         let prior = scan.frames[1].id;
-        let tail = scan_references(&session, cra, None, || false);
+        let tail = scan_references(analyzer_decode::playback(), &session, cra, None, || false);
         assert_eq!(tail.frames.len(), 5);
         assert!(tail.frame(prior).is_none());
         for result in [&scan, &tail] {
@@ -506,7 +528,7 @@ mod tests {
 
     #[test]
     fn reverse_link_uses_the_first_predicting_slice() {
-        let session = stream(OPEN_GOP, InputFormat::AnnexBHevc);
+        let session = stream(OPEN_GOP, analyzer_inputs::formats::HEVC_ANNEX_B);
         let picture = session.picture_references(FrameId(4)).unwrap();
         // Both P slices list #3. Simulate an intra cell in the first one.
         let usage = ReferenceUsage::analyze(
@@ -548,7 +570,7 @@ mod tests {
     fn avc_b_skip_counts_visible_samples_of_both_references() {
         let session = stream(
             include_bytes!("../../decode/tests/avc_cabac.h264"),
-            InputFormat::AnnexBH264,
+            analyzer_inputs::formats::AVC_ANNEX_B,
         );
         let corner = BlockRect {
             x: 60,
@@ -556,7 +578,13 @@ mod tests {
             width: 2,
             height: 2,
         };
-        let scan = scan_references(&session, FrameId(2), Some(corner), || false);
+        let scan = scan_references(
+            analyzer_decode::playback(),
+            &session,
+            FrameId(2),
+            Some(corner),
+            || false,
+        );
         for target in [FrameId(2), FrameId(3)] {
             assert_eq!(scan.users(target), &[FrameId(4)]);
             let edge = scan.edge(FrameId(4), target).unwrap();
@@ -567,7 +595,7 @@ mod tests {
 
     #[test]
     fn projected_overlap_unions_both_lists_after_crop_and_fractional_motion() {
-        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let session = stream(TRANSLATION, analyzer_inputs::formats::HEVC_ANNEX_B);
         let mut picture = session.picture_references(FrameId(4)).unwrap().clone();
         picture.slices[0].lists[1] = vec![Some(FrameId(3))];
         let rect = BlockRect {
@@ -613,13 +641,13 @@ mod tests {
 
     #[test]
     fn a_failed_prerequisite_blocks_only_the_same_replay_start() {
-        let mut session = stream(OPEN_GOP, InputFormat::AnnexBHevc);
+        let mut session = stream(OPEN_GOP, analyzer_inputs::formats::HEVC_ANNEX_B);
         let ids = window(&session, FrameId(4)).0;
         let slice = session.picture_references(ids[1]).unwrap().slices[0].sub_unit_id;
         let range = &mut session.sub_units[slice.0 as usize].byte_range;
         range.end = range.start + 1;
         let mut calls = Vec::new();
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = analyzer_decode::playback().video();
         let scan = scan_with(
             &session,
             ids[0],
@@ -649,7 +677,7 @@ mod tests {
                 assert!(row.edges.iter().all(|e| e.coverage.is_none()));
             }
         }
-        let mut cancelled = HybridVideoDecoder::new();
+        let mut cancelled = analyzer_decode::playback().video();
         let mut polls = 0;
         let (_, blocked) = cancelled.decode_for_scan(&session, ids[2], || {
             polls += 1;
@@ -661,7 +689,7 @@ mod tests {
     #[test]
     fn avc_closed_gop_preserves_its_budget_and_multi_slice_idr_has_no_references() {
         let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
-        let session = stream(bytes, InputFormat::AnnexBH264);
+        let session = stream(bytes, analyzer_inputs::formats::AVC_ANNEX_B);
         let ids: Vec<_> = session
             .frames
             .iter()
@@ -671,7 +699,7 @@ mod tests {
         assert_eq!(window(&session, ids[1]), (ids[..2].to_vec(), false));
         let id = ids[2];
         assert_eq!(session.picture_references(id).unwrap().slices.len(), 2);
-        let scan = scan_references(&session, id, None, || false);
+        let scan = scan_references(analyzer_decode::playback(), &session, id, None, || false);
         assert_eq!(scan.frame(id).unwrap().status, ScanStatus::NoReferences);
     }
 
@@ -679,10 +707,10 @@ mod tests {
     fn avc_target_only_failures_do_not_poison_the_rest_of_the_gop() {
         let mut session = stream(
             include_bytes!("../../decode/tests/avc_cabac.h264"),
-            InputFormat::AnnexBH264,
+            analyzer_inputs::formats::AVC_ANNEX_B,
         );
         let ids = window(&session, FrameId(2)).0;
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = analyzer_decode::playback().video();
         let sub = session.frames[ids[1].0 as usize].sub_units[0];
         session.frames[ids[1].0 as usize].sub_units.clear();
         let (result, failure) = decoder.decode_for_scan(&session, ids[1], || false);
@@ -698,14 +726,20 @@ mod tests {
 
     #[test]
     fn cancellation_retains_a_verified_prefix_and_unknown_candidates() {
-        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let session = stream(TRANSLATION, analyzer_inputs::formats::HEVC_ANNEX_B);
         let count = Cell::new(0);
         let run = |limit| {
             count.set(0);
-            scan_references(&session, FrameId(3), None, || {
-                count.set(count.get() + 1);
-                count.get() >= limit
-            })
+            scan_references(
+                analyzer_decode::playback(),
+                &session,
+                FrameId(3),
+                None,
+                || {
+                    count.set(count.get() + 1);
+                    count.get() >= limit
+                },
+            )
         };
         let complete = run(usize::MAX);
         assert!(!complete.cancelled);
@@ -732,16 +766,28 @@ mod tests {
 
     #[test]
     fn gaps_and_damage_do_not_produce_measured_zeroes() {
-        let session = stream(&OPEN_GOP[260..], InputFormat::AnnexBHevc);
-        let scan = scan_references(&session, FrameId(3), None, || false);
+        let session = stream(&OPEN_GOP[260..], analyzer_inputs::formats::HEVC_ANNEX_B);
+        let scan = scan_references(
+            analyzer_decode::playback(),
+            &session,
+            FrameId(3),
+            None,
+            || false,
+        );
         assert!(
             scan.frames[1..4]
                 .iter()
                 .all(|f| f.status == ScanStatus::MissingReferences)
         );
-        let mut session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let mut session = stream(TRANSLATION, analyzer_inputs::formats::HEVC_ANNEX_B);
         session.frames[5].is_corrupted = true;
-        let scan = scan_references(&session, FrameId(3), None, || false);
+        let scan = scan_references(
+            analyzer_decode::playback(),
+            &session,
+            FrameId(3),
+            None,
+            || false,
+        );
         assert_eq!(scan.frames[2].status, ScanStatus::Damaged);
         assert!(
             scan.edge(FrameId(5), FrameId(4))
@@ -755,13 +801,15 @@ mod tests {
     #[test]
     fn oversized_gop_keeps_the_requested_anchor_and_reports_truncation() {
         let mut bytes = TRANSLATION.to_vec();
-        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let session = stream(TRANSLATION, analyzer_inputs::formats::HEVC_ANNEX_B);
         let last = &TRANSLATION[session.frames[5].byte_range.clone()];
         for _ in 0..MAX_PICTURES {
             bytes.extend_from_slice(last);
         }
         let source = ByteSource::from_bytes("long.h265", bytes.into());
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let last = session.frames.last().unwrap().id;
         let (ids, truncated) = window(&session, last);
         assert!(truncated);

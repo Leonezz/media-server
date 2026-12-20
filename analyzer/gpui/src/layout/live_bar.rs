@@ -375,7 +375,7 @@ impl LiveBar {
             Some(LiveUrlResolution::Ready { http_choices, .. }) if !http_choices.is_empty() => {
                 Some(http_choices)
             }
-            None => Some(LiveProtocol::HTTPS_PROTOCOLS),
+            None => Some(analyzer_live::choices_for_scheme("https")),
             _ => None,
         };
         let enabled = resolved_protocol.is_some() && !pending;
@@ -419,7 +419,7 @@ impl LiveBar {
                 let owner = cx.weak_entity();
                 Some(
                     btn.dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                        for &choice in choices {
+                        for &choice in &choices {
                             let owner = owner.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(choice.label())
@@ -558,9 +558,9 @@ impl LiveBar {
         );
         let running = live.is_live && !status.is_terminal();
         let connected = running && !matches!(status, LiveStatus::Connecting);
-        let keyframe = matches!(protocol, Some(LiveProtocol::Rtsp | LiveProtocol::Moq));
+        let keyframe = protocol.is_some_and(|p| p.request_keyframe);
         let transport = capture_transport_view(
-            tab.session.supports_http_mapping(),
+            tab.session.supports_wire_mapping(),
             !tab.session.transport.is_empty(),
             tab.transport_view,
         );
@@ -740,12 +740,12 @@ mod tests {
     #[test]
     fn strip_capture_requires_explicit_http_protocol_selection() {
         for (scheme, expected) in [
-            ("rtmp", LiveProtocol::Rtmp),
-            ("rtmps", LiveProtocol::Rtmp),
-            ("rtsp", LiveProtocol::Rtsp),
-            ("rtsps", LiveProtocol::Rtsp),
-            ("moq", LiveProtocol::Moq),
-            ("moqt", LiveProtocol::Moq),
+            ("rtmp", analyzer_inputs::protocols::RTMP),
+            ("rtmps", analyzer_inputs::protocols::RTMP),
+            ("rtsp", analyzer_inputs::protocols::RTSP),
+            ("rtsps", analyzer_inputs::protocols::RTSP),
+            ("moq", analyzer_inputs::protocols::MOQ),
+            ("moqt", analyzer_inputs::protocols::MOQ),
         ] {
             let url = format!("{scheme}://example.org/live?name=test");
             for checked in [false, true] {
@@ -760,7 +760,7 @@ mod tests {
             }
         }
         assert_eq!(
-            connect_command("invalid", Some(LiveProtocol::HttpFlv), true),
+            connect_command("invalid", Some(analyzer_inputs::protocols::HTTP_FLV), true),
             None
         );
 
@@ -778,7 +778,7 @@ mod tests {
         assert_eq!(
             connect_command(
                 "http://example.org:4443/moq/live/cam",
-                Some(LiveProtocol::Moq),
+                Some(analyzer_inputs::protocols::MOQ),
                 true
             ),
             None
@@ -786,12 +786,12 @@ mod tests {
         assert_eq!(
             connect_command(
                 "https://example.org:4443/moq/live/cam",
-                Some(LiveProtocol::Moq),
+                Some(analyzer_inputs::protocols::MOQ),
                 true
             ),
             Some(AppCommand::StartLiveCapture {
                 url: "https://example.org:4443/moq/live/cam".to_owned(),
-                protocol: Some(LiveProtocol::Moq),
+                protocol: Some(analyzer_inputs::protocols::MOQ),
                 strip_transport: false,
             })
         );
@@ -799,19 +799,19 @@ mod tests {
         for (url, chosen) in [
             (
                 "http://example.org/fmp4/v1/live/cam.mp4",
-                LiveProtocol::HttpFlv,
+                analyzer_inputs::protocols::HTTP_FLV,
             ),
             (
                 "https://example.org/live/cam.flv?token=secret",
-                LiveProtocol::HttpFmp4,
+                analyzer_inputs::protocols::HTTP_FMP4,
             ),
             (
                 "http://example.org/hls/v1/live/cam/master.m3u8?token=secret",
-                LiveProtocol::Hls,
+                analyzer_inputs::protocols::HLS,
             ),
             (
                 "http://example.org/dash/v1/live/cam/manifest.mpd?token=secret",
-                LiveProtocol::Dash,
+                analyzer_inputs::protocols::DASH,
             ),
         ] {
             assert_eq!(
@@ -846,15 +846,15 @@ mod tests {
         assert_eq!(
             resolve_url_for_ui(url, None),
             LiveUrlResolution::Ready {
-                protocol: LiveProtocol::Rtsp,
-                http_choices: &[]
+                protocol: analyzer_inputs::protocols::RTSP,
+                http_choices: vec![]
             }
         );
         assert_eq!(
             resolve_url_for_ui("rtsp://viewer", None),
             LiveUrlResolution::Ready {
-                protocol: LiveProtocol::Rtsp,
-                http_choices: &[]
+                protocol: analyzer_inputs::protocols::RTSP,
+                http_choices: vec![]
             }
         );
         for invalid in ["", "not a URL", "ftp://example.org/private", "rtsp:///path"] {

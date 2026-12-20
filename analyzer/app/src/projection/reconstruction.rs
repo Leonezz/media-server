@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use analyzer_core::reconstruction::{
+use analyzer_playback::reconstruction::{
     Component, Reconstruction, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
 };
 use rust_i18n::t;
@@ -452,7 +452,8 @@ fn coefficient_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{model::BlockRect, reconstruction::DcGroup};
+    use analyzer_core::model::BlockRect;
+    use analyzer_playback::reconstruction::DcGroup;
 
     fn chroma() -> Reconstruction {
         let mut levels = vec![0; 16];

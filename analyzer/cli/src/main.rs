@@ -1,3 +1,4 @@
+use analyzer_inputs::Movie;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -5,9 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use analyzer_core::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    FrameId, Mp4ExpandError, Mp4TrackSelection, PacketId, SignalingId, TrackId, demo,
+use analyzer_inputs::{
+    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, Expansion,
+    ExpansionError, ExportRange, ExportTracks, FrameId, PacketId, SignalingId, TrackId, demo,
     export_doctor_json, export_doctor_markdown, format_view_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
@@ -95,8 +96,8 @@ enum Command {
         #[arg(value_name = "URL")]
         url: String,
         /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme).
-        #[arg(long, value_enum)]
-        protocol: Option<CaptureProtocol>,
+        #[arg(long, value_parser=parse_protocol)]
+        protocol: Option<LiveProtocol>,
         /// Omit HTTP and connection records. Keep FLV tags or MP4 boxes and HLS/DASH manifests.
         #[arg(long)]
         strip_transport: bool,
@@ -108,29 +109,18 @@ enum Command {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CaptureProtocol {
-    Httpflv,
-    Httpfmp4,
-    Hls,
-    Dash,
-    Rtmp,
-    Rtsp,
-    Moq,
-}
-
-impl From<CaptureProtocol> for LiveProtocol {
-    fn from(value: CaptureProtocol) -> Self {
-        match value {
-            CaptureProtocol::Httpflv => Self::HttpFlv,
-            CaptureProtocol::Httpfmp4 => Self::HttpFmp4,
-            CaptureProtocol::Hls => Self::Hls,
-            CaptureProtocol::Dash => Self::Dash,
-            CaptureProtocol::Rtmp => Self::Rtmp,
-            CaptureProtocol::Rtsp => Self::Rtsp,
-            CaptureProtocol::Moq => Self::Moq,
-        }
-    }
+fn parse_protocol(name: &str) -> Result<LiveProtocol, String> {
+    analyzer_live::available_protocols()
+        .find(|protocol| protocol.id.as_str() == name)
+        .ok_or_else(|| {
+            format!(
+                "choose a protocol from {}",
+                analyzer_live::available_protocols()
+                    .map(|p| p.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }
 
 #[derive(Args)]
@@ -210,14 +200,14 @@ fn setup_logger() -> Result<(), ProbeError> {
 
 fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
     if input.demo {
-        return AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None);
+        return analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None);
     }
     let path = input
         .file
         .as_ref()
         .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
     if let Some(init) = &input.init {
-        return AnalysisSession::try_open_mp4_pair(init, path, &mut ())?
+        return analyzer_inputs::Inputs::try_open_mp4_pair(init, path, &mut ())?
             .filter(|(media, _)| *media == path)
             .map(|(_, session)| session)
             .ok_or_else(|| {
@@ -284,7 +274,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             let request = if video_track.is_none() && audio_track.is_none() {
                 range.into()
             } else {
-                range.with_mp4_tracks(Mp4TrackSelection {
+                range.with_tracks(ExportTracks {
                     video: video_track.map(TrackId),
                     audio: audio_track.map(TrackId),
                 })
@@ -311,7 +301,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             let handle = LiveCaptureHandle::start_with_options(
                 url,
                 CaptureOptions {
-                    protocol: protocol.map(Into::into),
+                    protocol,
                     strip_transport,
                     ..CaptureOptions::default()
                 },
@@ -323,7 +313,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 std::thread::sleep(remaining.min(Duration::from_millis(100)));
             }
             handle.stop_and_wait(Duration::from_secs(3))?;
-            let session = handle.snapshot();
+            let session = handle.snapshot()?;
             let output = render_doctor_report(&session, format, false)?;
             writeln!(writer, "{output}")?;
         }
@@ -519,12 +509,12 @@ fn render_inspect_report(
                 view.raw_bytes.len()
             )));
         }
-        view.expand_mp4_byte(session, offset)
+        view.expand(session, Expansion::Byte(offset))
             .map_err(|err| expand_error(&format!("--byte {offset}"), &err))?;
     }
     for path in expand {
         // Expansion succeeds only once every named entry and trailing field exists.
-        view.expand_mp4_path(session, path)
+        view.expand(session, Expansion::Path(path))
             .map_err(|err| expand_error(&format!("--expand '{path}'"), &err))?;
     }
 
@@ -544,7 +534,9 @@ fn render_inspect_report(
             format!("reassembled from {} fragments", source_ranges.len())
         }
         ByteBacking::Redacted { .. } => "redacted transcript, local offsets".to_owned(),
-        ByteBacking::Http { kind, .. } => format!("HTTP {}, local offsets", kind.label()),
+        ByteBacking::Transport { kind, .. } => {
+            format!("{} {}, local offsets", kind.protocol, kind.label)
+        }
     };
     let mut out = format!(
         "Layer [{}]: {} ({} bytes @ {location})\n",
@@ -637,9 +629,9 @@ fn append_presentation(out: &mut String, session: &AnalysisSession, anchor: Enti
 }
 
 /// Render an expansion failure, keeping its typed source chain in the safe report.
-fn expand_error(what: &str, err: &Mp4ExpandError) -> AnalyzerError {
+fn expand_error(what: &str, err: &ExpansionError) -> AnalyzerError {
     let report = DiagnosticReport::capture(err)
-        .with_fallback(err.diagnostic_or("analyzer.mp4.expand_failed"));
+        .with_fallback(err.diagnostic_or("analyzer.inspect.expand_failed"));
     AnalyzerError::InvalidRange(format!("{what}: {err} ({report})"))
 }
 
@@ -671,7 +663,7 @@ fn navigation_hints(view: &analyzer_core::InspectView) -> Vec<String> {
         else {
             continue;
         };
-        let Some(scope) = view.mp4_table_scope(range.id) else {
+        let Some(scope) = view.table_scope(range.id) else {
             continue;
         };
         if seen.contains(&scope) {
@@ -868,7 +860,7 @@ mod tests {
             assert!(matches!(
                 cli.command,
                 Command::Capture {
-                    protocol: Some(CaptureProtocol::Httpflv),
+                    protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
                     strip_transport,
                     ..
                 } if strip_transport == strip
@@ -906,7 +898,7 @@ mod tests {
         assert!(matches!(
             error,
             ProbeError::Capture(LiveCaptureError::ProtocolSchemeMismatch {
-                protocol: LiveProtocol::Moq
+                protocol: analyzer_inputs::protocols::MOQ
             })
         ));
         let message = error.public_message();
@@ -943,7 +935,8 @@ mod tests {
             }
         ));
         let bytes = b"\0\0\0\x14stypmsdh\0\0\0\x01iso6\0\0\0\x0cmdatdata";
-        let session = AnalysisSession::from_bytes("part.m4s", bytes.to_vec().into(), None).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_bytes("part.m4s", bytes.to_vec().into(), None).unwrap();
         assert!(session.frames.is_empty());
         let report = render_inspect_report(
             &session,
@@ -965,7 +958,7 @@ mod tests {
             0x1a, 1, 0xf8, // show slot 7
             0x1a, 1, 0x88, // slot 0 has no picture
         ];
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "display.obu",
             bytes.into(),
             Some(std::path::Path::new("display.obu")),
@@ -1028,7 +1021,7 @@ mod tests {
             0x84, 0x3a, 0x26, 0x28, 0, 0, 1, 0x65, 0x62, 0x21, 0x0e, 0x89, 0x8a, 0, 0, 1, 0x41,
             0x9a, 0x20, 0x26, 0x9c, 0, 0, 1, 0x41, 0x66, 0x88, 9, 0xa7,
         ];
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "two-slices.h264",
             bytes.into(),
             Some(std::path::Path::new("two-slices.h264")),
@@ -1140,7 +1133,7 @@ mod tests {
         assert_eq!(byte, Some(123));
 
         let (mp4, last_offset_byte) = demo::build_three_track_large_ctts_mp4(16_243);
-        let session = AnalysisSession::from_bytes("large_ctts.mp4", mp4, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("large_ctts.mp4", mp4, None).unwrap();
         let moov_packet = session
             .packets
             .iter()
@@ -1262,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn doctor_and_inspect_track_expose_unindexed_mp4_tracks() {
+    fn doctor_and_inspect_track_expose_unindexed_selected_tracks() {
         fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
             let mut out = Vec::with_capacity(8 + payload.len());
             out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
@@ -1331,7 +1324,8 @@ mod tests {
         let trak = mp4_box(b"trak", &[full_box(b"tkhd", 0, 3, &tkhd), mdia].concat());
         let moov = mp4_box(b"moov", &[full_box(b"mvhd", 0, 0, &mvhd), trak].concat());
         let session =
-            AnalysisSession::from_bytes("ac3.mp4", [ftyp, moov].concat().into(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("ac3.mp4", [ftyp, moov].concat().into(), None)
+                .unwrap();
 
         let cli =
             Cli::try_parse_from(["yams-probe", "inspect", "ac3.mp4", "--track", "0"]).unwrap();
@@ -1385,9 +1379,9 @@ mod tests {
 
     #[test]
     fn doctor_json_accepts_reordered_video_and_reports_genuine_pts_gap() {
-        use analyzer_core::{
-            ByteSource, CodecKind, FrameKind, InputFormat, MediaFrame, MediaTrack, SessionBuilder,
-            SessionOrigin, TrackId, TrackKind, ingest::IngestDraft,
+        use analyzer_inputs::{
+            ByteSource, FrameKind, MediaFrame, MediaTrack, SessionBuilder, SessionOrigin, TrackId,
+            TrackKind, ingest::IngestDraft,
         };
 
         let make_session = |gap_ms: i64| {
@@ -1395,7 +1389,7 @@ mod tests {
                 tracks: vec![MediaTrack {
                     id: TrackId(0),
                     kind: TrackKind::Video,
-                    codec: CodecKind::H264,
+                    codec: analyzer_inputs::codecs::AVC,
                     label: "Video".to_owned(),
                     timescale: 1000,
                     decoder_config: None,
@@ -1427,7 +1421,7 @@ mod tests {
                     } else {
                         FrameKind::VideoDelta
                     },
-                    codec: CodecKind::H264,
+                    codec: analyzer_inputs::codecs::AVC,
                     dts_ms,
                     pts_ms,
                     cts_ms: pts_ms - dts_ms,
@@ -1442,10 +1436,12 @@ mod tests {
                     summary: format!("frame {i}"),
                 });
             }
-            SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording).finish(
-                ByteSource::from_bytes("reordered.mp4", vec![].into()),
-                draft,
-            )
+            SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
+                .finish(
+                    ByteSource::from_bytes("reordered.mp4", vec![].into()),
+                    draft,
+                )
+                .unwrap()
         };
 
         let clean_json = render_doctor_report(&make_session(0), ReportFormat::Json, false).unwrap();
@@ -1459,15 +1455,15 @@ mod tests {
 
     #[test]
     fn doctor_reports_neutral_gop_stats_for_healthy_long_gop_and_groups_mixed_issues() {
-        use analyzer_core::{
-            ByteSource, CodecKind, FrameKind, InputFormat, MediaFrame, MediaTrack, SessionBuilder,
-            SessionOrigin, TrackId, TrackKind, ingest::IngestDraft,
+        use analyzer_inputs::{
+            ByteSource, FrameKind, MediaFrame, MediaTrack, SessionBuilder, SessionOrigin, TrackId,
+            TrackKind, ingest::IngestDraft,
         };
 
         let make_track = || MediaTrack {
             id: TrackId(0),
             kind: TrackKind::Video,
-            codec: CodecKind::H264,
+            codec: analyzer_inputs::codecs::AVC,
             label: "Video".to_owned(),
             timescale: 1000,
             decoder_config: None,
@@ -1484,7 +1480,7 @@ mod tests {
             track_id: TrackId(0),
             index: id,
             kind,
-            codec: CodecKind::H264,
+            codec: analyzer_inputs::codecs::AVC,
             dts_ms: ts,
             pts_ms: ts,
             cts_ms: 0,
@@ -1523,10 +1519,12 @@ mod tests {
                 .frames
                 .push(mk(id, ts, FrameKind::VideoKey, false));
         }
-        let healthy = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(
-            ByteSource::from_bytes("healthy.flv", vec![].into()),
-            healthy_draft,
-        );
+        let healthy = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(
+                ByteSource::from_bytes("healthy.flv", vec![].into()),
+                healthy_draft,
+            )
+            .unwrap();
         let json: serde_json::Value = serde_json::from_str(
             &render_doctor_report(&healthy, ReportFormat::Json, false).unwrap(),
         )
@@ -1560,10 +1558,12 @@ mod tests {
         mixed_draft
             .frames
             .push(mk(late_id, m_ts + 250, FrameKind::VideoDelta, true));
-        let mixed = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(
-            ByteSource::from_bytes("mixed.flv", vec![].into()),
-            mixed_draft,
-        );
+        let mixed = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(
+                ByteSource::from_bytes("mixed.flv", vec![].into()),
+                mixed_draft,
+            )
+            .unwrap();
         let mixed_json: serde_json::Value =
             serde_json::from_str(&render_doctor_report(&mixed, ReportFormat::Json, false).unwrap())
                 .unwrap();

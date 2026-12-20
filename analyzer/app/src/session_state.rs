@@ -178,7 +178,7 @@ impl SessionState {
                 .or_else(|| session.frames.first())
                 .map(|f| f.id)
         };
-        let boxes_only = session.format == analyzer_core::InputFormat::Mp4
+        let boxes_only = session.format.layout() == analyzer_core::RecordLayout::Samples
             && first_frame.is_none()
             && !session.packets.is_empty();
         let anchor = if boxes_only {

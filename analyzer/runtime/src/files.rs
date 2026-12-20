@@ -68,7 +68,11 @@ impl FileRequest {
         *self.target.lock().unwrap() = target;
     }
 
-    pub fn run(&self, paths: Vec<PathBuf>) -> FileBatch {
+    pub fn run(
+        &self,
+        reader: &dyn analyzer_core::RecordingReader,
+        paths: Vec<PathBuf>,
+    ) -> FileBatch {
         let mut result = FileBatch::default();
         let mut pair_error = None;
         if let [first, second] = paths.as_slice() {
@@ -82,7 +86,7 @@ impl FileRequest {
             };
             // Non-pairs and individually damaged files go through ordinary
             // opening so a failure never hides a healthy second selection.
-            match AnalysisSession::try_open_mp4_pair(first, second, &mut observer) {
+            match reader.pair(first, second, &mut observer) {
                 Ok(Some((path, session))) => {
                     if !self.cancelled() {
                         result.sessions.push((
@@ -111,7 +115,7 @@ impl FileRequest {
                 published: false,
                 last: FileProgress::default(),
             };
-            match analyzer_live::open_recording_observed(&path, &mut observer) {
+            match reader.open(&path, &mut observer) {
                 Ok(session) => {
                     if self.cancelled() {
                         break;
@@ -132,7 +136,7 @@ impl FileRequest {
         if result.sessions.len() == 2
             && let Some(error) = pair_error
         {
-            result.errors.push((OpenTarget::Mp4Pair, error));
+            result.errors.push((OpenTarget::Pair, error));
         }
         result
     }
@@ -252,7 +256,7 @@ mod tests {
         assert_eq!(initial, FileProgress::default());
         assert!(prefix.is_none());
         let tab = |sessions| WorkspaceEngine::from_prepared(sessions).0.tabs.remove(0);
-        let complete = job.run(vec![path.clone()]);
+        let complete = job.run(&analyzer_live::Recordings, vec![path.clone()]);
         assert!(complete.errors.is_empty(), "{:?}", complete.errors);
         let all = tab(complete.sessions);
         let (progress, prefix) = job.poll();
@@ -269,7 +273,7 @@ mod tests {
         ] {
             let job = FileRequest::default();
             job.request_time(Some(TimeTarget { track, ..target }));
-            let complete = job.run(vec![path.clone()]);
+            let complete = job.run(&analyzer_live::Recordings, vec![path.clone()]);
             assert!(complete.errors.is_empty());
             let (progress, prefix) = job.poll();
             assert_eq!(progress.bytes, bytes.len());
@@ -279,13 +283,17 @@ mod tests {
         }
         // Cancel after the worker publishes but before the first UI poll.
         let job = FileRequest::default();
-        assert!(job.run(vec![path.clone()]).errors.is_empty());
+        assert!(
+            job.run(&analyzer_live::Recordings, vec![path.clone()])
+                .errors
+                .is_empty()
+        );
         assert!(job.state.lock().unwrap().prefix.is_some());
         job.cancel();
         assert!(job.poll().1.is_none());
         let job = FileRequest::default();
         job.cancel();
-        let cancelled = job.run(vec![path]);
+        let cancelled = job.run(&analyzer_live::Recordings, vec![path]);
         assert!(cancelled.errors.is_empty() && cancelled.sessions.is_empty());
         assert!(job.poll().1.is_none());
     }

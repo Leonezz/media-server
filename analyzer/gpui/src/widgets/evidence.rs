@@ -19,9 +19,8 @@ pub fn describe<'a>(
     issue: &'a analyzer_core::DiagnosticIssue,
 ) -> (Cow<'a, str>, String) {
     if issue.code == "CORRUPTED_FRAME"
-        && let Some((declared, present)) = issue
-            .frame_id
-            .and_then(|id| session.truncated_nalu_size(id))
+        && let Some((declared, present)) =
+            issue.frame_id.and_then(|id| session.truncated_length(id))
     {
         return (
             t!("evidence_nal"),
@@ -258,15 +257,15 @@ pub fn frame_issue(services: &AppServices, tab: &SessionState, frame: FrameId) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{
-        AnalysisSession, ByteSource, FrameKind, InputFormat, MediaFrame, SessionBuilder,
-        SessionOrigin, TrackId, demo, ingest,
+    use analyzer_inputs::{
+        ByteSource, FrameKind, MediaFrame, SessionBuilder, SessionOrigin, TrackId, demo, ingest,
     };
 
     #[test]
     fn describes_grouped_pts_discontinuity_and_single_dts_rollback() {
         let demo =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let key = demo
             .frames
             .iter()
@@ -300,10 +299,12 @@ mod tests {
         let worst_pts = push(1_200, FrameKind::VideoDelta);
         let rollback = push(1_150, FrameKind::VideoDelta);
 
-        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(
-            ByteSource::from_bytes("mixed.flv", Vec::new().into()),
-            draft,
-        );
+        let session = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(
+                ByteSource::from_bytes("mixed.flv", Vec::new().into()),
+                draft,
+            )
+            .unwrap();
         let tab = SessionState::new(
             analyzer_app::SessionId(1),
             "mixed".into(),

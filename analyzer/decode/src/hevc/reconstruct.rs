@@ -184,7 +184,7 @@ fn begin_picture(unit: &AccessUnit<'_>) -> rusty_h265::Result<CurrentPicture> {
     let pps = Arc::new(parse_pps(&params.pps.rbsp_payload())?);
     // The low-level slice interface leaves activation and resource limits to
     // the caller. Check both before creating tile maps, sample planes or CTUs.
-    if !analyzer_core::model::supports_hevc_preview_format(
+    if !analyzer_inputs::model::supports_hevc_preview_format(
         sps.chroma_format_idc,
         sps.bit_depth_luma,
         sps.bit_depth_chroma,
@@ -377,7 +377,7 @@ fn preview(cur: &CurrentPicture, output: Output) -> Result<Preview, VideoIssue> 
 mod tests {
     use std::num::TryFromIntError;
 
-    use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat};
+    use analyzer_core::{ByteSource, FrameId, FrameKind};
     use rusty_h265::pic::{PRED_INTER, PRED_NONE};
     use yams_diagnostics::{DiagnosticReport, find_source};
 
@@ -392,7 +392,9 @@ mod tests {
     fn picture() -> (FrameId, CurrentPicture) {
         let bytes = Bytes::from_static(include_bytes!("../../tests/open_gop.h265"));
         let source = ByteSource::from_bytes("private.h265", bytes);
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let id = session
             .frames
             .iter()

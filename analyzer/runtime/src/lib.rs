@@ -18,11 +18,8 @@ use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ExportRequest, export_doctor_json,
     export_doctor_markdown,
 };
-use analyzer_decode::{AudioContext, DecodedAudioChunk, build_decodable_demo_flv_bytes};
-use analyzer_live::{
-    CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveCaptureResult, LiveProtocol,
-};
-
+use analyzer_playback::{AudioContext, DecodedAudioChunk};
+use yams_diagnostics::ResultExt;
 pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
 
 /// Identifies the selection without sending paths into diagnostic output.
@@ -30,7 +27,7 @@ pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
 pub enum OpenTarget {
     /// Zero-based index into the original selection, as in FileProgress.
     File(usize),
-    Mp4Pair,
+    Pair,
     Example,
 }
 
@@ -41,14 +38,12 @@ pub struct FileBatch {
 }
 
 /// Only the explicit example action constructs synthetic transport and media.
-pub fn open_example() -> FileBatch {
+pub fn open_example(example: AnalyzerResult<(&'static str, AnalysisSession)>) -> FileBatch {
     let mut batch = FileBatch::default();
-    match analyzer_core::demo::http_flv_demo(build_decodable_demo_flv_bytes()) {
-        Ok(demo) => batch.sessions.push((
-            "demo.flv (built-in HTTP)".into(),
-            None,
-            PreparedSession::new(demo),
-        )),
+    match example {
+        Ok((title, demo)) => batch
+            .sessions
+            .push((title.into(), None, PreparedSession::new(demo))),
         Err(error) => batch.errors.push((OpenTarget::Example, error)),
     }
     batch
@@ -59,7 +54,7 @@ pub fn open_example() -> FileBatch {
 pub enum Export {
     Slice(ExportRequest),
     Report,
-    Dependencies(Arc<analyzer_core::dependencies::DependencyGraph>),
+    Dependencies(Arc<analyzer_playback::dependencies::DependencyGraph>),
     Audio {
         context: Arc<AudioContext>,
         samples: Range<usize>,
@@ -87,11 +82,14 @@ impl Export {
             ),
             Self::Dependencies(graph) => {
                 if !graph.belongs_to(session) {
-                    return Err(
-                        analyzer_core::dependencies::DependencyError::RevisionMismatch.into(),
-                    );
+                    return Err(analyzer_playback::dependencies::DependencyError::RevisionMismatch)
+                        .diagnose(AnalyzerError::Dependency);
                 }
-                write_export(path, &graph.json()?, open_recordings)
+                write_export(
+                    path,
+                    &graph.json().diagnose(AnalyzerError::Dependency)?,
+                    open_recordings,
+                )
             }
             Self::Report => {
                 let report = if path
@@ -151,47 +149,21 @@ fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<
     Ok(out)
 }
 
-pub fn start_capture(
-    url: String,
-    protocol: Option<LiveProtocol>,
-) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, PreparedSession)> {
-    start_capture_with_options(url, protocol, false)
-}
-
-pub fn start_capture_with_options(
-    url: String,
-    protocol: Option<LiveProtocol>,
-    strip_transport: bool,
-) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, PreparedSession)> {
-    let handle = LiveCaptureHandle::start_with_options(
-        url,
-        CaptureOptions {
-            protocol,
-            strip_transport,
-            ..Default::default()
-        },
-    )?;
-    let (_, snapshot) = handle
-        .snapshot_if_changed(0)
-        .ok_or(LiveCaptureError::InitialSnapshot)?;
-    Ok((handle, PreparedSession::from_arc(snapshot)))
-}
-
 pub fn poll_capture(
-    handle: &LiveCaptureHandle,
+    snapshot_if_changed: impl FnOnce(u64) -> AnalyzerResult<Option<(u64, Arc<AnalysisSession>)>>,
     base: LiveSnapshotBase,
     terminal: bool,
-) -> Option<PreparedSession> {
+) -> AnalyzerResult<Option<PreparedSession>> {
     // Even an idle terminal transition must release the tab's live state.
     let since = if terminal { 0 } else { base.revision() };
-    handle
-        .snapshot_if_changed(since)
-        .map(|(_, snapshot)| base.prepare(snapshot))
+    Ok(snapshot_if_changed(since)?.map(|(_, snapshot)| base.prepare(snapshot)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_decode::build_decodable_demo_flv_bytes;
+    use analyzer_live::{LiveCaptureError, capture::start_capture_with_options};
 
     #[test]
     fn float_wave_selection_preserves_channel_order_and_unclipped_peaks() {
@@ -249,7 +221,7 @@ mod tests {
 
         let error = start_capture_with_options(
             "https://127.0.0.1:1/secret".into(),
-            Some(LiveProtocol::Moq),
+            Some(analyzer_inputs::protocols::MOQ),
             true,
         )
         .err()
@@ -266,7 +238,7 @@ mod tests {
         let bytes = build_decodable_demo_flv_bytes();
         std::fs::write(&input, &bytes).unwrap();
         std::fs::hard_link(&input, &alias).unwrap();
-        let session = AnalysisSession::open_file(&input).unwrap();
+        let session = analyzer_inputs::Inputs::open_file(&input).unwrap();
         // A second source is protected as soon as opening starts, even before
         // it has a tab. Recheck aliases on every attempt.
         let (mut engine, _) =
@@ -303,7 +275,7 @@ mod tests {
 
     #[test]
     fn file_requests_never_substitute_the_example_for_missing_files() {
-        let open = |paths| files::FileRequest::default().run(paths);
+        let open = |paths| files::FileRequest::default().run(&analyzer_live::Recordings, paths);
         assert!(open(Vec::new()).sessions.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.flv");
@@ -331,7 +303,7 @@ mod tests {
         assert_eq!(other.sessions.len(), 1);
         assert_eq!(other.errors.len(), 1);
         assert_eq!(other.errors[0].0, OpenTarget::File(1));
-        let example = open_example();
+        let example = open_example(analyzer_decode::demo::example());
         assert_eq!(example.sessions.len(), 1);
         assert!(example.errors.is_empty());
         assert!(example.sessions[0].1.is_none());

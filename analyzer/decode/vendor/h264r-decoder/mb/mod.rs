@@ -14,7 +14,7 @@ pub(crate) use intra_ref::{
 };
 
 use h264r_decoder::mb::PictureState as Decoded;
-use analyzer_core::prediction::AvcRule;
+use analyzer_playback::prediction::AvcRule;
 
 pub struct PictureState<'a, 'b> {
     pub inner: &'a mut Decoded,

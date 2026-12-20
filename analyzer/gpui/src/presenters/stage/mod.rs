@@ -218,6 +218,77 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
     )
 }
 
+/// Keep syntax, reconstruction and presentation selectable independently
+/// even when the installation has no pixel decoder for this track.
+pub(crate) fn render_presentation(services: &AppServices, cx: &App) -> Option<AnyElement> {
+    use analyzer_app::{PresentationLink, project_presentation};
+    use gpui::StatefulInteractiveElement as _;
+    let tab = services.engine.read(cx).active_tab();
+    let panel = project_presentation(&tab.session, tab.selection.selected_frame?)?;
+    let active = tab.selection.analysis;
+    let button = |link: PresentationLink, order: usize| {
+        let handle = services.clone();
+        let key = link.key;
+        div()
+            .id(("presentation-link", order))
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .truncate()
+            .text_xs()
+            .text_color(colors::accent())
+            .when(active == Some(key), |el| el.bg(colors::selected()))
+            .hover(|el| el.bg(colors::bg_elevated()))
+            .child(link.label)
+            .on_click(move |_, w, cx| handle.dispatch(AppCommand::SelectAnalysis(key), Some(w), cx))
+    };
+    let rows = panel.rows.into_iter().enumerate().map(|(i, row)| {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .text_xs()
+            .child(button(row.action, i * 3))
+            .when_some(row.picture, |el, link| {
+                el.child("→").child(button(link, i * 3 + 1))
+            })
+            .when_some(row.display, |el, link| {
+                el.child("→").child(button(link, i * 3 + 2))
+            })
+            .child(
+                div()
+                    .px_2()
+                    .text_color(colors::text_secondary())
+                    .child(row.note),
+            )
+    });
+    Some(
+        div()
+            .id("presentation-rows")
+            .w_full()
+            .max_h(px(172.))
+            .overflow_y_scroll()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .bg(colors::bg_surface())
+            .text_color(colors::text_muted())
+            .text_xs()
+            .child(t!(panel.title).into_owned())
+            .children(rows)
+            .when(panel.omitted != 0, |el| {
+                el.child(t!("presentation_more", count = panel.omitted).into_owned())
+            })
+            .into_any_element(),
+    )
+}
+
 fn stage_border_color(severity: DiagnosticSeverity) -> gpui::Hsla {
     match severity {
         DiagnosticSeverity::Error => colors::danger(),

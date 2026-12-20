@@ -3,8 +3,10 @@
 
 use std::borrow::Cow;
 
-use analyzer_core::{
-    model::{BlockDetails, BlockRect, VideoBlock},
+use analyzer_core::model::BlockRect;
+use analyzer_playback::{
+    model::BlockDetails,
+    model::VideoBlock,
     prediction::PredictionTrace,
     reconstruction::{FilterRegion, FilterSettings, SaoMerge},
 };
@@ -230,7 +232,7 @@ fn compare(
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::reconstruction::Component;
+    use analyzer_playback::reconstruction::Component;
 
     use super::*;
 

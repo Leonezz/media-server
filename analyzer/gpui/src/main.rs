@@ -24,6 +24,10 @@ use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, 
 
 use crate::{layout::AnalyzerWindow, presenters::PresenterRegistry};
 
+// Desktop composition. Each consumer creates an independent cursor from this
+// immutable list. A build without decoders can supply Playback::default().
+use analyzer_decode::playback;
+
 fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)

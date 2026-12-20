@@ -26,7 +26,9 @@ pub use presentation::{
 };
 mod record_map;
 pub use record_map::{RecordLane, RecordMap, RecordPart, RecordPartKind};
+mod picture_flow;
 mod reconstruction;
+pub use picture_flow::*;
 mod reference_usage;
 mod stage;
 mod timeline;
@@ -67,33 +69,27 @@ pub struct SemanticAction {
 }
 
 /// Derive contextual cross-view navigation actions for an inspected [`wire_codec::SyntaxNode`].
-pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAction> {
+pub fn actions_for_syntax_node(
+    node: &wire_codec::SyntaxNode,
+    path: &str,
+    unit: Option<usize>,
+) -> Vec<SemanticAction> {
     let mut actions = Vec::new();
-    let name_lc = node.name().to_ascii_lowercase();
-
+    let field = unit.map_or_else(
+        || format!("syntax.{path}"),
+        |i| format!("syntax.unit[{i}].{path}"),
+    );
     match &node.value {
-        wire_codec::SyntaxValue::UInt(v) => {
-            if name_lc.contains("sps") && name_lc.contains("id") {
-                actions.push(SemanticAction {
-                    label: t!("syntax_filter_id", kind = "SPS", id = v).into_owned(),
-                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
-                });
-            } else if name_lc.contains("pps") && name_lc.contains("id") {
-                actions.push(SemanticAction {
-                    label: t!("syntax_filter_id", kind = "PPS", id = v).into_owned(),
-                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
-                });
-            } else {
-                actions.push(SemanticAction {
-                    label: t!("syntax_filter_value", field = node.name(), value = v).into_owned(),
-                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
-                });
-            }
+        wire_codec::SyntaxValue::UInt(v) if i64::try_from(*v).is_ok() => {
+            actions.push(SemanticAction {
+                label: t!("syntax_filter_value", field = node.name(), value = v).into_owned(),
+                target: ViewTarget::ApplyFilter(format!("{field} == {v}")),
+            });
         }
         wire_codec::SyntaxValue::Bool(v) => {
             actions.push(SemanticAction {
                 label: t!("syntax_filter_value", field = node.name(), value = v).into_owned(),
-                target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+                target: ViewTarget::ApplyFilter(format!("{field} == {v}")),
             });
         }
         wire_codec::SyntaxValue::BytesRange { start, len } if *len > 0 => {
@@ -113,17 +109,18 @@ pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAct
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{AnalysisSession, CodecKind, FrameKind, demo};
+    use analyzer_inputs::{FrameKind, demo};
 
     #[test]
     fn test_lineage_role_memory_and_siblings() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
 
         let avcc = session
             .frames
             .iter()
-            .find(|f| f.kind == FrameKind::Config && f.codec == CodecKind::H264)
+            .find(|f| f.kind == FrameKind::Config && f.codec == analyzer_inputs::codecs::AVC)
             .unwrap();
         let mut stack = session.resolve_lineage(EntityAnchor::Frame(avcc.id));
         assert_eq!(stack.slots.len(), 2);
@@ -155,7 +152,7 @@ mod tests {
             0x80, 0, 0, 1, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0, 0, 1, 0x65, 0x62, 0x21, 0x0e,
             0x89, 0x8a, 0, 0, 1, 9, 0x10,
         ];
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "slices.h264",
             bytes.into(),
             Some(std::path::Path::new("slices.h264")),
@@ -187,7 +184,7 @@ mod tests {
             0x65, 0x88, 0x84, 0, 0xcf, 0xcc, 0, 0, 1, 0x41, 0x9a, 0x26, 0xc8, 0x4b, 0xff, 0, 0, 1,
             9, 0x10, 0, 0, 1, 1, 0x9e, 0x42, 0xf2, 0x16, 0xff,
         ];
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "links.h264",
             bytes.into(),
             Some(std::path::Path::new("links.h264")),
@@ -213,7 +210,8 @@ mod tests {
     #[test]
     fn test_timeline_model_and_stage_projection() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
 
         let tl = build_timeline_model(&session);
         assert!(
@@ -309,11 +307,12 @@ mod tests {
     #[test]
     fn test_actions_for_syntax_node() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let avcc = session
             .frames
             .iter()
-            .find(|f| f.kind == FrameKind::Config && f.codec == CodecKind::H264)
+            .find(|f| f.kind == FrameKind::Config && f.codec == analyzer_inputs::codecs::AVC)
             .unwrap();
         let stack = session.resolve_lineage(EntityAnchor::Frame(avcc.id));
         let codec_node = stack.active_node().expect("active node");
@@ -323,7 +322,7 @@ mod tests {
             .tree
             .find_by_path("AVCProfileIndication")
             .expect("avcC profile syntax node");
-        let actions = actions_for_syntax_node(prof_node);
+        let actions = actions_for_syntax_node(prof_node, prof_node.name(), None);
         assert!(
             actions
                 .iter()

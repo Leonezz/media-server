@@ -5,7 +5,7 @@ use analyzer_core::model::{PictureGeometry, PredictionCell};
 
 use crate::{AvcBlockMap, BlockRect, HevcBlockMap, MotionVector};
 
-pub use analyzer_core::model::{BlockDetails, VideoBlock};
+pub use analyzer_playback::model::{BlockDetails, VideoBlock};
 
 /// Both backends keep signed list indices with -1 denoting an unused list.
 pub(crate) fn motion_vectors(
@@ -38,6 +38,78 @@ pub(crate) fn visible_square(crop: BlockRect, x: u32, y: u32, size: u32) -> Bloc
 pub enum VideoBlockMap {
     Avc(AvcBlockMap),
     Hevc(HevcBlockMap),
+}
+
+impl analyzer_playback::BlockProbe for VideoBlockMap {
+    fn picture_geometry(&self) -> PictureGeometry {
+        self.picture_geometry()
+    }
+    fn region_at(&self, x: u32, y: u32) -> Option<analyzer_playback::CodingRegion> {
+        let block = self.at(x, y)?;
+        Some(analyzer_playback::CodingRegion {
+            label: match self {
+                Self::Avc(_) => "MB",
+                Self::Hevc(_) => "CTU",
+            },
+            index: block.address,
+            rect: block.grid,
+            unit: None,
+        })
+    }
+    fn motion_grid(&self) -> Option<&dyn analyzer_playback::MotionGrid> {
+        Some(self)
+    }
+    fn same_map(&self, other: &dyn analyzer_playback::BlockProbe) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Self>() == Some(self)
+    }
+}
+
+impl analyzer_playback::MotionGrid for VideoBlockMap {
+    fn sampling(&self) -> analyzer_playback::GridSampling {
+        use std::num::NonZeroU32;
+        match self {
+            Self::Avc(_) => analyzer_playback::GridSampling {
+                unit_step: const { NonZeroU32::new(16).unwrap() },
+                subdivides: false,
+            },
+            Self::Hevc(_) => analyzer_playback::GridSampling {
+                unit_step: const { NonZeroU32::new(8).unwrap() },
+                subdivides: true,
+            },
+        }
+    }
+    fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
+        self.prediction_at(x, y)
+    }
+    fn at(&self, x: u32, y: u32) -> Option<VideoBlock> {
+        self.at(x, y)
+    }
+}
+impl From<VideoBlockMap> for analyzer_playback::BlockMap {
+    fn from(probe: VideoBlockMap) -> Self {
+        Self::new(probe)
+    }
+}
+
+/// Access to backend-specific proof data is confined to the producing crate.
+pub trait CodecBlocks {
+    fn avc_blocks(&self) -> Option<&crate::AvcBlockMap>;
+    fn hevc_blocks(&self) -> Option<&crate::HevcBlockMap>;
+}
+impl CodecBlocks for crate::DecodedVideoFrame {
+    fn avc_blocks(&self) -> Option<&crate::AvcBlockMap> {
+        match self.blocks.as_ref()?.native()? {
+            crate::VideoBlockMap::Avc(map) => Some(map),
+            crate::VideoBlockMap::Hevc(_) => None,
+        }
+    }
+
+    fn hevc_blocks(&self) -> Option<&crate::HevcBlockMap> {
+        match self.blocks.as_ref()?.native()? {
+            crate::VideoBlockMap::Hevc(map) => Some(map),
+            crate::VideoBlockMap::Avc(_) => None,
+        }
+    }
 }
 
 impl VideoBlockMap {
@@ -130,11 +202,11 @@ impl VideoBlockMap {
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{AnalysisSession, ByteSource, FrameKind, InputFormat};
+    use analyzer_core::{ByteSource, FrameKind};
     use tokio_util::bytes::Bytes;
 
     use super::*;
-    use crate::{HybridVideoDecoder, VideoDecoder};
+    use crate::VideoDecoder;
 
     #[test]
     fn geometry_tracks_coded_edges_and_conformance_window_on_decoded_pictures() {
@@ -151,31 +223,41 @@ mod tests {
             0xd5, 0x6e, 0x7c, 0xc8, 0xa3, 0x59, 0x60,
         ];
         for (format, stream, (x, y, width, height), (coded_width, coded_height)) in [
-            (InputFormat::AnnexBHevc, HEVC, (2, 2, 38, 46), (40, 48)),
             (
-                InputFormat::AnnexBH264,
+                analyzer_inputs::formats::HEVC_ANNEX_B,
+                HEVC,
+                (2, 2, 38, 46),
+                (40, 48),
+            ),
+            (
+                analyzer_inputs::formats::AVC_ANNEX_B,
                 include_bytes!("../tests/avc_cabac.h264"),
                 (0, 0, 62, 46),
                 (64, 48),
             ),
             (
-                InputFormat::AnnexBHevc,
+                analyzer_inputs::formats::HEVC_ANNEX_B,
                 include_bytes!("../tests/translation.h265"),
                 (0, 0, 64, 64),
                 (64, 64),
             ),
         ] {
             let source = ByteSource::from_bytes("sample", Bytes::from_static(stream));
-            let session = AnalysisSession::from_source(source, format).unwrap();
+            let session = analyzer_inputs::Inputs::from_source(source, format).unwrap();
             let id = session
                 .frames
                 .iter()
                 .find(|f| f.kind == FrameKind::VideoKey)
                 .unwrap()
                 .id;
-            let state = HybridVideoDecoder::new().decode_frame(&session, id);
+            let state = crate::playback().video().decode_frame(&session, id);
             let frame = state.frame().unwrap();
-            let map = frame.blocks.as_ref().unwrap();
+            let map = frame
+                .blocks
+                .as_ref()
+                .unwrap()
+                .native::<crate::VideoBlockMap>()
+                .unwrap();
             assert_eq!((frame.width, frame.height), (width, height));
             assert_eq!(
                 map.picture_geometry(),
@@ -194,7 +276,8 @@ mod tests {
             // A trace takes visible coordinates, but the coding decisions
             // and the prediction partition are in the uncropped picture.
             for (u, v) in [(0, 0), (width - 1, height - 1)] {
-                let trace = HybridVideoDecoder::new()
+                let trace = crate::playback()
+                    .video()
                     .trace_prediction(&session, id, frame, (u, v), || false)
                     .unwrap();
                 assert_eq!(trace.coded, (x + u, y + v));

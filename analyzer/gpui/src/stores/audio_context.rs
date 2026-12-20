@@ -53,7 +53,13 @@ impl Target {
     }
 
     fn analyze(self, session: &AnalysisSession, cancel: &AtomicBool) -> PlotResult {
-        let data = analyze_audio_context(session, self.anchor, self.seconds, cancel)?;
+        let data = analyze_audio_context(
+            crate::playback(),
+            session,
+            self.anchor,
+            self.seconds,
+            cancel,
+        )?;
         if cancel.load(Ordering::Relaxed) {
             return Err(AudioContextError::Cancelled);
         }
@@ -533,7 +539,7 @@ impl AudioContextStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::demo::DEMO_AAC_ADTS;
+    use analyzer_inputs::demo::DEMO_AAC_ADTS;
 
     fn capture_logs() -> (yams_diagnostics::testing::LogBuffer, impl Drop) {
         let logs = yams_diagnostics::testing::LogBuffer::default();
@@ -548,7 +554,7 @@ mod tests {
     #[test]
     fn a_failed_audition_is_reported_once_by_its_active_window() {
         let session =
-            AnalysisSession::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
         let request = Request {
             target: Target {
                 tab: SessionId(19),
@@ -560,7 +566,10 @@ mod tests {
             revision: session.revision,
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        let data = Arc::new(analyze_audio_context(&session, FrameId(3), 1, &false.into()).unwrap());
+        let data = Arc::new(
+            analyze_audio_context(crate::playback(), &session, FrameId(3), 1, &false.into())
+                .unwrap(),
+        );
         let (logs, _guard) = capture_logs();
         let samples = 17..17;
         // An empty range fails synchronously before the device worker starts.
@@ -609,7 +618,7 @@ mod tests {
     fn failed_plot_keeps_the_decoder_cause_and_reports_only_the_active_job() {
         let (logs, _guard) = capture_logs();
         let mut session =
-            AnalysisSession::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("PRIVATE.aac", DEMO_AAC_ADTS.into(), None).unwrap();
         let target = Target {
             tab: SessionId(19),
             source: session.source_id,
@@ -685,9 +694,16 @@ mod tests {
 
     #[test]
     fn preview_and_export_prefer_the_selection_and_reject_gap_only_ranges() {
-        let session = AnalysisSession::from_bytes("audio.aac", DEMO_AAC_ADTS.into(), None).unwrap();
-        let mut data =
-            analyze_audio_context(&session, FrameId(0), 1, &AtomicBool::new(false)).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_bytes("audio.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+        let mut data = analyze_audio_context(
+            crate::playback(),
+            &session,
+            FrameId(0),
+            1,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let gap = data.spans.remove(1).samples;
         let mut plot = ContextPlot {
             image: render_image(spectrogram_image(&data)),
@@ -715,7 +731,8 @@ mod tests {
     #[test]
     fn cache_follows_only_frames_in_the_same_window_and_drops_cancel_work() {
         let mut session =
-            AnalysisSession::from_bytes("audio.aac", DEMO_AAC_ADTS.repeat(8).into(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("audio.aac", DEMO_AAC_ADTS.repeat(8).into(), None)
+                .unwrap();
         let target = Target {
             tab: SessionId(1),
             source: session.source_id,
@@ -735,7 +752,8 @@ mod tests {
         };
         assert!(request.matches(target, &session, None));
         assert!(!request.matches(other, &session, None));
-        let data = analyze_audio_context(&session, target.anchor, 1, &cancelled).unwrap();
+        let data = analyze_audio_context(crate::playback(), &session, target.anchor, 1, &cancelled)
+            .unwrap();
         assert!(request.matches(other, &session, Some(&data)));
         for changed in [
             Target {

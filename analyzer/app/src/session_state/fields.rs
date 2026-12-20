@@ -63,7 +63,7 @@ impl SessionState {
             && self
                 .session
                 .transport_event(id)?
-                .http
+                .wire
                 .as_ref()?
                 .chunk_number
                 .is_some()
@@ -89,7 +89,7 @@ impl SessionState {
             // A diagnostic can open a packet even when ordinary frame
             // navigation prefers the codec layer.
             (
-                self.selection.inspect_root()?.role,
+                self.selection.inspect_root(&self.session)?.role,
                 view.target,
                 view.tree.node_path(node.id),
             )
@@ -150,8 +150,8 @@ impl FieldQuery {
                     (FieldPeer::Next, id.0.checked_add(1)),
                 ] {
                     if let Some(record) = at.and_then(|i| self.session.transport.get(i as usize))
-                        && record.http.as_ref().is_some_and(|h| {
-                            h.chunk_number.is_some() && InspectTarget::Http(h.kind) == self.target
+                        && record.wire.as_ref().is_some_and(|h| {
+                            h.chunk_number.is_some() && h.kind.target == self.target
                         })
                     {
                         result.push((kind, EntityAnchor::Transport(record.id)));
@@ -168,12 +168,12 @@ impl FieldQuery {
                     EntityAnchor::Transport(id) => self
                         .session
                         .transport_event(id)
-                        .and_then(|e| e.http.as_ref()?.chunk_number),
+                        .and_then(|e| e.wire.as_ref()?.chunk_number),
                     _ => None,
                 };
                 let selection = SelectionState::resolve(&self.session, anchor, self.role);
                 let hit = selection
-                    .inspect_root()
+                    .inspect_root(&self.session)
                     .filter(|root| root.target == self.target)
                     .and_then(|root| inspect_lineage_node(&self.session, root).ok())
                     .and_then(|v| {
@@ -209,7 +209,7 @@ impl FieldQuery {
 mod tests {
     use super::*;
     use crate::{AppCommand, WorkspaceEngine};
-    use analyzer_core::demo;
+    use analyzer_inputs::demo;
 
     #[test]
     fn comparing_a_sequence_gap_uses_the_inspected_rtp_layer() {
@@ -229,7 +229,7 @@ mod tests {
             pcap.extend_from_slice(&(3000 * u32::from(seq)).to_be_bytes());
             pcap.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a, 0x22, 0x33]);
         }
-        let source = AnalysisSession::from_bytes("rtp.pcap", pcap.into(), None).unwrap();
+        let source = analyzer_inputs::Inputs::from_bytes("rtp.pcap", pcap.into(), None).unwrap();
         let issue = source
             .diagnostics
             .iter()

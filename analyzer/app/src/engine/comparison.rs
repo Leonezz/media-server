@@ -245,9 +245,7 @@ impl WorkspaceEngine {
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{
-        AnalysisSession, ByteSource, InputFormat, SessionBuilder, SessionOrigin, demo, ingest,
-    };
+    use analyzer_inputs::{ByteSource, SessionBuilder, SessionOrigin, demo, ingest};
 
     use super::*;
     use crate::{AppCommand, SyncLink};
@@ -256,11 +254,12 @@ mod tests {
     fn a_locked_comparison_follows_the_inspected_packet_within_one_chunk() {
         let http = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
         let other =
-            AnalysisSession::from_bytes("b.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("b.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (mut engine, _) =
             WorkspaceEngine::new(vec![("http".into(), None, http), ("b".into(), None, other)]);
         let tab = engine.active_tab();
-        let chunk = tab.frame_http_spans(tab.session.frame(FrameId(3)).unwrap())[0].record;
+        let chunk = tab.frame_wire_spans(tab.session.frame(FrameId(3)).unwrap())[0].record;
         engine.reduce(AppCommand::RevealTransportPackets(chunk));
         engine.reduce(AppCommand::SetSyncLink(SyncLink {
             mode: SyncMode::FrameIndex,
@@ -326,7 +325,8 @@ mod tests {
 
     #[test]
     fn swapping_sources_keeps_the_pair_and_stage_until_the_next_seek() {
-        let a = AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let a = analyzer_inputs::Inputs::from_bytes("a.flv", demo::build_demo_flv_bytes(), None)
+            .unwrap();
         let first = a
             .frames
             .iter()
@@ -343,8 +343,9 @@ mod tests {
             frame.pts_ms += 46;
             frame.dts_ms += 46;
         }
-        let b = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport)
-            .snapshot(source, &mut draft);
+        let b = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::LiveTransport)
+            .snapshot(source, &mut draft)
+            .unwrap();
         let (mut engine, _) =
             WorkspaceEngine::new(vec![("a".into(), None, a), ("b".into(), None, b)]);
         let a = engine.active_tab;

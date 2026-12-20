@@ -3,26 +3,44 @@
 
 use std::{fmt, sync::Arc};
 
-use codec_h264::slice::{Mmco, RefMarking};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefMarking {
+    None,
+    Idr { long_term: bool },
+    Sliding,
+    Adaptive(Vec<Mmco>),
+}
+
+/// Memory management control operations. Omit the terminating operation 0.
+/// Short-term differences include the implicit +1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mmco {
+    ForgetShort(u64),
+    ForgetLong(u64),
+    AssignLong { difference: u64, index: u64 },
+    SetMaxLongPlusOne(u64),
+    Reset,
+    MarkLong(u64),
+}
 
 use crate::FrameId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DpbSlot {
-    /// AVC stores FrameNum, including its reset to zero after MMCO 5.
-    AvcShort(u16),
-    AvcLong(u8),
-    HevcShort,
-    HevcLong,
+    /// Numbered slots include a reset of FrameNum after MMCO 5.
+    NumberedShort(u16),
+    NumberedLong(u8),
+    ShortTerm,
+    LongTerm,
 }
 
 impl fmt::Display for DpbSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AvcShort(n) => write!(f, "ST {n}"),
-            Self::AvcLong(n) => write!(f, "LT {n}"),
-            Self::HevcShort => f.write_str("ST"),
-            Self::HevcLong => f.write_str("LT"),
+            Self::NumberedShort(n) => write!(f, "ST {n}"),
+            Self::NumberedLong(n) => write!(f, "LT {n}"),
+            Self::ShortTerm => f.write_str("ST"),
+            Self::LongTerm => f.write_str("LT"),
         }
     }
 }
@@ -35,9 +53,9 @@ pub struct DpbEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DpbMarking {
-    Avc(RefMarking),
-    HevcReset,
-    HevcRps,
+    MemoryManagement(RefMarking),
+    RandomAccessReset,
+    ReferenceSet,
     SkippedRasl,
 }
 
@@ -45,28 +63,31 @@ impl DpbMarking {
     /// Starts a new independently decodable sequence. An in-stream CRA
     /// retains the preceding pictures for its leading RASLs.
     pub fn is_random_access_reset(&self) -> bool {
-        matches!(self, Self::HevcReset | Self::Avc(RefMarking::Idr { .. }))
+        matches!(
+            self,
+            Self::RandomAccessReset | Self::MemoryManagement(RefMarking::Idr { .. })
+        )
     }
 
     pub fn resets_poc(&self) -> bool {
         self.is_random_access_reset()
-            || matches!(self, Self::Avc(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::Reset))
+            || matches!(self, Self::MemoryManagement(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::Reset))
     }
 }
 
 impl Default for DpbMarking {
     fn default() -> Self {
-        Self::Avc(RefMarking::None)
+        Self::MemoryManagement(RefMarking::None)
     }
 }
 
 impl fmt::Display for DpbMarking {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Avc(RefMarking::None) => f.write_str("No marking"),
-            Self::Avc(RefMarking::Idr { .. }) => f.write_str("IDR reset"),
-            Self::Avc(RefMarking::Sliding) => f.write_str("Sliding window"),
-            Self::Avc(RefMarking::Adaptive(ops)) => {
+            Self::MemoryManagement(RefMarking::None) => f.write_str("No marking"),
+            Self::MemoryManagement(RefMarking::Idr { .. }) => f.write_str("IDR reset"),
+            Self::MemoryManagement(RefMarking::Sliding) => f.write_str("Sliding window"),
+            Self::MemoryManagement(RefMarking::Adaptive(ops)) => {
                 f.write_str("Adaptive")?;
                 for op in ops {
                     f.write_str(" · MMCO ")?;
@@ -83,8 +104,8 @@ impl fmt::Display for DpbMarking {
                 }
                 Ok(())
             }
-            Self::HevcReset => f.write_str("Random access reset"),
-            Self::HevcRps => f.write_str("RPS marking"),
+            Self::RandomAccessReset => f.write_str("Random access reset"),
+            Self::ReferenceSet => f.write_str("RPS marking"),
             Self::SkippedRasl => f.write_str("Skipped RASL · Decoded buffer unchanged"),
         }
     }
@@ -98,7 +119,7 @@ pub struct DpbTransition {
 }
 
 impl DpbTransition {
-    pub(super) fn capture(
+    pub fn capture(
         previous: &mut Arc<[DpbEntry]>,
         marking: DpbMarking,
         entries: impl Iterator<Item = DpbEntry>,
@@ -106,7 +127,7 @@ impl DpbTransition {
         let before = previous.clone();
         if matches!(
             marking,
-            DpbMarking::Avc(RefMarking::None) | DpbMarking::SkippedRasl
+            DpbMarking::MemoryManagement(RefMarking::None) | DpbMarking::SkippedRasl
         ) {
             debug_assert!(entries.eq(previous.iter().copied()));
         } else {
@@ -199,20 +220,20 @@ mod tests {
     fn promotion_matches_picture_identity_after_the_dpb_is_reordered() {
         let old = DpbEntry {
             frame: FrameId(10),
-            slot: DpbSlot::AvcShort(0),
+            slot: DpbSlot::NumberedShort(0),
         };
         let promoted = DpbEntry {
-            slot: DpbSlot::AvcLong(1),
+            slot: DpbSlot::NumberedLong(1),
             ..old
         };
         let current = DpbEntry {
             frame: FrameId(11),
-            slot: DpbSlot::AvcShort(1),
+            slot: DpbSlot::NumberedShort(1),
         };
         let mut previous = Arc::from([old]);
         let delta = DpbTransition::capture(
             &mut previous,
-            DpbMarking::Avc(RefMarking::Adaptive(vec![
+            DpbMarking::MemoryManagement(RefMarking::Adaptive(vec![
                 Mmco::SetMaxLongPlusOne(3),
                 Mmco::AssignLong {
                     difference: 1,
@@ -223,12 +244,15 @@ mod tests {
         );
         assert_eq!(
             delta.changes().map(|c| c.kind).collect::<Vec<_>>(),
-            [DpbAction::Remarked(DpbSlot::AvcLong(1)), DpbAction::Added,]
+            [
+                DpbAction::Remarked(DpbSlot::NumberedLong(1)),
+                DpbAction::Added,
+            ]
         );
         assert!(delta.to_string().contains("#10 ST 0 → LT 1"));
         let untouched = DpbTransition::capture(
             &mut previous,
-            DpbMarking::Avc(RefMarking::None),
+            DpbMarking::MemoryManagement(RefMarking::None),
             [current, promoted].into_iter(),
         );
         assert!(Arc::ptr_eq(&delta.after, &untouched.before));

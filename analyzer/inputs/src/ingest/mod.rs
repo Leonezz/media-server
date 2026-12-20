@@ -1,0 +1,287 @@
+use crate::Movie;
+use crate::ingest::flv::FlvSession;
+
+use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
+};
+use codec_hevc::nalu::HevcNaluType;
+use tokio_util::bytes::Bytes;
+
+use crate::{
+    detect::InputFormat,
+    errors::AnalyzerResult,
+    model::{FrameId, FrameKind, SubUnit, SubUnitId, SubUnitKind},
+    source::ByteSource,
+};
+
+pub mod adts;
+pub mod annexb;
+pub mod av1;
+pub mod detect;
+pub mod flv;
+pub mod ivf;
+pub mod mp4;
+pub mod pcap;
+pub(crate) mod presentation;
+pub mod signaling;
+pub mod vp;
+
+/// Opaque container state shared by an ingest draft and its published snapshots.
+/// Each format owns its accessors and the meaning of configuration offsets.
+#[derive(Debug, Clone, Default)]
+pub struct ContainerConfigs {
+    pub(crate) flv: flv::FlvConfigs,
+    pub(crate) ivf: ivf::IvfRecords,
+    pub(crate) mp4: mp4::Mp4Records,
+}
+
+pub type IngestDraft = analyzer_core::Records<ContainerConfigs>;
+
+pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult<IngestDraft> {
+    ingest_observed(source, format, &mut ())
+}
+
+pub(crate) fn ingest_observed(
+    source: &ByteSource,
+    format: InputFormat,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
+    crate::detect::readers().read(format, source, observer, &mut |_, _, _| Ok(()))
+}
+
+/// Keep the NAL selectors consistent across files and live captures.
+pub fn hevc_nalu_label(ty: HevcNaluType, len: usize) -> String {
+    let name = match ty {
+        HevcNaluType::PrefixSeiNut => "Prefix SEI",
+        HevcNaluType::SuffixSeiNut => "Suffix SEI",
+        HevcNaluType::VpsNut => "VPS",
+        HevcNaluType::SpsNut => "SPS",
+        HevcNaluType::PpsNut => "PPS",
+        HevcNaluType::AudNut => "AUD",
+        HevcNaluType::EosNut => "End of sequence",
+        HevcNaluType::EobNut => "End of bitstream",
+        HevcNaluType::FdNut => "Filler data",
+        HevcNaluType::BlaWLp | HevcNaluType::BlaWRadl | HevcNaluType::BlaNLp => "BLA",
+        HevcNaluType::IdrWRadl | HevcNaluType::IdrNLp => "IDR",
+        HevcNaluType::CraNut => "CRA",
+        _ => return format!("HEVC NALU type {} ({len}B)", ty.as_u8()),
+    };
+    format!("HEVC {name} (type {}, {len}B)", ty.as_u8())
+}
+
+pub fn avc_nalu_label(ty: NALUType, len: usize) -> String {
+    let name = match ty {
+        NALUType::SPS => "SPS",
+        NALUType::PPS => "PPS",
+        NALUType::IDRSlice => "IDR Slice",
+        NALUType::NonIDRSlice => "Non-IDR Slice",
+        NALUType::SEI => "SEI",
+        NALUType::AccessUnitDelimiter => "AUD",
+        _ => "NALU",
+    };
+    format!("H.264 {name} (type {}, {len}B)", u8::from(ty))
+}
+
+/// Project a codec NAL onto the shared Annex B / length-prefixed media index.
+fn index_nalu(
+    id: SubUnitId,
+    frame_id: FrameId,
+    start: usize,
+    bytes: &[u8],
+    is_hevc: bool,
+) -> (SubUnit, FrameKind) {
+    let len = bytes.len();
+    let first = bytes[0];
+    let (kind, inspect_target, label, frame_kind) = if is_hevc {
+        let ty = HevcNaluType::from_header_byte(first);
+        let nal_type = ty.as_u8();
+        let frame_kind = if ty.is_parameter_set() {
+            FrameKind::Config
+        } else if ty.is_random_access() {
+            FrameKind::VideoKey
+        } else if ty.is_vcl() {
+            FrameKind::VideoDelta
+        } else {
+            FrameKind::Script
+        };
+        (
+            SubUnitKind::Tagged {
+                schema: crate::units::HEVC_NALU,
+                code: nal_type,
+            },
+            crate::targets::HEVC_NALU,
+            hevc_nalu_label(ty, len),
+            frame_kind,
+        )
+    } else {
+        let ty = NALUType::from_header_byte(first);
+        let nal_type = u8::from(ty);
+        let target = match ty {
+            NALUType::SPS => crate::targets::H264_SPS,
+            NALUType::PPS => crate::targets::H264_PPS,
+            _ => crate::targets::H264_NALU,
+        };
+        let frame_kind = match ty {
+            NALUType::SPS | NALUType::PPS | NALUType::SPSExtension => FrameKind::Config,
+            NALUType::IDRSlice => FrameKind::VideoKey,
+            _ if ty.is_vcl() => FrameKind::VideoDelta,
+            _ => FrameKind::Script,
+        };
+        (
+            SubUnitKind::Tagged {
+                schema: crate::units::H264_NALU,
+                code: nal_type,
+            },
+            target,
+            avc_nalu_label(ty, len),
+            frame_kind,
+        )
+    };
+    (
+        SubUnit {
+            id,
+            frame_id,
+            kind,
+            label,
+            byte_range: start..start + len,
+            inspect_target,
+        },
+        frame_kind,
+    )
+}
+
+pub trait SampleFraming {
+    fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8>;
+    fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)>;
+}
+
+impl SampleFraming for crate::AnalysisSession {
+    /// Width of the NAL length prefix in this coded sample. Parameter sets in
+    /// configuration records have their own lengths, independent of this width.
+    fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
+        let frame = self.frame(id)?;
+        match self.format {
+            crate::formats::FLV
+                if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) =>
+            {
+                self.flv_config_at(frame.byte_range.start)
+                    .nalu_length_size(&frame.codec)
+            }
+            // A failed payload still uses the width of its validated
+            // description. Configuration records have no sample clock.
+            crate::formats::MP4 if self.mp4_record(id)?.clock().is_some() => {
+                self.mp4_nalu_length_size(id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Read only the indexed tail's length prefix. This keeps diagnostic lists
+    /// independent of the active inspector and of the size of a coded picture.
+    /// A damaged sample or incomplete prefix alone is not evidence of a short NAL.
+    fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
+        let f = self.frame(id)?;
+        if !f.is_corrupted {
+            return None;
+        }
+        let width = usize::from(self.sample_nalu_length_size(id)?);
+        let data = &f.payload_range;
+        let end = match f.sub_units.last().and_then(|&id| self.sub_unit(id)) {
+            Some(unit)
+                if unit.kind == SubUnitKind::RawPayload && unit.byte_range.end == data.end =>
+            {
+                unit.byte_range.start
+            }
+            // A complete length may have arrived without any NAL body.
+            Some(unit) if unit.byte_range.end.checked_add(width) == Some(data.end) => data.end,
+            None if data.len() == width => data.end,
+            _ => return None,
+        };
+        let start = end.checked_sub(width).filter(|&at| at >= data.start)?;
+        let prefix = self.source.slice_bytes(start..end).ok()?;
+        let declared = wire_codec::ByteReader::from_slice(&prefix)
+            .read_uint_be(width)
+            .ok()?;
+        let available = data.end.checked_sub(end)?;
+        (declared > available as u64).then_some((declared, available))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_length_prefixed_sub_units(
+    payload_file_start: usize,
+    payload: &Bytes,
+    len_size: u8,
+    is_hevc: bool,
+    frame_id: FrameId,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+    frame_corrupted: &mut bool,
+) {
+    for unit in length_prefixed_nalus(payload, len_size) {
+        let complete = matches!(unit, LengthPrefixedNalu::Complete(_));
+        let range = match unit {
+            LengthPrefixedNalu::Complete(range) => range,
+            LengthPrefixedNalu::Empty(_) => {
+                *frame_corrupted = true;
+                continue;
+            }
+            LengthPrefixedNalu::Truncated(range) => {
+                *frame_corrupted = true;
+                range
+            }
+            LengthPrefixedNalu::TruncatedPrefix(_) | LengthPrefixedNalu::InvalidWidth(_) => {
+                *frame_corrupted = true;
+                break;
+            }
+        };
+        if !range.is_empty() {
+            let id = SubUnitId(sub_units.len() as u32);
+            let (mut unit, _) = index_nalu(
+                id,
+                frame_id,
+                payload_file_start + range.start,
+                &payload[range],
+                is_hevc,
+            );
+            if !complete {
+                // Keep the bytes and the codec inspector, but never publish a
+                // partial parameter set as state for subsequent pictures.
+                unit.kind = SubUnitKind::RawPayload;
+                unit.label.insert_str(0, "Truncated ");
+            }
+            sub_units.push(unit);
+            out_ids.push(id);
+        }
+    }
+}
+
+fn extract_avcc_ps_subunits(
+    payload_file_start: usize,
+    avcc: &[u8],
+    frame_id: FrameId,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+) {
+    for (kind, idx, range) in AvcDecoderConfigurationRecord::parameter_set_ranges(avcc) {
+        let (name, target) = match kind {
+            NALUType::SPS => ("SPS", crate::targets::H264_SPS),
+            NALUType::PPS => ("PPS", crate::targets::H264_PPS),
+            _ => continue,
+        };
+        let id = SubUnitId(sub_units.len() as u32);
+        sub_units.push(SubUnit {
+            id,
+            frame_id,
+            kind: SubUnitKind::Tagged {
+                schema: crate::units::H264_NALU,
+                code: kind.into(),
+            },
+            label: format!("H.264 {name} #{idx} ({}B)", range.len()),
+            byte_range: payload_file_start + range.start..payload_file_start + range.end,
+            inspect_target: target,
+        });
+        out_ids.push(id);
+    }
+}

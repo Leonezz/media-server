@@ -4,7 +4,7 @@ use std::{cell::Cell, num::ParseIntError, sync::Arc};
 use analyzer_app::SessionState;
 use analyzer_core::{
     AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange, ExportRequest,
-    MediaTrack, Mp4TrackSelection, TrackKind,
+    ExportTracks, MediaTrack, TrackKind,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
@@ -112,7 +112,7 @@ fn preview(
     first: &str,
     last: &str,
     align: bool,
-    mp4_tracks: Option<Mp4TrackSelection>,
+    selected_tracks: Option<ExportTracks>,
 ) -> Result<ExportPlan, PreviewError> {
     let Some(max) = session.frames.len().checked_sub(1) else {
         return Err(PreviewError::Empty);
@@ -141,7 +141,7 @@ fn preview(
     }
     session
         .export_plan(ExportRequest {
-            mp4_tracks,
+            selected_tracks,
             range: ExportRange {
                 start_frame: start,
                 end_frame: end,
@@ -155,8 +155,8 @@ fn source_hint(tab: &SessionState) -> String {
     let session = &tab.session;
     let format = session.format.short_label();
     let source = match session.export_capability() {
-        ExportCapability::ReconstructedFlv => t!("export_flv"),
-        ExportCapability::RemuxMp4 => t!("export_mp4"),
+        ExportCapability::Reconstructed => t!("export_flv"),
+        ExportCapability::Remux => t!("export_mp4"),
         ExportCapability::Original => t!("export_original"),
         ExportCapability::Unavailable => t!("export_report_only"),
     };
@@ -168,7 +168,7 @@ fn source_hint(tab: &SessionState) -> String {
         "".into()
     };
     let layer = if session
-        .http_stream(analyzer_core::HttpDirection::Rx)
+        .wire_stream(analyzer_core::WireDirection::Rx)
         .is_some()
     {
         t!("export_strip")
@@ -227,9 +227,9 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
     let requested = plan.requested_start;
     let mut configs = match plan.config_count {
         0 => t!("stage_none").into_owned(),
-        n if plan.flv_configs().is_empty() => t!("export_configs", count = n).into_owned(),
+        n if plan.configurations().is_empty() => t!("export_configs", count = n).into_owned(),
         _ => plan
-            .flv_configs()
+            .configurations()
             .iter()
             .filter_map(|id| session.frame(*id))
             .map(|f| format!("#{} {}", f.index, f.codec.short_name()))
@@ -294,7 +294,7 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
             range_label(start, end),
             true,
         ));
-    if let Some(tracks) = plan.mp4_tracks() {
+    if let Some(tracks) = plan.selected_tracks() {
         let included = [tracks.video, tracks.audio]
             .into_iter()
             .flatten()
@@ -363,7 +363,7 @@ struct ExportDialog {
     title: String,
     source_hint: String,
     align: bool,
-    mp4_tracks: Option<Mp4TrackSelection>,
+    selected_tracks: Option<ExportTracks>,
     presets: Presets,
     start: Entity<InputState>,
     end: Entity<InputState>,
@@ -398,7 +398,7 @@ pub(crate) fn open(
             title: tab.title.clone(),
             source_hint: source_hint(tab),
             align: true,
-            mp4_tracks: None,
+            selected_tracks: None,
             presets,
             start,
             end,
@@ -453,7 +453,7 @@ impl ExportDialog {
             &self.start.read(cx).value(),
             &self.end.read(cx).value(),
             self.align,
-            self.mp4_tracks,
+            self.selected_tracks,
         )
     }
 
@@ -475,7 +475,7 @@ impl ExportDialog {
                 _ => return None,
             };
             let id = track.id;
-            let mut next = self.mp4_tracks.unwrap_or_default();
+            let mut next = self.selected_tracks.unwrap_or_default();
             let slot = if kind == TrackKind::Video {
                 &mut next.video
             } else {
@@ -489,7 +489,7 @@ impl ExportDialog {
                     .label(text.clone())
                     .accessibility_label(format!("{} · {text}", t!("export_tracks")))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mp4_tracks = Some(next);
+                        this.selected_tracks = Some(next);
                         cx.notify();
                     })),
             )
@@ -502,10 +502,10 @@ impl ExportDialog {
             .flex_wrap()
             .gap_2()
             .child(
-                choice("export-auto-tracks", self.mp4_tracks.is_none())
+                choice("export-auto-tracks", self.selected_tracks.is_none())
                     .label(t!("export_auto_tracks"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.mp4_tracks = None;
+                        this.selected_tracks = None;
                         cx.notify();
                     })),
             )
@@ -566,7 +566,7 @@ impl Render for ExportDialog {
                 .child(div().text_xs().child(label.clone()))
                 .child(Input::new(state).small().aria_label(label))
         };
-        let mp4 = self.session.export_capability() == ExportCapability::RemuxMp4;
+        let mp4 = self.session.export_capability() == ExportCapability::Remux;
         let rules = if mp4 {
             t!("export_mp4_help")
         } else {
@@ -673,7 +673,7 @@ impl Render for ExportDialog {
 mod tests {
     use super::*;
     use analyzer_app::SessionId;
-    use analyzer_core::{EntityAnchor, FrameId, SessionOrigin, demo, export_sample_bytes};
+    use analyzer_inputs::{EntityAnchor, FrameId, SessionOrigin, demo, export_sample_bytes};
 
     fn preview(
         session: &AnalysisSession,
@@ -685,7 +685,8 @@ mod tests {
 
     fn tab() -> SessionState {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         SessionState::new(SessionId(1), "demo".into(), None, false, session).0
     }
 

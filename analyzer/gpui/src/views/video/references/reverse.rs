@@ -256,7 +256,7 @@ pub(super) fn summary(
 #[cfg(test)]
 mod tests {
     use analyzer_app::SessionId;
-    use analyzer_core::{AnalysisSession, ByteSource, InputFormat};
+    use analyzer_core::ByteSource;
     use analyzer_decode::BlockRect;
     use analyzer_runtime::reference_scan::scan_references;
 
@@ -266,7 +266,9 @@ mod tests {
     fn reverse_links_distinguish_used_unused_and_unscanned_candidates() {
         let bytes = include_bytes!("../../../../../decode/tests/translation.h265");
         let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let (tab, _) = SessionState::new(SessionId(1), "test".into(), None, false, session);
         let cell = BlockRect {
             x: 32,
@@ -276,7 +278,13 @@ mod tests {
         };
         let user = FrameId(5);
         let slice = tab.session.picture_references(user).unwrap().slices[0].sub_unit_id;
-        let scan = scan_references(&tab.session, FrameId(3), Some(cell), || false);
+        let scan = scan_references(
+            crate::playback(),
+            &tab.session,
+            FrameId(3),
+            Some(cell),
+            || false,
+        );
         let direct = readout(&tab, Some(&scan), FrameId(3), user, None);
         assert!(direct.used && direct.label.contains("100% · ≈16 px"));
         assert!(direct.hint.contains("Estimated overlap"));
@@ -289,7 +297,7 @@ mod tests {
         assert_eq!(unused.anchor, EntityAnchor::SubUnit(slice));
         assert!(unused.hint.contains("0 / 256 4×4 cells"));
 
-        let stopped = scan_references(&tab.session, FrameId(3), None, || true);
+        let stopped = scan_references(crate::playback(), &tab.session, FrameId(3), None, || true);
         let unknown = readout(&tab, Some(&stopped), FrameId(4), user, Some(slice));
         assert!(!unknown.used && unknown.label.ends_with("Unscanned"));
         assert!(!unknown.label.contains('%'));

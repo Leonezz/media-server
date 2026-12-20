@@ -362,12 +362,13 @@ impl TimelineLayout {
 mod tests {
     use super::*;
     use analyzer_app::SessionId;
-    use analyzer_core::{AnalysisSession, TrackKind, demo};
+    use analyzer_inputs::{TrackKind, demo};
 
     #[test]
     fn overview_and_viewport_use_filtered_rows_and_invalidate_on_session_change() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let audio = session
             .tracks
             .iter()
@@ -414,7 +415,8 @@ mod tests {
     #[test]
     fn locating_frames_and_packets_respects_filters_and_reuses_geometry_across_zoom() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
         let mut cache = None;
         let layout = TimelineLayout::cached(&mut cache, &tab);
@@ -466,7 +468,8 @@ mod tests {
     #[test]
     fn growing_overview_preserves_peak_errors_and_keys_including_partial_tail() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (mut tab, _) =
             SessionState::new(SessionId(1), session.name.clone(), None, false, session);
         let template = tab.timeline_model.frame_items[0].clone();
@@ -513,13 +516,12 @@ mod tests {
         use std::sync::Arc;
 
         use analyzer_app::{AppEffect, AppEvent, PreparedSession, WorkspaceEngine};
-        use analyzer_core::{
-            ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
-        };
+        use analyzer_inputs::{ByteSource, FrameKind, SessionBuilder, SessionOrigin, ingest};
 
         for dimension in [TimelineDimension::Frames, TimelineDimension::Packets] {
             let raw = demo::build_demo_flv_bytes();
-            let recording = AnalysisSession::from_bytes("demo.flv", raw.clone(), None).unwrap();
+            let recording =
+                analyzer_inputs::Inputs::from_bytes("demo.flv", raw.clone(), None).unwrap();
             let cuts: Vec<_> = recording
                 .frames
                 .iter()
@@ -536,18 +538,18 @@ mod tests {
             let (mut engine, _) = WorkspaceEngine::new(vec![("demo".into(), None, recording)]);
             let effects = engine.reduce(AppCommand::StartLiveCapture {
                 url: "http://localhost/live.flv".into(),
-                protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+                protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
                 strip_transport: false,
             });
             let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
                 panic!()
             };
             let mut builder =
-                SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
+                SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Reconstructed);
             let mut snapshot = |end| {
                 let source = ByteSource::from_bytes("live.flv", raw.slice(..end));
                 let mut draft = ingest::flv::ingest_flv(&source).unwrap();
-                builder.snapshot_appended(source, &mut draft)
+                builder.snapshot_appended(source, &mut draft).unwrap()
             };
             engine.apply_event(AppEvent::LiveSessionStarted {
                 task_id,

@@ -256,7 +256,7 @@ impl ListRows {
             let EntityAnchor::Transport(id) = self.key.expanded? else {
                 return None;
             };
-            let record = tab.session.transport_event(id)?.http.as_ref()?;
+            let record = tab.session.transport_event(id)?.wire.as_ref()?;
             let i = self.transport_packets.start + (row - self.children_at);
             let packet = tab.session.packets.get(i)?;
             let overlap = record.packet_overlap(packet)?;
@@ -488,7 +488,7 @@ impl<'a> FrameChildren<'a> {
     pub(super) fn new(session: &'a AnalysisSession, frame: &'a MediaFrame) -> Self {
         let packets = if frame.packet_ids.len() > 1
             || session.origin == SessionOrigin::LiveTransport
-            || session.format == InputFormat::Mp4
+            || session.format.layout() == analyzer_core::RecordLayout::Samples
         {
             &frame.packet_ids[..]
         } else {
@@ -506,9 +506,7 @@ impl<'a> FrameChildren<'a> {
             .sub_units
             .iter()
             .filter_map(|&id| self.session.sub_unit(id))
-            .filter(|su| {
-                self.packets.is_empty() || !matches!(su.kind, SubUnitKind::RtpPacket { .. })
-            })
+            .filter(|su| self.packets.is_empty() || !matches!(su.kind, SubUnitKind::Packet { .. }))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -525,7 +523,7 @@ pub(super) fn packet_unit_ids(
     frame: &MediaFrame,
     packet: PacketId,
 ) -> &[SubUnitId] {
-    if !format.is_annex_b() || frame.packet_ids.len() <= 1 {
+    if !format.uses_start_codes() || frame.packet_ids.len() <= 1 {
         return &frame.sub_units;
     }
     // Annex B appends one packet and one NAL in lockstep within an AU.

@@ -760,14 +760,15 @@ impl SessionState {
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{AnalysisSession, demo};
+    use analyzer_inputs::demo;
 
     use super::*;
     use crate::{AppCommand, WorkspaceEngine};
 
     fn demo_engine() -> WorkspaceEngine {
         let session =
-            AnalysisSession::from_bytes("test.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("test.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         WorkspaceEngine::new(vec![("test.flv".into(), None, session)]).0
     }
 

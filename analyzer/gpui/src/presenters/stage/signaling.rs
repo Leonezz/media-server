@@ -1,5 +1,5 @@
 use analyzer_app::{AnalysisView, AppCommand, InspectorTab, MetadataKind, StageDataKind};
-use analyzer_core::{ByteBacking, InspectTarget};
+use analyzer_core::ByteBacking;
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder,
@@ -101,14 +101,14 @@ impl StagePresenter for MessageStagePresenter {
         // Target the first marker so the existing inspector also unfolds both
         // the script_data scope and its first AMF value, even after a collapse.
         let inspect_action = view.and_then(|view| {
-            if matches!(view.backing, ByteBacking::Http { .. }) {
+            if matches!(view.backing, ByteBacking::Transport { .. }) {
                 return view
                     .tree
                     .nodes
                     .first()
                     .map(|node| (t!("present_http"), node.id));
             }
-            if view.target != InspectTarget::FlvTag {
+            if !view.profile.packet_envelope {
                 return None;
             }
             view.tree
@@ -176,6 +176,16 @@ impl StagePresenter for MessageStagePresenter {
             body = body.child(actions);
         }
         body = body
+            .when(
+                matches!(
+                    ctx.stage,
+                    StageDataKind::Metadata {
+                        kind: MetadataKind::Codec | MetadataKind::Container,
+                        ..
+                    }
+                ),
+                |el| el.children(super::render_presentation(ctx.services, cx)),
+            )
             .children(sections.iter().map(render_summary_section))
             .when_some(preview.cloned(), |el, (label, text)| {
                 el.child(

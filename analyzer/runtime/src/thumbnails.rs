@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use analyzer_core::{AnalysisSession, CodecKind, FrameId, FrameKind};
-use analyzer_decode::HybridVideoDecoder;
+use analyzer_core::{AnalysisSession, FrameId, FrameKind};
+use analyzer_playback::VideoCursor;
 use image::{
     Rgba, RgbaImage,
     imageops::{FilterType, resize},
@@ -40,12 +40,13 @@ impl ThumbnailRequest {
 /// Callers supply only the visible rows in source order. Keep one decoder for
 /// adjacent pictures and never run a scan of the rest of the recording.
 pub fn build<K: Copy + Into<ThumbnailRequest>>(
+    playback: analyzer_playback::Playback,
     session: &AnalysisSession,
     ids: &[K],
     cancelled: &AtomicBool,
 ) -> Vec<(K, Option<RgbaImage>)> {
     let stopped = || cancelled.load(Ordering::Relaxed);
-    let mut decoder = HybridVideoDecoder::new();
+    let mut decoder = playback.video();
     ids.iter()
         .copied()
         .take_while(|_| !stopped())
@@ -58,7 +59,7 @@ pub fn build<K: Copy + Into<ThumbnailRequest>>(
 
 fn thumbnail(
     session: &AnalysisSession,
-    decoder: &mut HybridVideoDecoder,
+    decoder: &mut VideoCursor,
     request: ThumbnailRequest,
     stopped: impl Fn() -> bool,
 ) -> Option<RgbaImage> {
@@ -69,20 +70,8 @@ fn thumbnail(
     if record.is_corrupted || !matches!(record.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
         return None;
     }
-    match record.codec {
-        CodecKind::H264 => {}
-        CodecKind::Hevc
-            if session.picture_references(id).is_some_and(|p| {
-                matches!(
-                    p.details,
-                    analyzer_core::PictureDetails::Hevc {
-                        decode_start: Some(_),
-                        ..
-                    }
-                ) && !p.skipped_rasl()
-                    && p.missing_slot_count() == 0
-            }) => {}
-        _ => return None,
+    if !decoder.supports_thumbnail(session, id) {
+        return None;
     }
     let state = decoder.decode_thumbnail(session, id, &stopped);
     let frame = state.frame()?;
@@ -116,11 +105,11 @@ fn thumbnail(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{ByteSource, InputFormat};
+    use analyzer_core::ByteSource;
 
     fn all(session: &AnalysisSession, cancel: &AtomicBool) -> Vec<(FrameId, RgbaImage)> {
         let ids = session.frames.iter().map(|f| f.id).collect::<Vec<_>>();
-        build(session, &ids, cancel)
+        build(analyzer_decode::playback(), session, &ids, cancel)
             .into_iter()
             .filter_map(|(id, image)| Some((id, image?)))
             .collect()
@@ -139,14 +128,19 @@ mod tests {
 
     #[test]
     fn only_requested_rows_are_returned_including_unavailable_pictures() {
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "demo.flv",
             analyzer_decode::build_decodable_demo_flv_bytes(),
             None,
         )
         .unwrap();
         let ids = [FrameId(16), FrameId(0), FrameId(3), FrameId(u32::MAX)];
-        let results = build(&session, &ids, &AtomicBool::new(false));
+        let results = build(
+            analyzer_decode::playback(),
+            &session,
+            &ids,
+            &AtomicBool::new(false),
+        );
         assert!(results.iter().map(|(id, _)| *id).eq(ids));
         assert!(results[1].1.is_none() && results[2].1.is_some() && results[3].1.is_none());
     }
@@ -163,7 +157,7 @@ mod tests {
                 request.0.into()
             }
         }
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "demo.flv",
             analyzer_decode::build_decodable_demo_flv_bytes(),
             None,
@@ -175,7 +169,7 @@ mod tests {
             Request(FrameId(3), Some(&cancel)),
             Request(FrameId(5), None),
         ];
-        let results = build(&session, &requests, &cancel);
+        let results = build(analyzer_decode::playback(), &session, &requests, &cancel);
         assert!(cancel.load(Ordering::Relaxed));
         assert!(matches!(
             results.as_slice(),
@@ -189,7 +183,9 @@ mod tests {
         // still decodable, but its three leading RASLs must not be output.
         let stream = include_bytes!("../../decode/tests/open_gop.h265");
         let source = ByteSource::from_bytes("cra.h265", (&stream[260..]).into());
-        let mut session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let mut session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let expected = [FrameId(3), FrameId(7)];
         let images = all(&session, &AtomicBool::new(false));
         assert!(images.iter().map(|(id, _)| *id).eq(expected));
@@ -208,7 +204,9 @@ mod tests {
     fn hevc_thumbnails_ignore_pictures_before_the_first_irap() {
         let stream = include_bytes!("../../decode/tests/translation.h265");
         let source = ByteSource::from_bytes("full.h265", stream.as_slice().into());
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let key = session
             .frames
             .iter()
@@ -217,14 +215,16 @@ mod tests {
         let mut partial = stream.to_vec();
         partial.drain(key.byte_range.clone());
         let source = ByteSource::from_bytes("partial.h265", partial.into());
-        let gap = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let gap =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         assert!(gap.frames.iter().any(|f| f.kind == FrameKind::VideoDelta));
         assert!(all(&gap, &AtomicBool::new(false)).is_empty());
     }
 
     #[test]
     fn thumbnails_require_real_decode_and_honor_cancellation() {
-        let mut session = AnalysisSession::from_bytes(
+        let mut session = analyzer_inputs::Inputs::from_bytes(
             "demo.flv",
             analyzer_decode::build_decodable_demo_flv_bytes(),
             None,
@@ -241,7 +241,7 @@ mod tests {
                 .all(|(_, image)| image.width() <= 96 && image.height() <= 54)
         );
         for frame in &mut session.frames {
-            frame.codec = CodecKind::Vp8;
+            frame.codec = analyzer_inputs::codecs::VP8;
         }
         assert!(all(&session, &token).is_empty());
     }

@@ -125,7 +125,7 @@ impl InspectorReveal {
         // Appending late packet links can replace the Arc without changing
         // the inspected HTTP bytes. Keep manual scroll positions in that case.
         let http_record = match view.backing {
-            ByteBacking::Http { transport_id, .. } => Some((tab.id, transport_id)),
+            ByteBacking::Transport { transport_id, .. } => Some((tab.id, transport_id)),
             _ => None,
         };
         let changed = if http_record.is_some() {
@@ -617,7 +617,7 @@ fn diagnostics_button_content(actionable: usize, infos: usize) -> (IconName, Str
 mod tests {
     use super::*;
     use analyzer_app::SessionId;
-    use analyzer_core::{AnalysisSession, demo};
+    use analyzer_inputs::demo;
 
     #[test]
     fn hex_reflows_both_columns_before_they_clip() {
@@ -648,7 +648,8 @@ mod tests {
     #[test]
     fn inspector_reveal_is_scoped_repeatable_and_keeps_the_picked_byte() {
         let sample =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, sample);
         let mut reveal = InspectorReveal::default();
         let offset = tab.inspect_view.as_ref().unwrap().raw_bytes.len() / 2;
@@ -674,9 +675,9 @@ mod tests {
         assert_eq!(reveal.update(&tab, row, None), Some(offset));
 
         let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
-        view.backing = ByteBacking::Http {
+        view.backing = ByteBacking::Transport {
             transport_id: analyzer_core::TransportId(1),
-            kind: analyzer_core::HttpPartKind::Body,
+            kind: analyzer_inputs::HttpPartKind::Body.wire(),
             bytes: view.raw_bytes.clone(),
         };
         assert_eq!(reveal.update(&tab, row, None), Some(offset));

@@ -1,10 +1,8 @@
 //! Observe the actual kernel arguments, including the edge-extended scratch
 //! buffer. Verify the signed intermediate before weighting or bi-prediction.
 
-use analyzer_core::{
-    dependencies::{InputKind, ReadRole, SampleRead},
-    model::PictureGeometry,
-};
+use analyzer_core::model::PictureGeometry;
+use analyzer_playback::dependencies::{InputKind, ReadRole, SampleRead};
 use rusty_h265::{
     accel::{
         deblock::luma_edge_scalar,

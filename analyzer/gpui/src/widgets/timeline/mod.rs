@@ -320,7 +320,7 @@ impl Render for Timeline {
                 }
                 format!(
                     "{count} {unit} · {} {} · {}",
-                    if tab.session.format == analyzer_core::InputFormat::Mp4 {
+                    if tab.session.format.layout() == analyzer_core::RecordLayout::Samples {
                         t!("overview_duration")
                     } else {
                         t!("overview_dts_span")
@@ -624,12 +624,13 @@ impl Render for Timeline {
 mod tests {
     use super::*;
     use analyzer_app::build_timeline_model;
-    use analyzer_core::{AnalysisSession, demo};
+    use analyzer_inputs::demo;
 
     #[test]
     fn hover_readout_shows_distinct_times_and_packet_size_once() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let mut session = session;
         session.frames[0].dts_ms = 125;
         session.frames[0].pts_ms = 125;
