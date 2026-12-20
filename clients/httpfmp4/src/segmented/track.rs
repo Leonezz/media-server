@@ -136,6 +136,11 @@ impl MediaProgress {
         self.audio_emitted = self.audio_emitted.max(other.audio_emitted);
     }
 
+    pub fn max_timestamp(&self) -> Option<u64> {
+        let video = self.video.map(|v| v.emitted_dts.max(v.max_pts));
+        video.max(self.audio_emitted)
+    }
+
     /// Mark the video cursor as awaiting the random access point of a newly
     /// selected video representation (which may have a larger decode preroll).
     pub fn begin_video_switch(&mut self) {
