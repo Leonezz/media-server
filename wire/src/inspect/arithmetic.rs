@@ -65,11 +65,20 @@ impl ArithmeticTrace {
         let focus = owner
             .arithmetic_focus
             .filter(|&byte| byte < input_len)
-            .filter(|&byte| owner.arithmetic_page_size.is_none() || byte < start + len)
-            .unwrap_or_default();
+            .map_or(0, |byte| {
+                if (start..start + len).contains(&byte) {
+                    (byte - start).saturating_mul(8)
+                } else if owner.arithmetic_page_size.is_some() {
+                    // A paged view also includes the first page of adjacent partitions.
+                    0
+                } else {
+                    // Fold every other partition, regardless of decode or mount order.
+                    usize::MAX
+                }
+            });
         Self(Some(Box::new(Partition {
             owner: Arc::clone(owner),
-            focus: focus.saturating_sub(start).saturating_mul(8),
+            focus,
             earlier: Occurrences::new(),
             later: None,
             parent,
@@ -164,7 +173,7 @@ impl ArithmeticTrace {
         p.flush_later();
         if p.focus != 0 && p.focus >= p.limit && p.failure.is_none() && !p.builder.output_omitted()
         {
-            // A previous tile must not consume the selected tile's budget.
+            // A different tile must not consume the selected tile's budget.
             p.fold_prefix();
         }
         if p.failure.is_none() && p.pos < p.limit && !p.builder.output_omitted() {
@@ -789,17 +798,106 @@ mod tests {
     }
 
     #[test]
-    fn partition_budget_preserves_prefix_and_never_rejects_a_packet() {
-        let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0xff]));
-        let (_, mut part) = c.take_partition(Packet::F.data, None, 1).unwrap();
-        for _ in 0..40_000 {
-            part.symbol(Packet::F.token, SyntaxValue::UInt(0), 0, false);
+    fn focused_partition_survives_either_finish_order() {
+        let len = SyntaxTree::MAX_NODES / 8 + 1;
+        for reverse in [true, false] {
+            let mut c = InspectByteReader::new_root_with_options(
+                Packet::SCHEMA.root,
+                Bytes::from(vec![0; len + 1]),
+                crate::InspectOptions::new().with_arithmetic_focus(0),
+            );
+            let f = Packet::F;
+            let (_, mut a) = c.take_partition(f.data, Some(0), 1).unwrap();
+            let (_, mut b) = c.take_partition(f.data, Some(1), len).unwrap();
+            a.symbol(f.token, SyntaxValue::UInt(9), 8, false);
+            for end in 1..=len * 8 {
+                b.symbol(f.token, SyntaxValue::Bool(false), end, false);
+            }
+            for trace in if reverse { [b, a] } else { [a, b] } {
+                c.finish_partition(trace);
+            }
+            let report = c.finish_exact(Ok::<_, WireCodecError>(42));
+            assert_eq!(report.parsed.unwrap(), 42);
+            let tree = report.tree;
+            let token = tree.find_by_path("data[0].symbols.token").unwrap();
+            assert_eq!(token.value, SyntaxValue::UInt(9));
+            assert_eq!(
+                tree.node_at_bit(BitPos::from_byte(0)),
+                BitHit::Node(token.id)
+            );
+            assert_eq!(tree.omitted_entry_count(), (len * 8) as u64);
+            assert!(!tree.output_budget_exhausted);
+            assert!(tree.diagnostics.is_empty());
         }
-        c.finish_partition(part);
-        let report = c.finish_exact(Ok::<_, WireCodecError>(42));
-        assert_eq!(report.parsed.unwrap(), 42);
-        assert!(report.tree.output_budget_exhausted);
-        assert!(report.tree.find_by_path("data.symbols.token[0]").is_some());
-        assert_eq!(report.tree.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn deferred_failure_reaches_closed_ancestor_scopes_only() {
+        let f = Packet::F;
+        for status in [NodeStatus::Truncated, NodeStatus::Invalid] {
+            let mut c =
+                InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0; 2]));
+            let (mut a, b) = c
+                .scope(f.block, |c| {
+                    let (_, a) = c.take_partition(f.data, Some(0), 1)?;
+                    let (_, b) = c.take_partition(f.data, Some(1), 1)?;
+                    Ok::<_, WireCodecError>((a, b))
+                })
+                .unwrap();
+            a.symbol(
+                f.token,
+                SyntaxValue::UInt(9),
+                8,
+                status == NodeStatus::Truncated,
+            );
+            if status == NodeStatus::Invalid {
+                a.invalid(f.token, "invalid token");
+            }
+            c.finish_partition(a);
+            c.finish_partition(b);
+            let report = c.finish_exact(Err::<(), _>(WireCodecError::InvalidData("bad packet")));
+            assert!(report.parsed.is_err());
+            let tree = report.tree;
+            let failed = tree.find_by_path("block.data[0].symbols.token").unwrap();
+            for id in tree.ancestors_and_self(failed.id) {
+                assert_eq!(
+                    tree.get(id).unwrap().status,
+                    status,
+                    "{}",
+                    tree.node_path(id)
+                );
+            }
+            assert_eq!(tree.diagnostics[0].node_id, failed.id);
+            assert_eq!(
+                tree.find_by_path("block.data[1]").unwrap().status,
+                NodeStatus::Ok
+            );
+        }
+    }
+
+    #[test]
+    fn partition_budget_preserves_prefix_and_never_rejects_a_packet() {
+        for (count, exhausted) in [(65_536, false), (SyntaxTree::MAX_NODES, true)] {
+            let mut c =
+                InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0xff]));
+            let (_, mut part) = c.take_partition(Packet::F.data, None, 1).unwrap();
+            for _ in 0..count {
+                part.symbol(Packet::F.token, SyntaxValue::UInt(0), 0, false);
+            }
+            c.finish_partition(part);
+            let report = c.finish_exact(Ok::<_, WireCodecError>(42));
+            assert_eq!(report.parsed.unwrap(), 42);
+            assert_eq!(report.tree.output_budget_exhausted, exhausted);
+            assert!(report.tree.find_by_path("data.symbols.token[0]").is_some());
+            assert_eq!(report.tree.diagnostics.len(), usize::from(exhausted));
+            if !exhausted {
+                assert!(
+                    report
+                        .tree
+                        .find_by_path("data.symbols.token[65535]")
+                        .is_some()
+                );
+            }
+        }
     }
 }

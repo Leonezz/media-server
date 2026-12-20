@@ -269,6 +269,9 @@ pub struct SyntaxTree {
 }
 
 impl SyntaxTree {
+    /// Node limit shared by initial inspection, attachments and subsequent grafts.
+    pub const MAX_NODES: usize = builder::MAX_NODES;
+
     #[inline]
     pub fn root(&self) -> Option<&SyntaxNode> {
         self.nodes.first()

@@ -1178,7 +1178,8 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
 }
 
 fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
-    // Variable stsz with 35,000 entries exceeds wire-codec's 32K syntax tree node cap.
+    // Even an stsz larger than the tree budget must leave the next track visible.
+    const SAMPLES: u32 = wire_codec::SyntaxTree::MAX_NODES as u32 + 1;
     let big_stbl = SampleTableBox {
         stsd: SampleDescriptionBox {
             full_header: FullBoxHeader::new(0, 0),
@@ -1187,7 +1188,7 @@ fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
         stts: TimeToSampleBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![SttsEntry {
-                sample_count: 35_000,
+                sample_count: SAMPLES,
                 sample_delta: 1152,
             }],
         },
@@ -1198,7 +1199,7 @@ fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
         },
         stsz: SampleSizeBox {
             full_header: FullBoxHeader::new(0, 0),
-            mode: SampleSizeMode::Variable(vec![4; 35_000]),
+            mode: SampleSizeMode::Variable(vec![4; SAMPLES as usize]),
         },
         stco: ChunkOffsetBox {
             full_header: FullBoxHeader::new(0, 0),
@@ -1212,18 +1213,18 @@ fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
     MovieBox {
         mvhd: MovieHeaderBox {
             timescale: NonZeroU32::new(48_000).unwrap(),
-            duration: 35_000 * 1152,
+            duration: u64::from(SAMPLES) * 1152,
             next_track_id: 3,
             ..Default::default()
         },
         tracks: vec![
             make_track(
-                TrackHeaderBox::default_audio(1, 35_000 * 1152),
+                TrackHeaderBox::default_audio(1, u64::from(SAMPLES) * 1152),
                 HandlerType::Audio,
                 "Private audio",
                 *b"und",
                 48_000,
-                35_000 * 1152,
+                u64::from(SAMPLES) * 1152,
                 big_stbl,
             ),
             make_track(
@@ -1255,7 +1256,7 @@ fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspect
             .as_ref()
             .unwrap()
             .declared_sample_count,
-        Some(35_000)
+        Some(wire_codec::SyntaxTree::MAX_NODES as u64 + 1)
     );
     assert_eq!(
         session.tracks[1]
