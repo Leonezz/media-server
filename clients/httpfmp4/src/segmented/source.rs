@@ -11,11 +11,15 @@ use client_utils::{
     http::{CredentialScope, HttpClient, HttpClientBackend, HttpClientConnection, HttpMethod},
     tap::WireTap,
 };
+use mp4_adapter::live::Fmp4StreamDemuxConfig;
 use tokio_util::bytes::Bytes;
 use url::Url;
 
 use super::ByteSliceRange;
-use crate::errors::{HttpFmp4ClientError, HttpFmp4ClientResult};
+use crate::{
+    engine::HttpFmp4DemuxEngine,
+    errors::{HttpFmp4ClientError, HttpFmp4ClientResult},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ResourceKind {
@@ -51,6 +55,27 @@ pub trait ResourceBody: Send {
     fn next_chunk(&mut self) -> impl Future<Output = ClientUtilsResult<Option<Bytes>>> + Send;
 }
 
+/// Static HTTP playlists still use CMAF playback rules. Only an explicit
+/// recording reader may retain unsupported descriptions for inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentPurpose {
+    CmafPlayback,
+    RecordingInspection,
+}
+
+impl SegmentPurpose {
+    pub fn demux(self, config: Fmp4StreamDemuxConfig) -> HttpFmp4DemuxEngine {
+        match self {
+            Self::CmafPlayback => HttpFmp4DemuxEngine::new_cmaf(config),
+            Self::RecordingInspection => HttpFmp4DemuxEngine::new(config),
+        }
+    }
+
+    pub const fn requires_static_manifest(self) -> bool {
+        matches!(self, Self::RecordingInspection)
+    }
+}
+
 pub trait SegmentSource<T: WireTap>: Send {
     type Body: ResourceBody;
 
@@ -64,10 +89,8 @@ pub trait SegmentSource<T: WireTap>: Send {
         None
     }
 
-    /// Reject live manifests before scheduling child resources if this
-    /// source represents a finite recording.
-    fn requires_static_manifest(&self) -> bool {
-        false
+    fn purpose(&self) -> SegmentPurpose {
+        SegmentPurpose::CmafPlayback
     }
 }
 

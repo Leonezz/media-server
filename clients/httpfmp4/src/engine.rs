@@ -364,6 +364,7 @@ mod tests {
 
     #[test]
     fn mp3_requires_an_actual_sample_and_its_lineage_includes_the_declaration() {
+        use crate::segmented::SegmentPurpose;
         use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo};
         use media_core::sample::SamplePayload;
         use mp4_adapter::errors::Mp4AdapterError;
@@ -401,7 +402,7 @@ mod tests {
         let mut out = Vec::new();
         let mut tap = CollectTap::default();
         let now = Instant::now();
-        let mut strict = HttpFmp4DemuxEngine::new_cmaf(Default::default());
+        let mut strict = SegmentPurpose::CmafPlayback.demux(Default::default());
         let err = strict
             .push_bytes(&init.bytes, now, &mut tap, &mut out)
             .unwrap_err();
@@ -411,7 +412,7 @@ mod tests {
         ));
         assert!(out.is_empty() && strict.file_info().is_none());
 
-        let mut engine = HttpFmp4DemuxEngine::new(Default::default());
+        let mut engine = SegmentPurpose::RecordingInspection.demux(Default::default());
         let mut tap = CollectTap::default();
         engine
             .push_bytes(&init.bytes, now, &mut tap, &mut out)

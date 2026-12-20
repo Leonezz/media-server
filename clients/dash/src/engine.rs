@@ -10,7 +10,7 @@ use client_utils::{http::CredentialScope, tap::TapSequencer};
 use dash_formats::{mpd::Mpd, parser::parse_mpd, types::MpdType};
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
-    segmented::{LayerFailures, MediaProgress, SegmentContinuation, TrackInput},
+    segmented::{LayerFailures, MediaProgress, SegmentContinuation, SegmentPurpose, TrackInput},
 };
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
@@ -98,9 +98,9 @@ struct DashTrackState {
 }
 
 impl DashTrackState {
-    fn new(demux_config: Fmp4StreamDemuxConfig) -> Self {
+    fn new(demux: HttpFmp4DemuxEngine) -> Self {
         Self {
-            demux: HttpFmp4DemuxEngine::new_cmaf(demux_config),
+            demux,
             schedule: TrackSchedule::default(),
             response_progress: None,
         }
@@ -192,7 +192,7 @@ pub struct DashPullEngine {
     layer_failures: LayerFailures,
     http_scope: Option<CredentialScope>,
     require_complete: bool,
-    static_manifest_required: bool,
+    purpose: SegmentPurpose,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
 
@@ -225,7 +225,21 @@ impl DashPullEngine {
         preferred_layer: Option<String>,
         demux_config: Fmp4StreamDemuxConfig,
     ) -> Self {
-        let mut primary = DashTrackState::new(demux_config.clone());
+        Self::for_source(
+            mode,
+            preferred_layer,
+            demux_config,
+            SegmentPurpose::CmafPlayback,
+        )
+    }
+
+    pub(crate) fn for_source(
+        mode: DashPullMode,
+        preferred_layer: Option<String>,
+        demux_config: Fmp4StreamDemuxConfig,
+        purpose: SegmentPurpose,
+    ) -> Self {
+        let mut primary = DashTrackState::new(purpose.demux(demux_config.clone()));
         primary.schedule.awaiting_video_keyframe = true;
         Self {
             mode,
@@ -234,7 +248,7 @@ impl DashPullEngine {
             layer_failures: LayerFailures::default(),
             http_scope: None,
             require_complete: false,
-            static_manifest_required: false,
+            purpose,
             demux_config,
             sequencer: TapSequencer::new(),
             primary,
@@ -261,11 +275,6 @@ impl DashPullEngine {
     /// Require complete ordered delivery without segment gaps (`DeliveryPolicy::Ordered`).
     pub fn with_require_complete(mut self, require_complete: bool) -> Self {
         self.require_complete = require_complete;
-        self
-    }
-
-    pub(crate) fn with_static_manifest_required(mut self, required: bool) -> Self {
-        self.static_manifest_required = required;
         self
     }
 
@@ -417,7 +426,7 @@ impl DashPullEngine {
             )
             .with_reason(e.diagnostic())
         })?;
-        if self.static_manifest_required && mpd.mpd_type == MpdType::Dynamic {
+        if self.purpose.requires_static_manifest() && mpd.mpd_type == MpdType::Dynamic {
             return Err(DashClientError::InvalidManifest(
                 ManifestError::DynamicRecording,
             ));

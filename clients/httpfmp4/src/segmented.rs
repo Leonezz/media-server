@@ -20,7 +20,9 @@ mod track;
 pub use driver::{
     ManifestFetchOutcome, SegmentKind, SegmentStreamOutcome, SegmentedConfig, SegmentedDriver,
 };
-pub use source::{ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentSource};
+pub use source::{
+    ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentPurpose, SegmentSource,
+};
 pub use track::{AccessPointProbe, MediaProgress, SegmentContinuation, TrackInput};
 
 /// Failures of optional layer changes that the owner has decided to absorb.
