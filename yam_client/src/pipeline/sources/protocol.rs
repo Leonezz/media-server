@@ -32,7 +32,9 @@ use crate::{
         TimedLayerSwitch, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSourceHandle, SourceReport, spawn_cancel_bridge, with_controls},
+    pipeline::{
+        MediaSourceHandle, SourceReport, spawn_cancel_bridge, validate_timeout, with_controls,
+    },
     tap::ClientTap,
     target::{
         ProtocolKind, build_http_config, build_moq_cert_verification, build_tls_config,
@@ -76,6 +78,20 @@ pub fn spawn_protocol_pull_source(
     tap: ClientTap,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSourceHandle> {
+    validate_timeout("connect_timeout", cfg.global.connect_timeout)?;
+    validate_timeout("idle_timeout", cfg.global.idle_timeout)?;
+    if let Some(d) = cfg.auto_layer_after {
+        validate_timeout("auto_layer_after", d)?;
+    }
+    if let Some(d) = cfg.request_keyframe_after {
+        validate_timeout("request_keyframe_after", d)?;
+    }
+    if let Some(d) = cfg.ice_restart_after {
+        validate_timeout("ice_restart_after", d)?;
+    }
+    for switch in &cfg.switch_layer_after {
+        validate_timeout("switch_layer_after", switch.after)?;
+    }
     let delivery = if cfg.ordered {
         let timeout = cfg
             .global

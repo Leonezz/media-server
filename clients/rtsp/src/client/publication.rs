@@ -129,7 +129,9 @@ impl<'a> Publication<'a> {
                 if probe_timeout.is_zero() {
                     break;
                 }
-                deadline = total.min(Instant::now() + probe_timeout);
+                deadline = Instant::now()
+                    .checked_add(probe_timeout)
+                    .map_or(total, |d| total.min(d));
             }
         }
 
@@ -189,5 +191,56 @@ mod tests {
             Err(RtspClientError::NoSupportedMediaTracks)
         ));
         assert!(!rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn overflowing_probe_timeout_clamps_to_total_budget_without_panicking() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let pub_tracks = Publication::probe(&mut rx, Duration::MAX).await.unwrap();
+        assert!(pub_tracks.tracks.video.is_some());
+    }
+
+    #[tokio::test]
+    async fn invalid_connect_timeout_fails_before_probing_frames() {
+        use crate::client::RtspClientConfig;
+
+        for bad in [Duration::ZERO, Duration::MAX] {
+            let (tx, mut rx) = mpsc::channel(4);
+            tx.send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+            // Keep `tx` alive so an unvalidated `Publication::probe` would consume the frame and wait.
+            let client = RtspClient::new(RtspClientConfig {
+                connect_timeout: bad,
+                ..Default::default()
+            });
+            let err = timeout(
+                Duration::from_millis(100),
+                client.push("rtsp://127.0.0.1/live/bad-timeout", &mut rx, None),
+            )
+            .await
+            .expect("invalid connect_timeout must fail immediately without waiting for probe")
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RtspClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                ),
+                "{err:?}"
+            );
+            assert_eq!(rx.len(), 1, "frame must not be consumed before rejection");
+        }
     }
 }

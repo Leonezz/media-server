@@ -17,18 +17,28 @@ use crate::{
             mp4::{Mp4SourceConfig, spawn_mp4_source},
             synthetic::spawn_synthetic_source,
         },
+        validate_timeout,
     },
     target::{Direction, resolve_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
     let protocol = resolve_protocol(&args.target, args.protocol, Direction::Push)?;
+    validate_timeout("connect_timeout", global.connect_timeout)?;
+    validate_timeout("idle_timeout", global.idle_timeout)?;
+    if let Some(d) = args.duration {
+        validate_timeout("duration", d)?;
+    }
+    if let Some(d) = args.ice_restart_after {
+        validate_timeout("ice_restart_after", d)?;
+    }
     let input = match args.source {
         PushSourceKind::Synthetic => None,
         PushSourceKind::Flv | PushSourceKind::Mp4 => args.input.as_deref().map(Path::new),
     };
     let tap = prepare_outputs(input, [], global.tap_out.as_deref())?;
     let cancel = CancellationToken::new();
+    let setup_guard = cancel.clone().drop_guard();
 
     let source = match args.source {
         PushSourceKind::Synthetic => {
@@ -72,7 +82,8 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
         keyframe_tx: source.keyframe_tx.clone(),
     };
 
-    let sink = spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone());
+    let sink = spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone())?;
+    let _ = setup_guard.disarm();
     let pipeline = run_with_tap(source, vec![sink], args.duration, None, cancel.clone(), tap);
     with_ctrl_c(&cancel, pipeline).await
 }

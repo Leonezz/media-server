@@ -73,6 +73,56 @@ impl Default for StunTxConfig {
     }
 }
 
+impl StunTxConfig {
+    const CLOCK_HEADROOM: Duration = Duration::from_secs(3600);
+
+    /// Return `true` when every timer deadline derived from this configuration
+    /// is positive and fits within `i64` nanoseconds and the monotonic `Instant`
+    /// range with headroom across the full transaction backoff schedule.
+    pub fn is_representable(&self, reliable: bool) -> bool {
+        let total_nanos = if reliable {
+            if self.reliable_timeout.is_zero() {
+                return false;
+            }
+            self.reliable_timeout.as_nanos()
+        } else {
+            if self.initial_rto.is_zero() {
+                return false;
+            }
+            let total_mult = if self.max_transmissions <= 1 {
+                u128::from(self.rm_multiplier)
+            } else {
+                let exp_waits = self.max_transmissions - 1;
+                let uncapped = exp_waits.min(11);
+                let capped = exp_waits - uncapped;
+                ((1u128 << uncapped) - 1)
+                    + u128::from(capped) * 1024
+                    + u128::from(self.rm_multiplier)
+            };
+            if total_mult == 0 {
+                return false;
+            }
+            let Some(nanos) = self.initial_rto.as_nanos().checked_mul(total_mult) else {
+                return false;
+            };
+            nanos
+        };
+        let Some(with_headroom_nanos) = total_nanos.checked_add(Self::CLOCK_HEADROOM.as_nanos())
+        else {
+            return false;
+        };
+        if i64::try_from(with_headroom_nanos).is_err() {
+            return false;
+        }
+        let Ok(nanos_u64) = u64::try_from(with_headroom_nanos) else {
+            return false;
+        };
+        Instant::now()
+            .checked_add(Duration::from_nanos(nanos_u64))
+            .is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StunTransmit {
     pub tx_id: TransactionId,
@@ -107,7 +157,7 @@ struct PendingStunTx<Tag> {
     dst: SocketAddr,
     bytes: Bytes,
     started_at: Instant,
-    deadline: Instant,
+    deadline: Option<Instant>,
     transmissions: u32,
     reliable: bool,
     tag: Tag,
@@ -174,7 +224,7 @@ impl<Tag> StunTransactionPool<Tag> {
             dst,
             bytes: bytes.clone(),
             started_at: now,
-            deadline: now + first_wait,
+            deadline: now.checked_add(first_wait),
             transmissions: 1,
             reliable,
             tag,
@@ -233,7 +283,7 @@ impl<Tag> StunTransactionPool<Tag> {
 
     /// Earliest deadline across all in-flight transactions.
     pub fn next_timeout(&self) -> Option<Instant> {
-        self.in_flight.values().map(|tx| tx.deadline).min()
+        self.in_flight.values().filter_map(|tx| tx.deadline).min()
     }
 
     /// Advance timers to `now`, emitting retransmissions or final timeouts.
@@ -243,7 +293,11 @@ impl<Tag> StunTransactionPool<Tag> {
         let mut expired_ids = Vec::new();
 
         for (tx_id, entry) in &mut self.in_flight {
-            if entry.deadline > now {
+            let Some(deadline) = entry.deadline else {
+                expired_ids.push(*tx_id);
+                continue;
+            };
+            if deadline > now {
                 continue;
             }
             if entry.reliable || entry.transmissions >= cfg.max_transmissions {
@@ -258,7 +312,11 @@ impl<Tag> StunTransactionPool<Tag> {
                 let shift = (entry.transmissions - 1).min(10);
                 cfg.initial_rto.saturating_mul(1u32 << shift)
             };
-            entry.deadline = now + next_wait;
+            let Some(next_deadline) = now.checked_add(next_wait) else {
+                expired_ids.push(*tx_id);
+                continue;
+            };
+            entry.deadline = Some(next_deadline);
             events.push(StunTxTimeoutEvent::Retransmit(StunTransmit {
                 tx_id: *tx_id,
                 dst: entry.dst,
@@ -345,5 +403,113 @@ mod tests {
             [StunTxTimeoutEvent::TimedOut { tag: "second", .. }]
         ));
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn unrepresentable_tx_config_is_detected_and_never_panics_pool() {
+        let now = Instant::now();
+        let dst: SocketAddr = "192.0.2.1:3478".parse().unwrap();
+
+        assert!(StunTxConfig::default().is_representable(false));
+        assert!(StunTxConfig::default().is_representable(true));
+
+        for bad in [
+            StunTxConfig {
+                initial_rto: Duration::ZERO,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::from_millis(500),
+                max_transmissions: 1,
+                rm_multiplier: 0,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::MAX,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::from_secs(1 << 25),
+                rm_multiplier: u32::MAX,
+                ..Default::default()
+            },
+            // Each individual retransmit fits in i64::MAX ns, but cumulative 79 * RTO overflows.
+            StunTxConfig {
+                initial_rto: Duration::from_secs(250_000_000),
+                max_transmissions: 7,
+                rm_multiplier: 16,
+                ..Default::default()
+            },
+            StunTxConfig {
+                initial_rto: Duration::from_secs(9_000_000),
+                max_transmissions: u32::MAX,
+                rm_multiplier: 16,
+                ..Default::default()
+            },
+        ] {
+            assert!(!bad.is_representable(false), "{bad:?}");
+        }
+
+        for bad_tcp in [
+            StunTxConfig {
+                reliable_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+            StunTxConfig {
+                reliable_timeout: Duration::MAX,
+                ..Default::default()
+            },
+        ] {
+            assert!(!bad_tcp.is_representable(true), "{bad_tcp:?}");
+        }
+
+        // Even if an unvalidated caller passes an overflowing config directly to the pool,
+        // transactions never panic and expire cleanly instead of leaking in `in_flight` forever.
+        let mut pool = StunTransactionPool::new(StunTxConfig {
+            initial_rto: Duration::MAX,
+            ..Default::default()
+        });
+        pool.start_request(
+            now,
+            TransactionId::new_random(),
+            dst,
+            vec![0u8; 20],
+            false,
+            "initial-overflow",
+        );
+        assert_eq!(pool.next_timeout(), None);
+        let evs = pool.handle_timeout(now);
+        assert!(matches!(
+            evs.as_slice(),
+            [StunTxTimeoutEvent::TimedOut {
+                tag: "initial-overflow",
+                ..
+            }]
+        ));
+        assert!(pool.is_empty());
+
+        let mut huge_retransmit_pool = StunTransactionPool::new(StunTxConfig {
+            initial_rto: Duration::from_secs(1 << 35),
+            max_transmissions: 2,
+            rm_multiplier: u32::MAX,
+            reliable_timeout: Duration::from_secs(1),
+        });
+        huge_retransmit_pool.start_request(
+            now,
+            TransactionId::new_random(),
+            dst,
+            vec![0u8; 20],
+            false,
+            "retransmit-overflow",
+        );
+        let evs = huge_retransmit_pool.handle_timeout(now + Duration::from_secs(1 << 35));
+        assert!(matches!(
+            evs.as_slice(),
+            [StunTxTimeoutEvent::TimedOut {
+                tag: "retransmit-overflow",
+                ..
+            }]
+        ));
+        assert!(huge_retransmit_pool.is_empty());
     }
 }

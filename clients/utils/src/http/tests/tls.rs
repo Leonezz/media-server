@@ -51,6 +51,9 @@ async fn run_tls_backend_suite<B: HttpClientBackend>() {
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec()));
 
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+    let tls_cfg = crate::tls::ClientTlsConfig::with_roots(Arc::new(roots));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_cfg = Arc::new(
         ServerConfig::builder_with_provider(provider)
@@ -65,6 +68,42 @@ async fn run_tls_backend_suite<B: HttpClientBackend>() {
     let port = listener.local_addr().unwrap().port();
 
     let server = tokio::spawn(async move {
+        // 1. First connection: default HttpClient rejects the self-signed certificate during TLS handshake.
+        {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut srv = ServerConnection::new(server_cfg.clone()).unwrap();
+            let mut rx_buf = [0u8; 4096];
+            while srv.is_handshaking() {
+                while srv.wants_write() {
+                    let mut out = Vec::new();
+                    srv.write_tls(&mut out).unwrap();
+                    if tcp.write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+                if !srv.wants_read() {
+                    break;
+                }
+                let Ok(n) = tcp.read(&mut rx_buf).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut slice = &rx_buf[..n];
+                let _ = srv.read_tls(&mut slice);
+                if srv.process_new_packets().is_err() {
+                    while srv.wants_write() {
+                        let mut out = Vec::new();
+                        let _ = srv.write_tls(&mut out);
+                        let _ = tcp.write_all(&out).await;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 2. Second connection: explicit RootStore succeeds and completes HTTP/1.1 exchange.
         let (mut tcp, _) = listener.accept().await.unwrap();
         let mut srv = ServerConnection::new(server_cfg).unwrap();
         let mut rx_buf = [0u8; 4096];
@@ -110,9 +149,39 @@ async fn run_tls_backend_suite<B: HttpClientBackend>() {
         }
     });
 
-    let tap = Arc::new(Mutex::new(MemoryTap::new()));
     let url = Url::parse(&format!("https://localhost:{port}/webrtc/v1/whip")).unwrap();
-    let client = HttpClient::<B>::new(HttpClientConfig::default(), &url).unwrap();
+    let default_client = HttpClient::<B>::new(HttpClientConfig::default(), &url).unwrap();
+    let bad_cert_err = default_client
+        .execute_with_tap(
+            &url,
+            HttpMethod::Post,
+            vec![("Content-Type".into(), "application/sdp".into())],
+            Bytes::from_static(b"v=0\r\n"),
+            Arc::new(Mutex::new(MemoryTap::new())),
+        )
+        .await
+        .err()
+        .expect("default HttpClientConfig must reject self-signed HTTPS certificate");
+    assert!(
+        matches!(
+            &bad_cert_err,
+            crate::errors::ClientUtilsError::Dial {
+                stage: crate::dial::DialStage::Tls,
+                source,
+            } if matches!(source.as_ref(), crate::errors::ClientUtilsError::TlsHandshake(_))
+        ),
+        "expected Dial(Tls -> TlsHandshake), got {bad_cert_err:?}"
+    );
+
+    let tap = Arc::new(Mutex::new(MemoryTap::new()));
+    let client = HttpClient::<B>::new(
+        HttpClientConfig {
+            tls: tls_cfg,
+            ..HttpClientConfig::default()
+        },
+        &url,
+    )
+    .unwrap();
     let (_u, head, mut conn) = client
         .execute_with_tap(
             &url,
