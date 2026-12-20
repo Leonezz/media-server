@@ -7,6 +7,7 @@ on:
       - .github/workflows/yams-release.yml
       - .github/workflows/yams-packages.yml
       - .github/workflows/yams-desktop.yml
+      - .github/actions/yams-rust/**
       - analyzer/gpui/assets/analyzer.svg
       - analyzer/gpui/packaging/**
       - analyzer/gpui/src/platform/update.rs

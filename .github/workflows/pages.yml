@@ -11,6 +11,7 @@ on:
       - '.github/workflows/pages.yml'
       - '.github/workflows/yams-packages.yml'
       - '.github/workflows/yams-desktop.yml'
+      - '.github/actions/yams-rust/**'
       - '.github/workflows/yams-release.yml'
   push:
     branches: [master]
@@ -23,6 +24,7 @@ on:
       - '.github/workflows/pages.yml'
       - '.github/workflows/yams-packages.yml'
       - '.github/workflows/yams-desktop.yml'
+      - '.github/actions/yams-rust/**'
       - '.github/workflows/yams-release.yml'
   workflow_dispatch:
   # Releases created by GITHUB_TOKEN do not trigger release:published.
