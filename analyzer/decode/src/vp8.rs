@@ -1,17 +1,16 @@
 //! VP8 playback. The track owns decode order. Reference slots are updated
 //! even for pictures which do not emit a display event.
 use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, MediaFrame, SourceId, SubUnitId, TrackId,
-    presentation::{ActionKind, PictureId, Sample},
+    AnalysisSession, FrameId, FrameKind, MediaFrame, SubUnitId,
+    presentation::{ActionKind, PictureId},
 };
 use analyzer_playback::regions::{PictureUse, PictureUses};
-use analyzer_playback::{
-    BlockMap, DecodedVideoFrame, MAX_ANALYSIS_RECORDS, VideoError, frame::YuvMatrix,
-};
+use analyzer_playback::{BlockMap, DecodedVideoFrame, VideoError, frame::YuvMatrix};
 use vp8_decoder::Picture;
 
 use crate::{
     errors::VideoIssue,
+    replay::{Replay, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -28,16 +27,7 @@ mod inverse;
 
 #[derive(Default)]
 pub(crate) struct Vp8Decoder {
-    replay: Option<Box<Replay>>,
-}
-
-struct Replay {
-    source: SourceId,
-    revision: u64,
-    track: TrackId,
-    key: FrameId,
-    last: FrameId,
-    decoder: driver::Decoder,
+    replay: Option<Box<Replay<driver::Decoder>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,19 +37,6 @@ struct Origin {
     unit: SubUnitId,
     key: bool,
     shown: bool,
-}
-
-fn same_stream(a: &Sample, b: &Sample) -> bool {
-    a.track == b.track
-        && a.configuration == b.configuration
-        && a.description == b.description
-        && a.epoch == b.epoch
-}
-
-fn start(session: &AnalysisSession, id: FrameId) -> Option<FrameId> {
-    let key = session.nearest_keyframe_before(id)?;
-    let graph = session.presentation();
-    same_stream(graph.sample_for_record(key)?, graph.sample_for_record(id)?).then_some(key)
 }
 
 impl PictureDecoder for Vp8Decoder {
@@ -137,102 +114,41 @@ impl Vp8Decoder {
         session: &AnalysisSession,
         target: &MediaFrame,
         request: Request,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<Output, VideoError> {
-        let failure = |msg| VideoIssue::Invalid(msg).at(target.id, "vp8.seek");
-        let key = start(session, target.id).ok_or_else(|| {
-            failure("Missing VP8 keyframe in this configuration and continuity interval")
-        })?;
-        let track = session.track_frames(target.track_id);
-        let first = track.partition_point(|&id| id < key);
-        let end = track.partition_point(|&id| id <= target.id);
-        if matches!(
-            request,
-            Request::References | Request::Display(DecodePurpose::Analysis)
-        ) && end.saturating_sub(first) > MAX_ANALYSIS_RECORDS
-        {
-            return Err(failure("VP8 analysis replay limit exceeded"));
-        }
-
-        // Never return a partially advanced reference set to the worker.
-        let prior = self.replay.take().filter(|r| {
-            r.source == session.source_id
-                && r.track == target.track_id
-                && r.key == key
-                && (r.revision == session.revision || session.extends_revision(r.revision))
-                && r.last < target.id
-        });
-        let cold = prior.is_none();
-        let from = prior
-            .as_ref()
-            .map_or(first, |r| track.partition_point(|&id| id <= r.last));
-        let mut replay = prior.unwrap_or_else(|| {
-            Box::new(Replay {
-                source: session.source_id,
-                revision: session.revision,
-                track: target.track_id,
-                key,
-                last: key,
-                decoder: driver::Decoder::default(),
-            })
-        });
-        let mut interrupted = false;
-        let mut stop = || {
-            interrupted |= cancelled();
-            interrupted
+        let seek = Seek {
+            session,
+            target,
+            observe_from: target.id,
+            bounded: matches!(
+                request,
+                Request::References | Request::Display(DecodePurpose::Analysis)
+            ),
         };
         let mut output = Output::default();
-        for &id in track.range(from..end) {
-            if stop() {
-                return Err(VideoIssue::Cancelled.at(id, "vp8.replay"));
-            }
-            let selected = (id == target.id).then_some(request);
-            let result = replay.push(session, id, selected, &mut stop);
-            if stop() {
-                return Err(VideoIssue::Cancelled.at(id, "vp8.replay"));
-            }
-            match result {
-                Ok(picture) => output = picture,
-                Err(error) => {
-                    if cold && id < target.id {
-                        *blocked = Some(id);
-                    }
-                    return Err(error.at(id, "vp8.decode"));
-                }
-            }
-        }
-        replay.last = target.id;
-        replay.revision = session.revision;
-        self.replay = Some(replay);
+        seek.run(
+            &mut self.replay,
+            cancelled,
+            blocked,
+            |decoder, record, stop| {
+                let selected = (record.id == target.id).then_some(request);
+                output = Self::push(decoder, session, record, selected, stop)?;
+                Ok(true)
+            },
+        )?;
         Ok(output)
     }
-}
 
-impl Replay {
     fn push(
-        &mut self,
+        decoder: &mut driver::Decoder,
         s: &AnalysisSession,
-        id: FrameId,
+        record: &MediaFrame,
         selected: Option<Request>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Output, VideoIssue> {
-        let record = s.frame(id).ok_or("Missing VP8 record")?;
-        if record.is_corrupted || record.is_error_propagated {
-            return Err(VideoIssue::Invalid(
-                "VP8 data is damaged. A new keyframe is required",
-            ));
-        }
+        let id = record.id;
         let graph = s.presentation();
-        let key = graph
-            .sample_for_record(self.key)
-            .ok_or("Missing VP8 keyframe sample")?;
-        let sample = graph.sample_for_record(id).ok_or("Missing VP8 sample")?;
-        if !same_stream(key, sample) || record.codec != analyzer_inputs::codecs::VP8 {
-            return Err(
-                "VP8 reference crosses a track, configuration or discontinuity boundary".into(),
-            );
-        }
         let mut actions = graph.actions_for_record(id);
         let action = actions.next().ok_or("Missing VP8 reconstruction")?;
         let (ActionKind::Reconstruct(picture), [unit], None) =
@@ -257,13 +173,14 @@ impl Replay {
             Some(Request::Display(purpose))
                 if origin.shown && purpose != DecodePurpose::Thumbnail =>
             {
-                Some(Observation::new(origin, purpose == DecodePurpose::Preview))
+                Some(Observation::new(
+                    origin,
+                    matches!(purpose, DecodePurpose::Preview(_)),
+                ))
             }
             _ => None,
         };
-        let output = self
-            .decoder
-            .decode(&bytes, origin, &mut observation, cancelled)?;
+        let output = decoder.decode(&bytes, origin, &mut observation, cancelled)?;
         if selected == Some(Request::References) {
             let map = observation.ok_or("Missing VP8 reference evidence")?;
             return Ok(Output {
@@ -310,53 +227,5 @@ fn display(
         v_plane: plane(picture.v, picture.uv_stride, cw, ch),
         pts_ms: record.pts_ms,
         label: format!("{} (VP8)", record.summary),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use analyzer_core::presentation::{ConfigurationId, SampleId};
-
-    #[test]
-    fn vp8_references_require_a_continuous_sample_history() {
-        let a = Sample {
-            id: SampleId(0),
-            record: FrameId(0),
-            track: TrackId(1),
-            epoch: Some(2),
-            description: Some(3),
-            configuration: Some(ConfigurationId(4)),
-        };
-        let b = Sample {
-            id: SampleId(1),
-            record: FrameId(1),
-            ..a
-        };
-        assert!(same_stream(&a, &b));
-        for other in [
-            Sample {
-                track: TrackId(2),
-                ..b
-            },
-            Sample {
-                epoch: Some(3),
-                ..b
-            },
-            Sample {
-                description: Some(4),
-                ..b
-            },
-            Sample {
-                configuration: None,
-                ..b
-            },
-            Sample {
-                configuration: Some(ConfigurationId(5)),
-                ..b
-            },
-        ] {
-            assert!(!same_stream(&a, &other));
-        }
     }
 }

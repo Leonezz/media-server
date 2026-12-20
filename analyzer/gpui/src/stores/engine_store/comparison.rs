@@ -133,6 +133,7 @@ impl FramePair {
 
     fn key(&self) -> DecodeKey {
         DecodeKey {
+            action: None,
             frame_id: self.target,
             ..self.primary
         }

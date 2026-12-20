@@ -16,7 +16,8 @@ pub const MAX_ANALYSIS_RECORDS: usize = 512;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DecodePurpose {
     Thumbnail,
-    Preview,
+    /// None selects the default display for the record.
+    Preview(Option<analyzer_core::presentation::DecodeActionId>),
     Analysis,
 }
 
@@ -208,7 +209,19 @@ impl VideoCursor {
         id: FrameId,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
-        self.decode(s, id, DecodePurpose::Preview, cancelled).0
+        self.decode_selection(s, id, None, cancelled)
+    }
+
+    /// Select an explicit action in a record containing more than one picture.
+    pub fn decode_selection(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        action: Option<analyzer_core::presentation::DecodeActionId>,
+        cancelled: impl FnMut() -> bool,
+    ) -> DecodeState {
+        self.decode(s, id, DecodePurpose::Preview(action), cancelled)
+            .0
     }
     pub fn decode_for_scan(
         &mut self,

@@ -79,13 +79,19 @@ pub(crate) fn preview_limit(
     if codec.id() == Some(VP8_ID) {
         return None;
     }
-    if matches!(codec.id(), Some(AVC_ID | HEVC_ID)) {
+    if matches!(codec.id(), Some(AVC_ID | HEVC_ID | VP9_ID)) {
         // avc3/hev1 can supply parameter sets in-band. Check known restrictions
         // only when this sample has an effective sequence configuration.
         let Encoded::VideoConfig { config, .. } = config? else {
             return None;
         };
         return match config.as_ref() {
+            VideoConfig::Vp9(vp9) => (!matches!(vp9.vpcc.profile.as_u8(), 0 | 2)).then(|| {
+                TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+                    Key::literal("unsupported_vp9_format"),
+                    "VP9 preview requires profile 0 or 2, 4:2:0 at 8, 10 or 12 bits",
+                ))
+            }),
             VideoConfig::H264(avc) => {
                 let sps = avc.sps.as_ref()?;
                 // OpenH264 accepts monochrome and 4:2:0, both progressive 8-bit.

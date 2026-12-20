@@ -39,6 +39,7 @@ pub enum DecodeMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeKey {
+    pub action: Option<analyzer_core::presentation::DecodeActionId>,
     pub session_id: SessionId,
     pub frame_id: FrameId,
     pub decode_gen: DecodeGen,
@@ -209,10 +210,12 @@ impl DecodeJob {
                 #[cfg(feature = "diagnostics")]
                 let _decode =
                     tracing::trace_span!(target: "analyzer::perf", "Video decode").entered();
-                let state =
-                    self.decoders
-                        .video
-                        .decode_cancellable(&session, key.frame_id, cancelled);
+                let state = self.decoders.video.decode_selection(
+                    &session,
+                    key.frame_id,
+                    key.action,
+                    cancelled,
+                );
                 if cancelled() {
                     return None;
                 }
@@ -338,6 +341,7 @@ impl DecodeQueue {
                 && picture.decoded_for.session_id == key.session_id
                 && picture.decoded_for.decode_gen == key.decode_gen
                 && picture.decoded_for.frame_id == key.frame_id
+                && picture.decoded_for.action == key.action
         });
         self.pending.push_back(Request {
             key,
@@ -487,6 +491,7 @@ mod tests {
         (
             Arc::new(session),
             DecodeKey {
+                action: None,
                 session_id: SessionId(1),
                 frame_id,
                 decode_gen: DecodeGen(1),
@@ -502,6 +507,44 @@ mod tests {
         rendered
     }
 
+    #[test]
+    fn vp9_hidden_selection_cannot_reuse_a_visible_sibling_or_its_pending_job() {
+        let bytes = include_bytes!("../../decode/tests/vp9-refs.ivf");
+        let session = Arc::new(
+            analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.as_slice().into(), None).unwrap(),
+        );
+        let frame_id = FrameId(1);
+        let ids: Vec<_> = session
+            .presentation()
+            .actions_for_record(frame_id)
+            .map(|a| a.id)
+            .collect();
+        let key = DecodeKey {
+            session_id: SessionId(1),
+            frame_id,
+            action: Some(ids[1]),
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        let hidden = DecodeKey {
+            action: Some(ids[0]),
+            ..key
+        };
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let ready = finish_video(&mut queue, done);
+        assert!(ready.bgra.is_some());
+        queue.enqueue(hidden, session.clone(), Some(ready.picture.clone()));
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(job.request.cached.is_none());
+        let unavailable = finish_video(&mut queue, job.run());
+        assert!(unavailable.bgra.is_none());
+        queue.enqueue(key, session.clone(), None);
+        let late = queue.next_job(key.session_id).unwrap().run();
+        queue.enqueue(hidden, session, None);
+        assert!(queue.finish(late).is_none());
+    }
     #[test]
     fn stale_result_waiting_for_delivery_is_discarded_and_seeks_coalesce() {
         let (session, mut key) = fixture();
@@ -620,6 +663,13 @@ mod tests {
             (key, other_source),
             (
                 DecodeKey {
+                    action: Some(analyzer_core::presentation::DecodeActionId(1)),
+                    ..key
+                },
+                session.clone(),
+            ),
+            (
+                DecodeKey {
                     session_id: SessionId(2),
                     ..key
                 },
@@ -658,6 +708,7 @@ mod tests {
             .unwrap()
             .id;
         let key = DecodeKey {
+            action: None,
             session_id: SessionId(1),
             frame_id,
             decode_gen: DecodeGen(1),
@@ -680,6 +731,7 @@ mod tests {
         let input = Arc::new(session());
         let mut primary = DecodeQueue::new(analyzer_decode::playback());
         let key = DecodeKey {
+            action: None,
             session_id: SessionId(1),
             frame_id: FrameId(4),
             decode_gen: DecodeGen(1),
@@ -814,6 +866,7 @@ mod tests {
         };
         for (current, target) in [(4, 3), (5, 4)] {
             let key = DecodeKey {
+                action: None,
                 session_id: SessionId(1),
                 frame_id: FrameId(current),
                 decode_gen: DecodeGen(u64::from(current)),
@@ -926,6 +979,7 @@ mod tests {
         let mut queue = DecodeQueue::new(analyzer_decode::playback());
         let mut render = |snapshot, channel, cached| {
             let key = DecodeKey {
+                action: None,
                 session_id: SessionId(1),
                 frame_id: FrameId(4),
                 decode_gen: DecodeGen(1),

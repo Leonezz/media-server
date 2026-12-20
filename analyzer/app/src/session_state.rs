@@ -116,6 +116,7 @@ pub struct SessionState {
     watch_overrides: HashMap<InspectTarget, Vec<(String, bool)>>,
     pub prev_watch_values: HashMap<String, String>,
 
+    pub decode_action: Option<analyzer_core::presentation::DecodeActionId>,
     pub decode_gen: DecodeGen,
     pub pending_decode_frame: Option<FrameId>,
     pub decode_summary: Option<DecodeSummary>,
@@ -236,6 +237,7 @@ impl SessionState {
             watched_fields: Vec::new(),
             watch_overrides: HashMap::new(),
             prev_watch_values: HashMap::new(),
+            decode_action: None,
             decode_gen: DecodeGen(0),
             pending_decode_frame: None,
             decode_summary: None,
@@ -278,9 +280,30 @@ impl SessionState {
             .pending_decode_frame
             .or(self.decoded_audio_frame)
             .or_else(|| self.decode_summary.as_ref().map(|s| s.frame_id));
-        if target == requested {
+        // Picture, action and display links resolve to the producer or
+        // trigger unit. An implicit first syntax unit in a record selection
+        // must never override that record's default display.
+        let action = match (self.selection.anchor, &self.stage_data) {
+            (EntityAnchor::SubUnit(unit), StageDataKind::Video { frame_id, .. }) => {
+                use analyzer_core::presentation::ActionKind;
+                let graph = self.session.presentation();
+                graph
+                    .action_for_unit(unit)
+                    .filter(|owner| {
+                        owner.record == *frame_id
+                            && !matches!(owner.kind, ActionKind::Configure(_))
+                            && graph.actions_for_record(*frame_id).any(|a| {
+                                a.id != owner.id && !matches!(a.kind, ActionKind::Configure(_))
+                            })
+                    })
+                    .map(|a| a.id)
+            }
+            _ => None,
+        };
+        if target == requested && action == self.decode_action {
             return Vec::new();
         }
+        self.decode_action = action;
         self.decode_gen = self.decode_gen.next();
         self.decode_summary = None;
         self.decoded_audio_frame = None;
@@ -289,6 +312,7 @@ impl SessionState {
             return Vec::new();
         };
         vec![AppEffect::DecodeFrame {
+            action,
             session_id: self.id,
             frame_id,
             decode_gen: self.decode_gen,

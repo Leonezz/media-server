@@ -29,20 +29,27 @@ use crate::{layout::AnalyzerWindow, presenters::PresenterRegistry};
 use analyzer_decode::playback;
 
 fn main() -> ExitCode {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--version")
-    {
-        if let Err(error) = writeln!(
+    let option = std::env::args_os().nth(1);
+    let output = match option.as_deref().and_then(|s| s.to_str()) {
+        Some("--version") => Some(writeln!(
             io::stdout().lock(),
             "YAMS Analyzer {}",
             platform::update::VERSION
-        ) {
+        )),
+        Some("--decoder-notices") => Some(
+            io::stdout()
+                .lock()
+                .write_all(analyzer_decode::DECODER_NOTICES.as_bytes()),
+        ),
+        _ => None,
+    };
+    if let Some(result) = output {
+        if let Err(error) = result {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("analyzer.output"));
             let _ = writeln!(
                 io::stderr().lock(),
-                "Could not write the version ({report})"
+                "Could not write Analyzer information ({report})"
             );
             return ExitCode::FAILURE;
         }

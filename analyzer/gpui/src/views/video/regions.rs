@@ -157,11 +157,12 @@ pub(super) fn hidden(services: &AppServices, id: FrameId, cx: &App) -> Option<Di
     let selected = tab.selection.analysis.map(|s| s.entity);
     let picture = hidden()
         .find_map(|(action, p)| {
-            matches!(selected, Some(AnalysisEntity::Picture(k)) if k == p)
-                .then_some(p)
-                .or_else(|| {
-                    matches!(selected, Some(AnalysisEntity::Action(k)) if k == action).then_some(p)
-                })
+            (tab.decode_action == Some(action)
+                || matches!(selected, Some(AnalysisEntity::Picture(k)) if k == p))
+            .then_some(p)
+            .or_else(|| {
+                matches!(selected, Some(AnalysisEntity::Action(k)) if k == action).then_some(p)
+            })
         })
         .or_else(|| {
             let mut hidden = hidden();
@@ -368,6 +369,16 @@ fn samples(
         current = after;
     }
     let component = video.region_component;
+    if rect.width > 8 || rect.height > 8 {
+        let viewport = services.viewport.clone();
+        panel = panel.child(segmented(
+            "region-zoom",
+            t!("region_matrix"),
+            video.region_zoom,
+            &[(t!("region_entire").as_ref(), false), ("4 × 4", true)],
+            move |zoom, _, cx| update_video(&viewport, cx, |v| v.region_zoom = zoom),
+        ));
+    }
     let selected_coefficient = video.region_coefficient;
     let scale = if component == Component::Y { 1 } else { 2 };
     let grid =
@@ -390,7 +401,7 @@ fn samples(
                 values,
                 selected,
                 marker,
-                zoom: side > 8,
+                zoom: side > 8 && video.region_zoom,
                 separate_dc: false,
             };
             div()
@@ -434,6 +445,9 @@ fn samples(
             .gap_1();
         if let Some(id) = input.picture {
             source = source.child(heading(format!("{} · P{}", t!("region_source"), id.0)));
+        }
+        if let Some(v) = input.prediction {
+            source = source.child(value(t!("recon_prediction"), v.to_string()));
         }
         if let Some(mv) = input.motion {
             source = source.child(value(t!("region_chroma"), vector(mv)));
@@ -551,8 +565,14 @@ fn samples(
             }
             panel = panel
                 .child(heading(format!(
-                    "{:?} · {} × {}",
-                    tx.kind, rect.width, rect.height
+                    "{} · {} × {}",
+                    match tx.kind {
+                        analyzer_playback::reconstruction::TransformKind::Named(name) =>
+                            name.to_string(),
+                        kind => format!("{kind:?}"),
+                    },
+                    rect.width,
+                    rect.height
                 )))
                 .child(tx_grid);
         }

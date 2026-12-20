@@ -25,6 +25,7 @@ impl Observation {
         rect: BlockRect,
     ) -> Result<(Vec<u16>, PredictorInputs), EvidenceError> {
         let mut inputs = PredictorInputs {
+            prediction: None,
             picture: None,
             motion: None,
             reads: Vec::new(),

@@ -297,6 +297,7 @@ pub struct VideoViewport {
     pub(crate) blocks: BlockOverlay,
     pub(crate) region_component: analyzer_playback::reconstruction::Component,
     pub(crate) region_coefficient: usize,
+    pub(crate) region_zoom: bool,
     pub(crate) expand_inputs: bool,
     pan: Point<Pixels>,
     pointer: Option<Point<Pixels>>,

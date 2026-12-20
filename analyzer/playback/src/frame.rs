@@ -41,24 +41,67 @@ pub struct YuvHistogram {
     pub v_bins: [u32; 64],
 }
 
-/// Limited-range conversion applied uniformly to the preview, pixel probe and thumbnails.
+/// Conversion applied uniformly to preview, probes and thumbnails.
+/// Matrix coefficients without a declaration fall back to BT.601.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YuvMatrix {
     Bt601,
     Bt709,
+    Bt2020,
+    Smpte240,
+    Bt601Full,
+    Bt709Full,
+    Bt2020Full,
+    Smpte240Full,
 }
 
 impl YuvMatrix {
+    pub fn from_cicp(matrix: u8, full: bool) -> Self {
+        match (matrix, full) {
+            (1, false) => Self::Bt709,
+            (1, true) => Self::Bt709Full,
+            (9, false) => Self::Bt2020,
+            (9, true) => Self::Bt2020Full,
+            (7, false) => Self::Smpte240,
+            (7, true) => Self::Smpte240Full,
+            (_, true) => Self::Bt601Full,
+            (_, false) => Self::Bt601,
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bt601 | Self::Bt601Full => "BT.601",
+            Self::Bt709 | Self::Bt709Full => "BT.709",
+            Self::Bt2020 | Self::Bt2020Full => "BT.2020",
+            Self::Smpte240 | Self::Smpte240Full => "SMPTE 240M",
+        }
+    }
+    pub const fn full_range(self) -> bool {
+        matches!(
+            self,
+            Self::Bt601Full | Self::Bt709Full | Self::Bt2020Full | Self::Smpte240Full
+        )
+    }
     #[inline]
     pub fn rgb(self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
-        let c = (y as i32 - 16).max(0);
+        let c = if self.full_range() {
+            256 * y as i32
+        } else {
+            298 * (y as i32 - 16).max(0)
+        };
         let d = u as i32 - 128;
         let e = v as i32 - 128;
         let (rv, gu, gv, bu) = match self {
             Self::Bt601 => (409, 100, 208, 516),
             Self::Bt709 => (459, 55, 136, 541),
+            Self::Bt2020 => (430, 48, 167, 548),
+            Self::Smpte240 => (459, 66, 139, 532),
+            Self::Bt601Full => (359, 88, 183, 454),
+            Self::Bt709Full => (403, 48, 120, 475),
+            Self::Bt2020Full => (377, 42, 146, 482),
+            Self::Smpte240Full => (403, 58, 122, 467),
         };
-        let channel = |delta: i32| ((298 * c + delta + 128) >> 8).clamp(0, 255) as u8;
+        let channel = |delta: i32| ((c + delta + 128) >> 8).clamp(0, 255) as u8;
         (channel(rv * e), channel(-gu * d - gv * e), channel(bu * d))
     }
 }

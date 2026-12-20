@@ -1448,6 +1448,7 @@ mod tests {
         let effects = engine.reduce(select(audio));
         let decode_gen = engine.active_tab().decode_gen;
         assert!(effects.contains(&AppEffect::DecodeFrame {
+            action: None,
             session_id,
             frame_id: audio,
             decode_gen

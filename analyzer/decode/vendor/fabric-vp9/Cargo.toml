@@ -1,0 +1,9 @@
+# Decoder source from fabric_vp9 0.1.3, revision 5c28fab14f9f9eef0594fc68a840dab5fe56c824.
+# Use the MIT option with the original codec notices. The host owns IVF parsing.
+[package]
+name = "fabric_vp9"
+version = "0.1.3"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Wyrdloom/FabricMedia"
+publish = false

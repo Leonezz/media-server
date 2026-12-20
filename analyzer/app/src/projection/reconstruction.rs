@@ -155,6 +155,7 @@ pub struct BlockMatrix {
 fn transform_name(t: &Transform) -> Cow<'static, str> {
     match t.kind {
         TransformKind::Avc4x4 | TransformKind::Avc8x8 => t!("recon_avc"),
+        TransformKind::Named(name) => name.into(),
         TransformKind::Dct => "DCT".into(),
         TransformKind::Dst => "DST".into(),
         TransformKind::TransformSkip => t!("recon_skip"),

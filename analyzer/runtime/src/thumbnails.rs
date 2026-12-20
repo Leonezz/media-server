@@ -251,6 +251,35 @@ mod tests {
     }
 
     #[test]
+    fn vp9_card_poster_and_timeline_resolve_redisplay_to_the_source_picture() {
+        use analyzer_playback::{ChannelView, VideoDecoder};
+        let bytes = include_bytes!("../../decode/tests/vp9-refs.ivf");
+        let s =
+            analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.as_slice().into(), None).unwrap();
+        let playback = analyzer_decode::playback();
+        let requests = [
+            ThumbnailRequest::Timeline,
+            ThumbnailRequest::Card,
+            ThumbnailRequest::Poster,
+        ]
+        .into_iter()
+        .flat_map(|request| [0, 1, 4, 5].map(|i| request(FrameId(i))))
+        .collect::<Vec<_>>();
+        let images = build(playback, &s, &requests, &AtomicBool::new(false));
+        assert_eq!(images.len(), 12);
+        for group in images.as_chunks::<4>().0 {
+            assert!(group.iter().all(|(_, image)| image.is_some()));
+            assert_eq!(group[0].1, group[3].1);
+            assert_ne!(group[1].1, group[2].1);
+        }
+        let preview = playback.video().decode_frame(&s, FrameId(4));
+        assert_eq!(
+            images[6].1.as_ref().unwrap().as_raw(),
+            &preview.frame().unwrap().to_bgra(ChannelView::Rgb)
+        );
+    }
+
+    #[test]
     fn thumbnails_require_real_decode_and_honor_cancellation() {
         let mut session = analyzer_inputs::Inputs::from_bytes(
             "demo.flv",

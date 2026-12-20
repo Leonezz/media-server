@@ -37,6 +37,15 @@ pub(crate) enum VideoIssue {
     Allocation,
     #[error("OpenH264 {summary} ({status:#x})")]
     OpenH264 { status: i32, summary: &'static str },
+    #[context(from = analyzer_core::presentation::MissingDependency)]
+    #[error("Missing picture dependency")]
+    Missing,
+    #[context(from = codec_vp8::errors::Vp8CodecError)]
+    #[error("Invalid VP codec configuration")]
+    VpConfig,
+    #[context(from = fabric_vp9::Vp9Error)]
+    #[error("{}", vp9_failure(.0).1)]
+    Vp9,
     #[context(from = vp8_decoder::DecodeError)]
     #[error("{}", vp8_failure(.0).1)]
     Vp8,
@@ -54,6 +63,12 @@ impl VideoIssue {
     fn detail(&self) -> &dyn fmt::Display {
         // Only the local, reviewed projection is suitable for the UI.
         match self {
+            VideoIssue::Missing(source) => {
+                match find_source::<analyzer_core::presentation::MissingDependency>(source) {
+                    Some(error) => error,
+                    None => &"Missing picture dependency",
+                }
+            }
             VideoIssue::Index(source) => match find_source::<ReferenceError>(source) {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
@@ -124,11 +139,27 @@ impl Diagnostic for VideoIssue {
             Self::InputLimit(_) => reason!("avc.input_limit"),
             Self::Allocation(_) => reason!("avc.allocation"),
             Self::OpenH264 { status, .. } => reason!("avc.decoder_status", status = *status),
+            Self::Missing(_) => reason!("video.missing_dependency"),
+            Self::VpConfig(_) => reason!("vp.config"),
+            Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::Hevc(source) => reason!(hevc_failure(source).0),
             Self::HevcBlocks(source) => source.diagnostic_or("hevc.blocks"),
             Self::MissingCtu(address) => reason!("hevc.missing_ctu", address = *address),
         })
+    }
+}
+
+fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
+    use fabric_vp9::Vp9Error;
+    match find_source::<Vp9Error>(source) {
+        Some(Vp9Error::NoKeyFrame) => ("vp9.keyframe", "Missing VP9 reference picture"),
+        Some(Vp9Error::Truncated) => ("vp9.truncated", "Truncated VP9 frame"),
+        Some(Vp9Error::Unsupported(_)) => {
+            ("vp9.unsupported", "Unsupported VP9 profile or dimensions")
+        }
+        Some(Vp9Error::Cancelled) => ("video.cancelled", "Video seek cancelled"),
+        _ => ("vp9.decoder", "Invalid VP9 picture data"),
     }
 }
 

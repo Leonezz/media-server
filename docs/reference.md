@@ -205,12 +205,13 @@
 
 ### 2.9 YAMS Analyzer 文件、直播与诊断报告
 
-桌面端 `yams-analyzer` 和命令行 `yams-probe` 共用分析能力。桌面启动页选择「HTTP-FLV 示例」→「打开示例」，从出现时间戳回退的帧检查容器字段、NAL 单元和错误传播。要检查自己的内容，选择「打开文件…」或「连接直播…」。这两种使用方式都不要求本机运行 YAMS Server。
+桌面端 `yams-analyzer` 和命令行 `yams-probe` 共用分析能力。桌面启动页选择「HTTP-FLV 示例」→「打开示例」，从出现时间戳回退的帧检查容器字段、NAL 单元和错误传播。要检查自己的内容，选择「打开文件…」或「连接直播…」。这两种使用方式都不要求本机运行 YAMS Server。运行 `yams-analyzer --decoder-notices` 可查看随程序分发的解码器源码许可声明。
 
 | 输入 | 范围 |
 | --- | --- |
 | [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、PCAP / PCAPNG、RTSP、SDP |
 | [VP8 画面](../analyzer/decode/src/vp8.rs) | 桌面端支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 中不可见的参考帧参与解码，不生成缩略图。锁定像素后可查看分区、运动、量化、参考槽和 Y、Cb、Cr 重建过程。超出采集预算时仍可查看预览和宏块信息。 |
+| [VP9 画面](../analyzer/decode/src/vp9.rs) | 支持 Profile 0（8 位）和 Profile 2（10、12 位）4:2:0。预览和缩略图用 8 位，像素重建保留原位深。超帧默认显示最后一次展示，可按子帧选择。隐藏图更新参考槽，重显示沿用原图的分区、量化、预测和环路滤波证据。按 64 对齐后最多 4096 × 2304 个像素，超过 128 MiB 样本采集预算时保留预览和块图。 |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
 | [命令行](../analyzer/cli/src/main.rs) | `doctor` 诊断、`inspect` 查看帧及各层字段、`capture` 限时抓取后生成报告、`extract` 提取片段。使用 `--help` 查看参数 |
