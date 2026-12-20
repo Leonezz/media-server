@@ -61,12 +61,10 @@ impl WireInspect for SampleDependencyTypeBox {
                 version: full_header.version,
             });
         }
-        let mut samples = Vec::with_capacity(c.remaining());
-        let mut idx = 0u32;
-        while c.has_remaining() {
-            samples.push(SampleDependencyFlags(c.u8_indexed(f.samples, idx)?));
-            idx = idx.saturating_add(1);
-        }
+        let count = c.remaining();
+        let samples = c.table_entries(f.samples, count, |ec, idx| {
+            Ok::<_, Mp4FormatError>(SampleDependencyFlags(ec.u8_indexed(f.samples, idx)?))
+        })?;
         Ok(Self {
             full_header,
             samples,
@@ -158,14 +156,9 @@ impl WireInspect for SampleToGroupBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut entries = Vec::with_capacity(entry_count);
-        for idx in 0..entry_count {
-            entries.push(c.scope_indexed(
-                f.entries,
-                idx as u32,
-                SampleToGroupEntry::decode_wire,
-            )?);
-        }
+        let entries = c.table_entries(f.entries, entry_count, |ec, idx| {
+            ec.scope_indexed(f.entries, idx, SampleToGroupEntry::decode_wire)
+        })?;
         Ok(Self {
             full_header,
             grouping_type,

@@ -2,6 +2,8 @@ mod framing;
 mod http;
 mod mp4;
 
+pub use mp4::Mp4ExpandError;
+
 use std::fmt::Write;
 
 use codec_aac::adts::AdtsFrame;
@@ -38,7 +40,7 @@ use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
 use turn_formats::channel_data::ChannelData as TurnChannelData;
 use wire_codec::{
-    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireInspect,
+    Coverage, InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireInspect,
     WireInspectWith, WireSchema,
 };
 
@@ -64,6 +66,8 @@ pub struct InspectView {
     pub error_message: Option<String>,
     source: crate::SourceId,
     transport: Option<http::Payload>,
+    // Grafts only append. A rejected page cannot fit later in this view.
+    blocked_mp4_ranges: std::collections::HashSet<wire_codec::NodeId>,
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -232,6 +236,7 @@ fn inspect_target_bytes(
     let mut view = InspectView {
         source: session.source_id,
         transport: http::Payload::new(target, &tree),
+        blocked_mp4_ranges: Default::default(),
         target,
         label: label.to_owned(),
         backing,
@@ -388,20 +393,115 @@ fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option
     }
 }
 
+/// Whether the inspected record decoded without error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeState {
+    Ok,
+    Failed,
+}
+
+/// The one summary every view renders partial coverage from.
+///
+/// Wording that claims validation or rules out media corruption is only allowed when
+/// [`DecodeState::Ok`]; omitted ranges in a failed record only cover the prefix before the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageSummary {
+    pub coverage: Coverage,
+    pub decode: DecodeState,
+}
+
+impl CoverageSummary {
+    /// Summarize `tree`, treating any root failure or reported `error` as a failed decode.
+    /// Returns `None` when the tree shows everything it decoded.
+    pub fn new(tree: &SyntaxTree, error: Option<&str>) -> Option<Self> {
+        let coverage = tree.coverage();
+        coverage.is_partial().then_some(Self {
+            coverage,
+            decode: if coverage.root_ok && error.is_none() {
+                DecodeState::Ok
+            } else {
+                DecodeState::Failed
+            },
+        })
+    }
+
+    /// Single-line plain text used by the CLI and text reports.
+    pub fn line(&self) -> String {
+        let Coverage {
+            omitted_entries,
+            omitted_ranges,
+            budget_exhausted,
+            ..
+        } = self.coverage;
+        let omitted = (omitted_ranges > 0).then(|| {
+            format!("{omitted_entries} table entries omitted across {omitted_ranges} range(s)")
+        });
+        let budget = budget_exhausted.then_some("inspection output budget exhausted");
+        let facts = [omitted.as_deref(), budget]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let verdict = match (self.decode, budget_exhausted) {
+            (DecodeState::Ok, false) => "all entries decoded and validated; expand on demand",
+            (DecodeState::Ok, true) => "decode succeeded, not media corruption",
+            (DecodeState::Failed, _) if omitted_ranges > 0 => {
+                "omitted entries precede the parse error and were validated; see the parse error"
+            }
+            (DecodeState::Failed, _) => {
+                "trailing syntax nodes omitted; the record failed to parse, see the diagnostics"
+            }
+        };
+        format!("Coverage: partial ({facts}; {verdict})")
+    }
+}
+
+impl InspectView {
+    /// Coverage summary that accounts for both the tree and the reported parse error.
+    pub fn coverage_summary(&self) -> Option<CoverageSummary> {
+        CoverageSummary::new(&self.tree, self.error_message.as_deref())
+    }
+}
+
 /// Format a [`SyntaxTree`] into indented human-readable lines with byte/bit coordinates.
 pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
+    format_tree_text(tree, CoverageSummary::new(tree, None))
+}
+
+/// Format an [`InspectView`], including the coverage summary derived from its parse result.
+pub fn format_view_text(view: &InspectView) -> String {
+    format_tree_text(&view.tree, view.coverage_summary())
+}
+
+fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> String {
     let mut out = String::new();
+    let mut has_child = vec![false; tree.nodes.len()];
+    for node in &tree.nodes {
+        if let Some(pid) = node.parent
+            && let Some(slot) = has_child.get_mut(pid.index())
+        {
+            *slot = true;
+        }
+    }
     for nid in tree.preorder_ids() {
         let Some(node) = tree.get(nid) else {
             continue;
         };
         let indent = "  ".repeat(node.depth as usize);
         let span = node.span;
-        let meaning = node
-            .meaning
-            .as_ref()
-            .map(|m| format!(" ({m})"))
-            .unwrap_or_default();
+        // Validation is stated once in the coverage line, never per omitted row.
+        let meaning = if matches!(node.value, wire_codec::SyntaxValue::OmittedRange { .. }) {
+            if has_child[nid.index()] {
+                " (expanded)".to_owned()
+            } else {
+                " (omitted; expand to inspect)".to_owned()
+            }
+        } else {
+            node.meaning
+                .as_ref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default()
+        };
         let unit = node.unit().map(|u| format!(" {u}")).unwrap_or_default();
         let _ = writeln!(
             out,
@@ -417,14 +517,15 @@ pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
     if !tree.ebsp_escapes.is_empty() {
         let _ = writeln!(out, "EBSP 0x03 escapes at bytes: {:?}", tree.ebsp_escapes);
     }
-    if !tree.diagnostics.is_empty() {
-        for diag in &tree.diagnostics {
-            let _ = writeln!(
-                out,
-                "Diagnostic [@{}:{}]: {}",
-                diag.span.start.byte, diag.span.start.bit, diag.message
-            );
-        }
+    for diag in &tree.diagnostics {
+        let _ = writeln!(
+            out,
+            "Diagnostic [@{}:{}]: {}",
+            diag.span.start.byte, diag.span.start.bit, diag.message
+        );
+    }
+    if let Some(summary) = coverage {
+        let _ = writeln!(out, "{}", summary.line());
     }
     for att in &tree.attachments {
         let _ = writeln!(
@@ -441,6 +542,42 @@ pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_line_never_claims_validation_for_failed_records() {
+        let partial = |omitted_ranges, budget_exhausted| Coverage {
+            omitted_entries: if omitted_ranges > 0 { 100 } else { 0 },
+            omitted_ranges,
+            budget_exhausted,
+            root_ok: true,
+        };
+        for (ranges, budget) in [(1, false), (0, true), (2, true)] {
+            let failed = CoverageSummary {
+                coverage: partial(ranges, budget),
+                decode: DecodeState::Failed,
+            }
+            .line();
+            assert!(!failed.contains("not media corruption"), "{failed}");
+            assert!(!failed.contains("decode succeeded"), "{failed}");
+            assert!(!failed.contains("all entries decoded"), "{failed}");
+            let ok = CoverageSummary {
+                coverage: partial(ranges, budget),
+                decode: DecodeState::Ok,
+            }
+            .line();
+            assert!(ok.starts_with("Coverage: partial ("), "{ok}");
+        }
+
+        // A root failure or a reported error both count as a failed decode.
+        let tree = SyntaxTree {
+            output_budget_exhausted: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            CoverageSummary::new(&tree, Some("boom")).map(|s| s.decode),
+            Some(DecodeState::Failed)
+        );
+    }
     use crate::{AnalysisSession, EntityAnchor, demo};
 
     #[test]

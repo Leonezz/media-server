@@ -37,7 +37,10 @@ pub use export::{
     export_sample_bytes,
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
-pub use inspect::{InspectView, format_syntax_tree_text, inspect_lineage_node};
+pub use inspect::{
+    CoverageSummary, DecodeState, InspectView, Mp4ExpandError, format_syntax_tree_text,
+    format_view_text, inspect_lineage_node,
+};
 pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };

@@ -496,7 +496,10 @@ fn syntax_value_to_field(value: &SyntaxValue) -> Option<FieldValue> {
         SyntaxValue::Int(v) => Some(FieldValue::Int(*v)),
         SyntaxValue::Float(v) => Some(FieldValue::Str(format!("{v}"))),
         SyntaxValue::Text(s) => Some(FieldValue::Str(s.to_string())),
-        SyntaxValue::Group | SyntaxValue::Incomplete | SyntaxValue::BytesRange { .. } => None,
+        SyntaxValue::Group
+        | SyntaxValue::Incomplete
+        | SyntaxValue::BytesRange { .. }
+        | SyntaxValue::OmittedRange { .. } => None,
     }
 }
 

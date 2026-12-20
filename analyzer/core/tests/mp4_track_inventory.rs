@@ -991,14 +991,16 @@ fn large_stsz_truncating_moov_syntax_tree_still_keeps_inventory_and_stsd_inspect
     let moov_stack = session.resolve_lineage(EntityAnchor::Packet(moov_pkt));
     let moov_view = inspect_lineage_node(&session, moov_stack.active_node().unwrap()).unwrap();
     let ac3_fourcc = SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"ac-3")));
-    assert_eq!(moov_view.tree.nodes.len(), 32 * 1024);
+    assert!(moov_view.tree.nodes.len() < 32 * 1024);
+    assert!(!moov_view.tree.output_budget_exhausted);
+    assert!(moov_view.tree.has_omitted_ranges());
     assert!(
-        !moov_view
+        moov_view
             .tree
             .nodes
             .iter()
             .any(|n| n.name() == "box_type" && n.value == ac3_fourcc),
-        "expected moov syntax tree to hit node budget before Track 2"
+        "bounded stsz should keep Track 2 inspectable inside moov"
     );
 
     // Inspecting Track 2's stsd directly bypasses Track 1's giant stsz.
@@ -1038,7 +1040,9 @@ fn indexed_track_keeps_direct_box_layers_and_its_config_after_moov_truncation() 
     assert_eq!(selected.frame_id, Some(session.track_configs(track.id)[0]));
     assert_eq!(&bytes[selected.byte_range.clone()], asc);
     let moov_view = inspect_lineage_node(&session, stack.slots[0].active_node().unwrap()).unwrap();
-    assert_eq!(moov_view.tree.nodes.len(), 32 * 1024);
+    assert!(moov_view.tree.nodes.len() < 32 * 1024);
+    assert!(!moov_view.tree.output_budget_exhausted);
+    assert!(moov_view.tree.has_omitted_ranges());
     for (index, badge, range) in [
         (1, "TRAK", &info.trak_byte_range),
         (2, "STSD", &info.stsd_byte_range),
