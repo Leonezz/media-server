@@ -506,7 +506,7 @@ fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
     let graph = s.presentation();
     let id_444 = graph.action(graph.displays()[0].trigger).unwrap().units[0];
     let inspect = playback().unit_inspector(&s, id_444).unwrap();
-    let view = inspect(&s, s.sub_unit(id_444).unwrap(), &mut || false).unwrap();
+    let view = inspect(&s, s.sub_unit(id_444).unwrap(), None, &mut || false).unwrap();
     assert!(view.error_message.is_none(), "{:?}", view.error_message);
     assert!(
         view.tree
@@ -742,7 +742,7 @@ fn wire_inspection_uses_the_selected_obu_and_its_owning_action() {
         for (i, id) in a.units.iter().copied().enumerate() {
             let u = s.sub_unit(id).unwrap();
             let inspect = playback().unit_inspector(s, id).unwrap();
-            let v = inspect(s, u, &mut || false).unwrap();
+            let v = inspect(s, u, None, &mut || false).unwrap();
             assert!(v.error_message.is_none(), "{:?}", v.error_message);
             assert_eq!(
                 &v.raw_bytes[..],

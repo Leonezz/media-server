@@ -506,7 +506,7 @@ fn profile_one_and_empty_slots_preserve_syntax_without_substitute_pixels() {
         &include_bytes!("vp9-p1.ivf")[44..]
     );
     let inspect = playback().unit_inspector(&s, unit).unwrap();
-    let view = inspect(&s, s.sub_unit(unit).unwrap(), &mut || false).unwrap();
+    let view = inspect(&s, s.sub_unit(unit).unwrap(), None, &mut || false).unwrap();
     assert!(view.error_message.is_none(), "{:?}", view.error_message);
     assert!(
         view.tree
@@ -536,7 +536,7 @@ fn wire_inspection_selects_superframe_members_and_the_redisplay_instruction() {
         for a in s.presentation().actions_for_record(FrameId(i)) {
             let unit = s.sub_unit(a.units[0]).unwrap();
             let inspect = playback().unit_inspector(&s, unit.id).unwrap();
-            let v = inspect(&s, unit, &mut || false).unwrap();
+            let v = inspect(&s, unit, None, &mut || false).unwrap();
             assert!(v.error_message.is_none(), "{:?}", v.error_message);
             assert_eq!(
                 &v.raw_bytes[..],

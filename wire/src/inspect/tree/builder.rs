@@ -365,6 +365,10 @@ impl SyntaxTreeBuilder {
             .id
     }
 
+    pub(in crate::inspect) fn scope_path(&self) -> (&[NodeId], &[SyntaxNode]) {
+        (&self.scope_stack, &self.tree.nodes)
+    }
+
     pub(in crate::inspect) fn mount_partition(
         &mut self,
         parent: NodeId,

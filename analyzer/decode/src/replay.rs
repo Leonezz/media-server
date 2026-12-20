@@ -7,7 +7,7 @@ use analyzer_core::{
 use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS, VideoError};
 
 use crate::errors::VideoIssue;
-use wire_codec::{WireCodecError, WireDecodeWith, WireInspectWith};
+use wire_codec::{InspectOptions, WireCodecError, WireDecodeWith, WireInspectWith};
 
 pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
     a.track == b.track
@@ -234,6 +234,7 @@ pub(super) struct SyntaxInput<'a> {
     session: &'a AnalysisSession,
     unit: &'a SubUnit,
     selected: bool,
+    focus: Option<usize>,
 }
 
 impl SyntaxInput<'_> {
@@ -248,7 +249,11 @@ impl SyntaxInput<'_> {
             T::decode_with_exact(bytes, ctx).map_err(Into::into)?;
             return Ok(None);
         }
-        let report = T::inspect_bytes_with(bytes.clone(), ctx);
+        let options = match self.focus {
+            Some(byte) => InspectOptions::new().with_arithmetic_focus(byte),
+            None => InspectOptions::default(),
+        };
+        let report = T::inspect_bytes_with_options(bytes.clone(), ctx, options);
         let error = report.parsed.err().map(|e| {
             e.into()
                 .at(self.unit.frame_id, "picture.inspect")
@@ -275,6 +280,7 @@ impl SyntaxInput<'_> {
 pub(super) fn inspect_unit<D: Default>(
     session: &AnalysisSession,
     unit: &SubUnit,
+    focus: Option<usize>,
     cancelled: &mut dyn FnMut() -> bool,
     mut read: impl FnMut(
         &mut D,
@@ -288,7 +294,10 @@ pub(super) fn inspect_unit<D: Default>(
     let graph = session.presentation();
     let action = graph.action_for_unit(unit.id).ok_or_else(invalid)?;
     let target = session.frame(action.record).ok_or_else(invalid)?;
-    if session.sub_unit(unit.id) != Some(unit) || target.track_id != action.track {
+    if session.sub_unit(unit.id) != Some(unit)
+        || target.track_id != action.track
+        || focus.is_some_and(|byte| byte >= unit.byte_range.len())
+    {
         return Err(invalid());
     }
     let seek = Seek {
@@ -326,6 +335,7 @@ pub(super) fn inspect_unit<D: Default>(
                     session,
                     unit: current,
                     selected: id == unit.id,
+                    focus,
                 };
                 if let Some(view) = read(decoder, a, input, stop)? {
                     selected = Some(view);

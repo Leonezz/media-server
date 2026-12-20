@@ -60,10 +60,12 @@ pub trait VideoBackend: Send {
 }
 
 /// Restore the codec state on a private cursor and inspect one physical
-/// unit. No prerequisite trees or display pixels are retained by the host.
+/// unit. The optional byte offset is relative to that unit. No prerequisite
+/// trees or display pixels are retained by the host.
 pub type UnitInspector = fn(
     &AnalysisSession,
     &analyzer_core::SubUnit,
+    Option<usize>,
     &mut dyn FnMut() -> bool,
 ) -> Result<analyzer_core::InspectView, VideoError>;
 

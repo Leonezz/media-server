@@ -34,11 +34,13 @@ struct Origin {
 pub(super) fn inspect_unit(
     session: &AnalysisSession,
     unit: &analyzer_core::SubUnit,
+    focus: Option<usize>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<analyzer_core::InspectView, VideoError> {
     crate::replay::inspect_unit::<Decoder<()>>(
         session,
         unit,
+        focus,
         cancelled,
         |decoder, _, input, stop| {
             input.read::<codec_vp8::decode::Decoded<'_, ()>, _, _>(

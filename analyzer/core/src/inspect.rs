@@ -236,9 +236,8 @@ impl CoverageSummary {
             budget_exhausted,
             ..
         } = self.coverage;
-        let omitted = (omitted_ranges > 0).then(|| {
-            format!("{omitted_entries} table entries omitted across {omitted_ranges} range(s)")
-        });
+        let omitted = (omitted_ranges > 0)
+            .then(|| format!("{omitted_entries} entries omitted across {omitted_ranges} range(s)"));
         let budget = budget_exhausted.then_some("inspection output budget exhausted");
         let facts = [omitted.as_deref(), budget]
             .into_iter()

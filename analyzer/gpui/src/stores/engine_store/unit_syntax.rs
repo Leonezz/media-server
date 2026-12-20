@@ -14,6 +14,7 @@ pub(super) struct Pending {
     source: SourceId,
     revision: u64,
     unit: SubUnitId,
+    focus: Option<usize>,
     parent: Weak<InspectView>,
     // Dropping the only strong token interrupts the worker. A late result
     // cannot acquire a replacement request's identity, even at the same unit.
@@ -27,6 +28,10 @@ impl Pending {
             source: tab.session.source_id,
             revision: tab.session.revision,
             unit,
+            focus: match tab.detailed_unit() {
+                Some(_) => Some(tab.unit_focus_byte()?),
+                None => None,
+            },
             parent: Arc::downgrade(tab.inspect_view.as_ref()?),
             owner: Arc::new(()),
         })
@@ -41,6 +46,7 @@ impl Pending {
                 .as_ref()
                 .is_some_and(|view| self.parent.ptr_eq(&Arc::downgrade(view)))
             && tab.syntax_unit() == Some(self.unit)
+            && tab.unit_focus_byte() == self.focus
     }
 }
 
@@ -70,6 +76,16 @@ impl EngineStore {
             cx.notify();
             return;
         }
+        self.request_unit_syntax(cx);
+    }
+
+    pub(crate) fn focus_unit_syntax(&mut self, cx: &mut Context<Self>) {
+        if self.unit_syntax.is_none() && self.active_tab().unit_focus_byte().is_some() {
+            self.request_unit_syntax(cx);
+        }
+    }
+
+    fn request_unit_syntax(&mut self, cx: &mut Context<Self>) {
         let tab = self.active_tab();
         let Some(unit) = tab.syntax_unit() else {
             return;
@@ -81,6 +97,7 @@ impl EngineStore {
             return;
         };
         let token = Arc::downgrade(&pending.owner);
+        let focus = pending.focus;
         let session = tab.session.clone();
         self.unit_syntax = Some(pending);
         cx.spawn(async move |this, cx| {
@@ -89,7 +106,7 @@ impl EngineStore {
                 .background_executor()
                 .spawn(async move {
                     let selected = session.sub_unit(unit)?;
-                    Some(inspect(&session, selected, &mut || {
+                    Some(inspect(&session, selected, focus, &mut || {
                         stop.strong_count() == 0
                     }))
                 })
@@ -110,7 +127,7 @@ impl EngineStore {
                     let tab = store.engine.active_tab_mut();
                     match result {
                         Some(Ok(view)) => {
-                            tab.show_unit_syntax(unit, view);
+                            tab.show_unit_syntax(unit, view, focus);
                         }
                         Some(Err(error)) => tab.inspect_error = Some(error.to_string()),
                         None => {
@@ -225,9 +242,9 @@ mod tests {
         let inspect = crate::playback()
             .unit_inspector(&tab.session, first)
             .unwrap();
-        let view = inspect(&tab.session, unit, &mut || false).unwrap();
+        let view = inspect(&tab.session, unit, None, &mut || false).unwrap();
         let range = unit.byte_range.clone();
-        assert!(tab.show_unit_syntax(first, view));
+        assert!(tab.show_unit_syntax(first, view, None));
         assert_eq!(tab.detailed_unit(), Some(first));
         let view = tab.inspect_view.as_ref().unwrap();
         assert_eq!(view.raw_bytes.len(), range.len());
@@ -244,6 +261,69 @@ mod tests {
         assert!(Arc::ptr_eq(&parent, tab.inspect_view.as_ref().unwrap()));
         assert_eq!(tab.selection.selected_node_id, selected);
         assert_eq!(tab.detailed_unit(), None);
+    }
+
+    #[test]
+    fn a_late_byte_replays_only_its_unit_and_preserves_the_original_parent() {
+        let mut store = open(include_bytes!("../../../../decode/tests/vp8-segments.ivf"));
+        let id = store.active_tab().session.frames[0].sub_units[0];
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(id)));
+        let tab = store.engine.active_tab_mut();
+        let parent = tab.inspect_view.clone().unwrap();
+        let original = tab.selection.selected_node_id;
+        let inspect = crate::playback().unit_inspector(&tab.session, id).unwrap();
+        let unit = tab.session.sub_unit(id).unwrap();
+        let size = unit.byte_range.len();
+        assert!(inspect(&tab.session, unit, Some(size), &mut || false).is_err());
+        let first = inspect(&tab.session, unit, None, &mut || false).unwrap();
+        assert!(first.tree.output_budget_exhausted);
+        assert!(tab.show_unit_syntax(id, first, None));
+        let byte = size - 16;
+        let old = tab.select_byte_offset(byte).unwrap();
+        assert_ne!(
+            tab.inspect_view
+                .as_ref()
+                .unwrap()
+                .tree
+                .get(old)
+                .unwrap()
+                .coding,
+            wire_codec::BitCoding::Arithmetic
+        );
+        let request = Pending::new(tab, id).unwrap();
+        assert_eq!(request.focus, Some(byte));
+        let read = |tab: &SessionState, offset| {
+            inspect(
+                &tab.session,
+                tab.session.sub_unit(id).unwrap(),
+                Some(offset),
+                &mut || false,
+            )
+            .unwrap()
+        };
+        let old_result = read(tab, byte);
+        tab.select_byte_offset(byte + 1).unwrap();
+        assert!(!request.matches(tab));
+        assert!(!tab.show_unit_syntax(id, old_result, Some(byte)));
+        let selected = byte + 1;
+        let result = read(tab, selected);
+        assert!(result.tree.has_omitted_ranges());
+        assert!(tab.show_unit_syntax(id, result, Some(selected)));
+        assert_eq!(tab.selection.selected_byte_offset, Some(selected));
+        assert_eq!(tab.unit_focus_byte(), None);
+        let tree = &tab.inspect_view.as_ref().unwrap().tree;
+        let n = tree.get(tab.selection.selected_node_id.unwrap()).unwrap();
+        assert_eq!(n.coding, wire_codec::BitCoding::Arithmetic);
+        assert!(n.span.contains_bit(wire_codec::BitPos::from_byte(selected)));
+        assert!(tab.visible_syntax_nodes().contains(&n.id));
+        tab.select_byte_offset(0).unwrap();
+        assert_eq!(tab.unit_focus_byte(), Some(0));
+        assert!(tab.show_unit_syntax(id, read(tab, 0), Some(0)));
+        tab.leave_unit_syntax();
+        assert!(Arc::ptr_eq(tab.inspect_view.as_ref().unwrap(), &parent));
+        assert_eq!(tab.selection.selected_node_id, original);
     }
 
     #[test]

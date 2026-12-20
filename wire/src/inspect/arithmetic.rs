@@ -11,6 +11,7 @@ use super::{
 
 #[derive(crate::WireSchema)]
 #[wire(name = "symbols")]
+#[wire_transient(earlier_symbols)]
 #[wire_transient(coder_tail)]
 struct Symbols;
 
@@ -21,7 +22,13 @@ struct Symbols;
 #[must_use]
 pub struct ArithmeticTrace(Option<Box<Partition>>);
 
+// First visible node and occurrence count for each unindexed sibling name.
+// A first id of zero denotes an earlier child represented by a folded range.
+type Occurrences = HashMap<(Option<NodeId>, &'static str), (usize, u32)>;
+
 struct Partition {
+    focus: usize,
+    earlier: Occurrences,
     parent: NodeId,
     start_byte: u32,
     limit: usize,
@@ -32,11 +39,13 @@ struct Partition {
 
 /// Opaque handle for a group of symbols, closed by [ArithmeticTrace::exit].
 #[must_use]
-pub struct SymbolScope(Option<(NodeId, NodeId, usize)>);
+pub struct SymbolScope(Option<(NodeId, usize, usize)>);
 
 impl ArithmeticTrace {
-    pub(super) fn new(parent: NodeId, start: usize, len: usize) -> Self {
+    pub(super) fn new(parent: NodeId, start: usize, len: usize, focus: usize) -> Self {
         Self(Some(Box::new(Partition {
+            focus: focus.saturating_sub(start).saturating_mul(8),
+            earlier: Occurrences::new(),
             parent,
             start_byte: start as u32,
             limit: len.saturating_mul(8),
@@ -56,21 +65,25 @@ impl ArithmeticTrace {
     /// Group symbols at their actual read position, e.g. one transform.
     pub fn enter(&mut self, scope: ScopeSpec, index: Option<u32>) -> SymbolScope {
         SymbolScope(self.active().map(|p| {
-            let id = p
-                .builder
+            p.prepare_node();
+            // Folding can renumber nodes. An open scope keeps its stack depth.
+            let depth = p.builder.scope_path().0.len();
+            p.builder
                 .enter_scope(scope.descriptor(), index, pos(p.pos), BitOrder::Msb0);
-            (p.parent, id, p.pos)
+            (p.parent, depth, p.pos)
         }))
     }
 
     pub fn exit(&mut self, scope: SymbolScope) {
-        if let (Some(p), Some((parent, id, start))) = (&mut self.0, scope.0) {
+        if let (Some(p), Some((parent, depth, start))) = (&mut self.0, scope.0) {
             if p.parent != parent || p.pos < start {
                 p.trace_error("symbol scope belongs to another partition");
                 return;
             }
-            p.builder
-                .exit_scope(id, pos(p.pos), width(p.pos - start), p.failure);
+            if let Some(&id) = p.builder.scope_path().0.get(depth) {
+                p.builder
+                    .exit_scope(id, pos(p.pos), width(p.pos - start), p.failure);
+            }
         }
     }
 
@@ -127,6 +140,11 @@ impl ArithmeticTrace {
 
     pub(super) fn finish(self) -> Option<(NodeId, u32, SyntaxTree)> {
         let mut p = *self.0?;
+        if p.focus != 0 && p.focus >= p.limit && p.failure.is_none() && !p.builder.output_omitted()
+        {
+            // A previous tile must not consume the selected tile's budget.
+            p.fold_prefix();
+        }
         if p.failure.is_none() && p.pos < p.limit && !p.builder.output_omitted() {
             let span = p.span(p.limit);
             let bytes = span.byte_range();
@@ -151,7 +169,7 @@ impl ArithmeticTrace {
         let mut tree = p.builder.finish(pos(p.limit), width(p.limit), result).tree;
         // Repeated syntax elements (e.g. a run of coefficient decisions)
         // have unambiguous paths, including the first occurrence.
-        index_repetitions(&mut tree);
+        index_repetitions(&mut tree, p.earlier);
         Some((p.parent, p.start_byte, tree))
     }
 }
@@ -165,6 +183,84 @@ fn width(bits: usize) -> u32 {
 }
 
 impl Partition {
+    // Keep at least three quarters of the node budget available for the
+    // selected byte, its enclosing scopes, and subsequent symbols. No history
+    // is buffered outside the bounded tree. The default path never folds.
+    fn prepare_node(&mut self) {
+        if self.pos < self.focus && self.builder.last_id().index() >= super::tree::MAX_NODES / 4 {
+            self.fold_prefix();
+        }
+    }
+
+    fn fold_prefix(&mut self) {
+        let (scopes, nodes) = self.builder.scope_path();
+        let mut compact = SyntaxTreeBuilder::with_root(Symbols::SCHEMA.root, BitOrder::Msb0);
+        let mut earlier = Occurrences::new();
+        // Every open scope owns a contiguous prefix ending exactly at the
+        // next open scope (or the current bit). Retain the original starts.
+        for (depth, &id) in scopes.iter().enumerate() {
+            let scope = &nodes[id.index()];
+            let parent = if depth == 0 {
+                NodeId(0)
+            } else {
+                compact.enter_scope(scope.desc, scope.index, scope.span.start, BitOrder::Msb0)
+            };
+            let stop = scopes.get(depth + 1).map_or(nodes.len(), |i| i.index());
+            let children = &nodes[id.index() + 1..stop];
+            if children.is_empty() {
+                continue;
+            }
+            let mut count = 0u32;
+            for (&(old, name), &(_, n)) in &self.earlier {
+                if old == Some(id) {
+                    earlier.insert((Some(parent), name), (0, n));
+                }
+            }
+            for n in children {
+                let skipped = match n.value {
+                    SyntaxValue::OmittedRange {
+                        start_index,
+                        end_index,
+                        ..
+                    } => {
+                        count = count.saturating_add(end_index - start_index);
+                        continue;
+                    }
+                    SyntaxValue::Group => 0,
+                    _ => 1,
+                };
+                count = count.saturating_add(skipped);
+                if n.parent == Some(id) && n.index.is_none() {
+                    let item = earlier.entry((Some(parent), n.desc.name)).or_default();
+                    item.1 = item.1.saturating_add(1);
+                }
+            }
+            let start = scope.span.start;
+            let end = nodes.get(stop).map_or(pos(self.pos), |n| n.span.start);
+            let span = BitSpan {
+                start,
+                end,
+                bit_order: BitOrder::Msb0,
+                effective_bits: width((end.to_wire_bits() - start.to_wire_bits()) as usize),
+            };
+            compact.push_node(
+                Symbols::F.earlier_symbols.descriptor(),
+                None,
+                span,
+                BitCoding::Group,
+                SyntaxValue::OmittedRange {
+                    start_index: 0,
+                    end_index: count,
+                    total: count,
+                },
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        self.earlier = earlier;
+        self.builder = compact;
+    }
+
     fn trace_error(&mut self, message: &'static str) {
         self.builder
             .push_diagnostic(NodeId(0), self.span(self.pos), message.into());
@@ -192,6 +288,7 @@ impl Partition {
             self.trace_error("non-monotonic arithmetic symbol position");
             return;
         }
+        self.prepare_node();
         let truncated = exhausted || end > self.limit;
         let end = if truncated { self.limit } else { end };
         let span = self.span(end);
@@ -212,8 +309,7 @@ impl Partition {
     }
 }
 
-fn index_repetitions(tree: &mut SyntaxTree) {
-    let mut seen = HashMap::new();
+fn index_repetitions(tree: &mut SyntaxTree, mut seen: Occurrences) {
     for i in 1..tree.nodes.len() {
         let node = &tree.nodes[i];
         if node.index.is_some() {
@@ -223,12 +319,12 @@ fn index_repetitions(tree: &mut SyntaxTree) {
             .entry((node.parent, node.desc.name))
             .or_insert((i, 0u32));
         if *count != 0 {
-            if *count == 1 {
+            if *count == 1 && *first != 0 {
                 tree.nodes[*first].index = Some(0);
             }
             tree.nodes[i].index = Some(*count);
         }
-        *count += 1;
+        *count = count.saturating_add(1);
     }
 }
 
@@ -333,6 +429,100 @@ mod tests {
                 .effective_bits,
             4
         );
+    }
+
+    #[test]
+    fn a_late_byte_keeps_its_nested_scope_and_global_symbol_index() {
+        let bytes = Bytes::from(vec![0x55; 20_001]);
+        let f = Packet::F;
+        let trace = |options| {
+            let mut c = InspectByteReader::new_root_with_options(
+                Packet::SCHEMA.root,
+                bytes.clone(),
+                options,
+            );
+            let head = c.u8(f.header).unwrap();
+            for index in 0..2 {
+                let (_, mut a) = c.take_partition(f.data, Some(index), 10_000).unwrap();
+                let outer = a.enter(f.block, None);
+                a.symbol(f.token, SyntaxValue::UInt(0), 0, false);
+                a.exit(outer);
+                let outer = a.enter(f.block, None);
+                let inner = a.enter(f.block, Some(7));
+                for i in 0..80_000 {
+                    a.symbol(f.token, SyntaxValue::UInt(i as u64), i + 1, false);
+                }
+                a.exit(inner);
+                a.exit(outer);
+                c.finish_partition(a);
+            }
+            c.finish_exact(Ok::<_, WireCodecError>(head))
+        };
+        let plain = trace(crate::InspectOptions::default());
+        assert!(plain.tree.output_budget_exhausted);
+        let byte = 19_001;
+        let selected = trace(crate::InspectOptions::default().with_arithmetic_focus(byte));
+        assert_eq!(selected.parsed.unwrap(), plain.parsed.unwrap());
+        let tree = selected.tree;
+        assert!(tree.has_omitted_ranges());
+        assert!(!tree.output_budget_exhausted);
+        assert!(tree.diagnostics.is_empty());
+        assert!(tree.nodes.len() < 32 * 1024);
+        let path = "data[1].symbols.block[1].block[7].token[72000]";
+        let token = tree.find_by_path(path).unwrap();
+        assert_eq!(token.value, SyntaxValue::UInt(72_000));
+        assert_eq!(token.span.start, BitPos::from_byte(byte));
+        assert_eq!(tree.node_at_bit(token.span.start), BitHit::Node(token.id));
+        assert_eq!(tree.node_path(token.id), path);
+        let retained = tree
+            .nodes
+            .iter()
+            .filter(|n| n.coding == BitCoding::Arithmetic)
+            .count();
+        assert_eq!(tree.omitted_entry_count() + retained as u64, 160_002);
+        let mut ends = vec![None; tree.nodes.len()];
+        for node in &tree.nodes[1..] {
+            let i = node.parent.unwrap().index();
+            let cursor = ends[i].get_or_insert(tree.nodes[i].span.start);
+            assert_eq!(*cursor, node.span.start, "{}", tree.node_path(node.id));
+            *cursor = node.span.end;
+        }
+        for (node, end) in tree.nodes.iter().zip(ends) {
+            if let Some(end) = end {
+                assert_eq!(end, node.span.end, "{}", tree.node_path(node.id));
+            }
+        }
+    }
+
+    #[test]
+    fn a_focus_past_an_error_keeps_the_actual_failing_symbol() {
+        let mut cursor = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            Bytes::from(vec![0; 4097]),
+            crate::InspectOptions::new().with_arithmetic_focus(4096),
+        );
+        let (_, mut part) = cursor.take_partition(Packet::F.data, None, 4096).unwrap();
+        let block = part.enter(Packet::F.block, None);
+        for end in 1..=25_001 {
+            part.symbol(Packet::F.token, SyntaxValue::UInt(0), end, false);
+        }
+        part.invalid(Packet::F.token, "invalid token");
+        part.exit(block);
+        cursor.finish_partition(part);
+        let (report, rest) =
+            cursor.finish_prefix(Err::<(), _>(WireCodecError::InvalidData("bad packet")));
+        assert!(report.parsed.is_err());
+        assert_eq!(&rest[..], &[0]);
+        let tree = report.tree;
+        let bad = tree
+            .find_by_path("data.symbols.block.token[25000]")
+            .unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(bad.span.start, BitPos::new(3125, 0));
+        assert_eq!(tree.node_at_bit(bad.span.start), BitHit::Node(bad.id));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, bad.id);
+        assert_eq!(tree.diagnostics[0].span, bad.span);
     }
 
     #[test]

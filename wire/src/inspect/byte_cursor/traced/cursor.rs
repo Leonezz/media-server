@@ -352,7 +352,12 @@ impl ByteCursor for InspectByteReader {
         let trace = if self.silent || self.builder.output_omitted() {
             crate::ArithmeticTrace::default()
         } else {
-            crate::ArithmeticTrace::new(self.builder.last_id(), range.start, len)
+            let focus = self
+                .options
+                .arithmetic_focus
+                .filter(|&byte| byte < self.root.len())
+                .unwrap_or_default();
+            crate::ArithmeticTrace::new(self.builder.last_id(), range.start, len, focus)
         };
         Ok((self.root.slice(range), trace))
     }

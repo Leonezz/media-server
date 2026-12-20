@@ -93,15 +93,22 @@ const FORMAT: &str = "VP9 preview requires profile 0 or 2, 4:2:0 at 8, 10 or 12 
 pub(super) fn inspect_unit(
     session: &AnalysisSession,
     unit: &analyzer_core::SubUnit,
+    focus: Option<usize>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<analyzer_core::InspectView, VideoError> {
-    crate::replay::inspect_unit::<Decoder>(session, unit, cancelled, |decoder, _, input, stop| {
-        input.read::<codec_vp9::decode::inspect::Unit, _, _>(codec_vp9::decode::FrameRequest {
-            decoder,
-            capture: Capture::Off,
-            cancelled: stop,
-        })
-    })
+    crate::replay::inspect_unit::<Decoder>(
+        session,
+        unit,
+        focus,
+        cancelled,
+        |decoder, _, input, stop| {
+            input.read::<codec_vp9::decode::inspect::Unit, _, _>(codec_vp9::decode::FrameRequest {
+                decoder,
+                capture: Capture::Off,
+                cancelled: stop,
+            })
+        },
+    )
 }
 
 impl PictureDecoder for Vp9Decoder {

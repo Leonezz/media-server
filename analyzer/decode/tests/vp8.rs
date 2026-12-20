@@ -107,7 +107,7 @@ fn vp8_interrupted_and_damaged_replays_never_leak_references() {
     let inspect_record = |index: usize| {
         let id = damaged.frames[index].sub_units[0];
         let inspect = playback().unit_inspector(&damaged, id).unwrap();
-        inspect(&damaged, damaged.sub_unit(id).unwrap(), &mut || false)
+        inspect(&damaged, damaged.sub_unit(id).unwrap(), None, &mut || false)
     };
     let view = inspect_record(1).unwrap();
     assert!(view.error_message.is_some());
@@ -429,7 +429,7 @@ fn wire_inspection_replays_hidden_units_without_replacing_a_preview() {
     let id = s.frames[1].sub_units[0];
     let inspect = playback().unit_inspector(&s, id).unwrap();
     let unit = s.sub_unit(id).unwrap();
-    let view = inspect(&s, unit, &mut || false).unwrap();
+    let view = inspect(&s, unit, None, &mut || false).unwrap();
     assert!(view.error_message.is_none(), "{:?}", view.error_message);
     assert_eq!(
         &view.raw_bytes[..],
@@ -450,6 +450,6 @@ fn wire_inspection_replays_hidden_units_without_replacing_a_preview() {
             .iter()
             .any(|n| n.coding == wire_codec::BitCoding::Arithmetic)
     );
-    assert!(inspect(&s, unit, &mut || true).is_err());
+    assert!(inspect(&s, unit, None, &mut || true).is_err());
     check(cursor.decode_frame(&s, FrameId(2)), 2);
 }

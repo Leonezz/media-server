@@ -187,17 +187,24 @@ impl State {
 pub(super) fn inspect_unit(
     session: &AnalysisSession,
     unit: &analyzer_core::SubUnit,
+    focus: Option<usize>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<analyzer_core::InspectView, VideoError> {
-    crate::replay::inspect_unit::<State>(session, unit, cancelled, |state, action, input, stop| {
-        state.configure(action, |id| configuration(session, id))?;
-        input.read::<codec_av1::decode::DecodedObu, _, _>(codec_av1::decode::ObuRequest {
-            decoder: &mut state.decoder,
-            capture: Capture::Off,
-            render: false,
-            cancelled: stop,
-        })
-    })
+    crate::replay::inspect_unit::<State>(
+        session,
+        unit,
+        focus,
+        cancelled,
+        |state, action, input, stop| {
+            state.configure(action, |id| configuration(session, id))?;
+            input.read::<codec_av1::decode::DecodedObu, _, _>(codec_av1::decode::ObuRequest {
+                decoder: &mut state.decoder,
+                capture: Capture::Off,
+                render: false,
+                cancelled: stop,
+            })
+        },
+    )
 }
 
 impl PictureDecoder for Av1Decoder {

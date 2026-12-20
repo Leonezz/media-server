@@ -306,6 +306,18 @@ impl BitstreamView {
                     tab.syntax_layers(),
                 ));
             }
+            if !inspecting && tab.unit_focus_byte().is_some() {
+                let engine = self.services.engine.clone();
+                bar = bar.child(
+                    tool("focus-unit-syntax")
+                        .icon(IconName::Binary)
+                        .label(t!("bitstream_unit_focus"))
+                        .tooltip(t!("bitstream_unit_focus_tip"))
+                        .on_click(move |_, _, cx| {
+                            engine.update(cx, |store, cx| store.focus_unit_syntax(cx))
+                        }),
+                );
+            }
             let detail = tab.detailed_unit().is_some();
             if inspecting
                 || detail

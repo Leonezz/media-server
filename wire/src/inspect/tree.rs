@@ -10,6 +10,7 @@ use std::{borrow::Cow, fmt};
 
 use bytes::Bytes;
 
+pub(super) use builder::MAX_NODES;
 pub(crate) use builder::SyntaxTreeBuilder;
 pub use graft::{Graft, GraftError, PendingNode};
 pub use schema::{
@@ -32,7 +33,7 @@ pub enum SyntaxValue {
         len: u32,
     },
     Text(Cow<'static, str>),
-    /// Contiguous range of repeated table entries omitted from initial tree materialization.
+    /// Contiguous range of table entries or coding symbols omitted from the current view.
     ///
     /// All underlying bytes are still decoded and validated identically to `WireDecode`; this node
     /// tracks the exact wire span and index bounds so callers can expand on demand.

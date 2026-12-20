@@ -46,6 +46,7 @@ fn codec_root(view: &InspectView, node: &wire_codec::SyntaxNode) -> bool {
 /// selection intact for the return trip, even when the packet embeds units.
 pub(super) struct UnitBranch {
     unit: SubUnitId,
+    focused: Option<usize>,
     parent: Arc<InspectView>,
     node: Option<NodeId>,
     byte: Option<usize>,
@@ -131,8 +132,28 @@ impl SessionState {
         }
     }
 
-    pub fn show_unit_syntax(&mut self, id: SubUnitId, view: InspectView) -> bool {
-        if self.unit_branch.is_some() || self.syntax_unit() != Some(id) {
+    /// The hex view uses unit-local offsets while the detailed tree is open.
+    /// Keep the original parent unchanged through any number of focused reads.
+    pub fn unit_focus_byte(&self) -> Option<usize> {
+        let branch = self.unit_branch.as_ref()?;
+        let view = self.inspect_view.as_ref()?;
+        let byte = self.selection.selected_byte_offset?;
+        ((view.tree.output_budget_exhausted || branch.focused.is_some())
+            && branch.focused != Some(byte)
+            && byte < view.raw_bytes.len())
+        .then_some(byte)
+    }
+
+    pub fn show_unit_syntax(
+        &mut self,
+        id: SubUnitId,
+        view: InspectView,
+        focus: Option<usize>,
+    ) -> bool {
+        if self.syntax_unit() != Some(id)
+            || self.unit_branch.is_some() != focus.is_some()
+            || self.unit_focus_byte() != focus
+        {
             return false;
         }
         let Some(unit) = self.session.sub_unit(id) else {
@@ -147,23 +168,31 @@ impl SessionState {
         {
             return false;
         }
-        let Some(parent) = self.inspect_view.take() else {
-            return false;
-        };
-        self.unit_branch = Some(UnitBranch {
-            unit: id,
-            parent,
-            node: self.selection.selected_node_id,
-            byte: self.selection.selected_byte_offset,
-            domain: self.byte_domain,
-            scope: self.syntax_scope,
-        });
+        if let Some(branch) = &mut self.unit_branch {
+            branch.focused = focus;
+        } else {
+            let Some(parent) = self.inspect_view.take() else {
+                return false;
+            };
+            self.unit_branch = Some(UnitBranch {
+                unit: id,
+                focused: None,
+                parent,
+                node: self.selection.selected_node_id,
+                byte: self.selection.selected_byte_offset,
+                domain: self.byte_domain,
+                scope: self.syntax_scope,
+            });
+        }
         self.selection.selected_node_id = view.tree.root().map(|n| n.id);
         self.selection.selected_byte_offset = None;
         self.inspect_error = view.error_message.clone();
         self.inspect_view = Some(Arc::new(view));
         self.byte_domain = Some(crate::ByteDomain::Media);
         self.syntax_scope = SyntaxScope::default();
+        if let Some(byte) = focus {
+            self.select_byte_offset(byte);
+        }
         self.refresh_watches();
         true
     }
