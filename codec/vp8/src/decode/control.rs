@@ -187,6 +187,13 @@ fn reference_updates(
                 });
             }
         }
+        // RFC 6386 §20.4 copies Altref before Golden and refreshes both
+        // afterwards. Resolve the source once for pixels and provenance.
+        if let Refresh::Previous(Altref) = refresh[Golden as usize]
+            && let Refresh::Previous(source) = refresh[Altref as usize]
+        {
+            refresh[Golden as usize] = Refresh::Previous(source);
+        }
         bias = [
             false,
             b.bit(f.sign_bias_golden),

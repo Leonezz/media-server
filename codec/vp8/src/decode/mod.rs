@@ -339,16 +339,19 @@ impl Frame<'_> {
                 neighbors.left = block.prediction;
                 above[x] = block.prediction;
                 let separate_dc = block.prediction.separate_dc();
-                let (levels, any) = tokens.scope(Syntax::F.macroblock, address, |reader| {
-                    tokens::read(
-                        reader,
-                        &self.context.probabilities,
-                        &mut top[x],
-                        &mut left,
-                        separate_dc,
-                        block.skip == Some(true),
-                    )
-                });
+                let (levels, any) = if block.skip == Some(true) {
+                    tokens::skip(&mut top[x], &mut left, separate_dc)
+                } else {
+                    tokens.scope(Syntax::F.macroblock, address, |reader| {
+                        tokens::read(
+                            reader,
+                            &self.context.probabilities,
+                            &mut top[x],
+                            &mut left,
+                            separate_dc,
+                        )
+                    })
+                };
                 if tokens.exhausted() {
                     return Err(DecodeError::Truncated);
                 }

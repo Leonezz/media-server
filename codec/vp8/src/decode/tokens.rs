@@ -77,22 +77,29 @@ fn read_transform(
 #[derive(Default, Clone)]
 pub(super) struct Edge([u8; 9]);
 
+/// A skipped macroblock updates coefficient contexts without consuming
+/// a token. Preserve Y2 when the prediction mode has no second-order block.
+pub(super) fn skip(above: &mut Edge, left: &mut Edge, separate_dc: bool) -> (Levels, bool) {
+    let count = 8 + usize::from(separate_dc);
+    above.0[..count].fill(0);
+    left.0[..count].fill(0);
+    ([[0; 16]; 25], false)
+}
+
 pub(super) fn read(
     b: &mut Bool,
     probs: &Probabilities,
     above: &mut Edge,
     left: &mut Edge,
     separate_dc: bool,
-    skip: bool,
 ) -> (Levels, bool) {
     let mut levels = [[0; 16]; 25];
     let mut any = false;
     let mut decode = |index: usize, kind: usize, x: usize, y: usize| {
         let context = (above.0[x] + left.0[y]) as usize;
-        let nonempty = !skip
-            && b.scope(Syntax::F.transform, Some(index as u32), |b| {
-                read_transform(b, probs, kind, context, &mut levels[index])
-            });
+        let nonempty = b.scope(Syntax::F.transform, Some(index as u32), |b| {
+            read_transform(b, probs, kind, context, &mut levels[index])
+        });
         above.0[x] = nonempty.into();
         left.0[y] = nonempty.into();
         any |= nonempty;
@@ -108,4 +115,20 @@ pub(super) fn read(
         decode(16 + i, 2, offset + i % 2, offset + (i % 4) / 2);
     }
     (levels, any)
+}
+
+#[cfg(test)]
+#[test]
+fn skipped_contexts_clear_only_the_transforms_present_in_this_mode() {
+    for separate_dc in [false, true] {
+        let mut above = Edge([1; 9]);
+        let mut left = above.clone();
+        let (levels, any) = skip(&mut above, &mut left, separate_dc);
+        assert!(!any);
+        assert_eq!(levels, [[0; 16]; 25]);
+        let mut zero = [0; 9];
+        zero[8] = u8::from(!separate_dc);
+        assert_eq!(above.0, zero);
+        assert_eq!(left.0, zero);
+    }
 }

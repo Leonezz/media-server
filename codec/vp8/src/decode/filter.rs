@@ -13,6 +13,9 @@ pub(super) struct Edges {
 
 impl Filter {
     pub fn level(self, segment: usize, prediction: Prediction) -> u8 {
+        if !self.enabled {
+            return 0;
+        }
         let (reference, mode) = match prediction {
             Prediction::Intra { luma, .. } => (0, matches!(luma, Luma::Subblocks(_)).then_some(0)),
             Prediction::Inter { reference, motion } => {

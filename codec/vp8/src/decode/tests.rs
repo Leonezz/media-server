@@ -116,6 +116,54 @@ fn traced_key_and_inter_are_the_same_decode_including_references() {
 }
 
 #[test]
+fn alternate_copy_precedes_golden_copy_and_both_precede_refresh() {
+    // One macroblock per frame. First replace Last with grey. Then copy
+    // Last to Altref and Altref to Golden in the very same frame. The
+    // last interframe predicts from Golden, so stale pixels would be red.
+    let grey = [
+        0xf1, 1, 0, 0, 0, 0, 0, 0x10, 0, 0x48, 0x98, 0x18, 0x18, 2, 0xc8, 0, 0, 0, 0, 0,
+    ];
+    let mut copy = grey;
+    copy[6] = 9;
+    copy[13..15].copy_from_slice(&[4, 0x28]);
+    let mut predict = grey;
+    predict[13..15].copy_from_slice(&[4, 0xd8]);
+    let mut normal = Decoder::new();
+    let mut traced = Decoder::new();
+    for (id, input, expected) in [
+        (0, KEY, [0, 0, 0]),
+        (1, &grey, [1, 0, 0]),
+        (2, &copy, [2, 1, 1]),
+        (3, &predict, [3, 1, 1]),
+    ] {
+        let plain =
+            Decoded::decode_with_exact(input, request(&mut normal, id, &mut || false)).unwrap();
+        let report = Decoded::inspect_slice_with(input, request(&mut traced, id, &mut || false));
+        let frame = report.parsed.unwrap();
+        assert!(report.tree.diagnostics.is_empty());
+        assert_eq!(plain.references.next, expected);
+        assert_eq!(frame.references.next, expected);
+        if id == 2 {
+            for (name, mode) in [
+                ("copy_buffer_to_alternate", 1),
+                ("copy_buffer_to_golden", 2),
+            ] {
+                let node = report.tree.find_by_path(name).unwrap();
+                assert_eq!(node.value, SyntaxValue::UInt(mode));
+            }
+        }
+        if id == 3 {
+            assert_eq!(frame.references.used, [false, true, false]);
+            for picture in [plain.picture.unwrap(), frame.picture.unwrap()] {
+                for component in Component::ALL {
+                    assert!(picture.visible(component).flatten().all(|&v| v == 128));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn every_prefix_preserves_cursor_and_error_class() {
     for n in 0..=KEY.len() {
         let mut normal = Decoder::new();
@@ -410,7 +458,22 @@ fn empty_partitions_are_valid_only_when_no_symbol_reads_them() {
         .tree
         .find_by_path("token_partition[0].symbols.macroblock[0].transform[24].more_coefficients")
         .unwrap();
-    assert_eq!(missing.status, NodeStatus::Truncated);
+    for id in report.tree.ancestors_and_self(missing.id) {
+        assert_eq!(
+            report.tree.get(id).unwrap().status,
+            NodeStatus::Truncated,
+            "{}",
+            report.tree.node_path(id)
+        );
+    }
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("token_partition[1]")
+            .unwrap()
+            .status,
+        NodeStatus::Ok
+    );
     assert_eq!(missing.span.byte_range(), 54..54);
     assert_eq!(report.tree.diagnostics[0].span, missing.span);
     assert_eq!(
