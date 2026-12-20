@@ -1,4 +1,3 @@
-use crate::index::BuiltinSession;
 use crate::index::parameters::ParameterQuery;
 use crate::ingest::flv::FlvSession;
 mod framing;
@@ -91,12 +90,27 @@ impl Inspector for crate::index::SessionIndex {
     }
     fn contextual_unit(&self, node: &wire_codec::SyntaxNode) -> Option<crate::SubUnitKind> {
         if node.desc == Vp8Frame::F.compressed_data.descriptor() {
-            Some(crate::units::VP8_FRAME)
-        } else if node.desc == Vp9Frame::F.coded_frame.descriptor() {
-            Some(crate::units::VP9_FRAME)
-        } else {
-            None
+            return Some(crate::units::VP8_FRAME);
         }
+        if node.desc == Vp9Frame::F.coded_frame.descriptor() {
+            return Some(crate::units::VP9_FRAME);
+        }
+        let f = &Av1Obu::F;
+        let kind = if node.desc == f.frame_payload.descriptor() {
+            Av1ObuType::Frame
+        } else if node.desc == f.header_payload.descriptor() {
+            Av1ObuType::FrameHeader
+        } else if node.desc == f.redundant_payload.descriptor() {
+            Av1ObuType::RedundantFrameHeader
+        } else if node.desc == f.tile_payload.descriptor() {
+            Av1ObuType::TileGroup
+        } else {
+            return None;
+        };
+        Some(crate::SubUnitKind::Tagged {
+            schema: crate::units::AV1_OBU,
+            code: kind.as_u8(),
+        })
     }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
         crate::syntax::unit(kind)
@@ -346,13 +360,7 @@ fn mount_frame_headers(
             .presentation()
             .action_for_unit(id)
             .and_then(|a| a.configuration)
-            .and_then(|c| {
-                session
-                    .builtin()?
-                    .video(crate::codecs::AV1_ID)?
-                    .producers
-                    .sequence(c)
-            })
+            .and_then(|c| crate::ingest::av1::sequence(session, c))
         else {
             continue;
         };
@@ -382,7 +390,25 @@ fn mount_frame_headers(
         if let Err(e) = report.parsed {
             error.get_or_insert_with(|| e.to_string());
         }
-        tree.mount_subtree(parent, start as u32, report.tree);
+        // Keep the same field paths before and after the full contextual
+        // read. The standalone prefix root is outside the OBU grammar.
+        let roots: Vec<_> = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(wire_codec::NodeId(0)))
+            .map(|n| n.id)
+            .collect();
+        if let Err(e) = tree.try_graft(
+            parent,
+            wire_codec::Graft::Selected {
+                tree: &report.tree,
+                roots: &roots,
+                byte_shift: start as u32,
+            },
+        ) {
+            error.get_or_insert_with(|| e.to_string());
+        }
     }
     error
 }

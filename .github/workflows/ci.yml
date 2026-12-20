@@ -95,9 +95,9 @@ jobs:
             check_deps "$crate" "$ANALYZER_BACKENDS" --no-default-features
           done
           check_deps analyzer-cli 'analyzer-(decode|playback|runtime|gpui)|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|symphonia-codec-[a-z0-9-]+'
-          check_deps analyzer-decode 'vp8-decoder|fabric_vp9'
-          for crate in codec-vp8 codec-vp9; do
-            check_deps "$crate" 'vp8-decoder|fabric_vp9|analyzer-[a-z-]+' --features decode
+          check_deps analyzer-decode 'vp8-decoder|fabric_av1|fabric_vp9'
+          for crate in codec-vp8 codec-vp9 codec-av1; do
+            check_deps "$crate" 'vp8-decoder|fabric_av1|fabric_vp9|analyzer-[a-z-]+' --features decode
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode
           done

@@ -6,8 +6,9 @@ use analyzer_playback::{
     },
     regions::{EvidenceError, Resampling, SampleEvidence, SampleStage},
 };
-use fabric_av1::inspect::{
-    self, Cell, FrameBuf, Leaf, RESTORE_NONE, RESTORE_SGRPROJ, RESTORE_WIENER, Samples, Upscale,
+use codec_av1::decode::{
+    Cell, Frame, Samples, Upscale, matrix_level,
+    tiles::{self, Leaf},
 };
 
 use super::{Map, mode, transform};
@@ -31,7 +32,7 @@ const TX_NAMES: [&str; 16] = [
     "H_FLIPADST",
 ];
 
-fn source(leaf: &Leaf, tx: &inspect::Transform, cells: &[Cell]) -> ResidualSource {
+fn source(leaf: &Leaf, tx: &tiles::Transform, cells: &[Cell]) -> ResidualSource {
     if leaf.skip {
         return ResidualSource::Skip;
     }
@@ -45,16 +46,16 @@ fn source(leaf: &Leaf, tx: &inspect::Transform, cells: &[Cell]) -> ResidualSourc
     };
     // A 64-wide inverse transform has coefficients in its first 32
     // columns only. The decoder's scan indexes that compact band.
-    let stride = inspect::tx_width(tx.size) as u16;
+    let stride = u16::from(tx.width);
     let cols = stride.min(32);
-    let scan = inspect::scan(tx.size, kind)
+    let scan = tiles::scan(tx.size, kind)
         .iter()
         .map(|&i| i / cols * stride + i % cols)
         .collect();
     ResidualSource::Coded(Box::new(Transform {
         kind: TransformKind::Named(name),
         qp: Some(leaf.qindex.into()),
-        scan: match inspect::tx_class(kind) {
+        scan: match tiles::tx_class(kind) {
             1 => Scan::Vertical,
             2 => Scan::Horizontal,
             _ => Scan::Diagonal,
@@ -73,7 +74,7 @@ fn positions(r: BlockRect) -> impl Iterator<Item = (usize, usize)> {
     (r.y..r.y + r.height)
         .flat_map(move |y| (r.x..r.x + r.width).map(move |x| (x as usize, y as usize)))
 }
-fn patch(f: &FrameBuf, plane: usize, r: BlockRect) -> Vec<u16> {
+fn patch(f: &Frame, plane: usize, r: BlockRect) -> Vec<u16> {
     let p = &f.planes[plane];
     positions(r).map(|(x, y)| p.at(x, y)).collect()
 }
@@ -87,9 +88,10 @@ fn upscale(
     stage: usize,
 ) -> Result<Resampling, EvidenceError> {
     let before = samples
+        .stages
         .enhanced
-        .as_ref()
-        .or(samples.deblocked.as_ref())
+        .as_deref()
+        .or(samples.stages.deblocked.as_deref())
         .unwrap_or(&samples.before);
     let p = &before.planes[plane];
     let (base, _, taps) = scale.kernel(point.0);
@@ -107,7 +109,11 @@ fn upscale(
         });
         sum += i32::from(value) * t;
     }
-    let after = samples.upscaled.as_ref().ok_or(EvidenceError::Unverified)?;
+    let after = samples
+        .stages
+        .upscaled
+        .as_ref()
+        .ok_or(EvidenceError::Unverified)?;
     if ((sum + 64) >> 7).clamp(0, (1 << before.bit_depth) - 1) as u16
         != after.planes[plane].at(point.0 as usize, point.1 as usize)
     {
@@ -133,18 +139,13 @@ fn upscale(
 
 impl Map {
     fn restoration(&self, plane: usize, (x, y): Point) -> Option<(&'static str, String)> {
-        let i = &self.inspection;
-        let unit = self.header.loop_restoration_size[plane];
-        let sy = usize::from(plane > 0);
-        if self.header.frame_restoration_type[plane] == RESTORE_NONE || unit == 0 {
-            return None;
-        }
-        let row = ((y as usize + (8 >> sy)) / unit).min(i.lr_rows[plane].checked_sub(1)?);
-        let col = (x as usize / unit).min(i.lr_cols[plane].checked_sub(1)?);
-        let filter = i.restoration[plane].get(row * i.lr_cols[plane] + col)?;
+        let filter = self
+            .inspection
+            .restoration_at(&self.header, plane, x as usize, y as usize)?;
+        let (row, col) = (filter.row, filter.col);
         let name = match filter.kind {
-            RESTORE_WIENER => format!("WIENER · {:?}", filter.wiener),
-            RESTORE_SGRPROJ => format!("SGRPROJ · {} · {:?}", filter.sgr_set, filter.sgr_xqd),
+            1 => format!("WIENER · {:?}", filter.wiener),
+            2 => format!("SGRPROJ · {} · {:?}", filter.sgr_set, filter.sgr_xqd),
             _ => "NONE".to_owned(),
         };
         Some(("Restoration unit", format!("({col}, {row}) · {name}")))
@@ -156,7 +157,7 @@ impl Map {
         component: Component,
     ) -> Result<SampleEvidence, EvidenceError> {
         let h = &self.header;
-        if point.0 >= h.upscaled_width || point.1 >= h.frame_height {
+        if point.0 as usize >= h.upscaled_width || point.1 as usize >= h.height {
             return Err(EvidenceError::OutsidePicture);
         }
         let s = self
@@ -168,7 +169,7 @@ impl Map {
         let output = component.point(point);
         let scale = self.scale(plane);
         let (x, y) = (scale.map_or(output.0, |k| k.coded(output.0)), output.1);
-        let (_, b, tx) = self
+        let (block, b, tx) = self
             .inspection
             .at(plane, x as usize, y as usize)
             .ok_or(EvidenceError::Unverified)?;
@@ -176,7 +177,7 @@ impl Map {
         let selected = index(rect, (x, y));
         let p = &s.before.planes[plane];
         let cells: Vec<_> = positions(rect)
-            .map(|(x, y)| s.cells[plane][y * p.stride + x])
+            .map(|(x, y)| s.reconstruction.cells[plane][y * p.stride + x])
             .collect();
         let pre_filter = patch(&s.before, plane, rect);
         let max = (1i32 << s.before.bit_depth) - 1;
@@ -195,30 +196,27 @@ impl Map {
                 rect.width, rect.height, rect.x, rect.y
             ),
         ));
-        if h.using_qmatrix && tx.kind.is_some_and(|k| k < inspect::IDTX) {
+        if h.quant.using_qmatrix && tx.kind.is_some_and(|k| k < tiles::IDTX) {
             fields.push((
                 "QM level",
-                h.seg_qm_level[plane][b.segment as usize].to_string(),
+                matrix_level(&h.quant, plane, b.lossless).to_string(),
             ));
         }
         let mut stages = Vec::new();
-        if let Some(deblocked) = &s.deblocked
-            && (plane == 0 || h.loop_filter_level[1 + plane] != 0)
+        if let Some(deblocked) = &s.stages.deblocked
+            && (plane == 0 || h.loop_filter.level[1 + plane] != 0)
         {
             stages.push(SampleStage {
                 name: "Deblock",
                 values: patch(deblocked, plane, rect),
             });
         }
-        if let Some(enhanced) = &s.enhanced {
+        if let Some(enhanced) = &s.stages.enhanced {
             stages.push(SampleStage {
                 name: "CDEF",
                 values: patch(enhanced, plane, rect),
             });
-            let sub = usize::from(plane > 0);
-            let idx =
-                (y as usize >> (6 - sub)) * self.inspection.cdef_stride + (x as usize >> (6 - sub));
-            if let Some(&strength) = self.inspection.cdef_idx.get(idx).filter(|&&v| v >= 0) {
+            if let Some(strength) = self.inspection.cdef_index(plane, x as usize, y as usize) {
                 fields.push(("cdef_idx", strength.to_string()));
             }
         }
@@ -231,7 +229,10 @@ impl Map {
             stages.push(SampleStage {
                 name: "Superres",
                 values: patch(
-                    s.upscaled.as_ref().ok_or(EvidenceError::Unverified)?,
+                    s.stages
+                        .upscaled
+                        .as_ref()
+                        .ok_or(EvidenceError::Unverified)?,
                     plane,
                     r,
                 ),
@@ -255,15 +256,9 @@ impl Map {
             return Err(EvidenceError::Unverified);
         }
         if let Some(display) = &self.grain {
-            let (data, stride) = match component {
-                Component::Y => (&display.y, display.y_stride),
-                Component::Cb => (&display.u, display.uv_stride),
-                Component::Cr => (&display.v, display.uv_stride),
-            };
-            let width = display.width.div_ceil(if plane == 0 { 1 } else { 2 });
-            let height = data.len() / stride;
+            let data = &display.planes[plane];
             let values = positions(out_rect)
-                .map(|(x, y)| data.get(y.min(height - 1) * stride + x.min(width - 1)))
+                .map(|(x, y)| data.at(x.min(data.width - 1), y.min(data.height - 1)))
                 .collect();
             stages.push(SampleStage {
                 name: "Film grain · display only",
@@ -275,6 +270,7 @@ impl Map {
             s,
             plane,
             point: (x, y),
+            block,
             leaf: b,
             tx,
             cell: &cells[selected],

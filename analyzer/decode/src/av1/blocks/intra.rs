@@ -7,11 +7,12 @@ use analyzer_playback::{
     reconstruction::Component,
     regions::{EvidenceError, PredictorInputs},
 };
-use fabric_av1::inspect::{
-    D67_PRED, DC_PRED, Direction, Edges, H_PRED, II_DC_PRED, II_H_PRED, II_V_PRED,
-    INTRA_EDGE_KERNEL, INTRA_FILTER_TAPS, MODE_TO_ANGLE, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED,
-    UV_CFL_PRED, V_PRED, edge_filter_strength, round2, round2_signed, sm_weights, use_upsample,
+use codec_av1::decode::intra::{
+    D67_PRED, DC_PRED, Direction, H_PRED, II_DC_PRED, II_H_PRED, II_V_PRED, INTRA_EDGE_KERNEL,
+    INTRA_FILTER_TAPS, MODE_TO_ANGLE, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, UV_CFL_PRED,
+    V_PRED, edge_filter_strength, round2, round2_signed, sm_weights, use_upsample,
 };
+use codec_av1::decode::tiles::Edges;
 
 fn inputs(component: Component) -> PredictorInputs {
     PredictorInputs {
@@ -131,13 +132,13 @@ impl Neighbors<'_> {
         let (role, (a, b)) = if k < 0 && e.above && e.left {
             (ReadRole::Corner, (x - 1, y - 1))
         } else if e.above && (top || !e.left) {
-            let limit = self.last[0].min(x + if e.above_right { 2 * w } else { w } - 1);
+            let limit = self.last[0].min(x + if e.top_right { 2 * w } else { w } - 1);
             (
                 ReadRole::Top,
                 ((x + if top { k.max(0) } else { 0 }).min(limit), y - 1),
             )
         } else if e.left {
-            let limit = self.last[1].min(y + if e.below_left { 2 * h } else { h } - 1);
+            let limit = self.last[1].min(y + if e.bottom_left { 2 * h } else { h } - 1);
             (
                 ReadRole::Left,
                 (x - 1, (y + if top { 0 } else { k.max(0) }).min(limit)),
@@ -224,8 +225,9 @@ impl Neighbors<'_> {
                 let at = (self.rect.x + a as u32, self.rect.y + b as u32);
                 let plane = self.probe.plane;
                 let stride = self.probe.s.before.planes[plane].stride;
-                let prior =
-                    self.probe.s.cells[plane][at.1 as usize * stride + at.0 as usize].prediction;
+                let prior = self.probe.s.reconstruction.cells[plane]
+                    [at.1 as usize * stride + at.0 as usize]
+                    .prediction;
                 self.out
                     .reads
                     .push(SampleRead::new(at, prior, ReadRole::Kernel));
@@ -239,9 +241,9 @@ impl Neighbors<'_> {
 
     fn cfl(&self, dc: i32) -> (i32, PredictorInputs) {
         let mut luma = inputs(Component::Y);
-        let alpha = self.probe.leaf.cfl[self.probe.plane - 1];
+        let alpha = i32::from(self.probe.leaf.cfl[self.probe.plane - 1]);
         let plane = &self.probe.s.before.planes[0];
-        let [mx, my] = self.edges.max_luma.map(|v| u32::from(v.saturating_sub(2)));
+        let [mx, my] = self.edges.max_luma.map(|v| v.saturating_sub(2));
         let (mut total, mut selected) = (0, 0);
         let r = self.rect;
         luma.reads.reserve_exact((r.width * r.height * 4) as usize);
@@ -251,8 +253,8 @@ impl Neighbors<'_> {
                 let mut sum = 0;
                 for dy in 0..2 {
                     for dx in 0..2 {
-                        let a = ((x * 2).min(mx) + dx).min(plane.width as u32 - 1);
-                        let b = ((y * 2).min(my) + dy).min(plane.height as u32 - 1);
+                        let a = (x * 2).min(mx) + dx;
+                        let b = (y * 2).min(my) + dy;
                         let v = plane.at(a as usize, b as usize);
                         sum += 2 * i32::from(v);
                         let role = if active {

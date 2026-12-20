@@ -17,10 +17,15 @@ use analyzer_playback::{
     frame::YuvMatrix,
     regions::{PictureUse, PictureUses},
 };
-use fabric_av1::{
-    Configuration, Decoder, Picture, Samples,
-    inspect::{Capture, FrameBuf, FrameHeader, Inspection, Unit},
+use codec_av1::{
+    decode::{
+        Capture, DecodedObu, Decoder, Frame, Inspection, ObuRequest, ParsedObu, SyntaxReader,
+        SyntaxRequest, Unit,
+    },
+    headers::FrameHeader,
+    seq::{Av1ColorConfig, Av1SequenceHeader},
 };
+use wire_codec::WireDecodeWith;
 
 #[derive(Default)]
 pub(crate) struct Av1Decoder {
@@ -28,53 +33,76 @@ pub(crate) struct Av1Decoder {
 }
 
 type Slots = [Option<PictureId>; 8];
+type Active<T> = Option<(ConfigurationId, T)>;
 
 #[derive(Default)]
 struct State {
-    decoder: Decoder,
-    sequence: Option<ConfigurationId>,
+    decoder: Active<Decoder>,
     slots: Slots,
 }
 
 mod blocks;
 
 struct Map {
-    grain: Option<Picture>,
+    grain: Option<Arc<Frame>>,
     picture: PictureId,
     units: Vec<SubUnitId>,
     before: Slots,
     after: Slots,
     redisplay: Option<u8>,
-    header: FrameHeader,
-    reference: Arc<FrameBuf>,
+    header: Arc<FrameHeader>,
+    reference: Arc<Frame>,
     inspection: Inspection,
 }
 
-fn configuration(s: &AnalysisSession, id: ConfigurationId) -> Result<Configuration, VideoIssue> {
-    let config = s
-        .presentation()
-        .configuration(id)
-        .ok_or("Missing AV1 sequence configuration")?;
-    let origin = config
-        .units
-        .iter()
-        .filter_map(|&id| s.sub_unit(id))
-        .find(|u| {
-            matches!(
-                u.kind,
-                units::AV1_DECODER_CONFIG
-                    | SubUnitKind::Tagged {
-                        schema: units::AV1_OBU,
-                        ..
-                    }
-            )
-        })
-        .ok_or("Missing AV1 configuration bytes")?;
-    let bytes = s.source.slice_bytes(origin.byte_range.clone())?;
-    Ok(Configuration::parse(
-        &bytes,
-        origin.kind == units::AV1_DECODER_CONFIG,
-    )?)
+fn sequence(s: &AnalysisSession, id: ConfigurationId) -> Result<&Av1SequenceHeader, VideoIssue> {
+    analyzer_inputs::ingest::av1::sequence(s, id)
+        .ok_or_else(|| "Missing AV1 sequence configuration".into())
+}
+
+fn activate<'a, T>(
+    active: &'a mut Active<T>,
+    s: &AnalysisSession,
+    action: &DecodeAction,
+    create: impl FnOnce(Av1SequenceHeader) -> Result<T, VideoIssue>,
+) -> Result<&'a mut T, VideoIssue> {
+    let id = action.configuration.ok_or("Missing AV1 sequence header")?;
+    if active.as_ref().is_none_or(|(previous, _)| *previous != id) {
+        *active = Some((id, create(sequence(s, id)?.clone())?));
+    }
+    Ok(&mut active.as_mut().expect("active AV1 sequence").1)
+}
+
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &analyzer_core::SubUnit,
+    focus: Option<wire_codec::InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_core::InspectView, VideoError> {
+    if !matches!(
+        unit.kind,
+        SubUnitKind::Tagged {
+            schema: units::AV1_OBU,
+            code: 3 | 4 | 6 | 7
+        }
+    ) {
+        return Err(
+            VideoIssue::Invalid("Expected an indexed AV1 frame or tile group")
+                .at(unit.frame_id, "av1.inspect"),
+        );
+    }
+    crate::replay::inspect_unit::<Active<SyntaxReader>>(
+        session,
+        unit,
+        focus,
+        cancelled,
+        |state, action, input, stop| {
+            input.read::<ParsedObu, _, _>(SyntaxRequest {
+                reader: activate(state, session, action, |seq| Ok(SyntaxReader::new(seq)))?,
+                cancelled: stop,
+            })
+        },
+    )
 }
 
 // A separate frame header owns no partition bits. Tile group n maps
@@ -109,12 +137,11 @@ impl State {
         render: bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Unit, VideoIssue> {
-        let sequence = a.configuration.ok_or("Missing AV1 sequence header")?;
-        if self.sequence != Some(sequence) {
-            self.decoder = configuration(s, sequence)?.into();
-            self.sequence = Some(sequence);
+        let decoder = activate(&mut self.decoder, s, a, |seq| {
+            let decoder = Decoder::new(seq)?;
             self.slots = [None; 8];
-        }
+            Ok(decoder)
+        })?;
         let mut completed = None;
         for &id in &a.units {
             if completed.is_some() {
@@ -137,30 +164,37 @@ impl State {
                 return Err("Invalid AV1 tile group record".into());
             }
             let bytes = s.source.slice_bytes(u.byte_range.clone())?;
-            completed = self.decoder.decode_obu(&bytes, capture, render, stop)?;
+            completed = DecodedObu::decode_with_exact(
+                bytes,
+                ObuRequest {
+                    decoder,
+                    capture,
+                    render,
+                    cancelled: stop,
+                },
+            )?
+            .picture;
         }
         let unit = completed.ok_or("AV1 picture is missing a complete tile group")?;
         let h = &unit.header;
-        if (h.show_frame || h.show_existing_frame) != a.display.is_some() {
+        if (h.show_frame || unit.redisplay.is_some()) != a.display.is_some() {
             return Err("AV1 display disagrees with the action index".into());
         }
         Ok(unit)
     }
 
-    fn update(&mut self, h: &FrameHeader, kind: ActionKind) -> Result<PictureId, VideoIssue> {
+    fn update(&mut self, unit: &Unit, kind: ActionKind) -> Result<PictureId, VideoIssue> {
         let picture = match kind {
-            ActionKind::Reconstruct(picture) if !h.show_existing_frame => picture,
-            ActionKind::ShowExisting { slot }
-                if h.show_existing_frame && h.frame_to_show_map_idx == slot as usize =>
-            {
+            ActionKind::Reconstruct(picture) if unit.redisplay.is_none() => picture,
+            ActionKind::ShowExisting { slot } if unit.redisplay == Some(slot) => {
                 self.slots[slot as usize].ok_or("AV1 redisplay refers to an empty slot")?
             }
             _ => return Err("AV1 reconstruction disagrees with the action index".into()),
         };
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if h.refresh_frame_flags & (1 << i) != 0 {
+            if unit.refresh & (1 << i) != 0 {
                 *slot = Some(picture);
-            } else if !h.show_existing_frame && !h.valid_slots[i] {
+            } else if unit.invalidated & (1 << i) != 0 {
                 *slot = None;
             }
         }
@@ -183,7 +217,7 @@ impl PictureDecoder for Av1Decoder {
         s.presentation()
             .action(d.producer)
             .and_then(|a| a.configuration)
-            .is_some_and(|c| configuration(s, c).is_ok())
+            .is_some_and(|c| sequence(s, c).is_ok_and(Decoder::supports))
     }
 
     fn decode(
@@ -234,7 +268,7 @@ impl Av1Decoder {
     ) -> Result<Output, VideoError> {
         let capture = match selection {
             Some((_, DecodePurpose::Preview(_))) => Capture::Samples,
-            Some((_, DecodePurpose::Analysis)) => Capture::Map,
+            Some((_, DecodePurpose::Analysis)) => Capture::Blocks,
             _ => Capture::Off,
         };
         let display = selection.map(|(d, _)| d);
@@ -276,21 +310,18 @@ impl Av1Decoder {
                         stop,
                     )?;
                     let mut before = state.slots;
-                    let h = &read.header;
-                    let picture = state.update(h, a.kind)?;
-                    let repeated = h
-                        .show_existing_frame
-                        .then_some(h.frame_to_show_map_idx as u8);
-                    if !h.show_existing_frame {
-                        for (slot, valid) in before.iter_mut().zip(h.valid_slots) {
-                            if !valid {
+                    let picture = state.update(&read, a.kind)?;
+                    let repeated = read.redisplay;
+                    if repeated.is_none() {
+                        for (i, slot) in before.iter_mut().enumerate() {
+                            if read.invalidated & (1 << i) != 0 {
                                 *slot = None;
                             }
                         }
                         if display.is_none() && record.id == target.id {
                             let mut references = Vec::new();
                             for (i, slot) in before.iter().enumerate() {
-                                if read.used_slots & (1 << i) != 0 {
+                                if read.used & (1 << i) != 0 {
                                     let id = slot.ok_or("Missing AV1 prediction source")?;
                                     if !references.contains(&id) {
                                         references.push(id);
@@ -330,7 +361,8 @@ impl Av1Decoder {
                             m.redisplay = repeated;
                         }
                         let picture = read.display.ok_or("Missing decoded AV1 picture")?;
-                        output.frame = Some(preview(record, picture, observation.take()));
+                        output.frame =
+                            Some(preview(record, picture, read.color, observation.take()));
                         return Ok(actions.peek().is_none());
                     }
                 }
@@ -341,28 +373,36 @@ impl Av1Decoder {
     }
 }
 
-fn preview(record: &MediaFrame, picture: Picture, mut map: Option<Map>) -> DecodedVideoFrame {
+fn preview(
+    record: &MediaFrame,
+    picture: Arc<Frame>,
+    color: Av1ColorConfig,
+    mut map: Option<Map>,
+) -> DecodedVideoFrame {
     if let Some(m) = &mut map
-        && m.header.film_grain.apply_grain
+        && m.header.grain.is_some()
         && m.inspection.samples.is_some()
     {
         m.grain = Some(picture.clone());
     }
     let depth = picture.bit_depth;
-    let plane = |samples: Samples| match samples {
-        Samples::Eight(v) => v,
-        Samples::High(v) => v.into_iter().map(|n| (n >> (depth - 8)) as u8).collect(),
+    let plane = |p: usize| {
+        picture.planes[p]
+            .rows()
+            .flatten()
+            .map(|&v| (v >> (depth - 8)) as u8)
+            .collect()
     };
     DecodedVideoFrame {
         blocks: map.map(analyzer_playback::BlockMap::new),
         block_error: None,
         source_bit_depth: depth,
-        matrix: YuvMatrix::from_cicp(picture.matrix_coefficients, picture.full_range),
+        matrix: YuvMatrix::from_cicp(color.matrix_coefficients.as_u8(), color.color_range),
         width: picture.width as u32,
         height: picture.height as u32,
-        y_plane: plane(picture.y),
-        u_plane: plane(picture.u),
-        v_plane: plane(picture.v),
+        y_plane: plane(0),
+        u_plane: plane(1),
+        v_plane: plane(2),
         pts_ms: record.pts_ms,
         label: format!("{} (AV1)", record.summary),
     }

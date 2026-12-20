@@ -9,7 +9,10 @@ use analyzer_playback::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
     },
 };
-use fabric_av1::inspect::{self, Leaf, Mv, Transform, Upscale};
+use codec_av1::decode::{
+    Upscale,
+    tiles::{Leaf, Mv, Transform},
+};
 
 use super::Map;
 mod evidence;
@@ -66,14 +69,14 @@ fn transform(tx: &Transform) -> BlockRect {
     BlockRect {
         x: tx.x.into(),
         y: tx.y.into(),
-        width: inspect::tx_width(tx.size) as u32,
-        height: inspect::tx_height(tx.size) as u32,
+        width: u32::from(tx.width),
+        height: u32::from(tx.height),
     }
 }
 
 fn motion([row, col]: Mv, plane: usize) -> Displacement {
     Displacement {
-        delta: [col, row],
+        delta: [col, row].map(i32::from),
         denominator: NonZeroU8::new(if plane == 0 { 8 } else { 16 }).unwrap(),
     }
 }
@@ -99,20 +102,18 @@ impl fmt::Debug for Map {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AV1")
             .field("picture", &self.picture)
-            .field("blocks", &self.inspection.leaves.len())
+            .field("blocks", &self.inspection.block_count())
             .finish_non_exhaustive()
     }
 }
 
 impl Map {
     fn scale(&self, plane: usize) -> Option<Upscale> {
-        self.header
-            .use_superres
-            .then(|| Upscale::new(&self.header, u32::from(plane > 0)))
+        (self.header.superres_denom != 8).then(|| Upscale::new(&self.header, u32::from(plane > 0)))
     }
 
     fn at(&self, (x, y): Point) -> Option<(usize, &Leaf, &Transform)> {
-        if x >= self.header.upscaled_width || y >= self.header.frame_height {
+        if x as usize >= self.header.upscaled_width || y as usize >= self.header.height {
             return None;
         }
         let (cx, cy) = self.coded_luma((x, y));
@@ -127,10 +128,10 @@ impl Map {
         }
         rect.width = rect
             .width
-            .min(self.header.upscaled_width.saturating_sub(rect.x));
+            .min((self.header.upscaled_width as u32).saturating_sub(rect.x));
         rect.height = rect
             .height
-            .min(self.header.frame_height.saturating_sub(rect.y));
+            .min((self.header.height as u32).saturating_sub(rect.y));
         rect
     }
 
@@ -139,7 +140,7 @@ impl Map {
             for (n, &logical) in b.ref_frame.iter().enumerate() {
                 if logical > 0 {
                     emit(
-                        self.header.ref_frame_idx[logical as usize - 1],
+                        usize::from(self.header.ref_frame_idx[logical as usize - 1]),
                         motion(b.mv[n], 0),
                     );
                 }
@@ -152,13 +153,13 @@ impl BlockProbe for Map {
     fn picture_geometry(&self) -> PictureGeometry {
         let h = &self.header;
         PictureGeometry {
-            coded_width: h.frame_width,
-            coded_height: h.frame_height,
+            coded_width: h.width as u32,
+            coded_height: h.height as u32,
             crop: BlockRect {
                 x: 0,
                 y: 0,
-                width: h.upscaled_width,
-                height: h.frame_height,
+                width: h.upscaled_width as u32,
+                height: h.height as u32,
             },
         }
     }
@@ -236,12 +237,12 @@ impl RegionProbe for Map {
             .collect::<Vec<_>>()
             .join(" → ");
         fields.push(("Partition", path));
-        if h.use_superres {
+        if h.superres_denom != 8 {
             fields.push((
                 "Superres",
                 format!(
                     "{} → {} · {}/8",
-                    h.frame_width, h.upscaled_width, h.superres_denom
+                    h.width, h.upscaled_width, h.superres_denom
                 ),
             ));
             fields.push((
@@ -249,10 +250,10 @@ impl RegionProbe for Map {
                 format!("{} × {} @ ({}, {})", b.width, b.height, b.x, b.y),
             ));
         }
-        if h.segmentation_enabled {
+        if h.segmentation.enabled {
             fields.push(("segment_id", b.segment.to_string()));
         }
-        fields.push(("Q index", format!("{} → {}", h.base_q_idx, b.qindex)));
+        fields.push(("Q index", format!("{} → {}", h.quant.base_q_idx, b.qindex)));
         fields.push(("skip · skip_mode", format!("{} · {}", b.skip, b.skip_mode)));
         if b.lossless {
             fields.push(("Lossless", "true".into()));
@@ -288,15 +289,15 @@ impl RegionProbe for Map {
             "refresh_frame_flags",
             format!("{:#04x}", h.refresh_frame_flags),
         ));
-        if h.film_grain.apply_grain {
-            fields.push(("Film grain · seed", h.film_grain.grain_seed.to_string()));
+        if let Some(grain) = &h.grain {
+            fields.push(("Film grain · seed", grain.seed.to_string()));
         }
         let mut slots: Vec<_> = (0..8)
             .map(|i| {
                 let mut name = format!("slot {i}");
-                if !h.frame_is_intra {
+                if !h.is_intra() {
                     for (j, idx) in h.ref_frame_idx.iter().enumerate() {
-                        if *idx == i {
+                        if usize::from(*idx) == i {
                             name.push_str(" · ");
                             name.push_str(NAMES[j]);
                         }

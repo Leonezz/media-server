@@ -43,7 +43,7 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::errors::Vp8CodecError)]
     #[error("Invalid VP codec configuration")]
     VpConfig,
-    #[context(from = fabric_av1::Av1Error)]
+    #[context(from = codec_av1::decode::DecodeError)]
     #[error("{}", av1_failure(.0).1)]
     Av1,
     #[context(from = codec_vp9::decode::DecodeError)]
@@ -155,17 +155,28 @@ impl Diagnostic for VideoIssue {
 }
 
 fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use fabric_av1::Av1Error;
-    match find_source::<Av1Error>(source) {
-        Some(Av1Error::NoSequenceHeader) => ("av1.config", "Missing AV1 sequence header"),
-        Some(Av1Error::NoKeyFrame) => ("av1.keyframe", "Missing AV1 reference picture"),
-        Some(Av1Error::Truncated) => ("av1.truncated", "Truncated AV1 frame or tile group"),
-        Some(Av1Error::Unsupported(_)) => (
+    use codec_av1::{
+        decode::{DecodeError, tiles::TileError},
+        errors::Av1CodecError,
+    };
+    use wire_codec::WireCodecError;
+    match find_source::<DecodeError>(source) {
+        Some(
+            DecodeError::Tile(TileError::Truncated { .. })
+            | DecodeError::Header(Av1CodecError::TruncatedObu { .. })
+            | DecodeError::Header(Av1CodecError::Wire(WireCodecError::UnexpectedEof { .. }))
+            | DecodeError::Wire(WireCodecError::UnexpectedEof { .. }),
+        ) => ("av1.truncated", "Truncated AV1 frame or tile group"),
+        Some(DecodeError::Unsupported) => (
             "av1.unsupported",
             "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
         ),
-        Some(Av1Error::TooLarge { .. }) => ("av1.size", "AV1 dimensions exceed the decode limit"),
-        Some(Av1Error::Cancelled) => ("video.cancelled", "Video seek cancelled"),
+        Some(DecodeError::Tile(TileError::Limit)) => {
+            ("av1.size", "AV1 picture exceeds the decode limit")
+        }
+        Some(DecodeError::Tile(TileError::Cancelled)) => {
+            ("video.cancelled", "Video seek cancelled")
+        }
         _ => ("av1.decoder", "Invalid AV1 picture data"),
     }
 }

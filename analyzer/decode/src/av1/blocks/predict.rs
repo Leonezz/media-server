@@ -7,13 +7,18 @@ use analyzer_playback::{
     reconstruction::Component,
     regions::{EvidenceError, PredictorInputs},
 };
-use fabric_av1::inspect::{self, Cell, Leaf, Prediction, Samples, Transform, round2};
+use codec_av1::decode::{
+    Cell, Prediction, Samples,
+    intra::round2,
+    tiles::{self, Leaf, Transform},
+};
 
 pub(super) struct Probe<'a> {
     pub map: &'a Map,
     pub s: &'a Samples,
     pub plane: usize,
     pub point: Point,
+    pub block: usize,
     pub leaf: &'a Leaf,
     pub tx: &'a Transform,
     pub cell: &'a Cell,
@@ -32,8 +37,8 @@ impl Probe<'_> {
         let (x, y) = (self.point.0 as usize, self.point.1 as usize);
         let parts = self
             .s
-            .predictions
-            .get(b.predictions.clone())
+            .reconstruction
+            .predictions(self.block)
             .ok_or(EvidenceError::Unverified)?;
         let mut contributors = parts.iter().filter(|p| p.contains(self.plane, x, y));
         let first = contributors
@@ -59,9 +64,9 @@ impl Probe<'_> {
                 .ok_or(EvidenceError::MissingReference)?;
             let other = predict(second, 1)?;
             let (den, wt) = match b.compound {
-                Some(inspect::COMPOUND_AVERAGE) => (1, 1),
-                Some(inspect::COMPOUND_DISTANCE) => (4, m),
-                Some(inspect::COMPOUND_DIFFWTD | inspect::COMPOUND_WEDGE) => (6, m),
+                Some(tiles::COMPOUND_AVERAGE) => (1, 1),
+                Some(tiles::COMPOUND_DISTANCE) => (4, m),
+                Some(tiles::COMPOUND_DIFFWTD | tiles::COMPOUND_WEDGE) => (6, m),
                 _ => return Err(EvidenceError::Unverified),
             };
             // Blend in the decoder's fixed-point domain. Reporting two
@@ -122,7 +127,13 @@ impl Probe<'_> {
         };
         let src = &f.planes[self.plane];
         let [mx, my] = p.last;
-        if mx < 0 || my < 0 || mx as usize >= src.width || my as usize >= src.height {
+        // IntraBC can refer to reconstructed samples in the padded mi grid.
+        let (width, height) = if p.slot.is_none() {
+            (src.stride, src.samples().len() / src.stride)
+        } else {
+            (src.width, src.height)
+        };
+        if mx < 0 || my < 0 || mx as usize >= width || my as usize >= height {
             return Err(EvidenceError::Unverified);
         }
         let clamp = |x: i64, y: i64| (x.clamp(0, mx) as usize, y.clamp(0, my) as usize);

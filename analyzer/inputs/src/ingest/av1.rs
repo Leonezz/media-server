@@ -8,13 +8,28 @@ use wire_codec::{ByteReader, WireDecode};
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
+    index::BuiltinSession,
     ingest::IngestDraft,
     model::{
         FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, SubUnit, SubUnitId,
         SubUnitKind, TrackId, TrackKind,
     },
+    presentation::ConfigurationId,
     source::ByteSource,
 };
+
+/// The validated sequence active at this configuration, even if the
+/// track switched sequences later or began with an av1C record.
+pub fn sequence(
+    session: &crate::AnalysisSession,
+    id: ConfigurationId,
+) -> Option<&codec_av1::seq::Av1SequenceHeader> {
+    session
+        .builtin()?
+        .video(crate::codecs::AV1_ID)?
+        .producers
+        .sequence(id)
+}
 
 // Preserve the original public entry point for downstream callers.
 pub use super::ivf::ingest_ivf;

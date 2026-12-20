@@ -503,6 +503,17 @@ fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
             .unwrap(),
         &include_bytes!("av1-high.ivf")[46..58]
     );
+    // Entropy and reference syntax are readable without a 4:4:4 renderer.
+    let coded = *s.frames[0].sub_units.last().unwrap();
+    let inspect = playback().unit_inspector(&s, coded).unwrap();
+    let view = inspect(&s, s.sub_unit(coded).unwrap(), None, &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    assert!(
+        view.tree
+            .find_by_path("tile[0].tile_data.symbols.trailing_one_bit")
+            .is_some()
+    );
+
     let empty = ivf(&[&[0x12, 0, 0x1a, 1, 0xc8]]);
     assert!(!c.supports_thumbnail(&empty, id));
     assert!(matches!(
@@ -712,4 +723,179 @@ fn quantizer_matrices_overlap_warp_and_wedge_keep_their_distinct_inputs() {
     assert_eq!(a.note.as_deref(), Some("6352 × 7/64 · Q4"));
     assert_eq!(b.note.as_deref(), Some("6272 × 57/64 · Q4"));
     assert_eq!(final_sample(&wedge), 393);
+
+    // The 8x32 luma block has a 4x16 chroma block. Its above neighbor
+    // participates in OBMC (§7.11.3.9). Values from dav1d at native depth.
+    let f = ready(c.decode_frame(&s, FrameId(3)));
+    let probe = f.blocks.as_ref().unwrap().regions().unwrap();
+    let cb = probe.sample((160, 96), Component::Cb).unwrap();
+    assert_eq!(cb.input_error, None);
+    assert!(
+        cb.inputs
+            .iter()
+            .any(|input| input.note.as_deref().is_some_and(|s| s.starts_with("OBMC")))
+    );
+    assert_eq!(final_sample(&cb), 629);
+    assert_eq!(
+        final_sample(&probe.sample((166, 90), Component::Cb).unwrap()),
+        502
+    );
+}
+
+#[test]
+fn frame_and_tile_obus_replay_in_place_with_packet_and_raw_offsets() {
+    use analyzer_core::{EntityAnchor, PacketId};
+    use analyzer_inputs::inspect_lineage_node;
+    use wire_codec::{BitHit, InspectFocus, SyntaxValue};
+
+    let bytes = include_bytes!("av1-tiles.ivf").as_slice();
+    let wrapped = open(bytes);
+    let raw = wrapped
+        .frames
+        .iter()
+        .flat_map(|f| bytes[f.payload_range.clone()].iter().copied())
+        .collect::<Vec<_>>();
+    let elementary = Inputs::from_bytes("picture.obu", raw.into(), None).unwrap();
+    for s in [&wrapped, &elementary] {
+        let graph = s.presentation();
+        let a = graph.action(graph.displays()[0].trigger).unwrap();
+        let is_packet = std::ptr::eq(s, &wrapped);
+        let mut packet = None;
+        for (n, (&id, offset)) in a.units.iter().zip([26, 40, 974]).enumerate() {
+            let unit = s.sub_unit(id).unwrap();
+            let mut view = packet.take().unwrap_or_else(|| {
+                let anchor = if is_packet {
+                    EntityAnchor::Packet(PacketId(0))
+                } else {
+                    EntityAnchor::SubUnit(id)
+                };
+                let lineage = s.resolve_lineage(anchor);
+                inspect_lineage_node(s, lineage.active_node().unwrap()).unwrap()
+            });
+            let original = view.raw_bytes.clone();
+            let region = view.region_for_unit(s, id).unwrap();
+            assert_eq!(region.start, if is_packet { offset } else { 0 });
+            let prefix = view.tree.node_path(region.branch);
+            let inspect = playback().unit_inspector(s, id).unwrap();
+            assert!(inspect(s, unit, None, &mut || true).is_err());
+            let last = unit.byte_range.len() - 1;
+            let detail = inspect(s, unit, Some(InspectFocus::Byte(last)), &mut || false).unwrap();
+            assert_eq!(detail.error_message, None);
+            assert_eq!(
+                &detail.raw_bytes[..],
+                s.source.slice(unit.byte_range.clone()).unwrap()
+            );
+            view = view.with_unit_page(s, region, detail).unwrap();
+            assert!(view.unit_loaded(id));
+            assert_eq!(view.unit_error(id), None);
+            assert_eq!(view.raw_bytes, original);
+            let path = if n == 0 {
+                format!("{prefix}.uncompressed_header.quantization_params.base_q_idx")
+            } else {
+                format!(
+                    "{prefix}.tile[{}].tile_data.symbols.trailing_one_bit",
+                    n - 1
+                )
+            };
+            let field = view
+                .tree
+                .find_by_path(&path)
+                .unwrap_or_else(|| panic!("missing {path}"));
+            assert_eq!(
+                view.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            if n > 0 {
+                let r = field.span.byte_range();
+                assert!(
+                    r.start >= region.start as usize && r.end <= region.start as usize + last + 1
+                );
+                let orig = unit.byte_range.start + r.start - region.start as usize;
+                assert_eq!(
+                    &original[r.clone()],
+                    s.source.slice(orig..orig + r.len()).unwrap()
+                );
+            }
+            if is_packet {
+                assert_eq!(
+                    view.tree.find_by_path("frame_size").unwrap().value,
+                    SyntaxValue::UInt(1487)
+                );
+                assert!(a.units[..=n].iter().all(|&u| view.unit_loaded(u)));
+                packet = Some(view);
+            } else {
+                assert_eq!(unit.frame_id == a.record, n == 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_coded_pictures_and_redisplay_have_different_syntax() {
+    use wire_codec::SyntaxValue;
+
+    let s = open(REFS);
+    let graph = s.presentation();
+    let hidden = graph
+        .actions_for_record(FrameId(1))
+        .find(|a| a.display.is_none() && matches!(a.kind, ActionKind::Reconstruct(_)))
+        .unwrap();
+    let shown = graph
+        .actions_for_record(FrameId(2))
+        .find(|a| matches!(a.kind, ActionKind::ShowExisting { .. }))
+        .unwrap();
+    let inspect = |id| {
+        let unit = s.sub_unit(id).unwrap();
+        let f = playback().unit_inspector(&s, id).unwrap();
+        f(&s, unit, None, &mut || false).unwrap()
+    };
+    let h = inspect(hidden.units[0]);
+    assert_eq!(h.error_message, None);
+    assert_eq!(
+        h.tree
+            .find_by_path("uncompressed_header.show_frame")
+            .unwrap()
+            .value,
+        SyntaxValue::Bool(false)
+    );
+    assert!(h.tree.find_by_path("tile[0].tile_data.symbols").is_some());
+    let view = inspect(shown.units[0]);
+    assert_eq!(view.error_message, None);
+    let ActionKind::ShowExisting { slot } = shown.kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        view.tree
+            .find_by_path("uncompressed_header.frame_to_show_map_idx")
+            .unwrap()
+            .value,
+        SyntaxValue::UInt(u64::from(slot))
+    );
+    assert!(view.tree.find_by_path("tile[0]").is_none());
+}
+
+#[test]
+fn redundant_frame_headers_validate_without_renumbering_the_tile_owners() {
+    let data = include_bytes!("av1-tiles.ivf");
+    let mut copy = data[58..72].to_vec();
+    copy[0] = 0x3a;
+    let body = [&data[44..1006], &copy, &data[1006..1531]].concat();
+    let session = ivf(&[&body]);
+    let g = session.presentation();
+    let a = g.action(g.displays()[0].trigger).unwrap();
+    assert_eq!(a.units.len(), 4);
+    let unit = session.sub_unit(a.units[2]).unwrap();
+    let inspect = playback().unit_inspector(&session, unit.id).unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    assert!(
+        view.tree
+            .find_by_path("uncompressed_header.quantization_params.base_q_idx")
+            .is_some()
+    );
+    let f = ready(playback().video().decode_frame(&session, a.record));
+    check(&f, 0, include_bytes!("av1-tiles.yuv"), 192, 64, 8);
+    let map = f.blocks.as_ref().unwrap();
+    assert_eq!(map.region_at(0, 0).unwrap().unit, Some(a.units[1]));
+    assert_eq!(map.region_at(191, 0).unwrap().unit, Some(a.units[3]));
 }
