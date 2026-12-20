@@ -155,6 +155,7 @@ h264r-common = "=0.1.0"
 h264r-decoder = "=0.1.0"
 rusty_h265 = "=1.0.0"
 vp8-decoder = "=0.1.3"
+fabric_av1 = { path = "analyzer/decode/vendor/fabric-av1", version = "=0.1.3" }
 fabric_vp9 = { path = "analyzer/decode/vendor/fabric-vp9", version = "=0.1.3" }
 symphonia-core = "0.6.1"
 symphonia-codec-aac = "0.6.1"

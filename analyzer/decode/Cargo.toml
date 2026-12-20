@@ -19,6 +19,7 @@ h264r-common.workspace = true
 h264r-decoder.workspace = true
 rusty_h265.workspace = true
 vp8-decoder.workspace = true
+fabric_av1.workspace = true
 fabric_vp9.workspace = true
 symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
