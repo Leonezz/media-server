@@ -1,4 +1,5 @@
 use super::*;
+use rust_i18n::t;
 
 /// Share the same complete readout between the pointer and accessibility
 /// clients. Column widths may hide a clock, and some inputs have no clock.
@@ -10,31 +11,37 @@ pub(super) fn frame_description(
 ) -> String {
     use std::fmt::Write;
     let kind = match badge {
-        "Δ" => "非关键帧 · 无法确定切片类型",
-        "Mix" => "混合切片类型",
-        "KEY" => "关键帧",
-        "CFG" => "配置",
-        "AUD" => "音频",
-        "META" => "元数据",
-        "SIG" => "信令",
-        other => other,
+        "Δ" => t!("records_non_key"),
+        "Mix" => t!("records_mixed"),
+        "KEY" => t!("filter_bar_keyframes"),
+        "CFG" => t!("map_config"),
+        "AUD" => t!("action_audio"),
+        "META" => t!("records_metadata"),
+        "SIG" => t!("present_signaling"),
+        other => other.into(),
     };
-    let mut label = format!("帧 #{} · {kind} · {}", frame.id.0, frame.codec.short_name());
+    let mut label = t!(
+        "records_frame",
+        kind = kind,
+        frame = frame.id.0,
+        details = frame.codec.short_name()
+    )
+    .into_owned();
     if let Some(dts) = timing.dts {
         write!(label, " · DTS {}", analyzer_app::format_micros(dts)).unwrap();
     }
     if let Some(pts) = timing.pts {
         write!(label, " · PTS {}", analyzer_app::format_micros(pts)).unwrap();
     } else if timing.dts.is_none() {
-        label.push_str(" · 无媒体时间戳");
+        label.push_str(&t!("records_no_pts"));
     }
     if let Some(poc) = timing.poc {
         write!(label, " · POC {poc}").unwrap();
     }
     if timing.damaged {
-        label.push_str(" · 帧损坏");
+        label.push_str(&t!("timing_damaged"));
     } else if timing.propagated {
-        label.push_str(" · 受前帧损坏影响");
+        label.push_str(&t!("records_affected"));
     }
     write!(label, " · {bytes} B").unwrap();
     label
@@ -74,7 +81,7 @@ impl RecordList {
                 div()
                     .text_color(colors::text_primary())
                     .truncate()
-                    .child(format!("{fmt_label} 头部")),
+                    .child(t!("records_header", format = fmt_label).into_owned()),
             );
         let right = div()
             .min_w(px(44.))
@@ -86,7 +93,12 @@ impl RecordList {
 
         RowSlot::new(
             ("hdr-row", position.index),
-            format!("{fmt_label} 头部 · {} B", range.len()),
+            t!(
+                "records_header_bytes",
+                format = fmt_label,
+                bytes = range.len()
+            )
+            .into_owned(),
             left,
             right,
         )
@@ -118,6 +130,7 @@ impl RecordList {
         let is_expanded = tab.expanded_frame == Some(frame_id);
         let frame_idx = frame_id.0 as usize;
         let marker = frame_marker(tab, frame_idx);
+        let marked = marker.is_some();
 
         let severity = if frame.is_corrupted {
             Some(DiagnosticSeverity::Error)
@@ -163,8 +176,8 @@ impl RecordList {
         let clock = RecordClock::for_tab(tab).read(&timing);
         let byte_len = tab.session.frame_byte_len(frame.id);
         let mut hint = frame_description(frame, kind_label, &timing, byte_len);
-        if let Some(tag) = marker {
-            hint.push_str(&format!(" · 导出{tag}"));
+        if let Some(tag) = &marker {
+            hint.push_str(&t!("records_export", range = tag));
         }
         let hint = gpui::SharedString::from(hint);
         let metrics = crate::design::metrics();
@@ -184,14 +197,14 @@ impl RecordList {
             ),
             div()
                 .font_family(mono_font.clone())
-                .text_color(if marker.is_some() {
+                .text_color(if marked {
                     colors::config()
                 } else if position.selected {
                     colors::text_primary()
                 } else {
                     colors::text_secondary()
                 })
-                .when(marker.is_some(), |el| {
+                .when(marked, |el| {
                     el.flex()
                         .flex_col()
                         .text_size(metrics.small)
@@ -236,7 +249,7 @@ impl RecordList {
             .expanded((total_drill > 0).then_some(is_expanded))
             .bg(frame_tok.surface)
             .selected(position.selected)
-            .opacity(if matched || position.selected || marker.is_some() {
+            .opacity(if matched || position.selected || marked {
                 1.0
             } else {
                 0.38
@@ -259,7 +272,7 @@ impl RecordList {
                     crate::layout::export_dialog::available(svc_menu.engine.read(cx).active_tab());
                 let svc = svc_menu.clone();
                 menu.item(
-                    PopupMenuItem::new("导出媒体范围…")
+                    PopupMenuItem::new(t!("action_export"))
                         .disabled(!available)
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
@@ -285,8 +298,10 @@ impl RecordList {
     ) -> gpui::AnyElement {
         let tab = self.services.engine.read(cx).active_tab();
         let (kind, ink) = match target {
-            RecordLink::Frame(_) => ("帧", colors::field()),
-            RecordLink::Packet(_) | RecordLink::SamplePacket(..) => ("包", colors::config()),
+            RecordLink::Frame(_) => (t!("records_frame_type"), colors::field()),
+            RecordLink::Packet(_) | RecordLink::SamplePacket(..) => {
+                (t!("present_packet"), colors::config())
+            }
             RecordLink::Unit(id) => {
                 let Some(unit) = tab.session.sub_unit(id) else {
                     return div().into_any_element();
@@ -295,11 +310,11 @@ impl RecordList {
                     .global::<PresenterRegistry>()
                     .style
                     .resolve(&StyleTarget::SubUnit(&unit.kind));
-                ("单元", token.accent)
+                (t!("records_unit"), token.accent)
             }
         };
         let hint = format!("{kind} · {label} · {byte_len} B");
-        let left = child_label(is_last, position.selected, kind, label, ink, hint.clone());
+        let left = child_label(is_last, position.selected, &kind, label, ink, hint.clone());
         let right = div()
             .flex_none()
             .font_family(cx.theme().mono_font_family.clone())

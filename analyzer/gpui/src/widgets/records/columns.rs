@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use super::*;
+use rust_i18n::t;
 
 /// The number, kind, source clock and size always refer to the same row.
 /// Change column geometry from the pane's measured width, not the window.
@@ -139,19 +142,23 @@ impl ListColumns {
             .text_size(m.small - px(1.))
             .text_color(colors::text_secondary())
             .whitespace_nowrap()
-            .child(self.identity(div().w(m.icon + px(2.)).flex_none(), "编号", "类型"))
-            .child(self.metrics(RecordClock::for_tab(tab).label(), "字节"))
+            .child(self.identity(
+                div().w(m.icon + px(2.)).flex_none(),
+                t!("records_number"),
+                t!("records_type"),
+            ))
+            .child(self.metrics(RecordClock::for_tab(tab).label(), t!("locate_bytes")))
     }
 }
 
 /// Markers follow original frame IDs, not the filtered row number or the
 /// extra keyframe included by the exporter.
-pub(super) fn frame_marker(tab: &SessionState, index: usize) -> Option<&'static str> {
+pub(super) fn frame_marker(tab: &SessionState, index: usize) -> Option<Cow<'static, str>> {
     let (first, last) = tab.frame_range()?;
     match (first == index, last == index) {
-        (true, true) => Some("起止"),
-        (true, false) => Some("起点"),
-        (false, true) => Some("终点"),
+        (true, true) => Some(t!("records_range")),
+        (true, false) => Some(t!("records_start")),
+        (false, true) => Some(t!("records_end")),
         (false, false) => None,
     }
 }
@@ -170,10 +177,18 @@ pub(super) fn disclosure(
             el.child(
                 crate::components::outline::disclosure(("expand", row), expanded)
                     .tooltip(move |w, cx| {
-                        Tooltip::new(format!(
-                            "{} {count} 个子项",
-                            if expanded { "折叠" } else { "展开" }
-                        ))
+                        Tooltip::new(
+                            t!(
+                                "records_children",
+                                kind = count,
+                                count = if expanded {
+                                    t!("records_collapse")
+                                } else {
+                                    t!("dep_expand")
+                                }
+                            )
+                            .into_owned(),
+                        )
                         .build(w, cx)
                     })
                     .on_click(move |_, w, cx| {

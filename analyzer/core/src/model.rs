@@ -1,5 +1,8 @@
 use std::{ops::Range, path::Path};
 
+use codec_aac::mpeg4_configuration::audio_specific_config::{
+    AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 
@@ -189,6 +192,215 @@ pub enum TrackKind {
     Audio,
     Script,
     Signaling,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TrackFlags {
+    pub raw: u32,
+    pub enabled: bool,
+    pub in_movie: bool,
+    pub in_preview: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrackCapabilityReason {
+    Encrypted {
+        sample_entry: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_format: Option<String>,
+    },
+    UnknownHandler {
+        handler: String,
+    },
+    EmptySampleDescription,
+    UnsupportedEsdsObjectType {
+        object_type_indication: u8,
+    },
+    UnsupportedSampleEntry {
+        fourcc: String,
+    },
+    HandlerSampleEntryMismatch {
+        handler: String,
+        sample_entry: String,
+    },
+    InvalidDecoderConfig {
+        code: String,
+    },
+    SkippedByPlaybackSelection,
+    EmptyTrack,
+    NoMediaFragmentsYet,
+    NoPreviewDecoder {
+        codec: CodecKind,
+    },
+    UnsupportedAacProfile,
+    UnsupportedAacChannels {
+        configuration: u8,
+    },
+    UnsupportedAacFrameLength,
+    UnsupportedAvcFormat,
+    UnsupportedAvcProfile {
+        profile_idc: u8,
+    },
+    UnsupportedHevcFormat,
+    UnsupportedOpusMapping {
+        family: u8,
+    },
+}
+
+impl TrackCapabilityReason {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Encrypted {
+                sample_entry,
+                original_format: Some(orig),
+            } => format!("Encrypted ({sample_entry}, original {orig})"),
+            Self::Encrypted {
+                sample_entry,
+                original_format: None,
+            } => format!("Encrypted ({sample_entry})"),
+            Self::UnknownHandler { handler } => format!("Unsupported handler {handler}"),
+            Self::EmptySampleDescription => "Empty sample description (stsd)".to_owned(),
+            Self::UnsupportedEsdsObjectType {
+                object_type_indication,
+            } => format!("Unsupported esds OTI 0x{object_type_indication:02X}"),
+            Self::UnsupportedSampleEntry { fourcc } => {
+                format!("Unsupported sample entry {fourcc}")
+            }
+            Self::HandlerSampleEntryMismatch {
+                handler,
+                sample_entry,
+            } => format!("Handler {handler} mismatches sample entry {sample_entry}"),
+            Self::InvalidDecoderConfig { code } => {
+                format!("Invalid decoder configuration ({code})")
+            }
+            Self::SkippedByPlaybackSelection => "Skipped by playback selection".to_owned(),
+            Self::EmptyTrack => "No samples declared".to_owned(),
+            Self::NoMediaFragmentsYet => "Init only; no media fragments yet".to_owned(),
+            Self::NoPreviewDecoder { codec } => {
+                format!("No preview decoder for {}", codec.short_name())
+            }
+            Self::UnsupportedAacProfile => "Preview requires AAC-LC".to_owned(),
+            Self::UnsupportedAacChannels { configuration } => format!(
+                "AAC preview requires mono or stereo (channelConfiguration {configuration})"
+            ),
+            Self::UnsupportedAacFrameLength => {
+                "AAC preview requires 1024 samples per frame".to_owned()
+            }
+            Self::UnsupportedAvcFormat => {
+                "H.264 preview requires progressive 8-bit monochrome or 4:2:0".to_owned()
+            }
+            Self::UnsupportedAvcProfile { profile_idc } => {
+                format!("H.264 preview does not support profile_idc {profile_idc}")
+            }
+            Self::UnsupportedHevcFormat => {
+                "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component".to_owned()
+            }
+            Self::UnsupportedOpusMapping { family } => {
+                format!("Preview does not support Opus mapping family {family}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackCapabilities {
+    pub discovered: bool,
+    /// The adapter can demux this description, independently of track selection.
+    pub demux_supported: bool,
+    /// At least one media sample was indexed. Configuration records do not count.
+    pub indexed: bool,
+    pub syntax_inspectable: bool,
+    /// Analyzer has a preview backend for the indexed samples' codec and
+    /// configuration. Individual damaged or incomplete frames may still fail.
+    pub playback_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<TrackCapabilityReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackContainerInfo {
+    pub handler_fourcc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_entry_fourcc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esds_object_type_indication: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<TrackFlags>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_group: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_duration_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_sample_count: Option<u64>,
+    pub encrypted: bool,
+    pub capabilities: TrackCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trak_byte_range: Option<Range<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stsd_byte_range: Option<Range<usize>>,
+}
+
+impl TrackContainerInfo {
+    pub fn describe_details(&self, indexed_samples: usize) -> String {
+        let mut parts = vec![format!("handler={}", self.handler_fourcc)];
+        if let Some(entry) = &self.sample_entry_fourcc {
+            parts.push(format!("entry={entry}"));
+        }
+        if let Some(oti) = self.esds_object_type_indication {
+            parts.push(format!("oti=0x{oti:02X}"));
+        }
+        if let Some(lang) = &self.language {
+            parts.push(format!("lang={lang}"));
+        }
+        if let Some(flags) = self.flags
+            && !flags.enabled
+        {
+            parts.push("disabled".to_owned());
+        }
+        if let Some(group) = self.alternate_group
+            && group != 0
+        {
+            parts.push(format!("alt_group={group}"));
+        }
+        if self.encrypted {
+            parts.push("encrypted".to_owned());
+        }
+        parts.push(format!("indexed={indexed_samples}"));
+        if let Some(declared) = self.declared_sample_count {
+            parts.push(format!("declared={declared}"));
+        }
+        let status = if self.capabilities.indexed {
+            "indexed"
+        } else if self.capabilities.syntax_inspectable {
+            "syntax_only"
+        } else {
+            "discovered"
+        };
+        parts.push(format!("status={status}"));
+        for (key, supported) in [
+            ("demux", self.capabilities.demux_supported),
+            ("playback", self.capabilities.playback_supported),
+        ] {
+            let value = if supported {
+                "supported"
+            } else {
+                "unsupported"
+            };
+            parts.push(format!("{key}={value}"));
+        }
+        if let Some(reason) = &self.capabilities.reason {
+            parts.push(format!("reason={}", reason.summary()));
+        }
+        parts.join(", ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,6 +416,10 @@ pub enum CodecKind {
 }
 
 impl CodecKind {
+    pub fn supports_video_preview(&self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc)
+    }
+
     pub fn short_name(&self) -> &str {
         match self {
             Self::H264 => "H.264",
@@ -216,6 +432,39 @@ impl CodecKind {
             Self::Unknown(name) => name.as_str(),
         }
     }
+}
+
+/// Shared with the HEVC reconstruction path, which reads the active SPS independently.
+pub fn supports_hevc_preview_format(chroma_idc: u8, luma_depth: u8, chroma_depth: u8) -> bool {
+    chroma_idc == 1 && luma_depth == chroma_depth && matches!(luma_depth, 8 | 10 | 12)
+}
+
+pub fn supports_aac_preview_profile(object_type: AudioObjectType) -> bool {
+    object_type == AudioObjectType::AACLC
+}
+
+/// Mirror Symphonia's configuration checks without constructing a decoder during indexing.
+pub fn aac_preview_limit(asc: &AudioSpecificConfig) -> Option<TrackCapabilityReason> {
+    // An explicit SBR/PS wrapper can contain an AAC-LC core.
+    if asc.extension_audio_object_type == AudioObjectType::SBR
+        || !supports_aac_preview_profile(asc.audio_object_type)
+    {
+        return Some(TrackCapabilityReason::UnsupportedAacProfile);
+    }
+    // Configuration 0 requires a program config element, unsupported even for stereo.
+    if !matches!(asc.channel_configuration, 1 | 2) {
+        return Some(TrackCapabilityReason::UnsupportedAacChannels {
+            configuration: asc.channel_configuration,
+        });
+    }
+    if matches!(&asc.specific_config, SpecificConfig::Ga(ga) if ga.frame_length_flag) {
+        return Some(TrackCapabilityReason::UnsupportedAacFrameLength);
+    }
+    None
+}
+
+pub fn supports_opus_preview(mapping_family: u8) -> bool {
+    mapping_family == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +480,12 @@ pub struct MediaTrack {
     pub height: Option<u32>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_track_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_packet: Option<PacketId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_info: Option<TrackContainerInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -603,6 +858,15 @@ impl SignalingEvent {
     }
 }
 
+/// Descriptive keyframe-interval statistics for one video track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackGopStats {
+    pub keyframe_count: usize,
+    pub interval_count: usize,
+    pub min_interval_ms: Option<i64>,
+    pub max_interval_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub format: InputFormat,
@@ -613,6 +877,20 @@ pub struct SessionSummary {
     pub packet_count: usize,
     pub error_count: usize,
     pub warning_count: usize,
+    #[serde(default)]
+    pub info_count: usize,
+}
+
+impl SessionSummary {
+    #[inline]
+    pub const fn actionable_count(&self) -> usize {
+        self.error_count + self.warning_count
+    }
+
+    #[inline]
+    pub const fn diagnostic_count(&self) -> usize {
+        self.error_count + self.warning_count + self.info_count
+    }
 }
 
 /// Complete analyzed stream session combining the immutable mmap [`ByteSource`] with indexed
@@ -714,6 +992,17 @@ impl AnalysisSession {
     pub fn with_origin(mut self, origin: SessionOrigin) -> Self {
         self.origin = origin;
         self
+    }
+
+    /// Replace diagnostics and rebuild all derived diagnostic indexes and cached groups.
+    pub fn set_diagnostics(&mut self, diagnostics: SnapshotVec<DiagnosticIssue>) {
+        self.index.replace_issues(diagnostics.iter());
+        self.index
+            .rebuild_groups(&diagnostics, &self.frames, &self.packets);
+        self.summary.error_count = self.index.error_count();
+        self.summary.warning_count = self.index.warning_count();
+        self.summary.info_count = self.index.info_count();
+        self.diagnostics = diagnostics;
     }
 
     #[inline]

@@ -111,6 +111,7 @@ async fn build_test_session(
         dtls_setup,
         extmap: Default::default(),
         transport_cc: false,
+        rtcp_rsize: false,
         msid_semantic: webrtc_formats::sdp_extension::rfc8830::MsidSemantic::wms_empty(),
         video: None,
         audio: None,

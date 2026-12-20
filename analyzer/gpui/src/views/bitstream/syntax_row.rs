@@ -1,4 +1,5 @@
 use super::*;
+use rust_i18n::t;
 
 pub(super) fn render_syntax_row(
     services: &AppServices,
@@ -50,13 +51,18 @@ pub(super) fn render_syntax_row(
     let is_payload = view.transport_payload() == Some(nid) && row.has_children;
     let value = if is_payload {
         let unit = if tab.session.format == analyzer_core::InputFormat::Mp4 {
-            "MP4 box"
+            "MP4 box".into()
         } else {
-            "FLV 包"
+            t!("bitstream_flv")
         };
-        format!("{} 个 {unit}", view.transport_packet_nodes().count())
+        t!(
+            "bitstream_units",
+            unit = unit,
+            count = view.transport_packet_nodes().count()
+        )
+        .into_owned()
     } else if let Some((_, false)) = packet {
-        "跨分块".to_owned()
+        t!("bitstream_spans").into_owned()
     } else if is_scope {
         String::new()
     } else {
@@ -64,7 +70,7 @@ pub(super) fn render_syntax_row(
     };
     let meaning = node.meaning.as_deref().unwrap_or("").to_owned();
     let pos = if bits == 0 {
-        "派生值".into()
+        t!("bitstream_derived").into()
     } else {
         format!("{offset} · {length} · {bits} bits")
     };
@@ -185,9 +191,9 @@ pub(super) fn render_syntax_row(
                     .id(("pin-node", row_id))
                     .role(gpui::Role::Button)
                     .aria_label(if ctx_pinned {
-                        "取消关注字段"
+                        t!("bitstream_unwatch_field")
                     } else {
-                        "关注字段"
+                        t!("bitstream_watch_field")
                     })
                     .flex_none()
                     .size(m.icon + px(2.))
@@ -208,11 +214,11 @@ pub(super) fn render_syntax_row(
                     )
                     .hover(|el| el.opacity(1.).text_color(colors::accent()))
                     .tooltip(move |w, cx| {
-                        Tooltip::new(if ctx_pinned {
-                            "取消关注字段"
+                        Tooltip::new(gpui::SharedString::from(if ctx_pinned {
+                            t!("bitstream_unwatch_field")
                         } else {
-                            "关注字段"
-                        })
+                            t!("bitstream_watch_field")
+                        }))
                         .build(w, cx)
                     })
                     .on_click(move |_, w, cx| {
@@ -257,9 +263,9 @@ pub(super) fn render_syntax_row(
             let watch_path = ctx_path.clone();
             menu = menu.item(
                 PopupMenuItem::new(if ctx_pinned {
-                    "取消关注字段"
+                    t!("bitstream_unwatch_field")
                 } else {
-                    "关注字段"
+                    t!("bitstream_watch_field")
                 })
                 .on_click(move |_, w, cx| {
                     svc_w.dispatch(AppCommand::ToggleWatchPath(watch_path.clone()), Some(w), cx);
@@ -268,12 +274,14 @@ pub(super) fn render_syntax_row(
             let copy_path = ctx_path.clone();
             let copy_val = ctx_val.clone();
             menu.item(
-                PopupMenuItem::new("复制字段路径").on_click(move |_, _, cx| {
+                PopupMenuItem::new(t!("bitstream_copy_path")).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                 }),
             )
-            .item(PopupMenuItem::new("复制字段值").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-            }))
+            .item(
+                PopupMenuItem::new(t!("bitstream_copy_value")).on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                }),
+            )
         })
 }

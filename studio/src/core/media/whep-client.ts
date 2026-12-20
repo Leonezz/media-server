@@ -6,7 +6,7 @@ import {
   validSegment,
   type PlaybackOptions,
   type StreamTarget,
-} from './media-request';
+} from './media-request.ts';
 import {
   applyVideoCodecPreference,
   getSupportedWebRtcVideoCodecs,
@@ -14,7 +14,7 @@ import {
   openWebRtcResource,
   signalingRequest,
   waitIceGatheringComplete,
-} from './webrtc-utils';
+} from './webrtc-utils.ts';
 
 export interface WhepLayerSelectionInfo {
   active_layer?: string;

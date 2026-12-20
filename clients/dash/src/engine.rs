@@ -446,7 +446,8 @@ impl DashPullEngine {
                 .as_mut()
                 .and_then(switch::PendingLayer::probe)
         {
-            probe.note_init_fetched(url, &self.primary.demux);
+            let audio_demux = self.audio.as_ref().map(|a| &a.demux);
+            probe.note_init_fetched(url, &self.primary.demux, audio_demux);
             return;
         }
         if let Some(track) = self.track_mut(role) {

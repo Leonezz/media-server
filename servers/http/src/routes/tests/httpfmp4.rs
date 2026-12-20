@@ -107,6 +107,7 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
         httpfmp4_config: Default::default(),
+        httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
 
     let wire = build_cmaf_vp8_aac_wire();
@@ -590,4 +591,108 @@ async fn httpfmp4_every_keyframe_and_low_latency_follow_engine_deadlines() {
     drop(remaining_stream);
     pub_ll.close().await.unwrap();
     center_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_center_times_out_fmp4_subscribe_with_503_and_respects_shorter_grant() {
+    use axum::response::IntoResponse;
+    use yams_diagnostics::find_source;
+
+    #[derive(Debug)]
+    struct ExpiringGrant(Duration);
+    impl server_utils::auth::Authenticator for ExpiringGrant {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a server_utils::auth::AuthRequest<'_>,
+        ) -> server_utils::auth::AuthFuture<'a> {
+            let ttl = self.0;
+            Box::pin(async move {
+                Ok(server_utils::auth::Identity {
+                    subject: server_utils::auth::Subject::Authenticated {
+                        issuer: "test".into(),
+                        id: "u".into(),
+                    },
+                    expires_at: Some(tokio::time::Instant::now() + ttl),
+                })
+            })
+        }
+    }
+    impl server_utils::auth::AccessPolicy for ExpiringGrant {
+        fn evaluate(
+            &self,
+            _: server_utils::auth::PolicyInput<'_>,
+        ) -> Result<server_utils::auth::Decision, server_utils::auth::AuthError> {
+            Ok(server_utils::auth::Decision::Allow(Default::default()))
+        }
+    }
+
+    let _center = StreamCenter::new();
+    let id = StreamIdentifier::new("live".into(), "stalled_fmp4".into()).unwrap();
+    let auth = authorize(
+        &AdmissionService::local_development(),
+        RequestMeta::new(
+            AuthProtocol::HttpFmp4,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+        ),
+        PlayIntent {
+            stream: id.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let err = HttpFmp4Session::new(HttpFmp4SessionConfig::default(), _center.handle(), auth)
+        .into_body_stream()
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, HttpFmp4SessionError::ControlTimeout(_)));
+    assert!(find_source::<tokio::time::error::Elapsed>(&err).is_some());
+    let http = crate::errors::HttpServerError::from(err);
+    assert_eq!(http.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(http.reason().code(), "http.fmp4.subscribe_timeout");
+    assert_eq!(
+        http.into_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let output = logs.contents();
+    assert_eq!(output.lines().count(), 1, "{output}");
+    assert!(
+        output.contains("WARN") && output.contains("http.fmp4.subscribe_timeout"),
+        "{output}"
+    );
+
+    let short_auth = AdmissionService::new(
+        Arc::new(ExpiringGrant(Duration::from_secs(1))),
+        Arc::new(ExpiringGrant(Duration::from_secs(1))),
+    );
+    let auth = authorize(
+        &short_auth,
+        RequestMeta::new(AuthProtocol::HttpFmp4, None, None),
+        PlayIntent {
+            stream: id,
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let err = HttpFmp4Session::new(HttpFmp4SessionConfig::default(), _center.handle(), auth)
+        .into_body_stream()
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, HttpFmp4SessionError::Forbidden));
 }

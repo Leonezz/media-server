@@ -18,11 +18,11 @@ use crate::{
             synthetic::spawn_synthetic_source,
         },
     },
-    target::{Direction, detect_protocol},
+    target::{Direction, resolve_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
-    let protocol = detect_protocol(&args.target, args.protocol, Direction::Push)?;
+    let protocol = resolve_protocol(&args.target, args.protocol, Direction::Push)?;
     let input = match args.source {
         PushSourceKind::Synthetic => None,
         PushSourceKind::Flv | PushSourceKind::Mp4 => args.input.as_deref().map(Path::new),

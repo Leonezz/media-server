@@ -4,7 +4,8 @@ pub mod errors;
 
 pub use capture::{
     CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol, LiveStatus,
-    open_recording, open_recording_observed, redact_url,
+    LiveUrlResolution, open_recording, open_recording_observed, redact_url, resolve_protocol,
+    resolve_url_for_ui,
 };
 pub use errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResult};
 
@@ -378,11 +379,11 @@ mod tests {
 
     #[test]
     fn rejected_captures_share_a_typed_cause_without_copying_or_rewriting_peer_text() {
-        for (ext, variant) in [
-            ("flv", "HttpFlv"),
-            ("m4s", "HttpFmp4"),
-            ("m3u8", "Hls"),
-            ("mpd", "Dash"),
+        for (protocol, ext, variant) in [
+            (LiveProtocol::HttpFlv, "flv", "HttpFlv"),
+            (LiveProtocol::HttpFmp4, "m4s", "HttpFmp4"),
+            (LiveProtocol::Hls, "m3u8", "Hls"),
+            (LiveProtocol::Dash, "mpd", "Dash"),
         ] {
             let response = Bytes::from_static(
                 b"HTTP/1.1 403 PRIVATE_RESPONSE\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -391,7 +392,14 @@ mod tests {
             // expand the redaction marker when a value also appeared in it.
             let url =
                 serve_http(response).replace(".flv?", &format!(".{ext}?")) + &"&k=e".repeat(32);
-            let handle = LiveCaptureHandle::start(url).unwrap();
+            let handle = LiveCaptureHandle::start_with_options(
+                url,
+                CaptureOptions {
+                    protocol: Some(protocol),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             wait_for_eof(&handle);
             assert_eq!(
                 handle.status(),
@@ -579,7 +587,14 @@ mod tests {
     #[test]
     fn live_httpflv_keeps_headers_and_body_separate_from_reports_and_export() {
         let bytes = sample_flv();
-        let handle = LiveCaptureHandle::start(serve_flv(bytes.clone())).unwrap();
+        let handle = LiveCaptureHandle::start_with_options(
+            serve_flv(bytes.clone()),
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFlv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         wait_for_eof(&handle);
         handle.stop_and_wait(Duration::from_secs(1)).unwrap();
         let status = handle.status();
@@ -674,8 +689,15 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let handle =
-                LiveCaptureHandle::start_with_limits(serve_flv(sample_flv()), limits).unwrap();
+            let handle = LiveCaptureHandle::start_with_options(
+                serve_flv(sample_flv()),
+                CaptureOptions {
+                    protocol: Some(LiveProtocol::HttpFlv),
+                    limits,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             wait_for_eof(&handle);
             assert!(matches!(
                 handle.status(),
@@ -689,10 +711,14 @@ mod tests {
         // Stop mid-stream and re-index the retained prefix. A limit must not
         // truncate a tag or discard a complete tag already in the pending batch.
         let bytes = sample_flv();
-        let handle = LiveCaptureHandle::start_with_limits(
+        let handle = LiveCaptureHandle::start_with_options(
             serve_flv(bytes.clone()),
-            CaptureLimits {
-                max_records: 8,
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFlv),
+                limits: CaptureLimits {
+                    max_records: 8,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -765,11 +791,26 @@ mod tests {
             ),
             "rtsp://[::1]:8554"
         );
-        let err = LiveProtocol::from_url("bad secret").unwrap_err();
+        let err = resolve_protocol("bad secret", None).unwrap_err();
         assert!(!err.to_string().contains("secret"));
         assert!(yams_diagnostics::find_source::<url::ParseError>(&err).is_some());
-        let err = LiveProtocol::from_url("secret://example.org/private").unwrap_err();
+        let err = resolve_protocol("secret://example.org/private", None).unwrap_err();
         assert!(matches!(err, LiveCaptureError::UnsupportedScheme));
+        assert!(!format!("{err:?} {}", err.public_message()).contains("secret"));
+        let err = resolve_protocol("https://user:secret@example.org/private", None).unwrap_err();
+        assert!(matches!(err, LiveCaptureError::ProtocolRequired));
+        assert!(!format!("{err:?} {}", err.public_message()).contains("secret"));
+        let err = resolve_protocol(
+            "secret://user:secret@example.org/private",
+            Some(LiveProtocol::HttpFlv),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            LiveCaptureError::ProtocolSchemeMismatch {
+                protocol: LiveProtocol::HttpFlv
+            }
+        ));
         assert!(!format!("{err:?} {}", err.public_message()).contains("secret"));
         assert!(!redact_url("bad secret").contains("secret"));
     }
@@ -857,7 +898,14 @@ mod tests {
                     serve_flv(flv.clone())
                 }
             };
-            let full = LiveCaptureHandle::start(serve()).unwrap();
+            let full = LiveCaptureHandle::start_with_options(
+                serve(),
+                CaptureOptions {
+                    protocol: Some(LiveProtocol::HttpFlv),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             wait_for_eof(&full);
             assert!(matches!(full.status(), LiveStatus::Stopped { .. }));
             let full = full.snapshot();
@@ -866,6 +914,7 @@ mod tests {
             let stripped = LiveCaptureHandle::start_with_options(
                 serve(),
                 CaptureOptions {
+                    protocol: Some(LiveProtocol::HttpFlv),
                     limits: exact,
                     strip_transport: true,
                 },
@@ -891,7 +940,15 @@ mod tests {
                 assert_eq!(packet, &expected);
             }
 
-            let bounded = LiveCaptureHandle::start_with_limits(serve(), exact).unwrap();
+            let bounded = LiveCaptureHandle::start_with_options(
+                serve(),
+                CaptureOptions {
+                    protocol: Some(LiveProtocol::HttpFlv),
+                    limits: exact,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             wait_for_eof(&bounded);
             assert!(matches!(
                 bounded.status(),
@@ -902,6 +959,7 @@ mod tests {
             let short = LiveCaptureHandle::start_with_options(
                 serve(),
                 CaptureOptions {
+                    protocol: Some(LiveProtocol::HttpFlv),
                     limits: CaptureLimits {
                         max_bytes: flv.len() - 1,
                         ..exact
@@ -931,7 +989,14 @@ mod tests {
         let mut flv = sample_flv().to_vec();
         let empty_tag = [8, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0xaf, 0, 0, 0, 0, 13];
         flv.splice(13..13, empty_tag);
-        let handle = LiveCaptureHandle::start(serve_http(chunked_response(&flv).into())).unwrap();
+        let handle = LiveCaptureHandle::start_with_options(
+            serve_http(chunked_response(&flv).into()),
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFlv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         wait_for_eof(&handle);
         handle.stop_and_wait(Duration::from_secs(1)).unwrap();
         let live = handle.snapshot();
@@ -954,7 +1019,14 @@ mod tests {
     fn chunked_http_is_lossless_in_wire_order_even_across_flv_tag_boundaries() {
         let flv = sample_flv();
         let wire = chunked_response(&flv);
-        let handle = LiveCaptureHandle::start(serve_http(wire.clone().into())).unwrap();
+        let handle = LiveCaptureHandle::start_with_options(
+            serve_http(wire.clone().into()),
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFlv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         wait_for_eof(&handle);
         handle.stop_and_wait(Duration::from_secs(1)).unwrap();
         let session = handle.snapshot();
@@ -1176,6 +1248,7 @@ mod tests {
                 let handle = LiveCaptureHandle::start_with_options(
                     serve_http(response.clone()),
                     CaptureOptions {
+                        protocol: Some(LiveProtocol::HttpFlv),
                         strip_transport,
                         ..Default::default()
                     },
@@ -1217,7 +1290,14 @@ mod tests {
         for partial in ["4;ext", "4\r\nFL", "4\r\nFLV\x01\r", "0\r\nX-Key: value\r"] {
             let response =
                 format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{partial}");
-            let handle = LiveCaptureHandle::start(serve_http(response.into())).unwrap();
+            let handle = LiveCaptureHandle::start_with_options(
+                serve_http(response.into()),
+                CaptureOptions {
+                    protocol: Some(LiveProtocol::HttpFlv),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             wait_for_eof(&handle);
             assert!(matches!(handle.status(), LiveStatus::Failed(_)));
             let session = handle.snapshot();
@@ -1418,7 +1498,14 @@ mod tests {
         let expected = AnalysisSession::from_bytes("expected.flv", bytes.clone(), None).unwrap();
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/stream.flv", server.local_addr().unwrap());
-        let handle = LiveCaptureHandle::start(url).unwrap();
+        let handle = LiveCaptureHandle::start_with_options(
+            url,
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFlv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         server.set_nonblocking(true).unwrap();
         let timeout = Duration::from_secs(5);
         let start = Instant::now();
@@ -1490,10 +1577,13 @@ mod tests {
     #[test]
     fn interrupted_connection_stops_without_waiting_for_a_response() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let handle = LiveCaptureHandle::start(format!(
-            "http://{}/held.flv",
-            listener.local_addr().unwrap()
-        ))
+        let handle = LiveCaptureHandle::start_with_options(
+            format!("http://{}/held.flv", listener.local_addr().unwrap()),
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFlv),
+                ..Default::default()
+            },
+        )
         .unwrap();
         handle.set_paused(true);
         assert!(handle.snapshot_if_changed(0).is_none());
@@ -1705,7 +1795,7 @@ mod tests {
 
     #[test]
     fn out_of_order_lineage_links_many_to_many_across_snapshots() {
-        let (_, format) = LiveProtocol::from_url("rtmp://localhost/test").unwrap();
+        let (_, format) = resolve_protocol("rtmp://localhost/test", None).unwrap();
         assert_eq!(format, InputFormat::Unknown);
         let mut acc = accumulator::LiveSessionAccumulator::new("live", format);
         let now = Instant::now();

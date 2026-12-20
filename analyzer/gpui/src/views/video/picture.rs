@@ -1,5 +1,6 @@
 //! Image placement, hit testing and pointer gestures share the same viewport.
 use super::*;
+use rust_i18n::t;
 
 pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
     let store = services.engine.read(cx);
@@ -27,7 +28,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::danger())
-                        .child("当前画面无法解码"),
+                        .child(t!("pair_failed")),
                 )
                 .child(
                     div()
@@ -43,7 +44,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                 .when_some(key_opt, |el, key_id| {
                     el.child(
                         Button::new("jump-nearest-idr")
-                            .label(format!("查看最近的关键帧 #{}", key_id.0))
+                            .label(t!("pair_keyframe", frame = key_id.0).into_owned())
                             .xsmall()
                             .primary()
                             .on_click(move |_ev, window, cx| {
@@ -82,7 +83,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
         None => div()
             .text_xs()
             .text_color(colors::text_muted())
-            .child("正在解码视频帧…")
+            .child(t!("pair_loading"))
             .into_any_element(),
     }
 }

@@ -7,7 +7,7 @@ use analyzer_core::{
 };
 use codec_opus::{
     OPUS_SAMPLE_RATE_HZ,
-    head::{OpusChannelMapping, OpusHead, Q7_8Db},
+    head::{OpusHead, Q7_8Db},
     packet::{MAX_CODED_FRAME_LEN, OpusPacket, OpusPacketSummary},
 };
 use tokio_util::bytes::Bytes;
@@ -118,7 +118,7 @@ fn layout(
     if header.is_corrupted {
         return Err(AudioIssue::InvalidHeader(header.id.0));
     }
-    if !matches!(head.channel_mapping, OpusChannelMapping::Family0) {
+    if !analyzer_core::model::supports_opus_preview(head.channel_mapping.family()) {
         return Err(AudioIssue::Unsupported(
             "Only mono and stereo Opus streams are supported",
         ));

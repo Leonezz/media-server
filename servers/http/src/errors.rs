@@ -75,6 +75,7 @@ fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
         Center(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
+        | HttpFlvSessionError::ControlTimeout(_)
         | HttpFlvSessionError::LookaheadOverflow(_) => StatusCode::SERVICE_UNAVAILABLE,
         Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
         NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
@@ -92,6 +93,7 @@ fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
         E::StreamCenterError(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
+        | E::ControlTimeout(_)
         | E::LookaheadOverflow(_)
         | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
@@ -115,6 +117,7 @@ fn ingest_status(value: &CmafIngestSessionError) -> StatusCode {
         E::StreamCenterError(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
+        | E::ControlTimeout(_)
         | E::PublishClosed
         | E::PublishFull => StatusCode::SERVICE_UNAVAILABLE,
         E::InvalidStream(_) | E::Mp4AdapterError(_) | E::BodyRead(_) => StatusCode::BAD_REQUEST,
@@ -137,6 +140,8 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
         E::StreamCenterError(
             StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
         )
+        | E::ControlTimeout(_)
+        | E::SubscribeTimeout(_)
         | E::LookaheadOverflow(_)
         | E::InitTimeout
         | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
@@ -211,8 +216,17 @@ impl HttpServerError {
         }
         match self {
             Self::DiscoveryClosed(_) => reason!("http.discovery_closed"),
+            Self::Flv(HttpFlvSessionError::ControlTimeout(err)) => {
+                err.diagnostic_or("http.flv.subscribe_timeout")
+            }
             Self::Flv(_) => reason!("http.flv"),
+            Self::Fmp4(HttpFmp4SessionError::ControlTimeout(err)) => {
+                err.diagnostic_or("http.fmp4.subscribe_timeout")
+            }
             Self::Fmp4(_) => reason!("http.fmp4"),
+            Self::Ingest(CmafIngestSessionError::ControlTimeout(err)) => {
+                err.diagnostic_or("cmaf.publish_timeout")
+            }
             Self::Ingest(CmafIngestSessionError::BodyRead(_)) => reason!("cmaf.read_body"),
             Self::Ingest(CmafIngestSessionError::PublishClosed) => reason!("publication.closed"),
             Self::Ingest(CmafIngestSessionError::PublishFull) => reason!("publication.full"),
@@ -221,6 +235,12 @@ impl HttpServerError {
             }
             Self::Ingest(_) => reason!("cmaf.ingest"),
             Self::DashManifest(error) => error.diagnostic_or("dash.manifest"),
+            Self::Packager(CmafPackagerError::ControlTimeout(err)) => {
+                err.diagnostic_or("cmaf.describe_timeout")
+            }
+            Self::Packager(CmafPackagerError::SubscribeTimeout(err)) => {
+                err.diagnostic_or("cmaf.subscribe_timeout")
+            }
             Self::Packager(_) => reason!("cmaf.package"),
             Self::SignalingBody(_) => match self.status() {
                 StatusCode::PAYLOAD_TOO_LARGE => reason!("http.body_limit"),
@@ -283,8 +303,24 @@ impl IntoResponse for HttpServerError {
             }
             // The worker already reported this instance. All its waiting readers wake together.
             Self::Packager(
-                CmafPackagerError::Worker(_) | CmafPackagerError::LookaheadOverflow(_),
+                CmafPackagerError::Worker(_)
+                | CmafPackagerError::LookaheadOverflow(_)
+                | CmafPackagerError::SubscribeTimeout(_),
             ) => status.into_response(),
+            Self::Flv(HttpFlvSessionError::ControlTimeout(_))
+            | Self::Fmp4(HttpFmp4SessionError::ControlTimeout(_))
+            | Self::Ingest(CmafIngestSessionError::ControlTimeout(_))
+            | Self::Packager(CmafPackagerError::ControlTimeout(_)) => {
+                log_failure!(
+                    WARN,
+                    "http.respond",
+                    &self,
+                    self.reason(),
+                    "HTTP stream center control request timed out",
+                    status = status.as_u16()
+                );
+                status.into_response()
+            }
             _ => {
                 if status == StatusCode::INTERNAL_SERVER_ERROR {
                     log_failure!(

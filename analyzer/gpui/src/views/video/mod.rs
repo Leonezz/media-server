@@ -7,8 +7,11 @@ mod matrix;
 mod paired;
 mod picture;
 mod probe;
+use std::borrow::Cow;
+
 use picture::{render_image_frame, render_viewport_content, update_video};
 use probe::render_probe_and_histogram;
+use rust_i18n::t;
 mod prediction;
 mod reconstruction;
 mod references;
@@ -76,10 +79,10 @@ impl StagePresenter for VideoStagePresenter {
 fn channels(services: &AppServices, selected: ChannelView) -> impl IntoElement {
     let svc = services.clone();
     let choices = [
-        (ChannelView::Rgb, "RGB", "RGB · BT.709 有限范围"),
-        (ChannelView::LumaY, "Y", "Y · 亮度"),
-        (ChannelView::ChromaU, "Cb", "Cb · 蓝色色差（伪彩色）"),
-        (ChannelView::ChromaV, "Cr", "Cr · 红色色差（伪彩色）"),
+        (ChannelView::Rgb, "RGB", t!("canvas_rgb")),
+        (ChannelView::LumaY, "Y", t!("canvas_luma")),
+        (ChannelView::ChromaU, "Cb", t!("canvas_cb")),
+        (ChannelView::ChromaV, "Cr", t!("canvas_cr")),
     ];
     let label = choices
         .iter()
@@ -88,9 +91,9 @@ fn channels(services: &AppServices, selected: ChannelView) -> impl IntoElement {
     tool("picture-channel")
         .label(label)
         .dropdown_caret(true)
-        .tooltip("切换显示通道")
+        .tooltip(t!("canvas_channel"))
         .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
-            for (target, _, name) in choices {
+            for (target, _, name) in choices.iter().cloned() {
                 let engine = svc.engine.clone();
                 menu = menu.item(
                     PopupMenuItem::new(name)
@@ -111,11 +114,11 @@ fn zoom_btn(
     icon: IconName,
     id: &'static str,
     factor: f32,
-    tooltip: &'static str,
+    tooltip: Cow<'static, str>,
     action: &'static dyn gpui::Action,
 ) -> Button {
     let viewport = services.viewport.clone();
-    crate::components::icon_button(id, icon, tooltip)
+    crate::components::icon_button(id, icon, tooltip.clone())
         .tooltip_with_action(tooltip, action, Some("AnalyzerWorkbench"))
         .on_click(move |_ev, _w, cx| {
             viewport.update(cx, |state, cx| {
@@ -134,20 +137,23 @@ fn zoom_controls(services: &AppServices, zoom: Option<f32>, decoded: bool) -> gp
             IconName::Minus,
             "zoom-out",
             1. / 1.25,
-            "缩小",
+            t!("canvas_out"),
             &ZoomOut,
         ))
         .child(
             crate::components::choice("zoom-reset", zoom.is_none())
-                .label(zoom.map_or_else(|| "适应".to_owned(), |z| format!("{:.0}%", z * 100.)))
-                .tooltip_with_action("适应画布并居中", &ResetZoom, Some("AnalyzerWorkbench"))
+                .label(zoom.map_or_else(
+                    || t!("canvas_fit").into_owned(),
+                    |z| format!("{:.0}%", z * 100.),
+                ))
+                .tooltip_with_action(t!("canvas_fit_hint"), &ResetZoom, Some("AnalyzerWorkbench"))
                 .on_click(move |_, _, cx| update_video(&reset, cx, VideoViewport::fit)),
         )
         .child(
             crate::components::choice("zoom-actual", zoom == Some(1.))
                 .label("1:1")
                 .disabled(!decoded)
-                .tooltip("原始像素大小，居中已锁定的取样点")
+                .tooltip(t!("canvas_original"))
                 .on_click(move |_, _, cx| update_video(&actual, cx, VideoViewport::actual_size)),
         )
         .child(zoom_btn(
@@ -155,7 +161,7 @@ fn zoom_controls(services: &AppServices, zoom: Option<f32>, decoded: bool) -> gp
             IconName::Plus,
             "zoom-in",
             1.25,
-            "放大",
+            t!("canvas_in"),
             &ZoomIn,
         ))
 }
@@ -211,10 +217,10 @@ fn picture_header(
         .when_some(track, |el, tid| {
             el.child(
                 tool("vid-units")
-                    .label("码流结构")
+                    .label(t!("canvas_bitstream"))
                     .icon(IconName::FileCode)
                     .dropdown_caret(true)
-                    .tooltip("查看轨道配置、所在记录或 NAL 单元")
+                    .tooltip(t!("canvas_syntax"))
                     .dropdown_menu_with_anchor(gpui::Anchor::BottomRight, move |mut menu, _, _| {
                         let item = |title: String, anchor| {
                             let target = table.clone();
@@ -230,8 +236,14 @@ fn picture_header(
                             })
                         };
                         menu = menu
-                            .item(item("轨道配置".into(), EntityAnchor::TrackConfig(tid)))
-                            .item(item(format!("全部结构 #{}", id.0), EntityAnchor::Frame(id)));
+                            .item(item(
+                                t!("export_track_config").into(),
+                                EntityAnchor::TrackConfig(tid),
+                            ))
+                            .item(item(
+                                t!("canvas_full", frame = id.0).into_owned(),
+                                EntityAnchor::Frame(id),
+                            ));
                         for (key, label) in &nals {
                             menu = menu.item(item(label.clone(), EntityAnchor::SubUnit(*key)));
                         }
@@ -245,11 +257,13 @@ fn picture_header(
             } else {
                 Some(analyzer_app::VideoComparison::Pinned(id))
             };
-            let label =
-                pinned.map_or_else(|| "固定对照".into(), |id| format!("取消固定 #{}", id.0));
+            let label = pinned.map_or_else(
+                || t!("canvas_pin").into(),
+                |id| t!("top_unpin", frame = id.0).into_owned(),
+            );
             el.child(
                 toggle(tool("pin-picture").label(label), pinned.is_some())
-                    .tooltip("固定当前帧，切换到同一轨道的另一帧后在相同坐标对照")
+                    .tooltip(t!("canvas_pin_hint"))
                     .on_click(move |_, w, cx| {
                         svc.dispatch(AppCommand::SetVideoComparison(comparison), Some(w), cx)
                     }),
@@ -284,7 +298,7 @@ fn render_video_stage(
     {
         body = body.child(references::render_graph(services, tab, scene, lane, cx));
     } else if let Some(reason) = tab.session.reference_error(frame_id) {
-        let text = format!("无法还原引用关系 · {reason}");
+        let text = t!("canvas_ref_error", reason = reason).into_owned();
         body = body.child(
             crate::components::readout("video-reference-error", text.clone())
                 .flex_none()
@@ -326,7 +340,7 @@ fn render_video_stage(
             crate::components::readout("video-blocks-unavailable", reason.clone())
                 .text_xs()
                 .text_color(colors::text_secondary())
-                .child("无块数据")
+                .child(t!("canvas_no_blocks"))
                 .tooltip(move |w, cx| Tooltip::new(reason.clone()).build(w, cx)),
         );
     }
@@ -341,11 +355,15 @@ fn render_video_stage(
                 crate::components::icon_button(
                     "hist-toggle",
                     IconName::ChartColumn,
-                    "亮度或色度直方图",
+                    t!("canvas_histogram"),
                 ),
                 vp.show_histogram,
             )
-            .tooltip_with_action("切换直方图", &ToggleHistogram, Some("AnalyzerWorkbench"))
+            .tooltip_with_action(
+                t!("canvas_toggle_histogram"),
+                &ToggleHistogram,
+                Some("AnalyzerWorkbench"),
+            )
             .on_click(move |_, _, cx| {
                 hist.update(cx, |v, cx| {
                     v.show_histogram = !v.show_histogram;

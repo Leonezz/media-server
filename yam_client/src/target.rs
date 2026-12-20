@@ -2,10 +2,7 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use client_utils::{
     auth::ClientAuth,
-    http::{
-        DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMediaRoute,
-        HttpMethod,
-    },
+    http::{DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod},
     tap::NoopTap,
     tls::ClientTlsConfig,
 };
@@ -40,6 +37,40 @@ pub enum ProtocolKind {
     Whep,
     MoqRawQuic,
     MoqWebTransport,
+}
+
+impl ProtocolKind {
+    pub fn accepts_scheme(self, scheme: &str) -> bool {
+        match self {
+            Self::Rtmp => matches!(scheme, "rtmp" | "rtmps"),
+            Self::Rtsp => matches!(scheme, "rtsp" | "rtsps"),
+            Self::HttpFlv
+            | Self::Httpfmp4
+            | Self::Hls
+            | Self::Dash
+            | Self::Cmaf
+            | Self::Whip
+            | Self::Whep => matches!(scheme, "http" | "https"),
+            Self::MoqRawQuic => matches!(scheme, "moqt" | "moq" | "quic"),
+            Self::MoqWebTransport => matches!(scheme, "https" | "wt"),
+        }
+    }
+
+    pub const fn expected_schemes(self) -> &'static str {
+        match self {
+            Self::Rtmp => "rtmp:// or rtmps://",
+            Self::Rtsp => "rtsp:// or rtsps://",
+            Self::HttpFlv
+            | Self::Httpfmp4
+            | Self::Hls
+            | Self::Dash
+            | Self::Cmaf
+            | Self::Whip
+            | Self::Whep => "http:// or https://",
+            Self::MoqRawQuic => "moqt://, moq://, or quic://",
+            Self::MoqWebTransport => "https:// or wt://",
+        }
+    }
 }
 
 impl From<ProtocolChoice> for ProtocolKind {
@@ -90,46 +121,54 @@ pub fn validate_protocol_direction(
     }
 }
 
-pub fn detect_protocol(
+pub fn resolve_protocol(
     raw_url: &str,
-    override_kind: Option<ProtocolChoice>,
+    explicit: Option<ProtocolChoice>,
     direction: Direction,
 ) -> ClientResult<ProtocolKind> {
-    if let Some(kind) = override_kind {
-        return validate_protocol_direction(kind.into(), direction);
-    }
     let url = Url::parse(raw_url)?;
-    let detected = match url.scheme() {
+    if let Some(choice) = explicit {
+        let kind = validate_protocol_direction(choice.into(), direction)?;
+        if !kind.accepts_scheme(url.scheme()) {
+            return Err(ClientError::InvalidArgument(format!(
+                "protocol {kind:?} requires a {} URL",
+                kind.expected_schemes()
+            )));
+        }
+        return Ok(kind);
+    }
+    let resolved = match url.scheme() {
         "rtmp" | "rtmps" => ProtocolKind::Rtmp,
         "rtsp" | "rtsps" => ProtocolKind::Rtsp,
         "moqt" | "moq" | "quic" => ProtocolKind::MoqRawQuic,
         "wt" => ProtocolKind::MoqWebTransport,
-        "http" | "https" => match HttpMediaRoute::from_url(&url) {
-            Some(HttpMediaRoute::Flv) => ProtocolKind::HttpFlv,
-            Some(HttpMediaRoute::Fmp4) => ProtocolKind::Httpfmp4,
-            Some(HttpMediaRoute::Cmaf) => match direction {
-                Direction::Push => ProtocolKind::Cmaf,
-                Direction::Pull => ProtocolKind::Httpfmp4,
-            },
-            Some(HttpMediaRoute::Hls) => ProtocolKind::Hls,
-            Some(HttpMediaRoute::Dash) => ProtocolKind::Dash,
-            Some(HttpMediaRoute::Whip) => ProtocolKind::Whip,
-            Some(HttpMediaRoute::Whep) => ProtocolKind::Whep,
-            Some(HttpMediaRoute::MoqWebTransport) => ProtocolKind::MoqWebTransport,
-            None => {
-                return match direction {
-                    Direction::Push => Err(ClientError::InvalidArgument("cannot infer push protocol, pass --protocol whip, --protocol cmaf, or --protocol moq-wt".into())),
-                    Direction::Pull => Err(ClientError::InvalidArgument("cannot infer pull protocol, pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol dash, --protocol whep, or --protocol moq-wt".into())),
-                };
-            }
-        },
+        "http" => {
+            return match direction {
+                Direction::Push => Err(ClientError::InvalidArgument(
+                    "HTTP URLs require an explicit protocol (--protocol / --out-protocol: whip or cmaf)".into(),
+                )),
+                Direction::Pull => Err(ClientError::InvalidArgument(
+                    "HTTP URLs require an explicit protocol (--protocol / --in-protocol: httpflv, httpfmp4, hls, dash, or whep)".into(),
+                )),
+            };
+        }
+        "https" => {
+            return match direction {
+                Direction::Push => Err(ClientError::InvalidArgument(
+                    "HTTPS URLs require an explicit protocol (--protocol / --out-protocol: whip, cmaf, or moq-wt)".into(),
+                )),
+                Direction::Pull => Err(ClientError::InvalidArgument(
+                    "HTTPS URLs require an explicit protocol (--protocol / --in-protocol: httpflv, httpfmp4, hls, dash, whep, or moq-wt)".into(),
+                )),
+            };
+        }
         _ => {
             return Err(ClientError::InvalidArgument(
                 "unsupported URL scheme".into(),
             ));
         }
     };
-    validate_protocol_direction(detected, direction)
+    validate_protocol_direction(resolved, direction)
 }
 
 pub fn build_client_auth(global: &GlobalOpts) -> ClientResult<Option<ClientAuth>> {
@@ -587,196 +626,173 @@ mod tests {
     }
 
     #[test]
-    fn detects_protocols_from_urls_and_overrides() {
+    fn resolves_protocols_from_schemes_and_explicit_flags() {
+        // Non-HTTP schemes resolve uniquely without an explicit protocol flag.
+        for (url, expected) in [
+            ("rtmp://127.0.0.1:1935/live/s", ProtocolKind::Rtmp),
+            ("rtmps://127.0.0.1:1936/live/s", ProtocolKind::Rtmp),
+            ("rtsp://127.0.0.1:8554/live/s", ProtocolKind::Rtsp),
+            ("rtsps://127.0.0.1:8555/live/s", ProtocolKind::Rtsp),
+            ("moqt://127.0.0.1:4443/live/s", ProtocolKind::MoqRawQuic),
+            ("moq://127.0.0.1:4443/live/s", ProtocolKind::MoqRawQuic),
+            ("quic://127.0.0.1:4443/live/s", ProtocolKind::MoqRawQuic),
+            (
+                "wt://127.0.0.1:4443/moq/live/s",
+                ProtocolKind::MoqWebTransport,
+            ),
+        ] {
+            for direction in [Direction::Push, Direction::Pull] {
+                assert_eq!(resolve_protocol(url, None, direction).unwrap(), expected);
+            }
+        }
+
+        // All HTTP(S) URLs reject implicit inference without leaking secrets.
+        for url in [
+            "http://user:pass@127.0.0.1:8000/webrtc/v1/whep/live/whip?token=PRIVATE",
+            "http://127.0.0.1:8000/live_stream/v1/live/PRIVATE.flv?flv=enhanced",
+            "http://127.0.0.1:8000/fmp4/v1/live/PRIVATE.mp4",
+            "http://127.0.0.1:8000/hls/v1/live/PRIVATE/master.m3u8",
+            "http://127.0.0.1:8000/dash/v1/live/PRIVATE/manifest.mpd",
+            "http://127.0.0.1:8000/cmaf/v1/live/PRIVATE",
+            "http://127.0.0.1:8000/webrtc/v1/whip/live/PRIVATE",
+            "https://127.0.0.1:4443/moq/live/PRIVATE?token=secret",
+            "https://127.0.0.1:8443/PRIVATE.m3u8",
+        ] {
+            for direction in [Direction::Push, Direction::Pull] {
+                let err = resolve_protocol(url, None, direction).unwrap_err();
+                assert!(
+                    matches!(err, ClientError::InvalidArgument(_)),
+                    "{url}: {err}"
+                );
+                let rendered = format!("{err} {err:?} {}", err.public_message());
+                for secret in ["PRIVATE", "pass", "token", "secret"] {
+                    assert!(!rendered.contains(secret), "{url}: {rendered}");
+                }
+            }
+        }
+
+        // Issue #154 URL works strictly according to the explicit flag and direction.
+        let whep_whip = "http://127.0.0.1:8000/webrtc/v1/whep/live/whip";
         assert_eq!(
-            detect_protocol("rtmp://127.0.0.1:1935/live/s", None, Direction::Push).unwrap(),
-            ProtocolKind::Rtmp
-        );
-        assert_eq!(
-            detect_protocol("rtsp://127.0.0.1:8554/live/s", None, Direction::Pull).unwrap(),
-            ProtocolKind::Rtsp
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/live_stream/v1/live/s.flv?flv=enhanced",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
-            ProtocolKind::HttpFlv
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/fmp4/v1/live/s.mp4",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
-            ProtocolKind::Httpfmp4
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/hls/v1/live/s/master.m3u8",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
-            ProtocolKind::Hls
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
-            ProtocolKind::Dash
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/cmaf/v1/live/s",
-                None,
-                Direction::Push
-            )
-            .unwrap(),
-            ProtocolKind::Cmaf
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/cmaf/live/index.m3u8",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
-            ProtocolKind::Hls
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/cmaf/live/manifest.mpd",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
-            ProtocolKind::Dash
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/cmaf/v1/live/s",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
-            ProtocolKind::Httpfmp4
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/webrtc/v1/whip/live/s",
-                None,
-                Direction::Push
-            )
-            .unwrap(),
-            ProtocolKind::Whip
-        );
-        assert_eq!(
-            detect_protocol(
-                "http://127.0.0.1:8000/webrtc/v1/whep/live/s",
-                None,
-                Direction::Pull
-            )
-            .unwrap(),
+            resolve_protocol(whep_whip, Some(ProtocolChoice::Whep), Direction::Pull).unwrap(),
             ProtocolKind::Whep
         );
-        assert_eq!(
-            detect_protocol("moqt://127.0.0.1:4443/live/s", None, Direction::Push).unwrap(),
-            ProtocolKind::MoqRawQuic
-        );
-        assert_eq!(
-            detect_protocol("https://127.0.0.1:4443/moq/live/s", None, Direction::Pull).unwrap(),
-            ProtocolKind::MoqWebTransport
-        );
-        assert_eq!(
-            detect_protocol(
+        assert!(resolve_protocol(whep_whip, Some(ProtocolChoice::Whep), Direction::Push).is_err());
+
+        // Explicit flags accept any matching HTTP(S) path regardless of colliding names.
+        for (url, choice, direction, expected) in [
+            (
+                "http://127.0.0.1:8000/hls/whip/camera.mp4",
+                ProtocolChoice::Httpflv,
+                Direction::Pull,
+                ProtocolKind::HttpFlv,
+            ),
+            (
+                "https://127.0.0.1:8443/whep/live/stream.flv",
+                ProtocolChoice::Httpfmp4,
+                Direction::Pull,
+                ProtocolKind::Httpfmp4,
+            ),
+            (
+                "http://127.0.0.1:8000/cmaf/live/camera.mp4",
+                ProtocolChoice::Hls,
+                Direction::Pull,
+                ProtocolKind::Hls,
+            ),
+            (
+                "https://127.0.0.1:8443/hls/live/index.m3u8",
+                ProtocolChoice::Dash,
+                Direction::Pull,
+                ProtocolKind::Dash,
+            ),
+            (
                 "https://127.0.0.1:8443/custom",
-                Some(ProtocolChoice::Whip),
-                Direction::Push
-            )
-            .unwrap(),
-            ProtocolKind::Whip
-        );
-        assert_eq!(
-            detect_protocol("https://host/moq/live/s.mp4", None, Direction::Pull).unwrap(),
-            ProtocolKind::MoqWebTransport
-        );
-        assert!(detect_protocol("http://host/fmp4/v1/live/s.mp4", None, Direction::Push).is_err());
-        for ext in [".fmp4", ".cmfv", ".cmfa", ".cmfs", ".cmf"] {
-            let u = format!("http://127.0.0.1:8000/stream{ext}");
+                ProtocolChoice::Whip,
+                Direction::Push,
+                ProtocolKind::Whip,
+            ),
+            (
+                "http://127.0.0.1:8000/fmp4/v1/live/s.mp4",
+                ProtocolChoice::Cmaf,
+                Direction::Push,
+                ProtocolKind::Cmaf,
+            ),
+            (
+                "https://127.0.0.1:4443/moq/live/s",
+                ProtocolChoice::MoqWt,
+                Direction::Pull,
+                ProtocolKind::MoqWebTransport,
+            ),
+            (
+                "https://127.0.0.1:4443/custom/whip",
+                ProtocolChoice::MoqWt,
+                Direction::Push,
+                ProtocolKind::MoqWebTransport,
+            ),
+        ] {
             assert_eq!(
-                detect_protocol(&u, None, Direction::Pull).unwrap(),
-                ProtocolKind::Httpfmp4
-            );
-            assert_eq!(
-                detect_protocol(&u, None, Direction::Push).unwrap(),
-                ProtocolKind::Cmaf
+                resolve_protocol(url, Some(choice), direction).unwrap(),
+                expected,
+                "{url}"
             );
         }
 
-        // Direction mismatches are rejected upfront!
-        assert!(
-            detect_protocol(
-                "http://127.0.0.1:8000/hls/v1/live/s/master.m3u8",
-                None,
-                Direction::Push
-            )
-            .is_err()
-        );
-        assert!(
-            detect_protocol(
-                "http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd",
-                None,
-                Direction::Push
-            )
-            .is_err()
-        );
-        assert!(
-            detect_protocol(
-                "http://127.0.0.1:8000/fmp4/v1/live/s.mp4",
-                None,
-                Direction::Push
-            )
-            .is_err()
-        );
-        assert!(
-            detect_protocol(
-                "http://127.0.0.1:8000/live_stream/v1/live/s.flv",
-                None,
-                Direction::Push
-            )
-            .is_err()
-        );
-        assert!(
-            detect_protocol(
-                "http://127.0.0.1:8000/webrtc/v1/whep/live/s",
-                None,
-                Direction::Push
-            )
-            .is_err()
-        );
-        assert!(
-            detect_protocol(
-                "http://127.0.0.1:8000/webrtc/v1/whip/live/s",
-                None,
-                Direction::Pull
-            )
-            .is_err()
-        );
-        assert!(
-            detect_protocol(
-                "http://127.0.0.1:8000/cmaf/v1/live/s",
-                Some(ProtocolChoice::Cmaf),
-                Direction::Pull
-            )
-            .is_err()
-        );
+        // Direction mismatches are rejected upfront.
+        for choice in [
+            ProtocolChoice::Httpflv,
+            ProtocolChoice::Httpfmp4,
+            ProtocolChoice::Hls,
+            ProtocolChoice::Dash,
+            ProtocolChoice::Whep,
+        ] {
+            assert!(
+                resolve_protocol("https://127.0.0.1:8443/s", Some(choice), Direction::Push)
+                    .is_err(),
+                "{choice:?}"
+            );
+        }
+        for choice in [ProtocolChoice::Cmaf, ProtocolChoice::Whip] {
+            assert!(
+                resolve_protocol("https://127.0.0.1:8443/s", Some(choice), Direction::Pull)
+                    .is_err(),
+                "{choice:?}"
+            );
+        }
+
+        // Scheme mismatches and unknown schemes are rejected upfront without echoing secrets.
+        for (url, choice, direction) in [
+            (
+                "http://127.0.0.1:4443/PRIVATE",
+                Some(ProtocolChoice::MoqWt),
+                Direction::Pull,
+            ),
+            (
+                "http://127.0.0.1:1935/PRIVATE",
+                Some(ProtocolChoice::Rtmp),
+                Direction::Push,
+            ),
+            (
+                "rtmp://127.0.0.1:1935/PRIVATE",
+                Some(ProtocolChoice::Whip),
+                Direction::Push,
+            ),
+            (
+                "secret://user:pass@host/PRIVATE",
+                Some(ProtocolChoice::Httpflv),
+                Direction::Pull,
+            ),
+            ("secret://user:pass@host/PRIVATE", None, Direction::Pull),
+        ] {
+            let err = resolve_protocol(url, choice, direction).unwrap_err();
+            assert!(
+                matches!(err, ClientError::InvalidArgument(_)),
+                "{url}: {err}"
+            );
+            let rendered = format!("{err} {err:?} {}", err.public_message());
+            for secret in ["secret", "pass", "PRIVATE"] {
+                assert!(!rendered.contains(secret), "{url}: {rendered}");
+            }
+        }
     }
 
     #[test]

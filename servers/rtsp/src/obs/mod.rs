@@ -7,7 +7,8 @@ mod probes;
 
 pub use models::{
     RtspMethodCountersSnapshot, RtspSessionSnapshot, RtspStandardState, RtspTrackDirectionSnapshot,
-    RtspTrackSnapshot, RtspTrackTransportSnapshot,
+    RtspTrackSnapshot, RtspTrackTransportSnapshot, RtspUdpDropReason, RtspUdpDropSample,
+    RtspUdpDropStats,
 };
 pub use node::{RtspSessionNode, RtspTrackObs};
 pub(crate) use probes::RtspResponseObserver;

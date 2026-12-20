@@ -43,6 +43,7 @@ pub struct HttpServerContext {
     pub client_ice_servers: Vec<IceServerConfig>,
     pub cmaf_packager: CmafPackagerManager,
     pub httpfmp4_config: HttpFmp4SessionConfig,
+    pub httpflv_chunk_size: std::num::NonZeroU32,
 }
 
 /// Per-listener limits are shared by all clones of the router. Requests
@@ -242,8 +243,14 @@ impl HttpServer {
                 client_ice_servers: Vec::new(),
                 cmaf_packager: CmafPackagerManager::default(),
                 httpfmp4_config: HttpFmp4SessionConfig::default(),
+                httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
             },
         })
+    }
+
+    pub fn with_httpflv_chunk_size(mut self, chunk_size: std::num::NonZeroU32) -> Self {
+        self.context.httpflv_chunk_size = chunk_size;
+        self
     }
 
     pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
@@ -546,7 +553,9 @@ async fn media_response(
     let pending = protocol
         .filter(|_| !preflight && ctx.observability.is_active())
         .map(|p| {
-            let request = PendingRequest::new(p, delivery.for_protocol(p));
+            let dash_asset =
+                (p == Protocol::Dash).then(|| routes::media::classify_dash_asset(req.uri().path()));
+            let request = PendingRequest::new(p, delivery.for_protocol(p), dash_asset);
             if let Some(window) = request.window() {
                 req.extensions_mut().insert(window);
             }
@@ -558,7 +567,7 @@ async fn media_response(
         request.on_status(resp.status());
     }
     if let Some(request) = pending {
-        resp = egress::observe_response(resp, request, started, shutdown);
+        resp = span.in_scope(|| egress::observe_response(resp, request, started, shutdown));
     }
     resp
 }
@@ -1055,6 +1064,7 @@ mod tests {
             client_ice_servers: Vec::new(),
             cmaf_packager: packager.clone(),
             httpfmp4_config: HttpFmp4SessionConfig::default(),
+            httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
         };
         let limits = Capacity::new(1, 1);
         let router = HttpServer::router_with_capacity(ctx, limits.clone()).layer(axum::Extension(

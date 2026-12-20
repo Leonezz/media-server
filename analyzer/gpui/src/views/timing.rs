@@ -13,6 +13,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{button::Button, tooltip::Tooltip};
+use rust_i18n::t;
 
 use crate::{
     components::{action, data, segmented, toggle, tool, toolbar_icon, workspace::toolbar},
@@ -30,11 +31,16 @@ fn track_controls(services: &AppServices, tab: &SessionState) -> Div {
             let id = track.id;
             let showing = !tab.filter.hidden_tracks.contains(&id);
             let svc = services.clone();
-            let label = format!(
-                "{}{} · 记录与时间轴",
-                if showing { "隐藏" } else { "显示" },
-                track.label
-            );
+            let label = t!(
+                "timing_axis",
+                axis = if showing {
+                    t!("filter_bar_hide")
+                } else {
+                    t!("workbench_show")
+                },
+                suffix = track.label
+            )
+            .into_owned();
             toggle(tool(("time-track", id.0 as usize)), showing)
                 .label(format!("T{}  {}", id.0, track.codec.short_name()))
                 .tooltip(label.clone())
@@ -43,16 +49,6 @@ fn track_controls(services: &AppServices, tab: &SessionState) -> Div {
                     svc.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx)
                 })
         }))
-}
-
-fn clock_label(clock: Axis) -> &'static str {
-    match clock {
-        Axis::Source => "序号",
-        Axis::Decode => "DTS",
-        Axis::Presentation => "PTS",
-        Axis::Arrival => "到达",
-        Axis::PictureOrder => "POC",
-    }
 }
 
 struct Order<'a> {
@@ -84,15 +80,19 @@ impl Order<'_> {
         let title = format!("#{} {}", id.0, crate::components::compact_badge(badge));
         let label = format!(
             "{} · #{}  {badge} · {} {value}{}",
-            if lower { "排序后" } else { "文件顺序" },
-            id.0,
-            clock_label(clock),
-            if p.damaged {
-                " · 帧损坏"
-            } else if p.propagated {
-                " · 可能受前帧影响"
+            if lower {
+                t!("timing_sorted")
             } else {
-                ""
+                t!("timing_order")
+            },
+            id.0,
+            clock.label(),
+            if p.damaged {
+                t!("timing_damaged")
+            } else if p.propagated {
+                t!("timing_affected")
+            } else {
+                "".into()
             }
         );
         let svc = self.services.clone();
@@ -175,9 +175,9 @@ impl Order<'_> {
                 .child(name)
         };
         let source = match top {
-            Axis::Source => "文件顺序".to_owned(),
-            Axis::PictureOrder => "文件顺序 · POC".to_owned(),
-            t => format!("文件顺序 · {} (ms)", clock_label(t)),
+            Axis::Source => t!("timing_order").into_owned(),
+            Axis::PictureOrder => t!("timing_poc").into_owned(),
+            t => t!("timing_clock", clock = t.label()).into_owned(),
         };
         let top_row = div()
             .flex_none()
@@ -196,19 +196,22 @@ impl Order<'_> {
                         .text_color(colors::text_muted())
                         .text_size(metrics().small)
                         .font_weight(FontWeight::NORMAL)
-                        .child(format!(
-                            "轨道 {} · 相邻 {} 条记录",
-                            p.track.0,
-                            m.points.len()
-                        )),
+                        .child(
+                            t!(
+                                "timing_neighbors",
+                                track = p.track.0,
+                                count = m.points.len()
+                            )
+                            .into_owned(),
+                        ),
                 ),
             )
             .child(top_row);
         let dest = match m.clock {
-            Axis::Presentation => "显示顺序 · PTS (ms)",
-            Axis::Decode => "按解码时间排序 · DTS (ms)",
-            Axis::Arrival => "按首包到达时间排序 (ms)",
-            Axis::PictureOrder => "同组内按 POC 排序",
+            Axis::Presentation => t!("timing_presentation"),
+            Axis::Decode => t!("timing_decode"),
+            Axis::Arrival => t!("timing_receive"),
+            Axis::PictureOrder => t!("timing_poc_order"),
             Axis::Source => return graph,
         };
         graph
@@ -227,16 +230,16 @@ impl Order<'_> {
                     .justify_between()
                     .min_h(metrics().row)
                     .gap_3()
-                    .child(label(dest.to_owned()))
+                    .child(label(dest.into_owned()))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .text_color(colors::text_muted())
                             .child(if m.order.len() < m.points.len() {
-                                "缺少该时钟的记录仅在上排显示"
+                                t!("timing_no_clock")
                             } else {
-                                "连线对应同一条记录"
+                                t!("timing_link")
                             }),
                     ),
             )
@@ -321,16 +324,16 @@ fn clock_readout(
             p.id.0,
             p.readout(axis)
         ),
-        _ if axis == Axis::Source => "此轨道没有媒体时间戳".to_owned(),
-        _ if !media => "配置或控制记录不参与帧间隔计算".to_owned(),
-        _ => "没有可比较的上一条同轨记录".to_owned(),
+        _ if axis == Axis::Source => t!("timing_no_timestamp").into_owned(),
+        _ if !media => t!("timing_config").into_owned(),
+        _ => t!("timing_no_previous").into_owned(),
     };
     let first = if axis == Axis::Source {
-        "文件序号".to_owned()
+        t!("timing_file_index").into_owned()
     } else if rollback {
-        "同轨 Δ DTS · 时间回退".to_owned()
+        t!("timing_regression").into_owned()
     } else {
-        format!("同轨 Δ {}", clock_label(axis))
+        t!("timing_delta", delta = axis.label()).into_owned()
     };
     let value = if axis == Axis::Source {
         p.readout(axis)
@@ -339,30 +342,30 @@ fn clock_readout(
     };
     let second = if let (Some(pts), Some(dts)) = (p.pts, p.dts) {
         data::measurement(
-            "当前 PTS − DTS",
+            t!("timing_pts_delta"),
             format_micros(pts.saturating_sub(dts)),
             format!("PTS {} · DTS {}", format_micros(pts), format_micros(dts)),
             colors::text_primary(),
         )
     } else if let Some(arrival) = p.arrival {
         data::measurement(
-            "首包到达",
+            t!("timing_first_packet"),
             format_micros(arrival),
-            format!("关联 {} 个包", p.packets),
+            t!("timing_packets", count = p.packets).into_owned(),
             colors::text_primary(),
         )
     } else if let Some(poc) = p.poc {
         data::measurement(
-            "图像顺序计数",
+            t!("timing_picture_order"),
             format!("POC {poc}"),
             format!("GOP {}", p.gop),
             colors::text_primary(),
         )
     } else {
         data::measurement(
-            "呈现时间",
+            t!("locate_presentation"),
             p.readout(Axis::Presentation),
-            format!("轨道 {} · 记录 #{}", p.track.0, p.id.0),
+            t!("timing_track_record", track = p.track.0, record = p.id.0).into_owned(),
             colors::text_primary(),
         )
     };
@@ -394,8 +397,8 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-previous")
                 .icon(IconName::ArrowLeft)
-                .label(format!("上一条同轨记录 #{}", frame.0))
-                .tooltip("查看同轨上一条媒体记录，跳过配置及其他轨道")
+                .label(t!("timing_prev_record", record = frame.0).into_owned())
+                .tooltip(t!("timing_prev_hint"))
                 .on_click(move |_, w, cx| {
                     let cmd = if axis == Axis::Decode {
                         AppCommand::SelectTimingField {
@@ -414,8 +417,8 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-evidence")
                 .icon(IconName::Clock)
-                .label(format!("定位 #{} 的 DTS 字段", current.0))
-                .tooltip("在语法树选中 FLV 时间戳")
+                .label(t!("timing_dts", record = current.0).into_owned())
+                .tooltip(t!("timing_flv"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         AppCommand::SelectTimingField {
@@ -433,7 +436,7 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             action("reveal-timing-record")
                 .outline()
-                .label("已被筛选隐藏 · 清除筛选")
+                .label(t!("timing_hidden"))
                 .on_click(move |_, w, cx| svc.dispatch(AppCommand::ClearFilter, Some(w), cx)),
         );
     }
@@ -453,11 +456,11 @@ fn inspect(services: &AppServices, tab: &SessionState, width: f32) -> Button {
     toolbar_icon(
         action("inspect-timing-field").outline(),
         IconName::Binary,
-        "查看码流",
+        t!("overview_bitstream"),
         width <= 680.,
     )
-    .accessibility_label("在码流中展开当前选择")
-    .tooltip("在码流中查看当前字段和原始字节")
+    .accessibility_label(t!("timing_expand"))
+    .tooltip(t!("timing_inspect"))
     .on_click(move |_, w, cx| {
         svc.dispatch(
             AppCommand::OpenInView {
@@ -474,12 +477,12 @@ fn clock_picker(services: &AppServices, model: &TimingWindow) -> Div {
     let options: Vec<_> = model
         .available
         .iter()
-        .map(|&axis| (clock_label(axis), axis))
+        .map(|&axis| (axis.label(), axis))
         .collect();
     let svc = services.clone();
     segmented(
         "time-axis",
-        "按时钟排序",
+        t!("timing_sort"),
         model.clock,
         &options,
         move |axis, w, cx| svc.dispatch(AppCommand::SetTimelineAxis(axis), Some(w), cx),
@@ -500,12 +503,12 @@ pub fn render(
     let tab = services.engine.read(cx).active_tab();
     let svc = services.clone();
     let mut modes = vec![
-        ("同轨顺序", TimingMode::Track),
-        ("交错记录", TimingMode::Interleave),
+        (t!("timing_track_order"), TimingMode::Track),
+        (t!("guide_interleave"), TimingMode::Interleave),
     ];
     let can_map = tab.can_map_record();
     if can_map {
-        modes.push(("字节映射", TimingMode::ByteMap));
+        modes.push((t!("timing_map"), TimingMode::ByteMap));
     }
     let active = if !can_map && tab.timing_mode == TimingMode::ByteMap {
         TimingMode::Track
@@ -514,7 +517,7 @@ pub fn render(
     };
     let mode = segmented(
         "timing-mode",
-        "时序分析",
+        t!("timing_title"),
         active,
         &modes,
         move |mode, w, cx| svc.dispatch(AppCommand::SetTimingMode(mode), Some(w), cx),
@@ -538,24 +541,25 @@ pub fn render(
     if let Some(grid) = grid.as_ref() {
         layers = Some(grid.layers);
         details = details
-            .child(data::section("全部记录 · 文件顺序 →"))
+            .child(data::section(t!("timing_all")))
             .child(interleave::render(services, tab, grid))
             .child(
                 div()
                     .text_color(colors::text_secondary())
-                    .child("同一列对应一条记录。点击单元格定位语法，多个块号表示记录跨块。"),
+                    .child(t!("timing_columns")),
             );
     } else if active == TimingMode::ByteMap
         && let Some(map) = map.as_ref()
     {
         layers = Some(map.layers);
-        details =
-            details
-                .child(data::section("所选记录 · 按字节比例对齐"))
-                .child(record_map::render(services, tab, map, width))
-                .child(div().text_color(colors::text_secondary()).child(
-                    "同一列对应相同的媒体字节。点击分段定位字段，在码流中查看完整传输记录。",
-                ));
+        details = details
+            .child(data::section(t!("timing_aligned")))
+            .child(record_map::render(services, tab, map, width))
+            .child(
+                div()
+                    .text_color(colors::text_secondary())
+                    .child(t!("timing_map_help")),
+            );
     } else if let Some(lens) = model.as_ref() {
         if lens.available.len() > 1 {
             let picker = clock_picker(services, lens).flex_none();
@@ -579,8 +583,8 @@ pub fn render(
     } else {
         details = details.child(data::empty(
             IconName::Clock,
-            "尚未关联媒体记录",
-            "从时间轴或记录列表选择一帧，比较同轨记录的顺序与时钟。传输头部可直接在码流中查看。",
+            t!("timing_unlinked"),
+            t!("timing_select"),
         ));
     }
     if let Some(available) = layers {
@@ -629,7 +633,7 @@ pub fn render(
                                 div()
                                     .text_size(metrics().font)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("所选记录 · 字节映射"),
+                                    .child(t!("timing_selection")),
                             )
                             .child(layers::controls(services, tab.syntax_scope, map.layers)),
                     )

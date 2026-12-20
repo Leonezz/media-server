@@ -27,9 +27,9 @@ use webrtc_server::{
 use yam_client::{
     cli::{
         AudioCodecExpect, FlvOutputMode, GlobalOpts, IcePolicyChoice, MatrixArgs, MatrixEgress,
-        MatrixIngest, MoqUnderlayChoice, PaceMode, PipeArgs, PullArgs, PullAssertions, PushArgs,
-        PushSourceKind, RtspTransportMode, SyntheticArgs, TurnArgs, VideoCodecExpect,
-        WhepModeChoice,
+        MatrixIngest, MoqUnderlayChoice, PaceMode, PipeArgs, ProtocolChoice, PullArgs,
+        PullAssertions, PushArgs, PushSourceKind, RtspTransportMode, SyntheticArgs, TurnArgs,
+        VideoCodecExpect, WhepModeChoice,
     },
     commands,
     pipeline::{run_fanout_pump, sinks::stats::spawn_stats_sink, sources::flv::spawn_flv_source},
@@ -225,7 +225,7 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
             },
             PullArgs {
                 source: pull_url,
-                protocol: None,
+                protocol: Some(ProtocolChoice::Httpflv),
                 output: Some(flv_out.clone()),
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
@@ -907,7 +907,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             GlobalOpts::default(),
             PullArgs {
                 source: pull_url,
-                protocol: None,
+                protocol: Some(ProtocolChoice::Httpflv),
                 output: None,
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
@@ -1378,7 +1378,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             GlobalOpts::default(),
             PullArgs {
                 source: pull_url,
-                protocol: None,
+                protocol: Some(ProtocolChoice::Httpflv),
                 output: None,
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
@@ -1526,7 +1526,7 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
             GlobalOpts::default(),
             PullArgs {
                 source: pull_url,
-                protocol: None,
+                protocol: Some(ProtocolChoice::Httpflv),
                 output: Some(pull_mp4.clone()),
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
@@ -1731,7 +1731,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             GlobalOpts::default(),
             PullArgs {
                 source: httpfmp4_url,
-                protocol: None,
+                protocol: Some(ProtocolChoice::Httpfmp4),
                 output: Some(recorded_mp4.clone()),
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
@@ -1827,7 +1827,7 @@ async fn e2e_hls_pull_and_cross_protocol() {
             GlobalOpts::default(),
             PullArgs {
                 source: url,
-                protocol: None,
+                protocol: Some(ProtocolChoice::Hls),
                 output: None,
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
@@ -1941,7 +1941,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
             GlobalOpts::default(),
             PullArgs {
                 source: mpd_url,
-                protocol: None,
+                protocol: Some(ProtocolChoice::Dash),
                 output: None,
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
@@ -2015,7 +2015,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
         GlobalOpts::default(),
         PullArgs {
             source: bad_url.clone(),
-            protocol: None,
+            protocol: Some(ProtocolChoice::Httpfmp4),
             output: Some(bad_mp4.clone()),
             out_format: None,
             flv_mode: FlvOutputMode::Enhanced,
@@ -2053,7 +2053,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
             GlobalOpts::default(),
             PullArgs {
                 source: bad_url.clone(),
-                protocol: None,
+                protocol: Some(ProtocolChoice::Httpfmp4),
                 output: Some(existing_path.clone()),
                 out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,

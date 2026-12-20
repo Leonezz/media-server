@@ -1,5 +1,6 @@
 //! Preview a shared PCM window. Only the device worker opens and drops OS
 //! streams. The audio callback reads the window without locks or allocations.
+use std::borrow::Cow;
 use std::{
     ops::Range,
     sync::{
@@ -16,6 +17,7 @@ use rodio::{
     ChannelCount, CpalError, CpalErrorKind, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink,
     SampleRate, Source,
 };
+use rust_i18n::t;
 use yams_diagnostics::{
     ContextError, ContextFrame, Diagnostic, Reason, ResultExt, frame, reason, with_context,
 };
@@ -45,16 +47,14 @@ pub(crate) enum PlaybackError {
 }
 
 impl PlaybackError {
-    pub(crate) fn user_message(&self) -> &'static str {
-        use analyzer_app::messages::TEXT;
-
+    pub(crate) fn user_message(&self) -> Cow<'static, str> {
         match self {
-            Self::InvalidRange { .. } => TEXT.audio_range,
-            Self::InvalidPcm { .. } => TEXT.audio_pcm,
-            Self::Spawn(_) => TEXT.audio_spawn,
-            Self::WorkerClosed => TEXT.audio_closed,
-            Self::Open(_) => TEXT.audio_open,
-            Self::Output(_) => TEXT.audio_output,
+            Self::InvalidRange { .. } => t!("audio_range"),
+            Self::InvalidPcm { .. } => t!("audio_pcm"),
+            Self::Spawn(_) => t!("audio_spawn"),
+            Self::WorkerClosed => t!("audio_closed"),
+            Self::Open(_) => t!("audio_open"),
+            Self::Output(_) => t!("audio_output"),
         }
     }
 }

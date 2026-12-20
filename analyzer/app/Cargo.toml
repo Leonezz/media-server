@@ -6,6 +6,9 @@ edition.workspace = true
 [dependencies]
 analyzer-core.workspace = true
 wire-codec.workspace = true
+rust-i18n.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

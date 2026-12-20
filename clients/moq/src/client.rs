@@ -268,6 +268,7 @@ impl<T: WireTap> MoqClient<T> {
         mut control_rx: Option<mpsc::Receiver<C>>,
     ) -> MoqClientResult<()> {
         let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
         let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
         let cert_verification = self.config.cert_verification.resolve()?;
@@ -277,7 +278,6 @@ impl<T: WireTap> MoqClient<T> {
             filter: self.config.subscription_filter,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let session = match await_setup_with_controls(
             setup_deadline,
@@ -307,6 +307,7 @@ impl<T: WireTap> MoqClient<T> {
         end: Location,
     ) -> MoqClientResult<MoqFetchBatch> {
         let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
         let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullFetch {
             track_name: track_name.to_owned(),
@@ -314,7 +315,6 @@ impl<T: WireTap> MoqClient<T> {
             end,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let stage = mode.setup_stage();
         let mut session = time::timeout_at(
             time::Instant::from_std(setup_deadline),
@@ -352,12 +352,12 @@ impl<T: WireTap> MoqClient<T> {
         keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
     ) -> MoqClientResult<()> {
         let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
         let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::Push {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let mut session = match await_setup_with_controls(
             setup_deadline,
