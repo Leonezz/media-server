@@ -84,7 +84,8 @@ enum DriveEnd {
 
 struct Session<T: WireTap, M, C> {
     transport: Transport,
-    engine: WebRtcClientEngine<Arc<Mutex<T>>>,
+    // Keep the WebRTC engine off async state-machine stacks in debug builds.
+    engine: Box<WebRtcClientEngine<Arc<Mutex<T>>>>,
     controls: Inbox<C>,
     media: M,
 }
@@ -156,9 +157,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let Some(options_servers) = self
             .config
             .session
-            .until_cancelled(
-                controls.during_setup(deadline, self.discover_ice_servers(&http, &target)),
-            )
+            .until_cancelled(controls.during_setup(
+                deadline,
+                Box::pin(self.discover_ice_servers(&http, &target)),
+            ))
             .await?
         else {
             return Ok(WebRtcSessionReport::default());
@@ -187,11 +189,11 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .session
             .until_cancelled(controls.during_setup(
                 deadline,
-                self.post_sdp_offer(
+                Box::pin(self.post_sdp_offer(
                     http,
                     &target,
                     offer.as_ref().map(|s| (s.role, s.local_sdp.as_str())),
-                ),
+                )),
             ))
             .await?
         else {
@@ -266,13 +268,15 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .await
         {
             Ok(Some(engine)) => {
-                Session {
-                    transport,
-                    engine,
-                    controls,
-                    media,
-                }
-                .drive(self, &mut resource)
+                Box::pin(
+                    Session {
+                        transport,
+                        engine: Box::new(engine),
+                        controls,
+                        media,
+                    }
+                    .drive(self, &mut resource),
+                )
                 .await
             }
             Ok(None) => Ok(WebRtcSessionReport::default()),
@@ -722,7 +726,7 @@ mod tests {
         .unwrap();
         Session {
             transport,
-            engine,
+            engine: Box::new(engine),
             controls: Inbox::new(None),
             media,
         }

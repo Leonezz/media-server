@@ -306,14 +306,14 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(target, mode, cert_verification, setup_deadline),
+            Box::pin(self.bind_and_connect(target, mode, cert_verification, setup_deadline)),
         )
         .await?
         {
             SetupOutcome::Connected(session) => session,
             SetupOutcome::Stopped => return Ok(MoqSessionReport::default()),
         };
-        session.pull(delivery, control_rx, controls).await
+        Box::pin(session.pull(delivery, control_rx, controls)).await
     }
 
     /// Execute a standalone MOQT `FETCH` for `track_name` in `[start, end]` inclusive, returning both
@@ -339,17 +339,19 @@ impl<T: WireTap> MoqClient<T> {
         let stage = mode.setup_stage();
         let mut session = time::timeout_at(
             time::Instant::from_std(setup_deadline),
-            self.config.session.until_cancelled(self.bind_and_connect(
-                target,
-                mode,
-                cert_verification,
-                setup_deadline,
-            )),
+            self.config
+                .session
+                .until_cancelled(Box::pin(self.bind_and_connect(
+                    target,
+                    mode,
+                    cert_verification,
+                    setup_deadline,
+                ))),
         )
         .await
         .map_err(|_| MoqClientError::Timeout(stage))??;
-        let result = session.fetch().await;
-        let (result, bytes_received, bytes_sent) = session.finish_io(result).await;
+        let result = Box::pin(session.fetch()).await;
+        let (result, bytes_received, bytes_sent) = Box::pin(session.finish_io(result)).await;
         result.map(|mut batch| {
             batch.bytes_received = bytes_received;
             batch.bytes_sent = bytes_sent;
@@ -391,15 +393,15 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(target, mode, cert_verification, setup_deadline),
+            Box::pin(self.bind_and_connect(target, mode, cert_verification, setup_deadline)),
         )
         .await?
         {
             SetupOutcome::Connected(session) => session,
             SetupOutcome::Stopped => return Ok(MoqSessionReport::default()),
         };
-        let result = session.publish(frame_rx, control_rx, keyframe_req_tx).await;
-        session.finish_report(result, 0).await
+        let result = Box::pin(session.publish(frame_rx, control_rx, keyframe_req_tx)).await;
+        Box::pin(session.finish_report(result, 0)).await
     }
 }
 
@@ -426,5 +428,39 @@ mod tests {
             )
             .await;
         assert!(matches!(fetch_err, Err(MoqClientError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn top_level_session_futures_stay_bounded_for_debug_stacks() {
+        const MAX_BYTES: usize = 16 * 1024;
+        let client = MoqClient::default();
+        let (tx, rx) = mpsc::channel(1);
+        let sink = TokioMpscMediaSink::new(tx.clone());
+
+        let pull = client.pull("moqt://127.0.0.1/moq/live/s", tx, None);
+        let pull_size = std::mem::size_of_val(&pull);
+        let pull_sink = client.pull_into_sink("moqt://127.0.0.1/moq/live/s", sink, None);
+        let pull_sink_size = std::mem::size_of_val(&pull_sink);
+        let fetch = client.fetch(
+            "moqt://127.0.0.1/moq/live/s",
+            "video",
+            Location::ZERO,
+            Location::ZERO,
+        );
+        let fetch_size = std::mem::size_of_val(&fetch);
+        let push = client.push("moqt://127.0.0.1/moq/live/s", rx, None);
+        let push_size = std::mem::size_of_val(&push);
+
+        for (name, size) in [
+            ("pull", pull_size),
+            ("pull_into_sink", pull_sink_size),
+            ("fetch", fetch_size),
+            ("push", push_size),
+        ] {
+            assert!(
+                size <= MAX_BYTES,
+                "MoqClient::{name} future is {size} bytes (limit {MAX_BYTES})"
+            );
+        }
     }
 }

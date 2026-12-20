@@ -167,3 +167,30 @@ impl<T: WireTap> RtspClient<T> {
         self.run_session(target, publication, control_rx).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_level_session_futures_stay_bounded_for_debug_stacks() {
+        const MAX_BYTES: usize = 16 * 1024;
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sink = client_utils::sink::TokioMpscMediaSink::new(tx);
+
+        let pull = RtspClient::default().pull("rtsp://127.0.0.1:554/live/s", &mut sink, None);
+        let pull_size = std::mem::size_of_val(&pull);
+        drop(pull);
+
+        let push = RtspClient::default().push("rtsp://127.0.0.1:554/live/s", &mut rx, None);
+        let push_size = std::mem::size_of_val(&push);
+        drop(push);
+
+        for (name, size) in [("pull", pull_size), ("push", push_size)] {
+            assert!(
+                size <= MAX_BYTES,
+                "RtspClient::{name} future is {size} bytes (limit {MAX_BYTES})"
+            );
+        }
+    }
+}

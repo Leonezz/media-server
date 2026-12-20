@@ -35,7 +35,9 @@ const DATAGRAM_CAPACITY: usize = 1 << 16;
 pub(super) struct Session<'a, T: WireTap> {
     config: &'a MoqClientConfig,
     setup_deadline: Instant,
-    engine: MoqClientEngine<Arc<Mutex<T>>>,
+    // Box the Sans-I/O engine so moving Session across async boundaries does not
+    // bloat caller stacks in debug builds.
+    engine: Box<MoqClientEngine<Arc<Mutex<T>>>>,
     udp: UdpSocket,
     rx: Vec<u8>,
     tx: Vec<u8>,
@@ -139,7 +141,7 @@ impl<T: WireTap> MoqClient<T> {
         )?;
 
         Ok(Session {
-            engine,
+            engine: Box::new(engine),
             udp,
             tx: Vec::with_capacity(DATAGRAM_CAPACITY),
             rx: vec![0; DATAGRAM_CAPACITY],
