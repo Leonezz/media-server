@@ -2083,3 +2083,351 @@ async fn e2e_dash_pull_and_cross_protocol() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_input() {
+    use yam_client::{
+        cli::{MoqPublishModeChoice, ProtocolChoice},
+        pipeline::{
+            sinks::protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+            sources::{
+                protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+                synthetic::spawn_synthetic_source,
+            },
+        },
+        tap::ClientTap,
+        target::ProtocolKind,
+    };
+
+    let srv = TestServer::start().await;
+    let global = GlobalOpts {
+        moq_server_info: Some(srv.http_base()),
+        ..Default::default()
+    };
+
+    // 1. Empty-input push over WHIP (via explicit spec) and MoQ (Raw QUIC + WebTransport): 0 frames published, >0 wire bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let empty_flv = dir.path().join("empty.flv");
+    std::fs::write(&empty_flv, b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00").unwrap();
+    for (target, protocol, ice_restart_after, expected_kind) in [
+        (
+            format!("{}/webrtc/v1/whip/live/empty_whip", srv.http_base()),
+            Some(ProtocolChoice::Whip),
+            Some(Duration::from_secs(60)),
+            "whip-push",
+        ),
+        (
+            format!("moqt://127.0.0.1:{}/moq/live/empty_q", srv.moq_port),
+            None,
+            None,
+            "moq-quic-push",
+        ),
+        (
+            format!("https://127.0.0.1:{}/moq/live/empty_wt", srv.moq_port),
+            Some(ProtocolChoice::MoqWt),
+            None,
+            "moq-wt-push",
+        ),
+    ] {
+        let rep = timeout(
+            Duration::from_secs(6),
+            commands::push::execute(
+                global.clone(),
+                PushArgs {
+                    target,
+                    protocol,
+                    source: PushSourceKind::Flv,
+                    input: Some(empty_flv.display().to_string()),
+                    loop_input: false,
+                    pace: PaceMode::Asap,
+                    video_track: None,
+                    audio_track: None,
+                    duration: None,
+                    synthetic: SyntheticArgs::default(),
+                    rtsp_transport: RtspTransportMode::Tcp,
+                    ice_policy: IcePolicyChoice::UdpAndTcp,
+                    ice_servers: Vec::new(),
+                    ice_restart_after,
+                    ice_restart_rebind: false,
+                    moq_underlay: MoqUnderlayChoice::Auto,
+                    moq_publish_mode: MoqPublishModeChoice::Publish,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rep.source.kind, "flv");
+        assert_eq!(rep.source.frames_emitted, 0);
+        assert_eq!(rep.source.bytes_received, Some(13));
+        assert_eq!(rep.frames_forwarded, 0);
+        assert_eq!(rep.sinks[0].kind, expected_kind);
+        assert_eq!(rep.sinks[0].frames_consumed, 0);
+        assert!(
+            rep.sinks[0].bytes_sent > 0,
+            "expected measured handshake/close wire bytes for {expected_kind}"
+        );
+    }
+
+    // 1b. Bounded `--duration` push across WHIP, MoQ Raw QUIC, and MoQ WebTransport (graceful EOF drain).
+    for (target, protocol, expected_kind) in [
+        (
+            format!("{}/webrtc/v1/whip/live/dur_whip", srv.http_base()),
+            Some(ProtocolChoice::Whip),
+            "whip-push",
+        ),
+        (
+            format!("moqt://127.0.0.1:{}/moq/live/dur_moq_q", srv.moq_port),
+            None,
+            "moq-quic-push",
+        ),
+        (
+            format!("https://127.0.0.1:{}/moq/live/dur_moq_wt", srv.moq_port),
+            Some(ProtocolChoice::MoqWt),
+            "moq-wt-push",
+        ),
+    ] {
+        let rep = timeout(
+            Duration::from_secs(8),
+            commands::push::execute(
+                global.clone(),
+                PushArgs {
+                    target,
+                    protocol,
+                    source: PushSourceKind::Synthetic,
+                    input: None,
+                    loop_input: false,
+                    pace: PaceMode::Realtime,
+                    video_track: None,
+                    audio_track: None,
+                    duration: Some(Duration::from_millis(900)),
+                    synthetic: SyntheticArgs {
+                        gop: 6,
+                        ..Default::default()
+                    },
+                    rtsp_transport: RtspTransportMode::Tcp,
+                    ice_policy: IcePolicyChoice::UdpAndTcp,
+                    ice_servers: Vec::new(),
+                    ice_restart_after: None,
+                    ice_restart_rebind: false,
+                    moq_underlay: MoqUnderlayChoice::Auto,
+                    moq_publish_mode: MoqPublishModeChoice::Publish,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rep.source.kind, "synthetic");
+        assert_eq!(rep.source.bytes_received, None);
+        assert!(rep.frames_forwarded > 0);
+        assert_eq!(rep.sinks[0].kind, expected_kind);
+        assert!(rep.sinks[0].frames_consumed > 0);
+        assert!(rep.sinks[0].frames_consumed <= rep.frames_forwarded);
+        assert!(rep.sinks[0].bytes_sent > 0);
+    }
+
+    // 2. WebRTC (WHIP + WHEP) and MoQ (Raw QUIC + WebTransport): bounded pull + user-cancelled push & pull.
+    struct Case {
+        stream: &'static str,
+        push_url: String,
+        push_proto: ProtocolKind,
+        push_kind: &'static str,
+        pull_url: String,
+        pull_proto: ProtocolKind,
+        pull_choice: Option<ProtocolChoice>,
+        pull_kind: &'static str,
+    }
+
+    let cases = [
+        Case {
+            stream: "io_webrtc",
+            push_url: format!("{}/webrtc/v1/whip/live/io_webrtc", srv.http_base()),
+            push_proto: ProtocolKind::Whip,
+            push_kind: "whip-push",
+            pull_url: format!("{}/webrtc/v1/whep/live/io_webrtc", srv.http_base()),
+            pull_proto: ProtocolKind::Whep,
+            pull_choice: Some(ProtocolChoice::Whep),
+            pull_kind: "whep",
+        },
+        Case {
+            stream: "io_moq_quic",
+            push_url: format!("moqt://127.0.0.1:{}/moq/live/io_moq_quic", srv.moq_port),
+            push_proto: ProtocolKind::MoqRawQuic,
+            push_kind: "moq-quic-push",
+            pull_url: format!("moqt://127.0.0.1:{}/moq/live/io_moq_quic", srv.moq_port),
+            pull_proto: ProtocolKind::MoqRawQuic,
+            pull_choice: None,
+            pull_kind: "moq-quic",
+        },
+        Case {
+            stream: "io_moq_wt",
+            push_url: format!("https://127.0.0.1:{}/moq/live/io_moq_wt", srv.moq_port),
+            push_proto: ProtocolKind::MoqWebTransport,
+            push_kind: "moq-wt-push",
+            pull_url: format!("https://127.0.0.1:{}/moq/live/io_moq_wt", srv.moq_port),
+            pull_proto: ProtocolKind::MoqWebTransport,
+            pull_choice: Some(ProtocolChoice::MoqWt),
+            pull_kind: "moq-wt",
+        },
+    ];
+
+    for case in cases {
+        let push_cancel = CancellationToken::new();
+        let src = spawn_synthetic_source(
+            SyntheticArgs {
+                gop: 6,
+                ..Default::default()
+            },
+            push_cancel.clone(),
+        )
+        .unwrap();
+        let keyframe_tx = src.keyframe_tx.clone();
+        let sink = spawn_protocol_push_sink(
+            ProtocolPushConfig {
+                url: case.push_url.clone(),
+                protocol: case.push_proto,
+                global: global.clone(),
+                rtsp_transport: RtspTransportMode::Tcp,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                simulcast: Vec::new(),
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_publish_mode: MoqPublishModeChoice::Publish,
+                keyframe_tx,
+            },
+            ClientTap::Noop(client_utils::tap::NoopTap),
+            push_cancel.clone(),
+        );
+        let push_cancel_run = push_cancel.clone();
+        let push_task = tokio::spawn(async move {
+            run_fanout_pump(src, vec![sink], None, None, push_cancel_run).await
+        });
+
+        srv.wait_stream_active(case.stream).await;
+
+        // 2a. Bounded `--duration` pull via CLI execute.
+        let bounded_pull = timeout(
+            Duration::from_secs(8),
+            commands::pull::execute(
+                global.clone(),
+                PullArgs {
+                    source: case.pull_url.clone(),
+                    protocol: case.pull_choice,
+                    output: None,
+                    out_format: None,
+                    flv_mode: FlvOutputMode::Enhanced,
+                    discard: false,
+                    duration: Some(Duration::from_millis(1800)),
+                    max_frames: None,
+                    timeout: None,
+                    assertions: PullAssertions {
+                        expect_video: Some(VideoCodecExpect::H264),
+                        expect_audio: Some(AudioCodecExpect::Opus),
+                        min_video_frames: Some(2),
+                        min_audio_frames: Some(2),
+                        max_ttff_ms: Some(4000),
+                        check_monotonic_pts: false,
+                    },
+                    rtsp_transport: RtspTransportMode::Tcp,
+                    whep_mode: WhepModeChoice::ClientOffer,
+                    ice_policy: IcePolicyChoice::UdpAndTcp,
+                    ice_servers: Vec::new(),
+                    layer: None,
+                    switch_layer_after: Vec::new(),
+                    auto_layer_after: None,
+                    request_keyframe_after: None,
+                    ice_restart_after: None,
+                    ice_restart_rebind: false,
+                    moq_underlay: MoqUnderlayChoice::Auto,
+                    moq_fetch: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(bounded_pull.source.kind, case.pull_kind);
+        assert!(bounded_pull.frames_forwarded >= 4);
+        assert!(
+            bounded_pull.source.frames_emitted >= bounded_pull.frames_forwarded,
+            "expected source frames_emitted ({}) >= forwarded media ({}) for {}",
+            bounded_pull.source.frames_emitted,
+            bounded_pull.frames_forwarded,
+            case.pull_kind
+        );
+        assert!(
+            bounded_pull.source.bytes_received.unwrap_or(0) > 0,
+            "expected nonzero rx_bytes for {}",
+            case.pull_kind
+        );
+
+        // 2b. User cancellation (Ctrl-C CancellationToken) on unbounded pull.
+        let pull_cancel = CancellationToken::new();
+        let pull_src = spawn_protocol_pull_source(
+            ProtocolPullConfig {
+                url: case.pull_url.clone(),
+                protocol: case.pull_proto,
+                global: global.clone(),
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+                ordered: false,
+            },
+            ClientTap::Noop(client_utils::tap::NoopTap),
+            pull_cancel.clone(),
+        )
+        .unwrap();
+        let stats_sink = spawn_stats_sink("stats");
+        let pull_cancel_run = pull_cancel.clone();
+        let pull_task = tokio::spawn(async move {
+            run_fanout_pump(pull_src, vec![stats_sink], None, None, pull_cancel_run).await
+        });
+        // Poll via stream snapshot or wait until stats sink receives frames before cancelling.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        pull_cancel.cancel();
+        let cancelled_pull = timeout(Duration::from_secs(6), pull_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled_pull.source.kind, case.pull_kind);
+        assert!(cancelled_pull.source.frames_emitted > 0);
+        assert!(cancelled_pull.source.bytes_received.unwrap_or(0) > 0);
+        assert!(cancelled_pull.sinks[0].frames_consumed > 0);
+
+        // 2c. User cancellation (Ctrl-C CancellationToken) on unbounded push.
+        push_cancel.cancel();
+        let cancelled_push = timeout(Duration::from_secs(6), push_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled_push.source.kind, "synthetic");
+        assert_eq!(cancelled_push.source.bytes_received, None);
+        assert!(cancelled_push.frames_forwarded > 0);
+        assert_eq!(cancelled_push.sinks[0].kind, case.push_kind);
+        assert!(cancelled_push.sinks[0].frames_consumed > 0);
+        assert!(
+            cancelled_push.sinks[0].frames_consumed <= cancelled_push.frames_forwarded,
+            "sink frames_consumed ({}) must not exceed forwarded Video+Audio frames ({}) for {}",
+            cancelled_push.sinks[0].frames_consumed,
+            cancelled_push.frames_forwarded,
+            case.push_kind
+        );
+        assert!(cancelled_push.sinks[0].bytes_sent > 0);
+    }
+
+    srv.shutdown().await;
+}

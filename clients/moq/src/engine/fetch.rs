@@ -128,6 +128,8 @@ impl<T: WireTap> MoqClientEngine<T> {
             objects: Vec::new(),
             frame_prefix: Vec::new(),
             decode_result: Ok(()),
+            bytes_received: 0,
+            bytes_sent: 0,
         });
         Ok(())
     }

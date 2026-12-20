@@ -136,6 +136,7 @@ pub struct DeliveryDriver<S> {
     flush_due: Option<Instant>,
     feedback: bool,
     submitted: u64,
+    delivered: u64,
     // Never poll a failed or closed Sink again, even from an error drain.
     terminated: bool,
 }
@@ -163,6 +164,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
             flush_due: None,
             feedback: false,
             submitted: 0,
+            delivered: 0,
             terminated: false,
         })
     }
@@ -232,8 +234,39 @@ impl<S: FrameSink> DeliveryDriver<S> {
             }
         }
     }
+    /// Frames handed to [`FrameSink::start_send`], including any item still awaiting [`FrameSink::poll_flush`].
     pub fn submitted(&self) -> u64 {
         self.submitted
+    }
+    /// Frames accepted and flushed by the [`FrameSink`] (`poll_flush` returned `Ready(Ok(()))`).
+    pub fn delivered(&self) -> u64 {
+        self.delivered
+    }
+    /// Settle an already-completed in-flight flush without waiting on a blocked [`FrameSink`].
+    ///
+    /// Returns `Ok(())` when no flush is pending, when the flush is still `Poll::Pending`, when it
+    /// succeeds (`delivered` increments by 1), or when the consumer closed (`SinkClosed`). Any
+    /// other terminal `FrameSink` error is propagated so `Stop` never masks an I/O failure.
+    pub fn flush_ready(&mut self) -> ClientUtilsResult<()> {
+        if self.terminated || self.flush_due.is_none() {
+            return Ok(());
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match Pin::new(&mut self.sink).poll_flush(&mut cx) {
+            Poll::Ready(Ok(())) => {
+                self.flush_due = None;
+                self.delivered += 1;
+                Ok(())
+            }
+            Poll::Ready(Err(err)) => {
+                self.terminated = true;
+                match err.into() {
+                    ClientUtilsError::SinkClosed => Ok(()),
+                    other => Err(other),
+                }
+            }
+            Poll::Pending => Ok(()),
+        }
     }
     /// A terminal Sink no longer accepts work, even if a prefix remains queued.
     pub fn is_terminated(&self) -> bool {
@@ -280,6 +313,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
         if self.flush_due.is_some() {
             std::task::ready!(Pin::new(&mut self.sink).poll_flush(cx)).map_err(Into::into)?;
             self.flush_due = None;
+            self.delivered += 1;
             return Poll::Ready(Ok(DeliveryProgress::Advanced));
         }
         if self.empty() {
@@ -573,6 +607,7 @@ mod tests {
                 DeliveryProgress::ConsumerClosed
             );
             assert_eq!(driver.submitted(), 1);
+            assert_eq!(driver.delivered(), 0);
         }
     }
     #[tokio::test]
@@ -611,5 +646,124 @@ mod tests {
             Err(ClientUtilsError::DeliveryTimeout)
         ));
         assert_eq!(driver.submitted(), 1);
+        assert_eq!(driver.delivered(), 0);
+    }
+
+    #[tokio::test]
+    async fn delivered_excludes_unflushed_frame_until_sink_flushes_or_settles() {
+        let (finish, done) = oneshot::channel();
+        let sink = Box::pin(futures::sink::unfold(
+            Some(done),
+            |mut done, _: SequencedMediaFrame| async move {
+                done.take().unwrap().await.unwrap();
+                Ok::<_, ClientUtilsError>(done)
+            },
+        ));
+        let mut driver =
+            DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+        driver.offer(frame(1)).unwrap();
+        assert_eq!(driver.progress().await.unwrap(), DeliveryProgress::Advanced);
+        assert_eq!(driver.submitted(), 1);
+        assert_eq!(driver.delivered(), 0);
+        driver.flush_ready().unwrap();
+        assert_eq!(driver.delivered(), 0);
+        finish.send(()).unwrap();
+        driver.drain(true).await.unwrap();
+        assert_eq!(driver.delivered(), 1);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut immediate = DeliveryDriver::new(
+            crate::sink::TokioMpscMediaSink::new(tx),
+            SessionOptions::ordered().delivery,
+            false,
+        )
+        .unwrap();
+        immediate.offer(frame(7)).unwrap();
+        assert_eq!(
+            immediate.progress().await.unwrap(),
+            DeliveryProgress::Advanced
+        );
+        assert_eq!(immediate.submitted(), 1);
+        assert_eq!(immediate.delivered(), 0);
+        immediate.flush_ready().unwrap();
+        assert_eq!(immediate.delivered(), 1);
+        assert!(rx.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn flush_ready_propagates_io_failure_while_treating_sink_closed_as_clean_stop() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct OneShotFlushSink {
+            closed: bool,
+            flushes: Arc<AtomicUsize>,
+        }
+
+        impl futures::Sink<SequencedMediaFrame> for OneShotFlushSink {
+            type Error = ClientUtilsError;
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(self: Pin<&mut Self>, _: SequencedMediaFrame) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                assert_eq!(
+                    self.flushes.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "failed or closed sink must not be polled again"
+                );
+                Poll::Ready(Err(if self.closed {
+                    ClientUtilsError::SinkClosed
+                } else {
+                    ClientUtilsError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                }))
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        for closed in [true, false] {
+            let flushes = Arc::new(AtomicUsize::new(0));
+            let mut driver = DeliveryDriver::new(
+                OneShotFlushSink {
+                    closed,
+                    flushes: flushes.clone(),
+                },
+                SessionOptions::ordered().delivery,
+                false,
+            )
+            .unwrap();
+            driver.offer(frame(1)).unwrap();
+            assert_eq!(driver.progress().await.unwrap(), DeliveryProgress::Advanced);
+            let res = driver.flush_ready();
+            if closed {
+                assert!(res.is_ok());
+            } else {
+                assert!(matches!(res, Err(ClientUtilsError::Io(_))));
+            }
+            assert!(driver.is_terminated());
+            assert_eq!(driver.delivered(), 0);
+            assert!(driver.flush_ready().is_ok());
+            assert!(driver.drain(true).await.is_ok());
+            assert_eq!(flushes.load(Ordering::Relaxed), 1);
+        }
     }
 }

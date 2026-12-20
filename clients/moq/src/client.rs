@@ -44,6 +44,27 @@ impl MoqSessionMode {
     }
 }
 
+/// Measured I/O summary returned when a MoQ pull or push session completes.
+///
+/// - `frames_delivered`: frames (`Video`, `Audio`, and MSF-catalog-derived `VideoConfig` /
+///   `AudioConfig` / `Metadata`) accepted and flushed by the playback `FrameSink` via
+///   `DeliveryDriver` (excludes live-backlog drops, un-flushed items on `Stop`, and
+///   `SinkClosed`-rejected items).
+/// - `frames_published`: unique `Video` and `Audio` media objects actually submitted to outbound
+///   MOQT streams or datagrams (excludes MSF `catalog` updates, rejected input, frames dropped
+///   under `PUBLISH_OK(forward = false)` or without an active `PublishNamespace` subscriber, and
+///   frames still queued awaiting `PUBLISH_OK` when interrupted by `Stop` or cancellation).
+/// - `bytes_received` / `bytes_sent`: actual QUIC/UDP wire datagram bytes read from or written to
+///   the session socket across both Raw QUIC and WebTransport/HTTP/3 (includes handshake, control
+///   and catalog streams, LOC object headers/payloads, ACKs, and terminal `CONNECTION_CLOSE`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoqSessionReport {
+    pub frames_delivered: u64,
+    pub frames_published: u64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+}
+
 /// Underlay selection policy when establishing a QUIC connection to a MoQ server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MoqUnderlayPreference {
@@ -182,7 +203,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         frame_tx: mpsc::Sender<MediaFrame>,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.pull_into_sink(url, TokioMpscMediaSink::new(frame_tx), control_rx)
             .await
     }
@@ -193,7 +214,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         sink: S,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.pull_loop(url, sink, control_rx).await
     }
 
@@ -202,7 +223,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         sink: S,
         control_rx: Option<mpsc::Receiver<MoqControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.pull_loop(url, sink, control_rx).await
     }
 
@@ -218,7 +239,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         sink: S,
         mut control_rx: Option<mpsc::Receiver<C>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
         let mode = MoqSessionMode::PullSubscribe {
@@ -240,7 +261,7 @@ impl<T: WireTap> MoqClient<T> {
         .await?
         {
             SetupOutcome::Connected(session) => session,
-            SetupOutcome::Stopped => return Ok(()),
+            SetupOutcome::Stopped => return Ok(MoqSessionReport::default()),
         };
         session.pull(delivery, control_rx, controls).await
     }
@@ -273,7 +294,12 @@ impl<T: WireTap> MoqClient<T> {
         .await
         .map_err(|_| MoqClientError::Timeout(stage))??;
         let result = session.fetch().await;
-        session.finish(result).await
+        let (result, bytes_received, bytes_sent) = session.finish_io(result).await;
+        result.map(|mut batch| {
+            batch.bytes_received = bytes_received;
+            batch.bytes_sent = bytes_sent;
+            batch
+        })
     }
 
     /// Push live [`MediaFrame`]s (`PUBLISH` per track or `PUBLISH_NAMESPACE`) to a MoQ server.
@@ -282,7 +308,7 @@ impl<T: WireTap> MoqClient<T> {
         url: &str,
         frame_rx: mpsc::Receiver<MediaFrame>,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         self.push_with_keyframe_notify(url, frame_rx, control_rx, None)
             .await
     }
@@ -295,7 +321,7 @@ impl<T: WireTap> MoqClient<T> {
         frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
         keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         let mode = MoqSessionMode::Push {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
@@ -313,9 +339,9 @@ impl<T: WireTap> MoqClient<T> {
         .await?
         {
             SetupOutcome::Connected(session) => session,
-            SetupOutcome::Stopped => return Ok(()),
+            SetupOutcome::Stopped => return Ok(MoqSessionReport::default()),
         };
         let result = session.publish(frame_rx, control_rx, keyframe_req_tx).await;
-        session.finish(result).await
+        session.finish_report(result, 0).await
     }
 }

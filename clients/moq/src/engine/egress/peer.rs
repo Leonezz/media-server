@@ -171,8 +171,19 @@ impl<T: WireTap> MoqClientEngine<T> {
             group: o.group_id,
             object: o.object_id,
         });
-        if let Some(moqt) = self.driver.moqt_mut() {
-            moqt.fulfill_fetch(req.request_id, req.group_order, end_loc, &objs);
+        let sent = self.driver.moqt_mut().is_some_and(|moqt| {
+            moqt.fulfill_fetch(req.request_id, req.group_order, end_loc, &objs)
+        });
+        if sent {
+            for obj in &objs {
+                self.publisher.record_published_media(
+                    obj.track,
+                    Location {
+                        group: obj.group_id,
+                        object: obj.object_id,
+                    },
+                );
+            }
         }
     }
 }

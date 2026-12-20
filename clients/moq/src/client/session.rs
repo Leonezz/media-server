@@ -23,7 +23,7 @@ use tokio::{
 use tokio_util::bytes::BytesMut;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
-use super::{MoqClient, MoqClientConfig};
+use super::{MoqClient, MoqClientConfig, MoqSessionReport};
 use crate::{
     engine::{MoqClientEngine, MoqClientEngineParams, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
@@ -39,6 +39,8 @@ pub(super) struct Session<'a, T: WireTap> {
     udp: UdpSocket,
     rx: Vec<u8>,
     tx: Vec<u8>,
+    bytes_received: u64,
+    bytes_sent: u64,
 }
 
 impl<T: WireTap> MoqClient<T> {
@@ -143,6 +145,8 @@ impl<T: WireTap> MoqClient<T> {
             rx: vec![0; DATAGRAM_CAPACITY],
             config: &self.config,
             setup_deadline,
+            bytes_received: 0,
+            bytes_sent: 0,
         })
     }
 }
@@ -178,6 +182,7 @@ impl<T: WireTap> Session<'_, T> {
             })?;
         for i in 0..32 {
             let (len, from) = packet;
+            self.bytes_received = self.bytes_received.saturating_add(len as u64);
             let now = clock_now();
             self.check_setup(now)?;
             self.engine
@@ -229,16 +234,17 @@ impl<T: WireTap> Session<'_, T> {
                 other => other,
             };
             check_datagram(sent, size)?;
+            self.bytes_sent = self.bytes_sent.saturating_add(size as u64);
         }
         Ok(Some(clock_now()))
     }
 
     /// Media completion is decided by the protocol before this point. A
     /// best-effort CONNECTION_CLOSE must never replace that terminal result.
-    pub(in crate::client) async fn finish<R>(
+    pub(in crate::client) async fn finish_io<R>(
         mut self,
         result: MoqClientResult<R>,
-    ) -> MoqClientResult<R> {
+    ) -> (MoqClientResult<R>, u64, u64) {
         let reason = match &result {
             Ok(_) => "client complete",
             Err(MoqClientError::Timeout(_)) => "client timeout",
@@ -263,7 +269,22 @@ impl<T: WireTap> Session<'_, T> {
                 "could not flush MoQ connection close"
             );
         }
-        result
+        (result, self.bytes_received, self.bytes_sent)
+    }
+
+    pub(in crate::client) async fn finish_report(
+        self,
+        result: MoqClientResult<()>,
+        frames_delivered: u64,
+    ) -> MoqClientResult<MoqSessionReport> {
+        let frames_published = self.engine.frames_published();
+        let (result, bytes_received, bytes_sent) = self.finish_io(result).await;
+        result.map(|()| MoqSessionReport {
+            frames_delivered,
+            frames_published,
+            bytes_received,
+            bytes_sent,
+        })
     }
 }
 

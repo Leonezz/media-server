@@ -632,9 +632,9 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         pkt: &RtpTrivialPacket,
         record_history: bool,
         is_rtx: bool,
-    ) -> WebRtcClientResult<Option<TapUnitId>> {
+    ) -> WebRtcClientResult<(bool, Option<TapUnitId>)> {
         if !self.can_send_media() {
-            return Ok(None);
+            return Ok((false, None));
         }
         let raw = pkt.encode_to_bytes()?;
         if self
@@ -642,7 +642,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             .send_media_packet(now, &raw, self.mtu, record_history.then_some(pkt))?
             .is_none()
         {
-            return Ok(None);
+            return Ok((false, None));
         }
         let unit_id = if T::ENABLED {
             let id = self.tap_seq.next_unit_id();
@@ -669,7 +669,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             None
         };
 
-        Ok(unit_id)
+        Ok((true, unit_id))
     }
 
     fn send_rtcp_compound(
