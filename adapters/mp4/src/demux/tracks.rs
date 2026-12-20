@@ -22,7 +22,7 @@ use crate::{
     fragment::{FragmentSample, FragmentTrackKind, TrackFragmentDefaults, resolve_moof_samples},
     timeline::{
         IndexedSample, PresentationEdit, compute_edit_shift_ns, expand_track_samples,
-        normalize_timelines, ticks_to_ns,
+        normalize_timelines_with_floor, ticks_to_ns,
     },
     track::{DecodedTrackConfig, build_stream_metadata, decode_sample_entry},
 };
@@ -399,10 +399,21 @@ impl DemuxTracks {
         // Normalizing decode preroll for unsigned MediaFrame timestamps must
         // not add to movie presentation duration.
         if !video_samples.is_empty() || !audio_samples.is_empty() {
-            tracks.timeline_shift_ns = Some(normalize_timelines(&mut [
-                &mut video_samples,
-                &mut audio_samples,
-            ]));
+            // A hybrid file can introduce a selected track only in later moofs.
+            // Reserve its declared preroll before committing the indexed clock.
+            let floor = [
+                (&tracks.video, &video_samples),
+                (&tracks.audio, &audio_samples),
+            ]
+            .into_iter()
+            .filter(|(_, samples)| is_fragmented && samples.is_empty())
+            .filter_map(|(track, _)| track.as_ref().map(|t| t.frag.edit_shift_ns))
+            .min()
+            .unwrap_or(0);
+            tracks.timeline_shift_ns = Some(normalize_timelines_with_floor(
+                &mut [&mut video_samples, &mut audio_samples],
+                floor,
+            ));
             tracks.timeline_committed = true;
         }
         Ok(IndexedTracks {
