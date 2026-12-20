@@ -241,7 +241,7 @@ impl Player {
             }
         };
         time::timeout(Duration::from_secs(12), async {
-            tokio::join!(pull, consume);
+            tokio::join!(Box::pin(pull), consume);
         })
         .await
         .unwrap_or_else(|_| panic!("{self:?} did not finish for {audio:?}"));
@@ -387,7 +387,7 @@ async fn verify_publication(audio_config: AudioConfig) {
         join_all(
             [Rtsp, Flv, StandardFlv, Whep, Moq]
                 .into_iter()
-                .map(|player| player.verify(&services, audio)),
+                .map(|player| Box::pin(player.verify(&services, audio))),
         )
         .await;
         loop {
