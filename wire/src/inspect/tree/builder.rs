@@ -255,6 +255,10 @@ impl SyntaxTreeBuilder {
         self.omitted
     }
 
+    pub(in crate::inspect) fn omit_output(&mut self) {
+        self.omitted = true;
+    }
+
     pub(crate) fn diagnostics_len(&self) -> usize {
         self.tree.diagnostics.len()
     }

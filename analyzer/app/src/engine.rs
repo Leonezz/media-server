@@ -48,6 +48,7 @@ pub struct WorkspaceEngine {
     pub status_message: Option<(Notice, bool)>,
     pub filter_sync_rev: u64,
     pub scroll_seq: u64,
+    unit_inspectors: analyzer_playback::Playback,
     next_session_id: u64,
     next_task_id: u64,
     pending: HashMap<TaskId, PendingTask>,
@@ -81,6 +82,7 @@ impl WorkspaceEngine {
             status_message: None,
             filter_sync_rev: 1,
             scroll_seq: 0,
+            unit_inspectors: Default::default(),
             next_session_id: 1,
             next_task_id: 1,
             pending: HashMap::new(),
@@ -92,10 +94,25 @@ impl WorkspaceEngine {
         for (title, path, session) in initial_sessions {
             let sid = engine.alloc_session_id();
             let (tab, init_effects) = SessionState::from_prepared(sid, title, path, false, session);
-            engine.tabs.push(tab);
+            engine.push_tab(tab);
             effects.extend(init_effects);
         }
         (engine, effects)
+    }
+
+    /// The host chooses which contextual syntax readers are installed.
+    /// Parser-only hosts keep the entire ordinary tree available.
+    pub fn with_unit_inspectors(mut self, readers: analyzer_playback::Playback) -> Self {
+        self.unit_inspectors = readers;
+        for tab in &mut self.tabs {
+            tab.unit_inspectors = readers;
+        }
+        self
+    }
+
+    fn push_tab(&mut self, mut tab: SessionState) {
+        tab.unit_inspectors = self.unit_inspectors;
+        self.tabs.push(tab);
     }
 
     fn alloc_session_id(&mut self) -> SessionId {
@@ -224,6 +241,7 @@ impl WorkspaceEngine {
         }
         let still_linked = self.linked_secondary() == Some(self.active_tab);
         if let Some(previous) = self.tab_by_id_mut(self.active_tab) {
+            previous.cancel_unit_request();
             effects.extend(previous.release_comparison(still_linked));
         }
         self.active_tab = sid;
@@ -965,7 +983,7 @@ impl WorkspaceEngine {
                 if strip_transport {
                     tab.transport_view = TransportView::NotCaptured;
                 }
-                self.tabs.push(tab);
+                self.push_tab(tab);
                 if self.latest_open == Some(task_id) {
                     self.latest_open = None;
                     self.switch_to(sid, &mut effects);

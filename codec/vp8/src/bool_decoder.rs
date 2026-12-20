@@ -1,72 +1,140 @@
-//! RFC 6386 §7.3 Boolean Arithmetic Entropy Decoder.
-//!
-//! Used to decode uncompressed-partition header fields (such as `color_space` and `clamping_type`
-//! at the start of Partition 0 in RFC 6386 §9.2) that are arithmetic-coded rather than raw bits.
+//! VP8 boolean arithmetic decoder (RFC 6386 §7). The top byte selects
+//! the interval. The second byte is lookahead, never charged to a symbol
+//! until normalization shifts it into the active interval.
 
-/// Exact RFC 6386 §7.3 boolean entropy decoder over a byte slice.
-#[derive(Debug, Clone)]
-pub struct Vp8BoolDecoder<'a> {
-    input: &'a [u8],
-    pos: usize,
+use wire_codec::{ArithmeticTrace, ByteCursor, FieldSpec, SyntaxValue};
+
+pub struct Vp8BoolDecoder<B> {
+    input: B,
     range: u32,
     value: u32,
-    bit_count: u8,
+    shifted: usize,
+    short: bool,
+    trace: ArithmeticTrace,
 }
 
-impl<'a> Vp8BoolDecoder<'a> {
-    /// Initialize a boolean decoder on Partition 0 bytes per RFC 6386 §7.3 (`init_bool_decoder`).
-    pub fn new(input: &'a [u8]) -> Option<Self> {
-        if input.is_empty() {
-            return None;
-        }
-        let b0 = u32::from(input[0]);
-        let b1 = input.get(1).copied().map_or(0, u32::from);
-        Some(Self {
-            input,
-            pos: usize::min(2, input.len()),
-            range: 255,
-            value: (b0 << 8) | b1,
-            bit_count: 0,
-        })
+impl<B: AsRef<[u8]>> Vp8BoolDecoder<B> {
+    pub fn new(input: B) -> Option<Self> {
+        (!input.as_ref().is_empty())
+            .then(|| Self::from_partition(input, ArithmeticTrace::default()))
     }
 
-    /// Decode a single boolean with probability `prob` (`P(bit == 0) = prob / 256`, RFC 6386 §7.3).
-    pub fn read_bool(&mut self, prob: u8) -> bool {
-        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        let big_split = split << 8;
+    pub(crate) fn from_partition(input: B, trace: ArithmeticTrace) -> Self {
+        let bytes = input.as_ref();
+        let value = u16::from_be_bytes([
+            bytes.first().copied().unwrap_or(0),
+            bytes.get(1).copied().unwrap_or(0),
+        ]);
+        Self {
+            input,
+            range: 255,
+            value: value.into(),
+            shifted: 0,
+            short: false,
+            trace,
+        }
+    }
 
-        let bit = if self.value >= big_split {
+    /// A partial probe may read the first two keyframe flags from one
+    /// byte. For a complete partition every decision needs eight real
+    /// bits in the active window, even when implicit zeros would agree.
+    pub fn exhausted(&self) -> bool {
+        self.short
+    }
+
+    #[inline]
+    pub fn read_bool(&mut self, prob: u8) -> bool {
+        let bytes = self.input.as_ref();
+        self.short |= self.shifted.div_ceil(8) >= bytes.len();
+        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
+        let one = self.value >= split << 8;
+        if one {
             self.range -= split;
-            self.value -= big_split;
-            true
+            self.value -= split << 8;
         } else {
             self.range = split;
-            false
-        };
-
+        }
         while self.range < 128 {
-            self.value <<= 1;
             self.range <<= 1;
-            self.bit_count += 1;
-            if self.bit_count == 8 {
-                self.bit_count = 0;
-                let next = self.input.get(self.pos).copied().unwrap_or(0);
-                if self.pos < self.input.len() {
-                    self.pos += 1;
+            self.value <<= 1;
+            self.shifted += 1;
+            if self.shifted.is_multiple_of(8) {
+                // Only the lookahead byte may be padded. The check before
+                // the next decision records the first missing active bit.
+                if let Some(&next) = bytes.get(1 + self.shifted / 8) {
+                    self.value |= u32::from(next);
                 }
-                self.value |= u32::from(next);
             }
         }
+        one
+    }
 
+    pub fn read_literal(&mut self, n: u8) -> u32 {
+        (0..n).fold(0, |value, _| (value << 1) | u32::from(self.read_bool(128)))
+    }
+
+    #[inline]
+    pub(crate) fn bit(&mut self, field: FieldSpec) -> bool {
+        self.flag(field, 128)
+    }
+
+    #[inline]
+    pub(crate) fn flag(&mut self, field: FieldSpec, probability: u8) -> bool {
+        let bit = self.read_bool(probability);
+        self.trace
+            .symbol(field, SyntaxValue::Bool(bit), self.shifted, self.short);
         bit
     }
 
-    /// Decode an unsigned `n`-bit equiprobable literal (`L(n)` with `prob = 128`, RFC 6386 §7.3).
-    pub fn read_literal(&mut self, n: u8) -> u32 {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | u32::from(self.read_bool(128));
+    pub(crate) fn finish(self, c: &mut impl ByteCursor) {
+        c.finish_partition(self.trace);
+    }
+}
+
+#[cfg(feature = "decode")]
+impl<B: AsRef<[u8]>> Vp8BoolDecoder<B> {
+    pub(crate) fn literal(&mut self, field: FieldSpec, n: u8) -> u8 {
+        let v = self.read_literal(n) as u8;
+        self.number(field, v)
+    }
+
+    /// RFC 6386 §8. Each row is a decision, positive edges name another
+    /// row and non-positive edges terminate at the negated syntax value.
+    pub(crate) fn choice(
+        &mut self,
+        field: FieldSpec,
+        probabilities: &[u8],
+        tree: &[[i8; 2]],
+    ) -> u8 {
+        let mut row = 0;
+        loop {
+            let next = tree[row][usize::from(self.read_bool(probabilities[row]))];
+            if next <= 0 {
+                return self.number(field, (-next) as u8);
+            }
+            row = next as usize;
         }
+    }
+
+    fn number(&mut self, field: FieldSpec, v: u8) -> u8 {
+        self.trace
+            .symbol(field, SyntaxValue::UInt(v.into()), self.shifted, self.short);
         v
+    }
+
+    pub(crate) fn invalid(&mut self, field: FieldSpec, reason: &'static str) {
+        self.trace.invalid(field, reason);
+    }
+
+    pub(crate) fn scope<T>(
+        &mut self,
+        group: wire_codec::ScopeSpec,
+        index: Option<u32>,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let scope = self.trace.enter(group, index);
+        let result = read(self);
+        self.trace.exit(scope);
+        result
     }
 }

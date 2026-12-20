@@ -65,6 +65,53 @@ impl Diagnostic for GraftError {
 }
 
 impl SyntaxTree {
+    /// Clear a branch on a private candidate before replacing its children
+    /// with [Self::try_graft]. A lazy branch may have been appended after
+    /// unrelated siblings. Keep all their links and return the id translation
+    /// for owners of external node references. The branch id itself is stable.
+    pub fn clear_children(&mut self, parent: NodeId) -> Result<Vec<Option<NodeId>>, GraftError> {
+        let span = self.get(parent).ok_or(GraftError::UnknownParent)?.span;
+        let mut ids: Vec<Option<NodeId>> = Vec::with_capacity(self.nodes.len());
+        let mut next = 0;
+        self.nodes.retain_mut(|node| {
+            // The arena allocates every parent before any of its children.
+            if let Some(old) = node.parent {
+                if old == parent || ids[old.index()].is_none() {
+                    ids.push(None);
+                    return false;
+                }
+                node.parent = ids[old.index()];
+            }
+            node.id = NodeId(next);
+            ids.push(Some(node.id));
+            next += 1;
+            true
+        });
+        self.diagnostics.retain_mut(|d| {
+            if d.node_id != parent
+                && let Some(id) = ids[d.node_id.index()]
+            {
+                d.node_id = id;
+                true
+            } else {
+                false
+            }
+        });
+        self.attachments.retain_mut(|a| {
+            if a.parent_node != parent
+                && let Some(id) = ids[a.parent_node.index()]
+            {
+                a.parent_node = id;
+                true
+            } else {
+                false
+            }
+        });
+        self.ebsp_escapes
+            .retain(|byte| !span.contains_bit(BitPos::new(*byte, 0)));
+        Ok(ids)
+    }
+
     /// Append `graft` beneath `parent` only if the whole batch fits the remaining budgets.
     ///
     /// Returns the half-open range of newly assigned node ids. On error nothing is written,
@@ -362,6 +409,62 @@ mod tests {
                 status: NodeStatus::Ok,
             })
             .collect()
+    }
+
+    #[test]
+    fn clearing_a_branch_preserves_later_siblings_and_their_mounted_evidence() {
+        let mut tree = SyntaxTree {
+            nodes: vec![
+                node(0, None, 0),
+                node(1, Some(0), 1),
+                node(2, Some(1), 2),
+                node(3, Some(0), 1),
+                node(4, Some(2), 3),
+                node(5, Some(3), 2),
+            ],
+            ebsp_escapes: vec![2, 5],
+            ..Default::default()
+        };
+        tree.nodes[1].span = BitSpan::from_byte_range(0, 4);
+        for id in [4, 5] {
+            tree.diagnostics.push(SyntaxDiagnostic {
+                node_id: NodeId(id),
+                span: BitSpan::from_byte_range(id as usize, id as usize + 1),
+                message: "diagnostic".into(),
+            });
+            tree.attach_decoded(
+                NodeId(id),
+                "bytes",
+                bytes::Bytes::new(),
+                SyntaxTree::default(),
+            );
+        }
+        assert_eq!(
+            tree.clear_children(NodeId(7)),
+            Err(GraftError::UnknownParent)
+        );
+        let ids = tree.clear_children(NodeId(1)).unwrap();
+        assert_eq!(
+            ids,
+            [
+                Some(NodeId(0)),
+                Some(NodeId(1)),
+                None,
+                Some(NodeId(2)),
+                None,
+                Some(NodeId(3))
+            ]
+        );
+        assert_eq!(tree.nodes[3].parent, Some(NodeId(2)));
+        assert_eq!(tree.nodes[3].index, Some(5));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, NodeId(3));
+        assert_eq!(tree.attachments.len(), 1);
+        assert_eq!(tree.attachments[0].parent_node, NodeId(3));
+        assert_eq!(tree.ebsp_escapes, [5]);
+        tree.try_graft(NodeId(1), Graft::Nodes(&pending(2)))
+            .unwrap();
+        assert_eq!(tree.nodes[4].parent, Some(NodeId(1)));
     }
 
     #[test]

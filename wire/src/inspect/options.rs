@@ -67,13 +67,30 @@ impl TableSelection {
     }
 }
 
+/// A physical byte in this input or a repeated group whose position can
+/// differ between records. A group is relative to its arithmetic partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectFocus {
+    Byte(usize),
+    Group { scope: super::ScopeSpec, index: u32 },
+}
+
+impl From<usize> for InspectFocus {
+    fn from(byte: usize) -> Self {
+        Self::Byte(byte)
+    }
+}
+
 /// Configuration passed to traced inspection entry points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InspectOptions {
     pub table_inline_limit: usize,
     pub table_selections: Vec<TableSelection>,
-    /// Original input byte to prioritize when tracing arithmetic partitions.
-    pub arithmetic_focus: Option<usize>,
+    /// Location to prioritize when tracing arithmetic partitions.
+    pub arithmetic_focus: Option<InspectFocus>,
+    /// Target node count per arithmetic partition when browsing interactively.
+    /// Finish the current top-level group, then summarize subsequent symbols.
+    pub arithmetic_page_size: Option<usize>,
 }
 
 impl Default for InspectOptions {
@@ -82,6 +99,7 @@ impl Default for InspectOptions {
             table_inline_limit: DEFAULT_TABLE_INLINE_LIMIT,
             table_selections: Vec::new(),
             arithmetic_focus: None,
+            arithmetic_page_size: None,
         }
     }
 }
@@ -95,7 +113,15 @@ impl InspectOptions {
     /// Keep a window covering this byte by folding already decoded symbols
     /// into counted ranges. Offsets are relative to the original input.
     pub fn with_arithmetic_focus(mut self, byte: usize) -> Self {
-        self.arithmetic_focus = Some(byte);
+        self.arithmetic_focus = Some(InspectFocus::Byte(byte));
+        self
+    }
+
+    /// Keep a bounded window around a byte or group and expose the surrounding
+    /// ranges for further expansion. This never changes symbol consumption.
+    pub fn with_arithmetic_page(mut self, focus: impl Into<InspectFocus>, nodes: usize) -> Self {
+        self.arithmetic_focus = Some(focus.into());
+        self.arithmetic_page_size = Some(nodes.max(1));
         self
     }
 

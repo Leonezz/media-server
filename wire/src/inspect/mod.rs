@@ -25,7 +25,9 @@ pub use bit_cursor::{
     OwnedRbspBitReader, RbspBitCursor, TracedBitSource, inspect_rbsp,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader};
-pub use options::{DEFAULT_TABLE_INLINE_LIMIT, InspectOptions, TableSelection, TableWindow};
+pub use options::{
+    DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectOptions, TableSelection, TableWindow,
+};
 pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
     BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, DisplayHint,

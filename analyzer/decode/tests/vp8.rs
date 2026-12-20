@@ -99,8 +99,26 @@ fn vp8_interrupted_and_damaged_replays_never_leak_references() {
     let size = 3 + ((tag & 0xffffff) >> 5);
     broken[range.start - 12..range.start - 8].copy_from_slice(&size.to_le_bytes());
     broken.drain(range.start + size as usize..range.end);
-    let damaged = open(broken);
+    let mut damaged = open(broken);
     assert!(!damaged.frames[1].is_corrupted);
+    // A damaged target is still inspectable. The same record cannot
+    // establish decoder state for the following frame.
+    damaged.frames[1].is_corrupted = true;
+    let inspect_record = |index: usize| {
+        let id = damaged.frames[index].sub_units[0];
+        let inspect = playback().unit_inspector(&damaged, id).unwrap();
+        inspect(&damaged, damaged.sub_unit(id).unwrap(), None, &mut || false)
+    };
+    let view = inspect_record(1).unwrap();
+    assert!(view.error_message.is_some());
+    assert!(
+        view.tree
+            .find_by_path("control_partition.symbols")
+            .is_some()
+    );
+    assert!(!view.tree.diagnostics.is_empty());
+    assert!(inspect_record(2).is_err());
+    damaged.frames[1].is_corrupted = false;
     for id in [1, 2, 3] {
         assert!(matches!(
             cursor.decode_frame(&damaged, FrameId(id)),
@@ -281,6 +299,45 @@ fn vp8_known_intra_and_inter_samples_match_decoder_stages() {
 }
 
 #[test]
+fn truncated_coefficients_keep_the_same_path_on_every_page() {
+    use codec_vp8::decode::{CaptureMode, DecodeError, Decoded, Decoder, FrameRequest};
+    use wire_codec::{InspectOptions, NodeStatus, WireInspectWith};
+
+    // Drop the last 1500 bytes of the first picture, well after page one.
+    let video = include_bytes!("vp8-segments.ivf");
+    let len = u32::from_le_bytes(video[32..36].try_into().unwrap()) as usize - 1500;
+    let input = Bytes::from_static(&video[44..44 + len]);
+    for options in [
+        InspectOptions::new(),
+        InspectOptions::new().with_arithmetic_page(0, 2048),
+        InspectOptions::new().with_arithmetic_page(len - 1, 2048),
+    ] {
+        let report = Decoded::inspect_bytes_with_options(
+            input.clone(),
+            FrameRequest {
+                decoder: &mut Decoder::new(),
+                origin: (),
+                capture: CaptureMode::None,
+                cancelled: &mut || false,
+            },
+            options,
+        );
+        assert!(matches!(report.parsed, Err(DecodeError::Truncated)));
+        let tree = report.tree;
+        assert!(!tree.output_budget_exhausted);
+        let diagnostic = &tree.diagnostics[0];
+        let field = tree.get(diagnostic.node_id).unwrap();
+        assert_eq!(field.status, NodeStatus::Truncated);
+        assert_eq!(field.span, diagnostic.span);
+        assert_eq!(field.span.byte_range(), len - 1..len);
+        assert_eq!(
+            tree.node_path(field.id),
+            "compressed_partitions.token_partitions.token_partition[0].symbols.macroblock[12].transform[22].more_coefficients[12]"
+        );
+    }
+}
+
+#[test]
 fn vp8_segmentation_is_effective_per_macroblock() {
     // First three frames of testsrc2=128x96:rate=24, libvpx realtime,
     // -threads 1 -cpu-used 4 -b:v 150k -minrate 150k -maxrate 150k -bufsize 200k.
@@ -305,6 +362,14 @@ fn vp8_segmentation_is_effective_per_macroblock() {
                     .any(|(k, v)| *k == "segment_id" && v == segment)
             );
             assert!(data.fields.iter().any(|(k, v)| *k == "Q index" && v == q));
+            if index == 0 {
+                // Nonzero mode deltas do not turn on a disabled loop filter.
+                assert!(
+                    data.fields
+                        .iter()
+                        .any(|(k, v)| *k == "level / sharpness" && v == "0 / 0")
+                );
+            }
         }
         assert_eq!(frame.y_plane[4000], [47, 48, 51][index as usize]);
     }
@@ -401,4 +466,37 @@ fn vp8_truncated_arithmetic_window_cannot_create_a_reference() {
         cursor.decode_frame(&broken, FrameId(0)),
         DecodeState::Undecodable { .. }
     ));
+}
+
+#[test]
+fn wire_inspection_replays_hidden_units_without_replacing_a_preview() {
+    let s = open(hidden());
+    let mut cursor = playback().video();
+    check(cursor.decode_frame(&s, FrameId(0)), 0);
+    let id = s.frames[1].sub_units[0];
+    let inspect = playback().unit_inspector(&s, id).unwrap();
+    let unit = s.sub_unit(id).unwrap();
+    let view = inspect(&s, unit, None, &mut || false).unwrap();
+    assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    assert_eq!(
+        &view.raw_bytes[..],
+        s.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    assert_eq!(
+        view.tree.find_by_path("show_frame").unwrap().value,
+        wire_codec::SyntaxValue::Bool(false)
+    );
+    assert!(
+        view.tree
+            .find_by_path("loop_filter.loop_filter_level")
+            .is_some()
+    );
+    assert!(
+        view.tree
+            .nodes
+            .iter()
+            .any(|n| n.coding == wire_codec::BitCoding::Arithmetic)
+    );
+    assert!(inspect(&s, unit, None, &mut || true).is_err());
+    check(cursor.decode_frame(&s, FrameId(2)), 2);
 }

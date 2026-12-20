@@ -64,6 +64,12 @@ impl InspectorPresenter for HexAsciiPresenter {
                 t!("hex_unmapped", domain = projection.domain.label()).into_owned()
             }
             Some(field) => projection.describe_field(field.clone()),
+            None if ctx
+                .selected_node
+                .is_some_and(|n| n.coding == wire_codec::BitCoding::Arithmetic) =>
+            {
+                t!("bitstream_arithmetic").into_owned()
+            }
             None if ctx.selected_node.is_some() => t!("hex_derived").into_owned(),
             None => format!("{total_bytes} B"),
         };

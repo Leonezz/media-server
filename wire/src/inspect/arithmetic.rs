@@ -5,15 +5,34 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    BitCoding, BitOrder, BitPos, BitSpan, FieldSpec, NodeId, NodeStatus, ScopeSpec, SyntaxTree,
-    SyntaxValue, tree::SyntaxTreeBuilder,
+    BitCoding, BitOrder, BitPos, BitSpan, FieldSpec, InspectFocus, NodeId, NodeStatus, ScopeSpec,
+    SyntaxTree, SyntaxValue, tree::SyntaxTreeBuilder,
 };
 
 #[derive(crate::WireSchema)]
 #[wire(name = "symbols")]
 #[wire_transient(earlier_symbols)]
+#[wire_transient(later_symbols)]
 #[wire_transient(coder_tail)]
 struct Symbols;
+
+impl SyntaxTree {
+    /// Locate the indexed top-level arithmetic group containing this field.
+    /// Callers still compare the full path, including its enclosing partition.
+    pub fn arithmetic_group(&self, mut id: NodeId) -> Option<InspectFocus> {
+        for _ in 0..self.nodes.len() {
+            let node = self.get(id)?;
+            id = node.parent?;
+            if self.get(id)?.desc == Symbols::SCHEMA.root.descriptor() {
+                return matches!(node.value, SyntaxValue::Group).then_some(InspectFocus::Group {
+                    scope: ScopeSpec::from_static(node.desc),
+                    index: node.index?,
+                });
+            }
+        }
+        None
+    }
+}
 
 /// Detached from the byte cursor because partitions can be decoded in
 /// interleaved order. Return it to the same cursor with finish_partition.
@@ -25,19 +44,87 @@ pub struct ArithmeticTrace(Option<Box<Partition>>);
 // First visible node and occurrence count for each unindexed sibling name.
 // A first id of zero denotes an earlier child represented by a folded range.
 type Occurrences = HashMap<(Option<NodeId>, &'static str), (usize, u32)>;
+type Counts = Vec<(&'static str, u32)>;
 
 struct Partition {
     // Child readers share the root's options. The allocation identifies this
     // inspection even when two inputs have the same field ids and lengths.
     owner: Arc<super::InspectOptions>,
-    focus: usize,
+    focus: Focus,
     earlier: Occurrences,
+    later: Option<FoldedSuffix>,
+    // Counts take effect at their omitted range, after the visible siblings.
+    gaps: HashMap<NodeId, Counts>,
     parent: NodeId,
     start_byte: u32,
     limit: usize,
     pos: usize,
     builder: SyntaxTreeBuilder,
     failure: Option<NodeStatus>,
+}
+
+enum Focus {
+    Byte(usize),
+    OtherPartition,
+    Seeking(ScopeSpec, u32),
+    SelectedGroup,
+}
+
+/// Retain only the open path, its direct sibling counts and the last
+/// decision. A later error can then be shown at its original path.
+#[derive(Default)]
+struct FoldedSuffix {
+    start: usize,
+    count: u32,
+    last: Option<(FieldSpec, SyntaxValue, usize)>,
+    scopes: Vec<FoldedScope>,
+    names: Counts,
+}
+
+struct FoldedScope {
+    scope: ScopeSpec,
+    index: Option<u32>,
+    start: usize,
+    before: u32,
+    names_start: usize,
+}
+
+impl FoldedSuffix {
+    fn occurrences(&mut self, name: &'static str) -> &mut u32 {
+        let start = self.scopes.last().map_or(0, |s| s.names_start);
+        let index = self.names[start..]
+            .iter()
+            .position(|&(n, _)| n == name)
+            .map_or_else(
+                || {
+                    self.names.push((name, 0));
+                    self.names.len() - 1
+                },
+                |i| start + i,
+            );
+        &mut self.names[index].1
+    }
+
+    fn enter(&mut self, scope: ScopeSpec, index: Option<u32>, start: usize) {
+        self.last = None;
+        self.scopes.push(FoldedScope {
+            scope,
+            index,
+            start,
+            before: self.count,
+            names_start: self.names.len(),
+        });
+    }
+
+    fn exit(&mut self) {
+        self.last = None;
+        let group = self.scopes.pop().expect("open folded scope");
+        self.names.truncate(group.names_start);
+        if group.index.is_none() {
+            let n = self.occurrences(group.scope.descriptor().name);
+            *n = n.saturating_add(1);
+        }
+    }
 }
 
 /// Opaque handle for a group of symbols, closed by [ArithmeticTrace::exit].
@@ -52,22 +139,25 @@ impl ArithmeticTrace {
         len: usize,
         input_len: usize,
     ) -> Self {
-        let focus = owner
-            .arithmetic_focus
-            .filter(|&byte| byte < input_len)
-            .map_or(0, |byte| {
-                // Fold every other partition, regardless of decode or mount order.
-                // A focus past the end still retains any actual failing symbol.
-                if (start..start + len).contains(&byte) {
-                    (byte - start).saturating_mul(8)
-                } else {
-                    usize::MAX
-                }
-            });
+        let focus = match owner.arithmetic_focus {
+            Some(InspectFocus::Group { scope, index }) => Focus::Seeking(scope, index),
+            Some(InspectFocus::Byte(byte)) if (start..start + len).contains(&byte) => {
+                Focus::Byte((byte - start).saturating_mul(8))
+            }
+            Some(InspectFocus::Byte(byte))
+                if byte < input_len && owner.arithmetic_page_size.is_none() =>
+            {
+                Focus::OtherPartition
+            }
+            // A paged view also includes the first page of adjacent partitions.
+            _ => Focus::Byte(0),
+        };
         Self(Some(Box::new(Partition {
             owner: Arc::clone(owner),
             focus,
             earlier: Occurrences::new(),
+            later: None,
+            gaps: HashMap::new(),
             parent,
             start_byte: start as u32,
             limit: len.saturating_mul(8),
@@ -86,13 +176,34 @@ impl ArithmeticTrace {
 
     /// Group symbols at their actual read position, e.g. one transform.
     pub fn enter(&mut self, scope: ScopeSpec, index: Option<u32>) -> SymbolScope {
-        SymbolScope(self.active().map(|p| {
-            p.prepare_node();
+        SymbolScope(self.active().and_then(|p| {
+            if !p.prepare_node() {
+                let later = p.later.as_mut()?;
+                let depth = later.scopes.len() + 1;
+                if depth >= super::tree::MAX_DEPTH {
+                    p.builder.omit_output();
+                    return None;
+                }
+                later.enter(scope, index, p.pos);
+                return Some((p.parent, depth, p.pos));
+            }
             // Folding can renumber nodes. An open scope keeps its stack depth.
             let depth = p.builder.scope_path().0.len();
+            if depth == 1
+                && let Focus::Seeking(wanted, ordinal) = &mut p.focus
+                && *wanted == scope
+            {
+                // Unindexed siblings acquire their occurrence numbers in
+                // index_repetitions. Count them even across folded prefixes.
+                if index.unwrap_or(0) == *ordinal {
+                    p.focus = Focus::SelectedGroup;
+                } else if index.is_none() {
+                    *ordinal -= 1;
+                }
+            }
             p.builder
                 .enter_scope(scope.descriptor(), index, pos(p.pos), BitOrder::Msb0);
-            (p.parent, depth, p.pos)
+            Some((p.parent, depth, p.pos))
         }))
     }
 
@@ -102,7 +213,13 @@ impl ArithmeticTrace {
                 p.trace_error("symbol scope belongs to another partition");
                 return;
             }
-            if let Some(&id) = p.builder.scope_path().0.get(depth) {
+            if let Some(later) = &mut p.later {
+                if depth == later.scopes.len() {
+                    later.exit();
+                } else {
+                    p.trace_error("mismatched folded symbol scope");
+                }
+            } else if let Some(&id) = p.builder.scope_path().0.get(depth) {
                 p.builder
                     .exit_scope(id, pos(p.pos), width(p.pos - start), p.failure);
             }
@@ -128,7 +245,24 @@ impl ArithmeticTrace {
     /// Mark a semantic constraint on the most recent matching field.
     pub fn invalid(&mut self, field: FieldSpec, message: &'static str) {
         if let Some(p) = self.active() {
-            p.builder.invalidate_field(field, message.to_owned());
+            let mut target = field;
+            if let Some(later) = &mut p.later {
+                if let Some((last, value, start)) = later.last.take()
+                    && std::ptr::eq(last.descriptor(), field.descriptor())
+                {
+                    later.count -= 1;
+                    *later.occurrences(field.descriptor().name) -= 1;
+                    let end = std::mem::replace(&mut p.pos, start);
+                    p.flush_later();
+                    p.push_symbol(field, value, end, false);
+                } else {
+                    // A validation of an older folded value can only be
+                    // attributed to its enclosing range.
+                    p.flush_later();
+                    target = Symbols::F.later_symbols;
+                }
+            }
+            p.builder.invalidate_field(target, message.to_owned());
             p.failure = Some(NodeStatus::Invalid);
         }
     }
@@ -139,7 +273,10 @@ impl ArithmeticTrace {
 
     pub(super) fn finish(self) -> Option<(NodeId, u32, SyntaxTree)> {
         let mut p = *self.0?;
-        if p.focus != 0 && p.focus >= p.limit && p.failure.is_none() && !p.builder.output_omitted()
+        p.flush_later();
+        if matches!(p.focus, Focus::OtherPartition | Focus::Seeking(..))
+            && p.failure.is_none()
+            && !p.builder.output_omitted()
         {
             // A different tile must not consume the selected tile's budget.
             p.fold_prefix();
@@ -168,7 +305,7 @@ impl ArithmeticTrace {
         let mut tree = p.builder.finish(pos(p.limit), width(p.limit), result).tree;
         // Repeated syntax elements (e.g. a run of coefficient decisions)
         // have unambiguous paths, including the first occurrence.
-        index_repetitions(&mut tree, p.earlier);
+        index_repetitions(&mut tree, p.earlier, p.gaps);
         Some((p.parent, p.start_byte, tree))
     }
 }
@@ -185,9 +322,95 @@ impl Partition {
     // Keep at least three quarters of the node budget available for the
     // selected byte, its enclosing scopes, and subsequent symbols. No history
     // is buffered outside the bounded tree. The default path never folds.
-    fn prepare_node(&mut self) {
-        if self.pos < self.focus && self.builder.last_id().index() >= super::tree::MAX_NODES / 4 {
+    fn prepare_node(&mut self) -> bool {
+        if self.later.is_some() {
+            return false;
+        }
+        let used = self.builder.last_id().index();
+        let (before, after) = match self.focus {
+            Focus::Byte(bit) => (self.pos < bit, self.pos >= bit.saturating_add(8)),
+            Focus::Seeking(..) | Focus::OtherPartition => (true, false),
+            Focus::SelectedGroup => (false, true),
+        };
+        if let Some(page) = self.owner.arithmetic_page_size
+            && self.builder.scope_path().0.len() == 1
+        {
+            if used >= page && after {
+                self.later = Some(FoldedSuffix {
+                    start: self.pos,
+                    ..Default::default()
+                });
+                return false;
+            }
+            if (used >= page.div_ceil(2) && before)
+                || (used >= page && matches!(self.focus, Focus::Byte(bit) if self.pos == bit))
+            {
+                self.fold_prefix();
+                return true;
+            }
+        }
+        if before && used >= super::tree::MAX_NODES / 4 {
             self.fold_prefix();
+        }
+        true
+    }
+
+    fn flush_later(&mut self) {
+        let Some(later) = self.later.take() else {
+            return;
+        };
+        // Normally all groups have closed and this is just one range.
+        // An error inside a group materializes each enclosing scope, with
+        // only its preceding decisions folded inside it.
+        let (mut start, mut before, mut names_start) = (later.start, 0, 0);
+        for group in later.scopes {
+            self.push_gap(
+                start,
+                group.start,
+                group.before - before,
+                &later.names[names_start..group.names_start],
+            );
+            self.builder.enter_scope(
+                group.scope.descriptor(),
+                group.index,
+                pos(group.start),
+                BitOrder::Msb0,
+            );
+            (start, before, names_start) = (group.start, group.before, group.names_start);
+        }
+        self.push_gap(
+            start,
+            self.pos,
+            later.count - before,
+            &later.names[names_start..],
+        );
+    }
+
+    fn push_gap(&mut self, start: usize, end: usize, count: u32, names: &[(&'static str, u32)]) {
+        if count == 0 && !names.iter().any(|&(_, n)| n != 0) {
+            return;
+        }
+        let span = BitSpan {
+            start: pos(start),
+            end: pos(end),
+            effective_bits: width(end - start),
+            bit_order: BitOrder::Msb0,
+        };
+        let id = self.builder.push_node(
+            Symbols::F.later_symbols.descriptor(),
+            None,
+            span,
+            BitCoding::Group,
+            SyntaxValue::OmittedRange {
+                start_index: 0,
+                end_index: count,
+                total: count,
+            },
+            None,
+            NodeStatus::Ok,
+        );
+        if !names.is_empty() {
+            self.gaps.insert(id, names.to_vec());
         }
     }
 
@@ -280,8 +503,23 @@ impl Partition {
             self.trace_error("non-monotonic arithmetic symbol position");
             return;
         }
-        self.prepare_node();
         let truncated = exhausted || end > self.limit;
+        if !self.prepare_node() {
+            if !truncated && let Some(later) = &mut self.later {
+                later.count = later.count.saturating_add(1);
+                let n = later.occurrences(field.descriptor().name);
+                *n = n.saturating_add(1);
+                later.last = Some((field, value, self.pos));
+                self.pos = end;
+                return;
+            }
+            // A short read is evidence even when it follows a folded page.
+            self.flush_later();
+        }
+        self.push_symbol(field, value, end, truncated);
+    }
+
+    fn push_symbol(&mut self, field: FieldSpec, value: SyntaxValue, end: usize, truncated: bool) {
         let end = if truncated { self.limit } else { end };
         let span = self.span(end);
         self.pos = end;
@@ -307,9 +545,26 @@ impl Partition {
     }
 }
 
-fn index_repetitions(tree: &mut SyntaxTree, mut seen: Occurrences) {
+fn index_repetitions(
+    tree: &mut SyntaxTree,
+    mut seen: Occurrences,
+    mut gaps: HashMap<NodeId, Counts>,
+) {
     for i in 1..tree.nodes.len() {
         let node = &tree.nodes[i];
+        if matches!(node.value, SyntaxValue::OmittedRange { .. }) {
+            let parent = node.parent;
+            if let Some(names) = gaps.remove(&node.id) {
+                for (name, n) in names {
+                    let (first, count) = seen.entry((parent, name)).or_default();
+                    if n != 0 && *count == 1 && *first != 0 {
+                        tree.nodes[*first].index = Some(0);
+                    }
+                    *count = count.saturating_add(n);
+                }
+            }
+            continue;
+        }
         if node.index.is_some() {
             continue;
         }
@@ -512,6 +767,148 @@ mod tests {
     }
 
     #[test]
+    fn paged_partitions_preserve_groups_both_sides_of_the_focus_and_truncation() {
+        let f = Packet::F;
+        let trace = |focus, truncated| {
+            let mut c = InspectByteReader::new_root_with_options(
+                Packet::SCHEMA.root,
+                Bytes::from_static(&[0; 16]),
+                crate::InspectOptions::new().with_arithmetic_page(focus, 6),
+            );
+            let (_, mut a) = c.take_partition(f.data, None, 16).unwrap();
+            for i in 0..16 {
+                let block = a.enter(f.block, Some(i));
+                for j in 0..2 {
+                    let end = i * 8 + (j + 1) * 4;
+                    a.symbol(
+                        f.token,
+                        SyntaxValue::UInt(end.into()),
+                        end as usize,
+                        truncated && end == 128,
+                    );
+                }
+                a.exit(block);
+            }
+            c.finish_partition(a);
+            c.finish_exact(Ok::<_, WireCodecError>(())).tree
+        };
+        for focus in [0, 7, 15] {
+            let t = trace(focus, false);
+            assert!(!t.output_budget_exhausted);
+            assert!(t.diagnostics.is_empty());
+            let token = t
+                .find_by_path(&format!("data.symbols.block[{focus}].token[1]"))
+                .unwrap();
+            assert_eq!(token.span.start, BitPos::new(focus as u32, 4));
+            assert_eq!(t.node_at_bit(token.span.start), BitHit::Node(token.id));
+            let mut next = BitPos::from_byte(0);
+            let root = t.find_by_path("data.symbols").unwrap().id;
+            for n in t.nodes.iter().filter(|n| n.parent == Some(root)) {
+                assert_eq!(n.span.start, next);
+                next = n.span.end;
+            }
+            assert_eq!(next, BitPos::from_byte(16));
+            assert_eq!(
+                t.omitted_ranges()
+                    .iter()
+                    .any(|n| n.name() == "earlier_symbols"),
+                focus > 0
+            );
+            assert_eq!(
+                t.omitted_ranges()
+                    .iter()
+                    .any(|n| n.name() == "later_symbols"),
+                focus < 15
+            );
+        }
+        let t = trace(0, true);
+        let failed = t.get(t.diagnostics[0].node_id).unwrap();
+        assert_eq!(failed.status, NodeStatus::Truncated);
+        assert_eq!(t.node_path(failed.id), "data.symbols.block[15].token[1]");
+        assert_eq!(failed.span.start, BitPos::new(15, 4));
+        assert_eq!(t.omitted_entry_count(), 27);
+        assert_eq!(
+            t.omitted_ranges()
+                .into_iter()
+                .find(|n| n.parent == failed.parent)
+                .unwrap()
+                .span
+                .end,
+            failed.span.start
+        );
+    }
+
+    #[test]
+    fn a_page_can_follow_the_same_group_across_different_symbol_offsets() {
+        let f = Packet::F;
+        let trace = |step: usize, focus: InspectFocus, explicit: bool| {
+            let mut c = InspectByteReader::new_root_with_options(
+                Packet::SCHEMA.root,
+                Bytes::from(vec![0; 64]),
+                crate::InspectOptions::new().with_arithmetic_page(focus, 6),
+            );
+            let (_, mut p) = c.take_partition(f.data, None, 64).unwrap();
+            for i in 0..32 {
+                let block = p.enter(f.block, explicit.then_some(i));
+                p.symbol(
+                    f.token,
+                    SyntaxValue::UInt(i.into()),
+                    (i as usize + 1) * step,
+                    false,
+                );
+                p.exit(block);
+            }
+            c.finish_partition(p);
+            c.finish_exact(Ok::<_, WireCodecError>(())).tree
+        };
+        let path = "data.symbols.block[25].token";
+        for explicit in [true, false] {
+            let first = trace(8, InspectFocus::Byte(25), explicit);
+            let focus = first
+                .arithmetic_group(first.find_by_path(path).unwrap().id)
+                .unwrap();
+            for step in [0, 3, 16] {
+                let tree = trace(step, focus, explicit);
+                let field = tree.find_by_path(path).unwrap();
+                assert_eq!(field.span.start, pos(25 * step));
+                assert_eq!(field.value, SyntaxValue::UInt(25));
+                assert!(tree.nodes.len() < 16);
+                assert!(!tree.output_budget_exhausted);
+                assert!(tree.diagnostics.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_bit_run_does_not_hide_the_first_real_bit_of_a_page() {
+        let f = Packet::F;
+        let mut c = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            Bytes::from_static(&[0]),
+            crate::InspectOptions::new().with_arithmetic_page(0, 128),
+        );
+        let (_, mut p) = c.take_partition(f.data, None, 1).unwrap();
+        for _ in 0..SyntaxTree::MAX_NODES {
+            p.symbol(f.token, SyntaxValue::Bool(false), 0, false);
+        }
+        p.symbol(f.token, SyntaxValue::Bool(true), 8, false);
+        c.finish_partition(p);
+        let report = c.finish_exact(Ok::<_, WireCodecError>(()));
+        assert!(report.parsed.is_ok());
+        let tree = report.tree;
+        let field = tree
+            .find_by_path(&format!("data.symbols.token[{}]", SyntaxTree::MAX_NODES))
+            .unwrap();
+        assert_eq!(
+            tree.node_at_bit(BitPos::from_byte(0)),
+            BitHit::Node(field.id)
+        );
+        assert!(tree.nodes.len() < 140);
+        assert!(!tree.output_budget_exhausted);
+        assert!(tree.diagnostics.is_empty());
+    }
+
+    #[test]
     fn a_late_byte_keeps_its_nested_scope_and_global_symbol_index() {
         let bytes = Bytes::from(vec![0x55; 20_001]);
         let f = Packet::F;
@@ -571,6 +968,78 @@ mod tests {
             if let Some(end) = end {
                 assert_eq!(end, node.span.end, "{}", tree.node_path(node.id));
             }
+        }
+    }
+
+    #[test]
+    fn an_invalid_symbol_after_a_page_retains_its_value_and_actual_position() {
+        let mut cursor = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            Bytes::from_static(&[0; 4]),
+            crate::InspectOptions::new().with_arithmetic_page(0, 1),
+        );
+        let (_, mut part) = cursor.take_partition(Packet::F.data, None, 4).unwrap();
+        for i in 1..=3 {
+            part.symbol(Packet::F.token, SyntaxValue::UInt(i), i as usize * 8, false);
+        }
+        part.invalid(Packet::F.token, "invalid token");
+        cursor.finish_partition(part);
+        let report = cursor.finish_exact(Err::<(), _>(WireCodecError::InvalidData("bad packet")));
+        assert!(report.parsed.is_err());
+        let diagnostic = &report.tree.diagnostics[0];
+        let bad = report.tree.get(diagnostic.node_id).unwrap();
+        assert_eq!(report.tree.node_path(bad.id), "data.symbols.token[2]");
+        assert!(report.tree.find_by_path("data.symbols.token[0]").is_some());
+        assert_eq!(bad.value, SyntaxValue::UInt(3));
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(bad.span, BitSpan::from_byte_range(2, 3));
+        assert_eq!(diagnostic.span, bad.span);
+        assert_eq!(
+            report.tree.node_at_bit(bad.span.start),
+            BitHit::Node(bad.id)
+        );
+        assert_eq!(report.tree.omitted_entry_count(), 1);
+    }
+
+    #[test]
+    fn a_folded_failure_keeps_nested_occurrences_including_zero_bit_decisions() {
+        let mut cursor = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            Bytes::from_static(&[0; 4]),
+            crate::InspectOptions::new().with_arithmetic_page(0, 1),
+        );
+        let f = Packet::F;
+        let (_, mut part) = cursor.take_partition(f.data, None, 4).unwrap();
+        for i in 0..3 {
+            let outer = part.enter(f.block, None);
+            let inner = part.enter(f.block, Some(12));
+            part.symbol(f.token, SyntaxValue::Bool(false), 8 * i, false);
+            part.symbol(f.token, SyntaxValue::UInt(3), 8 * (i + 1), false);
+            if i == 2 {
+                part.invalid(f.token, "invalid token");
+            }
+            part.exit(inner);
+            part.exit(outer);
+        }
+        cursor.finish_partition(part);
+        let report = cursor.finish_exact(Err::<(), _>(WireCodecError::InvalidData("bad packet")));
+        assert!(report.parsed.is_err());
+        let tree = report.tree;
+        let failed = tree.get(tree.diagnostics[0].node_id).unwrap();
+        assert_eq!(
+            tree.node_path(failed.id),
+            "data.symbols.block[2].block[12].token[1]"
+        );
+        assert_eq!(failed.status, NodeStatus::Invalid);
+        assert_eq!(failed.value, SyntaxValue::UInt(3));
+        assert_eq!(failed.span, BitSpan::from_byte_range(2, 3));
+        assert_eq!(tree.omitted_entry_count(), 3);
+        assert!(
+            tree.find_by_path("data.symbols.block[0].block[12].token[0]")
+                .is_some()
+        );
+        for id in tree.ancestors_and_self(failed.id) {
+            assert_eq!(tree.get(id).unwrap().status, NodeStatus::Invalid);
         }
     }
 

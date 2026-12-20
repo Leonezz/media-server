@@ -264,6 +264,14 @@ impl SessionState {
                 if self
                     .inspect_view
                     .as_ref()
+                    .is_some_and(|v| self.deferred_node(v, node.id).is_some()) =>
+            {
+                guide(t!("guide_omitted_symbols"), t!("bitstream_folded_fields"))
+            }
+            (_, SyntaxValue::OmittedRange { .. })
+                if self
+                    .inspect_view
+                    .as_ref()
                     .is_some_and(|view| view.range_blocked(node.id)) =>
             {
                 guide(t!("guide_omitted_range"), t!("bitstream_expand_budget"))
@@ -308,6 +316,9 @@ impl SessionState {
                 )
                 .into_owned(),
             ),
+            _ if bits == 0 && node.coding == wire_codec::BitCoding::Arithmetic => {
+                guide(t!("bitstream_arithmetic"), t!("guide_arithmetic_help"))
+            }
             _ if bits == 0 => guide(t!("guide_derived"), t!("guide_derived_help")),
             _ => guide(
                 t!("guide_location"),

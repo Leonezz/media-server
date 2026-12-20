@@ -86,6 +86,9 @@ impl Inspector for crate::index::SessionIndex {
     fn profile(&self, target: InspectTarget) -> SyntaxProfile {
         crate::syntax::profile(target)
     }
+    fn contextual_unit(&self, node: &wire_codec::SyntaxNode) -> Option<crate::SubUnitKind> {
+        (node.desc == Vp8Frame::F.compressed_data.descriptor()).then_some(crate::units::VP8_FRAME)
+    }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
         crate::syntax::unit(kind)
     }

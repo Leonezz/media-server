@@ -26,6 +26,7 @@ pub struct SyntaxRow {
     pub depth: usize,
     pub enclosing: bool,
     pub has_children: bool,
+    pub deferred: bool,
     pub layer: SyntaxLayer,
 }
 
@@ -176,6 +177,9 @@ impl SessionState {
     /// Expand packets and samples inside their original tree. For split packets,
     /// retain the enclosing row and insert a second tree with its own addresses.
     pub(crate) fn expand_syntax_node(&mut self, id: NodeId) -> bool {
+        if self.expand_unit_node(id) {
+            return true;
+        }
         let Some(view) = &mut self.inspect_view else {
             return false;
         };
@@ -226,6 +230,7 @@ impl SessionState {
                 node: id,
                 packet,
             });
+            self.unit_failure = None;
             *view = Arc::new(child);
             self.inspect_error = view.error_message.clone();
             if self.byte_domain.is_none() {
@@ -241,6 +246,7 @@ impl SessionState {
 
     pub(crate) fn leave_packet(&mut self) {
         if let Some(branch) = self.packet_branch.take() {
+            self.unit_failure = None;
             self.inspect_error = branch.parent.error_message.clone();
             self.inspect_view = Some(branch.parent);
             self.select_syntax_node(branch.node);
@@ -355,6 +361,7 @@ impl SessionState {
             self.syntax_scope.layers = self.syntax_scope.layers.with(layer, true);
         }
         self.unfold_packet_ancestors();
+        self.reveal_unit_field();
     }
 
     // Remounting an entry from history must also open the enclosing HTTP
@@ -468,12 +475,14 @@ impl SessionState {
             let mounted = branch.is_some_and(|b| b.node == id);
             let show = (path.is_empty() || path.contains(&id)) && visible.contains(layer);
             levels.push((layer, depth + usize::from(show)));
+            let deferred = show && !enclosing && self.deferred_node(view, id).is_some();
             if show {
                 rows.push(SyntaxRow {
+                    deferred,
                     id,
                     depth,
                     enclosing,
-                    has_children: parent[id.index()] || mounted,
+                    has_children: !deferred && (parent[id.index()] || mounted),
                     layer,
                 });
             }
@@ -481,13 +490,14 @@ impl SessionState {
                 if let Some(child) = &self.inspect_view {
                     self.append_rows(child, false, depth + usize::from(show), visible, rows);
                 }
-            } else if show
-                && !self.syntax_scope.path_only
-                && parent[id.index()]
-                && !self.collapsed_paths.is_empty()
-                && self
-                    .collapsed_paths
-                    .contains(&(view.target, view.tree.node_path(id)))
+            } else if deferred
+                || (show
+                    && !self.syntax_scope.path_only
+                    && parent[id.index()]
+                    && !self.collapsed_paths.is_empty()
+                    && self
+                        .collapsed_paths
+                        .contains(&(view.target, view.tree.node_path(id))))
             {
                 folded = Some(node.depth);
             }
@@ -515,6 +525,12 @@ impl SessionState {
         let view = self.inspect_view.as_ref()?;
         let target = view.target;
         let path = view.tree.node_path(row.id);
+        if row.deferred && (expand || self.unit_loading(row.id)) {
+            if self.unit_loading(row.id) != expand {
+                self.expand_syntax_node(row.id);
+            }
+            return self.selection.selected_node_id;
+        }
         if expand
             && !row.has_children
             && (view.transport_packet(row.id).is_some() || view.expandable(row.id))

@@ -136,7 +136,7 @@ impl WorkspaceEngine {
         if let Some(PendingTask::OpenFiles { preview, .. }) = self.pending.get_mut(&id) {
             *preview = Some(sid);
         }
-        self.tabs.push(tab);
+        self.push_tab(tab);
         effects.extend(initial);
         if self.latest_open == Some(id) {
             self.switch_to(sid, effects);
@@ -175,7 +175,7 @@ impl WorkspaceEngine {
             for (title, path, session) in sessions {
                 let sid = self.alloc_session_id();
                 let (tab, init) = SessionState::from_prepared(sid, title, path, false, session);
-                self.tabs.push(tab);
+                self.push_tab(tab);
                 effects.extend(init);
                 last = Some(sid);
             }

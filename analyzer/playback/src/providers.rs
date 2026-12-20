@@ -60,12 +60,12 @@ pub trait VideoBackend: Send {
 }
 
 /// Restore the codec state on a private cursor and inspect one physical
-/// unit. The optional byte offset is relative to that unit. No prerequisite
-/// trees or display pixels are retained by the host.
+/// unit. A byte focus is local to that unit. A group focus follows a field
+/// across records without assuming matching byte offsets.
 pub type UnitInspector = fn(
     &AnalysisSession,
     &analyzer_core::SubUnit,
-    Option<usize>,
+    Option<analyzer_core::inspect::InspectFocus>,
     &mut dyn FnMut() -> bool,
 ) -> Result<analyzer_core::InspectView, VideoError>;
 

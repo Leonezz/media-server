@@ -1,11 +1,13 @@
-//! An explicit, read-only field comparison. Parsing another record never
-//! replaces the selected tree or requests a picture decode.
+//! An explicit, read-only field comparison. A peer has its own syntax tree
+//! and replay context, independent of the preview and the selected record.
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, InspectTarget, LayerRole, inspect_lineage_node,
+    AnalysisSession, EntityAnchor, FrameId, InspectTarget, InspectView, LayerRole,
+    inspect_lineage_node,
 };
-use wire_codec::SyntaxValue;
+use analyzer_playback::Playback;
+use wire_codec::{InspectFocus, SyntaxValue};
 
 use super::{SelectionState, SessionState};
 
@@ -23,6 +25,32 @@ pub struct FieldReading {
     pub value: Option<String>,
     pub bits: Option<u32>,
     pub chunk: Option<usize>,
+    pub problem: Option<String>,
+}
+
+impl FieldReading {
+    fn read(&mut self, view: &InspectView, path: &str) -> bool {
+        let Some(node) = view.tree.find_by_path(path) else {
+            return false;
+        };
+        if view.tree.node_path(node.id) != path
+            || matches!(
+                node.value,
+                SyntaxValue::Group | SyntaxValue::OmittedRange { .. }
+            )
+        {
+            return false;
+        }
+        self.value = Some(node.formatted_value());
+        self.bits = Some(node.span.effective_bits);
+        true
+    }
+}
+
+struct FieldContext {
+    readers: Playback,
+    branch: String,
+    focus: Option<InspectFocus>,
 }
 
 pub struct FieldComparison {
@@ -40,6 +68,7 @@ pub struct FieldQuery {
     role: LayerRole,
     path: String,
     current: String,
+    context: Option<FieldContext>,
 }
 
 impl SessionState {
@@ -94,6 +123,20 @@ impl SessionState {
                 view.tree.node_path(node.id),
             )
         };
+        let context = self
+            .containing_unit(view, node.id)
+            .filter(|region| view.unit_loaded(region.unit))
+            .and_then(|region| {
+                // A mounted HTTP tag is compared in packet coordinates.
+                // Its prefix differs, but the path below the unit is the same.
+                let full = view.tree.node_path(node.id);
+                let within = full.strip_prefix(&view.tree.node_path(region.branch))?;
+                Some(FieldContext {
+                    readers: self.unit_inspectors,
+                    branch: path.strip_suffix(within)?.to_owned(),
+                    focus: view.tree.arithmetic_group(node.id),
+                })
+            });
         Some(FieldQuery {
             session: self.session.clone(),
             anchor,
@@ -101,6 +144,7 @@ impl SessionState {
             role,
             path,
             current: node.formatted_value(),
+            context,
         })
     }
 }
@@ -140,7 +184,60 @@ impl FieldQuery {
         peers
     }
 
-    pub fn run(self) -> FieldComparison {
+    fn read_peer(&self, reading: &mut FieldReading, cancelled: &mut dyn FnMut() -> bool) {
+        let selection = SelectionState::resolve(&self.session, reading.anchor, self.role);
+        let Some(root) = selection
+            .inspect_root(&self.session)
+            .filter(|root| root.target == self.target)
+        else {
+            return;
+        };
+        let Ok(view) = inspect_lineage_node(&self.session, root) else {
+            reading.problem = Some(rust_i18n::t!("bitstream_field_missing").into_owned());
+            return;
+        };
+        if reading.read(&view, &self.path) {
+            return;
+        }
+        let Some(context) = &self.context else { return };
+        let Some(region) = view
+            .tree
+            .find_by_path(&context.branch)
+            .filter(|n| view.tree.node_path(n.id) == context.branch)
+            .and_then(|n| view.unit_region(&self.session, n.id))
+        else {
+            return;
+        };
+        let Some(inspect) = context.readers.unit_inspector(&self.session, region.unit) else {
+            return;
+        };
+        match super::unit::read_page(
+            &self.session,
+            &view,
+            region,
+            inspect,
+            context.focus,
+            cancelled,
+        ) {
+            Ok(page) => {
+                if let Some(page) = page
+                    && !reading.read(&page, &self.path)
+                {
+                    reading.problem = page.unit_error(region.unit).map(str::to_owned);
+                }
+            }
+            Err(failure) => reading.problem = Some(failure.message()),
+        }
+    }
+
+    /// Stop a superseded comparison during reference replay, and never
+    /// publish a subset of its peers as if it were a complete comparison.
+    pub fn run(self, mut cancelled: impl FnMut() -> bool) -> Option<FieldComparison> {
+        let mut interrupted = false;
+        let mut stop = || {
+            interrupted |= cancelled();
+            interrupted
+        };
         let peers = match self.anchor {
             EntityAnchor::Frame(frame) => self.adjacent(frame),
             EntityAnchor::Transport(id) => {
@@ -161,47 +258,34 @@ impl FieldQuery {
             }
             _ => vec![],
         };
-        let readings = peers
-            .into_iter()
-            .map(|(peer, anchor)| {
-                let chunk = match anchor {
-                    EntityAnchor::Transport(id) => self
-                        .session
-                        .transport_event(id)
-                        .and_then(|e| e.wire.as_ref()?.chunk_number),
-                    _ => None,
-                };
-                let selection = SelectionState::resolve(&self.session, anchor, self.role);
-                let hit = selection
-                    .inspect_root(&self.session)
-                    .filter(|root| root.target == self.target)
-                    .and_then(|root| inspect_lineage_node(&self.session, root).ok())
-                    .and_then(|v| {
-                        let node = v.tree.find_by_path(&self.path)?;
-                        if v.tree.node_path(node.id) != self.path
-                            || matches!(
-                                node.value,
-                                SyntaxValue::Group | SyntaxValue::OmittedRange { .. }
-                            )
-                        {
-                            return None;
-                        }
-                        Some((node.formatted_value(), node.span.effective_bits))
-                    });
-                FieldReading {
-                    anchor,
-                    peer,
-                    chunk,
-                    value: hit.as_ref().map(|p| p.0.clone()),
-                    bits: hit.map(|p| p.1),
-                }
-            })
-            .collect();
-        FieldComparison {
+        let mut readings = Vec::with_capacity(peers.len());
+        for (peer, anchor) in peers {
+            if stop() {
+                return None;
+            }
+            let chunk = match anchor {
+                EntityAnchor::Transport(id) => self
+                    .session
+                    .transport_event(id)
+                    .and_then(|e| e.wire.as_ref()?.chunk_number),
+                _ => None,
+            };
+            let mut reading = FieldReading {
+                anchor,
+                peer,
+                chunk,
+                value: None,
+                bits: None,
+                problem: None,
+            };
+            self.read_peer(&mut reading, &mut stop);
+            readings.push(reading);
+        }
+        (!stop()).then_some(FieldComparison {
             path: self.path,
             current: self.current,
             readings,
-        }
+        })
     }
 }
 
@@ -253,7 +337,7 @@ mod tests {
         let tab = engine.active_tab();
         assert_eq!(tab.selection.preferred_role, LayerRole::CodecUnit);
         assert!(tab.can_compare_field());
-        let comparison = tab.field_query().unwrap().run();
+        let comparison = tab.field_query().unwrap().run(|| false).unwrap();
         assert_eq!(comparison.current, "13");
         assert_eq!(comparison.readings[0].value.as_deref(), Some("11"));
         assert_eq!(comparison.readings[1].value.as_deref(), Some("14"));
@@ -273,7 +357,7 @@ mod tests {
         engine.reduce(AppCommand::TraceDecodeTime(id));
         let tab = engine.active_tab();
         let snapshot = tab.current_position();
-        let report = tab.field_query().unwrap().run();
+        let report = tab.field_query().unwrap().run(|| false).unwrap();
         assert!(report.path.ends_with("timestamp_low24"));
         // The small unit fixture rolls back from 99 to 90. The native
         // demo uses a different, independently encoded GOP.
@@ -302,7 +386,12 @@ mod tests {
         });
         let before = engine.active_tab().current_position();
         let field = engine.active_tab().selection.selected_node_id.unwrap();
-        let report = engine.active_tab().field_query().unwrap().run();
+        let report = engine
+            .active_tab()
+            .field_query()
+            .unwrap()
+            .run(|| false)
+            .unwrap();
         assert!(report.path.ends_with("nalu_length"));
         assert_eq!(report.current, "64");
         assert!(report.readings.iter().any(|row| row.value.is_some()));

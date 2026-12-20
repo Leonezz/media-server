@@ -22,11 +22,7 @@ mod vp9;
 /// Notices for decoder source distributed in-tree, kept with the binary
 /// even when an updater installs the executable without a resource folder.
 pub const DECODER_NOTICES: &str = concat!(
-    "vp8-decoder (instrumented)\n",
-    include_str!("../vendor/vp8-decoder/LICENSE-MIT"),
-    "\n",
-    include_str!("../vendor/vp8-decoder/NOTICE"),
-    "\nfabric_vp9 (instrumented)\n",
+    "fabric_vp9 (instrumented)\n",
     include_str!("../vendor/fabric-vp9/LICENSE-MIT"),
     "\n",
     include_str!("../vendor/fabric-vp9/LICENSE-VP9"),
@@ -79,7 +75,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
         },
         VideoProvider {
-            inspect_unit: None,
+            inspect_unit: Some(vp8::inspect_unit),
             codec: VP8_ID,
             create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
         },
@@ -128,7 +124,7 @@ mod tests {
             codec: AV1_ID,
             create: || panic!("syntax capability lookup created a picture decoder"),
             inspect_unit: Some(|_, unit, focus, cancelled| {
-                assert_eq!(focus, Some(0));
+                assert_eq!(focus, Some(wire_codec::InspectFocus::Byte(0)));
                 assert!(cancelled());
                 Err(crate::errors::VideoIssue::Cancelled.at(unit.frame_id, "unit.test"))
             }),
@@ -159,7 +155,13 @@ mod tests {
                 } else {
                     let unit = s.sub_unit(id).unwrap();
                     let inspect = host.unit_inspector(&s, id).unwrap();
-                    let err = inspect(&s, unit, Some(0), &mut || true).unwrap_err();
+                    let err = inspect(
+                        &s,
+                        unit,
+                        Some(wire_codec::InspectFocus::Byte(0)),
+                        &mut || true,
+                    )
+                    .unwrap_err();
                     assert_eq!(err.frame_id(), unit.frame_id);
                     assert_eq!(err.stage(), "unit.test");
                     seen.1 = true;

@@ -10,8 +10,8 @@ use std::{borrow::Cow, fmt};
 
 use bytes::Bytes;
 
-pub(super) use builder::MAX_NODES;
 pub(crate) use builder::SyntaxTreeBuilder;
+pub(super) use builder::{MAX_DEPTH, MAX_NODES};
 pub use graft::{Graft, GraftError, PendingNode};
 pub use schema::{
     ComputedSpec, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, InspectLabel, ScopeSpec,

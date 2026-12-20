@@ -14,6 +14,16 @@ pub struct TransportPayload {
 }
 
 impl TransportPayload {
+    pub(super) fn remap(&mut self, ids: &[Option<NodeId>]) {
+        // The transport root is always an ancestor of any contextual field.
+        self.node = ids[self.node.index()].expect("retained transport payload");
+        self.expanded = self
+            .expanded
+            .iter()
+            .filter_map(|id| ids[id.index()])
+            .collect();
+    }
+
     pub fn new(node: NodeId, packet: FieldSpec) -> Self {
         Self {
             node,

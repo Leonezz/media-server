@@ -17,6 +17,10 @@ pub struct VideoError {
 }
 
 impl VideoError {
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
     pub fn frame_id(&self) -> FrameId {
         self.frame
     }

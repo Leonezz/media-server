@@ -1,10 +1,13 @@
 mod transport;
+mod unit;
 use crate::{
     AnalysisSession, AnalyzerResult, ByteBacking, InspectTarget, LineageNode, PayloadKind,
 };
 use std::fmt::Write;
 use tokio_util::bytes::Bytes;
 pub use transport::TransportPayload;
+pub use unit::UnitRegion;
+pub use wire_codec::InspectFocus;
 use wire_codec::{
     ByteCursor, Coverage, InspectReport, NodeId, StructSchema, SyntaxTree, WireCodecError,
     WireInspect, WireSchema,
@@ -24,9 +27,11 @@ pub struct InspectView {
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
     source: crate::SourceId,
+    revision: u64,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
-    // Grafts only append nodes. A rejected node id is stable within this view.
+    // A completed page belongs to the indexed unit, independent of arena ids.
+    unit_pages: std::collections::HashMap<crate::SubUnitId, Option<String>>,
     blocked_ranges: std::collections::HashSet<NodeId>,
 }
 
@@ -63,6 +68,11 @@ pub trait Inspector {
     }
     fn profile(&self, _target: InspectTarget) -> SyntaxProfile {
         SyntaxProfile::default()
+    }
+    /// A field with a state-dependent interpretation inside a coded unit.
+    /// The reader owns the schema. Consumers need no codec-specific names.
+    fn contextual_unit(&self, _node: &wire_codec::SyntaxNode) -> Option<crate::SubUnitKind> {
+        None
     }
     fn unit(&self, _kind: crate::SubUnitKind) -> UnitProfile {
         UnitProfile::default()
@@ -128,6 +138,12 @@ impl ByteBacking {
 }
 
 impl InspectView {
+    /// A background inspection is for one exact snapshot. Even a new
+    /// revision of the same stream may have changed the indexed selection.
+    pub fn belongs_to(&self, session: &AnalysisSession) -> bool {
+        self.source == session.source_id && self.revision == session.revision
+    }
+
     pub fn new(
         session: &AnalysisSession,
         target: InspectTarget,
@@ -150,7 +166,9 @@ impl InspectView {
 
         let mut view = InspectView {
             source: session.source_id,
+            revision: session.revision,
             blocked_ranges: Default::default(),
+            unit_pages: Default::default(),
             expansion: session
                 .queries()
                 .inspector()
@@ -261,7 +279,11 @@ impl CoverageSummary {
 impl InspectView {
     /// Coverage summary that accounts for both the tree and the reported parse error.
     pub fn coverage_summary(&self) -> Option<CoverageSummary> {
-        CoverageSummary::new(&self.tree, self.error_message.as_deref())
+        let error = self
+            .error_message
+            .as_deref()
+            .or_else(|| self.unit_pages.values().find_map(Option::as_deref));
+        CoverageSummary::new(&self.tree, error)
     }
 }
 

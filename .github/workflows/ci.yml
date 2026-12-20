@@ -95,8 +95,19 @@ jobs:
             check_deps "$crate" "$ANALYZER_BACKENDS" --no-default-features
           done
           check_deps analyzer-cli 'analyzer-(decode|playback|runtime|gpui)|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|symphonia-codec-[a-z0-9-]+'
-          for crate in yam_server ivf-formats mp4-formats codec-vp8; do
+          check_deps analyzer-decode 'vp8-decoder'
+          check_deps codec-vp8 'vp8-decoder|analyzer-[a-z-]+' --features decode
+          cargo test -p codec-vp8 --no-default-features
+          cargo test -p codec-vp8 --features decode
+          for crate in yam_server ivf-formats mp4-formats analyzer-cli codec-vp8; do
             check_deps "$crate" 'vp8-decoder|fabric_av1|fabric_vp9'
+            graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
+            while IFS= read -r line; do
+              if [[ "$line" =~ ^codec-vp8[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
+                echo "Unexpected full VP8 decoder in $crate"
+                exit 1
+              fi
+            done <<< "$graph"
           done
           cargo test -p analyzer-core --no-default-features --test host
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof'
