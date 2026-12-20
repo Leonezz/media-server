@@ -357,39 +357,43 @@ mod tests {
 
     #[test]
     fn peer_comparisons_do_not_substitute_hidden_updates_for_displayed_pictures() {
-        let bytes = include_bytes!("../../../decode/tests/vp9-refs.ivf").as_slice();
-        let s = analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.into(), None).unwrap();
-        let graph = s.presentation();
-        let shown = |frame| {
-            graph
-                .actions_for_record(frame)
-                .find(|action| action.display.is_some())
+        for bytes in [
+            include_bytes!("../../../decode/tests/av1-ref.ivf").as_slice(),
+            include_bytes!("../../../decode/tests/vp9-refs.ivf").as_slice(),
+        ] {
+            let s = analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.into(), None).unwrap();
+            let graph = s.presentation();
+            let shown = |frame| {
+                graph
+                    .actions_for_record(frame)
+                    .find(|action| action.display.is_some())
+                    .unwrap()
+                    .units[0]
+            };
+            let first = shown(FrameId(0));
+            let second = shown(FrameId(1));
+            let hidden = graph
+                .actions_for_record(FrameId(1))
+                .find(|action| {
+                    action.display.is_none()
+                        && matches!(
+                            action.kind,
+                            analyzer_core::presentation::ActionKind::Reconstruct(_)
+                        )
+                })
                 .unwrap()
-                .units[0]
-        };
-        let first = shown(FrameId(0));
-        let second = shown(FrameId(1));
-        let hidden = graph
-            .actions_for_record(FrameId(1))
-            .find(|action| {
-                action.display.is_none()
-                    && matches!(
-                        action.kind,
-                        analyzer_core::presentation::ActionKind::Reconstruct(_)
-                    )
-            })
-            .unwrap()
-            .units[0];
-        assert_ne!(second, hidden);
-        let selected = |unit| FieldContext {
-            readers: Playback::default(),
-            unit,
-            branch: String::new(),
-            focus: None,
-        };
-        assert_eq!(selected(first).peer_unit(&s, FrameId(1)), Some(second));
-        assert_eq!(selected(second).peer_unit(&s, FrameId(0)), Some(first));
-        assert_eq!(selected(hidden).peer_unit(&s, FrameId(0)), None);
+                .units[0];
+            assert_ne!(second, hidden);
+            let selected = |unit| FieldContext {
+                readers: Playback::default(),
+                unit,
+                branch: String::new(),
+                focus: None,
+            };
+            assert_eq!(selected(first).peer_unit(&s, FrameId(1)), Some(second));
+            assert_eq!(selected(second).peer_unit(&s, FrameId(0)), Some(first));
+            assert_eq!(selected(hidden).peer_unit(&s, FrameId(0)), None);
+        }
     }
 
     #[test]
