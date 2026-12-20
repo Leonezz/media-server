@@ -502,18 +502,24 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
         );
 
         sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
-        timeout(Duration::from_secs(3), pull_task)
+        let pull_report = timeout(Duration::from_secs(3), pull_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(pull_report.frames_delivered > 0);
+        assert!(pull_report.bytes_received > 0);
+        assert!(pull_report.bytes_sent > 0);
         pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
         drop(pub_frame_tx);
-        timeout(Duration::from_secs(3), push_task)
+        let push_report = timeout(Duration::from_secs(3), push_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(push_report.frames_published > 0);
+        assert!(push_report.bytes_sent > 0);
+        assert!(push_report.bytes_received > 0);
 
         // Verify publisher & subscriber WireTap events
         let pub_events = pub_tap.snapshot();
@@ -910,6 +916,8 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
     .unwrap();
 
     assert!(batch.decode_result.is_ok());
+    assert!(batch.bytes_received > 0);
+    assert!(batch.bytes_sent > 0);
     assert!(
         !batch.objects.is_empty(),
         "expected standalone FETCH to return cached GOP video objects"
@@ -1103,11 +1111,16 @@ async fn pull_until_upstream_eof(
     })
     .await
     .unwrap();
-    published.unwrap().unwrap();
+    let pub_report = published.unwrap().unwrap();
+    assert!(pub_report.frames_published > 0);
+    assert!(pub_report.bytes_sent > 0);
     close_rx
         .try_recv()
         .expect("an owned sink must be closed on EOF");
-    pulled
+    let pull_report = pulled?;
+    assert!(pull_report.frames_delivered > 0);
+    assert!(pull_report.bytes_received > 0);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1246,17 +1259,135 @@ async fn stop_interrupts_a_blocked_media_sink() {
         .unwrap()
         .unwrap();
     stop.send(ClientControl::Stop).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), player)
+    let play_report = tokio::time::timeout(Duration::from_secs(2), player)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(play_report.frames_delivered, 0);
+    assert!(play_report.bytes_received > 0 && play_report.bytes_sent > 0);
     drop(frames);
-    tokio::time::timeout(Duration::from_secs(4), publisher)
+    let pub_report = tokio::time::timeout(Duration::from_secs(4), publisher)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(pub_report.frames_published, 1);
+    assert!(pub_report.bytes_sent > 0 && pub_report.bytes_received > 0);
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_underlays() {
+    let env = TestMoqEnv::start(None).await;
+    let config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    for url in [
+        env.raw_quic_url("live", "empty_quic"),
+        env.webtransport_url("live", "empty_wt"),
+    ] {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let report = timeout(
+            Duration::from_secs(4),
+            MoqClient::new(config.clone()).push(&url, rx, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.frames_published, 0);
+        assert_eq!(report.frames_delivered, 0);
+        assert!(
+            report.bytes_sent > 0,
+            "expected QUIC handshake/close tx bytes for {url}"
+        );
+        assert!(
+            report.bytes_received > 0,
+            "expected QUIC handshake rx bytes for {url}"
+        );
+    }
+
+    // Catalog-only publication (0 media samples) + subscriber pull until upstream EOF on both underlays.
+    for (idx, (push_url, pull_url)) in [
+        (
+            env.raw_quic_url("live", "cfg_only_quic"),
+            env.raw_quic_url("live", "cfg_only_quic"),
+        ),
+        (
+            env.webtransport_url("live", "cfg_only_wt"),
+            env.webtransport_url("live", "cfg_only_wt"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (tx, rx) = mpsc::channel(4);
+        let pub_cfg = config.clone();
+        let pub_task =
+            tokio::spawn(async move { MoqClient::new(pub_cfg).push(&push_url, rx, None).await });
+        let (vcfg, _) = build_video_generator(VideoCodecCommon::AVC);
+        tx.send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+        let stream = if idx == 0 {
+            "cfg_only_quic"
+        } else {
+            "cfg_only_wt"
+        };
+        env.wait_stream_ready("live", stream).await;
+
+        let (frame_tx, mut frame_rx) = mpsc::channel(8);
+        let sub_cfg = config.clone();
+        let pull_task = tokio::spawn(async move {
+            MoqClient::new(sub_cfg)
+                .pull(&pull_url, frame_tx, None)
+                .await
+        });
+        let mut delivered_count = 0u64;
+        let mut got_vcfg = false;
+        while !got_vcfg {
+            let frame = timeout(Duration::from_secs(4), frame_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            delivered_count += 1;
+            match frame {
+                MediaFrame::VideoConfig { .. } => got_vcfg = true,
+                MediaFrame::Metadata { .. } => {}
+                other => panic!("unexpected media frame on catalog-only stream: {other:?}"),
+            }
+        }
+        drop(tx);
+        while let Some(frame) = timeout(Duration::from_secs(4), frame_rx.recv())
+            .await
+            .unwrap()
+        {
+            delivered_count += 1;
+            assert!(
+                matches!(
+                    frame,
+                    MediaFrame::VideoConfig { .. } | MediaFrame::Metadata { .. }
+                ),
+                "unexpected media frame on catalog-only stream: {frame:?}"
+            );
+        }
+
+        let (pub_res, pull_res) = timeout(Duration::from_secs(4), async {
+            tokio::join!(pub_task, pull_task)
+        })
+        .await
+        .unwrap();
+        let pub_rep = pub_res.unwrap().unwrap();
+        let pull_rep = pull_res.unwrap().unwrap();
+        assert_eq!(pub_rep.frames_published, 0);
+        assert!(pub_rep.bytes_sent > 0 && pub_rep.bytes_received > 0);
+        assert_eq!(pull_rep.frames_delivered, delivered_count);
+        assert!(pull_rep.bytes_received > 0 && pull_rep.bytes_sent > 0);
+    }
+
     env.tasks.shutdown().await;
 }
 

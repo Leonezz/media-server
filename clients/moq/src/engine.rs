@@ -111,6 +111,12 @@ pub struct MoqFetchBatch {
     pub frame_prefix: Vec<SequencedMediaFrame>,
     /// Inspect after consuming the prefix. All raw objects remain available.
     pub decode_result: Result<(), Arc<ObjectFailure>>,
+    /// Measured UDP/QUIC wire datagram bytes received on the session socket during this fetch
+    /// (includes QUIC/WebTransport handshake, MSF catalog/control streams, and fetched objects).
+    pub bytes_received: u64,
+    /// Measured UDP/QUIC wire datagram bytes transmitted on the session socket during this fetch
+    /// (includes QUIC/WebTransport handshake, `FETCH` requests, ACKs, and `CONNECTION_CLOSE`).
+    pub bytes_sent: u64,
 }
 
 /// High-level events emitted by [`MoqClientEngine`].

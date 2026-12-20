@@ -69,6 +69,10 @@ fn finish_report(outcome: ClientResult<()>, output: ClientResult<()>) -> ClientR
     outcome.and(output)
 }
 
+fn format_optional_bytes(value: Option<u64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |v| v.to_string())
+}
+
 async fn with_ctrl_c<T>(cancel: &CancellationToken, work: impl Future<Output = T>) -> T {
     with_signal(cancel, work, tokio::signal::ctrl_c()).await
 }

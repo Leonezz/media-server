@@ -568,7 +568,7 @@ async fn local_flv_requires_a_complete_eof_before_looping_or_publishing_outputs(
     assert_eq!(report.frames_forwarded, 30);
     assert_eq!(
         report.source.bytes_received,
-        fs::metadata(&movie).unwrap().len()
+        Some(fs::metadata(&movie).unwrap().len())
     );
     let mut bytes = fs::read(&input).unwrap();
     let args = default_pipe_args(

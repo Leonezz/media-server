@@ -38,6 +38,7 @@ pub(super) struct Publisher {
     pub(super) layers: Vec<VideoLayer>,
     pub(super) audio: Option<RtpEgressTrackEngine>,
     pub(super) twcc_seq: u16,
+    pub(super) frames_published: u64,
 }
 
 pub(super) struct VideoLayer {
@@ -213,6 +214,7 @@ impl TrackSetup<'_> {
             layers,
             audio,
             twcc_seq: 1,
+            frames_published: 0,
         })
     }
 }

@@ -15,7 +15,7 @@ use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 use super::{Session, clock_now, sleep_until_optional};
 use crate::{
     client::{
-        MoqControl,
+        MoqControl, MoqSessionReport,
         control::{self, PendingControls},
     },
     engine::MoqClientEngineEvent,
@@ -55,7 +55,7 @@ impl<T: WireTap> Session<'_, T> {
         mut delivery: DeliveryDriver<S>,
         mut control_rx: Option<mpsc::Receiver<C>>,
         mut controls: PendingControls,
-    ) -> MoqClientResult<()> {
+    ) -> MoqClientResult<MoqSessionReport> {
         let config = self.config;
         let result = self
             .subscribe(&mut delivery, &mut control_rx, &mut controls)
@@ -64,12 +64,24 @@ impl<T: WireTap> Session<'_, T> {
             result,
             Ok(PullEnd::Stopped) | Err(MoqClientError::ClientUtils(ClientUtilsError::Cancelled))
         ) {
-            return self.finish(result.map(drop)).await;
+            let settled = settle_delivery(
+                "moq.subscription.settle",
+                result.map(drop),
+                delivery.flush_ready(),
+            );
+            return self.finish_report(settled, delivery.delivered()).await;
         }
-        let result = self.finish(result.map(drop)).await;
-        let drained =
-            drain_delivery_before_exit(&config.session, &mut delivery, &mut control_rx).await;
-        settle_delivery("moq.subscription.drain", result, drained)
+        let (result, bytes_received, bytes_sent) = self.finish_io(result.map(drop)).await;
+        let drained = drain_delivery_before_exit(&config.session, &mut delivery, &mut control_rx)
+            .await
+            .and_then(|()| delivery.flush_ready());
+        let () = settle_delivery("moq.subscription.drain", result, drained)?;
+        Ok(MoqSessionReport {
+            frames_delivered: delivery.delivered(),
+            frames_published: 0,
+            bytes_received,
+            bytes_sent,
+        })
     }
 
     async fn subscribe<S: FrameSink, C: Into<MoqControl> + Send>(
