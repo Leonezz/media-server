@@ -48,6 +48,47 @@ fn selects_only_new_stable_releases_with_an_archive_for_this_platform() {
 }
 
 #[test]
+fn alpha_updates_stay_in_series_and_stable_builds_never_opt_in() {
+    let alpha = |number: &str| Release {
+        prerelease: true,
+        ..release(number)
+    };
+    let current = version("0.1.0-alpha.1").unwrap();
+    let updates = || {
+        vec![
+            alpha("0.1.0-alpha.10"),
+            alpha("0.1.0-alpha.2"),
+            alpha("0.2.0-alpha.1"),
+            release("0.1.0-alpha.11"),
+            alpha("0.1.0"),
+        ]
+    };
+    let found = newest(updates(), &current, true).unwrap();
+    assert_eq!(found.version.to_string(), "0.1.0-alpha.10");
+    assert_eq!(
+        archive_name(&found.version),
+        format!("yams-analyzer-v0.1.0-alpha.10-{OS}-{ARCH}.zip")
+    );
+    assert!(newest(updates(), &version("0.0.9").unwrap(), true).is_none());
+    let mut releases = updates();
+    releases.push(release("0.1.0"));
+    let stable = newest(releases, &current, true).unwrap();
+    assert_eq!(stable.version, version("0.1.0").unwrap());
+    assert!(newest(updates(), &stable.version, true).is_none());
+    assert!(version("0.1.0-alpha.255").is_ok());
+    for suffix in [
+        "alpha",
+        "alpha.0",
+        "alpha.01",
+        "alpha.256",
+        "alpha.1+meta",
+        "rc.1",
+    ] {
+        assert!(version(&format!("0.1.0-{suffix}")).is_err(), "{suffix}");
+    }
+}
+
+#[test]
 fn update_requires_a_trusted_build_and_both_signature_files() {
     let current = version("1.0.0").unwrap();
     for (key, manifest, signed, expected) in [

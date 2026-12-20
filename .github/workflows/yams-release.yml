@@ -142,7 +142,14 @@ jobs:
             assets+=(SHA256SUMS.sig)
             note='SHA256SUMS.sig 为 Analyzer 更新器验证的 Ed25519 签名。'
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          flags=(--verify-tag)
+          prerelease=false
+          if [[ "$GITHUB_REF_NAME" == *-alpha.* ]]; then
+            flags+=(--prerelease --latest=false)
+            prerelease=true
+            note="Alpha 预发布，供试用和反馈。稳定版用户不会收到此更新。 $note"
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
             --title "YAMS $GITHUB_REF_NAME" --generate-notes --notes-file - "${assets[@]}" <<EOF
           按系统和架构选择安装包，使用同版本的 SHA256SUMS 校验。
 
@@ -153,6 +160,7 @@ jobs:
 
           $note [使用指南](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/reference.md)
           EOF
+          test "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = "$prerelease"
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
             --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name' |
             LC_ALL=C sort | diff -u <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort) -

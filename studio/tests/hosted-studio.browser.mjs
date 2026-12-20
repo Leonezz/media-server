@@ -79,6 +79,8 @@ async function checkToolSelection(page, site) {
   assert.match(await page.locator('#source-start code').textContent(), /--bin yams-analyzer/);
   if (await page.locator('#platform').isVisible()) {
     const catalog = JSON.parse(await page.locator('#packages').textContent());
+    const label = catalog.preview ? 'Preview' : catalog.version.includes('-alpha.') ? 'Alpha' : 'Release';
+    assert.equal(await page.locator('#package-version').textContent(), `${label} · v${catalog.version}`);
     for (const platform of ['macos-aarch64', 'macos-x86_64', 'linux-x86_64']) {
       await page.locator('#platform').selectOption(platform);
       const mac = platform.startsWith('macos-');

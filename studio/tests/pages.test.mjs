@@ -46,16 +46,16 @@ test('both locales render complete, linked pages without JavaScript', () => {
   }
 });
 
-async function fixture(t) {
+async function fixture(t, packageVersion = version) {
   const dir = await mkdtemp(join(tmpdir(), 'yams-packages-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const out = join(dir, 'pages');
   await mkdir(out);
   const sums = [];
   for (const platform of ['macos-aarch64', 'macos-x86_64', 'linux-aarch64', 'linux-x86_64']) {
-    const names = ['yam_server', 'yam_client', 'yams-probe'].map(bin => `${bin}-v${version}-${platform}.tar.gz`);
+    const names = ['yam_server', 'yam_client', 'yams-probe'].map(bin => `${bin}-v${packageVersion}-${platform}.tar.gz`);
     if (platform !== 'linux-aarch64') {
-      const desktop = `yams-analyzer-v${version}-${platform}`;
+      const desktop = `yams-analyzer-v${packageVersion}-${platform}`;
       names.push(desktop + '.zip', desktop + (platform.startsWith('macos-') ? '.dmg' : '.deb'));
     }
     const lines = [];
@@ -67,7 +67,7 @@ async function fixture(t) {
     await writeFile(join(dir, 'SHA256SUMS-' + platform), lines.join('\n') + '\n');
     sums.push(...lines);
   }
-  return { out, dir, sums, env: { YAMS_PACKAGES: dir, YAMS_VERSION: version, YAMS_CHANNEL: 'release' } };
+  return { out, dir, sums, env: { YAMS_PACKAGES: dir, YAMS_VERSION: packageVersion, YAMS_CHANNEL: 'release' } };
 }
 
 test('previews serve verified installers, portable ZIPs and command-line archives', async t => {
@@ -113,6 +113,21 @@ test('a tagged Pages archive and the hosted site pin the same release URLs and d
     const html = landingPage(template, locale, release);
     const data = html.match(/<script type="application\/json" id="packages">(.+?)<\/script>/)[1];
     assert.deepEqual(JSON.parse(data), release);
+  }
+});
+
+test('an alpha archive pins its own installers but cannot replace the stable site', async t => {
+  const { dir, out, env, sums } = await fixture(t, '0.1.0-alpha.1');
+  const release = await packageCatalog(out, env);
+  assert.equal(release.base, repository + '/releases/download/v0.1.0-alpha.1/');
+  assert.equal(release.preview, false);
+  assert.equal(release.entries['yams-analyzer']['linux-x86_64'].file, 'yams-analyzer-v0.1.0-alpha.1-linux-x86_64.deb');
+  const preview = await packageCatalog(out, { ...env, YAMS_CHANNEL: 'preview' });
+  assert.equal(preview.entries['yams-analyzer']['macos-aarch64'].portable.file, 'yams-analyzer-v0.1.0-alpha.1-macos-aarch64.zip');
+  await writeFile(join(dir, 'SHA256SUMS'), sums.join('\n') + '\n');
+  await assert.rejects(packageCatalog(out, { ...env, YAMS_CHANNEL: 'published' }), /Expected YAMS_PACKAGES/);
+  for (const suffix of ['alpha', 'alpha.0', 'alpha.01', 'alpha.256', 'alpha.1+meta', 'rc.1']) {
+    await assert.rejects(packageCatalog(out, { ...env, YAMS_VERSION: '0.1.0-' + suffix }), /Expected YAMS_PACKAGES/);
   }
 });
 

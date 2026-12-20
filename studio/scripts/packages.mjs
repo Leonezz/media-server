@@ -22,7 +22,9 @@ function parseChecksums(text) {
 export async function packageCatalog(out, env) {
   const { YAMS_PACKAGES: dir, YAMS_VERSION: version, YAMS_CHANNEL: channel } = env;
   if (!dir && !version && !channel) return null;
-  if (!dir || !/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(version) ||
+  const match = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:-alpha\.([1-9]\d{0,2}))?$/.exec(version);
+  const alpha = match?.[1];
+  if (!dir || !match || (alpha && (Number(alpha) > 255 || channel === 'published')) ||
       !['preview', 'release', 'published'].includes(channel)) {
     throw new Error('Expected YAMS_PACKAGES, YAMS_VERSION and YAMS_CHANNEL');
   }
