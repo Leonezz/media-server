@@ -1086,7 +1086,7 @@ mod tests {
         let range = view.tree.omitted_ranges()[0].id;
         // Fill the node budget without changing which entries are omitted.
         let template = view.tree.nodes[1].clone();
-        while view.tree.nodes.len() < 32 * 1024 {
+        while view.tree.nodes.len() < wire_codec::SyntaxTree::MAX_NODES {
             let mut n = template.clone();
             n.id = NodeId(view.tree.nodes.len() as u32);
             view.tree.nodes.push(n);

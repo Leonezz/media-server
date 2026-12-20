@@ -10,7 +10,7 @@ use super::{
 
 // Diagnostic output is best effort. Hitting its budget must not change the
 // decoder result, its input position, or the stack of already open scopes.
-pub(crate) const MAX_NODES: usize = 32 * 1024;
+pub(crate) const MAX_NODES: usize = 128 * 1024;
 pub(crate) const MAX_DEPTH: usize = 64;
 pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_DISPLAY_BYTES: usize = 1024 * 1024;
@@ -375,17 +375,29 @@ impl SyntaxTreeBuilder {
         start: u32,
         mut tree: SyntaxTree,
     ) {
-        let Some(node) = self.tree.nodes.get_mut(parent.index()).filter(|node| {
+        if !self.tree.get(parent).is_some_and(|node| {
             node.span.start.byte == start && node.span.wire_bits() == tree.nodes[0].span.wire_bits()
-        }) else {
+        }) {
             self.push_diagnostic(
                 NodeId(0),
                 BitSpan::empty(BitPos::new(start, 0), BitOrder::Msb0),
                 "arithmetic partition does not match its byte field".into(),
             );
             return;
-        };
-        node.status = tree.nodes[0].status;
+        }
+        // The partition may finish after its enclosing scopes have closed.
+        // Propagate its failure along that parent chain, not the current stack.
+        let status = tree.nodes[0].status;
+        if status != NodeStatus::Ok {
+            let mut ancestor = Some(parent);
+            while let Some(id) = ancestor {
+                let node = &mut self.tree.nodes[id.index()];
+                if node.status == NodeStatus::Ok {
+                    node.status = status;
+                }
+                ancestor = node.parent;
+            }
+        }
         // Other partitions may have been decoded concurrently with this one.
         // Preserve the prefix that fits instead of rejecting a large tile whole.
         let free = MAX_NODES - self.usage.nodes;

@@ -3431,7 +3431,7 @@ fn review_lazy_expansion_stops_at_the_shared_output_budget() {
 
     let stsz = SampleSizeBox {
         full_header: FullBoxHeader::new(0, 0),
-        mode: SampleSizeMode::Variable((0..60_000u32).collect()),
+        mode: SampleSizeMode::Variable((0..wire_codec::SyntaxTree::MAX_NODES as u32).collect()),
     };
     let bytes = stsz.encode_to_bytes().unwrap();
     let mut tree = SampleSizeBox::inspect_bytes(bytes.clone()).tree;
@@ -3457,7 +3457,7 @@ fn review_lazy_expansion_stops_at_the_shared_output_budget() {
             ..
         })
     ));
-    assert!(tree.nodes.len() <= 32 * 1024);
+    assert!(tree.nodes.len() <= wire_codec::SyntaxTree::MAX_NODES);
     assert!(
         tree.is_partial(),
         "remaining ranges stay visible as partial"
