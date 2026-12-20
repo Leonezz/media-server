@@ -1212,3 +1212,31 @@ async fn command_entrypoints_and_pump_reject_invalid_durations_without_leaking_r
             .is_err()
     );
 }
+
+#[test]
+fn source_report_bytes_received_distinguishes_unavailable_from_measured_zero() {
+    let synthetic = SourceReport {
+        kind: "synthetic".into(),
+        bytes_received: None,
+        ..Default::default()
+    };
+    let empty_measured = SourceReport {
+        kind: "whep".into(),
+        bytes_received: Some(0),
+        ..Default::default()
+    };
+    let measured = SourceReport {
+        kind: "moq-fetch".into(),
+        bytes_received: Some(128),
+        ..Default::default()
+    };
+    assert!(serde_json::to_value(&synthetic).unwrap()["bytes_received"].is_null());
+    assert_eq!(
+        serde_json::to_value(&empty_measured).unwrap()["bytes_received"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        serde_json::to_value(&measured).unwrap()["bytes_received"],
+        serde_json::json!(128)
+    );
+}

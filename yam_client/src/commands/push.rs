@@ -92,16 +92,81 @@ pub async fn run(global: GlobalOpts, args: PushArgs) -> ClientResult<()> {
     let format = global.format;
     let report = execute(global, args).await?;
     super::emit_report("push", false, format, &report, |out| {
-        let sink = &report.sinks[0];
-        writeln!(
-            out,
-            "push complete: target={} source={} frames_forwarded={} elapsed_ms={} tx_bytes={}",
-            sink.target.as_deref().unwrap_or("-"),
-            report.source.kind,
-            report.frames_forwarded,
-            report.elapsed_ms,
-            sink.bytes_sent,
-        )?;
-        Ok(())
+        write_push_summary(out, &report)
     })
+}
+
+fn write_push_summary(
+    out: &mut dyn std::io::Write,
+    report: &PipelineReport,
+) -> std::io::Result<()> {
+    let sink = &report.sinks[0];
+    let rx_bytes = super::format_optional_bytes(report.source.bytes_received);
+    writeln!(
+        out,
+        "push complete: target={} source={} rx_bytes={} frames_forwarded={} tx_frames={} elapsed_ms={} tx_bytes={}",
+        sink.target.as_deref().unwrap_or("-"),
+        report.source.kind,
+        rx_bytes,
+        report.frames_forwarded,
+        sink.frames_consumed,
+        report.elapsed_ms,
+        sink.bytes_sent,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{SinkReport, SourceReport};
+
+    #[test]
+    fn push_text_summary_reports_rx_bytes_distinctly_and_includes_sink_tx_frames() {
+        let synthetic = PipelineReport {
+            source: SourceReport {
+                kind: "synthetic".into(),
+                bytes_received: None,
+                frames_emitted: 43,
+                ..Default::default()
+            },
+            sinks: vec![SinkReport {
+                kind: "whip-push".into(),
+                target: Some("http://127.0.0.1:8000".into()),
+                frames_consumed: 38,
+                bytes_sent: 12_345,
+                ..Default::default()
+            }],
+            frames_forwarded: 40,
+            elapsed_ms: 500,
+        };
+        let mut buf = Vec::new();
+        write_push_summary(&mut buf, &synthetic).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("rx_bytes=n/a"), "{text}");
+        assert!(text.contains("frames_forwarded=40 tx_frames=38"), "{text}");
+        assert!(text.contains("tx_bytes=12345"), "{text}");
+
+        let empty_file = PipelineReport {
+            source: SourceReport {
+                kind: "flv".into(),
+                bytes_received: Some(0),
+                ..Default::default()
+            },
+            sinks: vec![SinkReport {
+                kind: "moq-quic-push".into(),
+                target: Some("moqt://127.0.0.1:4443".into()),
+                frames_consumed: 0,
+                bytes_sent: 512,
+                ..Default::default()
+            }],
+            frames_forwarded: 0,
+            elapsed_ms: 15,
+        };
+        let mut buf = Vec::new();
+        write_push_summary(&mut buf, &empty_file).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("rx_bytes=0"), "{text}");
+        assert!(text.contains("frames_forwarded=0 tx_frames=0"), "{text}");
+        assert!(text.contains("tx_bytes=512"), "{text}");
+    }
 }

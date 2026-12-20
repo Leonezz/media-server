@@ -135,7 +135,7 @@ fn a_short_datagram_is_not_retried_as_a_second_packet() {
 async fn publication_timeout_closes_quic_while_waiting_for_setup() {
     assert_setup_timeout(TimeoutStage::PublishSetup, async |client, url| {
         let (_tx, rx) = mpsc::channel(1);
-        client.push(url, rx, None).await
+        client.push(url, rx, None).await.map(drop)
     })
     .await;
 }
@@ -144,7 +144,7 @@ async fn publication_timeout_closes_quic_while_waiting_for_setup() {
 async fn subscription_timeout_closes_quic_while_waiting_for_setup() {
     assert_setup_timeout(TimeoutStage::SubscribeSetup, async |client, url| {
         let (tx, _rx) = mpsc::channel(1);
-        client.pull(url, tx, None).await
+        client.pull(url, tx, None).await.map(drop)
     })
     .await;
 }
@@ -357,7 +357,7 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
                     .map(drop)
             } else {
                 let (_tx, rx) = mpsc::channel(1);
-                client.push(&url, rx, None).await
+                client.push(&url, rx, None).await.map(drop)
             }
         };
         let (result, close_reason) =
