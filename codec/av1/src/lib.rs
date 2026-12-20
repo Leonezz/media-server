@@ -4,8 +4,11 @@
 //! - **AV1-ISOBMFF v1.2.0 §2.3 & §2.4**: [`av1c::Av1CodecConfigurationRecord`] (`av1C`) and [`av1c::Av01CodecStringParams`] (`av01.<profile>.<level><tier>.<bitDepth>...`)
 
 pub mod av1c;
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod errors;
 pub mod frame;
+pub mod headers;
 pub mod obu;
 pub mod seq;
 

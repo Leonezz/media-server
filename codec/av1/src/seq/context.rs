@@ -58,6 +58,9 @@ pub struct Av1SequenceTools {
     pub operating_point_idc_0: u16,
     pub buffer_delay_0: Option<Av1BufferDelay>,
     pub additional_operating_points: Vec<Av1OperatingPoint>,
+    /// Non-minimal frame_width_bits / frame_height_bits from the bitstream.
+    /// None selects the smallest widths capable of holding the maxima.
+    pub dimension_bits: Option<[u8; 2]>,
     pub frame_id_lengths: Option<Av1FrameIdLengths>,
     pub use_128x128_superblock: bool,
     pub enable_filter_intra: bool,

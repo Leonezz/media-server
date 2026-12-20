@@ -41,6 +41,18 @@ pub enum Av1CodecError {
     InvalidHighTierForLowLevel(u8),
     #[error("AV1 OBU_FRAME cannot use show_existing_frame")]
     ShowExistingInFrame,
+    #[error("invalid AV1 frame header at {field}: {reason}")]
+    InvalidFrameHeader {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("AV1 reference slot {slot} is unavailable")]
+    MissingReference { slot: u8 },
+    #[error("invalid AV1 tile group at {field}: {reason}")]
+    InvalidTileGroup {
+        field: &'static str,
+        reason: &'static str,
+    },
     #[error("invalid AV1 trailing bits at {field}")]
     InvalidTrailingBits { field: &'static str },
     #[error("invalid AV1 sequence header ({context}): {reason}")]
@@ -98,6 +110,9 @@ impl Diagnostic for Av1CodecError {
             }
             Self::InvalidHighTierForLowLevel(level) => reason!("av1.high_tier", level),
             Self::ShowExistingInFrame => reason!("av1.show_existing_in_frame"),
+            Self::InvalidFrameHeader { field, .. } => reason!("av1.frame_header", field),
+            Self::MissingReference { slot } => reason!("av1.missing_reference", slot),
+            Self::InvalidTileGroup { field, .. } => reason!("av1.tile_group", field),
             Self::InvalidTrailingBits { field } => reason!("av1.trailing_bits", field),
             Self::InvalidSequenceHeader { context, .. } => {
                 let field = if context == "av1C bit_depth" {

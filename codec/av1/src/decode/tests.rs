@@ -1,0 +1,415 @@
+use std::{collections::VecDeque, sync::Arc};
+
+use tokio_util::bytes::Bytes;
+use wire_codec::{
+    BitHit, BitPos, ByteReader, NodeStatus, SyntaxValue, WireCodecError, WireDecodeWith,
+    WireInspectWith,
+};
+
+use super::{
+    Capture, DecodeError, DecodedObu, Decoder, ObuRequest, ParsedObu, SyntaxReader, SyntaxRequest,
+    Unit, tiles::TileError,
+};
+use crate::{errors::Av1CodecError, seq::Av1SequenceHeader};
+
+// Three red 16x16 frames, aomenc --cpu-used=8 --cq-level=28 --lag-in-frames=0.
+// The sequence payload excludes its envelope. Each frame includes its own
+// OBU type and size. dav1d produces Y=81, Cb=90, Cr=240 for every sample.
+const SEQ: &[u8] = &[0, 0, 0, 1, 0x9f, 0xf9, 0xb5, 0xf3, 0, 0x80];
+const KEY: &[u8] = &[
+    0x32, 0x16, 0x10, 0, 0x8c, 0, 0, 2, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3, 0xc0, 0x1a,
+    0xef, 0xed, 0xf5, 0x80,
+];
+const INTER: &[u8] = &[
+    0x32, 0x12, 0x30, 3, 0xc0, 0x80, 0, 0, 0x46, 0xb8, 0, 0, 2, 0x40, 0, 0, 0x80, 0, 0x76, 0x90,
+];
+const NEXT: &[u8] = &[
+    0x32, 0x12, 0x30, 4, 1, 4, 0, 0, 0x46, 0xb8, 0, 0, 2, 0x40, 0, 0, 0x80, 0, 0x75, 0x40,
+];
+
+fn decoder(seq: &[u8]) -> Decoder {
+    Decoder::new(Av1SequenceHeader::parse_payload(seq).unwrap()).unwrap()
+}
+
+fn request<'a, 'b>(
+    decoder: &'a mut Decoder,
+    cancelled: &'b mut dyn FnMut() -> bool,
+) -> ObuRequest<'a, 'b> {
+    ObuRequest {
+        decoder,
+        capture: Capture::Samples,
+        render: true,
+        cancelled,
+    }
+}
+
+fn read(decoder: &mut Decoder, bytes: &[u8]) -> Result<Option<Unit>, DecodeError> {
+    Ok(DecodedObu::decode_with_exact(bytes, request(decoder, &mut || false))?.picture)
+}
+
+fn red(unit: &Unit) {
+    let display = unit.display.as_ref().unwrap();
+    assert_eq!(
+        (display.width, display.height, display.bit_depth),
+        (16, 16, 8)
+    );
+    assert!(Arc::ptr_eq(display, &unit.reference));
+    for (plane, value) in display.planes.iter().zip([81, 90, 240]) {
+        assert!(plane.rows().flatten().all(|&v| v == value));
+    }
+}
+
+#[test]
+fn split_buffers_and_inspection_commit_the_same_reference_chain() {
+    let mut plain = decoder(SEQ);
+    let mut trace = decoder(SEQ);
+    let mut syntax = SyntaxReader::new(plain.sequence().clone());
+    for (i, obu) in [KEY, INTER, NEXT].into_iter().enumerate() {
+        let mut buf = VecDeque::with_capacity(obu.len());
+        for &b in obu[..=i].iter().rev() {
+            buf.push_front(b);
+        }
+        buf.extend(&obu[i + 1..]);
+        assert!(!buf.as_slices().1.is_empty());
+        let mut r = ByteReader::new(buf);
+        let unit = DecodedObu::decode_with(&mut r, request(&mut plain, &mut || false))
+            .unwrap()
+            .picture
+            .unwrap();
+        assert!(r.is_empty());
+        red(&unit);
+        let report = DecodedObu::inspect_slice_with(obu, request(&mut trace, &mut || false));
+        let checked = report.parsed.unwrap().picture.unwrap();
+        let symbols = ParsedObu::inspect_slice_with(
+            obu,
+            SyntaxRequest {
+                reader: &mut syntax,
+                cancelled: &mut || false,
+            },
+        );
+        let picture = symbols.parsed.unwrap().picture.unwrap();
+        assert_eq!(symbols.tree.nodes, report.tree.nodes);
+        assert_eq!(picture.header, unit.header);
+        assert_eq!(picture.tiles, unit.inspection.as_ref().unwrap().tiles);
+        assert_eq!(
+            (picture.refresh, picture.invalidated, picture.redisplay),
+            (unit.refresh, unit.invalidated, unit.redisplay)
+        );
+        red(&checked);
+        assert_eq!(unit.header, checked.header);
+        assert_eq!((unit.refresh, unit.used), (checked.refresh, checked.used));
+        assert_eq!(
+            unit.inspection.unwrap().tiles,
+            checked.inspection.unwrap().tiles
+        );
+        assert_eq!(report.tree.nodes[0].span.byte_range(), 0..obu.len());
+        assert!(!report.tree.is_partial());
+        let show = report
+            .tree
+            .find_by_path("payload.uncompressed_header.show_existing_frame")
+            .unwrap();
+        assert_eq!(show.value, SyntaxValue::Bool(false));
+        assert_eq!(
+            (show.span.start, show.span.wire_bits()),
+            (BitPos::from_byte(2), 1)
+        );
+        assert_eq!(
+            report.tree.node_at_bit(show.span.start),
+            BitHit::Node(show.id)
+        );
+        // FFmpeg trace_headers places the last header bit at 87/143.
+        let q = report
+            .tree
+            .find_by_path("payload.uncompressed_header.quantization_params.base_q_idx")
+            .unwrap();
+        assert_eq!(
+            (q.span.start.to_wire_bits(), q.value.clone()),
+            if i == 0 {
+                (33, SyntaxValue::UInt(24))
+            } else {
+                (73, SyntaxValue::UInt(112))
+            }
+        );
+        let encoded = report
+            .tree
+            .find_by_path("payload.tile[0].tile_data")
+            .unwrap();
+        assert_eq!(
+            encoded.span.byte_range(),
+            if i == 0 { 11..24 } else { 18..20 }
+        );
+        let end = report
+            .tree
+            .find_by_path("payload.tile[0].tile_data.symbols.trailing_one_bit")
+            .unwrap();
+        assert_eq!(end.span.byte_range(), obu.len() - 1..obu.len());
+        assert_eq!(
+            report.tree.node_at_bit(end.span.start),
+            BitHit::Node(end.id)
+        );
+        for n in &report.tree.nodes {
+            let mut pos = n.span.start;
+            let mut children = report
+                .tree
+                .nodes
+                .iter()
+                .filter(|c| c.parent == Some(n.id))
+                .peekable();
+            if children.peek().is_none() {
+                continue;
+            }
+            for child in children {
+                assert_eq!(child.span.start, pos, "{}", child.name());
+                assert!(child.span.end <= n.span.end);
+                pos = child.span.end;
+            }
+            assert_eq!(pos, n.span.end, "{}", n.name());
+        }
+    }
+}
+
+#[test]
+fn every_truncated_obu_retains_the_bounded_prefix_and_does_not_publish() {
+    let mut plain = decoder(SEQ);
+    let mut trace = decoder(SEQ);
+    for len in 0..KEY.len() {
+        let mut reader = ByteReader::new(&KEY[..len]);
+        let error = DecodedObu::decode_with(&mut reader, request(&mut plain, &mut || false))
+            .err()
+            .unwrap();
+        let (report, rest) = DecodedObu::inspect_prefix_with(
+            Bytes::from_static(&KEY[..len]),
+            request(&mut trace, &mut || false),
+        );
+        let traced = report.parsed.err().unwrap();
+        assert_eq!(reader.remaining(), rest.len());
+        assert_eq!(error.to_string(), traced.to_string());
+        if len >= 2 {
+            assert!(
+                matches!(error, DecodeError::Header(Av1CodecError::TruncatedObu{declared_len:22,remaining,..}) if remaining==len-2)
+            );
+            let body = report.tree.find_by_path("payload").unwrap();
+            assert_eq!(body.status, NodeStatus::Truncated);
+            assert_eq!(body.span.byte_range(), 2..len);
+            assert_eq!(
+                report.tree.find_by_path("obu_size").unwrap().value,
+                SyntaxValue::UInt(22)
+            );
+            assert!(report.tree.diagnostics.iter().any(|d| d.node_id == body.id));
+        } else {
+            assert!(matches!(
+                error,
+                DecodeError::Header(Av1CodecError::Wire(WireCodecError::UnexpectedEof { .. }))
+            ));
+        }
+    }
+    for d in [&mut plain, &mut trace] {
+        assert!(matches!(read(d, INTER), Err(DecodeError::Header(_))));
+        red(&read(d, KEY).unwrap().unwrap());
+        red(&read(d, INTER).unwrap().unwrap());
+    }
+}
+
+#[test]
+fn syntax_only_cancellation_and_group_failure_cannot_publish_partial_history() {
+    let mut reader = SyntaxReader::new(decoder(SEQ).sequence().clone());
+    let mut count = 0;
+    let mut stop = || {
+        count += 1;
+        false
+    };
+    let request = SyntaxRequest {
+        reader: &mut reader,
+        cancelled: &mut stop,
+    };
+    assert!(
+        ParsedObu::decode_with_exact(KEY, request)
+            .unwrap()
+            .picture
+            .is_some()
+    );
+    assert!(count > 2);
+
+    // A cancellation at the last checkpoint must leave the decoder with
+    // no references for the following inter picture.
+    let mut reader = SyntaxReader::new(decoder(SEQ).sequence().clone());
+    let mut attempts = 0;
+    let mut stop = || {
+        attempts += 1;
+        attempts == count
+    };
+    let report = ParsedObu::inspect_slice_with(
+        KEY,
+        SyntaxRequest {
+            reader: &mut reader,
+            cancelled: &mut stop,
+        },
+    );
+    assert!(matches!(
+        report.parsed,
+        Err(DecodeError::Tile(TileError::Cancelled))
+    ));
+    assert!(
+        report
+            .tree
+            .find_by_path("payload.tile[0].tile_data.symbols.trailing_one_bit")
+            .is_some()
+    );
+    let read = |r: &mut SyntaxReader, data: &[u8]| {
+        ParsedObu::decode_with_exact(
+            data,
+            SyntaxRequest {
+                reader: r,
+                cancelled: &mut || false,
+            },
+        )
+        .map(|obu| obu.picture)
+    };
+    assert!(matches!(
+        read(&mut reader, INTER),
+        Err(DecodeError::Header(Av1CodecError::MissingReference { .. }))
+    ));
+    assert!(read(&mut reader, KEY).unwrap().is_some());
+    assert!(read(&mut reader, INTER).unwrap().is_some());
+
+    let mut reader = SyntaxReader::new(decoder(WIDE).sequence().clone());
+    assert!(read(&mut reader, HEADER).unwrap().is_none());
+    assert!(read(&mut reader, LEFT).unwrap().is_none());
+    assert!(matches!(
+        read(&mut reader, LEFT),
+        Err(DecodeError::Header(_))
+    ));
+    assert!(matches!(
+        read(&mut reader, RIGHT),
+        Err(DecodeError::Assembly(_))
+    ));
+    assert!(read(&mut reader, HEADER).unwrap().is_none());
+    assert!(read(&mut reader, LEFT).unwrap().is_none());
+    let completed = read(&mut reader, RIGHT).unwrap().unwrap();
+    assert_eq!((completed.refresh, completed.tiles.len()), (0xff, 2));
+}
+
+#[test]
+fn trailing_data_and_late_cancellation_cannot_refresh_slots() {
+    let mut count = 0;
+    let control = DecodedObu::decode_with_exact(
+        KEY,
+        request(&mut decoder(SEQ), &mut || {
+            count += 1;
+            false
+        }),
+    )
+    .unwrap();
+    assert!(count > 2);
+    red(&control.picture.unwrap());
+    for traced in [false, true] {
+        let mut d = decoder(SEQ);
+        let original = read(&mut d, KEY).unwrap().unwrap().reference;
+        let mut attempts = 0;
+        let mut stop = || {
+            attempts += 1;
+            attempts == count
+        };
+        let req = request(&mut d, &mut stop);
+        let result = if traced {
+            DecodedObu::inspect_slice_with(KEY, req).parsed
+        } else {
+            DecodedObu::decode_with_exact(KEY, req)
+        };
+        assert!(matches!(
+            result,
+            Err(DecodeError::Tile(TileError::Cancelled))
+        ));
+        let extra = [KEY, &[0xaa]].concat();
+        let mut running = || false;
+        let req = request(&mut d, &mut running);
+        let result = if traced {
+            DecodedObu::inspect_slice_with(&extra, req).parsed
+        } else {
+            DecodedObu::decode_with_exact(&extra[..], req)
+        };
+        assert!(matches!(
+            result,
+            Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
+        ));
+        let next = read(&mut d, INTER).unwrap().unwrap();
+        let samples = next.inspection.as_ref().unwrap().samples.as_ref().unwrap();
+        assert!(
+            samples
+                .references
+                .iter()
+                .all(|slot| Arc::ptr_eq(slot.as_ref().unwrap(), &original))
+        );
+        red(&next);
+    }
+}
+
+// Neutral 128x64 key frame, two aomenc tile groups. A frame header
+// copy can appear between groups, without consuming a tile index.
+const WIDE: &[u8] = &[0, 0, 0, 3, 0x2f, 0xff, 0xcd, 0xaf, 0x98, 4];
+const HEADER: &[u8] = &[0x1a, 10, 0x10, 0, 0xdb, 0x80, 0, 0, 0x24, 0, 0, 8];
+const LEFT: &[u8] = &[0x22, 2, 0x80, 0x2e];
+const RIGHT: &[u8] = &[0x22, 2, 0xe0, 0x2e];
+
+#[test]
+fn an_identical_header_copy_preserves_the_pending_tiles() {
+    let mut d = decoder(WIDE);
+    assert!(read(&mut d, HEADER).unwrap().is_none());
+    assert!(read(&mut d, LEFT).unwrap().is_none());
+    let mut copy = HEADER.to_vec();
+    copy[0] = 0x3a;
+    let report = DecodedObu::inspect_slice_with(&copy, request(&mut d, &mut || false));
+    assert!(report.parsed.unwrap().picture.is_none());
+    let header = report
+        .tree
+        .find_by_path("payload.uncompressed_header")
+        .unwrap();
+    assert_eq!(header.span.byte_range(), 2..12);
+    assert_eq!(
+        report.tree.find_by_path("payload").unwrap().desc.rust_name,
+        "redundant_payload"
+    );
+    let last = DecodedObu::inspect_slice_with(RIGHT, request(&mut d, &mut || false));
+    let completed = last.parsed.unwrap().picture.unwrap();
+    let map = completed.inspection.unwrap();
+    assert_eq!(map.block_count(), 2);
+    for (x, group) in [(0, 0), (64, 1)] {
+        let (_, b, _) = map.at(0, x, 0).unwrap();
+        assert_eq!((b.tile, b.group), (group, group));
+    }
+    let bit = last
+        .tree
+        .find_by_path("payload.tile[1].tile_data.symbols.trailing_one_bit")
+        .unwrap();
+    assert_eq!(bit.span.start, BitPos::new(3, 6));
+    assert_eq!(last.tree.node_at_bit(bit.span.start), BitHit::Node(bit.id));
+    assert!(
+        completed
+            .reference
+            .planes
+            .iter()
+            .all(|p| p.rows().flatten().all(|&v| v == 128))
+    );
+}
+
+#[test]
+fn bad_continuations_drop_the_pending_frame_and_a_new_header_can_restart() {
+    let mut wrong = HEADER.to_vec();
+    wrong[0] = 0x3a;
+    wrong[4] ^= 1;
+    let layer = &[0x26, 0x20, 2, 0xe0, 0x2e];
+    for data in [wrong.as_slice(), layer, LEFT, HEADER, &RIGHT[..3]] {
+        let mut d = decoder(WIDE);
+        assert!(read(&mut d, HEADER).unwrap().is_none());
+        assert!(read(&mut d, LEFT).unwrap().is_none());
+        let report = DecodedObu::inspect_slice_with(data, request(&mut d, &mut || false));
+        assert!(matches!(
+            report.parsed,
+            Err(DecodeError::Header(_) | DecodeError::Assembly(_))
+        ));
+        assert!(matches!(read(&mut d, RIGHT), Err(DecodeError::Assembly(_))));
+        assert!(read(&mut d, HEADER).unwrap().is_none());
+        assert!(read(&mut d, LEFT).unwrap().is_none());
+        assert!(read(&mut d, RIGHT).unwrap().is_some());
+    }
+}
