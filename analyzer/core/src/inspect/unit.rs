@@ -15,6 +15,29 @@ pub struct UnitRegion {
 }
 
 impl InspectView {
+    /// Locate a known unit when a sibling record has different framing.
+    /// Reject unrelated byte ranges before asking the index about ownership.
+    pub fn region_for_unit(&self, session: &AnalysisSession, id: SubUnitId) -> Option<UnitRegion> {
+        let unit = session.sub_unit(id)?;
+        let inspector = session.queries().inspector()?;
+        self.tree.nodes.iter().find_map(|node| {
+            if inspector.contextual_unit(node)? != unit.kind {
+                return None;
+            }
+            let root = self.tree.get(node.parent?)?;
+            let range = root.span.byte_range();
+            if range.len() != unit.byte_range.len() {
+                return None;
+            }
+            if let ByteBacking::StreamSlice { layer_range, .. } = &self.backing
+                && range.start.checked_add(layer_range.start)? != unit.byte_range.start
+            {
+                return None;
+            }
+            self.unit_region(session, node.id).filter(|r| r.unit == id)
+        })
+    }
+
     /// Only an exact indexed unit with a contiguous physical mapping can be
     /// enriched in place. Never infer an owner from the tab's last selection.
     pub fn unit_region(&self, session: &AnalysisSession, branch: NodeId) -> Option<UnitRegion> {

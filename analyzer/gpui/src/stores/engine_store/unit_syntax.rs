@@ -520,6 +520,44 @@ mod tests {
     }
 
     #[test]
+    fn vp9_field_comparison_uses_the_displayed_member_after_a_hidden_update() {
+        // FFmpeg trace_headers gives filter levels 2, (4 hidden, 12 shown), 15.
+        let mut store = open(include_bytes!("../../../../decode/tests/vp9-refs.ivf"));
+        let frames = &store.active_tab().session.frames;
+        let first = frames[0].sub_units[0];
+        let second = frames[1].sub_units[1];
+        for (unit, current, peer) in [(first, "2", "12"), (second, "12", "2")] {
+            store
+                .engine
+                .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(unit)));
+            let tab = store.active_tab();
+            let branch = tab
+                .inspect_view
+                .as_ref()
+                .unwrap()
+                .region_for_unit(&tab.session, unit)
+                .unwrap()
+                .branch;
+            store.engine.reduce(AppCommand::ExpandSyntaxNode(branch));
+            complete(&mut store);
+            let view = store.active_tab().inspect_view.clone().unwrap();
+            let level = view
+                .tree
+                .find_by_path("loop_filter_params.loop_filter_level")
+                .unwrap();
+            store.engine.reduce(AppCommand::SelectSyntaxNode(level.id));
+            let report = store
+                .active_tab()
+                .field_query()
+                .unwrap()
+                .run(|| false)
+                .unwrap();
+            assert_eq!(report.current, current);
+            assert_eq!(report.readings[0].value.as_deref(), Some(peer));
+        }
+    }
+
+    #[test]
     fn comparing_contextual_fields_uses_each_peers_own_frame() {
         let mut store = open(VIDEO);
         let branch = select(&mut store, 1);
