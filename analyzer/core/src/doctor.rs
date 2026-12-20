@@ -38,7 +38,6 @@ impl DiagnosticSeverity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorConfig {
-    pub max_gop_ms: i64,
     pub pts_gap_ms: i64,
     pub av_drift_ms: i64,
 }
@@ -46,7 +45,6 @@ pub struct DoctorConfig {
 impl Default for DoctorConfig {
     fn default() -> Self {
         Self {
-            max_gop_ms: 4_000,
             pts_gap_ms: 250,
             av_drift_ms: 150,
         }
@@ -63,6 +61,348 @@ pub struct DiagnosticIssue {
     pub frame_id: Option<FrameId>,
     pub packet_id: Option<PacketId>,
     pub timestamp_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_ms: Option<i64>,
+}
+
+#[inline]
+fn us_to_measured_ms(us: i64) -> i64 {
+    if us > 0 {
+        us.saturating_sub(1) / 1000 + 1
+    } else {
+        us / 1000
+    }
+}
+
+/// Stable identity key for a [`DiagnosticGroup`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DiagnosticGroupKey {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<TrackId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_label: Option<String>,
+}
+
+/// One occurrence inside a [`DiagnosticGroup`], aligned 1:1 with the issue record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticOccurrence {
+    pub issue_id: DiagnosticId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<FrameId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_id: Option<PacketId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_ms: Option<i64>,
+}
+
+/// Repeated diagnostics collapsed by stable finding code and track (or RTP
+/// stream label) while preserving counts, measured ranges, threshold, worst
+/// example, and 1:1 links to every individual record and timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticGroup {
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<TrackId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_label: Option<String>,
+    pub count: usize,
+    pub title: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_measured_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_measured_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_ms: Option<i64>,
+    pub worst_issue_id: DiagnosticId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_frame_id: Option<FrameId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_packet_id: Option<PacketId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_timestamp_ms: Option<i64>,
+    pub issue_ids: Vec<DiagnosticId>,
+    pub timestamps_ms: Vec<i64>,
+    pub occurrences: Vec<DiagnosticOccurrence>,
+}
+
+impl DiagnosticGroup {
+    pub fn key(&self) -> DiagnosticGroupKey {
+        DiagnosticGroupKey {
+            code: self.code.clone(),
+            track_id: self.track_id,
+            stream_label: self.stream_label.clone(),
+        }
+    }
+}
+
+fn issue_location(frame_id: Option<FrameId>, packet_id: Option<PacketId>) -> String {
+    match (frame_id, packet_id) {
+        (Some(frame), _) => format!("frame #{}", frame.0),
+        (None, Some(packet)) => format!("packet #{}", packet.0),
+        (None, None) => "session".to_owned(),
+    }
+}
+
+pub fn format_duration_range_ms(min_ms: Option<i64>, max_ms: Option<i64>) -> Option<String> {
+    match (min_ms, max_ms) {
+        (Some(min), Some(max)) if min == max => Some(format!("{max} ms")),
+        (Some(min), Some(max)) => Some(format!("{min}–{max} ms")),
+        _ => None,
+    }
+}
+
+fn describe_group(
+    code: &str,
+    count: usize,
+    min_measured_ms: Option<i64>,
+    max_measured_ms: Option<i64>,
+    threshold_ms: Option<i64>,
+    worst: &DiagnosticIssue,
+) -> (String, String) {
+    if count <= 1 {
+        return (worst.title.clone(), worst.detail.clone());
+    }
+    let worst_loc = issue_location(worst.frame_id, worst.packet_id);
+    let range = format_duration_range_ms(min_measured_ms, max_measured_ms);
+    match code {
+        "CORRUPTED_FRAME" => (
+            format!("{count} corrupted frames"),
+            format!("{count} frames failed syntax or payload checks (worst at {worst_loc})."),
+        ),
+        "DTS_ROLLBACK" => {
+            let title = format!("{count} DTS rollbacks");
+            let summary = match (range, max_measured_ms) {
+                (Some(range), Some(max)) => format!(
+                    "{count} non-monotonic decoding timestamp rollbacks ({range}; worst {max} ms at {worst_loc})."
+                ),
+                _ => format!(
+                    "{count} non-monotonic decoding timestamp rollbacks (worst at {worst_loc})."
+                ),
+            };
+            (title, summary)
+        }
+        "PTS_DISCONTINUITY" => {
+            let title = format!("{count} PTS discontinuities");
+            let summary = match (range, max_measured_ms, threshold_ms) {
+                (Some(range), Some(max), Some(threshold)) => format!(
+                    "{count} presentation timestamp gaps exceed {threshold} ms ({range}; worst {max} ms at {worst_loc})."
+                ),
+                (Some(range), Some(max), None) => format!(
+                    "{count} presentation timestamp gaps ({range}; worst {max} ms at {worst_loc})."
+                ),
+                _ => format!("{count} presentation timestamp gaps (worst at {worst_loc})."),
+            };
+            (title, summary)
+        }
+        "MISSING_DECODER_CONFIG" => (
+            format!("{count} frames missing decoder config or keyframe"),
+            format!(
+                "{count} inter frames appeared before a sequence header or keyframe (worst at {worst_loc})."
+            ),
+        ),
+        "MISSING_REFERENCE" => (
+            format!("{count} frames missing reference pictures"),
+            format!(
+                "{count} pictures have unresolved active reference candidates (worst at {worst_loc})."
+            ),
+        ),
+        "AV_SYNC_DRIFT" => {
+            let title = format!("{count} initial A/V PTS offsets");
+            let summary = match (range, max_measured_ms, threshold_ms) {
+                (Some(range), Some(max), Some(threshold)) => format!(
+                    "{count} initial A/V PTS offsets exceed {threshold} ms ({range}; worst {max} ms at {worst_loc})."
+                ),
+                _ => format!("{count} initial A/V PTS offsets (worst at {worst_loc})."),
+            };
+            (title, summary)
+        }
+        "RTP_SEQ_GAP" => (
+            format!("{count} RTP sequence gaps"),
+            format!("{count} RTP packet-loss gaps detected (worst at {worst_loc})."),
+        ),
+        "RTP_OUT_OF_ORDER" => (
+            format!("{count} out-of-order RTP packets"),
+            format!(
+                "{count} RTP packets arrived behind the latest sequence number (worst at {worst_loc})."
+            ),
+        ),
+        "RTP_DUP_SEQ" => (
+            format!("{count} duplicate RTP packets"),
+            format!(
+                "{count} RTP packets repeated an already seen sequence number (worst at {worst_loc})."
+            ),
+        ),
+        _ => {
+            let title = format!("{count}× {}", worst.title);
+            let mut summary = format!("{count} occurrences of {code} (worst at {worst_loc})");
+            if let Some(range) = range {
+                summary.push_str(&format!("; measured {range}"));
+            }
+            if let Some(threshold) = threshold_ms {
+                summary.push_str(&format!("; threshold {threshold} ms"));
+            }
+            summary.push('.');
+            (title, summary)
+        }
+    }
+}
+
+/// Group diagnostics by `(code, track_id)`, ordered strictly by highest
+/// severity (`Error > Warning > Info`), then count descending, then earliest
+/// occurrence.
+pub fn group_diagnostics<'a>(
+    diagnostics: impl IntoIterator<Item = &'a DiagnosticIssue>,
+    resolve_track: impl Fn(FrameId) -> Option<TrackId>,
+) -> Vec<DiagnosticGroup> {
+    group_diagnostics_inner(diagnostics, resolve_track, |_| None)
+}
+
+pub(crate) fn group_diagnostics_for_records<'a>(
+    diagnostics: impl IntoIterator<Item = &'a DiagnosticIssue>,
+    frames: &crate::SnapshotVec<MediaFrame>,
+    packets: &crate::SnapshotVec<PacketRecord>,
+) -> Vec<DiagnosticGroup> {
+    group_diagnostics_inner(
+        diagnostics,
+        |fid| frames.get(fid.0 as usize).map(|f| f.track_id),
+        |pid| {
+            packets
+                .get(pid.0 as usize)
+                .filter(|p| p.protocol.starts_with("RTP"))
+                .map(|p| p.protocol.as_str())
+        },
+    )
+}
+
+fn group_diagnostics_inner<'a, 'b>(
+    diagnostics: impl IntoIterator<Item = &'a DiagnosticIssue>,
+    resolve_track: impl Fn(FrameId) -> Option<TrackId>,
+    resolve_stream: impl Fn(PacketId) -> Option<&'b str>,
+) -> Vec<DiagnosticGroup> {
+    struct Accumulator<'a> {
+        severity: DiagnosticSeverity,
+        min_measured_ms: Option<i64>,
+        max_measured_ms: Option<i64>,
+        threshold_ms: Option<i64>,
+        worst: &'a DiagnosticIssue,
+        issue_ids: Vec<DiagnosticId>,
+        timestamps_ms: Vec<i64>,
+        occurrences: Vec<DiagnosticOccurrence>,
+    }
+
+    let mut grouped: BTreeMap<(&'a str, Option<TrackId>, Option<&'b str>), Accumulator<'a>> =
+        BTreeMap::new();
+    for issue in diagnostics {
+        // Key RTP packet diagnostics by the same protocol stream identity used
+        // in StreamDoctor::push_packets so linked and unlinked packets from one
+        // stream stay together and distinct unlinked RTP streams stay separate.
+        let stream_label = if issue.code.starts_with("RTP_") {
+            issue.packet_id.and_then(&resolve_stream)
+        } else {
+            None
+        };
+        let track_id = if stream_label.is_some() {
+            None
+        } else {
+            issue.frame_id.and_then(&resolve_track)
+        };
+        let entry = grouped
+            .entry((issue.code.as_str(), track_id, stream_label))
+            .or_insert_with(|| Accumulator {
+                severity: issue.severity,
+                min_measured_ms: None,
+                max_measured_ms: None,
+                threshold_ms: None,
+                worst: issue,
+                issue_ids: Vec::new(),
+                timestamps_ms: Vec::new(),
+                occurrences: Vec::new(),
+            });
+        // DiagnosticSeverity derives Ord as Error < Warning < Info, so min() is highest severity.
+        entry.severity = entry.severity.min(issue.severity);
+        if let Some(measured) = issue.measured_ms {
+            entry.min_measured_ms =
+                Some(entry.min_measured_ms.map_or(measured, |m| m.min(measured)));
+            entry.max_measured_ms =
+                Some(entry.max_measured_ms.map_or(measured, |m| m.max(measured)));
+        }
+        if entry.threshold_ms.is_none() {
+            entry.threshold_ms = issue.threshold_ms;
+        }
+        if (
+            issue.severity,
+            std::cmp::Reverse(issue.measured_ms),
+            issue.id,
+        ) < (
+            entry.worst.severity,
+            std::cmp::Reverse(entry.worst.measured_ms),
+            entry.worst.id,
+        ) {
+            entry.worst = issue;
+        }
+        entry.issue_ids.push(issue.id);
+        if let Some(ts) = issue.timestamp_ms {
+            entry.timestamps_ms.push(ts);
+        }
+        entry.occurrences.push(DiagnosticOccurrence {
+            issue_id: issue.id,
+            frame_id: issue.frame_id,
+            packet_id: issue.packet_id,
+            timestamp_ms: issue.timestamp_ms,
+            measured_ms: issue.measured_ms,
+        });
+    }
+
+    let mut groups: Vec<DiagnosticGroup> = grouped
+        .into_iter()
+        .map(|((code, track_id, stream_label), acc)| {
+            let count = acc.issue_ids.len();
+            let threshold_ms = acc.worst.threshold_ms.or(acc.threshold_ms);
+            let (title, summary) = describe_group(
+                code,
+                count,
+                acc.min_measured_ms,
+                acc.max_measured_ms,
+                threshold_ms,
+                acc.worst,
+            );
+            DiagnosticGroup {
+                code: code.to_owned(),
+                severity: acc.severity,
+                track_id,
+                stream_label: stream_label.map(str::to_owned),
+                count,
+                title,
+                summary,
+                min_measured_ms: acc.min_measured_ms,
+                max_measured_ms: acc.max_measured_ms,
+                threshold_ms,
+                worst_issue_id: acc.worst.id,
+                worst_frame_id: acc.worst.frame_id,
+                worst_packet_id: acc.worst.packet_id,
+                worst_timestamp_ms: acc.worst.timestamp_ms,
+                issue_ids: acc.issue_ids,
+                timestamps_ms: acc.timestamps_ms,
+                occurrences: acc.occurrences,
+            }
+        })
+        .collect();
+
+    groups.sort_by_key(|g| {
+        (
+            g.severity,
+            std::cmp::Reverse(g.count),
+            g.issue_ids.first().copied(),
+        )
+    });
+    groups
 }
 
 pub(crate) struct DoctorContext<'a> {
@@ -192,7 +532,6 @@ struct TrackState {
     kind: TrackKind,
     clock_period: Option<Option<u64>>,
     last_dts_us: Option<i64>,
-    last_keyframe_dts_ms: Option<i64>,
     seen_anchor: bool,
     broken_gop: bool,
     reorder_buf: BinaryHeap<Reverse<ReorderEntry>>,
@@ -206,7 +545,6 @@ impl Default for TrackState {
             kind: TrackKind::Video,
             clock_period: None,
             last_dts_us: None,
-            last_keyframe_dts_ms: None,
             seen_anchor: false,
             broken_gop: false,
             reorder_buf: BinaryHeap::new(),
@@ -329,7 +667,6 @@ impl StreamDoctor {
                     state.last_presented = None;
                     state.max_presented_pts_us = None;
                     state.last_dts_us = None;
-                    state.last_keyframe_dts_ms = None;
                 }
                 self.tracks
                     .get_mut(&track_id)
@@ -348,26 +685,6 @@ impl StreamDoctor {
                         FrameKind::VideoKey => {
                             state.seen_anchor = true;
                             state.broken_gop = frame.is_corrupted;
-
-                            if let Some(prev_key_dts) = state.last_keyframe_dts_ms {
-                                let gop_ms = frame.dts_ms.saturating_sub(prev_key_dts);
-                                if gop_ms > config.max_gop_ms {
-                                    issues.push(DiagnosticIssue {
-                                        id: DiagnosticId(issues.len() as u32),
-                                        code: "LONG_GOP".to_owned(),
-                                        severity: DiagnosticSeverity::Warning,
-                                        title: format!("Oversized GOP ({gop_ms} ms)"),
-                                        detail: format!(
-                                            "Keyframe interval {gop_ms}ms exceeds configured threshold {}ms at frame #{}",
-                                            config.max_gop_ms, frame.index
-                                        ),
-                                        frame_id: Some(frame.id),
-                                        packet_id,
-                                        timestamp_ms: Some(frame.pts_ms),
-                                    });
-                                }
-                            }
-                            state.last_keyframe_dts_ms = Some(frame.dts_ms);
                         }
                         FrameKind::VideoDelta => {
                             if !state.seen_anchor {
@@ -385,6 +702,8 @@ impl StreamDoctor {
                                     frame_id: Some(frame.id),
                                     packet_id,
                                     timestamp_ms: Some(frame.pts_ms),
+                                    measured_ms: None,
+                                    threshold_ms: None,
                                 });
                             } else if state.broken_gop && !frame.is_corrupted {
                                 frame.is_error_propagated = true;
@@ -424,6 +743,8 @@ impl StreamDoctor {
                     frame_id: Some(frame.id),
                     packet_id,
                     timestamp_ms: Some(frame.pts_ms),
+                    measured_ms: None,
+                    threshold_ms: None,
                 });
             }
 
@@ -460,6 +781,8 @@ impl StreamDoctor {
                         frame_id: Some(frame.id),
                         packet_id,
                         timestamp_ms: Some(frame.dts_ms),
+                        measured_ms: Some(us_to_measured_ms(rollback_us)),
+                        threshold_ms: None,
                     });
                 }
 
@@ -594,6 +917,8 @@ impl StreamDoctor {
                     frame_id: Some(entry.frame_id),
                     packet_id: entry.packet_id,
                     timestamp_ms: Some(entry.pts_ms),
+                    measured_ms: Some(us_to_measured_ms(gap_i64)),
+                    threshold_ms: Some(config.pts_gap_ms),
                 });
             }
             state.max_presented_pts_us = Some(
@@ -653,6 +978,8 @@ impl StreamDoctor {
                     frame_id: None,
                     packet_id: None,
                     timestamp_ms: Some(v_pts_us.min(a_pts_us) / 1000),
+                    measured_ms: Some(us_to_measured_ms(drift_i64)),
+                    threshold_ms: Some(config.av_drift_ms),
                 });
             }
         }
@@ -701,6 +1028,8 @@ impl StreamDoctor {
                     frame_id: Some(frame.id),
                     packet_id,
                     timestamp_ms: Some(frame.pts_ms),
+                    measured_ms: None,
+                    threshold_ms: None,
                 });
                 return;
             }
@@ -732,6 +1061,8 @@ impl StreamDoctor {
                         frame_id: pkt.frame_id,
                         packet_id: Some(pkt.id),
                         timestamp_ms: Some(pkt.arrival_us / 1000),
+                        measured_ms: None,
+                        threshold_ms: None,
                     });
                 } else if diff > 1 && diff < 0x8000 {
                     let lost = diff - 1;
@@ -750,6 +1081,8 @@ impl StreamDoctor {
                         frame_id: pkt.frame_id,
                         packet_id: Some(pkt.id),
                         timestamp_ms: Some(pkt.arrival_us / 1000),
+                        measured_ms: None,
+                        threshold_ms: None,
                     });
                 } else if diff >= 0x8000 {
                     issues.push(DiagnosticIssue {
@@ -764,6 +1097,8 @@ impl StreamDoctor {
                         frame_id: pkt.frame_id,
                         packet_id: Some(pkt.id),
                         timestamp_ms: Some(pkt.arrival_us / 1000),
+                        measured_ms: None,
+                        threshold_ms: None,
                     });
                     // Do not regress highest seen seq on out-of-order arrival.
                     continue;
@@ -1593,7 +1928,7 @@ mod tests {
         // Period 1 has a genuine gap (0..33ms -> 400ms).
         push_mp4(0, 1, FrameKind::VideoKey, 0, 0);
         push_mp4(1, 1, FrameKind::VideoDelta, 33, 400);
-        // Period 2 resets timestamps to 0 after a large GOP delta -> no DTS_ROLLBACK, LONG_GOP, or cross-period gap.
+        // Period 2 resets timestamps to 0 after a large GOP delta -> no DTS_ROLLBACK or cross-period gap.
         push_mp4(2, 2, FrameKind::VideoKey, 0, 0);
         push_mp4(3, 2, FrameKind::VideoDelta, 33, 33);
         let session = crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::Recording)
@@ -2516,5 +2851,276 @@ mod tests {
             grown.frame_severity(corrupted_b),
             Some(DiagnosticSeverity::Error)
         );
+    }
+
+    #[test]
+    fn long_gop_intervals_produce_no_diagnostics_and_record_track_gop_stats() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            ..Default::default()
+        };
+        let mut push = |ts: i64, kind: FrameKind| {
+            let id = draft.frames.len();
+            draft
+                .frames
+                .push(mk_frame(&key, id, TrackId(0), kind, ts, ts, Some(250)));
+        };
+        let mut ts = 0i64;
+        for i in 0..=65usize {
+            if i > 0 {
+                let interval = match i {
+                    1 => 4_033,
+                    65 => 8_333,
+                    n => 4_033 + ((n - 1) as i64) * 4_300 / 64,
+                };
+                let target = ts + interval;
+                let mut cur = ts + 250;
+                while cur < target {
+                    push(cur, FrameKind::VideoDelta);
+                    cur += 250;
+                }
+                ts = target;
+            }
+            push(ts, FrameKind::VideoKey);
+        }
+        let session = crate::SessionBuilder::new(InputFormat::Flv, crate::SessionOrigin::Recording)
+            .finish(
+                crate::ByteSource::from_bytes("long-gop.flv", tokio_util::bytes::Bytes::new()),
+                draft,
+            );
+        assert!(session.diagnostics.is_empty(), "{:?}", session.diagnostics);
+        assert!(session.diagnostic_groups().is_empty());
+        assert_eq!(session.summary.diagnostic_count(), 0);
+        assert_eq!(
+            session.track_gop_stats(TrackId(0)),
+            Some(crate::TrackGopStats {
+                keyframe_count: 66,
+                interval_count: 65,
+                min_interval_ms: Some(4_033),
+                max_interval_ms: Some(8_333),
+            })
+        );
+    }
+
+    #[test]
+    fn grouping_prioritizes_late_errors_above_repeated_warnings() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            ..Default::default()
+        };
+        let mut ts = 0i64;
+        let mut push = |dts: i64, pts: i64, kind: FrameKind, corrupted: bool| {
+            let id = draft.frames.len();
+            let mut f = mk_frame(&key, id, TrackId(0), kind, dts, pts, Some(33));
+            f.is_corrupted = corrupted;
+            draft.frames.push(f);
+            FrameId(id as u32)
+        };
+        push(ts, ts, FrameKind::VideoKey, false);
+        let mut expected_min_gap = i64::MAX;
+        let mut expected_max_gap = i64::MIN;
+        for i in 1..=50i64 {
+            let gap = 300 + i * 10;
+            expected_min_gap = expected_min_gap.min(gap);
+            expected_max_gap = expected_max_gap.max(gap);
+            ts += 33 + gap;
+            push(ts, ts, FrameKind::VideoDelta, false);
+        }
+        ts += 33;
+        let corrupted = push(ts, ts, FrameKind::VideoDelta, true);
+        let rollback = push(ts - 10, ts - 10, FrameKind::VideoDelta, false);
+
+        let session = crate::SessionBuilder::new(InputFormat::Flv, crate::SessionOrigin::Recording)
+            .finish(
+                crate::ByteSource::from_bytes("mixed.flv", tokio_util::bytes::Bytes::new()),
+                draft,
+            );
+        let groups = session.diagnostic_groups();
+        assert_eq!(groups.len(), 3, "{groups:?}");
+        assert_eq!(groups[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(groups[1].severity, DiagnosticSeverity::Error);
+        assert_eq!(groups[2].code, "PTS_DISCONTINUITY");
+        assert_eq!(groups[2].severity, DiagnosticSeverity::Warning);
+        assert_eq!(groups[2].count, 50);
+        assert_eq!(groups[2].min_measured_ms, Some(expected_min_gap));
+        assert_eq!(groups[2].max_measured_ms, Some(expected_max_gap));
+        assert_eq!(groups[2].threshold_ms, Some(250));
+        assert_eq!(groups[2].issue_ids.len(), 50);
+        assert_eq!(
+            groups[2].worst_issue_id,
+            *groups[2].issue_ids.last().unwrap()
+        );
+        let error_codes: Vec<_> = groups[..2].iter().map(|g| g.code.as_str()).collect();
+        assert!(error_codes.contains(&"CORRUPTED_FRAME"));
+        assert!(error_codes.contains(&"DTS_ROLLBACK"));
+        let prioritized = session.prioritized_diagnostics();
+        assert_eq!(prioritized.len(), 52);
+        let first_two: Vec<_> = prioritized[..2]
+            .iter()
+            .filter_map(|id| session.diagnostics[id.0 as usize].frame_id)
+            .collect();
+        assert!(first_two.contains(&corrupted));
+        assert!(first_two.contains(&rollback));
+    }
+
+    #[test]
+    fn submillisecond_pts_gap_with_zero_threshold_reports_nonzero_measured_ms() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let source = crate::ByteSource::from_bytes("subms.flv", tokio_util::bytes::Bytes::new());
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            ..Default::default()
+        };
+        let f0 = mk_frame(&key, 0, TrackId(0), FrameKind::VideoKey, 0, 0, Some(33));
+        let f1 = mk_frame(&key, 1, TrackId(0), FrameKind::VideoDelta, 33, 33, Some(33));
+        draft.frame_times.insert(
+            f0.id,
+            FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000,
+                },
+                ticks: 0,
+                elapsed_ticks: 0,
+                numerator: 1,
+                denominator: 1_000_000,
+            },
+        );
+        draft.frame_times.insert(
+            f1.id,
+            FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000,
+                },
+                ticks: 33_500,
+                elapsed_ticks: 33_500,
+                numerator: 1,
+                denominator: 1_000_000,
+            },
+        );
+        draft.frames.push(f0);
+        draft.frames.push(f1);
+        let index = crate::index::SessionIndex::build_media(
+            InputFormat::Flv,
+            false,
+            &source,
+            &draft,
+            None,
+            &mut (),
+        )
+        .unwrap();
+        let ctx = DoctorContext {
+            format: InputFormat::Flv,
+            source: &source,
+            index: &index,
+            containers: &draft.container_configs,
+            frame_times: &draft.frame_times,
+        };
+        let strict = DoctorConfig {
+            pts_gap_ms: 0,
+            ..DoctorConfig::default()
+        };
+        let mut doctor = StreamDoctor::default();
+        let mut issues = Vec::new();
+        doctor.push_indexed_frames(
+            &draft.tracks,
+            draft.frames.tail_mut(0),
+            &strict,
+            Some(&ctx),
+            &mut issues,
+        );
+        doctor.finish(&strict, &mut issues);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].code, "PTS_DISCONTINUITY");
+        assert_eq!(issues[0].measured_ms, Some(1));
+        assert_eq!(issues[0].threshold_ms, Some(0));
+        assert!(issues[0].detail.contains("0.500ms"), "{}", issues[0].detail);
+    }
+
+    #[test]
+    fn track_gop_stats_resets_on_discontinuity_and_dts_rollback_and_matches_incremental() {
+        use std::num::NonZeroU32;
+
+        use media_core::sample::{SampleClock, SamplePayload, SampleSource, SourceSpan};
+
+        let (video, _, key) = test_video_and_audio_tracks();
+        let source = crate::ByteSource::from_bytes("gop.mp4", tokio_util::bytes::Bytes::new());
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            ..Default::default()
+        };
+        let mut push_mp4 = |seq: u64, kind: FrameKind, dts_ms: u64| {
+            let id = draft.frames.len();
+            let frame = mk_frame(
+                &key,
+                id,
+                TrackId(0),
+                kind,
+                dts_ms as i64,
+                dts_ms as i64,
+                Some(33),
+            );
+            draft.container_configs.mp4.frames.insert(
+                frame.id,
+                crate::ingest::mp4::Mp4Record {
+                    init: PacketId(0),
+                    source: SampleSource {
+                        description_index: 1,
+                        generation: 0,
+                        track_id: 1,
+                        payload: SamplePayload::Data {
+                            span: SourceSpan { offset: 0, size: 1 },
+                            clock: SampleClock {
+                                timescale: NonZeroU32::new(1000).unwrap(),
+                                dts: dts_ms,
+                                composition_offset: 0,
+                                duration: 33,
+                            },
+                        },
+                    },
+                    discontinuity_sequence: Some(seq),
+                    dts_ns: dts_ms * 1_000_000,
+                    pts_ns: dts_ms * 1_000_000,
+                    config: None,
+                    audible_samples: None,
+                    presentation: None,
+                },
+            );
+            draft.frames.push(frame);
+        };
+        // Period 1: keyframes at 0 and 2000 (interval 2000ms).
+        push_mp4(1, FrameKind::VideoKey, 0);
+        push_mp4(1, FrameKind::VideoDelta, 500);
+        push_mp4(1, FrameKind::VideoKey, 2_000);
+        // Period 2 resets clock to 0 (no cross-period interval).
+        push_mp4(2, FrameKind::VideoKey, 0);
+        push_mp4(2, FrameKind::VideoKey, 5_000);
+        // DTS rollback resets GOP baseline (no interval across rollback).
+        push_mp4(2, FrameKind::VideoDelta, 1_000);
+        push_mp4(2, FrameKind::VideoKey, 1_500);
+        push_mp4(2, FrameKind::VideoKey, 5_500);
+
+        let one_shot =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::Recording)
+                .finish(source.clone(), draft.clone());
+        let expected = Some(crate::TrackGopStats {
+            keyframe_count: 6,
+            interval_count: 3,
+            min_interval_ms: Some(2_000),
+            max_interval_ms: Some(5_000),
+        });
+        assert_eq!(one_shot.track_gop_stats(TrackId(0)), expected);
+
+        let mut inc = draft;
+        let rest = inc.frames.split_off(3);
+        let mut builder =
+            crate::SessionBuilder::new(InputFormat::Mp4, crate::SessionOrigin::LiveTransport);
+        let _ = builder.snapshot_appended(source.clone(), &mut inc);
+        for frame in rest {
+            inc.frames.push(frame);
+        }
+        let finalized = builder.snapshot_final(source, &mut inc);
+        assert_eq!(finalized.track_gop_stats(TrackId(0)), expected);
     }
 }

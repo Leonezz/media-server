@@ -192,7 +192,12 @@ pub(crate) async fn run_with_tap(
 
     let mut frames_forwarded = 0;
     let mut limit_stopped = false;
-    if outputs.is_empty() {
+    if let Some(d) = duration
+        && let Err(err) = super::validate_timeout("duration", d)
+    {
+        outcomes.error = Some(err);
+        abort();
+    } else if outputs.is_empty() {
         limit_stopped = true;
         source.stop.cancel();
     } else {

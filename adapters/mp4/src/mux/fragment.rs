@@ -1,9 +1,11 @@
 //! Prepare both tracks against a single origin. The buffers and their cursors
 //! advance only after all boxes, including the final data offsets, encode.
+use std::num::NonZeroU32;
+
 use bytes::{Bytes, BytesMut};
 use mp4_formats::{
     boxes::{
-        SampleFlags, TfhdFlags, TrackFragmentBox, TrackFragmentDecodeTimeBox,
+        EditBox, SampleFlags, TfhdFlags, TrackFragmentBox, TrackFragmentDecodeTimeBox,
         TrackFragmentHeaderBox, TrackRunBox, TrunSample,
     },
     fourcc::FourCC,
@@ -265,50 +267,74 @@ impl FragmentMux {
     }
 
     fn init_timing(&self) -> Mp4AdapterResult<(InitEdits, DecodeOffsets)> {
-        let (Some(edit), Some(cfg), Some(audio)) =
-            (self.audio_edit, &self.audio_cfg, self.audio.samples.first())
-        else {
+        let Some(base) = self.first_ns() else {
             return Ok(Default::default());
         };
-        let movie_scale = cfg.timescale;
-        let base = self.first_ns().unwrap_or(audio.dts_ns);
-        let audio_start = i128::from(audio.dts_ns) + edit.skip_ns;
         let video_start = self.video.samples.iter().map(|s| s.pts_ns).min();
-        let first_pts = video_start.map_or(audio_start, |pts| pts.min(audio_start));
-        let delay = presentation_delay(audio_start, first_pts, movie_scale)?;
-        let mut offsets = DecodeOffsets {
-            audio: rescale_signed_ns_to_ticks(
-                i128::from(base) - i128::from(audio.dts_ns),
-                movie_scale.get(),
+        let audio_dts = self.audio.samples.first().map_or(base, |s| s.dts_ns);
+        let audio_start = i128::from(audio_dts) + self.audio_edit.map_or(0, |edit| edit.skip_ns);
+        // Only an explicit trim or a picture before the decode origin needs edits.
+        let (first_pts, movie_scale) = match (self.audio_edit, &self.audio_cfg, video_start) {
+            (Some(_), Some(cfg), pts) => (
+                pts.map_or(audio_start, |p| p.min(audio_start)),
+                cfg.timescale,
             ),
-            video: 0,
+            (_, _, Some(pts)) if pts < i128::from(base) => {
+                (pts, NonZeroU32::new(VIDEO_TIMESCALE).expect("non-zero"))
+            }
+            _ => return Ok(Default::default()),
         };
         let mut edits = InitEdits {
             movie_scale,
-            audio: Some(edit_box(
-                delay,
-                edit.duration.map_or(0, |d| d.get()),
-                edit.media_time,
-            )),
-            video: None,
+            ..Default::default()
         };
-        if let (Some(video), Some(pts)) = (self.video.samples.first(), video_start) {
-            let delay = presentation_delay(pts, first_pts, movie_scale)?;
-            let origin = i128::from(video.dts_ns).min(pts);
-            // A negative CTS may put the earliest picture before both
-            // decode clocks. Keep the lead in tfdt so its PTS stays at zero.
-            let common_dts =
-                rescale_signed_ns_to_ticks(i128::from(video.dts_ns - base), VIDEO_TIMESCALE);
-            let local_dts =
-                rescale_signed_ns_to_ticks(i128::from(video.dts_ns) - origin, VIDEO_TIMESCALE);
-            offsets.video = local_dts - common_dts;
-            let media_time = rescale_signed_ns_to_ticks(pts - origin, VIDEO_TIMESCALE);
-            if delay != 0 || media_time != 0 {
-                // Video has no declared end at init. Do not cut it at the audio tail.
-                edits.video = Some(edit_box(delay, 0, media_time));
-            }
+        let mut offsets = DecodeOffsets::default();
+        if let Some(cfg) = &self.audio_cfg {
+            let delay = presentation_delay(audio_start, first_pts, movie_scale)?;
+            offsets.audio = rescale_signed_ns_to_ticks(
+                i128::from(base) - i128::from(audio_dts),
+                cfg.timescale.get(),
+            );
+            edits.audio = match self.audio_edit {
+                Some(edit) => Some(edit_box(
+                    delay,
+                    edit.duration.map_or(0, |d| d.get()),
+                    edit.media_time,
+                )),
+                None if delay != 0 => Some(edit_box(delay, 0, 0)),
+                None => None,
+            };
+        }
+        if self.video_cfg.is_some() {
+            (edits.video, offsets.video) =
+                self.video_init_timing(base, video_start, first_pts, movie_scale)?;
         }
         Ok((edits, offsets))
+    }
+
+    fn video_init_timing(
+        &self,
+        base: u64,
+        video_start: Option<i128>,
+        first_pts: i128,
+        movie_scale: NonZeroU32,
+    ) -> Mp4AdapterResult<(Option<EditBox>, i64)> {
+        let (Some(video), Some(pts)) = (self.video.samples.first(), video_start) else {
+            // A hard audio cut can publish the init before any video arrives.
+            // Video will use the common decode clock, including the audio trim.
+            let trim = rescale_signed_ns_to_ticks(first_pts - i128::from(base), VIDEO_TIMESCALE);
+            return Ok(((trim > 0).then(|| edit_box(0, 0, trim)), 0));
+        };
+        let delay = presentation_delay(pts, first_pts, movie_scale)?;
+        let dts = i128::from(video.dts_ns);
+        let origin = dts.min(pts);
+        // Preserve negative CTS as decode lead in tfdt. The first picture
+        // then has a non-negative presentation time, even without audio.
+        let common_dts = rescale_signed_ns_to_ticks(dts - i128::from(base), VIDEO_TIMESCALE);
+        let local_dts = rescale_signed_ns_to_ticks(dts - origin, VIDEO_TIMESCALE);
+        let media_time = rescale_signed_ns_to_ticks(pts - origin, VIDEO_TIMESCALE);
+        let edit = (delay != 0 || media_time != 0).then(|| edit_box(delay, 0, media_time));
+        Ok((edit, local_dts - common_dts))
     }
 
     pub(crate) fn prepare_init(&self, kind: InitKind) -> Mp4AdapterResult<PreparedInit> {

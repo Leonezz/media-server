@@ -765,13 +765,11 @@ impl WireInspect for TrackRunBox {
             });
         }
 
-        let mut samples = Vec::with_capacity(count);
-        for idx in 0..count {
-            let sample = c.scope_indexed(f.samples, idx as u32, |sc| {
+        let samples = c.table_entries(f.samples, count, |ec, idx| {
+            ec.scope_indexed(f.samples, idx, |sc| {
                 TrunSample::decode_wire_with(sc, (full_header.version, flags))
-            })?;
-            samples.push(sample);
-        }
+            })
+        })?;
 
         Ok(Self {
             full_header,

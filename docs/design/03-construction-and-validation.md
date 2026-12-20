@@ -101,7 +101,7 @@ let response = StunMessage::success_response(&request)
 | --- | --- |
 | [RTP 包](../../formats/rtp/src/packet/mod.rs) | `RtpTrivialPacket::new(header, payload)` 固定版本，由 `with_padding` 同时控制尾部和 P 位 |
 | [RTSP 交织帧](../../formats/rtsp/src/interleaved/mod.rs) | `try_new(channel, bytes)` 拒绝超过 16 位长度的载荷 |
-| [RTCP Compound](../../formats/rtp/src/rtcp/compound_packet.rs) 及报告类 Builder | 保留重复项构造，检查计数及长度。同类报告保持输入顺序，`build` 校验首个报告和对应 CNAME，`build_reduced` 允许独立反馈 |
+| [RTCP Compound](../../formats/rtp/src/rtcp/compound_packet.rs) 及报告类 Builder | 保留重复项构造，检查计数及长度。同类报告保持输入顺序，`build` 校验首个报告和对应 CNAME，`build_reduced` 用于协商 `a=rtcp-rsize` 后的 RFC 5506 精简 RTCP 包 |
 | [MPEG-4 AU Header](../../formats/rtp/src/codec/mpeg4_generic/au_header/builder.rs) | 先从 FMTP 确定字段布局，显式区分首个 AU、后续 AU 与分片。sizeLength 为零不能清除独立的 auIndex |
 | [H.264 SPS 扩展](../../codec/h264/src/avc_decoder_configuration_record/mod.rs) | 从集合导出计数并拒绝溢出，检查位宽。禁止通过 `as u8` 截断扩展数量 |
 

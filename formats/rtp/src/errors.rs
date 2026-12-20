@@ -84,8 +84,6 @@ pub enum RtpError {
     BadFirstPacketInRtcpCompound,
     #[error("invalid compound packet: missing cname")]
     MissingCnameInRtcpCompound,
-    #[error("reduced-size feedback requires feedback packets, optionally preceded by reports")]
-    InvalidReducedFeedback,
     #[error("RTCP count exceeds five bits: {0}")]
     InvalidRtcpCount(usize),
     #[error("RTCP packet length exceeds 65536 words")]
@@ -249,7 +247,6 @@ impl Diagnostic for RtpError {
             Self::EmptyRtcpCompoundPacket => reason!("rtcp.empty_compound"),
             Self::BadFirstPacketInRtcpCompound => reason!("rtcp.first_packet"),
             Self::MissingCnameInRtcpCompound => reason!("rtcp.missing_cname"),
-            Self::InvalidReducedFeedback => reason!("rtcp.reduced_feedback"),
             Self::InvalidRtcpCount(count) => reason!("rtcp.count", count),
             Self::RtcpPacketTooLong => reason!("rtcp.packet_length"),
             Self::InvalidLossReport => reason!("rtcp.loss_report"),

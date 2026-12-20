@@ -359,6 +359,7 @@ impl SessionBuilder {
         stable: bool,
     ) -> AnalysisSession {
         index.append_issues(diagnostics.range(base.map_or(0, |s| s.diagnostics.len())..));
+        index.rebuild_groups(&diagnostics, &draft.frames, &draft.packets);
         let summary = index.summary(self.format, source.len(), &draft);
         AnalysisSession {
             stable_revisions: base

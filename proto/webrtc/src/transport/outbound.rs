@@ -94,6 +94,7 @@ pub struct WriteQueue {
     pending: VecDeque<PendingWrite>,
     selected: Option<TransportId>,
     sent: Option<Box<RtpTrivialPacket>>,
+    udp_bytes_sent: u64,
     udp_dropped: FailureCount,
     tcp_dropped: FailureCount,
     probe_dropped: FailureCount,
@@ -124,6 +125,10 @@ impl WriteQueue {
 
     pub fn take_sent_rtp(&mut self) -> Option<Box<RtpTrivialPacket>> {
         self.sent.take()
+    }
+
+    pub fn udp_bytes_sent(&self) -> u64 {
+        self.udp_bytes_sent
     }
 
     pub fn is_empty(&self) -> bool {
@@ -236,7 +241,8 @@ impl WriteQueue {
             .any(|entry| entry.destination.same_path(&target))
         {
             match socket.try_send_to(&bytes, dst) {
-                Ok(_) => {
+                Ok(n) => {
+                    self.udp_bytes_sent = self.udp_bytes_sent.saturating_add(n as u64);
                     self.sent = history;
                     return Ok(());
                 }
@@ -322,7 +328,7 @@ impl WriteQueue {
                                 permit.send(write.bytes.clone());
                             }
                             Destination::Udp(sock, dst) => {
-                                sock.send_to(&write.bytes, dst).await.ctx(
+                                let n = sock.send_to(&write.bytes, dst).await.ctx(
                                     WriteError::Datagram,
                                     |e| {
                                         frame!(
@@ -333,9 +339,10 @@ impl WriteQueue {
                                         .with_reason(e.diagnostic())
                                     },
                                 )?;
+                                return Ok(Some(n as u64));
                             }
                         }
-                        Ok(())
+                        Ok(None)
                     };
                     let result = match write.deadline {
                         Some(deadline) => time::timeout_at(deadline, send)
@@ -373,6 +380,9 @@ impl WriteQueue {
                 );
             }
         } else {
+            if let Ok(Some(sent_bytes)) = result {
+                self.udp_bytes_sent = self.udp_bytes_sent.saturating_add(sent_bytes);
+            }
             self.sent = write.history;
         }
         Ok(())

@@ -1394,3 +1394,179 @@ async fn setup_deadline_and_truncated_input_are_distinct() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn udp_driver_delays_around_deadline_correlate_missing_sequence_and_continue_control() {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    };
+
+    let obs_hub = observability::ObservabilityHub::with_defaults();
+    let center = spawn_stream_center();
+    let source = video_source(&center).await;
+
+    let peer_rtp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_rtcp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let transport = format!(
+        "RTP/AVP;unicast;client_port={}-{}",
+        peer_rtp.local_addr().unwrap().port(),
+        peer_rtcp.local_addr().unwrap().port()
+    );
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let session_obs = RtspSessionObs::register_with_id(
+        &obs_hub,
+        "obs-udp-153".to_owned(),
+        "127.0.0.1:50000".parse().unwrap(),
+    );
+    let mut session = RtspSession::new(
+        center.clone(),
+        server_io,
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    )
+    .with_observability(session_obs);
+    let mut client = Framed::new(client_io, RtspMessageFramed::default());
+
+    start_player(&mut session, &transport).await;
+    // Drain the DESCRIBE / SETUP / PLAY responses already flushed into client_io.
+    for _ in 0..3 {
+        let Some(Ok(RtspMessage::Response(res))) = client.next().await else {
+            panic!("expected setup/play response");
+        };
+        assert_eq!(res.status(), RtspStatus::OK);
+    }
+    let rtsp_sid = session.engine.session_id().unwrap().to_owned();
+
+    let make_vp8_kf = |ts_ms: u64| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(&[
+                0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00,
+            ]),
+        },
+    };
+
+    // 1. Controlled driver delay just BELOW the 250ms deadline (240ms) delivers the packet.
+    session
+        .engine
+        .push_egress_frame(super::engine_now(), make_vp8_kf(0))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(240)).await;
+    {
+        let mut driving = Box::pin(session.drive());
+        assert!(futures::poll!(&mut driving).is_pending());
+    }
+    let mut rtp_buf = [0u8; 2048];
+    let len_1 = tokio::time::timeout(Duration::from_secs(1), peer_rtp.recv(&mut rtp_buf))
+        .await
+        .expect("240ms (< 250ms) packet must be sent")
+        .unwrap();
+    let pkt_1 = RtpTrivialPacket::decode_exact(Bytes::copy_from_slice(&rtp_buf[..len_1])).unwrap();
+    let seq_1 = pkt_1.header.sequence_number;
+
+    // 2. Controlled driver delay PAST the 250ms deadline (260ms) expires in queue exactly once.
+    session
+        .engine
+        .push_egress_frame(super::engine_now(), make_vp8_kf(40))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(260)).await;
+    {
+        let mut driving = Box::pin(session.drive());
+        assert!(futures::poll!(&mut driving).is_pending());
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(
+        peer_rtp.try_recv(&mut rtp_buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "expired datagram must never be transmitted to the peer"
+    );
+
+    session.engine.sync_all_obs(super::engine_now());
+    let report = obs_hub
+        .get_node(Some("rtsp_session"), "obs-udp-153", false)
+        .unwrap();
+    let track_media = &report.snapshot["tracks"][0]["media"];
+    assert_eq!(track_media["rtp"]["packets_tx"], 1);
+    assert_eq!(track_media["udp_drops"]["queue_expired"], 1);
+    assert_eq!(track_media["udp_drops"]["send_timeout"], 0);
+    let missing_seq = seq_1.wrapping_add(1);
+    assert_eq!(
+        track_media["udp_drops"]["last_drop"]["sequence_number"],
+        u64::from(missing_seq)
+    );
+    assert_eq!(
+        track_media["udp_drops"]["last_drop"]["reason"],
+        "queue_expired"
+    );
+    assert_eq!(track_media["udp_drops"]["last_drop"]["queue_age_ms"], 260);
+
+    let events = obs_hub
+        .read_events(&observability::EventQuery {
+            domain: Some("rtsp".to_owned()),
+            ..Default::default()
+        })
+        .events;
+    let drop_ev = events
+        .iter()
+        .find(|ev| ev.kind == "rtsp.udp_dropped")
+        .expect("rtsp.udp_dropped event recorded");
+    assert_eq!(drop_ev.node.as_deref(), Some("obs-udp-153"));
+    assert_eq!(drop_ev.fields["session_id"], "obs-udp-153");
+    assert_eq!(drop_ev.fields["rtsp_session_id"], rtsp_sid);
+    assert_eq!(drop_ev.fields["media_type"], "video");
+    assert_eq!(drop_ev.fields["seq"], u64::from(missing_seq));
+
+    // 3. Subsequent live RTP traffic from StreamCenter and RTSP TCP control still progress.
+    let session_task = tokio::spawn(async move {
+        let _ = session.run().await;
+    });
+    source.send(make_vp8_kf(80)).await.unwrap();
+    let len_3 = tokio::time::timeout(Duration::from_secs(1), peer_rtp.recv(&mut rtp_buf))
+        .await
+        .expect("subsequent RTP delivered")
+        .unwrap();
+    let pkt_3 = RtpTrivialPacket::decode_exact(Bytes::copy_from_slice(&rtp_buf[..len_3])).unwrap();
+    assert_eq!(
+        pkt_3.header.sequence_number,
+        missing_seq.wrapping_add(1),
+        "receiver gap matches the exact sequence number recorded in udp_drops"
+    );
+
+    let keepalive = control(RtspMethod::GetParameter, "source")
+        .header(RtspHeader::Session, &rtsp_sid)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, keepalive)
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+
+    let after_report = obs_hub
+        .get_node(Some("rtsp_session"), "obs-udp-153", false)
+        .unwrap();
+    let after_media = &after_report.snapshot["tracks"][0]["media"];
+    assert_eq!(after_media["rtp"]["packets_tx"], 2);
+    assert_eq!(after_media["udp_drops"]["queue_expired"], 1);
+
+    let teardown = control(RtspMethod::TearDown, "source")
+        .header(RtspHeader::Session, &rtsp_sid)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, teardown).await.status(),
+        RtspStatus::OK
+    );
+    drop(client);
+    session_task.await.unwrap();
+    source.close().await.unwrap();
+}

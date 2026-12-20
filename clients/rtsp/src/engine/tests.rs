@@ -659,12 +659,24 @@ fn sans_io_udp_with_tcp_fallback_and_publish_pli_feedback() {
     let rtp_msgs = drain_client_messages(&mut engine, t0);
     assert_eq!(rtp_msgs.len(), 3);
 
-    // 4. Server sends RTCP PLI on channel 1 -> engine emits KeyFrameRequested!
+    // 4. Server sends RFC 3550 compound RTCP PLI on channel 1 -> engine emits KeyFrameRequested!
     let pli = RtcpCompoundPacket::builder()
+        .packet(RtcpPacket::ReceiverReport(
+            rtp_formats::rtcp::receiver_report::RtcpReceiverReport::builder()
+                .ssrc(0x1111_2222)
+                .build(),
+        ))
+        .packet(RtcpPacket::SourceDescription(
+            rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
+                .cname(0x1111_2222, "rtsp-server".to_string())
+                .unwrap()
+                .build()
+                .unwrap(),
+        ))
         .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
             RtcpPliPacket::new(0x1111_2222, engine.config.base_local_ssrc),
         )))
-        .build_reduced()
+        .build()
         .unwrap();
     let pli_msg = RtspMessage::Interleaved(
         RtspInterleavedPacket::try_new(1, pli.encode_to_bytes().unwrap()).unwrap(),
@@ -773,10 +785,22 @@ fn publish_batches_wait_for_writes_and_keep_one_lineage_and_clock_per_frame() {
             assert!(engine.can_resume_egress());
             if batches == 1 {
                 let pli = RtcpCompoundPacket::builder()
+                    .packet(RtcpPacket::ReceiverReport(
+                        rtp_formats::rtcp::receiver_report::RtcpReceiverReport::builder()
+                            .ssrc(0x12345678)
+                            .build(),
+                    ))
+                    .packet(RtcpPacket::SourceDescription(
+                        rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
+                            .cname(0x12345678, "rtsp-server".to_string())
+                            .unwrap()
+                            .build()
+                            .unwrap(),
+                    ))
                     .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
                         RtcpPliPacket::new(0x12345678, engine.config.base_local_ssrc),
                     )))
-                    .build_reduced()
+                    .build()
                     .unwrap();
                 engine
                     .process_inbound_track_packet(
@@ -855,4 +879,41 @@ fn truncated_interleaved_frame_is_an_error_at_tcp_eof() {
         engine.finish_play_input(),
         Err(RtspClientError::UnexpectedEof(_))
     ));
+}
+
+#[test]
+fn unrepresentable_write_and_session_timeouts_do_not_panic() {
+    let now = Instant::now();
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsp://127.0.0.1/live/cam").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            read_timeout: Duration::MAX,
+            write_timeout: Duration::MAX,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    let reqs = drain_client_messages(&mut engine, now);
+    let cseq = match &reqs[0] {
+        RtspMessage::Request(r) => r.headers().get_unique(RtspHeader::CSeq).unwrap().to_owned(),
+        _ => panic!(),
+    };
+    engine.pending_write_since = Some(now);
+    assert_eq!(engine.poll_timeout(), None);
+    assert_eq!(engine.handle_timeout(now, 1.0, &mut tap).unwrap(), None);
+
+    // Feed a PLAY 200 OK with an extreme Session timeout value.
+    engine.phase = RtspClientPhase::WaitingPlay;
+    let resp = format!(
+        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: abc;timeout=18446744073709551615\r\n\r\n"
+    );
+    engine.feed_inbound(now, resp.as_bytes());
+    let _ = engine.step(now, &mut tap).unwrap();
+    assert_eq!(engine.keepalive_deadline, None);
+    assert_eq!(engine.poll_timeout(), None);
+    assert_eq!(engine.handle_timeout(now, 1.0, &mut tap).unwrap(), None);
 }

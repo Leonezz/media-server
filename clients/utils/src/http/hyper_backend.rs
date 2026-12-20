@@ -319,7 +319,9 @@ impl HttpClientBackend for HyperHttpBackend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Upload<T>> {
-        let deadline = tokio::time::Instant::now() + connect_timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(connect_timeout)
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let stream = crate::dial::Dialer::new(connect_timeout, endpoint.is_tls.then_some(tls_cfg))
             .connect(&endpoint.host, endpoint.port, &mut tap.clone())
             .await?

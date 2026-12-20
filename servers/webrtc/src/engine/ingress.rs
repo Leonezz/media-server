@@ -432,13 +432,11 @@ impl WebRtcPeerEngine {
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
                 self.mux_engine.set_track_codec(ssrc, pt, codec_label);
                 if let Ok(b) = pkt.encode_to_bytes() {
-                    let _ = self.mux_engine.on_incoming_packet(&b, now);
+                    let _ = self.mux_engine.on_incoming_rtp(&b, now);
                 }
             }
-            if !self.ingress.initial_remb_sent {
+            if !self.ingress.initial_remb_sent && self.send_initial_remb(now, local_v_ssrc) {
                 self.ingress.initial_remb_sent = true;
-
-                self.send_initial_remb(now, local_v_ssrc);
             }
             if self.mux_engine.has_pending_loss(ssrc) {
                 let _ = self.maybe_send_layer_nack(now, layer_idx);

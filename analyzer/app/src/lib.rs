@@ -523,12 +523,12 @@ mod tests {
         let frame = tab.selection.selected_frame.unwrap();
         let video = tab.session.frame(frame).unwrap().track_id;
         let session = std::sync::Arc::make_mut(&mut tab.session);
-        session.diagnostics = Default::default();
+        let mut diagnostics = analyzer_core::SnapshotVec::default();
         for (index, frame_id) in [Some(frame), Some(frame), None, None]
             .into_iter()
             .enumerate()
         {
-            session.diagnostics.push(DiagnosticIssue {
+            diagnostics.push(DiagnosticIssue {
                 id: DiagnosticId(index as u32),
                 code: format!("test-{index}"),
                 severity: DiagnosticSeverity::Warning,
@@ -537,8 +537,11 @@ mod tests {
                 frame_id,
                 packet_id: Some(PacketId(index as u32)),
                 timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
             });
         }
+        session.set_diagnostics(diagnostics);
 
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Issue(DiagnosticId(
             0,

@@ -65,6 +65,7 @@ fn resolve_subrange(
 /// update the track's committed map.
 pub(super) struct SegmentPlan<'a> {
     base_url: &'a Url,
+    split: bool,
     active_map: Option<(u64, HlsInit)>,
     latest_observed_map: Option<(u64, HlsInit)>,
     planned_init: Option<HlsInit>,
@@ -76,10 +77,12 @@ impl<'a> SegmentPlan<'a> {
         base_url: &'a Url,
         media: &MediaPlaylist,
         track: &HlsTrackState,
+        split: bool,
     ) -> HlsClientResult<Self> {
         let media_disc_seq = media.discontinuity_sequence.unwrap_or_default();
         let mut plan = Self {
             base_url,
+            split,
             active_map: None,
             latest_observed_map: None,
             planned_init: track.committed_init.clone(),
@@ -90,12 +93,36 @@ impl<'a> SegmentPlan<'a> {
             && let (Some(committed), Some(committed_msn)) =
                 (&track.committed_init, track.committed_init_msn)
             && committed.discontinuity_sequence == media_disc_seq
-            && committed_msn > media.media_sequence
+            && (plan.active_map.is_none() || committed_msn > media.media_sequence)
         {
             plan.active_map = Some((committed_msn, committed.clone()));
             plan.latest_observed_map = Some((committed_msn, committed.clone()));
         }
         Ok(plan)
+    }
+
+    /// Empty live snapshots may already declare the companion clock.
+    /// Never move the final MAP ahead of earlier media in this plan.
+    pub(super) fn plan_empty_init(&mut self, track: &HlsTrackState, out: &mut Vec<Step>) {
+        if self.split
+            && out.is_empty()
+            && !track.end_list_seen
+            && self.active_map.as_ref().is_some_and(|(_, init)| {
+                track.timeline_epoch() != Some(init.discontinuity_sequence)
+            })
+        {
+            Self::push_init(&mut self.planned_init, track.role, &self.active_map, out);
+        }
+    }
+
+    // A GAP still occupies time on its companion's clock. Pair the MAP
+    // at the first selected item, even when playable samples arrive later.
+    fn needs_init(&self, gap: bool, disc: u64) -> bool {
+        !gap || (self.split
+            && self
+                .planned_init
+                .as_ref()
+                .is_none_or(|init| init.discontinuity_sequence != disc))
     }
 
     pub(super) fn discontinuity_sequence(&self) -> u64 {
@@ -277,7 +304,7 @@ impl<'a> SegmentPlan<'a> {
                 } => {
                     if !track.is_segment_fully_consumed(*msn) {
                         track.next_expected_msn.get_or_insert(*msn);
-                        if !*gap {
+                        if self.needs_init(*gap, *discontinuity_sequence) {
                             Self::push_init(&mut self.planned_init, track.role, map, out);
                         }
                         out.push(Step::Segment {
@@ -314,7 +341,7 @@ impl<'a> SegmentPlan<'a> {
                     if *track.next_expected_msn.get_or_insert(*msn) == *msn {
                         track.next_expected_part.get_or_insert((*msn, *part));
                     }
-                    if !*gap {
+                    if self.needs_init(*gap, *discontinuity_sequence) {
                         Self::push_init(&mut self.planned_init, track.role, map, out);
                     }
                     out.push(Step::Part {
@@ -357,7 +384,7 @@ impl<'a> SegmentPlan<'a> {
             }
             if !track.is_segment_fully_consumed(seg.sequence) {
                 track.next_expected_msn.get_or_insert(seg.sequence);
-                if !seg.gap {
+                if self.needs_init(seg.gap, self.discontinuity_sequence) {
                     Self::push_init(&mut self.planned_init, track.role, &self.active_map, out);
                 }
                 out.push(Step::Segment {

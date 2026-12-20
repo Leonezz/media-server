@@ -221,8 +221,14 @@ impl SessionState {
             return false;
         };
         if view.expandable_mp4(id) {
-            if !Arc::make_mut(view).expand_mp4(&self.session, id) {
-                return false;
+            match Arc::make_mut(view).expand_mp4(&self.session, id) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(err) => {
+                    // The tree is unchanged; the row stays an omitted range.
+                    report_mp4_expand_failure("inspect.expand_syntax_node", &err);
+                    return false;
+                }
             }
             self.collapsed_paths
                 .remove(&(view.target, view.tree.node_path(id)));
@@ -590,6 +596,26 @@ impl SessionState {
             self.leave_packet();
         }
         self.select_syntax_node(row.id)
+    }
+}
+
+/// Final handler for user-driven MP4 expansion failures: log once, keep the view usable.
+pub(super) fn report_mp4_expand_failure(
+    operation: &'static str,
+    err: &analyzer_core::Mp4ExpandError,
+) {
+    use yams_diagnostics::Diagnostic;
+
+    if tracing::enabled!(tracing::Level::WARN) {
+        let report = yams_diagnostics::DiagnosticReport::capture(err)
+            .with_fallback(err.diagnostic_or("analyzer.mp4.expand_failed"));
+        tracing::warn!(
+            operation,
+            code = report.code(),
+            truncated = report.truncated(),
+            error = %report,
+            "MP4 lazy expansion rejected"
+        );
     }
 }
 

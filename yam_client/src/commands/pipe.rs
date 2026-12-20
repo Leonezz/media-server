@@ -19,6 +19,7 @@ use crate::{
             protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
             synthetic::spawn_synthetic_source,
         },
+        validate_timeout,
     },
     target::{Direction, resolve_protocol},
 };
@@ -48,6 +49,11 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             })
         })
         .collect::<ClientResult<Vec<_>>>()?;
+    validate_timeout("connect_timeout", global.connect_timeout)?;
+    validate_timeout("idle_timeout", global.idle_timeout)?;
+    if let Some(d) = args.duration {
+        validate_timeout("duration", d)?;
+    }
     let input = (args.input != "synthetic" && !is_url(&args.input)).then(|| Path::new(&args.input));
     let tap = prepare_outputs(
         input,
@@ -59,6 +65,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     )?;
 
     let cancel = CancellationToken::new();
+    let setup_guard = cancel.clone().drop_guard();
 
     let source = if args.input == "synthetic" {
         spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
@@ -113,8 +120,8 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     let sinks = outputs
         .into_iter()
         .map(|output| match output {
-            Output::Stats(kind) => spawn_stats_sink(kind),
-            Output::Recording(file) => file.spawn(args.flv_mode, cancel.clone()),
+            Output::Stats(kind) => Ok(spawn_stats_sink(kind)),
+            Output::Recording(file) => Ok(file.spawn(args.flv_mode, cancel.clone())),
             Output::Push(url, protocol) => {
                 let push_cfg = ProtocolPushConfig {
                     url: url.to_owned(),
@@ -133,8 +140,9 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                 spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone())
             }
         })
-        .collect();
+        .collect::<ClientResult<Vec<_>>>()?;
 
+    let _ = setup_guard.disarm();
     let pipeline = run_with_tap(
         source,
         sinks,
@@ -151,10 +159,12 @@ pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
     let writes_to_stdout = args.outputs.iter().any(|o| o == "-");
     let report = execute(global, args).await?;
     super::emit_report("pipe", writes_to_stdout, format, &report, |out| {
+        let rx_bytes = super::format_optional_bytes(report.source.bytes_received);
         writeln!(
             out,
-            "pipe complete: source={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
+            "pipe complete: source={} rx_bytes={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
             report.source.kind,
+            rx_bytes,
             report.sinks.len(),
             report.frames_forwarded,
             report.elapsed_ms,
@@ -214,5 +224,12 @@ mod tests {
             err,
             crate::errors::ClientError::InvalidArgument(_)
         ));
+    }
+
+    #[test]
+    fn rx_bytes_text_distinguishes_unavailable_from_zero() {
+        assert_eq!(super::super::format_optional_bytes(None), "n/a");
+        assert_eq!(super::super::format_optional_bytes(Some(0)), "0");
+        assert_eq!(super::super::format_optional_bytes(Some(42)), "42");
     }
 }

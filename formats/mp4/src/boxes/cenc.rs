@@ -566,10 +566,9 @@ impl WireInspect for SampleAuxiliaryInformationSizesBox {
                     actual: c.remaining() as u64,
                 });
             }
-            sample_info_sizes.reserve(cnt);
-            for idx in 0..cnt {
-                sample_info_sizes.push(c.u8_indexed(f.sample_info_sizes, idx as u32)?);
-            }
+            sample_info_sizes = c.table_entries(f.sample_info_sizes, cnt, |ec, idx| {
+                Ok::<_, Mp4FormatError>(ec.u8_indexed(f.sample_info_sizes, idx)?)
+            })?;
         }
         Ok(Self {
             full_header,
@@ -693,15 +692,13 @@ impl WireInspect for SampleAuxiliaryInformationOffsetsBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut offsets = Vec::with_capacity(count);
-        for idx in 0..count {
-            let off = if full_header.version == 0 {
-                u64::from(c.u32_be_indexed(f.offsets, idx as u32)?)
+        let offsets = c.table_entries(f.offsets, count, |ec, idx| {
+            Ok::<_, Mp4FormatError>(if full_header.version == 0 {
+                u64::from(ec.u32_be_indexed(f.offsets, idx)?)
             } else {
-                c.u64_be_indexed(f.offsets, idx as u32)?
-            };
-            offsets.push(off);
-        }
+                ec.u64_be_indexed(f.offsets, idx)?
+            })
+        })?;
         Ok(Self {
             full_header,
             aux_info_type,
