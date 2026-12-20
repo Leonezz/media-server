@@ -17,12 +17,21 @@ use tokio_util::sync::CancellationToken;
 use observability::{Introspectable, NodeGuard, ObservabilityHub};
 use stream_types::StreamIdentifier;
 
+pub(crate) const STREAM_CENTER_CONTROL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+pub(crate) enum BoundedControl<T> {
+    Ready(T),
+    GrantExpired,
+    Timeout(tokio::time::error::Elapsed),
+}
+
 /// One monotonic timer follows a grant from centre admission through
 /// lookahead and delivery. The session only retains the deadline.
-struct GrantDeadline(Option<Pin<Box<Sleep>>>);
+pub(crate) struct GrantDeadline(Option<Pin<Box<Sleep>>>);
 
 impl GrantDeadline {
-    fn new(expires_at: Option<Instant>) -> Self {
+    pub(crate) fn new(expires_at: Option<Instant>) -> Self {
         Self(expires_at.map(|at| Box::pin(tokio::time::sleep_until(at))))
     }
 
@@ -41,6 +50,17 @@ impl GrantDeadline {
             biased;
             _ = &mut *self => None,
             result = work => (!self.is_expired()).then_some(result),
+        }
+    }
+
+    pub(crate) async fn run_control<F: Future>(&mut self, work: F) -> BoundedControl<F::Output> {
+        match self
+            .run(tokio::time::timeout(STREAM_CENTER_CONTROL_TIMEOUT, work))
+            .await
+        {
+            None => BoundedControl::GrantExpired,
+            Some(Ok(value)) => BoundedControl::Ready(value),
+            Some(Err(elapsed)) => BoundedControl::Timeout(elapsed),
         }
     }
 }

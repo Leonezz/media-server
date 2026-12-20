@@ -159,6 +159,7 @@ impl SessionState {
                     TrackKind::Audio => t!("action_audio"),
                     TrackKind::Script => t!("present_script"),
                     TrackKind::Signaling => t!("interleave_control"),
+                    TrackKind::Unknown => t!("overview_unknown_track"),
                 }),
                 InputFormat::Mp4 => session.mp4_sample_box(f).map(|(_, label)| label.into()),
                 InputFormat::Ivf => Some(t!("interleave_frame")),

@@ -4,13 +4,18 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use codec_opus::packet::OpusPacket;
 use mp4_formats::{
+    boxes::{SampleDescriptionBox, TrackBox},
+    errors::Mp4FormatError,
+    fourcc::FourCC,
+    header::BoxHeader,
     inspect::{self as mp4_inspect, PathExpandError, TableQueryError},
     mp4_box::Mp4Box,
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    BitCoding, BitSpan, ByteCursor, NodeId, NodeStatus, StructSchema, SyntaxNode, SyntaxTree,
-    SyntaxValue, WireCodecError, WireInspect, WireInspectWith, WireSchema,
+    BitCoding, BitSpan, ByteCursor, ByteReader, FieldSpec, NodeId, NodeStatus, ScopeTarget,
+    StructSchema, SyntaxNode, SyntaxTree, SyntaxValue, WireCodecError, WireDecode, WireInspect,
+    WireInspectWith, WireSchema,
 };
 
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -128,11 +133,101 @@ fn inspect_frame(session: &AnalysisSession, frame: &MediaFrame) -> Option<Inspec
     .ok()
 }
 
+#[derive(WireSchema)]
+#[wire(name = "stsd_box")]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(trailing_bytes)]
+struct StsdBoxFrame;
+
+impl WireInspect for StsdBoxFrame {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        inspect_child_box_frame(
+            c,
+            f.box_header,
+            f.box_payload,
+            f.trailing_bytes,
+            "stsd payload",
+            SampleDescriptionBox::decode_wire,
+        )?;
+        Ok(Self)
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "trak_box")]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(trailing_bytes)]
+struct TrakBoxFrame;
+
+impl WireInspect for TrakBoxFrame {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        inspect_child_box_frame(
+            c,
+            f.box_header,
+            f.box_payload,
+            f.trailing_bytes,
+            "trak payload",
+            TrackBox::decode_wire,
+        )?;
+        Ok(Self)
+    }
+}
+
+fn inspect_child_box_frame<C: ByteCursor, T>(
+    c: &mut C,
+    header_scope: impl ScopeTarget,
+    payload_scope: impl ScopeTarget,
+    trailing_field: FieldSpec,
+    overflow_label: &'static str,
+    decode_body: impl FnOnce(&mut C::Sub) -> Result<T, Mp4FormatError>,
+) -> Result<(), Mp4FormatError> {
+    let header = c.scope(header_scope, BoxHeader::decode_wire)?;
+    let payload_len = match header.payload_size {
+        Some(sz) => {
+            usize::try_from(sz).map_err(|_| Mp4FormatError::SizeOverflow(overflow_label))?
+        }
+        None => c.remaining(),
+    };
+    if c.remaining() < payload_len {
+        return Err(Mp4FormatError::BoxTruncated {
+            box_type: header.box_type,
+            expected: payload_len as u64,
+            actual: c.remaining() as u64,
+        });
+    }
+    c.sub_bytes(payload_scope, payload_len, |sub| {
+        let _ = decode_body(sub)?;
+        if sub.has_remaining() {
+            sub.advance(trailing_field, sub.remaining())?;
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn inspect_box(
     session: &AnalysisSession,
     backing: &ByteBacking,
     slice: &Bytes,
 ) -> (Bytes, SyntaxTree, Option<String>) {
+    let mut header_reader = ByteReader::from_bytes(slice.clone());
+    if let Ok(hdr) = BoxHeader::decode(&mut header_reader) {
+        if hdr.box_type == FourCC::STSD {
+            return super::from_report(slice, StsdBoxFrame::inspect_bytes(slice.clone()));
+        }
+        if hdr.box_type == FourCC::TRAK {
+            return super::from_report(slice, TrakBoxFrame::inspect_bytes(slice.clone()));
+        }
+    }
     let report = Mp4Box::inspect_bytes(slice.clone());
     let mut tree = report.tree;
     let parsed = match report.parsed {

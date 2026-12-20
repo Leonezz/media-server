@@ -125,7 +125,13 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
                 .collect()
         }
         EntityAnchor::Packet(pid) => tab.session.issues_for_packet(pid).cloned().collect(),
-        EntityAnchor::ContainerHeader => tab.session.diagnostics.iter().take(4).cloned().collect(),
+        EntityAnchor::ContainerHeader => tab
+            .session
+            .prioritized_diagnostics()
+            .iter()
+            .take(4)
+            .filter_map(|id| tab.session.diagnostics.get(id.0 as usize).cloned())
+            .collect(),
         _ => Vec::new(),
     };
 
@@ -133,14 +139,12 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
         return None;
     }
 
-    let has_err = matched
+    let highest = matched
         .iter()
-        .any(|d| d.severity == DiagnosticSeverity::Error);
-    let border_col = if has_err {
-        colors::danger()
-    } else {
-        colors::warning()
-    };
+        .map(|d| d.severity)
+        .min()
+        .unwrap_or(DiagnosticSeverity::Info);
+    let border_col = stage_border_color(highest);
 
     Some(
         div()
@@ -212,4 +216,33 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
             }))
             .into_any_element(),
     )
+}
+
+fn stage_border_color(severity: DiagnosticSeverity) -> gpui::Hsla {
+    match severity {
+        DiagnosticSeverity::Error => colors::danger(),
+        DiagnosticSeverity::Warning => colors::warning(),
+        DiagnosticSeverity::Info => colors::config(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_border_uses_info_tint_for_info_only_diagnostics() {
+        assert_eq!(
+            stage_border_color(DiagnosticSeverity::Error),
+            colors::danger()
+        );
+        assert_eq!(
+            stage_border_color(DiagnosticSeverity::Warning),
+            colors::warning()
+        );
+        assert_eq!(
+            stage_border_color(DiagnosticSeverity::Info),
+            colors::config()
+        );
+    }
 }

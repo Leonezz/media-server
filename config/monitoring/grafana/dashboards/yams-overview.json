@@ -132,7 +132,7 @@
         {"expr": "rate(yams_httpfmp4_requests_total[1m])", "legendFormat": "httpfmp4 {{status}}", "refId": "B"},
         {"expr": "rate(yams_cmaf_ingest_requests_total[1m])", "legendFormat": "cmaf_ingest {{status}}", "refId": "C"},
         {"expr": "rate(yams_hls_requests_total[1m])", "legendFormat": "hls {{status}}", "refId": "D"},
-        {"expr": "rate(yams_dash_requests_total[1m])", "legendFormat": "dash {{status}}", "refId": "E"},
+        {"expr": "rate(yams_dash_requests_total[1m])", "legendFormat": "dash {{asset}}/{{stage}} {{status}}", "refId": "E"},
         {"expr": "rate(yams_http_requests_cancelled_before_headers_total[1m])", "legendFormat": "{{protocol}} 响应前取消", "refId": "F"}
       ],
       "title": "HTTP 媒体请求与状态码",

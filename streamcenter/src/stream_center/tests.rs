@@ -1081,3 +1081,178 @@ async fn command_and_unread_description_budgets_are_independent_of_cleanup() {
     drop(publisher);
     center.shutdown().await.unwrap();
 }
+
+fn make_single_vconfig(ts_ms: u64) -> MediaFrame {
+    MediaFrame::VideoConfig {
+        timestamp_nano: ts_ms * 1_000_000,
+        config: Box::new(VideoConfig::from(H264VideoConfig {
+            sps: None,
+            pps: None,
+            sps_ext: None,
+            avc_decoder_configuration_record: None,
+        })),
+        layer_id: None,
+    }
+}
+
+fn make_single_vframe(ts_ms: u64, is_key: bool) -> MediaFrame {
+    MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            if is_key {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            },
+            MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: Vec::new(),
+        },
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
+    use media_core::delivery::{DeliveryPolicy, QueueLimits};
+    use observability::EventQuery;
+
+    let hub = ObservabilityHub::with_defaults();
+    let mut center = StreamCenter::with_observability(hub.clone());
+    let tx = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let stream_id = StreamIdentifier::new("live".to_owned(), "eviction".to_owned()).unwrap();
+    let publisher = tx
+        .publish(PublishRequest::new(
+            PublishProtocol::RTMP,
+            stream_id.clone(),
+        ))
+        .await
+        .unwrap();
+
+    let events_for = |kind: &str, sub_id: crate::events::SubscriptionId| {
+        let id = sub_id.to_string();
+        hub.read_events(&EventQuery::default())
+            .events
+            .into_iter()
+            .filter(|e| e.kind == kind && e.fields["subscribe_id"] == id.as_str())
+            .collect::<Vec<_>>()
+    };
+
+    // Case 1: ordered send overload emits subscriber_kicked(overloaded), never subscriber_left.
+    let overloaded_sub = tx
+        .subscribe(
+            SubscribeRequest {
+                endpoint: EndpointInfo::new(Some("overloaded-sub".into()), None),
+                ..SubscribeRequest::current(
+                    PlayProtocol::HTTPFLV,
+                    stream_id.clone(),
+                    Default::default(),
+                )
+            }
+            .with_delivery(DeliveryPolicy::Ordered {
+                limits: QueueLimits::new(2, 1024 * 1024, Duration::from_secs(5)).unwrap(),
+                stall_timeout: Duration::from_secs(5),
+            }),
+        )
+        .await
+        .unwrap();
+    let overloaded_id = overloaded_sub.id();
+    publisher.send(make_single_vconfig(0)).await.unwrap();
+    publisher.send(make_single_vframe(0, true)).await.unwrap();
+    for ts in [40, 80, 120, 160] {
+        publisher.send(make_single_vframe(ts, false)).await.unwrap();
+    }
+    publisher.send(make_aframe(1000)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), overloaded_sub.lifetime().released())
+        .await
+        .unwrap()
+        .unwrap();
+    let kicked = events_for("stream.subscriber_kicked", overloaded_id);
+    assert_eq!(kicked.len(), 1, "{kicked:?}");
+    assert_eq!(kicked[0].fields["reason"], "overloaded");
+    assert_eq!(kicked[0].fields["protocol"], "httpflv");
+    assert_eq!(kicked[0].fields["session_id"], "overloaded-sub");
+    drop(overloaded_sub);
+    tx.describe(&stream_id).await.unwrap();
+    assert!(events_for("stream.subscriber_left", overloaded_id).is_empty());
+
+    // Case 2: ordered age expiry on timer emits subscriber_kicked(overloaded), never subscriber_left.
+    let expired_sub = tx
+        .subscribe(
+            SubscribeRequest::current(PlayProtocol::HTTPFLV, stream_id.clone(), Default::default())
+                .with_delivery(DeliveryPolicy::Ordered {
+                    limits: QueueLimits::new(8, 1024 * 1024, Duration::from_millis(50)).unwrap(),
+                    stall_timeout: Duration::from_millis(50),
+                }),
+        )
+        .await
+        .unwrap();
+    let expired_id = expired_sub.id();
+    publisher.send(make_single_vconfig(200)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), expired_sub.lifetime().released())
+        .await
+        .unwrap()
+        .unwrap();
+    let kicked = events_for("stream.subscriber_kicked", expired_id);
+    assert_eq!(kicked.len(), 1, "{kicked:?}");
+    assert_eq!(kicked[0].fields["reason"], "overloaded");
+    drop(expired_sub);
+    tx.describe(&stream_id).await.unwrap();
+    assert!(events_for("stream.subscriber_left", expired_id).is_empty());
+
+    // Case 3: live recovery timeout on timer emits subscriber_kicked(recovery_timeout), never subscriber_left.
+    let recovery_sub = tx
+        .subscribe(
+            SubscribeRequest::current(PlayProtocol::HTTPFLV, stream_id.clone(), Default::default())
+                .with_delivery(DeliveryPolicy::Live {
+                    limits: QueueLimits::new(2, 1024 * 1024, Duration::from_secs(5)).unwrap(),
+                    recovery_timeout: Duration::from_millis(50),
+                }),
+        )
+        .await
+        .unwrap();
+    let recovery_id = recovery_sub.id();
+    publisher.send(make_single_vconfig(300)).await.unwrap();
+    publisher.send(make_single_vframe(300, true)).await.unwrap();
+    publisher
+        .send(make_single_vframe(340, false))
+        .await
+        .unwrap();
+    publisher.send(make_aframe(2000)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), recovery_sub.lifetime().released())
+        .await
+        .unwrap()
+        .unwrap();
+    let kicked = events_for("stream.subscriber_kicked", recovery_id);
+    assert_eq!(kicked.len(), 1, "{kicked:?}");
+    assert_eq!(kicked[0].fields["reason"], "recovery_timeout");
+    drop(recovery_sub);
+    tx.describe(&stream_id).await.unwrap();
+    assert!(events_for("stream.subscriber_left", recovery_id).is_empty());
+
+    // Case 4: normal disconnect racing with incoming frames emits subscriber_left once and zero kicks.
+    let normal_sub = tx
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            stream_id.clone(),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    let normal_id = normal_sub.id();
+    let normal_lifetime = normal_sub.lifetime();
+    drop(normal_sub);
+    publisher.send(make_single_vconfig(400)).await.unwrap();
+    publisher.send(make_single_vframe(400, true)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), normal_lifetime.released())
+        .await
+        .unwrap()
+        .unwrap();
+    tx.describe(&stream_id).await.unwrap();
+    assert_eq!(events_for("stream.subscriber_left", normal_id).len(), 1);
+    assert!(events_for("stream.subscriber_kicked", normal_id).is_empty());
+
+    publisher.close().await.unwrap();
+    task.abort();
+}

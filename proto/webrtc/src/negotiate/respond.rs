@@ -18,7 +18,7 @@ use super::{
     codec::{
         match_first_video_in_media, match_opus, match_rtx_for_pt, match_video_codec, rtp_payloads,
     },
-    media::{LocalDescription, build_rejected_media, is_inactive},
+    media::{LocalDescription, build_rejected_media, has_rtcp_rsize, is_inactive},
     remote::{RemoteKind, RemoteTransport},
     tracks::{
         collect_tracks_msid_semantic, extract_media_msids, extract_media_ssrcs,
@@ -39,6 +39,7 @@ enum Answerer<'a> {
 struct Response {
     sdp: String,
     extensions: NegotiatedExtMap,
+    rtcp_rsize: bool,
     video: Option<NegotiatedTrack<RtpVideoCodec>>,
     audio: Option<NegotiatedTrack<RtpAudioCodec>>,
     msid_semantic: MsidSemantic,
@@ -143,11 +144,23 @@ impl Answerer<'_> {
         has_video: bool,
         has_audio: bool,
     ) -> WebRtcProtoResult<Response> {
-        let mut sections = Vec::with_capacity(offer.media_description.len());
-        let mut bundle_mids = Vec::new();
+        enum PendingSection<'a> {
+            Accepted {
+                track: Box<NegotiatedTrack<RtpCodec>>,
+                caps: NegotiatedExtMap,
+                mid: String,
+            },
+            Rejected {
+                media: &'a SDPMediaDescription,
+                mid: String,
+            },
+        }
+        let mut pending = Vec::with_capacity(offer.media_description.len());
         let mut extensions = NegotiatedExtMap::default();
         let mut video = None;
         let mut audio = None;
+        let mut accepted_count = 0usize;
+        let mut all_rtcp_rsize = true;
         let direction = match self {
             Self::WhepServer(_) => MediaDirection::SendOnly,
             Self::WhipServer | Self::WhepClient => MediaDirection::RecvOnly,
@@ -187,10 +200,40 @@ impl Answerer<'_> {
             if let Some(track) = matched {
                 let caps = NegotiatedExtMap::for_media(offer, media, track.payload_type);
                 extensions.merge(&caps);
-                sections.push(local.media(&track, direction, &caps, bundle_mids.is_empty()));
-                bundle_mids.push(mid);
+                accepted_count += 1;
+                all_rtcp_rsize &= has_rtcp_rsize(media);
+                pending.push(PendingSection::Accepted {
+                    track: Box::new(track),
+                    caps,
+                    mid,
+                });
             } else {
-                sections.push(build_rejected_media(media, &mid)?);
+                pending.push(PendingSection::Rejected { media, mid });
+            }
+        }
+        let rtcp_rsize = accepted_count > 0 && all_rtcp_rsize;
+        let local = LocalDescription {
+            ufrag: local.ufrag,
+            pwd: local.pwd,
+            fingerprint: local.fingerprint,
+            candidates: local.candidates,
+            cname: local.cname.clone(),
+            setup: local.setup,
+            trickle: local.trickle,
+            ice_lite: local.ice_lite,
+            rtcp_rsize,
+        };
+        let mut sections = Vec::with_capacity(pending.len());
+        let mut bundle_mids = Vec::with_capacity(accepted_count);
+        for item in pending {
+            match item {
+                PendingSection::Accepted { track, caps, mid } => {
+                    sections.push(local.media(&track, direction, &caps, bundle_mids.is_empty()));
+                    bundle_mids.push(mid);
+                }
+                PendingSection::Rejected { media, mid } => {
+                    sections.push(build_rejected_media(media, &mid)?);
+                }
             }
         }
         super::validate_bundle(video.as_ref(), audio.as_ref())?;
@@ -212,6 +255,7 @@ impl Answerer<'_> {
         Ok(Response {
             sdp: local.session(bundle_mids, sections, &local_semantic)?,
             extensions,
+            rtcp_rsize,
             video,
             audio,
             msid_semantic,
@@ -234,6 +278,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcProtoResult<Negotiate
         setup: remote.local_setup,
         trickle: remote.trickle,
         ice_lite: params.ice_mode == IceMode::Lite,
+        rtcp_rsize: false,
     };
     let answerer = match params.role {
         SessionRole::WhipPublish => Answerer::WhipServer,
@@ -248,6 +293,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcProtoResult<Negotiate
         remote_candidates: remote.candidates,
         dtls_setup: remote.local_setup,
         transport_cc: response.extensions.transport_wide_cc.is_some(),
+        rtcp_rsize: response.rtcp_rsize,
         extmap: response.extensions,
         msid_semantic: response.msid_semantic,
         video: response.video,
@@ -271,6 +317,7 @@ pub fn negotiate_whep_server_offer_as_client(
         setup: remote.local_setup,
         trickle: remote.trickle,
         ice_lite: false,
+        rtcp_rsize: false,
     };
     let response =
         Answerer::WhepClient.respond(&offer, &local, params.want_video, params.want_audio)?;
@@ -284,6 +331,7 @@ pub fn negotiate_whep_server_offer_as_client(
         remote_ice_lite: remote.ice_lite,
         dtls_setup: remote.local_setup,
         transport_cc: response.extensions.transport_wide_cc.is_some(),
+        rtcp_rsize: response.rtcp_rsize,
         extmap: response.extensions,
         msid_semantic: response.msid_semantic,
         video: response.video,

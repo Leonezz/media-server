@@ -1,5 +1,6 @@
 use std::{io, sync::Arc};
 
+use analyzer_core::LiveProtocol;
 use client_utils::{dial::DialStage, errors::ClientUtilsError};
 use thiserror::Error;
 use yams_diagnostics::{
@@ -65,8 +66,12 @@ pub enum LiveCaptureError {
     InitialSnapshot,
     #[error("timed out waiting for capture to stop")]
     StopTimeout,
-    #[error("WHIP and WHEP capture is not supported")]
-    UnsupportedWebRtc,
+    #[error(
+        "HTTP/HTTPS URLs require an explicit protocol (HTTP-FLV, HTTP-fMP4, HLS, DASH, or MoQ for HTTPS)"
+    )]
+    ProtocolRequired,
+    #[error("{} does not match the URL scheme", .protocol.label())]
+    ProtocolSchemeMismatch { protocol: LiveProtocol },
     #[error(
         "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, MoQ)"
     )]
@@ -88,9 +93,11 @@ impl Diagnostic for LiveCaptureError {
             Self::ControlClosed(_) => reason!("capture.control_closed"),
             Self::InitialSnapshot => reason!("capture.initial_snapshot"),
             Self::StopTimeout => reason!("capture.stop_timeout"),
-            Self::UnsupportedWebRtc | Self::UnsupportedScheme => {
-                reason!("capture.unsupported_protocol")
+            Self::ProtocolRequired => reason!("capture.protocol_required"),
+            Self::ProtocolSchemeMismatch { protocol } => {
+                reason!("capture.protocol_mismatch", protocol = protocol.label())
             }
+            Self::UnsupportedScheme => reason!("capture.unsupported_protocol"),
             Self::Session(error) => return error.diagnostic(),
         })
     }

@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 
 use analyzer_core::{
-    DiagnosticIssue, EntityAnchor, FrameId, FrameKind, HttpDirection, InputFormat, MediaTrack,
-    SessionOrigin, SessionSummary, TrackKind,
+    DiagnosticGroup, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind, HttpDirection,
+    InputFormat, MediaTrack, SessionOrigin, SessionSummary, TrackCapabilityReason, TrackGopStats,
+    TrackKind,
 };
 use rust_i18n::t;
 
@@ -45,7 +46,100 @@ pub struct OverviewTrack<'a> {
     /// Distinguishes repeated MP4 track IDs across initialization segments.
     pub initialization: Option<analyzer_core::PacketId>,
     pub records: usize,
+    pub indexed_samples: usize,
+    pub declared_samples: Option<u64>,
+    pub gop_stats: Option<TrackGopStats>,
+    pub status: Option<String>,
+    pub status_reason: Option<String>,
     pub open: AppCommand,
+}
+
+/// Format a track capability reason in the active UI locale.
+pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String {
+    match reason {
+        TrackCapabilityReason::Encrypted {
+            sample_entry,
+            original_format: Some(original),
+        } => t!(
+            "overview_track_reason_encrypted_orig",
+            sample_entry = sample_entry,
+            original = original
+        )
+        .into_owned(),
+        TrackCapabilityReason::Encrypted {
+            sample_entry,
+            original_format: None,
+        } => t!(
+            "overview_track_reason_encrypted",
+            sample_entry = sample_entry
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnknownHandler { handler } => {
+            t!("overview_track_reason_unknown_handler", handler = handler).into_owned()
+        }
+        TrackCapabilityReason::EmptySampleDescription => {
+            t!("overview_track_reason_empty_stsd").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedEsdsObjectType {
+            object_type_indication,
+        } => t!(
+            "overview_track_reason_unsupported_oti",
+            oti = format!("0x{object_type_indication:02X}")
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnsupportedSampleEntry { fourcc } => {
+            t!("overview_track_reason_unsupported_entry", fourcc = fourcc).into_owned()
+        }
+        TrackCapabilityReason::HandlerSampleEntryMismatch {
+            handler,
+            sample_entry,
+        } => t!(
+            "overview_track_reason_handler_mismatch",
+            handler = handler,
+            sample_entry = sample_entry
+        )
+        .into_owned(),
+        TrackCapabilityReason::InvalidDecoderConfig { code } => {
+            t!("overview_track_reason_invalid_config", code = code).into_owned()
+        }
+        TrackCapabilityReason::SkippedByPlaybackSelection => {
+            t!("overview_track_reason_skipped").into_owned()
+        }
+        TrackCapabilityReason::EmptyTrack => t!("overview_track_reason_empty").into_owned(),
+        TrackCapabilityReason::NoMediaFragmentsYet => {
+            t!("overview_track_reason_no_fragments").into_owned()
+        }
+        TrackCapabilityReason::NoPreviewDecoder { codec } => t!(
+            "overview_track_reason_no_decoder",
+            codec = codec.short_name()
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnsupportedAacProfile => {
+            t!("overview_track_reason_aac_profile").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedAacChannels { configuration } => t!(
+            "overview_track_reason_aac_channels",
+            configuration = configuration
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnsupportedAacFrameLength => {
+            t!("overview_track_reason_aac_length").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedAvcFormat => {
+            t!("overview_track_reason_avc_format").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedAvcProfile { profile_idc } => t!(
+            "overview_track_reason_avc_profile",
+            profile_idc = profile_idc
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnsupportedHevcFormat => {
+            t!("overview_track_reason_hevc_format").into_owned()
+        }
+        TrackCapabilityReason::UnsupportedOpusMapping { family } => {
+            t!("overview_track_reason_opus_mapping", family = family).into_owned()
+        }
+    }
 }
 
 pub struct OverviewList {
@@ -54,13 +148,40 @@ pub struct OverviewList {
     pub action: Option<EvidenceAction>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OverviewIssueGroup {
+    pub group: DiagnosticGroup,
+    pub track_label: Option<String>,
+    pub open_worst: AppCommand,
+    pub open_occurrences: AppCommand,
+}
+
+impl OverviewIssueGroup {
+    pub fn open_issue(&self, index: usize) -> Option<AppCommand> {
+        self.open_occurrence_in(index, AnalysisView::Bitstream)
+    }
+
+    pub fn open_occurrence_in(&self, index: usize, view: AnalysisView) -> Option<AppCommand> {
+        let id = self.group.issue_ids.get(index).copied()?;
+        Some(AppCommand::OpenInView {
+            view,
+            anchor: EntityAnchor::Issue(id),
+        })
+    }
+}
+
 pub struct OverviewProjection<'a> {
     pub source: OverviewSource,
     pub summary: &'a SessionSummary,
     pub clock: OverviewClock,
     pub tracks: Vec<OverviewTrack<'a>>,
     pub lists: Vec<OverviewList>,
-    pub issues: Vec<&'a DiagnosticIssue>,
+    pub issue_groups: Vec<OverviewIssueGroup>,
+    pub actionable_count: usize,
+    pub advisory_count: usize,
+    pub actionable_group_count: usize,
+    pub advisory_group_count: usize,
+    pub total_issue_count: usize,
     pub evidence: Option<FrameId>,
 }
 
@@ -75,9 +196,9 @@ impl SessionState {
             crate::StageDataKind::Video { frame_id, .. } => Some(frame_id),
             _ => None,
         };
-        // A source with issues has evidence in place of the thumbnail
-        // strip. Do not queue any of the hidden keyframes.
-        let show_strip = self.session.diagnostics.is_empty();
+        // A source with actionable errors or warnings replaces the thumbnail
+        // strip with evidence. Info-only observations keep the keyframes visible.
+        let show_strip = self.session.summary.actionable_count() == 0;
         let mut keyframes = if show_strip || selected.is_none() {
             self.overview_pictures()
         } else {
@@ -165,6 +286,14 @@ impl SessionState {
         };
         let many_audio = multiple(TrackKind::Audio);
         let many_video = multiple(TrackKind::Video);
+        let first_init = session.tracks.iter().find_map(|track| track.init_packet);
+        let many_inits = first_init.is_some_and(|first| {
+            session
+                .tracks
+                .iter()
+                .filter_map(|track| track.init_packet)
+                .any(|init| init != first)
+        });
         let tracks = session
             .tracks
             .iter()
@@ -175,6 +304,31 @@ impl SessionState {
                     _ => (AnalysisView::Bitstream, false),
                 };
                 let records = session.track_frames(track.id);
+                let indexed_samples = records
+                    .len()
+                    .saturating_sub(session.track_configs(track.id).len());
+                let (declared_samples, status, status_reason) =
+                    if let Some(info) = &track.container_info {
+                        let status = if !info.capabilities.indexed {
+                            Some(if info.capabilities.syntax_inspectable {
+                                t!("overview_track_syntax_only").into_owned()
+                            } else {
+                                t!("overview_track_not_indexed").into_owned()
+                            })
+                        } else if !info.capabilities.playback_supported {
+                            Some(t!("overview_track_no_preview").into_owned())
+                        } else {
+                            None
+                        };
+                        let status_reason = info
+                            .capabilities
+                            .reason
+                            .as_ref()
+                            .map(format_track_capability_reason);
+                        (info.declared_sample_count, status, status_reason)
+                    } else {
+                        (None, None, None)
+                    };
                 let open = if let Some(first) = session.nearest_presentation(track.id, i64::MIN)
                     && view != AnalysisView::Bitstream
                 {
@@ -208,36 +362,99 @@ impl SessionState {
                 } else {
                     AppCommand::OpenInView {
                         view: AnalysisView::Bitstream,
-                        anchor: records
-                            .first()
-                            .copied()
-                            .map_or(EntityAnchor::TrackConfig(track.id), EntityAnchor::Frame),
+                        anchor: if track.container_info.is_some() {
+                            EntityAnchor::TrackConfig(track.id)
+                        } else {
+                            records
+                                .first()
+                                .copied()
+                                .map_or(EntityAnchor::TrackConfig(track.id), EntityAnchor::Frame)
+                        },
                     }
                 };
                 OverviewTrack {
                     track,
-                    initialization: records
-                        .first()
-                        .filter(|_| multiple)
-                        .and_then(|id| session.mp4_record(*id))
-                        .map(|r| r.init),
+                    initialization: if multiple || many_inits {
+                        records
+                            .first()
+                            .and_then(|id| session.mp4_record(*id))
+                            .map(|r| r.init)
+                            .or(track.init_packet)
+                    } else {
+                        None
+                    },
                     records: records.len(),
+                    indexed_samples,
+                    declared_samples,
+                    gop_stats: session.track_gop_stats(track.id),
+                    status,
+                    status_reason,
                     open,
                 }
             })
             .collect();
-        let issues: Vec<_> = session.diagnostics.iter().take(5).collect();
-        let evidence = issues
+        let issue_groups: Vec<OverviewIssueGroup> = session
+            .diagnostic_groups()
             .iter()
-            .filter(|d| matches!(d.code.as_str(), "CORRUPTED_FRAME" | "DTS_ROLLBACK"))
-            .find_map(|d| d.frame_id);
+            .cloned()
+            .map(|group| {
+                let track_label = group
+                    .track_id
+                    .and_then(|id| session.track(id).map(|t| t.label.clone()));
+                let open_occurrences = AppCommand::OpenProblemGroup {
+                    key: group.key(),
+                    issue: Some(group.worst_issue_id),
+                };
+                let open_worst = if group.count > 1 {
+                    open_occurrences.clone()
+                } else {
+                    match (group.code.as_str(), group.worst_frame_id) {
+                        ("DTS_ROLLBACK", Some(frame))
+                            if matches!(session.format, InputFormat::Flv | InputFormat::Mp4) =>
+                        {
+                            AppCommand::TraceDecodeTime(frame)
+                        }
+                        ("CORRUPTED_FRAME", Some(frame)) => {
+                            AppCommand::TraceFrame { frame, http: false }
+                        }
+                        _ => AppCommand::OpenInView {
+                            view: AnalysisView::Bitstream,
+                            anchor: EntityAnchor::Issue(group.worst_issue_id),
+                        },
+                    }
+                };
+                OverviewIssueGroup {
+                    group,
+                    track_label,
+                    open_worst,
+                    open_occurrences,
+                }
+            })
+            .collect();
+        let actionable_group_count = issue_groups
+            .iter()
+            .filter(|item| item.group.severity != DiagnosticSeverity::Info)
+            .count();
+        let advisory_group_count = issue_groups.len() - actionable_group_count;
+        let evidence = issue_groups
+            .iter()
+            .filter(|item| matches!(item.group.code.as_str(), "CORRUPTED_FRAME" | "DTS_ROLLBACK"))
+            .find_map(|item| item.group.worst_frame_id);
+        let actionable_count = session.summary.actionable_count();
+        let advisory_count = session.summary.info_count;
+        let total_issue_count = session.diagnostics.len();
         OverviewProjection {
             source,
             summary: &session.summary,
             clock: self.overview_clock(),
             tracks,
             lists: self.overview_lists(),
-            issues,
+            issue_groups,
+            actionable_count,
+            advisory_count,
+            actionable_group_count,
+            advisory_group_count,
+            total_issue_count,
             evidence,
         }
     }
@@ -501,7 +718,7 @@ mod tests {
         let model = tab.overview();
         let frame = model.evidence.unwrap();
         assert_eq!(model.tracks.len(), 3);
-        assert_eq!(model.issues.len(), 2);
+        assert_eq!(model.issue_groups.len(), 2);
         let http = || AppCommand::TraceFrame { frame, http: true };
         assert!(
             tab.evidence_actions(frame)
@@ -620,5 +837,398 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn overview_opens_config_only_tracks_at_the_container_and_reports_missing_preview() {
+        use analyzer_core::{CodecKind, TrackCapabilities, TrackContainerInfo};
+
+        let source = ByteSource::from_bytes("video.mp4", demo::build_demo_flv_bytes());
+        let mut demo = ingest::flv::ingest_flv(&source).unwrap();
+        let plain = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
+            .snapshot(source.clone(), &mut demo);
+        let mut track = demo
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video)
+            .unwrap()
+            .clone();
+        let mut video = demo
+            .frames
+            .iter()
+            .filter(|f| f.track_id == track.id)
+            .cloned();
+        let mut config = video.find(|f| f.kind == FrameKind::Config).unwrap();
+        let mut key = video.find(|f| f.kind == FrameKind::VideoKey).unwrap();
+        // Reuse the demo's frame records to exercise the projection independently
+        // of MP4 parsing. Tracks without an inventory still open the config frame.
+        assert_eq!(
+            crate::project_stage_data(&plain, EntityAnchor::TrackConfig(track.id)),
+            crate::project_stage_data(&plain, EntityAnchor::Frame(config.id))
+        );
+        track.id = TrackId(0);
+        track.codec = CodecKind::Vp9;
+        track.container_info = Some(TrackContainerInfo {
+            handler_fourcc: "vide".into(),
+            handler_name: None,
+            sample_entry_fourcc: Some("vp09".into()),
+            esds_object_type_indication: None,
+            language: None,
+            flags: None,
+            alternate_group: None,
+            declared_duration_ticks: None,
+            declared_duration_ms: None,
+            declared_sample_count: Some(0),
+            encrypted: false,
+            capabilities: TrackCapabilities {
+                discovered: true,
+                demux_supported: true,
+                indexed: false,
+                syntax_inspectable: true,
+                playback_supported: false,
+                reason: Some(TrackCapabilityReason::NoMediaFragmentsYet),
+            },
+            trak_byte_range: None,
+            stsd_byte_range: None,
+        });
+        for (i, frame) in [&mut config, &mut key].into_iter().enumerate() {
+            frame.id = FrameId(i as u32);
+            frame.index = i;
+            frame.track_id = track.id;
+            frame.codec = track.codec.clone();
+            frame.sub_units.clear();
+            frame.packet_ids.clear();
+        }
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![track],
+            frames: vec![config].into(),
+            ..Default::default()
+        };
+        let snapshot = |draft: &mut ingest::IngestDraft| {
+            tab(
+                SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
+                    .snapshot(source.clone(), draft),
+            )
+        };
+        let init = snapshot(&mut draft);
+        let assert_track_status = |tab: &SessionState, expected: &str| {
+            let crate::StageDataKind::Config { sections, .. } =
+                crate::project_stage_data(&tab.session, EntityAnchor::TrackConfig(TrackId(0)))
+            else {
+                panic!("expected track configuration");
+            };
+            let rows = &sections[0].rows;
+            for (key, value) in [
+                ("Sample entry", "vp09"),
+                ("Demuxing", "Supported"),
+                ("Preview", "Unavailable"),
+                ("Capability", expected),
+            ] {
+                assert!(rows.iter().any(|row| row.key == key && row.value == value));
+            }
+        };
+        assert_track_status(&init, "Syntax only · Init only · no media fragments yet");
+        let row = &init.overview().tracks[0];
+        assert_eq!(row.records, 1);
+        assert_eq!(row.indexed_samples, 0);
+        assert_eq!(
+            row.open,
+            AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::TrackConfig(TrackId(0)),
+            }
+        );
+
+        draft.frames.push(key);
+        let capabilities = &mut draft.tracks[0]
+            .container_info
+            .as_mut()
+            .unwrap()
+            .capabilities;
+        capabilities.indexed = true;
+        capabilities.reason = Some(TrackCapabilityReason::NoPreviewDecoder {
+            codec: CodecKind::Vp9,
+        });
+        let indexed = snapshot(&mut draft);
+        assert_track_status(&indexed, "Indexed · No preview decoder for VP9");
+        let row = &indexed.overview().tracks[0];
+        assert_eq!(row.indexed_samples, 1);
+        assert_eq!(row.status.as_deref(), Some("Preview unavailable"));
+        assert_eq!(
+            row.status_reason.as_deref(),
+            Some("No preview decoder for VP9")
+        );
+    }
+
+    #[test]
+    fn overview_exposes_unindexed_and_unknown_tracks_with_localized_reasons() {
+        use analyzer_core::{
+            CodecKind, MediaTrack, PacketId, TrackCapabilities, TrackContainerInfo,
+        };
+        let source = ByteSource::from_bytes("unknown.mp4", demo::build_demo_flv_bytes());
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![
+                MediaTrack {
+                    id: TrackId(0),
+                    kind: TrackKind::Audio,
+                    codec: CodecKind::Unknown("MP3".to_owned()),
+                    label: "MP3 · Track 2 · moov #1".to_owned(),
+                    timescale: 48_000,
+                    decoder_config: None,
+                    width: None,
+                    height: None,
+                    sample_rate: Some(48_000),
+                    channels: None,
+                    source_track_id: Some(2),
+                    init_packet: Some(PacketId(1)),
+                    container_info: Some(TrackContainerInfo {
+                        handler_fourcc: "soun".to_owned(),
+                        handler_name: None,
+                        sample_entry_fourcc: Some("mp4a".to_owned()),
+                        esds_object_type_indication: Some(0x6B),
+                        language: None,
+                        flags: None,
+                        alternate_group: Some(0),
+                        declared_duration_ticks: Some(1152),
+                        declared_duration_ms: Some(24),
+                        declared_sample_count: Some(12),
+                        encrypted: false,
+                        capabilities: TrackCapabilities {
+                            discovered: true,
+                            demux_supported: false,
+                            indexed: false,
+                            syntax_inspectable: true,
+                            playback_supported: false,
+                            reason: Some(TrackCapabilityReason::UnsupportedEsdsObjectType {
+                                object_type_indication: 0x6B,
+                            }),
+                        },
+                        trak_byte_range: None,
+                        stsd_byte_range: None,
+                    }),
+                },
+                MediaTrack {
+                    id: TrackId(1),
+                    kind: TrackKind::Unknown,
+                    codec: CodecKind::Unknown("mett".to_owned()),
+                    label: "Unknown track · Track 3 · moov #1".to_owned(),
+                    timescale: 1000,
+                    decoder_config: None,
+                    width: None,
+                    height: None,
+                    sample_rate: None,
+                    channels: None,
+                    source_track_id: Some(3),
+                    init_packet: Some(PacketId(1)),
+                    container_info: Some(TrackContainerInfo {
+                        handler_fourcc: "meta".to_owned(),
+                        handler_name: None,
+                        sample_entry_fourcc: Some("mett".to_owned()),
+                        esds_object_type_indication: None,
+                        language: None,
+                        flags: None,
+                        alternate_group: Some(0),
+                        declared_duration_ticks: None,
+                        declared_duration_ms: None,
+                        declared_sample_count: Some(0),
+                        encrypted: false,
+                        capabilities: TrackCapabilities {
+                            discovered: true,
+                            demux_supported: false,
+                            indexed: false,
+                            syntax_inspectable: true,
+                            playback_supported: false,
+                            reason: Some(TrackCapabilityReason::UnknownHandler {
+                                handler: "meta".to_owned(),
+                            }),
+                        },
+                        trak_byte_range: None,
+                        stsd_byte_range: None,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let state = tab(
+            SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
+                .snapshot(source, &mut draft),
+        );
+        let en = state.overview();
+        assert_eq!(en.tracks.len(), 2);
+        assert_eq!(en.tracks[0].declared_samples, Some(12));
+        assert_eq!(en.tracks[0].indexed_samples, 0);
+        assert_eq!(en.tracks[0].status.as_deref(), Some("Syntax only"));
+        assert_eq!(
+            en.tracks[0].status_reason.as_deref(),
+            Some("Unsupported esds OTI 0x6B")
+        );
+        assert_eq!(
+            en.tracks[0].open,
+            AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::TrackConfig(TrackId(0)),
+            }
+        );
+        assert_eq!(
+            en.tracks[1].status_reason.as_deref(),
+            Some("Unsupported handler meta")
+        );
+        assert_eq!(
+            en.tracks[1].open,
+            AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::TrackConfig(TrackId(1)),
+            }
+        );
+    }
+
+    #[test]
+    fn healthy_long_gop_keeps_keyframe_strip_and_exposes_track_gop_stats() {
+        use analyzer_core::{ByteSource, MediaFrame, ingest};
+
+        let demo =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let key = demo
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .clone();
+        let mut video_track = demo.track(key.track_id).unwrap().clone();
+        video_track.id = TrackId(0);
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![video_track],
+            ..Default::default()
+        };
+        let mut ts = 0i64;
+        for interval in [0i64, 4_033, 8_333] {
+            if interval > 0 {
+                let target = ts + interval;
+                let mut cur = ts + 250;
+                while cur < target {
+                    let idx = draft.frames.len();
+                    draft.frames.push(MediaFrame {
+                        id: FrameId(idx as u32),
+                        index: idx,
+                        track_id: TrackId(0),
+                        dts_ms: cur,
+                        pts_ms: cur,
+                        kind: FrameKind::VideoDelta,
+                        is_corrupted: false,
+                        sub_units: Vec::new(),
+                        packet_ids: Vec::new(),
+                        ..key.clone()
+                    });
+                    cur += 250;
+                }
+                ts = target;
+            }
+            let idx = draft.frames.len();
+            draft.frames.push(MediaFrame {
+                id: FrameId(idx as u32),
+                index: idx,
+                track_id: TrackId(0),
+                dts_ms: ts,
+                pts_ms: ts,
+                kind: FrameKind::VideoKey,
+                is_corrupted: false,
+                sub_units: Vec::new(),
+                packet_ids: Vec::new(),
+                ..key.clone()
+            });
+        }
+        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(
+            ByteSource::from_bytes("healthy-gop.flv", Vec::new().into()),
+            draft,
+        );
+        let state = tab(session);
+        let model = state.overview();
+        assert!(model.issue_groups.is_empty());
+        assert_eq!(model.total_issue_count, 0);
+        assert_eq!(
+            model.tracks[0].gop_stats,
+            Some(TrackGopStats {
+                keyframe_count: 3,
+                interval_count: 2,
+                min_interval_ms: Some(4_033),
+                max_interval_ms: Some(8_333),
+            })
+        );
+        assert!(!state.overview_images().keyframes.is_empty());
+    }
+
+    #[test]
+    fn mixed_warnings_prioritize_late_error_and_filter_group_navigation() {
+        use analyzer_core::{ByteSource, MediaFrame, ingest};
+
+        let demo =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let key = demo
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .clone();
+        let mut video_track = demo.track(key.track_id).unwrap().clone();
+        video_track.id = TrackId(0);
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![video_track],
+            ..Default::default()
+        };
+        let mut push = |ts: i64, kind: FrameKind, is_corrupted: bool| {
+            let idx = draft.frames.len();
+            draft.frames.push(MediaFrame {
+                id: FrameId(idx as u32),
+                index: idx,
+                track_id: TrackId(0),
+                dts_ms: ts,
+                pts_ms: ts,
+                kind,
+                is_corrupted,
+                sub_units: Vec::new(),
+                packet_ids: Vec::new(),
+                ..key.clone()
+            });
+            FrameId(idx as u32)
+        };
+        push(0, FrameKind::VideoKey, false);
+        let mut ts = 0i64;
+        for _ in 0..20 {
+            ts += 250 + 500;
+            push(ts, FrameKind::VideoDelta, false);
+        }
+        let late_corrupted = push(ts + 250, FrameKind::VideoDelta, true);
+        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording).finish(
+            ByteSource::from_bytes("mixed.flv", Vec::new().into()),
+            draft,
+        );
+        let (mut engine, _) = crate::WorkspaceEngine::new(vec![("mixed".into(), None, session)]);
+        let model = engine.active_tab().overview();
+        assert_eq!(model.issue_groups.len(), 2);
+        assert_eq!(model.issue_groups[0].group.code, "CORRUPTED_FRAME");
+        assert_eq!(model.issue_groups[1].group.code, "PTS_DISCONTINUITY");
+        assert_eq!(model.issue_groups[1].group.count, 20);
+        assert_eq!(model.evidence, Some(late_corrupted));
+
+        let pts_key = model.issue_groups[1].group.key();
+        let first_pts_id = model.issue_groups[1].group.issue_ids[0];
+        let second_pts_id = model.issue_groups[1].group.issue_ids[1];
+        engine.reduce(AppCommand::OpenProblemGroup {
+            key: pts_key.clone(),
+            issue: Some(first_pts_id),
+        });
+        assert_eq!(
+            engine.active_tab().problem_group_filter.as_ref(),
+            Some(&pts_key)
+        );
+        assert_eq!(engine.active_tab().problem_list().len(), 20);
+        engine.reduce(AppCommand::StepProblem { forward: true });
+        assert_eq!(
+            engine.active_tab().selection.selected_issue,
+            Some(second_pts_id)
+        );
+        engine.reduce(AppCommand::ClearProblemGroupFilter);
+        assert!(engine.active_tab().problem_group_filter.is_none());
+        assert_eq!(engine.active_tab().problem_list().len(), 21);
     }
 }

@@ -196,8 +196,10 @@ pub(super) async fn turn_relay_and_tcp() {
         let _ = control
             .send(WebRtcControl::Client(ClientControl::Stop))
             .await;
-        publisher.stop().await;
-        player.join().await;
+        let pub_report = publisher.stop().await;
+        let play_report = player.join().await;
+        assert!(pub_report.frames_published > 0 && pub_report.bytes_sent > 0);
+        assert!(play_report.frames_delivered > 0 && play_report.bytes_received > 0);
 
         let play_events = play_tap.snapshot();
         assert!(
@@ -264,8 +266,10 @@ pub(super) async fn turn_relay_and_tcp() {
         );
 
         let _ = player.control().send(ClientControl::Stop).await;
-        publisher.stop().await;
-        player.join().await;
+        let pub_report = publisher.stop().await;
+        let play_report = player.join().await;
+        assert!(pub_report.frames_published > 0 && pub_report.bytes_sent > 0);
+        assert!(play_report.frames_delivered > 0 && play_report.bytes_received > 0);
 
         let play_events = play_tap.snapshot();
         assert!(play_events.iter().any(|(_, ev)| matches!(

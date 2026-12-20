@@ -536,6 +536,7 @@ mod tests {
             let (mut engine, _) = WorkspaceEngine::new(vec![("demo".into(), None, recording)]);
             let effects = engine.reduce(AppCommand::StartLiveCapture {
                 url: "http://localhost/live.flv".into(),
+                protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
                 strip_transport: false,
             });
             let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {

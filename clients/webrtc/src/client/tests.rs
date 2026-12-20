@@ -527,13 +527,14 @@ async fn stop_interrupts_whip_codec_probing_before_any_media_arrives() {
     let (_tx, frames) = mpsc::channel(1);
     let (ctrl, controls) = mpsc::channel(1);
     ctrl.send(ClientControl::Stop).await.unwrap();
-    timeout(
+    let report = timeout(
         Duration::from_secs(1),
         WebRtcClient::default().push("http://127.0.0.1:9/whip", frames, Some(controls)),
     )
     .await
     .expect("stop did not interrupt the pending probe")
     .unwrap();
+    assert_eq!(report, WebRtcSessionReport::default());
 }
 
 #[tokio::test]

@@ -197,11 +197,11 @@
 | 目标 | 命令 | 如何解读 |
 | --- | --- | --- |
 | 在没有直播源的电脑上检查媒体管线 | `./yam_client --format json pipe -i synthetic -o stats --max-frames 60` | `frames_forwarded` 和第一个接收端的 `frames_consumed` 均为 60。包含音频和视频，不能据此推断解码质量或网络延迟 |
-| 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
+| 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（按实际协议改为 `httpflv`、`httpfmp4`、`hls`、`dash`、`whep` 或 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
-| 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
+| 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
 
-推流可选 RTMP、RTSP、WHIP、CMAF 和 MoQ。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。URL 无法明确协议时用 `--protocol` 指定，具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
+推流可选 RTMP、RTSP、WHIP、CMAF 和 MoQ。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
 ### 2.9 YAMS Analyzer 文件、直播与诊断报告
 
@@ -217,10 +217,10 @@
 ```bash
 ./yams-probe doctor --demo --format json
 ./yams-probe inspect --demo --frame 1 --layer 1
-./yams-probe capture "$STREAM_URL" --duration 10 --format markdown
+./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 10 --format markdown
 ```
 
-前两条命令完全离线。[命令行样本](../analyzer/core/src/demo.rs) 故意让视频 DTS 从 99 毫秒回退到 90 毫秒，报告包含 `DTS_ROLLBACK`。第二条展开 AVC 配置，可找到 `AVCProfileIndication`。第三条需要设置可用的直播地址，`capture --duration` 使用整数秒，`yam_client --duration` 则接受 `10s` 这样的时长。
+前两条命令完全离线。[命令行样本](../analyzer/core/src/demo.rs) 故意让视频 DTS 从 99 毫秒回退到 90 毫秒，报告包含 `DTS_ROLLBACK`。第二条展开 AVC 配置，可找到 `AVCProfileIndication`。第三条需要设置可用的直播地址，`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`hls`、`dash`，或 `https://` 下的 `moq`）；桌面端 `yams-analyzer` 在直播栏下拉框中显式选择协议。`capture --duration` 使用整数秒，`yam_client --duration` 则接受 `10s` 这样的时长。
 
 ---
 

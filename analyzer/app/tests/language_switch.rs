@@ -2,6 +2,8 @@
 //! language cannot change under unrelated projection tests.
 use std::sync::Arc;
 
+rust_i18n::i18n!("resources", fallback = "en");
+
 use analyzer_app::{
     AnalysisView, AppCommand, FilterPreset, StageDataKind, WorkspaceEngine,
     messages::{Notice, analyzer_error},
@@ -54,6 +56,46 @@ fn switching_language_preserves_selection_bytes_bookmarks_and_decode_generation(
         assert_eq!(FilterPreset::Keyframes.label(), filter);
         assert!(Arc::ptr_eq(&view, tab.inspect_view.as_ref().unwrap()));
         assert!(Arc::ptr_eq(&source, &tab.session));
+    }
+    let mp3_reason = analyzer_core::TrackCapabilityReason::UnsupportedEsdsObjectType {
+        object_type_indication: 0x6B,
+    };
+    let handler_reason = analyzer_core::TrackCapabilityReason::UnknownHandler {
+        handler: "meta".to_owned(),
+    };
+    let preview_reason = analyzer_core::TrackCapabilityReason::NoPreviewDecoder {
+        codec: analyzer_core::CodecKind::Vp9,
+    };
+    for (language, unknown_label, oti_text, handler_text, preview_text) in [
+        (
+            "en",
+            "Unknown track",
+            "Unsupported esds OTI 0x6B",
+            "Unsupported handler meta",
+            "No preview decoder for VP9",
+        ),
+        (
+            "zh-CN",
+            "未知轨道",
+            "不支持的 esds OTI 0x6B",
+            "不支持的处理器 meta",
+            "暂无 VP9 预览解码器",
+        ),
+    ] {
+        rust_i18n::set_locale(language);
+        assert_eq!(rust_i18n::t!("overview_unknown_track"), unknown_label);
+        assert_eq!(
+            analyzer_app::format_track_capability_reason(&mp3_reason),
+            oti_text
+        );
+        assert_eq!(
+            analyzer_app::format_track_capability_reason(&handler_reason),
+            handler_text
+        );
+        assert_eq!(
+            analyzer_app::format_track_capability_reason(&preview_reason),
+            preview_text
+        );
     }
     rust_i18n::set_locale(&original);
 }

@@ -8,7 +8,7 @@ use rtp_formats::{
     packet::RtpTrivialPacket,
     rtcp::{
         RtcpPacket,
-        compound_packet::RtcpCompoundPacket,
+        compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
         feedback::{RtcpFeedbackPacket, RtcpNackPacket, RtcpPliPacket},
     },
 };
@@ -16,7 +16,7 @@ use wire_codec::WireDecode;
 
 use crate::{
     clock::ClockAnchor,
-    errors::RtpSessionResult,
+    errors::{RtpSessionError, RtpSessionResult},
     loss_detector::LossDetector,
     mux::{MuxedPacketOutput, RtpFeedbackEvent},
     packet_history::PacketHistory,
@@ -75,6 +75,7 @@ pub struct RtpTrackEngine {
     fir_rx_count: u64,
     outbound_rtx: Option<OutboundRtxConfig>,
     inbound_rtx: Option<InboundRtxState>,
+    rtcp_rsize: bool,
 }
 
 impl RtpTrackEngine {
@@ -130,6 +131,25 @@ impl RtpTrackEngine {
             fir_rx_count: 0,
             outbound_rtx: None,
             inbound_rtx: None,
+            rtcp_rsize: false,
+        }
+    }
+
+    pub fn set_rtcp_rsize(&mut self, enabled: bool) {
+        self.rtcp_rsize = enabled;
+    }
+
+    #[inline]
+    pub fn rtcp_rsize(&self) -> bool {
+        self.rtcp_rsize
+    }
+
+    #[inline]
+    fn rtcp_validation_mode(&self) -> RtcpValidationMode {
+        if self.rtcp_rsize {
+            RtcpValidationMode::ReducedSize
+        } else {
+            RtcpValidationMode::Compound
         }
     }
 
@@ -314,7 +334,8 @@ impl RtpTrackEngine {
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<(RtcpCompoundPacket, Vec<RtpFeedbackEvent>)> {
-        let compound = RtcpCompoundPacket::decode_exact(data)?;
+        let compound =
+            RtcpCompoundPacket::decode_exact_with_mode(data, self.rtcp_validation_mode())?;
         let events = self.on_inbound_rtcp_compound(now, &compound);
         Ok((compound, events))
     }
@@ -334,7 +355,8 @@ impl RtpTrackEngine {
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<MuxedPacketOutput> {
-        Tracks::Single(self).receive(now, data)
+        let mode = self.rtcp_validation_mode();
+        Tracks::Single(self).receive(now, data, mode)
     }
 
     /// Record an outgoing primary RTP packet into the RTCP sender context and NACK history.
@@ -408,6 +430,23 @@ impl RtpTrackEngine {
     pub fn build_pli(&mut self, remote_media_ssrc: u32) -> RtcpPliPacket {
         self.record_pli();
         RtcpPliPacket::new(self.local_ssrc(), remote_media_ssrc)
+    }
+
+    /// Wrap an outbound feedback packet as reduced-size RTCP when `a=rtcp-rsize` was negotiated,
+    /// or as a minimal RFC 4585 compound (`RR(rc=0) + SDES(CNAME) + feedback`) without perturbing
+    /// periodic report intervals.
+    pub fn build_feedback_packet(
+        &self,
+        feedback: RtcpPacket,
+    ) -> RtpSessionResult<RtcpCompoundPacket> {
+        if self.rtcp_rsize {
+            return RtcpCompoundPacket::builder()
+                .packet(feedback)
+                .build_reduced()
+                .map_err(RtpSessionError::RtpFormatError);
+        }
+        self.rtcp_context
+            .generate_minimal_feedback_compound(feedback)
     }
 
     pub fn build_rtcp_report(

@@ -28,8 +28,9 @@ use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
 use rtp_formats::{
-    codec::h264::packet::RtpH264Packet, packet::RtpTrivialPacket,
-    rtcp::compound_packet::RtcpCompoundPacket,
+    codec::h264::packet::RtpH264Packet,
+    packet::RtpTrivialPacket,
+    rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
 };
 use rtsp_formats::{
     interleaved::RtspInterleavedPacket, request::RtspRequest, response::RtspResponse,
@@ -191,9 +192,10 @@ fn inspect_target_bytes(
         InspectTarget::RtpH264Packet => {
             from_report(&slice, RtpH264Packet::inspect_bytes(slice.clone()))
         }
-        InspectTarget::RtcpCompound => {
-            from_report(&slice, RtcpCompoundPacket::inspect_bytes(slice.clone()))
-        }
+        InspectTarget::RtcpCompound => from_report(
+            &slice,
+            RtcpCompoundPacket::inspect_bytes_with(slice.clone(), RtcpValidationMode::ReducedSize),
+        ),
         InspectTarget::StunMessage => {
             from_report(&slice, StunMessage::inspect_bytes(slice.clone()))
         }
@@ -699,5 +701,76 @@ mod tests {
         assert_eq!(mpd_view.error_message, None);
         assert_eq!(mpd_view.payload_kind, PayloadKind::TextUtf8);
         assert!(mpd_view.tree.nodes.len() > 3);
+    }
+
+    #[test]
+    fn inspects_compound_and_reduced_size_rtcp_packets() {
+        use rtp_formats::rtcp::{
+            RtcpPacket, receiver_report::RtcpReceiverReport, sdes::RtcpSourceDescriptionPacket,
+        };
+        use wire_codec::WireEncode;
+
+        let rr =
+            RtcpPacket::ReceiverReport(RtcpReceiverReport::builder().ssrc(0x1234_5678).build());
+        let sdes = RtcpPacket::SourceDescription(
+            RtcpSourceDescriptionPacket::builder()
+                .cname(0x1234_5678, "peer".into())
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let compound = RtcpCompoundPacket::builder()
+            .packet(rr.clone())
+            .packet(sdes)
+            .build()
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let standalone_rr = RtcpCompoundPacket::builder()
+            .packet(rr)
+            .build_reduced()
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let mut twcc_plus_rr = vec![
+            0x8f, 205, 0x00, 0x05, // V=2, P=0, FMT=15, PT=205, len=5 (24B)
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00,
+            0x01, 0x07, 0x20, 0x01, 0x04, 0x00, // internal zero pad byte
+        ];
+        twcc_plus_rr.extend_from_slice(&standalone_rr);
+
+        for (label, bytes) in [
+            ("compound", compound),
+            ("standalone_rr", standalone_rr),
+            ("twcc_plus_rr", Bytes::from(twcc_plus_rr)),
+        ] {
+            let range = 0..bytes.len();
+            let session = AnalysisSession::from_assembled(
+                crate::ByteSource::from_bytes("rtcp_test.bin", bytes),
+                crate::InputFormat::Unknown,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let view = inspect_target_bytes(
+                &session,
+                InspectTarget::RtcpCompound,
+                label,
+                ByteBacking::StreamSlice {
+                    outer_range: range.clone(),
+                    layer_range: range,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(view.error_message, None, "failed to inspect {label}");
+            assert!(
+                view.tree.find_by_path("common_header[0]").is_some(),
+                "missing common_header[0] for {label}"
+            );
+        }
     }
 }

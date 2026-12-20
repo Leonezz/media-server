@@ -19,6 +19,7 @@ fn chunked(bytes: &Bytes, split: Option<usize>, strip_transport: bool) -> Analys
     let capture = LiveCaptureHandle::start_with_options(
         url,
         CaptureOptions {
+            protocol: Some(LiveProtocol::HttpFmp4),
             strip_transport,
             ..Default::default()
         },
@@ -87,7 +88,14 @@ fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
         );
         let url = serve_http([header.as_bytes(), body].concat().into())
             .replace("/secret-stream.flv?", "/hls/live/segment.m4s?");
-        let handle = LiveCaptureHandle::start(url).unwrap();
+        let handle = LiveCaptureHandle::start_with_options(
+            url,
+            CaptureOptions {
+                protocol: Some(LiveProtocol::HttpFmp4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         wait_for_eof(&handle);
         let LiveStatus::Failed(issue) = handle.status() else {
             panic!("expected a fragment error")
@@ -366,9 +374,15 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
         for strip_transport in [false, true] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let protocol = match target {
+                InspectTarget::HlsPlaylist => LiveProtocol::Hls,
+                InspectTarget::DashMpd => LiveProtocol::Dash,
+                _ => unreachable!(),
+            };
             let capture = LiveCaptureHandle::start_with_options(
                 url,
                 CaptureOptions {
+                    protocol: Some(protocol),
                     strip_transport,
                     ..Default::default()
                 },
@@ -552,8 +566,36 @@ fn hls_discontinuities_count_each_presentation_once_without_rewriting_clocks() {
     .unwrap();
     let replay = open_recording(&path).unwrap();
     assert_eq!(replay.frames.len(), 2 * single.frames.len());
+    assert_eq!(replay.tracks.len(), 2 * single.tracks.len());
+    for (i, track) in replay.tracks.iter().enumerate() {
+        let before = &single.tracks[i % single.tracks.len()];
+        assert_eq!(track.source_track_id, before.source_track_id);
+        let info = track.container_info.as_ref().unwrap();
+        assert!(info.capabilities.indexed);
+        assert_eq!(
+            info.declared_sample_count.unwrap() as usize,
+            single.track_frames(before.id).len() - single.track_configs(before.id).len()
+        );
+        if i >= single.tracks.len() {
+            assert_ne!(
+                track.init_packet,
+                replay.tracks[i - single.tracks.len()].init_packet
+            );
+        }
+        for id in replay.track_frames(track.id) {
+            assert_eq!(
+                track.init_packet,
+                Some(replay.mp4_record(*id).unwrap().init)
+            );
+        }
+    }
     assert_eq!(single.mp4_presentation_count(), 1);
     assert_eq!(replay.mp4_presentation_count(), 2);
+    assert!(
+        replay.diagnostics.is_empty(),
+        "unexpected diagnostics across HLS discontinuity: {:?}",
+        replay.diagnostics
+    );
     let twice = 2 * single.summary.duration_ms;
     assert!(
         (twice..=twice + 1).contains(&replay.summary.duration_ms),
@@ -590,6 +632,70 @@ fn hls_discontinuities_count_each_presentation_once_without_rewriting_clocks() {
             presentations: 2
         }
     );
+}
+
+#[test]
+fn local_playlists_keep_unselected_tracks_and_their_source_boxes() {
+    use std::fs;
+
+    let mut bytes = sample_fmp4().to_vec();
+    // Make just the audio entry unknown, leaving its trun and all video samples intact.
+    let entry = bytes
+        .windows(4)
+        .position(|fourcc| fourcc == b"mp4a")
+        .unwrap();
+    bytes[entry..entry + 4].copy_from_slice(b"zzzz");
+    let bytes = Bytes::from(bytes);
+    let file = AnalysisSession::from_bytes("movie.mp4", bytes.clone(), None).unwrap();
+    let (boundary, hls, dash) = manifests(&file, bytes.len());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("object"), &bytes).unwrap();
+    fs::write(root.join("init"), &bytes[..boundary]).unwrap();
+    fs::write(root.join("1"), &bytes[boundary..]).unwrap();
+    for (name, manifest) in [("movie.m3u8", hls.as_str()), ("movie.mpd", dash)] {
+        let path = root.join(name);
+        fs::write(&path, manifest).unwrap();
+        let session = open_recording(&path).unwrap();
+        assert_eq!(session.tracks.len(), 2, "{name}");
+        assert_eq!(session.frames.len(), file.frames.len());
+        for (track, expected) in session.tracks.iter().zip(&file.tracks) {
+            assert_eq!(track.id, expected.id);
+            assert_eq!(track.source_track_id, expected.source_track_id);
+            assert_eq!(track.init_packet, expected.init_packet);
+            let info = track.container_info.as_ref().unwrap();
+            let original = expected.container_info.as_ref().unwrap();
+            assert_eq!(info.capabilities, original.capabilities);
+            assert_eq!(info.declared_sample_count, original.declared_sample_count);
+            assert!(info.declared_sample_count.unwrap() > 0);
+            for (range, reference) in [
+                (&info.trak_byte_range, &original.trak_byte_range),
+                (&info.stsd_byte_range, &original.stsd_byte_range),
+            ] {
+                let range = range.clone().unwrap();
+                let reference = reference.clone().unwrap();
+                assert_eq!(range.start, manifest.len() + reference.start);
+                assert_eq!(
+                    session.source.slice_bytes(range).unwrap(),
+                    bytes.slice(reference)
+                );
+            }
+            if info.sample_entry_fourcc.as_deref() == Some("zzzz") {
+                assert!(session.track_frames(track.id).is_empty());
+                let stack = session.resolve_lineage(EntityAnchor::TrackConfig(track.id));
+                let node = stack.active_node().unwrap();
+                assert_eq!(node.badge, "STSD");
+                assert!(
+                    inspect_lineage_node(&session, node)
+                        .unwrap()
+                        .error_message
+                        .is_none()
+                );
+            } else {
+                assert!(info.capabilities.indexed);
+            }
+        }
+    }
 }
 
 #[test]

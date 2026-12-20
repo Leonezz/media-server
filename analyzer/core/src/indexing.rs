@@ -127,7 +127,7 @@ impl AnalysisSession {
         observer.checkpoint(IndexPhase::Reading { offset: 0, bytes })?;
         let mut builder = SessionBuilder::new(format, SessionOrigin::Recording);
         let session = if format == InputFormat::Flv {
-            let mut draft = ingest::flv::read_tags(&source, |end, draft| {
+            let draft = ingest::flv::read_tags(&source, |end, draft| {
                 if draft.frames.len().is_multiple_of(128) {
                     observer.checkpoint(IndexPhase::Reading { offset: end, bytes })?;
                 }
@@ -155,7 +155,7 @@ impl AnalysisSession {
                 }
                 Ok(())
             })?;
-            builder.snapshot_observed(source, &mut draft, observer)?
+            builder.finish_observed(source, draft, observer)?
         } else {
             let draft = ingest::ingest_observed(&source, format, observer)?;
             builder.finish_observed(source, draft, observer)?

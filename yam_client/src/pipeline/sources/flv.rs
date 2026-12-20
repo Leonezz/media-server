@@ -105,7 +105,7 @@ pub fn spawn_flv_source(
             kind: "flv".into(),
             target: Some(input),
             frames_emitted: pacer.frames_emitted(),
-            bytes_received: total_bytes,
+            bytes_received: Some(total_bytes),
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: None,
         })

@@ -672,6 +672,7 @@ mod tests {
         let mut open = |live: &mut Capture| {
             let effects = engine.reduce(AppCommand::StartLiveCapture {
                 url: "https://example.test/live".into(),
+                protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
                 strip_transport: false,
             });
             let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {

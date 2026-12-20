@@ -659,12 +659,24 @@ fn sans_io_udp_with_tcp_fallback_and_publish_pli_feedback() {
     let rtp_msgs = drain_client_messages(&mut engine, t0);
     assert_eq!(rtp_msgs.len(), 3);
 
-    // 4. Server sends RTCP PLI on channel 1 -> engine emits KeyFrameRequested!
+    // 4. Server sends RFC 3550 compound RTCP PLI on channel 1 -> engine emits KeyFrameRequested!
     let pli = RtcpCompoundPacket::builder()
+        .packet(RtcpPacket::ReceiverReport(
+            rtp_formats::rtcp::receiver_report::RtcpReceiverReport::builder()
+                .ssrc(0x1111_2222)
+                .build(),
+        ))
+        .packet(RtcpPacket::SourceDescription(
+            rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
+                .cname(0x1111_2222, "rtsp-server".to_string())
+                .unwrap()
+                .build()
+                .unwrap(),
+        ))
         .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
             RtcpPliPacket::new(0x1111_2222, engine.config.base_local_ssrc),
         )))
-        .build_reduced()
+        .build()
         .unwrap();
     let pli_msg = RtspMessage::Interleaved(
         RtspInterleavedPacket::try_new(1, pli.encode_to_bytes().unwrap()).unwrap(),
@@ -773,10 +785,22 @@ fn publish_batches_wait_for_writes_and_keep_one_lineage_and_clock_per_frame() {
             assert!(engine.can_resume_egress());
             if batches == 1 {
                 let pli = RtcpCompoundPacket::builder()
+                    .packet(RtcpPacket::ReceiverReport(
+                        rtp_formats::rtcp::receiver_report::RtcpReceiverReport::builder()
+                            .ssrc(0x12345678)
+                            .build(),
+                    ))
+                    .packet(RtcpPacket::SourceDescription(
+                        rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
+                            .cname(0x12345678, "rtsp-server".to_string())
+                            .unwrap()
+                            .build()
+                            .unwrap(),
+                    ))
                     .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
                         RtcpPliPacket::new(0x12345678, engine.config.base_local_ssrc),
                     )))
-                    .build_reduced()
+                    .build()
                     .unwrap();
                 engine
                     .process_inbound_track_packet(

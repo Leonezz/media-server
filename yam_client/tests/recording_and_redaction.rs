@@ -23,8 +23,8 @@ use wire_codec::WireDecode;
 use yam_client::{
     cli::{
         FlvOutputMode, GlobalOpts, IcePolicyChoice, MoqPublishModeChoice, MoqUnderlayChoice,
-        PaceMode, PipeArgs, PullArgs, PullAssertions, RtspTransportMode, SyntheticArgs,
-        WhepModeChoice,
+        PaceMode, PipeArgs, ProtocolChoice, PullArgs, PullAssertions, RtspTransportMode,
+        SyntheticArgs, WhepModeChoice,
     },
     commands,
     errors::ClientError,
@@ -249,15 +249,14 @@ async fn midstream_hls_pull_failure_preserves_existing_mp4_and_fmp4_recordings_w
     let control_mp4 = dir.path().join("control.mp4");
     let control_m4s = dir.path().join("control.m4s");
     for out_path in [&control_mp4, &control_m4s] {
-        let rep = commands::pull::execute(
-            GlobalOpts::default(),
-            default_pull_args(
-                format!("http://{addr}/ok/index.m3u8"),
-                Some(out_path.clone()),
-            ),
-        )
-        .await
-        .unwrap();
+        let mut args = default_pull_args(
+            format!("http://{addr}/ok/index.m3u8"),
+            Some(out_path.clone()),
+        );
+        args.protocol = Some(ProtocolChoice::Hls);
+        let rep = commands::pull::execute(GlobalOpts::default(), args)
+            .await
+            .unwrap();
         assert_eq!(rep.frames_forwarded, 120);
         assert_eq!(count_recorded_video_frames(out_path).await, 120);
         assert_no_temp_files(dir.path());
@@ -277,15 +276,14 @@ async fn midstream_hls_pull_failure_preserves_existing_mp4_and_fmp4_recordings_w
         (&existing_mp4, sentinel_mp4.as_slice()),
         (&existing_m4s, sentinel_m4s.as_slice()),
     ] {
-        let err = commands::pull::execute(
-            GlobalOpts::default(),
-            default_pull_args(
-                format!("http://{addr}/fail_seg2/index.m3u8"),
-                Some(out_path.clone()),
-            ),
-        )
-        .await
-        .unwrap_err();
+        let mut args = default_pull_args(
+            format!("http://{addr}/fail_seg2/index.m3u8"),
+            Some(out_path.clone()),
+        );
+        args.protocol = Some(ProtocolChoice::Hls);
+        let err = commands::pull::execute(GlobalOpts::default(), args)
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -404,15 +402,14 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
     });
 
     // 1. HLS pull report serialized via CLI JSON path.
-    let hls_rep = commands::pull::execute(
-        GlobalOpts::default(),
-        default_pull_args(
-            format!("http://{addr}/PRIVATE_ENTRY/master.m3u8?sig={INIT_SIG_HLS}"),
-            None,
-        ),
-    )
-    .await
-    .unwrap();
+    let mut hls_args = default_pull_args(
+        format!("http://{addr}/PRIVATE_ENTRY/master.m3u8?sig={INIT_SIG_HLS}"),
+        None,
+    );
+    hls_args.protocol = Some(ProtocolChoice::Hls);
+    let hls_rep = commands::pull::execute(GlobalOpts::default(), hls_args)
+        .await
+        .unwrap();
     assert_eq!(hls_rep.frames_forwarded, 30);
     let hls_json = serde_json::to_string_pretty(&serde_json::json!({
         "pipeline": hls_rep,
@@ -442,15 +439,14 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
     );
 
     // 2. DASH pull report serialized via CLI JSON path.
-    let dash_rep = commands::pull::execute(
-        GlobalOpts::default(),
-        default_pull_args(
-            format!("http://{addr}/PRIVATE_ENTRY/manifest.mpd?sig={INIT_SIG_DASH}"),
-            None,
-        ),
-    )
-    .await
-    .unwrap();
+    let mut dash_args = default_pull_args(
+        format!("http://{addr}/PRIVATE_ENTRY/manifest.mpd?sig={INIT_SIG_DASH}"),
+        None,
+    );
+    dash_args.protocol = Some(ProtocolChoice::Dash);
+    let dash_rep = commands::pull::execute(GlobalOpts::default(), dash_args)
+        .await
+        .unwrap();
     assert_eq!(dash_rep.frames_forwarded, 30);
     let dash_json = serde_json::to_string_pretty(&serde_json::json!({
         "pipeline": dash_rep,
@@ -572,7 +568,7 @@ async fn local_flv_requires_a_complete_eof_before_looping_or_publishing_outputs(
     assert_eq!(report.frames_forwarded, 30);
     assert_eq!(
         report.source.bytes_received,
-        fs::metadata(&movie).unwrap().len()
+        Some(fs::metadata(&movie).unwrap().len())
     );
     let mut bytes = fs::read(&input).unwrap();
     let args = default_pipe_args(
@@ -669,6 +665,9 @@ async fn short_input_eof_does_not_replace_protocol_setup_with_write_idle_timeout
         };
         let output = format!("{scheme}://{}{path}", listener.local_addr().unwrap());
         let mut args = default_pipe_args(input.display().to_string(), vec![output]);
+        if scheme == "http" {
+            args.out_protocol = Some(ProtocolChoice::Whip);
+        }
         args.max_frames = Some(8);
         let global = GlobalOpts {
             connect_timeout: Duration::from_secs(2),
@@ -820,15 +819,14 @@ async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_
     // 1. Delayed HTTP 500: `out.mp4` MUST still contain `sentinel` both BEFORE 500 is sent
     //    and AFTER `commands::pipe::execute` returns `Err`, with zero `.yams-tmp-*` files leaked!
     status_to_return.store(500, Ordering::SeqCst);
-    let err = commands::pipe::execute(
-        global.clone(),
-        default_pipe_args(
-            in_mp4.display().to_string(),
-            vec![out_mp4.display().to_string(), cmaf_url.clone()],
-        ),
-    )
-    .await
-    .expect_err("delayed HTTP 500 from CMAF upload sink must fail pipeline");
+    let mut args = default_pipe_args(
+        in_mp4.display().to_string(),
+        vec![out_mp4.display().to_string(), cmaf_url.clone()],
+    );
+    args.out_protocol = Some(ProtocolChoice::Cmaf);
+    let err = commands::pipe::execute(global.clone(), args)
+        .await
+        .expect_err("delayed HTTP 500 from CMAF upload sink must fail pipeline");
     let _ = err;
     assert_eq!(
         observed_before_response.lock().unwrap().as_deref(),
@@ -847,15 +845,14 @@ async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_
     //    replaced with the 30-frame MP4 once 200 is received, with zero `.yams-tmp-*` files leaked!
     *observed_before_response.lock().unwrap() = None;
     status_to_return.store(200, Ordering::SeqCst);
-    let rep = commands::pipe::execute(
-        global,
-        default_pipe_args(
-            in_mp4.display().to_string(),
-            vec![out_mp4.display().to_string(), cmaf_url],
-        ),
-    )
-    .await
-    .expect("delayed HTTP 200 from CMAF upload sink must succeed");
+    let mut args = default_pipe_args(
+        in_mp4.display().to_string(),
+        vec![out_mp4.display().to_string(), cmaf_url],
+    );
+    args.out_protocol = Some(ProtocolChoice::Cmaf);
+    let rep = commands::pipe::execute(global, args)
+        .await
+        .expect("delayed HTTP 200 from CMAF upload sink must succeed");
     assert_eq!(rep.frames_forwarded, 30);
     assert_eq!(
         observed_before_response.lock().unwrap().as_deref(),
@@ -1081,7 +1078,18 @@ async fn invalid_inputs_do_not_create_or_truncate_tap_files() {
             }
             assert_no_temp_files(dir.path());
         }
-        let args = default_pull_args("http://127.0.0.1:1/test.m3u8".into(), None);
+        let missing_protocol = default_pull_args("http://127.0.0.1:1/test.m3u8".into(), None);
+        let err = commands::pull::execute(global.clone(), missing_protocol)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::InvalidArgument(_)), "{err}");
+        assert_eq!(tap.exists(), existing);
+        if existing {
+            assert_eq!(fs::read(&tap).unwrap(), b"previous capture");
+        }
+        assert_no_temp_files(dir.path());
+        let mut args = default_pull_args("http://127.0.0.1:1/test.m3u8".into(), None);
+        args.protocol = Some(ProtocolChoice::Hls);
         let bad_headers = GlobalOpts {
             headers: vec!["bad header".into()],
             ..global.clone()
@@ -1113,10 +1121,11 @@ async fn tap_cannot_truncate_a_recording_through_another_name() {
         commands::pipe::execute(global.clone(), args).await,
         Err(ClientError::InvalidArgument(_))
     ));
-    let args = default_pull_args(
+    let mut args = default_pull_args(
         "http://127.0.0.1:1/test.m3u8".into(),
         Some(existing.clone()),
     );
+    args.protocol = Some(ProtocolChoice::Hls);
     assert!(matches!(
         commands::pull::execute(global, args).await,
         Err(ClientError::InvalidArgument(_))
@@ -1195,6 +1204,7 @@ async fn pipe_whip_201_answer_without_ice_establishment_fails_and_preserves_sibl
         in_mp4.display().to_string(),
         vec![out_mp4.display().to_string(), whip_url],
     );
+    args.out_protocol = Some(ProtocolChoice::Whip);
     args.ice_policy = IcePolicyChoice::UdpOnly;
     let global = GlobalOpts {
         connect_timeout: Duration::from_millis(350),
@@ -1278,6 +1288,7 @@ async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_prese
     // 2. MoQ pull stalled in HTTP certificate discovery cancels promptly on `--duration` without stalling 3s!
     {
         let mut args = default_pull_args(format!("https://{udp_addr}/moq/live/cam"), None);
+        args.protocol = Some(ProtocolChoice::MoqWt);
         args.duration = Some(Duration::from_millis(60));
         let global = GlobalOpts {
             moq_server_info: Some(format!("http://{tcp_addr}/rest/v1/server-info")),

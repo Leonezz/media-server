@@ -365,6 +365,36 @@ fn parse_dash_asset(
     }
 }
 
+pub(crate) fn classify_dash_asset(path: &str) -> &'static str {
+    let path = path.split('?').next().unwrap_or(path);
+    let Some(tail) = path.strip_prefix("/dash/v1/") else {
+        return "other";
+    };
+    let mut it = tail.split('/');
+    let (Some(_app), Some(_stream), Some(third)) = (it.next(), it.next(), it.next()) else {
+        return "other";
+    };
+    let (has_layer, has_instance, raw_file) =
+        match (third, it.next(), it.next(), it.next(), it.next()) {
+            (file, None, None, None, None) => (false, false, file),
+            ("layers", Some(_), Some(file), None, None) => (true, false, file),
+            ("instances", Some(_), Some(file), None, None) => (false, true, file),
+            ("layers", Some(_), Some("instances"), Some(_), Some(file)) if it.next().is_none() => {
+                (true, true, file)
+            }
+            _ => return "other",
+        };
+    let Ok(file) = decode_segment(raw_file) else {
+        return "other";
+    };
+    match parse_dash_asset(&file, has_layer, has_instance) {
+        Ok(DashAsset::Manifest) => "manifest",
+        Ok(DashAsset::InitSegment) => "init",
+        Ok(DashAsset::MediaSegment(_)) => "segment",
+        Err(_) => "other",
+    }
+}
+
 impl FromRequestParts<HttpServerContext> for Hls {
     type Rejection = HttpServerError;
     async fn from_request_parts(
