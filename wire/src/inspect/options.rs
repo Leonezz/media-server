@@ -74,6 +74,9 @@ pub struct InspectOptions {
     pub table_selections: Vec<TableSelection>,
     /// Original input byte to prioritize when tracing arithmetic partitions.
     pub arithmetic_focus: Option<usize>,
+    /// Target node count per arithmetic partition when browsing interactively.
+    /// Finish the current top-level group, then summarize subsequent symbols.
+    pub arithmetic_page_size: Option<usize>,
 }
 
 impl Default for InspectOptions {
@@ -82,6 +85,7 @@ impl Default for InspectOptions {
             table_inline_limit: DEFAULT_TABLE_INLINE_LIMIT,
             table_selections: Vec::new(),
             arithmetic_focus: None,
+            arithmetic_page_size: None,
         }
     }
 }
@@ -96,6 +100,14 @@ impl InspectOptions {
     /// into counted ranges. Offsets are relative to the original input.
     pub fn with_arithmetic_focus(mut self, byte: usize) -> Self {
         self.arithmetic_focus = Some(byte);
+        self
+    }
+
+    /// Keep a bounded window around a byte and expose the surrounding
+    /// ranges for further expansion. This never changes symbol consumption.
+    pub fn with_arithmetic_page(mut self, byte: usize, nodes: usize) -> Self {
+        self.arithmetic_focus = Some(byte);
+        self.arithmetic_page_size = Some(nodes.max(1));
         self
     }
 

@@ -1,6 +1,6 @@
 use super::*;
 
-use wire_codec::{BitCoding, BitHit, BitPos, NodeStatus, SyntaxValue};
+use wire_codec::{BitCoding, BitHit, BitPos, NodeStatus, SyntaxValue, WireInspect};
 
 // Two 16x16, 10 fps constant red frames encoded by libvpx. IVF removed.
 const KEY: &[u8] = &[
@@ -54,6 +54,20 @@ fn traced_key_and_inter_are_the_same_decode_including_references() {
         assert_eq!(capture.next, plain.references.next);
         assert_eq!(capture.prior, [id.checked_sub(1); 3]);
         let t = report.tree;
+        // A contextual expansion replaces just the compressed data in an
+        // existing record. Independent fields must keep their exact paths.
+        let basic = crate::frame::Vp8Frame::inspect_slice(input).tree;
+        for name in [
+            "frame_tag.first_partition_size",
+            "compressed_partitions",
+            "compressed_partitions.control_partition",
+            "compressed_partitions.token_partitions",
+        ] {
+            let shallow = basic.find_by_path(name).unwrap();
+            let deep = t.find_by_path(name).unwrap();
+            assert_eq!(basic.node_path(shallow.id), t.node_path(deep.id));
+            assert_eq!(shallow.span, deep.span);
+        }
         assert!(t.diagnostics.is_empty());
         assert_eq!(t.nodes[0].span.byte_range(), 0..input.len());
         let mut ends = vec![None; t.nodes.len()];

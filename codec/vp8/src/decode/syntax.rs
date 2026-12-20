@@ -4,7 +4,6 @@ use wire_codec::WireSchema;
 
 #[derive(WireSchema)]
 #[wire(name = "vp8_frame")]
-#[wire_scope(frame_header)]
 #[wire_scope(macroblock)]
 #[wire_scope(transform)]
 #[wire_scope(motion_vector)]

@@ -26,7 +26,7 @@ use wire_codec::{
 use crate::{
     bool_decoder::Vp8BoolDecoder,
     errors::Vp8CodecError,
-    frame::{Vp8ColorSpace, Vp8FrameHeader, Vp8FrameKind, Vp8KeyFrameHeader, Vp8Version},
+    frame::{Vp8ColorSpace, Vp8Frame, Vp8FrameHeader, Vp8FrameKind, Vp8KeyFrameHeader, Vp8Version},
 };
 
 use control::{Context, Control, Refresh};
@@ -131,17 +131,20 @@ impl<Id: Copy> WireInspectWith<FrameRequest<'_, '_, Id>> for Decoded<Id> {
         if (ctx.cancelled)() {
             return Err(DecodeError::Cancelled);
         }
-        let header = c.scope(Syntax::F.frame_header, Vp8FrameHeader::decode_uncompressed)?;
-        let mut control = header.control_partition(c)?;
-        let mut tokens = Vec::new();
-        let result = ctx.read(header, c, &mut control, &mut tokens);
-        // Mount every committed partition, even if a later size or symbol
-        // failed. Physical stream order is independent of macroblock order.
-        control.finish(c);
-        for reader in tokens {
-            reader.finish(c);
-        }
-        result
+        // Keep the same paths as Vp8Frame even when the caller only
+        // requests one compressed field inside a larger container.
+        let header = Vp8FrameHeader::decode_uncompressed(c)?;
+        c.scope(Vp8Frame::F.compressed_data, |c| {
+            let mut control = header.control_partition(c)?;
+            let mut tokens = Vec::new();
+            let result = ctx.read(header, c, &mut control, &mut tokens);
+            // Mount committed partitions even when a later read failed.
+            control.finish(c);
+            for reader in tokens {
+                reader.finish(c);
+            }
+            result
+        })
     }
 }
 
@@ -197,7 +200,9 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
         let initial = previous.map(|h| h.context).unwrap_or_default();
         let mut context = initial;
         let ctl = Control::read(b, header.is_keyframe(), &mut context)?;
-        read_partitions(c, ctl.partitions, streams)?;
+        c.scope(Vp8Frame::F.token_partitions, |c| {
+            read_partitions(c, ctl.partitions, streams)
+        })?;
         if (self.cancelled)() {
             return Err(DecodeError::Cancelled);
         }
