@@ -255,7 +255,7 @@ comparison instead projects the locked position through its motion vector.
    before entering the reference buffer. The same checks apply to the selected picture.
 5. For HEVC, the [picture tracker](../codec/hevc/src/picture.rs) determines
    the replay start, reference picture set and per-segment L0/L1 lists. The
-   [session index](core/src/index/references.rs) resolves the active parameter
+   [reference index](inputs/src/index/references.rs) resolves the active parameter
    sets at the first slice. The adapter passes VCL bytes and opaque picture IDs
    to the [HEVC reconstructor](decode/src/hevc/reconstruct.rs) in decoding order. A RASL
    without its preceding GOP remains inspectable but has no preview.
