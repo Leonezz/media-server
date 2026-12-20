@@ -342,6 +342,41 @@ impl ByteCursor for InspectByteReader {
         Ok(self.root.slice(range))
     }
 
+    fn take_partition(
+        &mut self,
+        field: FieldSpec,
+        index: Option<u32>,
+        len: usize,
+    ) -> WireCodecResult<(Bytes, crate::ArithmeticTrace)> {
+        let range = self.read_blob(field, index, len, None)?;
+        let trace = if self.silent || self.builder.output_omitted() {
+            crate::ArithmeticTrace::default()
+        } else {
+            crate::ArithmeticTrace::new(
+                &self.options,
+                self.builder.last_id(),
+                range.start,
+                len,
+                self.root.len(),
+            )
+        };
+        Ok((self.root.slice(range), trace))
+    }
+
+    fn finish_partition(&mut self, trace: crate::ArithmeticTrace) {
+        if !trace.belongs_to(&self.options) {
+            self.builder.push_diagnostic(
+                crate::NodeId(0),
+                BitSpan::empty(BitPos::from_byte(self.pos), BitOrder::Msb0),
+                "arithmetic partition belongs to another input".into(),
+            );
+            return;
+        }
+        if let Some((parent, start, tree)) = trace.finish() {
+            self.builder.mount_partition(parent, start, tree);
+        }
+    }
+
     fn remaining_bytes(&mut self, field: FieldSpec) -> Bytes {
         let start = self.pos;
         self.pos = self.limit;
@@ -657,6 +692,23 @@ impl ByteCursor for InspectByteReader {
             )?;
         }
         Ok(out)
+    }
+
+    fn sub_bytes_with_raw<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        byte_len: usize,
+        f: F,
+    ) -> Result<(Bytes, T), E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self::Sub) -> Result<T, E>,
+    {
+        self.sub_bytes(scope, byte_len, |child| {
+            let raw = child.root.slice(child.pos..child.limit);
+            Ok((raw, f(child)?))
+        })
     }
 
     fn sub_bytes<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>

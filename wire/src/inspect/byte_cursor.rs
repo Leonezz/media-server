@@ -87,6 +87,26 @@ pub trait ByteCursor {
     fn bytes_indexed(&mut self, field: FieldSpec, index: u32, len: usize)
     -> WireCodecResult<Bytes>;
     fn remaining_bytes(&mut self, field: FieldSpec) -> Bytes;
+
+    /// Take a bounded arithmetic-coded partition. The byte field is committed
+    /// exactly once, before the codec starts reading its symbols.
+    fn take_partition(
+        &mut self,
+        field: FieldSpec,
+        index: Option<u32>,
+        len: usize,
+    ) -> WireCodecResult<(Bytes, crate::ArithmeticTrace)> {
+        let bytes = match index {
+            Some(i) => self.bytes_indexed(field, i, len)?,
+            None => self.bytes(field, len)?,
+        };
+        Ok((bytes, crate::ArithmeticTrace::default()))
+    }
+
+    /// Attach symbols to the original field, even after intervening reads or
+    /// another partition. Must be called on failure as well as success.
+    fn finish_partition(&mut self, _trace: crate::ArithmeticTrace) {}
+
     fn advance(&mut self, field: FieldSpec, len: usize) -> WireCodecResult<()>;
 
     fn try_map_u8<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
@@ -202,6 +222,20 @@ pub trait ByteCursor {
         Sc: ScopeTarget,
         E: fmt::Display,
         F: Fn(&mut Self, u32) -> Result<T, E>;
+
+    /// Like [Self::sub_bytes], also return the entire original bounded slice.
+    /// A wire object can retain its encoded bytes while the child cursor
+    /// describes their structure. This never reads the parent twice.
+    fn sub_bytes_with_raw<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        byte_len: usize,
+        f: F,
+    ) -> Result<(Bytes, T), E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self::Sub) -> Result<T, E>;
 
     /// Slice out a bounded `byte_len`-byte child scope preventing nested structures from over-reading.
     fn sub_bytes<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>

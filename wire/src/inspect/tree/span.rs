@@ -150,6 +150,8 @@ impl BitSpan {
 /// Normative syntax coding descriptor automatically recorded by cursor primitives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BitCoding {
+    /// Bits retired by a range coder, not an independently decodable codeword.
+    Arithmetic,
     Flag,
     Bits(u8),
     SignedBits(u8),
@@ -171,6 +173,7 @@ pub enum BitCoding {
 impl fmt::Display for BitCoding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Arithmetic => f.write_str("arithmetic"),
             Self::Flag => f.write_str("f(1)"),
             Self::Bits(n) => write!(f, "u({n})"),
             Self::SignedBits(n) => write!(f, "i({n})"),

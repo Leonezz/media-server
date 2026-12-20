@@ -69,22 +69,27 @@ pub fn playback() -> analyzer_playback::Playback {
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
+            inspect_unit: None,
             codec: AVC_ID,
             create: || Box::<video::Decoder<avc::AvcDecoder>>::default(),
         },
         VideoProvider {
+            inspect_unit: None,
             codec: HEVC_ID,
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
         },
         VideoProvider {
+            inspect_unit: None,
             codec: VP8_ID,
             create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
         },
         VideoProvider {
+            inspect_unit: None,
             codec: AV1_ID,
             create: || Box::<video::Decoder<av1::Av1Decoder>>::default(),
         },
         VideoProvider {
+            inspect_unit: None,
             codec: VP9_ID,
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
         },
@@ -112,6 +117,119 @@ mod tests {
 
     use super::*;
     use crate::diagnostic::DiagnosticSoftwareDecoder;
+
+    #[test]
+    fn unit_inspection_is_opt_in_and_bound_to_picture_actions() {
+        use analyzer_core::{SubUnitId, presentation::ActionKind};
+        use analyzer_inputs::{Inputs, codecs::AV1_ID};
+        use analyzer_playback::{Playback, VideoProvider};
+
+        const WITH_INSPECTOR: VideoProvider = VideoProvider {
+            codec: AV1_ID,
+            create: || panic!("syntax capability lookup created a picture decoder"),
+            inspect_unit: Some(|_, unit, focus, cancelled| {
+                assert_eq!(focus, Some(0));
+                assert!(cancelled());
+                Err(crate::errors::VideoIssue::Cancelled.at(unit.frame_id, "unit.test"))
+            }),
+        };
+        let host = Playback::try_new(&[WITH_INSPECTOR], &[]).unwrap();
+        let offline = Playback::try_new(
+            &[VideoProvider {
+                inspect_unit: None,
+                ..WITH_INSPECTOR
+            }],
+            &[],
+        )
+        .unwrap();
+        let s = Inputs::from_bytes(
+            "sample.ivf",
+            Bytes::from_static(include_bytes!("../tests/av1.ivf")),
+            None,
+        )
+        .unwrap();
+        let mut seen = (false, false);
+        for action in s.presentation().actions().iter() {
+            for &id in &action.units {
+                assert!(offline.unit_inspector(&s, id).is_none());
+                assert!(Playback::default().unit_inspector(&s, id).is_none());
+                if matches!(action.kind, ActionKind::Configure(_)) {
+                    assert!(host.unit_inspector(&s, id).is_none());
+                    seen.0 = true;
+                } else {
+                    let unit = s.sub_unit(id).unwrap();
+                    let inspect = host.unit_inspector(&s, id).unwrap();
+                    let err = inspect(&s, unit, Some(0), &mut || true).unwrap_err();
+                    assert_eq!(err.frame_id(), unit.frame_id);
+                    assert_eq!(err.stage(), "unit.test");
+                    seen.1 = true;
+                }
+            }
+        }
+        assert_eq!(seen, (true, true));
+        assert!(host.unit_inspector(&s, SubUnitId(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn interleaving_observation_and_codec_changes_preserves_reference_pixels() {
+        use analyzer_core::FrameId;
+        use analyzer_inputs::Inputs;
+
+        // Same record ids, different sources. Switching providers or observing
+        // the intervening pictures must not carry a reference across sessions.
+        let fixtures = [
+            (
+                &include_bytes!("../tests/vp8.ivf")[..],
+                &include_bytes!("../tests/vp8.yuv")[..],
+            ),
+            (
+                &include_bytes!("../tests/vp9.ivf")[..],
+                &include_bytes!("../tests/vp9.yuv")[..],
+            ),
+            (
+                &include_bytes!("../tests/av1.ivf")[..],
+                &include_bytes!("../tests/av1.yuv")[..],
+            ),
+        ]
+        .map(|(video, planes)| {
+            let session =
+                Inputs::from_bytes("sample.ivf", Bytes::from_static(video), None).unwrap();
+            assert_eq!(session.frames.len(), 7);
+            (session, planes)
+        });
+        let mut cursor = playback().video();
+        for index in [0, 3, 2, 6, 1, 5, 4] {
+            for (s, planes) in &fixtures {
+                let id = FrameId(index);
+                let size = planes.len() / s.frames.len();
+                let expected = &planes[index as usize * size..][..size];
+                let uses = cursor.scan_pictures(s, id, || false).unwrap().unwrap();
+                let DecodeState::Ready(preview) = cursor.decode_frame(s, id) else {
+                    panic!("no preview for {id:?}");
+                };
+                assert!(preview.blocks.is_some());
+                let DecodeState::Ready(thumbnail) = cursor.decode_thumbnail(s, id, || false) else {
+                    panic!("no thumbnail for {id:?}");
+                };
+                assert!(thumbnail.blocks.is_none());
+                for image in [preview, thumbnail] {
+                    assert_eq!(image.pts_ms, s.frames[index as usize].pts_ms);
+                    assert!(
+                        image
+                            .y_plane
+                            .iter()
+                            .chain(&image.u_plane)
+                            .chain(&image.v_plane)
+                            .eq(expected)
+                    );
+                }
+                assert_eq!(
+                    cursor.scan_pictures(s, id, || false).unwrap().unwrap(),
+                    uses
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_yuv_bt709_conversion_probe_and_histogram() {

@@ -342,6 +342,23 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
         Ok(out)
     }
 
+    fn sub_bytes_with_raw<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        byte_len: usize,
+        f: F,
+    ) -> Result<(Bytes, T), E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self::Sub) -> Result<T, E>,
+    {
+        self.sub_bytes(scope, byte_len, |child| {
+            let raw = child.clone().into_inner();
+            Ok((raw, f(child)?))
+        })
+    }
+
     #[inline(always)]
     fn sub_bytes<Sc, T, E, F>(&mut self, _scope: Sc, byte_len: usize, f: F) -> Result<T, E>
     where
