@@ -311,7 +311,8 @@ impl SessionState {
     /// Resolve the same field in standalone packet coordinates. A byte offset
     /// alone is ambiguous for adjacent bit fields such as Filter and TagType.
     pub(super) fn mounted_packet_field(&self) -> Option<(PacketId, FieldPosition)> {
-        let tree = &self.inspect_view.as_ref()?.tree;
+        let view = self.inspect_view.as_ref()?;
+        let tree = &view.tree;
         let id = self.selection.selected_node_id?;
         let (packet, root) = self.mounted_tag(id)?;
         let start = tree.get(root)?.span.byte_range().start;
@@ -330,6 +331,9 @@ impl SessionState {
                 target: self.session.packet(packet)?.inspect_target,
                 path,
                 byte,
+                context_byte: self
+                    .context_byte(view, id)
+                    .and_then(|b| b.checked_sub(start)),
                 embedded_packet: None,
             },
         ))
@@ -346,6 +350,7 @@ impl SessionState {
                 target: view.target,
                 path: view.tree.node_path(id),
                 byte: selection.selected_byte_offset,
+                context_byte: self.context_byte(view, id),
                 embedded_packet,
             })
         });
@@ -436,6 +441,21 @@ impl SessionState {
             self.expand_syntax_node(node);
         }
         self.reveal_syntax(Expansion::Restore(&field.path));
+        if let Some(byte) = field.context_byte
+            && self
+                .inspect_view
+                .as_ref()
+                .is_some_and(|v| v.target == field.target && byte < v.raw_bytes.len())
+        {
+            self.reveal_syntax(Expansion::Byte(byte));
+            let pos = BitPos::from_byte(byte);
+            if let Some(view) = &self.inspect_view
+                && let BitHit::Node(hit) = view.tree.node_at_bit(pos)
+                && self.request_unit_at(hit, pos, Some(field))
+            {
+                return;
+            }
+        }
         if let Some(view) = &self.inspect_view
             && view.target == field.target
             && let Some(node) = view.tree.find_by_path(&field.path)
@@ -603,7 +623,8 @@ impl SessionState {
     }
 
     pub fn refresh_inspect_view(&mut self) {
-        self.leave_unit_syntax();
+        self.cancel_unit_request();
+        self.unit_failure = None;
         self.packet_branch = None;
         self.watched_fields.clear();
         self.selection.selected_node_id = None;
@@ -701,6 +722,7 @@ impl SessionState {
     pub(crate) fn select_syntax_node(&mut self, id: NodeId) -> Option<NodeId> {
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(id)?;
+        self.unit_request = None;
         if let Some(parent) = node.parent {
             for ancestor in view.tree.ancestors_and_self(parent) {
                 self.collapsed_paths
@@ -765,7 +787,11 @@ impl SessionState {
                 .or_else(|| view.tree.root())
                 .map(|n| n.id),
         };
-        let id = self.select_syntax_node(hit?)?;
+        let hit = hit?;
+        if self.request_unit_at(hit, pos, None) {
+            return self.selection.selected_node_id;
+        }
+        let id = self.select_syntax_node(hit)?;
         self.selection.selected_byte_offset = Some(byte_idx);
         Some(id)
     }
@@ -1186,6 +1212,7 @@ mod tests {
             target: analyzer_inputs::targets::ISOBMFF_BOX,
             path: "ctts.entries[16242].sample_offset".to_owned(),
             byte: Some(last_offset_byte),
+            context_byte: None,
             embedded_packet: None,
         };
         tab.restore_field(&logical_field);

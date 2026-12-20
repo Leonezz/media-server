@@ -260,8 +260,13 @@ impl SessionState {
                 guide(t!("guide_incomplete"), t!("guide_incomplete_help"))
             }
             (_, SyntaxValue::Group) => guide(t!("guide_nested"), t!("guide_nested_help")),
-            (_, SyntaxValue::OmittedRange { .. }) if self.detailed_unit().is_some() => {
-                guide(t!("guide_omitted_symbols"), t!("bitstream_unit_focus_help"))
+            (_, SyntaxValue::OmittedRange { .. })
+                if self
+                    .inspect_view
+                    .as_ref()
+                    .is_some_and(|v| self.deferred_node(v, node.id).is_some()) =>
+            {
+                guide(t!("guide_omitted_symbols"), t!("bitstream_folded_fields"))
             }
             (_, SyntaxValue::OmittedRange { .. })
                 if self

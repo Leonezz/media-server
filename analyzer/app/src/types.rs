@@ -372,6 +372,9 @@ pub struct FieldPosition {
     pub target: InspectTarget,
     pub path: String,
     pub byte: Option<usize>,
+    /// Local byte used to reveal a folded field, independent of a hex cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_byte: Option<usize>,
     pub embedded_packet: Option<PacketId>,
 }
 

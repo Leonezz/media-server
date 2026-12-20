@@ -24,7 +24,9 @@ mod locate;
 pub use locate::{Location, TimeMatch, TimeTarget};
 mod navigation;
 mod selection;
+mod unit;
 pub use inspection::{PacketBranch, SyntaxLayer, SyntaxRow, SyntaxScope};
+pub use unit::{UnitJob, UnitResult};
 
 pub use live::{LiveSnapshotBase, LiveState};
 pub use navigation::{FilterState, NavigationState};
@@ -107,7 +109,9 @@ pub struct SessionState {
 
     pub inspect_view: Option<Arc<InspectView>>,
     pub packet_branch: Option<PacketBranch>,
-    unit_branch: Option<inspection::UnitBranch>,
+    pub(crate) unit_inspectors: analyzer_playback::Playback,
+    unit_request: Option<unit::UnitRequest>,
+    unit_failure: Option<(wire_codec::NodeId, String)>,
     pub syntax_scope: SyntaxScope,
     pub byte_domain: Option<crate::ByteDomain>,
     pub inspect_error: Option<String>,
@@ -230,7 +234,9 @@ impl SessionState {
             timeline_model,
             inspect_view: None,
             packet_branch: None,
-            unit_branch: None,
+            unit_inspectors: Default::default(),
+            unit_request: None,
+            unit_failure: None,
             syntax_scope: SyntaxScope::default(),
             byte_domain: None,
             inspect_error: None,

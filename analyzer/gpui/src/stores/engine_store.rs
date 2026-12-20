@@ -153,7 +153,7 @@ pub struct EngineStore {
     pair_decode: DecodeQueue,
     pair: Option<FramePair>,
     scan: scan::ScanState,
-    unit_syntax: Option<unit_syntax::Pending>,
+    unit_running: bool,
     prediction: Option<PredictionView>,
     // One parked pre-picture DPB for this workbench, never one per tab.
     prediction_replay: Option<(DecodeKey, analyzer_playback::VideoCursor)>,
@@ -173,7 +173,7 @@ impl EngineStore {
     pub fn new(initial_sessions: Vec<OpenedSession>) -> Self {
         let (engine, initial_effects) = WorkspaceEngine::from_prepared(initial_sessions);
         Self {
-            engine,
+            engine: engine.with_unit_inspectors(crate::playback()),
             single_keys: true,
             files: Default::default(),
             initial_effects,
@@ -181,7 +181,7 @@ impl EngineStore {
             pair_decode: DecodeQueue::new(crate::playback()),
             pair: None,
             scan: Default::default(),
-            unit_syntax: None,
+            unit_running: false,
             prediction: None,
             prediction_replay: None,
             caches: HashMap::new(),
@@ -459,7 +459,7 @@ impl EngineStore {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.reconcile_unit_syntax();
+        self.drive_unit_syntax(cx);
         if !self.engine.tabs.is_empty() {
             self.scan.reconcile(
                 self.engine.active_tab(),

@@ -30,13 +30,24 @@ pub(super) fn render_syntax_row(
     };
     let is_omitted_range = omitted_range.is_some();
     let path = view.tree.node_path(nid);
-    let name = node.display_name().into_owned();
+    let name = if is_omitted_range && row.deferred {
+        t!("guide_omitted_symbols").into_owned()
+    } else {
+        node.display_name().into_owned()
+    };
     let packet = view.transport_packet(nid);
-    let lazy_node = !row.has_children && (packet.is_some() || view.expandable(nid));
+    let lazy_node =
+        row.deferred || (!row.has_children && (packet.is_some() || view.expandable(nid)));
+    let loading = !enclosing && tab.unit_loading(nid);
+    let problem = if enclosing {
+        None
+    } else {
+        tab.unit_problem(nid)
+    };
     let expanded = if mounted {
         Some(true)
     } else if lazy_node {
-        Some(false)
+        Some(loading)
     } else if row.has_children {
         Some(!tab.is_path_collapsed(view.target, &path))
     } else {
@@ -74,7 +85,9 @@ pub(super) fn render_syntax_row(
         t!("bitstream_spans").into_owned()
     } else if let Some((start_index, end_index, total)) = omitted_range {
         let count = end_index.saturating_sub(start_index);
-        if row.has_children {
+        if row.deferred {
+            t!("bitstream_symbol_count", count = count).into_owned()
+        } else if row.has_children {
             t!("bitstream_omitted_expanded", count = count, total = total).into_owned()
         } else {
             t!("bitstream_omitted_entries", count = count, total = total).into_owned()
@@ -84,7 +97,11 @@ pub(super) fn render_syntax_row(
     } else {
         ctx_val.clone()
     };
-    let meaning = if is_omitted_range {
+    let meaning = if loading {
+        t!("bitstream_loading_fields").into_owned()
+    } else if let Some(message) = problem {
+        message.to_owned()
+    } else if is_omitted_range {
         if view.range_blocked(nid) {
             t!("bitstream_expand_blocked").into_owned()
         } else if lazy_node {
@@ -108,7 +125,7 @@ pub(super) fn render_syntax_row(
         FieldRole::Computed => colors::config(),
         _ => colors::text_primary(),
     };
-    let error = !is_omitted_range && node.status != NodeStatus::Ok;
+    let error = problem.is_some() || (!is_omitted_range && node.status != NodeStatus::Ok);
     let svc_sel = services.clone();
     let svc_tog = services.clone();
     let svc_pin = services.clone();
@@ -173,15 +190,18 @@ pub(super) fn render_syntax_row(
                         })
                         .child(name),
                 )
-                .when(!meaning.is_empty() && (!compact || is_scope), |el| {
-                    el.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(colors::text_muted())
-                            .child(meaning),
-                    )
-                }),
+                .when(
+                    !meaning.is_empty() && (!compact || is_scope || loading || error),
+                    |el| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors::text_muted())
+                                .child(meaning),
+                        )
+                    },
+                ),
         )
         .when(!value.is_empty(), |el| {
             el.child(

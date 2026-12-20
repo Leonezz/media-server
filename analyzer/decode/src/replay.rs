@@ -249,15 +249,15 @@ impl SyntaxInput<'_> {
             T::decode_with_exact(bytes, ctx).map_err(Into::into)?;
             return Ok(None);
         }
-        let options = match self.focus {
-            Some(byte) => InspectOptions::new().with_arithmetic_focus(byte),
-            None => InspectOptions::default(),
-        };
+        // Leave space for the enclosing record and the other partitions.
+        // A later byte can be resolved directly without building earlier pages.
+        let options = InspectOptions::new().with_arithmetic_page(self.focus.unwrap_or(0), 2048);
         let report = T::inspect_bytes_with_options(bytes.clone(), ctx, options);
         let error = report.parsed.err().map(|e| {
             e.into()
                 .at(self.unit.frame_id, "picture.inspect")
-                .to_string()
+                .summary()
+                .to_owned()
         });
         let backing = ByteBacking::StreamSlice {
             outer_range: range.clone(),
