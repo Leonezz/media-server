@@ -249,6 +249,7 @@ pub(crate) struct DemuxTracks {
     audio: Option<SelectedTrack>,
     all_trex: Arc<[TrackExtendsBox]>,
     timeline_shift_ns: Option<i128>,
+    timeline_committed: bool,
 }
 
 pub(super) struct IndexedTracks {
@@ -280,17 +281,37 @@ impl DemuxTracks {
         -first
     }
 
+    pub(crate) fn timeline_committed(&self) -> bool {
+        self.timeline_committed
+    }
+
+    pub(crate) fn reset_timeline(&mut self) {
+        self.timeline_shift_ns = None;
+        self.timeline_committed = false;
+    }
+
+    pub(crate) fn pair_uncommitted(&mut self, peer: &mut Self) {
+        debug_assert!(!self.timeline_committed && !peer.timeline_committed);
+        let shift = self.preroll_ns(&[]).max(peer.preroll_ns(&[]));
+        let shared = (shift > 0).then_some(shift);
+        self.timeline_shift_ns = shared;
+        peer.timeline_shift_ns = shared;
+    }
+
     /// Separately initialized renditions share a presentation clock. Account
     /// for both edit lists before either decoder normalizes its first sample.
     /// A replacement inherits the offset already used for delivered media.
     pub(crate) fn align_timeline_with(&mut self, peer: &Self) {
-        if self.timeline_shift_ns.is_some() {
+        if self.timeline_committed {
             return;
         }
-        self.timeline_shift_ns = peer.timeline_shift_ns.or_else(|| {
-            let shift = self.preroll_ns(&[]).max(peer.preroll_ns(&[]));
-            (shift > 0).then_some(shift)
-        });
+        if peer.timeline_committed {
+            self.timeline_shift_ns = peer.timeline_shift_ns;
+            self.timeline_committed = true;
+            return;
+        }
+        let shift = self.preroll_ns(&[]).max(peer.preroll_ns(&[]));
+        self.timeline_shift_ns = (shift > 0).then_some(shift);
     }
 
     fn new(
@@ -343,6 +364,7 @@ impl DemuxTracks {
                 .map(|m| Arc::from(m.trexs.as_slice()))
                 .unwrap_or_default(),
             timeline_shift_ns: None,
+            timeline_committed: false,
         })
     }
 
@@ -381,6 +403,7 @@ impl DemuxTracks {
                 &mut video_samples,
                 &mut audio_samples,
             ]));
+            tracks.timeline_committed = true;
         }
         Ok(IndexedTracks {
             tracks,
@@ -606,6 +629,7 @@ impl DemuxTracks {
                 .tracks
                 .timeline_shift_ns
                 .get_or_insert_with(|| self.preroll_ns(&pending.samples));
+            pending.tracks.timeline_committed = true;
             if shift != 0 {
                 for s in &mut pending.samples {
                     s.sample.dts_ns += shift;
@@ -620,7 +644,7 @@ impl DemuxTracks {
 // A streaming reader commits both the frame batch and the candidate state only
 // after the complete mdat has decoded, including every selected track.
 pub(crate) struct PendingFragment {
-    pub(super) tracks: DemuxTracks,
+    pub(crate) tracks: DemuxTracks,
     pub(super) samples: Vec<FragmentSample>,
 }
 
