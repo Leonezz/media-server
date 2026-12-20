@@ -99,8 +99,26 @@ fn vp8_interrupted_and_damaged_replays_never_leak_references() {
     let size = 3 + ((tag & 0xffffff) >> 5);
     broken[range.start - 12..range.start - 8].copy_from_slice(&size.to_le_bytes());
     broken.drain(range.start + size as usize..range.end);
-    let damaged = open(broken);
+    let mut damaged = open(broken);
     assert!(!damaged.frames[1].is_corrupted);
+    // A damaged target is still inspectable. The same record cannot
+    // establish decoder state for the following frame.
+    damaged.frames[1].is_corrupted = true;
+    let inspect_record = |index: usize| {
+        let id = damaged.frames[index].sub_units[0];
+        let inspect = playback().unit_inspector(&damaged, id).unwrap();
+        inspect(&damaged, damaged.sub_unit(id).unwrap(), None, &mut || false)
+    };
+    let view = inspect_record(1).unwrap();
+    assert!(view.error_message.is_some());
+    assert!(
+        view.tree
+            .find_by_path("control_partition.symbols")
+            .is_some()
+    );
+    assert!(!view.tree.diagnostics.is_empty());
+    assert!(inspect_record(2).is_err());
+    damaged.frames[1].is_corrupted = false;
     for id in [1, 2, 3] {
         assert!(matches!(
             cursor.decode_frame(&damaged, FrameId(id)),
@@ -401,4 +419,37 @@ fn vp8_truncated_arithmetic_window_cannot_create_a_reference() {
         cursor.decode_frame(&broken, FrameId(0)),
         DecodeState::Undecodable { .. }
     ));
+}
+
+#[test]
+fn wire_inspection_replays_hidden_units_without_replacing_a_preview() {
+    let s = open(hidden());
+    let mut cursor = playback().video();
+    check(cursor.decode_frame(&s, FrameId(0)), 0);
+    let id = s.frames[1].sub_units[0];
+    let inspect = playback().unit_inspector(&s, id).unwrap();
+    let unit = s.sub_unit(id).unwrap();
+    let view = inspect(&s, unit, None, &mut || false).unwrap();
+    assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    assert_eq!(
+        &view.raw_bytes[..],
+        s.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    assert_eq!(
+        view.tree.find_by_path("show_frame").unwrap().value,
+        wire_codec::SyntaxValue::Bool(false)
+    );
+    assert!(
+        view.tree
+            .find_by_path("loop_filter.loop_filter_level")
+            .is_some()
+    );
+    assert!(
+        view.tree
+            .nodes
+            .iter()
+            .any(|n| n.coding == wire_codec::BitCoding::Arithmetic)
+    );
+    assert!(inspect(&s, unit, None, &mut || true).is_err());
+    check(cursor.decode_frame(&s, FrameId(2)), 2);
 }

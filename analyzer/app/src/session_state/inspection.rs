@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    ByteBacking, EntityAnchor, Expansion, InspectTarget, InspectView, PacketId,
+    ByteBacking, EntityAnchor, Expansion, InspectTarget, InspectView, PacketId, SubUnitId,
     inspect_lineage_node,
 };
 use wire_codec::NodeId;
@@ -42,6 +42,176 @@ fn codec_root(view: &InspectView, node: &wire_codec::SyntaxNode) -> bool {
     view.profile.codec_roots.contains(&node.name())
 }
 
+/// Unit trees use local coordinates. Keep the enclosing view and its
+/// selection intact for the return trip, even when the packet embeds units.
+pub(super) struct UnitBranch {
+    unit: SubUnitId,
+    focused: Option<usize>,
+    parent: Arc<InspectView>,
+    node: Option<NodeId>,
+    byte: Option<usize>,
+    domain: Option<crate::ByteDomain>,
+    scope: SyntaxScope,
+}
+
+impl SessionState {
+    pub fn detailed_unit(&self) -> Option<SubUnitId> {
+        self.unit_branch.as_ref().map(|b| b.unit)
+    }
+
+    /// A byte or field picked in an enclosing record can belong to a
+    /// different unit than the anchor used to navigate to this record.
+    pub fn syntax_unit(&self) -> Option<SubUnitId> {
+        if let Some(id) = self.detailed_unit() {
+            return Some(id);
+        }
+        let view = self.inspect_view.as_ref()?;
+        if self.packet_branch.is_some() {
+            return None;
+        }
+        let frame = self.session.frame(self.inspected_frame()?)?;
+        let picture = |id| {
+            self.session
+                .presentation()
+                .action_for_unit(id)
+                .is_some_and(|a| {
+                    !matches!(
+                        a.kind,
+                        analyzer_core::presentation::ActionKind::Configure(_)
+                    )
+                })
+        };
+        let anchor = self.selection.selected_sub_unit.filter(|&id| {
+            self.session
+                .sub_unit(id)
+                .is_some_and(|u| u.frame_id == frame.id)
+        });
+        let ByteBacking::StreamSlice { layer_range, .. } = &view.backing else {
+            return anchor.filter(|&id| picture(id));
+        };
+        let selected = self
+            .selection
+            .selected_byte_offset
+            .map(|byte| byte..byte.saturating_add(1))
+            .or_else(|| {
+                Some(
+                    view.tree
+                        .get(self.selection.selected_node_id?)?
+                        .span
+                        .byte_range(),
+                )
+            });
+        let mut sole = None;
+        let mut count = 0;
+        for &id in &frame.sub_units {
+            let range = &self.session.sub_unit(id)?.byte_range;
+            if range.start < layer_range.start || range.end > layer_range.end {
+                continue;
+            }
+            let coded = picture(id);
+            if let Some(local) = &selected
+                && !local.is_empty()
+                && local.start >= range.start - layer_range.start
+                && local.end <= range.end - layer_range.start
+                && (coded || anchor.is_some() || self.selection.selected_byte_offset.is_some())
+            {
+                return coded.then_some(id);
+            }
+            if coded {
+                count += 1;
+                sole = Some(id);
+            }
+        }
+        if self.selection.selected_byte_offset.is_some() {
+            return None;
+        }
+        match anchor {
+            Some(id) => picture(id).then_some(id),
+            None if count == 1 => sole,
+            None => None,
+        }
+    }
+
+    /// The hex view uses unit-local offsets while the detailed tree is open.
+    /// Keep the original parent unchanged through any number of focused reads.
+    pub fn unit_focus_byte(&self) -> Option<usize> {
+        let branch = self.unit_branch.as_ref()?;
+        let view = self.inspect_view.as_ref()?;
+        let byte = self.selection.selected_byte_offset?;
+        ((view.tree.output_budget_exhausted || branch.focused.is_some())
+            && branch.focused != Some(byte)
+            && byte < view.raw_bytes.len())
+        .then_some(byte)
+    }
+
+    pub fn show_unit_syntax(
+        &mut self,
+        id: SubUnitId,
+        view: InspectView,
+        focus: Option<usize>,
+    ) -> bool {
+        if !view.belongs_to(&self.session)
+            || self.syntax_unit() != Some(id)
+            || self.unit_branch.is_some() != focus.is_some()
+            || self.unit_focus_byte() != focus
+        {
+            return false;
+        }
+        let Some(unit) = self.session.sub_unit(id) else {
+            return false;
+        };
+        let ByteBacking::StreamSlice { layer_range, .. } = &view.backing else {
+            return false;
+        };
+        if view.target != unit.inspect_target
+            || layer_range != &unit.byte_range
+            || layer_range.len() != view.raw_bytes.len()
+        {
+            return false;
+        }
+        if let Some(branch) = &mut self.unit_branch {
+            branch.focused = focus;
+        } else {
+            let Some(parent) = self.inspect_view.take() else {
+                return false;
+            };
+            self.unit_branch = Some(UnitBranch {
+                unit: id,
+                focused: None,
+                parent,
+                node: self.selection.selected_node_id,
+                byte: self.selection.selected_byte_offset,
+                domain: self.byte_domain,
+                scope: self.syntax_scope,
+            });
+        }
+        self.selection.selected_node_id = view.tree.root().map(|n| n.id);
+        self.selection.selected_byte_offset = None;
+        self.inspect_error = view.error_message.clone();
+        self.inspect_view = Some(Arc::new(view));
+        self.byte_domain = Some(crate::ByteDomain::Media);
+        self.syntax_scope = SyntaxScope::default();
+        if let Some(byte) = focus {
+            self.select_byte_offset(byte);
+        }
+        self.refresh_watches();
+        true
+    }
+
+    pub fn leave_unit_syntax(&mut self) {
+        let Some(branch) = self.unit_branch.take() else {
+            return;
+        };
+        self.inspect_error = branch.parent.error_message.clone();
+        self.inspect_view = Some(branch.parent);
+        self.selection.selected_node_id = branch.node;
+        self.selection.selected_byte_offset = branch.byte;
+        self.byte_domain = branch.domain;
+        self.syntax_scope = branch.scope;
+        self.refresh_watches();
+    }
+}
+
 impl SessionState {
     /// The navigation anchor remains the HTTP record while a nested sample
     /// supplies the frame for timing, playback and diagnostic evidence.
@@ -62,7 +232,10 @@ impl SessionState {
                 id = view.tree.get(id)?.parent?;
             }
         });
-        let frame = nested
+        let frame = self
+            .detailed_unit()
+            .and_then(|id| self.session.sub_unit(id).map(|unit| unit.frame_id))
+            .or(nested)
             .or(self.selection.selected_frame)
             .or_else(|| self.session.packet(packet?)?.frame_id);
         (packet, frame)

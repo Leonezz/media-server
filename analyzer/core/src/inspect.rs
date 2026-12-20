@@ -24,6 +24,7 @@ pub struct InspectView {
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
     source: crate::SourceId,
+    revision: u64,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
     // Grafts only append nodes. A rejected node id is stable within this view.
@@ -128,6 +129,12 @@ impl ByteBacking {
 }
 
 impl InspectView {
+    /// A background inspection is for one exact snapshot. Even a new
+    /// revision of the same stream may have changed the indexed selection.
+    pub fn belongs_to(&self, session: &AnalysisSession) -> bool {
+        self.source == session.source_id && self.revision == session.revision
+    }
+
     pub fn new(
         session: &AnalysisSession,
         target: InspectTarget,
@@ -150,6 +157,7 @@ impl InspectView {
 
         let mut view = InspectView {
             source: session.source_id,
+            revision: session.revision,
             blocked_ranges: Default::default(),
             expansion: session
                 .queries()

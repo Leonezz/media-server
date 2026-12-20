@@ -158,6 +158,7 @@ impl BitstreamView {
                 )
                 .into_owned()
             })
+            .or_else(|| tab.inspect_error.clone())
             .or_else(|| view.error_message.clone())
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
         // One coverage summary drives every view. A failed parse never claims validation.
@@ -173,7 +174,7 @@ impl BitstreamView {
                 .into_owned();
             }
             let failed = summary.decode == analyzer_core::DecodeState::Failed;
-            match (ranges > 0, summary.coverage.budget_exhausted, failed) {
+            let coverage = match (ranges > 0, summary.coverage.budget_exhausted, failed) {
                 (true, true, false) => {
                     t!("bitstream_partial_both", entries = entries, ranges = ranges)
                 }
@@ -200,8 +201,12 @@ impl BitstreamView {
                 }
                 (false, _, false) => t!("bitstream_partial_budget"),
                 (false, _, true) => t!("bitstream_partial_budget_failed"),
+            };
+            if tab.detailed_unit().is_some() {
+                format!("{} {coverage}", t!("bitstream_unit_focus_help"))
+            } else {
+                coverage.into_owned()
             }
-            .into_owned()
         });
 
         let min_body = if self.compact {

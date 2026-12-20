@@ -49,7 +49,7 @@ pub(crate) enum VideoIssue {
     #[context(from = fabric_vp9::Vp9Error)]
     #[error("{}", vp9_failure(.0).1)]
     Vp9,
-    #[context(from = vp8_decoder::DecodeError)]
+    #[context(from = codec_vp8::decode::DecodeError)]
     #[error("{}", vp8_failure(.0).1)]
     Vp8,
     #[context(from = rusty_h265::Error)]
@@ -184,11 +184,25 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
 }
 
 fn vp8_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use vp8_decoder::DecodeError;
+    use codec_vp8::decode::DecodeError;
     match find_source::<DecodeError>(source) {
         Some(DecodeError::NeedKeyframe) => ("vp8.keyframe", "Missing VP8 reference picture"),
-        Some(DecodeError::Truncated) => ("vp8.truncated", "Truncated VP8 partition"),
-        Some(DecodeError::Unsupported(_)) => (
+        Some(DecodeError::Cancelled) => ("video.cancelled", "Video seek cancelled"),
+        Some(
+            DecodeError::Truncated
+            | DecodeError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+            | DecodeError::Header(
+                codec_vp8::errors::Vp8CodecError::EmptyFrame
+                | codec_vp8::errors::Vp8CodecError::Wire(wire_codec::WireCodecError::UnexpectedEof {
+                    ..
+                }),
+            ),
+        ) => ("vp8.truncated", "Truncated VP8 partition"),
+        Some(
+            DecodeError::Dimensions { .. }
+            | DecodeError::ColorSpace
+            | DecodeError::Header(codec_vp8::errors::Vp8CodecError::InvalidVersion(_)),
+        ) => (
             "vp8.unsupported",
             "Unsupported VP8 version, color space or dimensions",
         ),
@@ -332,6 +346,36 @@ fn aac_failure(source: &ContextError) -> (Reason, &'static str) {
 mod tests {
     use super::*;
     use yams_diagnostics::DiagnosticReport;
+
+    #[test]
+    fn vp8_replay_preserves_partition_errors_and_frame_identity() {
+        use codec_vp8::decode::{CaptureMode, Decoded, Decoder, FrameRequest};
+        use wire_codec::{WireCodecError, WireDecodeWith};
+        // An interframe declares five control bytes. Only two follow.
+        let bytes = &[0xb1, 0, 0, 0x55, 0x66][..];
+        let mut decoder = Decoder::new();
+        let Err(cause) = Decoded::decode_with_exact(
+            bytes,
+            FrameRequest {
+                decoder: &mut decoder,
+                origin: (),
+                capture: CaptureMode::None,
+                cancelled: &mut || false,
+            },
+        ) else {
+            panic!("accepted a short control partition")
+        };
+        let error = VideoIssue::from(cause).at(FrameId(7), "picture.replay");
+        assert_eq!(error.frame_id(), FrameId(7));
+        assert_eq!(error.stage(), "picture.replay");
+        assert!(matches!(
+            find_source::<WireCodecError>(&error),
+            Some(WireCodecError::UnexpectedEof { .. })
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "vp8.truncated");
+        assert!(error.to_string().contains("Truncated VP8 partition"));
+    }
 
     #[test]
     fn hevc_replay_keeps_the_backend_cause_and_projects_only_its_category() {

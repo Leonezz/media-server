@@ -1,42 +1,53 @@
 //! VP8 playback. The track owns decode order. Reference slots are updated
 //! even for pictures which do not emit a display event.
 use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, MediaFrame, SubUnitId,
+    AnalysisSession, FrameId, MediaFrame,
     presentation::{ActionKind, PictureId},
 };
 use analyzer_playback::regions::{PictureUse, PictureUses};
 use analyzer_playback::{BlockMap, DecodedVideoFrame, VideoError, frame::YuvMatrix};
-use vp8_decoder::Picture;
+use codec_vp8::decode::{CaptureMode, Component, Decoded, Decoder, FrameRequest, Picture};
+use wire_codec::WireDecodeWith;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Replay, Seek, start},
+    replay::{Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 
 mod blocks;
 use blocks::Observation;
 
-// The upstream decoder does not expose macroblock decisions. Share its
-// tables, transforms, predictors and loop filters. The instrumented driver
-// and boolean reader are tied to the exact workspace dependency version.
-#[path = "../vendor/vp8-decoder/driver.rs"]
-mod driver;
-#[path = "../vendor/vp8-decoder/residual.rs"]
-mod inverse;
-
 #[derive(Default)]
 pub(crate) struct Vp8Decoder {
-    replay: Option<Box<Replay<driver::Decoder>>>,
+    replay: Option<Box<Replay<Decoder<PictureId>>>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Origin {
-    record: FrameId,
-    picture: PictureId,
-    unit: SubUnitId,
-    key: bool,
-    shown: bool,
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &analyzer_core::SubUnit,
+    focus: Option<usize>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_core::InspectView, VideoError> {
+    if unit.kind != analyzer_inputs::units::VP8_FRAME {
+        return Err(
+            VideoIssue::Invalid("Expected an indexed VP8 frame").at(unit.frame_id, "vp8.inspect")
+        );
+    }
+    crate::replay::inspect_unit::<Decoder<()>>(
+        session,
+        unit,
+        focus,
+        cancelled,
+        |decoder, _, input, stop| {
+            input.read::<Decoded<()>, _, _>(FrameRequest {
+                decoder,
+                origin: (),
+                capture: CaptureMode::None,
+                cancelled: stop,
+            })
+        },
+    )
 }
 
 impl PictureDecoder for Vp8Decoder {
@@ -121,10 +132,10 @@ impl Vp8Decoder {
             session,
             target,
             observe_from: target.id,
-            bounded: matches!(
-                request,
-                Request::References | Request::Display(DecodePurpose::Analysis)
-            ),
+            goal: ReplayGoal::Picture(match request {
+                Request::References => DecodePurpose::Analysis,
+                Request::Display(purpose) => purpose,
+            }),
         };
         let mut output = Output::default();
         seek.run(
@@ -141,7 +152,7 @@ impl Vp8Decoder {
     }
 
     fn push(
-        decoder: &mut driver::Decoder,
+        decoder: &mut Decoder<PictureId>,
         s: &AnalysisSession,
         record: &MediaFrame,
         selected: Option<Request>,
@@ -160,37 +171,57 @@ impl Vp8Decoder {
             .sub_unit(*unit)
             .filter(|u| u.kind == analyzer_inputs::units::VP8_FRAME && u.frame_id == id)
             .ok_or("Missing VP8 payload")?;
-        let origin = Origin {
-            record: id,
-            picture,
-            unit: unit.id,
-            key: record.kind == FrameKind::VideoKey,
-            shown: action.display.is_some(),
+        let capture = match selected {
+            Some(Request::Display(DecodePurpose::Preview(_))) if action.display.is_some() => {
+                CaptureMode::Samples
+            }
+            Some(Request::Display(DecodePurpose::Analysis)) if action.display.is_some() => {
+                CaptureMode::Blocks
+            }
+            _ => CaptureMode::None,
         };
         let bytes = s.source.slice_bytes(unit.byte_range.clone())?;
-        let mut observation = match selected {
-            Some(Request::References) => Some(Observation::new(origin, false)),
-            Some(Request::Display(purpose))
-                if origin.shown && purpose != DecodePurpose::Thumbnail =>
-            {
-                Some(Observation::new(
-                    origin,
-                    matches!(purpose, DecodePurpose::Preview(_)),
-                ))
-            }
-            _ => None,
-        };
-        let output = decoder.decode(&bytes, origin, &mut observation, cancelled)?;
+        let decoded = Decoded::decode_with_exact(
+            bytes,
+            FrameRequest {
+                decoder,
+                origin: picture,
+                capture,
+                cancelled,
+            },
+        )?;
         if selected == Some(Request::References) {
-            let map = observation.ok_or("Missing VP8 reference evidence")?;
+            let mut references = Vec::new();
+            for (previous, used) in decoded
+                .references
+                .prior
+                .into_iter()
+                .zip(decoded.references.used)
+            {
+                if used {
+                    let id = previous.ok_or("Missing VP8 prediction reference")?;
+                    if !references.contains(&id) {
+                        references.push(id);
+                    }
+                }
+            }
             return Ok(Output {
                 display: None,
-                usage: Some(map.usage()?),
+                usage: Some(PictureUse {
+                    picture,
+                    references,
+                }),
             });
         }
-        let display = match (output, selected) {
-            (Some(picture), Some(Request::Display(_))) => {
-                Some(display(record, picture, observation))
+        let display = match (decoded.picture, selected) {
+            (Some(pixels), Some(Request::Display(_))) if action.display.is_some() => {
+                let observation = decoded.inspection.map(|inspection| Observation {
+                    unit: unit.id,
+                    picture,
+                    references: decoded.references,
+                    inspection,
+                });
+                Some(display(record, &pixels, observation))
             }
             _ => None,
         };
@@ -203,28 +234,20 @@ impl Vp8Decoder {
 
 fn display(
     record: &MediaFrame,
-    picture: Picture<'_>,
+    picture: &Picture,
     observation: Option<Observation>,
 ) -> DecodedVideoFrame {
-    fn plane(src: &[u8], stride: usize, width: u32, height: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(width as usize * height as usize);
-        for row in src.chunks_exact(stride).take(height as usize) {
-            out.extend_from_slice(&row[..width as usize]);
-        }
-        out
-    }
-    let (width, height) = (picture.width, picture.height);
-    let (cw, ch) = (picture.chroma_width(), picture.chroma_height());
+    let plane = |c| picture.visible(c).flatten().copied().collect();
     DecodedVideoFrame {
-        blocks: observation.map(|o| BlockMap::new(o.into_map(width, height))),
+        blocks: observation.map(BlockMap::new),
         block_error: None,
         source_bit_depth: 8,
         matrix: YuvMatrix::Bt601,
-        width,
-        height,
-        y_plane: plane(picture.y, picture.y_stride, width, height),
-        u_plane: plane(picture.u, picture.uv_stride, cw, ch),
-        v_plane: plane(picture.v, picture.uv_stride, cw, ch),
+        width: picture.width,
+        height: picture.height,
+        y_plane: plane(Component::Y),
+        u_plane: plane(Component::U),
+        v_plane: plane(Component::V),
         pts_ms: record.pts_ms,
         label: format!("{} (VP8)", record.summary),
     }

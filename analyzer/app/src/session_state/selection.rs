@@ -603,6 +603,7 @@ impl SessionState {
     }
 
     pub fn refresh_inspect_view(&mut self) {
+        self.leave_unit_syntax();
         self.packet_branch = None;
         self.watched_fields.clear();
         self.selection.selected_node_id = None;

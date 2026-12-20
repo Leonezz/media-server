@@ -20,7 +20,7 @@ use fabric_vp9::{
 
 use crate::{
     errors::VideoIssue,
-    replay::{Display, Replay, Seek, start},
+    replay::{Display, Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -169,7 +169,9 @@ impl Vp9Decoder {
             observe_from: display
                 .filter(|_| capture != Capture::Off)
                 .map_or(target.id, |d| d.record),
-            bounded: selection.is_none_or(|(_, p)| p == DecodePurpose::Analysis),
+            goal: ReplayGoal::Picture(
+                selection.map_or(DecodePurpose::Analysis, |(_, purpose)| purpose),
+            ),
         };
         let mut output = Output::default();
         let mut observation = None;

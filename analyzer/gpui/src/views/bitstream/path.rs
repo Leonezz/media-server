@@ -40,25 +40,29 @@ impl BitstreamView {
                         item = item
                             .text_color(colors::field())
                             .font_weight(gpui::FontWeight::SEMIBOLD);
-                        span_readout = Some(if node.span.effective_bits == 0 {
-                            t!("hex_derived").into_owned()
-                        } else if let Some(byte) =
-                            projection.to_display(node.span.start.byte as usize)
-                        {
-                            format!(
-                                "{} · 0x{byte:06X}:{} · {} bit",
-                                projection.domain.label(),
-                                node.span.start.bit,
-                                node.span.effective_bits
-                            )
-                        } else {
-                            t!(
-                                "bitstream_no_offset",
-                                domain = projection.domain.label(),
-                                bit = node.span.effective_bits
-                            )
-                            .into_owned()
-                        });
+                        span_readout = Some(
+                            if node.span.effective_bits == 0
+                                && node.coding != wire_codec::BitCoding::Arithmetic
+                            {
+                                t!("hex_derived").into_owned()
+                            } else if let Some(byte) =
+                                projection.to_display(node.span.start.byte as usize)
+                            {
+                                format!(
+                                    "{} · 0x{byte:06X}:{} · {} bit",
+                                    projection.domain.label(),
+                                    node.span.start.bit,
+                                    node.span.effective_bits
+                                )
+                            } else {
+                                t!(
+                                    "bitstream_no_offset",
+                                    domain = projection.domain.label(),
+                                    bit = node.span.effective_bits
+                                )
+                                .into_owned()
+                            },
+                        );
                     }
                     breadcrumb = breadcrumb.child(item);
                 }

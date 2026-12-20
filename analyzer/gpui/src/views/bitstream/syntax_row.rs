@@ -95,7 +95,9 @@ pub(super) fn render_syntax_row(
     } else {
         node.meaning.as_deref().unwrap_or("").to_owned()
     };
-    let pos = if bits == 0 {
+    let pos = if bits == 0 && node.coding == wire_codec::BitCoding::Arithmetic {
+        t!("bitstream_arithmetic").into_owned()
+    } else if bits == 0 {
         t!("bitstream_derived").into()
     } else {
         format!("{offset} · {length} · {bits} bits")

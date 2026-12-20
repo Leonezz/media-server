@@ -1,12 +1,13 @@
 //! Walk only complete records of one track and continuity interval. The
 //! provider owns its decoder and chooses the action at which to stop.
 use analyzer_core::{
-    AnalysisSession, FrameId, MediaFrame, SourceId, TrackId,
-    presentation::{ActionKind, DecodeActionId, PictureId, Sample},
+    AnalysisSession, ByteBacking, FrameId, InspectView, MediaFrame, SourceId, SubUnit, TrackId,
+    presentation::{ActionKind, DecodeAction, DecodeActionId, PictureId, Sample},
 };
 use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS, VideoError};
 
 use crate::errors::VideoIssue;
+use wire_codec::{InspectOptions, WireCodecError, WireDecodeWith, WireInspectWith};
 
 pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
     a.track == b.track
@@ -99,12 +100,19 @@ pub(super) struct Replay<D> {
     decoder: D,
 }
 
+pub(super) enum ReplayGoal {
+    Picture(DecodePurpose),
+    /// Inspect only the selected unit. A damaged prefix is useful evidence,
+    /// but it must never become a checkpoint or a reference for playback.
+    UnitSyntax,
+}
+
 pub(super) struct Seek<'a> {
     pub session: &'a AnalysisSession,
     pub target: &'a MediaFrame,
     /// Force replay of a redisplayed picture if it must be inspected.
     pub observe_from: FrameId,
-    pub bounded: bool,
+    pub goal: ReplayGoal,
 }
 
 impl Seek<'_> {
@@ -119,12 +127,25 @@ impl Seek<'_> {
             session,
             target,
             observe_from,
-            bounded,
+            goal,
         } = self;
+        let syntax = matches!(goal, ReplayGoal::UnitSyntax);
+        let bounded = matches!(
+            goal,
+            ReplayGoal::UnitSyntax | ReplayGoal::Picture(DecodePurpose::Analysis)
+        );
         let fail = |msg| VideoIssue::Invalid(msg).at(target.id, "picture.seek");
-        let key = start(session, target.id).ok_or_else(|| {
-            fail("Missing keyframe in this configuration and continuity interval")
-        })?;
+        let key = match start(session, target.id) {
+            Some(id) => id,
+            // A cold codec can still read the independent fields of a
+            // missing-reference instruction or an incomplete first key.
+            None if syntax => target.id,
+            None => {
+                return Err(fail(
+                    "Missing keyframe in this configuration and continuity interval",
+                ));
+            }
+        };
         if observe_from < key || observe_from > target.id {
             return Err(fail(
                 "Reconstruction is outside the current keyframe interval",
@@ -172,7 +193,9 @@ impl Seek<'_> {
             }
             let result = (|| {
                 let record = session.frame(id).ok_or("Missing picture record")?;
-                if record.is_corrupted || record.is_error_propagated {
+                if (record.is_corrupted || record.is_error_propagated)
+                    && !(syntax && id == target.id)
+                {
                     return Err("Damaged data. A new keyframe is required".into());
                 }
                 if record.codec != target.codec || !continuous(key_sample, sample(session, id)) {
@@ -202,6 +225,127 @@ impl Seek<'_> {
         *cursor = Some(replay);
         Ok(())
     }
+}
+
+/// On a cold, bounded replay only the requested unit uses a tracing cursor.
+/// A failed target still returns its syntax prefix and precise diagnostics.
+/// A failed prerequisite cannot establish the context for that target.
+pub(super) struct SyntaxInput<'a> {
+    session: &'a AnalysisSession,
+    unit: &'a SubUnit,
+    selected: bool,
+    focus: Option<usize>,
+}
+
+impl SyntaxInput<'_> {
+    pub fn read<T, C, E>(self, ctx: C) -> Result<Option<InspectView>, VideoIssue>
+    where
+        T: WireDecodeWith<C, Error = E> + WireInspectWith<C, Error = E>,
+        E: From<WireCodecError> + Into<VideoIssue> + std::fmt::Display,
+    {
+        let range = self.unit.byte_range.clone();
+        let bytes = self.session.source.slice_bytes(range.clone())?;
+        if !self.selected {
+            T::decode_with_exact(bytes, ctx).map_err(Into::into)?;
+            return Ok(None);
+        }
+        let options = match self.focus {
+            Some(byte) => InspectOptions::new().with_arithmetic_focus(byte),
+            None => InspectOptions::default(),
+        };
+        let report = T::inspect_bytes_with_options(bytes.clone(), ctx, options);
+        let error = report.parsed.err().map(|e| {
+            e.into()
+                .at(self.unit.frame_id, "picture.inspect")
+                .to_string()
+        });
+        let backing = ByteBacking::StreamSlice {
+            outer_range: range.clone(),
+            layer_range: range,
+        };
+        Ok(Some(InspectView::new(
+            self.session,
+            self.unit.inspect_target,
+            &self.unit.label,
+            backing,
+            bytes,
+            report.tree,
+            error,
+        )))
+    }
+}
+
+/// Resolve the action owner first. In AV1 a tile can be in a later record,
+/// and in a superframe the requested member may be hidden or redisplayed.
+pub(super) fn inspect_unit<D: Default>(
+    session: &AnalysisSession,
+    unit: &SubUnit,
+    focus: Option<usize>,
+    cancelled: &mut dyn FnMut() -> bool,
+    mut read: impl FnMut(
+        &mut D,
+        &DecodeAction,
+        SyntaxInput<'_>,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<Option<InspectView>, VideoIssue>,
+) -> Result<InspectView, VideoError> {
+    let invalid =
+        || VideoIssue::Invalid("Missing indexed picture unit").at(unit.frame_id, "picture.inspect");
+    let graph = session.presentation();
+    let action = graph.action_for_unit(unit.id).ok_or_else(invalid)?;
+    let target = session.frame(action.record).ok_or_else(invalid)?;
+    if session.sub_unit(unit.id) != Some(unit)
+        || target.track_id != action.track
+        || focus.is_some_and(|byte| byte >= unit.byte_range.len())
+    {
+        return Err(invalid());
+    }
+    let seek = Seek {
+        session,
+        target,
+        observe_from: target.id,
+        goal: ReplayGoal::UnitSyntax,
+    };
+    let mut selected = None;
+    seek.run(&mut None, cancelled, &mut None, |decoder, record, stop| {
+        for a in graph.actions_for_record(record.id) {
+            if matches!(a.kind, ActionKind::Configure(_)) {
+                continue;
+            }
+            if let ActionKind::Unresolved(reason) = a.kind
+                && a.id != action.id
+            {
+                return Err(reason.into());
+            }
+            for &id in &a.units {
+                if stop() {
+                    return Err(VideoIssue::Cancelled);
+                }
+                let current = session.sub_unit(id).ok_or("Missing prerequisite unit")?;
+                let owner = session
+                    .frame(current.frame_id)
+                    .ok_or("Missing unit owner")?;
+                if owner.track_id != target.track_id
+                    || owner.codec != target.codec
+                    || (id != unit.id && (owner.is_corrupted || owner.is_error_propagated))
+                {
+                    return Err("Invalid picture unit history".into());
+                }
+                let input = SyntaxInput {
+                    session,
+                    unit: current,
+                    selected: id == unit.id,
+                    focus,
+                };
+                if let Some(view) = read(decoder, a, input, stop)? {
+                    selected = Some(view);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    selected.ok_or_else(invalid)
 }
 
 #[cfg(test)]

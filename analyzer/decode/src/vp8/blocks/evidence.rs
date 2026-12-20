@@ -1,150 +1,131 @@
-//! Read one 4×4 transform from the observed token stream. Replaying it
-//! against the captured prediction inputs must reproduce all sixteen
-//! pre-filter samples, including coded padding at the picture edge.
+//! Convert a verified sample and its original predictor reads to presentation values.
 use analyzer_playback::{
-    dependencies::Point,
+    dependencies::{Point, ReadRole, SampleRead},
     model::BlockRect,
     reconstruction::{
         Component, DcGroup, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
     },
-    regions::{EvidenceError, SampleEvidence, SampleStage},
+    regions::{EvidenceError, PredictorInputs, SampleEvidence, SampleStage},
 };
-use vp8_decoder::{
-    idct,
-    tables::{B_PRED, SPLITMV, ZIGZAG},
-};
+use codec_vp8::decode::{Component as Plane, ProbeError, SCAN, Tap};
 
-use super::{
-    super::{
-        driver::{FrameBuf, Plane},
-        inverse::residual,
-    },
-    Observation,
-};
+use super::Observation;
 
-pub(super) fn plane(frame: &FrameBuf, c: Component) -> &Plane {
-    match c {
-        Component::Y => &frame.y,
-        Component::Cb => &frame.u,
-        Component::Cr => &frame.v,
-    }
+fn unsigned(values: [u8; 16]) -> Vec<u16> {
+    values.into_iter().map(u16::from).collect()
 }
-
-fn window(plane: &Plane, rect: BlockRect) -> Vec<u16> {
-    let start = rect.y as usize * plane.w + rect.x as usize;
-    (0..16)
-        .map(|i| u16::from(plane.data[start + i / 4 * plane.w + i % 4]))
-        .collect()
+fn signed(values: [i16; 16]) -> Vec<i32> {
+    values.into_iter().map(i32::from).collect()
 }
-
-fn dequant(raw: &[i16], factors: [i32; 2]) -> [i16; 16] {
-    std::array::from_fn(|i| (i32::from(raw[i]) * factors[usize::from(i != 0)]) as i16)
-}
-
-fn signed(values: &[i16]) -> Vec<i32> {
-    values.iter().copied().map(i32::from).collect()
+fn scan(start: usize) -> Vec<u16> {
+    SCAN[start..].iter().map(|&i| i as u16).collect()
 }
 
 impl Observation {
     pub(super) fn trace(
         &self,
-        point: Point,
+        (x, y): Point,
         component: Component,
     ) -> Result<SampleEvidence, EvidenceError> {
-        let (block, index) = self.at(point).ok_or(EvidenceError::OutsidePicture)?;
-        let samples = self.samples.as_ref().ok_or(EvidenceError::Budget)?;
-        let raw = samples.raw.get(index).ok_or(EvidenceError::Unverified)?;
-        let mb = &block.mb;
-        let dq = self.quantizer(mb);
-        let (x, y) = component.point(point);
-        let rect = BlockRect {
-            x: x / 4 * 4,
-            y: y / 4 * 4,
-            width: 4,
-            height: 4,
+        let plane = match component {
+            Component::Y => Plane::Y,
+            Component::Cb => Plane::U,
+            Component::Cr => Plane::V,
         };
-        let selected = (y % 4 * 4 + x % 4) as usize;
-        let (base, side, factors) = match component {
-            Component::Y => (0, 4, dq.y1),
-            Component::Cb => (16, 2, dq.uv),
-            Component::Cr => (20, 2, dq.uv),
-        };
-        let b = (base + (y / 4 % side) * side + x / 4 % side) as usize;
-        let levels = &raw[16 * b..16 * b + 16];
-        let mut coeffs = dequant(levels, factors);
-        let separate_dc = component == Component::Y && !matches!(mb.y_mode, B_PRED | SPLITMV);
-        let dc = (separate_dc && block.skip != Some(true)).then(|| {
-            let y2 = dequant(&raw[384..], dq.y2);
-            let mut routed = [0; 256];
-            idct::inverse_wht(&y2, &mut routed);
-            coeffs[0] = routed[16 * b];
-            DcGroup {
-                scan_to_raster: ZIGZAG.map(|x| x as u16).to_vec(),
-                levels: signed(&raw[384..]),
-                hadamard: routed.iter().step_by(16).copied().map(i32::from).collect(),
-                dequantized: signed(&y2),
-                selected: b,
-            }
+        let (_, block) = self
+            .inspection
+            .block_at(x, y)
+            .ok_or(EvidenceError::OutsidePicture)?;
+        let sample = self.inspection.sample(x, y, plane).map_err(|e| match e {
+            ProbeError::Outside => EvidenceError::OutsidePicture,
+            ProbeError::NoSamples => EvidenceError::Budget,
+            ProbeError::MissingReference => EvidenceError::MissingReference,
+            ProbeError::Mismatch => EvidenceError::Unverified,
+        })?;
+        let dc = sample.second_order.map(|group| DcGroup {
+            scan_to_raster: scan(0),
+            levels: signed(group.levels),
+            hadamard: signed(group.dc),
+            dequantized: signed(group.scaled),
+            selected: sample.transform,
         });
         let source = if block.skip == Some(true) {
             ResidualSource::Skip
-        } else if levels.iter().all(|&v| v == 0) && coeffs[0] == 0 {
+        } else if sample.levels == [0; 16] && sample.scaled[0] == 0 {
             ResidualSource::Uncoded
         } else {
             ResidualSource::Coded(Box::new(Transform {
                 kind: TransformKind::Dct,
-                qp: Some(i32::from(dq.q)),
+                qp: Some(i32::from(block.quantizer.index)),
                 scan: Scan::Zigzag,
-                scan_to_raster: ZIGZAG[usize::from(separate_dc)..]
-                    .iter()
-                    .map(|&i| i as u16)
-                    .collect(),
-                levels: signed(levels),
-                dequantized: Some(signed(&coeffs)),
+                scan_to_raster: scan(usize::from(dc.is_some())),
+                levels: signed(sample.levels),
+                dequantized: Some(signed(sample.scaled)),
                 before_modification: None,
             }))
         };
 
-        let (predictor, inputs) = self.predict(samples, mb, point, component, rect)?;
-        let residual = residual(&coeffs).to_vec();
-        let pre_filter = window(plane(&samples.before, component), rect);
-        if (0..16).any(|i| {
-            (i32::from(predictor[i]) + residual[i]).clamp(0, 255) != i32::from(pre_filter[i])
-        }) {
-            return Err(EvidenceError::Unverified);
+        let mut inputs = PredictorInputs {
+            component,
+            note: None,
+            prediction: None,
+            picture: match block.reference() {
+                Some(slot) => Some(
+                    self.references.prior[slot as usize].ok_or(EvidenceError::MissingReference)?,
+                ),
+                None => None,
+            },
+            motion: self.motion((x, y), plane),
+            reads: Vec::with_capacity(sample.reads.len()),
+            defaults: Vec::new(),
+            source_patch: sample.integer.map(unsigned),
+        };
+        for read in sample.reads {
+            let role = match read.kind {
+                Tap::Top => ReadRole::Top,
+                Tap::Left => ReadRole::Left,
+                Tap::Corner => ReadRole::Corner,
+                Tap::Center => ReadRole::Center,
+                Tap::Filter(weights) => ReadRole::Fir(weights),
+            };
+            let value = u16::from(read.value);
+            if let Some(at) = read.position {
+                let mut mapped = SampleRead::new(at, value, role);
+                mapped.extended_from = read.extended_from;
+                inputs.reads.push(mapped);
+            } else {
+                inputs.defaults.push((role, value));
+            }
         }
-        let filtered = samples
+        let stages = sample
             .filtered
-            .as_deref()
-            .ok_or(EvidenceError::Unverified)?;
-        let output = window(plane(filtered, component), rect);
-        let mut stages = Vec::new();
-        // An adjacent macroblock can also filter the boundary. Use the
-        // frame-level switch rather than assuming a local zero means bypass.
-        if self.filter && (!self.simple || component == Component::Y) {
-            stages.push(SampleStage {
-                name: if self.simple {
+            .into_iter()
+            .map(|values| SampleStage {
+                name: if self.inspection.simple {
                     "Simple loop filter"
                 } else {
                     "Normal loop filter"
                 },
-                values: output,
-            });
-        } else if output != pre_filter {
-            return Err(EvidenceError::Unverified);
-        }
+                values: unsigned(values),
+            })
+            .collect();
         Ok(SampleEvidence {
             fields: Vec::new(),
             resampling: None,
             input_error: None,
-            selected,
+            selected: sample.selected,
             block: ReconstructionBlock {
-                rect,
+                rect: BlockRect {
+                    x: sample.origin.0,
+                    y: sample.origin.1,
+                    width: 4,
+                    height: 4,
+                },
                 source,
                 dc,
-                predictor,
-                residual,
-                pre_filter,
+                predictor: unsigned(sample.prediction),
+                residual: signed(sample.residual),
+                pre_filter: unsigned(sample.before),
             },
             inputs: vec![inputs],
             stages,

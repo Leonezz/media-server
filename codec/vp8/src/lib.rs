@@ -3,9 +3,12 @@
 //! - **RFC 6386 §9.1 & §9.2**: Uncompressed frame tag, keyframe sync start code (`0x9D 0x01 0x2A`),
 //!   14-bit dimensions & upscaling factors, `color_space` / `clamping_type`, O(1) [`frame::Vp8FrameHeader::inspect`],
 //!   and zero-copy [`frame::Vp8Frame`]
+//! - **RFC 6386 §§5–19**: stateful picture reconstruction and sample evidence with the optional `decode` feature
 //! - **WebM / ISO-BMFF / Enhanced FLV**: [`vpcc::VpCodecConfigurationRecord`] and [`vpcc::VpcCFullBox`] (`vpcC` v1)
 
 pub mod bool_decoder;
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod errors;
 pub mod frame;
 pub mod vpcc;
@@ -144,10 +147,48 @@ mod tests {
                 assert!(rest.is_empty());
                 let field = traced.tree.find_by_path("compressed_partitions").unwrap();
                 assert_eq!(field.span.byte_range(), 10..cut);
+                let control = traced
+                    .tree
+                    .find_by_path("compressed_partitions.control_partition")
+                    .unwrap();
+                assert_eq!(control.span.byte_range(), 10..14);
+                let color = traced
+                    .tree
+                    .find_by_path("control_partition.symbols.color_space")
+                    .unwrap();
+                assert_eq!(color.value, wire_codec::SyntaxValue::Bool(false));
+                assert_eq!(color.span.start, BitPos::from_byte(10));
+                let clamp = traced
+                    .tree
+                    .find_by_path("control_partition.symbols.clamping")
+                    .unwrap();
+                assert_eq!(clamp.value, wire_codec::SyntaxValue::Bool(false));
+                assert_eq!(clamp.span.start, color.span.end);
+                assert_eq!(
+                    traced.tree.node_at_bit(BitPos::from_byte(10)),
+                    BitHit::Node(clamp.id)
+                );
+                let tail = traced
+                    .tree
+                    .find_by_path("control_partition.symbols.coder_tail")
+                    .unwrap();
+                assert_eq!(tail.span.start, clamp.span.end);
+                assert_eq!(tail.span.end, BitPos::from_byte(14));
                 assert_eq!(
                     traced.tree.node_at_bit(BitPos::new(13, 7)),
-                    BitHit::Node(field.id)
+                    BitHit::Node(tail.id)
                 );
+                if cut > 14 {
+                    let tokens = traced
+                        .tree
+                        .find_by_path("compressed_partitions.token_partitions")
+                        .unwrap();
+                    assert_eq!(tokens.span.byte_range(), 14..cut);
+                    assert_eq!(
+                        traced.tree.node_at_bit(BitPos::from_byte(14)),
+                        BitHit::Node(tokens.id)
+                    );
+                }
                 assert_eq!(
                     traced
                         .parsed
