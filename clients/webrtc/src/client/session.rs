@@ -155,17 +155,6 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         controls: Option<mpsc::Receiver<C>>,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         let (target, http) = self.prepare_signaling(url)?;
-        self.run_session_prepared(target, http, media, controls)
-            .await
-    }
-
-    pub(super) async fn run_session_prepared<M: Media, C: Into<WebRtcControl> + Send>(
-        &self,
-        target: Url,
-        http: Arc<HttpClient<B>>,
-        media: M,
-        controls: Option<mpsc::Receiver<C>>,
-    ) -> WebRtcClientResult<WebRtcSessionReport> {
         // OPTIONS, POST and answer processing share a signaling deadline.
         // Keep the resource owner outside this timeout so an incomplete
         // response body still results in exactly one bounded DELETE.

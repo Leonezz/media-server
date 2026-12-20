@@ -54,6 +54,10 @@ impl<'a> Dialer<'a> {
         port: u16,
         tap: &mut T,
     ) -> ClientUtilsResult<ConnectedStream> {
+        let tls_cfg = self
+            .tls
+            .map(ClientTlsConfig::build_rustls_config)
+            .transpose()?;
         let start = Instant::now();
         let deadline = tokio::time::Instant::now()
             .checked_add(self.timeout)
@@ -82,11 +86,11 @@ impl<'a> Dialer<'a> {
                 }),
             );
         }
-        let stream = if let Some(tls) = self.tls {
+        let stream = if let Some(rustls_cfg) = tls_cfg {
             let tls = stage(
                 deadline,
                 DialStage::Tls,
-                RustlsClientStream::connect_with_tap(tcp, host, tls.build_rustls_config(), tap),
+                RustlsClientStream::connect_with_tap(tcp, host, rustls_cfg, tap),
             )
             .await?;
             TransportStream::Tls(Box::new(tls))

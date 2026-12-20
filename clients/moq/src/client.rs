@@ -25,13 +25,14 @@ use moq_formats::{
         params::{AuthToken, GroupOrder, SubscriptionFilter},
     },
 };
-use moq_proto::{tls::MoqCertVerification, underlay_engine::MoqUnderlayKind};
+use moq_proto::underlay_engine::MoqUnderlayKind;
 use tokio::{sync::mpsc, time};
 
 use self::control::{PendingControls, SetupOutcome, await_setup_with_controls};
 use crate::{
     engine::{MoqFetchBatch, MoqPublishMode, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
+    url::MoqTargetUrl,
 };
 
 impl MoqSessionMode {
@@ -105,6 +106,47 @@ impl From<ClientControl> for MoqControl {
     }
 }
 
+/// Server certificate verification policy for outbound [`MoqClient`] QUIC / WebTransport connections.
+#[derive(Debug, Clone, Default)]
+pub enum MoqCertVerification {
+    /// Standard X.509 chain verification against the operating system's native root store.
+    #[default]
+    SystemRoots,
+    /// Standard X.509 chain verification against the supplied [`rustls::RootCertStore`].
+    RootStore(Arc<rustls::RootCertStore>),
+    /// Pin the server leaf certificate's SHA-256 digest against one or more 64-character hex digests.
+    PinnedSha256Hex(Vec<String>),
+    /// Disable server certificate verification (explicit opt-in for local testing / diagnostics only).
+    SkipVerification,
+}
+
+impl From<moq_proto::tls::MoqCertVerification> for MoqCertVerification {
+    fn from(value: moq_proto::tls::MoqCertVerification) -> Self {
+        match value {
+            moq_proto::tls::MoqCertVerification::RootStore(roots) => Self::RootStore(roots),
+            moq_proto::tls::MoqCertVerification::PinnedSha256Hex(hashes) => {
+                Self::PinnedSha256Hex(hashes)
+            }
+            moq_proto::tls::MoqCertVerification::SkipVerification => Self::SkipVerification,
+        }
+    }
+}
+
+impl MoqCertVerification {
+    pub(crate) fn resolve(&self) -> MoqClientResult<moq_proto::tls::MoqCertVerification> {
+        Ok(match self {
+            Self::SystemRoots => moq_proto::tls::MoqCertVerification::RootStore(
+                client_utils::tls::try_system_root_store()?,
+            ),
+            Self::RootStore(roots) => moq_proto::tls::MoqCertVerification::RootStore(roots.clone()),
+            Self::PinnedSha256Hex(hashes) => {
+                moq_proto::tls::MoqCertVerification::PinnedSha256Hex(hashes.clone())
+            }
+            Self::SkipVerification => moq_proto::tls::MoqCertVerification::SkipVerification,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MoqClientConfig {
     pub session: client_utils::sink::SessionOptions,
@@ -131,7 +173,7 @@ impl Default for MoqClientConfig {
         Self {
             session: Default::default(),
             underlay: MoqUnderlayPreference::AutoUrl,
-            cert_verification: MoqCertVerification::SkipVerification,
+            cert_verification: MoqCertVerification::SystemRoots,
             sni_server_name_override: None,
             bind_address: None,
             auth: None,
@@ -159,6 +201,12 @@ impl MoqClientConfig {
     /// Configure standard X.509 CA chain verification against `roots`.
     pub fn with_root_store(mut self, roots: Arc<rustls::RootCertStore>) -> Self {
         self.cert_verification = MoqCertVerification::RootStore(roots);
+        self
+    }
+
+    /// Explicitly disable server certificate verification (local testing / diagnostics only).
+    pub fn insecure(mut self) -> Self {
+        self.cert_verification = MoqCertVerification::SkipVerification;
         self
     }
 }
@@ -248,15 +296,17 @@ impl<T: WireTap> MoqClient<T> {
         sink: S,
         mut control_rx: Option<mpsc::Receiver<C>>,
     ) -> MoqClientResult<MoqSessionReport> {
+        let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
         let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
+        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullSubscribe {
             want_video: self.config.want_video,
             want_audio: self.config.want_audio,
             filter: self.config.subscription_filter,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let session = match await_setup_with_controls(
             setup_deadline,
@@ -264,7 +314,7 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(url, mode, setup_deadline),
+            self.bind_and_connect(target, mode, cert_verification, setup_deadline),
         )
         .await?
         {
@@ -285,19 +335,24 @@ impl<T: WireTap> MoqClient<T> {
         start: Location,
         end: Location,
     ) -> MoqClientResult<MoqFetchBatch> {
+        let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
+        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullFetch {
             track_name: track_name.to_owned(),
             start,
             end,
             group_order: self.config.group_order,
         };
-        let setup_deadline = self.setup_deadline()?;
         let stage = mode.setup_stage();
         let mut session = time::timeout_at(
             time::Instant::from_std(setup_deadline),
-            self.config
-                .session
-                .until_cancelled(self.bind_and_connect(url, mode, setup_deadline)),
+            self.config.session.until_cancelled(self.bind_and_connect(
+                target,
+                mode,
+                cert_verification,
+                setup_deadline,
+            )),
         )
         .await
         .map_err(|_| MoqClientError::Timeout(stage))??;
@@ -330,11 +385,13 @@ impl<T: WireTap> MoqClient<T> {
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
         keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
     ) -> MoqClientResult<MoqSessionReport> {
+        let target = MoqTargetUrl::parse(url)?;
+        let setup_deadline = self.setup_deadline()?;
+        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::Push {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
         };
-        let setup_deadline = self.setup_deadline()?;
         let mut controls = PendingControls::default();
         let mut session = match await_setup_with_controls(
             setup_deadline,
@@ -342,7 +399,7 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            self.bind_and_connect(url, mode, setup_deadline),
+            self.bind_and_connect(target, mode, cert_verification, setup_deadline),
         )
         .await?
         {
@@ -351,5 +408,31 @@ impl<T: WireTap> MoqClient<T> {
         };
         let result = session.publish(frame_rx, control_rx, keyframe_req_tx).await;
         session.finish_report(result, 0).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_urls_are_rejected_before_tls_root_loading_or_socket_setup() {
+        let client = MoqClient::default();
+        let (tx, rx) = mpsc::channel(1);
+        let pull_err = client.pull("http://127.0.0.1/moq/live/s", tx, None).await;
+        assert!(matches!(pull_err, Err(MoqClientError::InvalidUrl(_))));
+
+        let push_err = client.push("://bad", rx, None).await;
+        assert!(matches!(push_err, Err(MoqClientError::ParseTarget(_))));
+
+        let fetch_err = client
+            .fetch(
+                "rtmp://127.0.0.1/live/s",
+                "video",
+                Location::ZERO,
+                Location::ZERO,
+            )
+            .await;
+        assert!(matches!(fetch_err, Err(MoqClientError::InvalidUrl(_))));
     }
 }

@@ -6,8 +6,7 @@ use client_utils::{
     tap::NoopTap,
     tls::ClientTlsConfig,
 };
-use moq_client::client::MoqUnderlayPreference;
-use moq_proto::tls::MoqCertVerification;
+use moq_client::client::{MoqCertVerification, MoqUnderlayPreference};
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::Deserialize;
@@ -211,40 +210,31 @@ pub fn parse_headers(raw_headers: &[String]) -> ClientResult<Vec<(String, String
     Ok(out)
 }
 
-fn native_root_certs() -> &'static [CertificateDer<'static>] {
-    static NATIVE_CERTS: std::sync::OnceLock<Vec<CertificateDer<'static>>> =
-        std::sync::OnceLock::new();
-    NATIVE_CERTS.get_or_init(|| rustls_native_certs::load_native_certs().certs)
-}
-
 pub fn load_root_cert_store(ca_cert: Option<&Path>) -> ClientResult<Arc<RootCertStore>> {
-    static DEFAULT_ROOT_STORE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
-    if ca_cert.is_none() {
-        return Ok(DEFAULT_ROOT_STORE
-            .get_or_init(|| {
-                let mut roots = RootCertStore::empty();
-                for cert in native_root_certs() {
-                    let _ = roots.add(cert.clone());
-                }
-                Arc::new(roots)
-            })
-            .clone());
+    let Some(path) = ca_cert else {
+        return Ok(client_utils::tls::try_system_root_store()?);
+    };
+    let mut roots = (*client_utils::tls::system_root_store_or_empty()).clone();
+    let iter = CertificateDer::pem_file_iter(path)
+        .ctx(ClientError::Certificate, |_| frame!("client.read_ca_cert"))?;
+    let mut added = 0usize;
+    for (index, item) in iter.enumerate() {
+        let cert = item.ctx(ClientError::Certificate, |_| {
+            frame!("client.parse_ca_cert", entry = index + 1)
+        })?;
+        roots.add(cert).ctx(ClientError::Certificate, |_| {
+            frame!("client.add_ca_cert", entry = index + 1)
+        })?;
+        added += 1;
     }
-    let mut roots = RootCertStore::empty();
-    for cert in native_root_certs() {
-        let _ = roots.add(cert.clone());
-    }
-    if let Some(path) = ca_cert {
-        let iter = CertificateDer::pem_file_iter(path)
-            .ctx(ClientError::Certificate, |_| frame!("client.read_ca_cert"))?;
-        for (index, item) in iter.enumerate() {
-            let cert = item.ctx(ClientError::Certificate, |_| {
-                frame!("client.parse_ca_cert", entry = index + 1)
-            })?;
-            roots.add(cert).ctx(ClientError::Certificate, |_| {
-                frame!("client.add_ca_cert", entry = index + 1)
-            })?;
-        }
+    if added == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "CA certificate file contained no PEM certificates",
+        ))
+        .ctx(ClientError::Certificate, |_| {
+            frame!("client.parse_ca_cert").with_reason(reason!("client.empty_ca_cert"))
+        });
     }
     Ok(Arc::new(roots))
 }
@@ -252,6 +242,9 @@ pub fn load_root_cert_store(ca_cert: Option<&Path>) -> ClientResult<Arc<RootCert
 pub fn build_tls_config(global: &GlobalOpts) -> ClientResult<ClientTlsConfig> {
     if global.insecure {
         return Ok(ClientTlsConfig::insecure());
+    }
+    if global.ca_cert.is_none() {
+        return Ok(ClientTlsConfig::default());
     }
     let roots = load_root_cert_store(global.ca_cert.as_deref())?;
     Ok(ClientTlsConfig::with_roots(roots))
@@ -283,6 +276,9 @@ pub fn build_moq_cert_verification(
     }
     if !hashes.is_empty() {
         return Ok(MoqCertVerification::PinnedSha256Hex(hashes));
+    }
+    if global.ca_cert.is_none() {
+        return Ok(MoqCertVerification::SystemRoots);
     }
     let roots = load_root_cert_store(global.ca_cert.as_deref())?;
     Ok(MoqCertVerification::RootStore(roots))
@@ -797,5 +793,29 @@ mod tests {
                 assert!(!rendered.contains(secret), "{url}: {rendered}");
             }
         }
+    }
+
+    #[test]
+    fn tls_and_moq_verification_default_to_system_roots_and_reject_empty_ca_pem() {
+        let default_opts = GlobalOpts::default();
+        let tls = build_tls_config(&default_opts).unwrap();
+        assert!(matches!(
+            tls.verification,
+            client_utils::tls::TlsCertVerification::SystemRoots
+        ));
+
+        let moq = build_moq_cert_verification(&default_opts, &[]).unwrap();
+        assert!(matches!(moq, MoqCertVerification::SystemRoots));
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty_pem = dir.path().join("empty.pem");
+        std::fs::write(&empty_pem, b"").unwrap();
+        let err = build_tls_config(&GlobalOpts {
+            ca_cert: Some(empty_pem),
+            ..default_opts
+        })
+        .unwrap_err();
+        assert!(matches!(err, ClientError::Certificate(_)), "{err:?}");
+        assert!(err.public_message().contains("client.empty_ca_cert"));
     }
 }
