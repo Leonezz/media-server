@@ -1,0 +1,614 @@
+//! Position tracking for arithmetic coders. The codec owns the probability
+//! model, refill window, validation and normalization. A symbol owns the
+//! bits shifted out during normalization, never the lookahead it shares
+//! with later symbols. A valid symbol can therefore occupy zero bits.
+use std::{collections::HashMap, sync::Arc};
+
+use super::{
+    BitCoding, BitOrder, BitPos, BitSpan, FieldSpec, NodeId, NodeStatus, ScopeSpec, SyntaxTree,
+    SyntaxValue, tree::SyntaxTreeBuilder,
+};
+
+#[derive(crate::WireSchema)]
+#[wire(name = "symbols")]
+#[wire_transient(earlier_symbols)]
+#[wire_transient(coder_tail)]
+struct Symbols;
+
+/// Detached from the byte cursor because partitions can be decoded in
+/// interleaved order. Return it to the same cursor with finish_partition.
+/// The ordinary path carries only a null pointer.
+#[derive(Default)]
+#[must_use]
+pub struct ArithmeticTrace(Option<Box<Partition>>);
+
+// First visible node and occurrence count for each unindexed sibling name.
+// A first id of zero denotes an earlier child represented by a folded range.
+type Occurrences = HashMap<(Option<NodeId>, &'static str), (usize, u32)>;
+
+struct Partition {
+    // Child readers share the root's options. The allocation identifies this
+    // inspection even when two inputs have the same field ids and lengths.
+    owner: Arc<super::InspectOptions>,
+    focus: usize,
+    earlier: Occurrences,
+    parent: NodeId,
+    start_byte: u32,
+    limit: usize,
+    pos: usize,
+    builder: SyntaxTreeBuilder,
+    failure: Option<NodeStatus>,
+}
+
+/// Opaque handle for a group of symbols, closed by [ArithmeticTrace::exit].
+#[must_use]
+pub struct SymbolScope(Option<(NodeId, usize, usize)>);
+
+impl ArithmeticTrace {
+    pub(super) fn new(
+        owner: &Arc<super::InspectOptions>,
+        parent: NodeId,
+        start: usize,
+        len: usize,
+        input_len: usize,
+    ) -> Self {
+        let focus = owner
+            .arithmetic_focus
+            .filter(|&byte| byte < input_len)
+            .unwrap_or_default();
+        Self(Some(Box::new(Partition {
+            owner: Arc::clone(owner),
+            focus: focus.saturating_sub(start).saturating_mul(8),
+            earlier: Occurrences::new(),
+            parent,
+            start_byte: start as u32,
+            limit: len.saturating_mul(8),
+            pos: 0,
+            builder: SyntaxTreeBuilder::with_root(Symbols::SCHEMA.root, BitOrder::Msb0),
+            failure: None,
+        })))
+    }
+
+    #[inline]
+    fn active(&mut self) -> Option<&mut Partition> {
+        self.0
+            .as_deref_mut()
+            .filter(|p| p.failure.is_none() && !p.builder.output_omitted())
+    }
+
+    /// Group symbols at their actual read position, e.g. one transform.
+    pub fn enter(&mut self, scope: ScopeSpec, index: Option<u32>) -> SymbolScope {
+        SymbolScope(self.active().map(|p| {
+            p.prepare_node();
+            // Folding can renumber nodes. An open scope keeps its stack depth.
+            let depth = p.builder.scope_path().0.len();
+            p.builder
+                .enter_scope(scope.descriptor(), index, pos(p.pos), BitOrder::Msb0);
+            (p.parent, depth, p.pos)
+        }))
+    }
+
+    pub fn exit(&mut self, scope: SymbolScope) {
+        if let (Some(p), Some((parent, depth, start))) = (&mut self.0, scope.0) {
+            if p.parent != parent || p.pos < start {
+                p.trace_error("symbol scope belongs to another partition");
+                return;
+            }
+            if let Some(&id) = p.builder.scope_path().0.get(depth) {
+                p.builder
+                    .exit_scope(id, pos(p.pos), width(p.pos - start), p.failure);
+            }
+        }
+    }
+
+    /// Record the typed decoded value at the cumulative normalized bit count
+    /// relative to the partition. Report exhaustion on the first read that
+    /// needs unavailable input, even when the implementation pads its window.
+    #[inline]
+    pub fn symbol(
+        &mut self,
+        field: FieldSpec,
+        value: SyntaxValue,
+        end_bits: usize,
+        exhausted: bool,
+    ) {
+        if let Some(p) = self.active() {
+            p.record(field, value, end_bits, exhausted);
+        }
+    }
+
+    /// Mark a semantic constraint on the most recent matching field.
+    pub fn invalid(&mut self, field: FieldSpec, message: &'static str) {
+        if let Some(p) = self.active() {
+            p.builder.invalidate_field(field, message.to_owned());
+            p.failure = Some(NodeStatus::Invalid);
+        }
+    }
+
+    pub(super) fn belongs_to(&self, owner: &Arc<super::InspectOptions>) -> bool {
+        self.0.as_ref().is_none_or(|p| Arc::ptr_eq(&p.owner, owner))
+    }
+
+    pub(super) fn finish(self) -> Option<(NodeId, u32, SyntaxTree)> {
+        let mut p = *self.0?;
+        if p.focus != 0 && p.focus >= p.limit && p.failure.is_none() && !p.builder.output_omitted()
+        {
+            // A previous tile must not consume the selected tile's budget.
+            p.fold_prefix();
+        }
+        if p.failure.is_none() && p.pos < p.limit && !p.builder.output_omitted() {
+            let span = p.span(p.limit);
+            let bytes = span.byte_range();
+            p.builder.push_node(
+                Symbols::F.coder_tail.descriptor(),
+                None,
+                span,
+                BitCoding::Blob,
+                SyntaxValue::BytesRange {
+                    start: bytes.start as u32,
+                    len: bytes.len() as u32,
+                },
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        let result = match p.failure {
+            Some(NodeStatus::Truncated) => Err("truncated arithmetic partition"),
+            Some(_) => Err("invalid arithmetic partition"),
+            None => Ok(()),
+        };
+        let mut tree = p.builder.finish(pos(p.limit), width(p.limit), result).tree;
+        // Repeated syntax elements (e.g. a run of coefficient decisions)
+        // have unambiguous paths, including the first occurrence.
+        index_repetitions(&mut tree, p.earlier);
+        Some((p.parent, p.start_byte, tree))
+    }
+}
+
+fn pos(bits: usize) -> BitPos {
+    BitPos::from_total_bits(0, bits)
+}
+
+fn width(bits: usize) -> u32 {
+    u32::try_from(bits).unwrap_or(u32::MAX)
+}
+
+impl Partition {
+    // Keep at least three quarters of the node budget available for the
+    // selected byte, its enclosing scopes, and subsequent symbols. No history
+    // is buffered outside the bounded tree. The default path never folds.
+    fn prepare_node(&mut self) {
+        if self.pos < self.focus && self.builder.last_id().index() >= super::tree::MAX_NODES / 4 {
+            self.fold_prefix();
+        }
+    }
+
+    fn fold_prefix(&mut self) {
+        let (scopes, nodes) = self.builder.scope_path();
+        let mut compact = SyntaxTreeBuilder::with_root(Symbols::SCHEMA.root, BitOrder::Msb0);
+        let mut earlier = Occurrences::new();
+        // Every open scope owns a contiguous prefix ending exactly at the
+        // next open scope (or the current bit). Retain the original starts.
+        for (depth, &id) in scopes.iter().enumerate() {
+            let scope = &nodes[id.index()];
+            let parent = if depth == 0 {
+                NodeId(0)
+            } else {
+                compact.enter_scope(scope.desc, scope.index, scope.span.start, BitOrder::Msb0)
+            };
+            let stop = scopes.get(depth + 1).map_or(nodes.len(), |i| i.index());
+            let children = &nodes[id.index() + 1..stop];
+            if children.is_empty() {
+                continue;
+            }
+            let mut count = 0u32;
+            for (&(old, name), &(_, n)) in &self.earlier {
+                if old == Some(id) {
+                    earlier.insert((Some(parent), name), (0, n));
+                }
+            }
+            for n in children {
+                let skipped = match n.value {
+                    SyntaxValue::OmittedRange {
+                        start_index,
+                        end_index,
+                        ..
+                    } => {
+                        count = count.saturating_add(end_index - start_index);
+                        continue;
+                    }
+                    SyntaxValue::Group => 0,
+                    _ => 1,
+                };
+                count = count.saturating_add(skipped);
+                if n.parent == Some(id) && n.index.is_none() {
+                    let item = earlier.entry((Some(parent), n.desc.name)).or_default();
+                    item.1 = item.1.saturating_add(1);
+                }
+            }
+            let start = scope.span.start;
+            let end = nodes.get(stop).map_or(pos(self.pos), |n| n.span.start);
+            let span = BitSpan {
+                start,
+                end,
+                bit_order: BitOrder::Msb0,
+                effective_bits: width((end.to_wire_bits() - start.to_wire_bits()) as usize),
+            };
+            compact.push_node(
+                Symbols::F.earlier_symbols.descriptor(),
+                None,
+                span,
+                BitCoding::Group,
+                SyntaxValue::OmittedRange {
+                    start_index: 0,
+                    end_index: count,
+                    total: count,
+                },
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        self.earlier = earlier;
+        self.builder = compact;
+    }
+
+    fn trace_error(&mut self, message: &'static str) {
+        self.builder
+            .push_diagnostic(NodeId(0), self.span(self.pos), message.into());
+        self.failure = Some(NodeStatus::Invalid);
+    }
+
+    fn span(&self, end: usize) -> BitSpan {
+        BitSpan {
+            start: pos(self.pos),
+            end: pos(end),
+            effective_bits: width(end - self.pos),
+            bit_order: BitOrder::Msb0,
+        }
+    }
+
+    fn record(&mut self, field: FieldSpec, value: SyntaxValue, end: usize, exhausted: bool) {
+        if end < self.pos {
+            self.trace_error("non-monotonic arithmetic symbol position");
+            return;
+        }
+        self.prepare_node();
+        let truncated = exhausted || end > self.limit;
+        let end = if truncated { self.limit } else { end };
+        let span = self.span(end);
+        self.pos = end;
+        let (value, status) = if truncated {
+            (SyntaxValue::Incomplete, NodeStatus::Truncated)
+        } else {
+            (value, NodeStatus::Ok)
+        };
+        let id = self.builder.push_node(
+            field.descriptor(),
+            None,
+            span,
+            BitCoding::Arithmetic,
+            value,
+            None,
+            status,
+        );
+        if truncated {
+            self.failure = Some(status);
+            self.builder
+                .push_diagnostic(id, span, "truncated arithmetic symbol".into());
+        }
+    }
+}
+
+fn index_repetitions(tree: &mut SyntaxTree, mut seen: Occurrences) {
+    for i in 1..tree.nodes.len() {
+        let node = &tree.nodes[i];
+        if node.index.is_some() {
+            continue;
+        }
+        let (first, count) = seen
+            .entry((node.parent, node.desc.name))
+            .or_insert((i, 0u32));
+        if *count != 0 {
+            if *count == 1 && *first != 0 {
+                tree.nodes[*first].index = Some(0);
+            }
+            tree.nodes[i].index = Some(*count);
+        }
+        *count = count.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BitHit, ByteCursor, ByteReader, InspectByteReader, WireCodecError};
+    use bytes::Bytes;
+
+    #[derive(crate::WireSchema)]
+    #[wire_transient(header)]
+    #[wire_transient(data)]
+    #[wire_scope(block)]
+    #[wire_transient(token)]
+    struct Packet;
+
+    fn read(c: &mut impl ByteCursor, end: usize) -> Result<u8, WireCodecError> {
+        let f = Packet::F;
+        let header = c.u8(f.header)?;
+        let (_, mut a) = c.take_partition(f.data, Some(0), 2)?;
+        let (_, mut b) = c.take_partition(f.data, Some(1), 1)?;
+        let block = a.enter(f.block, Some(3));
+        a.symbol(f.token, SyntaxValue::Bool(false), 0, false);
+        b.symbol(f.token, SyntaxValue::Int(-1), 2, false);
+        a.symbol(f.token, SyntaxValue::UInt(17), end, end > 16);
+        a.exit(block);
+        c.finish_partition(b);
+        c.finish_partition(a);
+        if end > 16 {
+            return Err(WireCodecError::eof_bits(end, 16));
+        }
+        Ok(header)
+    }
+
+    #[test]
+    fn interleaved_partitions_have_physical_offsets_even_for_shared_bits() {
+        let bytes = Bytes::from_static(&[0x15, 0x4e, 0x0e, 0, 0xff]);
+        for end in [11, 17] {
+            let mut plain = ByteReader::new(bytes.clone());
+            let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, bytes.clone());
+            let normal = read(&mut plain, end);
+            let result = read(&mut traced, end);
+            let (report, suffix) = traced.finish_prefix(result);
+            assert_eq!(plain.into_inner(), suffix);
+            assert_eq!(&suffix[..], &[0xff]);
+            assert_eq!(report.parsed.as_ref().ok(), normal.as_ref().ok());
+            let t = report.tree;
+            let first = t.find_by_path("data[0].symbols.block[3].token[0]").unwrap();
+            assert_eq!(first.coding, BitCoding::Arithmetic);
+            assert_eq!(first.value, SyntaxValue::Bool(false));
+            assert_eq!(first.span.effective_bits, 0);
+            let next = t.find_by_path("block[3].token[1]").unwrap();
+            assert_eq!(next.span.start, BitPos::new(1, 0));
+            assert_eq!(t.node_at_bit(BitPos::new(2, 2)), BitHit::Node(next.id));
+            let other = t.find_by_path("data[1].symbols.token").unwrap();
+            assert_eq!(other.span.start, BitPos::new(3, 0));
+            assert_eq!(other.value, SyntaxValue::Int(-1));
+            if end == 11 {
+                assert_eq!(report.parsed.unwrap(), 0x15);
+                assert_eq!(next.span.end, BitPos::new(2, 3));
+                let tail = t.find_by_path("data[0].symbols.coder_tail").unwrap();
+                assert_eq!(tail.span.start, next.span.end);
+                assert_eq!(tail.span.end, BitPos::new(3, 0));
+                assert!(t.diagnostics.is_empty());
+            } else {
+                assert!(matches!(
+                    report.parsed,
+                    Err(WireCodecError::UnexpectedEof { .. })
+                ));
+                assert_eq!(next.status, NodeStatus::Truncated);
+                assert_eq!(next.span.end, BitPos::new(3, 0));
+                assert_eq!(t.diagnostics[0].span, next.span);
+                assert_eq!(t.nodes[0].status, NodeStatus::Truncated);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_offsets_in_another_reader_cannot_steal_a_partition() {
+        let mut a = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0x80]));
+        let mut b = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0]));
+        let (_, mut first) = a.take_partition(Packet::F.data, None, 1).unwrap();
+        let (_, second) = b.take_partition(Packet::F.data, None, 1).unwrap();
+        first.symbol(Packet::F.token, SyntaxValue::Bool(true), 1, false);
+        b.finish_partition(first);
+        b.finish_partition(second);
+        let report = b.finish_exact(Ok::<_, WireCodecError>(1));
+        assert_eq!(report.parsed.unwrap(), 1);
+        assert_eq!(report.tree.diagnostics.len(), 1);
+        assert!(report.tree.find_by_path("data.symbols.token").is_none());
+        assert!(
+            report
+                .tree
+                .find_by_path("data.symbols.coder_tail")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bounded_partition_preserves_raw_bytes_and_never_borrows_the_suffix() {
+        use bytes::Buf;
+        fn read_scoped(
+            c: &mut impl ByteCursor,
+            len: usize,
+        ) -> Result<(Bytes, Bytes), WireCodecError> {
+            let f = Packet::F;
+            c.u8(f.header)?;
+            c.sub_bytes_with_raw(f.block, len, |child| {
+                let (data, mut trace) = child.take_partition(f.data, None, 2)?;
+                trace.symbol(f.token, SyntaxValue::UInt(7), 3, false);
+                child.finish_partition(trace);
+                assert_eq!(child.remaining(), 0);
+                Ok(data)
+            })
+        }
+        let data = Bytes::from_static(&[0x42, 0xe0, 0x0b, 0x99]);
+        for split in 0..=data.len() {
+            for len in [1, 2, 4] {
+                let mut plain = ByteReader::new(crate::tests::split_buffer(&data, split));
+                let mut cursor = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+                let expected = read_scoped(&mut plain, len);
+                let actual = read_scoped(&mut cursor, len);
+                let (report, rest) = cursor.finish_prefix(actual);
+                let mut suffix = plain.into_inner();
+                assert_eq!(rest, suffix.copy_to_bytes(suffix.remaining()));
+                assert_eq!(rest, data.slice(if len == 4 { 1 } else { len + 1 }..));
+                if len == 2 {
+                    let raw = data.slice(1..3);
+                    assert_eq!(expected.unwrap(), (raw.clone(), raw.clone()));
+                    assert_eq!(report.parsed.unwrap(), (raw.clone(), raw));
+                    let node = report
+                        .tree
+                        .find_by_path("block.data.symbols.token")
+                        .unwrap();
+                    assert_eq!(node.span.start, BitPos::new(1, 0));
+                    assert_eq!(node.span.end, BitPos::new(1, 3));
+                    assert_eq!(
+                        report.tree.node_at_bit(node.span.start),
+                        BitHit::Node(node.id)
+                    );
+                } else {
+                    assert!(matches!(
+                        expected,
+                        Err(WireCodecError::UnexpectedEof { .. })
+                    ));
+                    assert!(matches!(
+                        report.parsed,
+                        Err(WireCodecError::UnexpectedEof { .. })
+                    ));
+                    let path = if len == 1 { "block.data" } else { "block" };
+                    let node = report.tree.find_by_path(path).unwrap();
+                    assert_eq!(node.status, NodeStatus::Truncated);
+                    assert_eq!(node.span.byte_range(), 1..if len == 1 { 2 } else { 4 });
+                    assert_eq!(report.tree.diagnostics[0].span, node.span);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inconsistent_symbol_coordinates_are_diagnostic_only() {
+        let mut c =
+            InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0xf0, 0x00]));
+        let f = Packet::F;
+        let (_, mut a) = c.take_partition(f.data, Some(0), 1).unwrap();
+        let (_, mut b) = c.take_partition(f.data, Some(1), 1).unwrap();
+        a.symbol(f.token, SyntaxValue::UInt(15), 4, false);
+        let block = a.enter(f.block, None);
+        a.symbol(f.token, SyntaxValue::UInt(1), 2, false);
+        b.exit(block);
+        c.finish_partition(a);
+        c.finish_partition(b);
+        let report = c.finish_exact(Ok::<_, WireCodecError>(42));
+        assert_eq!(report.parsed.unwrap(), 42);
+        assert_eq!(report.tree.diagnostics.len(), 2);
+        assert_eq!(report.tree.diagnostics[0].span.start, BitPos::new(0, 4));
+        assert_eq!(report.tree.diagnostics[1].span.start, BitPos::new(1, 0));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("data[0].symbols.token")
+                .unwrap()
+                .span
+                .effective_bits,
+            4
+        );
+    }
+
+    #[test]
+    fn a_late_byte_keeps_its_nested_scope_and_global_symbol_index() {
+        let bytes = Bytes::from(vec![0x55; 20_001]);
+        let f = Packet::F;
+        let trace = |options| {
+            let mut c = InspectByteReader::new_root_with_options(
+                Packet::SCHEMA.root,
+                bytes.clone(),
+                options,
+            );
+            let head = c.u8(f.header).unwrap();
+            for index in 0..2 {
+                let (_, mut a) = c.take_partition(f.data, Some(index), 10_000).unwrap();
+                let outer = a.enter(f.block, None);
+                a.symbol(f.token, SyntaxValue::UInt(0), 0, false);
+                a.exit(outer);
+                let outer = a.enter(f.block, None);
+                let inner = a.enter(f.block, Some(7));
+                for i in 0..80_000 {
+                    a.symbol(f.token, SyntaxValue::UInt(i as u64), i + 1, false);
+                }
+                a.exit(inner);
+                a.exit(outer);
+                c.finish_partition(a);
+            }
+            c.finish_exact(Ok::<_, WireCodecError>(head))
+        };
+        let plain = trace(crate::InspectOptions::default());
+        assert!(plain.tree.output_budget_exhausted);
+        let byte = 19_001;
+        let selected = trace(crate::InspectOptions::default().with_arithmetic_focus(byte));
+        assert_eq!(selected.parsed.unwrap(), plain.parsed.unwrap());
+        let tree = selected.tree;
+        assert!(tree.has_omitted_ranges());
+        assert!(!tree.output_budget_exhausted);
+        assert!(tree.diagnostics.is_empty());
+        assert!(tree.nodes.len() < 32 * 1024);
+        let path = "data[1].symbols.block[1].block[7].token[72000]";
+        let token = tree.find_by_path(path).unwrap();
+        assert_eq!(token.value, SyntaxValue::UInt(72_000));
+        assert_eq!(token.span.start, BitPos::from_byte(byte));
+        assert_eq!(tree.node_at_bit(token.span.start), BitHit::Node(token.id));
+        assert_eq!(tree.node_path(token.id), path);
+        let retained = tree
+            .nodes
+            .iter()
+            .filter(|n| n.coding == BitCoding::Arithmetic)
+            .count();
+        assert_eq!(tree.omitted_entry_count() + retained as u64, 160_002);
+        let mut ends = vec![None; tree.nodes.len()];
+        for node in &tree.nodes[1..] {
+            let i = node.parent.unwrap().index();
+            let cursor = ends[i].get_or_insert(tree.nodes[i].span.start);
+            assert_eq!(*cursor, node.span.start, "{}", tree.node_path(node.id));
+            *cursor = node.span.end;
+        }
+        for (node, end) in tree.nodes.iter().zip(ends) {
+            if let Some(end) = end {
+                assert_eq!(end, node.span.end, "{}", tree.node_path(node.id));
+            }
+        }
+    }
+
+    #[test]
+    fn a_focus_past_an_error_keeps_the_actual_failing_symbol() {
+        let mut cursor = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            Bytes::from(vec![0; 4097]),
+            crate::InspectOptions::new().with_arithmetic_focus(4096),
+        );
+        let (_, mut part) = cursor.take_partition(Packet::F.data, None, 4096).unwrap();
+        let block = part.enter(Packet::F.block, None);
+        for end in 1..=25_001 {
+            part.symbol(Packet::F.token, SyntaxValue::UInt(0), end, false);
+        }
+        part.invalid(Packet::F.token, "invalid token");
+        part.exit(block);
+        cursor.finish_partition(part);
+        let (report, rest) =
+            cursor.finish_prefix(Err::<(), _>(WireCodecError::InvalidData("bad packet")));
+        assert!(report.parsed.is_err());
+        assert_eq!(&rest[..], &[0]);
+        let tree = report.tree;
+        let bad = tree
+            .find_by_path("data.symbols.block.token[25000]")
+            .unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(bad.span.start, BitPos::new(3125, 0));
+        assert_eq!(tree.node_at_bit(bad.span.start), BitHit::Node(bad.id));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, bad.id);
+        assert_eq!(tree.diagnostics[0].span, bad.span);
+    }
+
+    #[test]
+    fn partition_budget_preserves_prefix_and_never_rejects_a_packet() {
+        let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0xff]));
+        let (_, mut part) = c.take_partition(Packet::F.data, None, 1).unwrap();
+        for _ in 0..40_000 {
+            part.symbol(Packet::F.token, SyntaxValue::UInt(0), 0, false);
+        }
+        c.finish_partition(part);
+        let report = c.finish_exact(Ok::<_, WireCodecError>(42));
+        assert_eq!(report.parsed.unwrap(), 42);
+        assert!(report.tree.output_budget_exhausted);
+        assert!(report.tree.find_by_path("data.symbols.token[0]").is_some());
+        assert_eq!(report.tree.diagnostics.len(), 1);
+    }
+}

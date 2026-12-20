@@ -1,4 +1,4 @@
-//! Options controlling bounded syntax tree materialization for repeated table entries.
+//! Options controlling bounded syntax tree materialization.
 
 /// Default number of entries materialized inline before omitting remaining table entries.
 pub const DEFAULT_TABLE_INLINE_LIMIT: usize = 64;
@@ -72,6 +72,8 @@ impl TableSelection {
 pub struct InspectOptions {
     pub table_inline_limit: usize,
     pub table_selections: Vec<TableSelection>,
+    /// Original input byte to prioritize when tracing arithmetic partitions.
+    pub arithmetic_focus: Option<usize>,
 }
 
 impl Default for InspectOptions {
@@ -79,6 +81,7 @@ impl Default for InspectOptions {
         Self {
             table_inline_limit: DEFAULT_TABLE_INLINE_LIMIT,
             table_selections: Vec::new(),
+            arithmetic_focus: None,
         }
     }
 }
@@ -87,6 +90,13 @@ impl InspectOptions {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep a window covering this byte by folding already decoded symbols
+    /// into counted ranges. Offsets are relative to the original input.
+    pub fn with_arithmetic_focus(mut self, byte: usize) -> Self {
+        self.arithmetic_focus = Some(byte);
+        self
     }
 
     #[inline]

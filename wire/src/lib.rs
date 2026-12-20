@@ -22,14 +22,14 @@ pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
 pub use byte_writer::ByteWriter;
 pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::{
-    BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos, BitReadCursor,
-    BitSpan, ByteCursor, ComputedSpec, Coverage, DEFAULT_TABLE_INLINE_LIMIT, DelimitedFields,
-    DisplayHint, FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError, InspectBitReader,
-    InspectByteReader, InspectLabel, InspectOptions, InspectReport, InspectTextReader, NodeId,
-    NodeStatus, PendingNode, PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema,
-    SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, TableSelection,
-    TableWindow, TextCursor, TextInspect, TextInspectWith, WireInspect, WireInspectWith,
-    inspect_rbsp, subslice_byte_range,
+    ArithmeticTrace, BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos,
+    BitReadCursor, BitSpan, ByteCursor, ComputedSpec, Coverage, DEFAULT_TABLE_INLINE_LIMIT,
+    DelimitedFields, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError,
+    InspectBitReader, InspectByteReader, InspectLabel, InspectOptions, InspectReport,
+    InspectTextReader, NodeId, NodeStatus, PendingNode, PlainTextReader, RbspBitCursor, ScopeSpec,
+    ScopeTarget, StructSchema, SymbolScope, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode,
+    SyntaxTree, SyntaxValue, TableSelection, TableWindow, TextCursor, TextInspect, TextInspectWith,
+    WireInspect, WireInspectWith, inspect_rbsp, subslice_byte_range,
 };
 pub use nalu::NaluPackaging;
 pub use traits::{

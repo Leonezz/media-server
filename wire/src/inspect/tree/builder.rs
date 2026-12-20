@@ -357,6 +357,47 @@ impl SyntaxTreeBuilder {
         NodeStatus::Invalid
     }
 
+    pub(in crate::inspect) fn last_id(&self) -> NodeId {
+        self.tree
+            .nodes
+            .last()
+            .expect("a traced cursor always has a root")
+            .id
+    }
+
+    pub(in crate::inspect) fn scope_path(&self) -> (&[NodeId], &[SyntaxNode]) {
+        (&self.scope_stack, &self.tree.nodes)
+    }
+
+    pub(in crate::inspect) fn mount_partition(
+        &mut self,
+        parent: NodeId,
+        start: u32,
+        mut tree: SyntaxTree,
+    ) {
+        let Some(node) = self.tree.nodes.get_mut(parent.index()).filter(|node| {
+            node.span.start.byte == start && node.span.wire_bits() == tree.nodes[0].span.wire_bits()
+        }) else {
+            self.push_diagnostic(
+                NodeId(0),
+                BitSpan::empty(BitPos::new(start, 0), BitOrder::Msb0),
+                "arithmetic partition does not match its byte field".into(),
+            );
+            return;
+        };
+        node.status = tree.nodes[0].status;
+        // Other partitions may have been decoded concurrently with this one.
+        // Preserve the prefix that fits instead of rejecting a large tile whole.
+        let free = MAX_NODES - self.usage.nodes;
+        let clipped = tree.nodes.len() > free;
+        if clipped {
+            tree.nodes.truncate(free);
+            tree.diagnostics.retain(|d| d.node_id.index() < free);
+        }
+        self.mount_at_node(parent, start, start, tree);
+        self.omitted |= clipped;
+    }
+
     pub(crate) fn mount_at_current_scope(
         &mut self,
         base_byte_offset: u32,
