@@ -51,6 +51,8 @@ pub enum TurnClientError {
     },
     #[error("TURN {operation:?} timed out")]
     Timeout { operation: TurnOperation },
+    #[error("TURN timeout must be positive and within representable clock range")]
+    InvalidTimeout,
     #[error("TURN session closed")]
     Closed,
 }
@@ -74,6 +76,7 @@ impl Diagnostic for TurnClientError {
                 status = *status
             ),
             Self::Timeout { operation } => reason!("turn.timeout", method = operation.label()),
+            Self::InvalidTimeout => reason!("turn.invalid_timeout"),
             Self::Closed => reason!("turn.closed"),
         })
     }

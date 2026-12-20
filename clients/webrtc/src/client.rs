@@ -280,6 +280,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         mut frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
+        let _ = self.prepare_signaling(url)?;
         let Some((spec, buffered)) = self
             .config
             .session

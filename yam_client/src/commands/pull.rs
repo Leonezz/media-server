@@ -11,12 +11,33 @@ use crate::{
             stats::{evaluate_assertions, spawn_stats_sink},
         },
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+        validate_timeout,
     },
     target::{Direction, resolve_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<PipelineReport> {
     let protocol = resolve_protocol(&args.source, args.protocol, Direction::Pull)?;
+    validate_timeout("connect_timeout", global.connect_timeout)?;
+    validate_timeout("idle_timeout", global.idle_timeout)?;
+    if let Some(d) = args.duration {
+        validate_timeout("duration", d)?;
+    }
+    if let Some(d) = args.timeout {
+        validate_timeout("timeout", d)?;
+    }
+    if let Some(d) = args.auto_layer_after {
+        validate_timeout("auto_layer_after", d)?;
+    }
+    if let Some(d) = args.request_keyframe_after {
+        validate_timeout("request_keyframe_after", d)?;
+    }
+    if let Some(d) = args.ice_restart_after {
+        validate_timeout("ice_restart_after", d)?;
+    }
+    for switch in &args.switch_layer_after {
+        validate_timeout("switch_layer_after", switch.after)?;
+    }
     let file = args
         .output
         .as_deref()
@@ -28,6 +49,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         global.tap_out.as_deref(),
     )?;
     let cancel = CancellationToken::new();
+    let setup_guard = cancel.clone().drop_guard();
 
     let pull_cfg = ProtocolPullConfig {
         url: args.source.clone(),
@@ -57,6 +79,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     if let Some(file) = file {
         sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
+    let _ = setup_guard.disarm();
     let pipeline = run_with_tap(
         source,
         sinks,

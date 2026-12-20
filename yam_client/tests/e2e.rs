@@ -2300,7 +2300,8 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
             },
             ClientTap::Noop(client_utils::tap::NoopTap),
             push_cancel.clone(),
-        );
+        )
+        .unwrap();
         let push_cancel_run = push_cancel.clone();
         let push_task = tokio::spawn(async move {
             run_fanout_pump(src, vec![sink], None, None, push_cancel_run).await

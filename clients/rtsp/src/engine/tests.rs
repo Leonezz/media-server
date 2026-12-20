@@ -880,3 +880,40 @@ fn truncated_interleaved_frame_is_an_error_at_tcp_eof() {
         Err(RtspClientError::UnexpectedEof(_))
     ));
 }
+
+#[test]
+fn unrepresentable_write_and_session_timeouts_do_not_panic() {
+    let now = Instant::now();
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsp://127.0.0.1/live/cam").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            read_timeout: Duration::MAX,
+            write_timeout: Duration::MAX,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    let reqs = drain_client_messages(&mut engine, now);
+    let cseq = match &reqs[0] {
+        RtspMessage::Request(r) => r.headers().get_unique(RtspHeader::CSeq).unwrap().to_owned(),
+        _ => panic!(),
+    };
+    engine.pending_write_since = Some(now);
+    assert_eq!(engine.poll_timeout(), None);
+    assert_eq!(engine.handle_timeout(now, 1.0, &mut tap).unwrap(), None);
+
+    // Feed a PLAY 200 OK with an extreme Session timeout value.
+    engine.phase = RtspClientPhase::WaitingPlay;
+    let resp = format!(
+        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: abc;timeout=18446744073709551615\r\n\r\n"
+    );
+    engine.feed_inbound(now, resp.as_bytes());
+    let _ = engine.step(now, &mut tap).unwrap();
+    assert_eq!(engine.keepalive_deadline, None);
+    assert_eq!(engine.poll_timeout(), None);
+    assert_eq!(engine.handle_timeout(now, 1.0, &mut tap).unwrap(), None);
+}

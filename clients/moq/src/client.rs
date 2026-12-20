@@ -276,10 +276,18 @@ impl<T: WireTap> MoqClient<T> {
     }
 
     fn setup_deadline(&self) -> MoqClientResult<Instant> {
+        media_core::delivery::validate_duration(self.config.setup_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        media_core::delivery::validate_duration(self.config.idle_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        if let Some(keep_alive) = self.config.keep_alive_interval {
+            media_core::delivery::validate_duration(keep_alive)
+                .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        }
         time::Instant::now()
             .checked_add(self.config.setup_timeout)
             .map(time::Instant::into_std)
-            .ok_or_else(|| moq_proto::errors::MoqProtoError::TimeoutOverflow("setup").into())
+            .ok_or_else(|| client_utils::errors::ClientUtilsError::InvalidTimeout.into())
     }
 
     async fn pull_loop<S: FrameSink, C: Into<MoqControl> + Send>(

@@ -787,6 +787,8 @@ pub enum DurationParseError {
     OutOfRange(#[from] TryFromFloatSecsError),
     #[error("duration must be greater than 0")]
     Zero,
+    #[error("duration exceeds representable clock range")]
+    TooLarge,
 }
 
 pub fn parse_duration(s: &str) -> Result<Duration, DurationParseError> {
@@ -812,6 +814,7 @@ pub fn parse_duration(s: &str) -> Result<Duration, DurationParseError> {
     if dur.is_zero() {
         return Err(DurationParseError::Zero);
     }
+    media_core::delivery::validate_duration(dur).map_err(|_| DurationParseError::TooLarge)?;
     Ok(dur)
 }
 
@@ -1241,9 +1244,18 @@ mod tests {
     fn value_parsers_keep_legal_limits_units_and_delimiters() {
         assert_eq!(parse_duration("1e-9").unwrap(), Duration::from_nanos(1));
         assert_eq!(
-            parse_duration("18446744073709551615ms").unwrap(),
-            Duration::from_millis(u64::MAX)
+            parse_duration("86400000ms").unwrap(),
+            Duration::from_millis(86_400_000)
         );
+        assert_eq!(parse_duration("3600s").unwrap(), Duration::from_secs(3600));
+        assert!(matches!(
+            parse_duration("18446744073709551615ms"),
+            Err(DurationParseError::TooLarge)
+        ));
+        assert!(matches!(
+            parse_duration("1e18s"),
+            Err(DurationParseError::TooLarge)
+        ));
         assert_eq!(parse_bitrate("18446744073709551615").unwrap(), u64::MAX);
         assert_eq!(
             parse_bitrate("18446744073709551 K").unwrap(),
