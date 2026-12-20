@@ -63,6 +63,52 @@ impl RtspTrackTransportSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspUdpDropReason {
+    QueueExpired,
+    SendTimeout,
+    Short,
+    Failed,
+}
+
+impl RtspUdpDropReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueExpired => "queue_expired",
+            Self::SendTimeout => "send_timeout",
+            Self::Short => "short",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtspUdpDropSample {
+    pub reason: RtspUdpDropReason,
+    pub track_index: usize,
+    pub is_rtcp: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence_number: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtp_timestamp: Option<u32>,
+    pub queue_age_ms: u64,
+    pub queue_depth: usize,
+    pub enqueued_depth: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtspUdpDropStats {
+    pub queue_expired: u64,
+    pub send_timeout: u64,
+    pub short: u64,
+    pub failed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_drop: Option<RtspUdpDropSample>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "direction", rename_all = "snake_case")]
 pub enum RtspTrackDirectionSnapshot {
@@ -70,6 +116,8 @@ pub enum RtspTrackDirectionSnapshot {
         #[serde(skip_serializing_if = "Option::is_none")]
         rtp: Option<RtpInboundTrackSnapshot>,
         inband_config_updates: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_drops: Option<RtspUdpDropStats>,
     },
     Play {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +125,8 @@ pub enum RtspTrackDirectionSnapshot {
         pipeline_latency: LatencyStats,
         #[serde(skip_serializing_if = "Option::is_none")]
         delivery_stall: Option<StallStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_drops: Option<RtspUdpDropStats>,
     },
 }
 

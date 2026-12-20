@@ -160,6 +160,49 @@ impl BitstreamView {
             })
             .or_else(|| view.error_message.clone())
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
+        // One coverage summary drives every view. A failed parse never claims validation.
+        let partial_msg = view.coverage_summary().map(|summary| {
+            let entries = summary.coverage.omitted_entries;
+            let ranges = summary.coverage.omitted_ranges;
+            if view.expansion_limited() {
+                return t!(
+                    "bitstream_partial_limited",
+                    entries = entries,
+                    ranges = ranges
+                )
+                .into_owned();
+            }
+            let failed = summary.decode == analyzer_core::DecodeState::Failed;
+            match (ranges > 0, summary.coverage.budget_exhausted, failed) {
+                (true, true, false) => {
+                    t!("bitstream_partial_both", entries = entries, ranges = ranges)
+                }
+                (true, true, true) => {
+                    t!(
+                        "bitstream_partial_both_failed",
+                        entries = entries,
+                        ranges = ranges
+                    )
+                }
+                (true, false, false) => {
+                    t!(
+                        "bitstream_partial_omitted",
+                        entries = entries,
+                        ranges = ranges
+                    )
+                }
+                (true, false, true) => {
+                    t!(
+                        "bitstream_partial_omitted_failed",
+                        entries = entries,
+                        ranges = ranges
+                    )
+                }
+                (false, _, false) => t!("bitstream_partial_budget"),
+                (false, _, true) => t!("bitstream_partial_budget_failed"),
+            }
+            .into_owned()
+        });
 
         let min_body = if self.compact {
             px(62.) + crate::design::metrics().row * 2.35
@@ -185,6 +228,21 @@ impl BitstreamView {
                         .text_color(colors::danger())
                         .truncate()
                         .child(err),
+                )
+            })
+            .when_some(partial_msg, |el, msg| {
+                el.child(
+                    crate::components::readout("syntax-partial-coverage", msg.clone())
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .bg(colors::bg_surface())
+                        .border_b_1()
+                        .border_color(colors::border())
+                        .text_xs()
+                        .text_color(colors::text_secondary())
+                        .truncate()
+                        .child(msg),
                 )
             })
             .child(

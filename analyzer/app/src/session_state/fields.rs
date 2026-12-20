@@ -46,7 +46,10 @@ impl SessionState {
     fn comparable_anchor(&self) -> Option<EntityAnchor> {
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(self.selection.selected_node_id?)?;
-        if matches!(node.value, SyntaxValue::Group) {
+        if matches!(
+            node.value,
+            SyntaxValue::Group | SyntaxValue::OmittedRange { .. }
+        ) {
             return None;
         }
         if let Some((packet, _)) = self.mounted_tag(node.id) {
@@ -176,7 +179,10 @@ impl FieldQuery {
                     .and_then(|v| {
                         let node = v.tree.find_by_path(&self.path)?;
                         if v.tree.node_path(node.id) != self.path
-                            || matches!(node.value, SyntaxValue::Group)
+                            || matches!(
+                                node.value,
+                                SyntaxValue::Group | SyntaxValue::OmittedRange { .. }
+                            )
                         {
                             return None;
                         }

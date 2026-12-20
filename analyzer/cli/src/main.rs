@@ -7,9 +7,9 @@ use std::{
 };
 
 use analyzer_inputs::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
-    ExportTracks, FrameId, PacketId, SignalingId, TrackId, demo, export_doctor_json,
-    export_doctor_markdown, format_syntax_tree_text, inspect_lineage_node,
+    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, Expansion,
+    ExpansionError, ExportRange, ExportTracks, FrameId, PacketId, SignalingId, TrackId, demo,
+    export_doctor_json, export_doctor_markdown, format_view_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -17,7 +17,8 @@ use thiserror::Error;
 use tracing_subscriber::{
     EnvFilter, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
 };
-use yams_diagnostics::{DiagnosticReport, reason, with_context};
+use wire_codec::{BitHit, BitPos, DEFAULT_TABLE_INLINE_LIMIT, SyntaxValue};
+use yams_diagnostics::{Diagnostic, DiagnosticReport, reason, with_context};
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +39,9 @@ enum Command {
         input: InputArgs,
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
+        /// Include every individual diagnostic event in text output.
+        #[arg(long)]
+        verbose: bool,
     },
     /// Inspect a frame, track, container packet (including MP4 boxes), or signaling message.
     Inspect {
@@ -61,6 +65,12 @@ enum Command {
         /// Optional sub-unit index inside the frame to build lineage from.
         #[arg(long)]
         sub_unit: Option<usize>,
+        /// Lazily expand an omitted MP4 table entry or half-open range (e.g. `ctts.entries[16242]` or `ctts.entries[16192..16243]`).
+        #[arg(long = "expand", value_name = "PATH")]
+        expand: Vec<String>,
+        /// Expand and highlight the field covering this relative byte offset inside the inspected box.
+        #[arg(long = "byte", value_name = "OFFSET")]
+        byte: Option<usize>,
     },
     /// Extract a media slice, optionally starting at the preceding random access point.
     Extract {
@@ -212,9 +222,13 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
 
 fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     match cli.command {
-        Command::Doctor { input, format } => {
+        Command::Doctor {
+            input,
+            format,
+            verbose,
+        } => {
             let session = load_session(&input)?;
-            let output = render_doctor_report(&session, format)?;
+            let output = render_doctor_report(&session, format, verbose)?;
             writeln!(writer, "{output}")?;
         }
         Command::Inspect {
@@ -225,6 +239,8 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             track,
             layer,
             sub_unit,
+            expand,
+            byte,
         } => {
             let session = load_session(&input)?;
             let anchor = if let Some(id) = packet {
@@ -236,7 +252,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             } else {
                 EntityAnchor::Frame(FrameId(frame.unwrap_or(0)))
             };
-            let out = render_inspect_report(&session, anchor, sub_unit, layer)?;
+            let out = render_inspect_report(&session, anchor, sub_unit, layer, &expand, byte)?;
             write!(writer, "{out}")?;
         }
         Command::Extract {
@@ -298,7 +314,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             }
             handle.stop_and_wait(Duration::from_secs(3))?;
             let session = handle.snapshot()?;
-            let output = render_doctor_report(&session, format)?;
+            let output = render_doctor_report(&session, format, false)?;
             writeln!(writer, "{output}")?;
         }
     }
@@ -306,7 +322,11 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     Ok(())
 }
 
-fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> AnalyzerResult<String> {
+fn render_doctor_report(
+    session: &AnalysisSession,
+    format: ReportFormat,
+    verbose: bool,
+) -> AnalyzerResult<String> {
     match format {
         ReportFormat::Json => export_doctor_json(session),
         ReportFormat::Markdown => Ok(export_doctor_markdown(session)),
@@ -327,14 +347,28 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
             for t in &session.tracks {
                 let track_num = t.id.0;
                 let indexed_samples = session.indexed_samples(t.id);
+                let gop_range = session.track_gop_stats(t.id).and_then(|s| {
+                    analyzer_core::format_duration_range_ms(s.min_interval_ms, s.max_interval_ms)
+                });
                 if let Some(info) = &t.container_info {
+                    let mut details = info.describe_details(indexed_samples);
+                    if let Some(range) = gop_range {
+                        let _ = write!(details, ", GOP {range}");
+                    }
                     let _ = writeln!(
                         out,
-                        "  --track {track_num}  {} [{:?} / {}] ({})",
+                        "  --track {track_num}  {} [{:?} / {}] ({details})",
                         t.label,
                         t.kind,
                         t.codec.short_name(),
-                        info.describe_details(indexed_samples)
+                    );
+                } else if let Some(range) = gop_range {
+                    let _ = writeln!(
+                        out,
+                        "  --track {track_num}  {} [{:?} / {}] (GOP {range})",
+                        t.label,
+                        t.kind,
+                        t.codec.short_name(),
                     );
                 } else {
                     let _ = writeln!(
@@ -346,24 +380,66 @@ fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> Anal
                     );
                 }
             }
+            let groups = session.diagnostic_groups();
+            let total_events = session.diagnostics.len();
+            let group_word = if groups.len() == 1 { "group" } else { "groups" };
             let _ = writeln!(
                 out,
-                "Diagnostics ({} errors, {} warnings):",
-                session.summary.error_count, session.summary.warning_count
+                "Diagnostics ({} errors, {} warnings, {} notes; {total_events} events across {} {group_word}):",
+                session.summary.error_count,
+                session.summary.warning_count,
+                session.summary.info_count,
+                groups.len(),
             );
-            for issue in &session.diagnostics {
-                let frame_str = issue
-                    .frame_id
-                    .map(|f| format!("frame #{}", f.0))
+            for group in groups {
+                let scope = group
+                    .track_id
+                    .map(|id| format!("track #{}", id.0))
+                    .or_else(|| group.stream_label.clone())
                     .unwrap_or_else(|| "global".to_owned());
+                let worst = match (group.worst_frame_id, group.worst_packet_id) {
+                    (Some(f), _) => format!("frame #{}", f.0),
+                    (None, Some(p)) => format!("packet #{}", p.0),
+                    (None, None) => "global".to_owned(),
+                };
+                let mut meta = vec![format!("{}×", group.count)];
+                if let Some(range) = analyzer_core::format_duration_range_ms(
+                    group.min_measured_ms,
+                    group.max_measured_ms,
+                ) {
+                    meta.push(range);
+                }
+                if let Some(threshold) = group.threshold_ms {
+                    meta.push(format!("threshold {threshold} ms"));
+                }
+                meta.push(format!("worst {worst}"));
                 let _ = writeln!(
                     out,
-                    "  [{}] {} ({}): {}",
-                    issue.severity.label(),
-                    issue.code,
-                    frame_str,
-                    issue.title
+                    "  [{}] {} ({}; {}): {}",
+                    group.severity.label(),
+                    group.code,
+                    scope,
+                    meta.join(", "),
+                    group.title,
                 );
+            }
+            if verbose && !session.diagnostics.is_empty() {
+                let _ = writeln!(out, "Events ({total_events}):");
+                for issue in &session.diagnostics {
+                    let frame_str = match (issue.frame_id, issue.packet_id) {
+                        (Some(f), _) => format!("frame #{}", f.0),
+                        (None, Some(p)) => format!("packet #{}", p.0),
+                        (None, None) => "global".to_owned(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  [{}] {} ({}): {}",
+                        issue.severity.label(),
+                        issue.code,
+                        frame_str,
+                        issue.title
+                    );
+                }
             }
             Ok(out)
         }
@@ -375,7 +451,11 @@ fn render_inspect_report(
     selection: EntityAnchor,
     sub_unit_idx: Option<usize>,
     layer_idx: Option<usize>,
+    expand: &[String],
+    byte_offset: Option<usize>,
 ) -> AnalyzerResult<String> {
+    use std::fmt::Write as _;
+
     if let EntityAnchor::TrackConfig(id) = selection
         && session.track(id).is_none()
     {
@@ -420,7 +500,24 @@ fn render_inspect_report(
             ))
         })?;
 
-    let view = inspect_lineage_node(session, layer)?;
+    let mut view = inspect_lineage_node(session, layer)?;
+    if let Some(offset) = byte_offset {
+        if offset >= view.raw_bytes.len() {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "byte offset {offset} out of range for {} ({} bytes)",
+                view.label,
+                view.raw_bytes.len()
+            )));
+        }
+        view.expand(session, Expansion::Byte(offset))
+            .map_err(|err| expand_error(&format!("--byte {offset}"), &err))?;
+    }
+    for path in expand {
+        // Expansion succeeds only once every named entry and trailing field exists.
+        view.expand(session, Expansion::Path(path))
+            .map_err(|err| expand_error(&format!("--expand '{path}'"), &err))?;
+    }
+
     let location = match &view.backing {
         ByteBacking::StreamSlice { layer_range, .. } => {
             if let Some((file, at)) = session.source.relative_file_position(layer_range.start) {
@@ -450,11 +547,36 @@ fn render_inspect_report(
     if let Some(err) = &view.error_message {
         out.push_str(&format!("Parse status: ERROR ({err})\n"));
     }
+    if let Some(offset) = byte_offset {
+        let hit = match view.tree.node_at_bit(BitPos::from_byte(offset)) {
+            BitHit::Node(id) => view.tree.get(id),
+            BitHit::EmulationPreventionByte { enclosing_node, .. } => {
+                enclosing_node.and_then(|id| view.tree.get(id))
+            }
+            BitHit::None => None,
+        };
+        if let Some(node) = hit {
+            let range = node.span.byte_range();
+            let _ = writeln!(
+                out,
+                "Byte @{offset}: {} = {} [@{}..{}]",
+                view.tree.logical_node_path(node.id),
+                node.formatted_value(),
+                range.start,
+                range.end
+            );
+        }
+    }
+    if view.coverage_summary().is_some() {
+        for hint in navigation_hints(&view) {
+            let _ = writeln!(out, "{hint}");
+        }
+    }
     if let EntityAnchor::Frame(frame_id) = selection {
         append_frame_context(&mut out, session, frame_id);
         append_presentation(&mut out, session, anchor);
     }
-    out.push_str(&format_syntax_tree_text(&view.tree));
+    out.push_str(&format_view_text(&view));
     Ok(out)
 }
 
@@ -504,6 +626,75 @@ fn append_presentation(out: &mut String, session: &AnalysisSession, anchor: Enti
         }
         _ => {}
     }
+}
+
+/// Render an expansion failure, keeping its typed source chain in the safe report.
+fn expand_error(what: &str, err: &ExpansionError) -> AnalyzerError {
+    let report = DiagnosticReport::capture(err)
+        .with_fallback(err.diagnostic_or("analyzer.inspect.expand_failed"));
+    AnalyzerError::InvalidRange(format!("{what}: {err} ({report})"))
+}
+
+fn is_box_wrapper_segment(seg: &str) -> bool {
+    seg == "box_payload"
+        || seg == "child_box"
+        || seg
+            .strip_prefix("child_box[")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|idx| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// At most this many qualified `--expand` / `--byte` hints are printed.
+const MAX_HINTS: usize = 3;
+
+/// One hint per table with omitted entries, using the table's full logical path (with
+/// `box_payload` / `child_box[i]` wrappers stripped) so the suggested command is concise
+/// and unambiguous when several tracks carry large tables.
+fn navigation_hints(view: &analyzer_core::InspectView) -> Vec<String> {
+    let tree = &view.tree;
+    let mut seen = Vec::new();
+    let mut hints = Vec::new();
+    for range in tree.omitted_ranges() {
+        let SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } = range.value
+        else {
+            continue;
+        };
+        let Some(scope) = view.table_scope(range.id) else {
+            continue;
+        };
+        if seen.contains(&scope) {
+            continue;
+        }
+        seen.push(scope);
+        if hints.len() == MAX_HINTS {
+            hints.push(
+                "Hint: more tables have omitted entries; see the Coverage line below".to_owned(),
+            );
+            break;
+        }
+        let scope_path = tree
+            .logical_node_path(scope)
+            .split('.')
+            .filter(|seg| !seg.is_empty() && !is_box_wrapper_segment(seg))
+            .collect::<Vec<_>>()
+            .join(".");
+        let prefix = if scope_path.is_empty() {
+            range.name().to_owned()
+        } else {
+            format!("{scope_path}.{}", range.name())
+        };
+        let last = end_index.saturating_sub(1);
+        let page_end = end_index.min(start_index.saturating_add(DEFAULT_TABLE_INLINE_LIMIT as u32));
+        hints.push(format!(
+            "Hint: --expand \"{prefix}[{last}]\", --expand \"{prefix}[{start_index}..{page_end}]\", or --byte {} (offset inside this box)",
+            range.span.start.byte
+        ));
+    }
+    hints
 }
 
 fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: FrameId) {
@@ -747,8 +938,15 @@ mod tests {
         let session =
             analyzer_inputs::Inputs::from_bytes("part.m4s", bytes.to_vec().into(), None).unwrap();
         assert!(session.frames.is_empty());
-        let report =
-            render_inspect_report(&session, EntityAnchor::Packet(PacketId(0)), None, None).unwrap();
+        let report = render_inspect_report(
+            &session,
+            EntityAnchor::Packet(PacketId(0)),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(report.contains("major_brand"), "{report}");
     }
 
@@ -767,7 +965,15 @@ mod tests {
         )
         .unwrap();
         let inspect = |id| {
-            render_inspect_report(&session, EntityAnchor::Frame(FrameId(id)), None, None).unwrap()
+            render_inspect_report(
+                &session,
+                EntityAnchor::Frame(FrameId(id)),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap()
         };
         assert!(inspect(1).contains("Hidden picture #0"));
         let shown = inspect(2);
@@ -821,12 +1027,26 @@ mod tests {
             Some(std::path::Path::new("two-slices.h264")),
         )
         .unwrap();
-        let key = render_inspect_report(&session, EntityAnchor::Frame(FrameId(2)), None, Some(0))
-            .unwrap();
+        let key = render_inspect_report(
+            &session,
+            EntityAnchor::Frame(FrameId(2)),
+            None,
+            Some(0),
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(key.contains("Reference DPB 0 → 1 · IDR reset · + #2 ST 0"));
         assert!(key.contains("Listed as a candidate by (1) #3\n"));
-        let p = render_inspect_report(&session, EntityAnchor::Frame(FrameId(3)), None, Some(0))
-            .unwrap();
+        let p = render_inspect_report(
+            &session,
+            EntityAnchor::Frame(FrameId(3)),
+            None,
+            Some(0),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(p.matches("L0 [#2]").count(), 2);
         assert!(!p.contains("Listed as a candidate"));
     }
@@ -835,24 +1055,41 @@ mod tests {
     fn test_cli_parse_and_demo_doctor_inspect() {
         let cli =
             Cli::try_parse_from(["yams-probe", "doctor", "--demo", "--format", "json"]).unwrap();
-        let Command::Doctor { input, format } = cli.command else {
+        let Command::Doctor {
+            input,
+            format,
+            verbose,
+        } = cli.command
+        else {
             panic!("expected Doctor command");
         };
         assert_eq!(format, ReportFormat::Json);
         let session = load_session(&input).unwrap();
-        let json = render_doctor_report(&session, format).unwrap();
+        let json = render_doctor_report(&session, format, verbose).unwrap();
         assert!(json.contains("DTS_ROLLBACK"));
 
         // Inspect frame #1 layer #1 (avcC sequence header) -> verify bit-accurate syntax tree output
-        let tree_txt =
-            render_inspect_report(&session, EntityAnchor::Frame(FrameId(1)), None, Some(1))
-                .unwrap();
+        let tree_txt = render_inspect_report(
+            &session,
+            EntityAnchor::Frame(FrameId(1)),
+            None,
+            Some(1),
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(tree_txt.contains("AVCProfileIndication: 100"));
 
         // Inspect sub-unit #1 (SPS) of frame #1 -> verify EBSP 0x03 escapes printed
-        let sps_txt =
-            render_inspect_report(&session, EntityAnchor::Frame(FrameId(1)), Some(1), Some(1))
-                .unwrap();
+        let sps_txt = render_inspect_report(
+            &session,
+            EntityAnchor::Frame(FrameId(1)),
+            Some(1),
+            Some(1),
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(sps_txt.contains("EBSP 0x03 escapes at bytes"));
 
         // Verify capture CLI parsing
@@ -868,6 +1105,153 @@ mod tests {
             cap_cli.command,
             Command::Capture { duration: 3, .. }
         ));
+    }
+
+    #[test]
+    fn inspect_supports_repeatable_expand_and_byte_on_large_ctts_mp4() {
+        let cli = Cli::try_parse_from([
+            "yams-probe",
+            "inspect",
+            "sample.mp4",
+            "--packet",
+            "1",
+            "--expand",
+            "ctts.entries[16242]",
+            "--expand",
+            "ctts.entries[16192..16243]",
+            "--byte",
+            "123",
+        ])
+        .unwrap();
+        let Command::Inspect { expand, byte, .. } = cli.command else {
+            panic!("expected Inspect command");
+        };
+        assert_eq!(
+            expand,
+            vec!["ctts.entries[16242]", "ctts.entries[16192..16243]"]
+        );
+        assert_eq!(byte, Some(123));
+
+        let (mp4, last_offset_byte) = demo::build_three_track_large_ctts_mp4(16_243);
+        let session = analyzer_inputs::Inputs::from_bytes("large_ctts.mp4", mp4, None).unwrap();
+        let moov_packet = session
+            .packets
+            .iter()
+            .find(|p| p.summary.contains("moov"))
+            .map(|p| p.id)
+            .unwrap_or(PacketId(1));
+
+        let default_txt = render_inspect_report(
+            &session,
+            EntityAnchor::Packet(moov_packet),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(
+            !default_txt.contains("Parse status: ERROR"),
+            "{default_txt}"
+        );
+        assert!(default_txt.contains("Coverage: partial"), "{default_txt}");
+        assert!(default_txt.contains("--expand"), "{default_txt}");
+        assert!(default_txt.contains("--byte"), "{default_txt}");
+        assert!(default_txt.contains("tracks[0]"));
+        assert!(default_txt.contains("tracks[1]"));
+        assert!(default_txt.contains("tracks[2]"));
+
+        let expanded_one = render_inspect_report(
+            &session,
+            EntityAnchor::Packet(moov_packet),
+            None,
+            None,
+            &["ctts.entries[16242]".to_owned()],
+            None,
+        )
+        .unwrap();
+        assert!(expanded_one.contains("entries[16242]"));
+        assert!(expanded_one.contains("sample_offset: -777"));
+
+        let expanded_range = render_inspect_report(
+            &session,
+            EntityAnchor::Packet(moov_packet),
+            None,
+            None,
+            &["ctts.entries[16192..16243]".to_owned()],
+            None,
+        )
+        .unwrap();
+        assert!(expanded_range.contains("entries[16192]"));
+        assert!(expanded_range.contains("entries[16242]"));
+
+        let by_byte = render_inspect_report(
+            &session,
+            EntityAnchor::Packet(moov_packet),
+            None,
+            None,
+            &[],
+            Some(last_offset_byte),
+        )
+        .unwrap();
+        assert!(
+            by_byte.contains(&format!("Byte @{last_offset_byte}:"))
+                && by_byte.contains("entries[16242].sample_offset = -777"),
+            "{by_byte}"
+        );
+
+        // Coverage is reported once and hints carry the qualified table path.
+        assert_eq!(
+            default_txt.matches("Coverage: partial").count(),
+            1,
+            "{default_txt}"
+        );
+        assert!(
+            default_txt.lines().any(|l| l.starts_with("Hint:")
+                && l.contains("tracks[0].mdia.minf.stbl.ctts.entries[")
+                && !l.contains("box_payload")),
+            "{default_txt}"
+        );
+
+        // A nonexistent trailing field or an out-of-range entry is an error with a concrete
+        // cause and diagnostic code, never "unclassified".
+        for (bad, expected_msg, expected_code) in [
+            (
+                "ctts.entries[16242].nonexistent",
+                "has no field 'nonexistent'",
+                "mp4.query.missing_field",
+            ),
+            (
+                "ctts.entries[0..4294967295]",
+                "exceed the table length 16243",
+                "mp4.query.out_of_range",
+            ),
+            (
+                "ctts.entries[16243]",
+                "exceed the table length 16243",
+                "mp4.query.out_of_range",
+            ),
+            (
+                "ctts.entries[0..5000]",
+                "at most",
+                "mp4.expand.range_too_large",
+            ),
+        ] {
+            let err = render_inspect_report(
+                &session,
+                EntityAnchor::Packet(moov_packet),
+                None,
+                None,
+                &[bad.to_owned()],
+                None,
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("--expand"), "{bad}: {msg}");
+            assert!(msg.contains(expected_msg), "{bad}: {msg}");
+            assert!(msg.contains(expected_code), "{bad}: {msg}");
+            assert!(!msg.contains("unclassified"), "{bad}: {msg}");
+        }
     }
 
     #[test]
@@ -962,28 +1346,34 @@ mod tests {
             .is_err()
         );
 
-        let text = render_doctor_report(&session, ReportFormat::Text).unwrap();
+        let text = render_doctor_report(&session, ReportFormat::Text, false).unwrap();
         assert!(
             text.contains("--track 0  AC-3 · Track 3 · moov #1")
                 && text.contains("handler=soun")
                 && text.contains("entry=ac-3"),
             "{text}"
         );
-        let md = render_doctor_report(&session, ReportFormat::Markdown).unwrap();
+        let md = render_doctor_report(&session, ReportFormat::Markdown, false).unwrap();
         assert!(
             md.contains("`--track 0` AC-3 · Track 3 · moov #1") && md.contains("entry=ac-3"),
             "{md}"
         );
-        let json = render_doctor_report(&session, ReportFormat::Json).unwrap();
+        let json = render_doctor_report(&session, ReportFormat::Json, false).unwrap();
         assert!(
             json.contains("\"source_track_id\": 3")
                 && json.contains("\"sample_entry_fourcc\": \"ac-3\""),
             "{json}"
         );
 
-        let inspected =
-            render_inspect_report(&session, EntityAnchor::TrackConfig(TrackId(0)), None, None)
-                .unwrap();
+        let inspected = render_inspect_report(
+            &session,
+            EntityAnchor::TrackConfig(TrackId(0)),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(inspected.contains("ac-3"), "{inspected}");
     }
 
@@ -1054,11 +1444,148 @@ mod tests {
                 .unwrap()
         };
 
-        let clean_json = render_doctor_report(&make_session(0), ReportFormat::Json).unwrap();
+        let clean_json = render_doctor_report(&make_session(0), ReportFormat::Json, false).unwrap();
         assert!(!clean_json.contains("PTS_DISCONTINUITY"), "{clean_json}");
 
-        let gapped_json = render_doctor_report(&make_session(400), ReportFormat::Json).unwrap();
+        let gapped_json =
+            render_doctor_report(&make_session(400), ReportFormat::Json, false).unwrap();
         assert!(gapped_json.contains("PTS_DISCONTINUITY"), "{gapped_json}");
         assert!(gapped_json.contains("330ms to 730ms"), "{gapped_json}");
+    }
+
+    #[test]
+    fn doctor_reports_neutral_gop_stats_for_healthy_long_gop_and_groups_mixed_issues() {
+        use analyzer_inputs::{
+            ByteSource, FrameKind, MediaFrame, MediaTrack, SessionBuilder, SessionOrigin, TrackId,
+            TrackKind, ingest::IngestDraft,
+        };
+
+        let make_track = || MediaTrack {
+            id: TrackId(0),
+            kind: TrackKind::Video,
+            codec: analyzer_inputs::codecs::AVC,
+            label: "Video".to_owned(),
+            timescale: 1000,
+            decoder_config: None,
+            width: Some(1920),
+            height: Some(1080),
+            sample_rate: None,
+            channels: None,
+            source_track_id: None,
+            init_packet: None,
+            container_info: None,
+        };
+        let mk = |id: usize, ts: i64, kind: FrameKind, corrupted: bool| MediaFrame {
+            id: FrameId(id as u32),
+            track_id: TrackId(0),
+            index: id,
+            kind,
+            codec: analyzer_inputs::codecs::AVC,
+            dts_ms: ts,
+            pts_ms: ts,
+            cts_ms: 0,
+            duration_ms: Some(250),
+            byte_range: 0..0,
+            payload_range: 0..0,
+            gop_index: 0,
+            sub_units: Vec::new(),
+            packet_ids: Vec::new(),
+            is_corrupted: corrupted,
+            is_error_propagated: false,
+            summary: format!("frame {id}"),
+        };
+
+        // Healthy long GOP (4033 ms and 8333 ms intervals) -> zero diagnostics, neutral GOP range.
+        let mut healthy_draft = IngestDraft {
+            tracks: vec![make_track()],
+            ..Default::default()
+        };
+        let mut ts = 0i64;
+        for interval in [0i64, 4_033, 8_333] {
+            if interval > 0 {
+                let target = ts + interval;
+                let mut cur = ts + 250;
+                while cur < target {
+                    let id = healthy_draft.frames.len();
+                    healthy_draft
+                        .frames
+                        .push(mk(id, cur, FrameKind::VideoDelta, false));
+                    cur += 250;
+                }
+                ts = target;
+            }
+            let id = healthy_draft.frames.len();
+            healthy_draft
+                .frames
+                .push(mk(id, ts, FrameKind::VideoKey, false));
+        }
+        let healthy = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(
+                ByteSource::from_bytes("healthy.flv", vec![].into()),
+                healthy_draft,
+            )
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(
+            &render_doctor_report(&healthy, ReportFormat::Json, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["diagnostic_counts"]["total_events"], 0);
+        assert_eq!(json["diagnostic_counts"]["group_count"], 0);
+        assert!(json["diagnostics"].as_array().unwrap().is_empty());
+        assert!(json["diagnostic_groups"].as_array().unwrap().is_empty());
+
+        let text = render_doctor_report(&healthy, ReportFormat::Text, false).unwrap();
+        assert!(text.contains("GOP 4033–8333 ms"), "{text}");
+        let md = render_doctor_report(&healthy, ReportFormat::Markdown, false).unwrap();
+        assert!(md.contains("GOP 4033–8333 ms"), "{md}");
+
+        // Mixed stream: 12 repeated PTS_DISCONTINUITY warnings before a late CORRUPTED_FRAME error.
+        let mut mixed_draft = IngestDraft {
+            tracks: vec![make_track()],
+            ..Default::default()
+        };
+        mixed_draft
+            .frames
+            .push(mk(0, 0, FrameKind::VideoKey, false));
+        let mut m_ts = 0i64;
+        for i in 1..=12usize {
+            m_ts += 250 + 500;
+            mixed_draft
+                .frames
+                .push(mk(i, m_ts, FrameKind::VideoDelta, false));
+        }
+        let late_id = mixed_draft.frames.len();
+        mixed_draft
+            .frames
+            .push(mk(late_id, m_ts + 250, FrameKind::VideoDelta, true));
+        let mixed = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(
+                ByteSource::from_bytes("mixed.flv", vec![].into()),
+                mixed_draft,
+            )
+            .unwrap();
+        let mixed_json: serde_json::Value =
+            serde_json::from_str(&render_doctor_report(&mixed, ReportFormat::Json, false).unwrap())
+                .unwrap();
+        assert_eq!(mixed_json["diagnostic_counts"]["total_events"], 13);
+        assert_eq!(mixed_json["diagnostic_counts"]["group_count"], 2);
+        assert_eq!(
+            mixed_json["diagnostic_groups"][0]["code"],
+            "CORRUPTED_FRAME"
+        );
+        assert_eq!(
+            mixed_json["diagnostic_groups"][1]["code"],
+            "PTS_DISCONTINUITY"
+        );
+
+        let compact = render_doctor_report(&mixed, ReportFormat::Text, false).unwrap();
+        assert!(compact.contains("13 events across 2 groups"), "{compact}");
+        let err_pos = compact.find("CORRUPTED_FRAME").unwrap();
+        let warn_pos = compact.find("PTS_DISCONTINUITY").unwrap();
+        assert!(err_pos < warn_pos, "{compact}");
+        assert!(!compact.contains("Events (13):"), "{compact}");
+
+        let verbose = render_doctor_report(&mixed, ReportFormat::Text, true).unwrap();
+        assert!(verbose.contains("Events (13):"), "{verbose}");
     }
 }

@@ -637,41 +637,52 @@ impl SessionState {
         }
     }
 
+    pub fn active_problem_group(&self) -> Option<&analyzer_core::DiagnosticGroup> {
+        let key = self.problem_group_filter.as_ref()?;
+        self.session
+            .diagnostic_groups()
+            .iter()
+            .find(|group| group.key() == *key)
+    }
+
+    pub fn problem_list(&self) -> Vec<analyzer_core::DiagnosticId> {
+        if let Some(group) = self.active_problem_group() {
+            return group.issue_ids.clone();
+        }
+        self.session.prioritized_diagnostics().to_vec()
+    }
+
     pub fn step_problem(&mut self, forward: bool) -> Vec<AppEffect> {
-        let current = self.inspected_frame();
-        let issues = &self.session.diagnostics;
-        let is_visible = |issue: &&analyzer_core::DiagnosticIssue| {
-            issue.frame_id.is_none_or(|id| self.frame_visible(id))
+        let ids = self.problem_list();
+        let is_visible = |id: &analyzer_core::DiagnosticId| {
+            self.session
+                .diagnostics
+                .get(id.0 as usize)
+                .is_some_and(|issue| issue.frame_id.is_none_or(|fid| self.frame_visible(fid)))
         };
-        let mut visible = issues.iter().filter(is_visible);
-        // An issue is a distinct destination even when it shares a frame with
-        // another issue or only has a packet. Follow the order in Problems.
-        let target = if let Some(id) = self.selection.selected_issue {
-            let at = (id.0 as usize).min(issues.len());
+        // Follow the prioritized (or group-filtered) order shown in Problems.
+        let target = if let Some(selected) = self.selection.selected_issue
+            && let Some(pos) = ids.iter().position(|&id| id == selected)
+        {
             if forward {
-                let start = (at + 1).min(issues.len());
-                issues
-                    .range(start..)
-                    .chain(issues.range(..start))
+                let start = (pos + 1) % ids.len();
+                ids[start..]
+                    .iter()
+                    .chain(ids[..start].iter())
+                    .copied()
                     .find(is_visible)
             } else {
-                issues
-                    .range(at..)
-                    .chain(issues.range(..at))
+                ids[pos..]
+                    .iter()
+                    .chain(ids[..pos].iter())
+                    .copied()
                     .rfind(is_visible)
             }
         } else if forward {
-            visible
-                .clone()
-                .find(|d| d.frame_id > current)
-                .or_else(|| visible.next())
+            ids.iter().copied().find(is_visible)
         } else {
-            visible
-                .clone()
-                .rfind(|d| d.frame_id < current)
-                .or_else(|| visible.next_back())
-        }
-        .map(|issue| issue.id);
+            ids.iter().copied().rfind(is_visible)
+        };
         match target {
             Some(id) => self.select_anchor(EntityAnchor::Issue(id), true),
             None => Vec::new(),

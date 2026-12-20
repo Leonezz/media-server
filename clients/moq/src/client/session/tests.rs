@@ -41,6 +41,79 @@ async fn bind_failure_keeps_the_os_error_but_not_the_media_target() {
     assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
 }
 
+#[tokio::test]
+async fn invalid_setup_and_idle_timeouts_fail_before_binding_socket() {
+    use client_utils::errors::ClientUtilsError;
+
+    let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = occupied.local_addr().unwrap();
+
+    for bad in [Duration::ZERO, Duration::MAX] {
+        for cfg in [
+            MoqClientConfig {
+                bind_address: Some(address),
+                setup_timeout: bad,
+                ..Default::default()
+            },
+            MoqClientConfig {
+                bind_address: Some(address),
+                idle_timeout: bad,
+                ..Default::default()
+            },
+            MoqClientConfig {
+                bind_address: Some(address),
+                keep_alive_interval: Some(bad),
+                ..Default::default()
+            },
+        ] {
+            let client = MoqClient::new(cfg);
+
+            let (tx, _rx) = mpsc::channel(1);
+            let pull_err = client
+                .pull("moqt://127.0.0.1/route/live/demo", tx, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    pull_err,
+                    MoqClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                ),
+                "{pull_err:?}"
+            );
+
+            let fetch_err = client
+                .fetch(
+                    "moqt://127.0.0.1/route/live/demo",
+                    "video",
+                    Location::ZERO,
+                    Location::ZERO,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    fetch_err,
+                    MoqClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                ),
+                "{fetch_err:?}"
+            );
+
+            let (_tx, rx) = mpsc::channel(1);
+            let push_err = client
+                .push("moqt://127.0.0.1/route/live/demo", rx, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    push_err,
+                    MoqClientError::ClientUtils(ClientUtilsError::InvalidTimeout)
+                ),
+                "{push_err:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_short_datagram_is_not_retried_as_a_second_packet() {
     check_datagram(Ok(5), 5).unwrap();
@@ -62,7 +135,7 @@ fn a_short_datagram_is_not_retried_as_a_second_packet() {
 async fn publication_timeout_closes_quic_while_waiting_for_setup() {
     assert_setup_timeout(TimeoutStage::PublishSetup, async |client, url| {
         let (_tx, rx) = mpsc::channel(1);
-        client.push(url, rx, None).await
+        client.push(url, rx, None).await.map(drop)
     })
     .await;
 }
@@ -71,7 +144,7 @@ async fn publication_timeout_closes_quic_while_waiting_for_setup() {
 async fn subscription_timeout_closes_quic_while_waiting_for_setup() {
     assert_setup_timeout(TimeoutStage::SubscribeSetup, async |client, url| {
         let (tx, _rx) = mpsc::channel(1);
-        client.pull(url, tx, None).await
+        client.pull(url, tx, None).await.map(drop)
     })
     .await;
 }
@@ -284,7 +357,7 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
                     .map(drop)
             } else {
                 let (_tx, rx) = mpsc::channel(1);
-                client.push(&url, rx, None).await
+                client.push(&url, rx, None).await.map(drop)
             }
         };
         let (result, close_reason) =

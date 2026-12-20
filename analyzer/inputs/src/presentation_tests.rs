@@ -153,6 +153,11 @@ mod tests {
         let key = [0x30, 0, 0, 0x9d, 1, 0x2a, 0x00, 1, 0x90, 0, 0];
         let hidden = [0x21, 0, 0, 0];
         let shown = [0x31, 0, 0, 0];
+        let keys = ivf(*b"VP80", &[&key, &key]);
+        let stats = keys.track_gop_stats(TrackId(0)).unwrap();
+        assert_eq!((stats.keyframe_count, stats.interval_count), (2, 0));
+        assert_eq!((stats.min_interval_ms, stats.max_interval_ms), (None, None));
+
         // A hidden sample still has raw ticks. Its distant timestamp cannot
         // create a presentation gap or a rollback on a clock IVF never sent.
         let session = ivf_with_times(*b"VP80", &[&key, &hidden, &shown, &shown], |i| {

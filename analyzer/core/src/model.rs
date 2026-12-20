@@ -103,6 +103,84 @@ pub struct DiagnosticIssue {
     pub frame_id: Option<FrameId>,
     pub packet_id: Option<PacketId>,
     pub timestamp_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_ms: Option<i64>,
+}
+
+/// Stable identity key for a [`DiagnosticGroup`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DiagnosticGroupKey {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<TrackId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_label: Option<String>,
+}
+
+/// One occurrence inside a [`DiagnosticGroup`], aligned 1:1 with the issue record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticOccurrence {
+    pub issue_id: DiagnosticId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<FrameId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_id: Option<PacketId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_ms: Option<i64>,
+}
+
+/// Repeated diagnostics collapsed by stable finding code and track or
+/// stream label while preserving counts, measured ranges, threshold, worst
+/// example, and 1:1 links to every individual record and timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticGroup {
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<TrackId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_label: Option<String>,
+    pub count: usize,
+    pub title: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_measured_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_measured_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_ms: Option<i64>,
+    pub worst_issue_id: DiagnosticId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_frame_id: Option<FrameId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_packet_id: Option<PacketId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_timestamp_ms: Option<i64>,
+    pub issue_ids: Vec<DiagnosticId>,
+    pub timestamps_ms: Vec<i64>,
+    pub occurrences: Vec<DiagnosticOccurrence>,
+}
+
+impl DiagnosticGroup {
+    pub fn key(&self) -> DiagnosticGroupKey {
+        DiagnosticGroupKey {
+            code: self.code.clone(),
+            track_id: self.track_id,
+            stream_label: self.stream_label.clone(),
+        }
+    }
+}
+
+pub fn format_duration_range_ms(min_ms: Option<i64>, max_ms: Option<i64>) -> Option<String> {
+    match (min_ms, max_ms) {
+        (Some(min), Some(max)) if min == max => Some(format!("{max} ms")),
+        (Some(min), Some(max)) => Some(format!("{min}–{max} ms")),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -717,6 +795,15 @@ impl SignalingEvent {
     }
 }
 
+/// Descriptive keyframe-interval statistics for one video track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackGopStats {
+    pub keyframe_count: usize,
+    pub interval_count: usize,
+    pub min_interval_ms: Option<i64>,
+    pub max_interval_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
     pub format: InputFormat,
@@ -727,6 +814,20 @@ pub struct SessionSummary {
     pub packet_count: usize,
     pub error_count: usize,
     pub warning_count: usize,
+    #[serde(default)]
+    pub info_count: usize,
+}
+
+impl SessionSummary {
+    #[inline]
+    pub const fn actionable_count(&self) -> usize {
+        self.error_count + self.warning_count
+    }
+
+    #[inline]
+    pub const fn diagnostic_count(&self) -> usize {
+        self.error_count + self.warning_count + self.info_count
+    }
 }
 
 /// Complete analyzed stream session combining the immutable mmap [`ByteSource`] with indexed

@@ -102,6 +102,11 @@ pub enum AppCommand {
     StepProblem {
         forward: bool,
     },
+    OpenProblemGroup {
+        key: analyzer_core::DiagnosticGroupKey,
+        issue: Option<analyzer_core::DiagnosticId>,
+    },
+    ClearProblemGroupFilter,
     StepFilterMatch {
         forward: bool,
     },

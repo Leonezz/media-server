@@ -17,6 +17,8 @@ pub(super) struct PendingFrame {
     video: bool,
     is_keyframe: bool,
     rid: Option<String>,
+    sent_any: bool,
+    all_sent: bool,
     units: SmallVec<[TapUnitId; 4]>,
 }
 
@@ -70,7 +72,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
         let is_keyframe = frame.is_video_key_frame();
         let video = frame.is_video();
-        let rid = match &frame {
+        let (rid, has_pending) = match &frame {
             MediaFrame::Video { frame_info, .. } => {
                 if let Some(ref v) = self.negotiated.video
                     && frame_info.codec_id != VideoCodecCommon::from(v.codec)
@@ -81,7 +83,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     return Ok(());
                 };
                 layer.egress.begin_frame(frame)?;
-                layer.rid.clone()
+                (layer.rid.clone(), layer.egress.has_pending())
             }
             MediaFrame::Audio { frame_info, .. }
                 if frame_info.codec_id == AudioCodecCommon::OPUS =>
@@ -90,14 +92,19 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     return Ok(());
                 };
                 audio.begin_frame(frame)?;
-                None
+                (None, audio.has_pending())
             }
             _ => return Ok(()),
         };
+        if !has_pending {
+            return Ok(());
+        }
         tx.pending = Some(PendingFrame {
             video,
             is_keyframe,
             rid,
+            sent_any: false,
+            all_sent: true,
             units: SmallVec::new(),
         });
         self.advance_media(now)
@@ -105,6 +112,14 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
     pub fn has_pending_media(&self) -> bool {
         matches!(&self.media, ClientMedia::Publish(tx) if tx.pending.is_some())
+    }
+
+    /// Negotiated `Video` and `Audio` frames completely packetized into SRTP by this WHIP engine.
+    pub fn frames_published(&self) -> u64 {
+        match &self.media {
+            ClientMedia::Publish(tx) => tx.frames_published,
+            ClientMedia::Play(_) => 0,
+        }
     }
 
     /// Re-enter the driver after one batch. Packet lineage stays with the
@@ -141,8 +156,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 .attach_rtp_header_extensions(&mut packet, wall_now, rid, false)
                 .and_then(|()| self.send_rtp_packet(now, &packet, true, false));
             match result {
-                Ok(Some(id)) => frame.units.push(id),
-                Ok(None) => {}
+                Ok((sent, maybe_id)) => {
+                    frame.sent_any |= sent;
+                    frame.all_sent &= sent;
+                    if let Some(id) = maybe_id {
+                        frame.units.push(id);
+                    }
+                }
                 Err(err) => {
                     self.outbound_track(frame.video, rid).cancel_pending();
                     return Err(err);
@@ -153,18 +173,26 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             if let ClientMedia::Publish(tx) = &mut self.media {
                 tx.pending = Some(frame);
             }
-        } else if T::ENABLED && !frame.units.is_empty() {
-            let frame_seq = self.tap_seq.next_frame_seq();
-            self.tap.on_event(
-                now,
-                TapEvent::Qos(TapQosEvent::FrameLineage {
-                    source: None,
-                    frame_seq,
-                    units: frame.units,
-                    missing_fragments: 0,
-                    is_keyframe: frame.is_keyframe,
-                }),
-            );
+        } else {
+            if frame.sent_any
+                && frame.all_sent
+                && let ClientMedia::Publish(tx) = &mut self.media
+            {
+                tx.frames_published = tx.frames_published.saturating_add(1);
+            }
+            if T::ENABLED && !frame.units.is_empty() {
+                let frame_seq = self.tap_seq.next_frame_seq();
+                self.tap.on_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::FrameLineage {
+                        source: None,
+                        frame_seq,
+                        units: frame.units,
+                        missing_fragments: 0,
+                        is_keyframe: frame.is_keyframe,
+                    }),
+                );
+            }
         }
         Ok(())
     }

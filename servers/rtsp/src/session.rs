@@ -107,16 +107,19 @@ where
         auth: AdmissionService,
     ) -> Self {
         let (reader, writer) = tokio::io::split(io);
+        let obs = RtspSessionObs::noop();
+        let mut engine = RtspServerEngine::new(ClockAnchor::now());
+        engine.obs_session_id = Some(obs.session_id().to_owned());
         Self {
             center,
             reader,
             writer,
             peer_addr,
-            engine: RtspServerEngine::new(ClockAnchor::now()),
+            engine,
             role: ActiveRtspRole::Idle,
             release: RoleRelease::default(),
             udp_tracks: UdpTracks::default(),
-            obs: RtspSessionObs::noop(),
+            obs,
             auth,
             expires_at: None,
             control_failures: Default::default(),
@@ -125,6 +128,7 @@ where
     }
 
     pub fn with_observability(mut self, obs: RtspSessionObs) -> Self {
+        self.engine.obs_session_id = Some(obs.session_id().to_owned());
         self.engine.response_observer = obs.response_observer();
         self.obs = obs;
         self
@@ -248,8 +252,22 @@ where
                     write_deadline=None;
                     self.engine.on_outbound_written(engine_now(),n);
                 }
-                result=self.udp_tracks.send(self.engine.next_udp())=>{
-                    if let Some(packet)=self.engine.pop_outbound_udp(){self.engine.finish_udp(engine_now(),packet,result);}
+                outcome = self.udp_tracks.send(self.engine.next_udp()) => {
+                    if let Some(packet) = self.engine.pop_outbound_udp() {
+                        self.engine.finish_udp(engine_now(), packet, outcome);
+                    }
+                    // Drain up to 15 additional ready datagrams without starving TCP control.
+                    for _ in 0..15 {
+                        let Some(next) = self.engine.next_udp() else {
+                            break;
+                        };
+                        let Some(outcome) = self.udp_tracks.try_send(next) else {
+                            break;
+                        };
+                        if let Some(packet) = self.engine.pop_outbound_udp() {
+                            self.engine.finish_udp(engine_now(), packet, outcome);
+                        }
+                    }
                 }
                 res = self.udp_tracks.receive(udp_scratch) => {
                     let (track_index, is_rtcp, len) = res?;
@@ -369,9 +387,9 @@ where
 
     async fn flush_outbound(&mut self) -> io::Result<()> {
         while self.engine.has_pending_udp() {
-            let result = self.udp_tracks.send(self.engine.next_udp()).await;
+            let outcome = self.udp_tracks.send(self.engine.next_udp()).await;
             if let Some(packet) = self.engine.pop_outbound_udp() {
-                self.engine.finish_udp(engine_now(), packet, result);
+                self.engine.finish_udp(engine_now(), packet, outcome);
             }
         }
         self.flush_tcp().await

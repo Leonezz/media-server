@@ -3,7 +3,10 @@ mod wire;
 pub use wire::{WireDirection, WireSegment};
 pub(crate) mod references;
 
-use std::{ops::Range, sync::LazyLock};
+use std::{
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 
 use clocks::TimeIndex;
 use imbl::{HashMap, OrdSet};
@@ -60,13 +63,72 @@ struct Region {
 }
 
 #[derive(Debug, Default, Clone)]
+struct TrackGopTracker {
+    keyframe_count: usize,
+    interval_count: usize,
+    min_interval_ms: Option<i64>,
+    max_interval_ms: Option<i64>,
+    last_video_dts_ms: Option<i64>,
+    last_keyframe_dts_ms: Option<i64>,
+    clock_period: Option<Option<u64>>,
+}
+
+impl TrackGopTracker {
+    fn observe(&mut self, kind: FrameKind, dts_ms: Option<i64>, clock_period: Option<u64>) {
+        if kind == FrameKind::VideoKey {
+            self.keyframe_count += 1;
+        }
+        // Presentation-only and raw sources can count keys without inventing a decode clock.
+        let Some(dts_ms) = dts_ms else {
+            self.last_video_dts_ms = None;
+            self.last_keyframe_dts_ms = None;
+            return;
+        };
+        if self.clock_period.is_some_and(|prev| prev != clock_period) {
+            self.last_video_dts_ms = None;
+            self.last_keyframe_dts_ms = None;
+        }
+        self.clock_period = Some(clock_period);
+        if self.last_video_dts_ms.is_some_and(|prev| dts_ms < prev) {
+            self.last_keyframe_dts_ms = None;
+        }
+        self.last_video_dts_ms = Some(dts_ms);
+        if kind == FrameKind::VideoKey {
+            if let Some(prev_key) = self.last_keyframe_dts_ms
+                && let Some(interval) = dts_ms.checked_sub(prev_key)
+                && interval >= 0
+            {
+                self.interval_count += 1;
+                self.min_interval_ms =
+                    Some(self.min_interval_ms.map_or(interval, |m| m.min(interval)));
+                self.max_interval_ms =
+                    Some(self.max_interval_ms.map_or(interval, |m| m.max(interval)));
+            }
+            self.last_keyframe_dts_ms = Some(dts_ms);
+        }
+    }
+
+    fn stats(&self) -> crate::TrackGopStats {
+        crate::TrackGopStats {
+            keyframe_count: self.keyframe_count,
+            interval_count: self.interval_count,
+            min_interval_ms: self.min_interval_ms,
+            max_interval_ms: self.max_interval_ms,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Navigation {
     wire: wire::WireIndex,
     pub presentation: crate::presentation::PresentationIndex,
     frame_issues: HashMap<FrameId, Vec<DiagnosticId>>,
     packet_issues: HashMap<PacketId, Vec<DiagnosticId>>,
+    diagnostic_groups: Arc<[crate::DiagnosticGroup]>,
+    prioritized_issues: Arc<[DiagnosticId]>,
     configs: HashMap<TrackId, SnapshotVec<FrameId>>,
     clean_keys: HashMap<TrackId, SnapshotVec<FrameId>>,
+    track_gop: HashMap<TrackId, TrackGopTracker>,
     track_frames: HashMap<TrackId, SnapshotVec<FrameId>>,
     indexed_samples: HashMap<TrackId, usize>,
     // DTS order can differ from presentation order. Include the ID for equal PTS.
@@ -78,6 +140,7 @@ pub struct Navigation {
     keys: usize,
     errors: usize,
     warnings: usize,
+    infos: usize,
 }
 
 static NO_FRAMES: LazyLock<SnapshotVec<FrameId>> = LazyLock::new(SnapshotVec::default);
@@ -87,6 +150,8 @@ static NO_FRAMES: LazyLock<SnapshotVec<FrameId>> = LazyLock::new(SnapshotVec::de
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RecordPolicy {
     pub decode_us: Option<i64>,
+    /// Intervals cannot span a change in the source clock epoch.
+    pub clock_period: Option<u64>,
     pub presentation: bool,
     pub configuration: bool,
     pub recovered_key: Option<FrameId>,
@@ -189,6 +254,13 @@ impl Navigation {
                     .or_default()
                     .push(frame.id);
             }
+            if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+                index.track_gop.entry(frame.track_id).or_default().observe(
+                    frame.kind,
+                    policy.decode_us.map(|_| frame.dts_ms),
+                    policy.clock_period,
+                );
+            }
             if frame.kind == FrameKind::VideoKey {
                 index.keys += 1;
                 if index.presentation.restart(frame.id) == crate::presentation::Restart::Candidate {
@@ -253,9 +325,19 @@ impl Navigation {
             match d.severity {
                 DiagnosticSeverity::Error => self.errors += 1,
                 DiagnosticSeverity::Warning => self.warnings += 1,
-                DiagnosticSeverity::Info => {}
+                DiagnosticSeverity::Info => self.infos += 1,
             }
         }
+    }
+
+    /// Publish the reader's grouping and priority order for this revision.
+    pub fn set_diagnostic_groups(&mut self, groups: Vec<crate::DiagnosticGroup>) {
+        let prioritized: Vec<DiagnosticId> = groups
+            .iter()
+            .flat_map(|group| group.issue_ids.iter().copied())
+            .collect();
+        self.diagnostic_groups = Arc::from(groups);
+        self.prioritized_issues = Arc::from(prioritized);
     }
 
     fn append_regions(&mut self, mut batch: Vec<Region>) {
@@ -310,6 +392,7 @@ impl Navigation {
             keyframe_count: self.keys,
             error_count: self.errors,
             warning_count: self.warnings,
+            info_count: self.infos,
         }
     }
 }
@@ -388,8 +471,26 @@ impl AnalysisSession {
         self.navigation().configs.get(&track).unwrap_or(&NO_FRAMES)
     }
 
+    pub fn track_gop_stats(&self, id: TrackId) -> Option<crate::TrackGopStats> {
+        let tracker = self.navigation().track_gop.get(&id)?;
+        (tracker.keyframe_count > 0).then(|| tracker.stats())
+    }
+
     pub fn has_frame_issue(&self, id: FrameId) -> bool {
         self.navigation().frame_issues.contains_key(&id)
+    }
+
+    pub fn has_actionable_frame_issue(&self, id: FrameId) -> bool {
+        self.frame_severity(id)
+            .is_some_and(|severity| severity != DiagnosticSeverity::Info)
+    }
+
+    pub fn diagnostic_groups(&self) -> &[crate::DiagnosticGroup] {
+        &self.navigation().diagnostic_groups
+    }
+
+    pub fn prioritized_diagnostics(&self) -> &[DiagnosticId] {
+        &self.navigation().prioritized_issues
     }
 
     pub fn has_packet_issue(&self, id: PacketId) -> bool {

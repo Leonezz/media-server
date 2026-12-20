@@ -124,6 +124,7 @@ pub struct SessionState {
 
     pub list_tab: ListViewTab,
     pub inspector_tab: InspectorTab,
+    pub problem_group_filter: Option<analyzer_core::DiagnosticGroupKey>,
     pub timeline_axis: TimelineAxisMode,
     pub timing_mode: crate::TimingMode,
     pub record_map_open: bool,
@@ -245,6 +246,7 @@ impl SessionState {
                 ListViewTab::MediaFrames
             },
             inspector_tab: InspectorTab::SyntaxHex,
+            problem_group_filter: None,
             timeline_axis: TimelineAxisMode::Decode,
             timing_mode: crate::TimingMode::default(),
             record_map_open: true,

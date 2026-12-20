@@ -1,5 +1,5 @@
 //! Bind each byte cursor operation to its wire encoding and trace value.
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use bytes::Bytes;
 
@@ -9,7 +9,7 @@ use crate::{
         bit_cursor::{InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader, OwnedRbspBitReader},
         tree::{
             BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldSpec, InspectLabel,
-            NodeStatus, ScopeTarget, SyntaxTree, SyntaxValue,
+            NodeStatus, ScopeTarget, SyntaxTree, SyntaxTreeBuilder, SyntaxValue,
         },
     },
 };
@@ -467,6 +467,9 @@ impl ByteCursor for InspectByteReader {
             len: len as u32,
         };
         let result = map(self.root.slice(start..self.pos));
+        if self.silent {
+            return result;
+        }
         self.builder
             .push_mapped(field, span, BitCoding::Blob, raw, result)
     }
@@ -477,6 +480,11 @@ impl ByteCursor for InspectByteReader {
     {
         let start = self.slice_raw(field.descriptor(), None, BitCoding::Text, len)?;
         self.logical_bits += (len * 8) as u32;
+        if self.silent {
+            let text = std::str::from_utf8(&self.root[start..self.pos])
+                .map_err(WireCodecError::InvalidUtf8)?;
+            return T::parse_text(text);
+        }
         let span = BitSpan::from_byte_range(start, self.pos);
         let raw = SyntaxValue::BytesRange {
             start: start as u32,
@@ -530,6 +538,127 @@ impl ByteCursor for InspectByteReader {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
+    fn packed_u4_table(
+        &mut self,
+        field: FieldSpec,
+        padding: FieldSpec,
+        count: u32,
+    ) -> WireCodecResult<Vec<u16>> {
+        let len = count as usize;
+        let start = self.slice_raw(field.descriptor(), None, BitCoding::Blob, len.div_ceil(2))?;
+        self.logical_bits = self
+            .logical_bits
+            .saturating_add(count.div_ceil(2).saturating_mul(8));
+        let bytes = &self.root[start..self.pos];
+        let values = super::super::unpack_u4(bytes, len);
+        if self.silent || len == 0 {
+            return Ok(values);
+        }
+        let pad = bytes.last().copied().unwrap_or_default() & 0xf;
+        let window = Self::select_window(&self.options, start, self.pos, len, |byte| {
+            Some((byte - start) * 2)
+        })
+        .unwrap_or(crate::TableWindow::new(0, len));
+        let pos = |i: usize| BitPos::new((start + i / 2) as u32, (i % 2 * 4) as u8);
+        let span = |lo: usize, hi: usize| BitSpan {
+            start: pos(lo),
+            end: pos(hi),
+            bit_order: BitOrder::Msb0,
+            effective_bits: ((hi - lo) as u32).saturating_mul(4),
+        };
+        let (lo, hi) = if window.is_empty() {
+            (0, 0)
+        } else {
+            (window.start, window.end)
+        };
+        if lo > 0 {
+            self.push_omitted_range(field.descriptor(), 0, lo, count, span(0, lo));
+        }
+        for (i, &value) in values.iter().enumerate().take(hi).skip(lo) {
+            if self.builder.output_omitted() {
+                break;
+            }
+            self.builder.push_node(
+                field.descriptor(),
+                Some(i as u32),
+                span(i, i + 1),
+                BitCoding::Bits(4),
+                SyntaxValue::UInt(value.into()),
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        if hi < len {
+            self.push_omitted_range(field.descriptor(), hi, len, count, span(hi, len));
+        }
+        if len % 2 == 1 {
+            self.builder.push_node(
+                padding.descriptor(),
+                None,
+                span(len, len + 1),
+                BitCoding::Bits(4),
+                SyntaxValue::UInt(pad.into()),
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        Ok(values)
+    }
+
+    fn table_entries<Sc, T, E, F>(
+        &mut self,
+        entry_target: Sc,
+        count: usize,
+        decode_entry: F,
+    ) -> Result<Vec<T>, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
+    {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if self.silent {
+            let mut out = Vec::with_capacity(count.min(self.remaining()));
+            for idx in 0..count {
+                out.push(decode_entry(self, idx as u32)?);
+            }
+            return Ok(out);
+        }
+        let Some(window) = self.resolve_table_window(count, &decode_entry) else {
+            let mut out = Vec::with_capacity(count.min(self.remaining()));
+            for idx in 0..count {
+                out.push(decode_entry(self, idx as u32)?);
+            }
+            return Ok(out);
+        };
+        let desc = entry_target.scope_descriptor();
+        let total = u32::try_from(count).unwrap_or(u32::MAX);
+        let mut out = Vec::with_capacity(count.min(self.remaining()));
+        if window.is_empty() {
+            self.decode_silent_table_range(desc, 0, count, total, &mut out, &decode_entry)?;
+            return Ok(out);
+        }
+        if window.start > 0 {
+            self.decode_silent_table_range(desc, 0, window.start, total, &mut out, &decode_entry)?;
+        }
+        for idx in window.start..window.end {
+            out.push(decode_entry(self, idx as u32)?);
+        }
+        if window.end < count {
+            self.decode_silent_table_range(
+                desc,
+                window.end,
+                count,
+                total,
+                &mut out,
+                &decode_entry,
+            )?;
+        }
+        Ok(out)
+    }
+
     fn sub_bytes<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>
     where
         Sc: ScopeTarget,
@@ -542,6 +671,22 @@ impl ByteCursor for InspectByteReader {
             Err(e) => return Err(E::from(e)),
         };
         let end_byte = start_byte + byte_len;
+        if self.silent {
+            let mut child = InspectByteReader {
+                root: self.root.clone(),
+                pos: start_byte,
+                limit: end_byte,
+                logical_bits: 0,
+                builder: SyntaxTreeBuilder::default(),
+                options: Arc::clone(&self.options),
+                silent: true,
+            };
+            let res = f(&mut child);
+            let unread_bytes = end_byte.saturating_sub(child.pos);
+            let full_slice_logical_bits = child.logical_bits + (unread_bytes * 8) as u32;
+            self.logical_bits += full_slice_logical_bits;
+            return res;
+        }
         let scope_id =
             self.builder
                 .enter_scope(desc, None, BitPos::from_byte(start_byte), BitOrder::Msb0);
@@ -553,6 +698,8 @@ impl ByteCursor for InspectByteReader {
             limit: end_byte,
             logical_bits: 0,
             builder: std::mem::take(&mut self.builder),
+            options: Arc::clone(&self.options),
+            silent: false,
         };
         let res = f(&mut child);
         self.builder = child.builder;
@@ -671,6 +818,9 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
+        if self.silent {
+            return;
+        }
         let newly_inserted = self.builder.mount_at_current_scope(
             base_byte_offset,
             u32::try_from(self.pos).unwrap_or(u32::MAX),
@@ -682,6 +832,9 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {
+        if self.silent {
+            return;
+        }
         self.builder.attach_to_last_node(label, bytes, tree);
     }
 
@@ -689,6 +842,9 @@ impl ByteCursor for InspectByteReader {
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     {
+        if self.silent {
+            return;
+        }
         self.builder.annotate_field(field, f);
     }
 
@@ -696,6 +852,9 @@ impl ByteCursor for InspectByteReader {
     where
         F: FnOnce() -> Cow<'static, str>,
     {
+        if self.silent {
+            return;
+        }
         self.builder.label_scope(label);
     }
 
@@ -703,6 +862,9 @@ impl ByteCursor for InspectByteReader {
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     {
+        if self.silent {
+            return;
+        }
         let pos = BitPos::from_byte(self.pos);
         let (value, meaning) = f();
         self.builder.push_node(

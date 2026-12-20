@@ -31,7 +31,8 @@ export class MediaFailure extends Error {
   }
 
   static http(
-    code: 'signaling' | 'liveRequest' | 'uploadUnconfirmed' | 'moqUnavailable' | 'hlsPlayback',
+    code: 'signaling' | 'liveRequest' | 'uploadUnconfirmed' | 'moqUnavailable' | 'hlsPlayback'
+      | 'dashManifest' | 'dashTransport' | 'dashPlayback',
     status: number, options?: ErrorOptions,
   ) {
     const failure = new MediaFailure(code, options);

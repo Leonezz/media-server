@@ -33,6 +33,8 @@ use selection::{resolve_master_targets, with_ll_hls_query};
 use switch::PendingVariant;
 
 const MIN_RELOAD_DELAY: Duration = Duration::from_millis(150);
+// Bound successful but stale companion snapshots independently of HTTP timeouts.
+const MAX_STALE_INIT_RELOADS: u8 = 3;
 const MISSING_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +245,21 @@ impl Step {
             Self::Init { .. } | Self::Request(_) => None,
         }
     }
+
+    pub(super) fn discontinuity_sequence(&self) -> Option<u64> {
+        match self {
+            Self::Init { init, .. } => Some(init.discontinuity_sequence),
+            Self::Segment {
+                discontinuity_sequence,
+                ..
+            }
+            | Self::Part {
+                discontinuity_sequence,
+                ..
+            } => Some(*discontinuity_sequence),
+            Self::Request(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +290,62 @@ struct SampleProgress {
     samples: MediaProgress,
 }
 
+/// Cross-rendition scheduling uses elapsed media, never another playlist's MSN.
+/// At most one segment is open. Its covered prefix survives a handoff even
+/// when the target's first request overlaps that prefix or replaces all parts.
+#[derive(Clone, Copy, Default)]
+struct RenditionProgress {
+    elapsed: Duration,
+    partial: Option<PartialDuration>,
+}
+
+#[derive(Clone, Copy)]
+struct PartialDuration {
+    msn: u64,
+    covered: Duration,
+    // The end of the last part on the current rendition's grid.
+    cursor: Duration,
+}
+
+impl RenditionProgress {
+    fn trails(&self, peer: &Self) -> bool {
+        // Match the six-decimal rounding used for EXTINF and PART boundaries.
+        self.elapsed.saturating_add(Duration::from_micros(1)) < peer.elapsed
+    }
+
+    fn part(&mut self, msn: u64, parts: &[hls_formats::types::PartialSegment], index: usize) {
+        let mut segment = self.partial.filter(|p| p.msn == msn).unwrap_or_else(|| {
+            // Live joins can start midway through a segment. The skipped
+            // prefix is covered but it did not consume playback time.
+            let start = playlist::prefix_duration(parts, index).expect("validated part prefix");
+            PartialDuration {
+                msn,
+                covered: start,
+                cursor: start,
+            }
+        });
+        segment.cursor = segment
+            .cursor
+            .saturating_add(Duration::from_secs_f64(parts[index].duration));
+        self.elapsed = self
+            .elapsed
+            .saturating_add(segment.cursor.saturating_sub(segment.covered));
+        segment.covered = segment.covered.max(segment.cursor);
+        self.partial = Some(segment);
+    }
+
+    fn complete(&mut self, msn: u64, duration: Duration) {
+        let covered = self
+            .partial
+            .filter(|p| p.msn == msn)
+            .map_or(Duration::ZERO, |p| p.covered);
+        self.elapsed = self
+            .elapsed
+            .saturating_add(duration.saturating_sub(covered));
+        self.partial = self.partial.filter(|p| p.msn > msn);
+    }
+}
+
 struct HlsTrackState {
     role: HlsTrackRole,
     demux: HttpFmp4DemuxEngine,
@@ -291,10 +364,12 @@ struct HlsTrackState {
     next_expected_msn: Option<u64>,
     next_expected_part: Option<(u64, u32)>,
     known_segment_part_counts: HashMap<u64, u32>,
+    playback: RenditionProgress,
     missing_segment_attempts: HashMap<u64, u8>,
     missing_part_attempts: HashMap<(u64, u32), u8>,
     last_progress: Option<PlaylistProgress>,
     pending_reload: Option<PendingReload>,
+    waiting_for_init: Option<(u64, u8)>,
     target_duration: u64,
     reload_interval: Duration,
     blocking_reload_disabled: bool,
@@ -327,10 +402,12 @@ impl HlsTrackState {
             next_expected_msn: None,
             next_expected_part: None,
             known_segment_part_counts: HashMap::new(),
+            playback: RenditionProgress::default(),
             missing_segment_attempts: HashMap::new(),
             missing_part_attempts: HashMap::new(),
             last_progress: None,
             pending_reload: None,
+            waiting_for_init: None,
             target_duration: 2,
             reload_interval: Duration::from_secs(2),
             blocking_reload_disabled: false,
@@ -342,6 +419,18 @@ impl HlsTrackState {
             awaiting_independent_part: false,
             awaiting_video_keyframe: false,
         }
+    }
+
+    fn timeline_epoch(&self) -> Option<u64> {
+        self.committed_init
+            .as_ref()
+            .map(|init| init.discontinuity_sequence)
+            .or_else(|| {
+                self.demux
+                    .has_committed_timeline()
+                    .then_some(self.active_discontinuity_sequence)
+                    .flatten()
+            })
     }
 
     fn may_have_video(&self) -> bool {
@@ -363,6 +452,7 @@ impl HlsTrackState {
             .active_discontinuity_sequence
             .is_some_and(|prev| prev != disc_seq)
         {
+            self.demux.reset_timeline();
             self.require_random_access();
         }
         self.active_discontinuity_sequence = Some(disc_seq);
@@ -449,12 +539,33 @@ impl HlsTrackState {
     }
 
     fn mark_segment_consumed(&mut self, msn: u64) {
-        self.consumed_segments.insert(msn);
+        if self.consumed_segments.insert(msn) {
+            // An evicted segment has no advertised duration. Its already
+            // delivered prefix remains counted, with no invented remainder.
+            let duration = self
+                .last_media
+                .as_ref()
+                .and_then(|(_, media)| {
+                    let idx = media
+                        .segments
+                        .binary_search_by_key(&msn, |s| s.sequence)
+                        .ok()?;
+                    Some(Duration::from_secs_f64(media.segments[idx].duration))
+                })
+                .unwrap_or_default();
+            self.playback.complete(msn, duration);
+        }
         self.advance_consumed_watermark_to(msn);
     }
 
     fn mark_part_consumed(&mut self, msn: u64, part: u32) {
-        self.consumed_parts.insert((msn, part));
+        if self.consumed_parts.insert((msn, part))
+            && let Some((_, media)) = &self.last_media
+            && let Some(parts) =
+                playlist::parts_at(media, msn).filter(|parts| (part as usize) < parts.len())
+        {
+            self.playback.part(msn, parts, part as usize);
+        }
         self.last_consumed_part = Some(match self.last_consumed_part {
             Some(prev) if prev > (msn, part) => prev,
             _ => (msn, part),
@@ -769,8 +880,39 @@ impl HlsPullEngine {
         }
     }
 
+    // Sorting can only coordinate work already present in the two snapshots.
+    // Before even resetting one decoder for a new epoch, let a lagging live
+    // peer publish its MAP. An exhausted ENDLIST cannot supply another init.
+    fn next_ready_step(&mut self) -> Option<Step> {
+        let step = self.next_switch_step().or_else(|| self.queue.pop_front())?;
+        let Some(epoch) = step.discontinuity_sequence() else {
+            return Some(step);
+        };
+        let track = match (step.role(), &mut self.audio) {
+            (Some(HlsTrackRole::Primary), Some(audio)) => audio,
+            (Some(HlsTrackRole::Audio), _) => &mut self.primary,
+            _ => return Some(step),
+        };
+        if track.pending_reload.is_none()
+            || track.timeline_epoch().is_some_and(|ready| ready >= epoch)
+            || self.queue.iter().any(|s| s.role() == Some(track.role))
+        {
+            return Some(step);
+        }
+        let Some(reload) = track.take_reload() else {
+            return Some(step);
+        };
+        let stale = track
+            .waiting_for_init
+            .filter(|(disc, _)| *disc == epoch)
+            .map_or(0, |(_, n)| n);
+        track.waiting_for_init = Some((epoch, stale));
+        self.queue.push_front(step);
+        Some(Step::Request(reload))
+    }
+
     pub fn next_action(&mut self) -> HlsAction {
-        while let Some(step) = self.next_switch_step().or_else(|| self.queue.pop_front()) {
+        while let Some(step) = self.next_ready_step() {
             let next = match step {
                 Step::Init {
                     role,
@@ -780,6 +922,7 @@ impl HlsPullEngine {
                     let Some(track) = self.track_mut(role) else {
                         continue;
                     };
+                    track.note_discontinuity_sequence(init.discontinuity_sequence);
                     track.dispatched_init_msn = Some(map_msn);
                     HlsAction::FetchInit { role, init }
                 }

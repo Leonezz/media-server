@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, DiagnosticId, EntityAnchor, FrameId, LayerRole, LineageNode, LineageStack,
-    PacketId, SignalingId, SubUnitId, inspect_lineage_node,
+    AnalysisSession, DiagnosticId, EntityAnchor, Expansion, FrameId, LayerRole, LineageNode,
+    LineageStack, PacketId, SignalingId, SubUnitId, inspect_lineage_node,
 };
 use wire_codec::{BitHit, BitPos, NodeId};
 
@@ -407,39 +407,20 @@ impl SessionState {
         effects
     }
 
-    // Only the group and sample containing the chosen byte or field are
-    // materialized. HTTP packet expansion must already have resolved its offsets.
-    fn reveal_mp4(&mut self, byte: Option<usize>, path: Option<&str>) {
-        if self.session.format.layout() != analyzer_core::RecordLayout::Samples {
-            return;
-        }
+    // Resolve transport offsets before asking the reader for nested syntax.
+    fn reveal_syntax(&mut self, request: Expansion<'_>) {
         let Some(view) = &mut self.inspect_view else {
             return;
         };
-        for _ in 0..2 {
-            let node = view
-                .tree
-                .nodes
-                .iter()
-                .rev()
-                .find(|n| {
-                    if !view.expandable(n.id) {
-                        return false;
-                    }
-                    if let Some(path) = path {
-                        return path
-                            .strip_prefix(&view.tree.node_path(n.id))
-                            .is_some_and(|rest| rest.starts_with('.'));
-                    }
-                    byte.is_some_and(|b| n.span.byte_range().contains(&b))
-                })
-                .map(|n| n.id);
-            let Some(node) = node else {
-                break;
-            };
-            if !Arc::make_mut(view).expand(&self.session, node) {
-                break;
-            }
+        if !view.can_expand(request) {
+            return;
+        }
+        let result = Arc::make_mut(view).expand(&self.session, request);
+        // A drill-down may have committed several groups before a later
+        // page hit its budget. Reconcile pins with the tree we actually have.
+        self.refresh_watches();
+        if let Err(err) = result {
+            super::inspection::report_expand_failure("inspect.reveal_syntax", &err);
         }
     }
 
@@ -454,11 +435,18 @@ impl SessionState {
         if let Some(node) = packet_node {
             self.expand_syntax_node(node);
         }
-        self.reveal_mp4(None, Some(&field.path));
+        self.reveal_syntax(Expansion::Restore(&field.path));
         if let Some(view) = &self.inspect_view
             && view.target == field.target
             && let Some(node) = view.tree.find_by_path(&field.path)
-            && view.tree.node_path(node.id) == field.path
+            && (view.tree.node_path(node.id) == field.path
+                || view.tree.logical_node_path(node.id) == field.path
+                || (field.path.contains('[')
+                    && view.path_unambiguous(&field.path)
+                    && view
+                        .tree
+                        .logical_node_path(node.id)
+                        .ends_with(&format!(".{}", field.path))))
         {
             let byte = field.byte.filter(|byte| {
                 *byte < view.raw_bytes.len() && node.span.byte_range().contains(byte)
@@ -731,7 +719,7 @@ impl SessionState {
     /// A byte-range action can refer to a container with a more specific field
     /// at its first byte. Prefer the whole matching span for this action.
     pub(crate) fn inspect_byte_range(&mut self, range: std::ops::Range<usize>) -> Option<NodeId> {
-        self.reveal_mp4(Some(range.start), None);
+        self.reveal_syntax(Expansion::Byte(range.start));
         let view = self.inspect_view.as_ref()?;
         if range.is_empty() || range.end > view.raw_bytes.len() {
             return None;
@@ -759,7 +747,7 @@ impl SessionState {
 
     pub(crate) fn select_bit(&mut self, pos: BitPos) -> Option<NodeId> {
         let byte_idx = pos.byte as usize;
-        self.reveal_mp4(Some(byte_idx), None);
+        self.reveal_syntax(Expansion::Byte(byte_idx));
         let view = self.inspect_view.as_ref()?;
         if pos.bit >= 8 || byte_idx >= view.raw_bytes.len() {
             return None;
@@ -1055,5 +1043,157 @@ mod tests {
             view.backing,
             analyzer_core::ByteBacking::StreamSlice { .. }
         ));
+    }
+
+    fn large_ctts_tab() -> (SessionState, PacketId, usize) {
+        let (mp4_bytes, last_offset_byte) = demo::build_three_track_large_ctts_mp4(16_243);
+        let session =
+            analyzer_inputs::Inputs::from_bytes("large_ctts.mp4", mp4_bytes, None).unwrap();
+        let moov_packet = session
+            .packets
+            .iter()
+            .find(|p| p.summary.contains("moov"))
+            .map(|p| p.id)
+            .unwrap_or(PacketId(1));
+        let (mut tab, _) = SessionState::new(SessionId(1), "mp4".into(), None, false, session);
+        tab.select_anchor(EntityAnchor::Packet(moov_packet), true);
+
+        (tab, moov_packet, last_offset_byte)
+    }
+
+    #[test]
+    fn history_restores_an_intermediate_group_without_expanding_its_entries() {
+        let (mut tab, _, _) = large_ctts_tab();
+        let root = tab.inspect_view.as_ref().unwrap().tree.omitted_ranges()[0].id;
+        assert!(tab.expand_syntax_node(root));
+        let tree = &tab.inspect_view.as_ref().unwrap().tree;
+        let group = tree.find_by_path("ctts.entries[64..4160]").unwrap().id;
+        let before = tree.coverage();
+        tab.select_syntax_node(group);
+        let saved = tab.current_position();
+        tab.select_anchor(EntityAnchor::Packet(PacketId(0)), true);
+        tab.navigate_back();
+        assert_eq!(tab.current_position().field, saved.field);
+        let tree = &tab.inspect_view.as_ref().unwrap().tree;
+        assert_eq!(tree.coverage(), before);
+        assert!(tree.find_by_path("ctts.entries[64]").is_none());
+    }
+
+    fn full_budget_tab() -> (SessionState, PacketId, usize, NodeId) {
+        let (mut tab, moov, last_byte) = large_ctts_tab();
+        tab.analysis_view = AnalysisView::Bitstream;
+        let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+        let range = view.tree.omitted_ranges()[0].id;
+        // Fill the node budget without changing which entries are omitted.
+        let template = view.tree.nodes[1].clone();
+        while view.tree.nodes.len() < 32 * 1024 {
+            let mut n = template.clone();
+            n.id = NodeId(view.tree.nodes.len() as u32);
+            view.tree.nodes.push(n);
+        }
+        (tab, moov, last_byte, range)
+    }
+
+    #[test]
+    fn automatic_reveal_remembers_budget_rejections_for_byte_and_path() {
+        let path = "ctts.entries[16242].sample_offset";
+        for by_byte in [true, false] {
+            let (mut tab, _, last_byte, range) = full_budget_tab();
+            let view = tab.inspect_view.as_ref().unwrap();
+            assert!(
+                view.can_expand(Expansion::Byte(last_byte))
+                    && view.can_expand(Expansion::Restore(path))
+            );
+            let old = view.tree.coverage();
+            if by_byte {
+                tab.reveal_syntax(Expansion::Byte(last_byte));
+            } else {
+                tab.reveal_syntax(Expansion::Restore(path));
+            }
+            let view = tab.inspect_view.as_ref().unwrap();
+            assert!(view.range_blocked(range));
+            assert_eq!(view.tree.coverage(), old);
+            assert!(!view.can_expand(Expansion::Byte(last_byte)));
+            assert!(!view.can_expand(Expansion::Restore(path)));
+        }
+    }
+
+    #[test]
+    fn expansion_budget_is_visible_and_rejected_range_is_disabled_until_reopen() {
+        let (mut tab, moov, last_byte, range) = full_budget_tab();
+        let old = tab.inspect_view.as_ref().unwrap().tree.coverage();
+        assert!(!tab.expand_syntax_node(range));
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(view.tree.coverage(), old);
+        assert!(view.expansion_limited() && view.range_blocked(range));
+        assert!(!view.expandable(range));
+        assert!(view.error_message.is_none());
+        tab.select_syntax_node(range);
+        assert_eq!(
+            tab.context_guide().body,
+            rust_i18n::t!("bitstream_expand_budget")
+        );
+        tab.select_anchor(EntityAnchor::Packet(PacketId(0)), false);
+        tab.select_anchor(EntityAnchor::Packet(moov), false);
+        assert!(!tab.inspect_view.as_ref().unwrap().expansion_limited());
+        assert!(tab.select_byte_offset(last_byte).is_some());
+    }
+
+    #[test]
+    fn reveal_mp4_drills_through_nested_omitted_ranges_for_byte_and_path_restore() {
+        let (mut tab, moov_packet, last_offset_byte) = large_ctts_tab();
+        let selected = tab
+            .select_byte_offset(last_offset_byte)
+            .expect("selected node");
+        let view = tab.inspect_view.as_ref().unwrap();
+        let node = view.tree.get(selected).unwrap();
+        assert_eq!(node.name(), "sample_offset");
+        assert_eq!(node.value, wire_codec::SyntaxValue::Int(-777));
+        let saved = tab.current_position();
+        assert!(
+            saved
+                .field
+                .as_ref()
+                .unwrap()
+                .path
+                .contains("entries[16242]")
+        );
+
+        let pin = saved.field.unwrap().path;
+        tab.toggle_watch_path(pin.clone());
+        assert!(tab.watched_fields.contains(&pin));
+
+        // Navigate away and back -> restores exact field inside nested OmittedRange.
+        tab.select_anchor(EntityAnchor::Packet(PacketId(0)), true);
+        tab.navigate_back();
+        assert!(tab.watched_fields.contains(&pin));
+        let restored = tab.selection.selected_node_id.unwrap();
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(
+            view.tree.get(restored).unwrap().value,
+            wire_codec::SyntaxValue::Int(-777)
+        );
+
+        // Fresh moov view -> restore using logical path without wrapper segments.
+        tab.select_anchor(EntityAnchor::Packet(PacketId(0)), false);
+        tab.select_anchor(EntityAnchor::Packet(moov_packet), false);
+        assert!(!tab.watched_fields.contains(&pin));
+        tab.select_byte_offset(last_offset_byte).unwrap();
+        assert!(tab.watched_fields.contains(&pin));
+        tab.refresh_inspect_view();
+        let logical_field = crate::FieldPosition {
+            target: analyzer_inputs::targets::ISOBMFF_BOX,
+            path: "ctts.entries[16242].sample_offset".to_owned(),
+            byte: Some(last_offset_byte),
+            embedded_packet: None,
+        };
+        tab.restore_field(&logical_field);
+        let view = tab.inspect_view.as_ref().unwrap();
+        let node = view
+            .tree
+            .get(tab.selection.selected_node_id.unwrap())
+            .unwrap();
+        assert_eq!(node.name(), "sample_offset");
+        assert_eq!(node.value, wire_codec::SyntaxValue::Int(-777));
     }
 }

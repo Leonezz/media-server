@@ -60,10 +60,9 @@ impl WireInspect for TimeToSampleBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut entries = Vec::with_capacity(count);
-        for idx in 0..count {
-            entries.push(c.scope_indexed(f.entries, idx as u32, SttsEntry::decode_wire)?);
-        }
+        let entries = c.table_entries(f.entries, count, |ec, idx| {
+            ec.scope_indexed(f.entries, idx, SttsEntry::decode_wire)
+        })?;
         Ok(Self {
             full_header,
             entries,
@@ -172,20 +171,12 @@ impl WireInspect for CompositionOffsetBox {
             });
         }
         let entries = match full_header.version {
-            0 => {
-                let mut v = Vec::with_capacity(count);
-                for idx in 0..count {
-                    v.push(c.scope_indexed(f.entries, idx as u32, CttsEntryV0::decode_wire)?);
-                }
-                CttsEntries::V0(v)
-            }
-            1 => {
-                let mut v = Vec::with_capacity(count);
-                for idx in 0..count {
-                    v.push(c.scope_indexed(f.entries, idx as u32, CttsEntryV1::decode_wire)?);
-                }
-                CttsEntries::V1(v)
-            }
+            0 => CttsEntries::V0(c.table_entries(f.entries, count, |ec, idx| {
+                ec.scope_indexed(f.entries, idx, CttsEntryV0::decode_wire)
+            })?),
+            1 => CttsEntries::V1(c.table_entries(f.entries, count, |ec, idx| {
+                ec.scope_indexed(f.entries, idx, CttsEntryV1::decode_wire)
+            })?),
             v => {
                 return Err(Mp4FormatError::UnsupportedVersion {
                     box_type: FourCC::CTTS,
@@ -303,10 +294,9 @@ impl WireInspect for SampleToChunkBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut entries = Vec::with_capacity(count);
-        for idx in 0..count {
-            entries.push(c.scope_indexed(f.entries, idx as u32, StscEntry::decode_wire)?);
-        }
+        let entries = c.table_entries(f.entries, count, |ec, idx| {
+            ec.scope_indexed(f.entries, idx, StscEntry::decode_wire)
+        })?;
         Ok(Self {
             full_header,
             entries,
@@ -419,10 +409,9 @@ impl WireInspect for SampleSizeBox {
                     actual: c.remaining() as u64,
                 });
             }
-            let mut sizes = Vec::with_capacity(count);
-            for idx in 0..count {
-                sizes.push(c.u32_be_indexed(f.entry_size, idx as u32)?);
-            }
+            let sizes = c.table_entries(f.entry_size, count, |ec, idx| {
+                Ok::<_, Mp4FormatError>(ec.u32_be_indexed(f.entry_size, idx)?)
+            })?;
             SampleSizeMode::Variable(sizes)
         };
         Ok(Self { full_header, mode })
@@ -468,6 +457,7 @@ impl WireEncode for SampleSizeBox {
 /// ISO/IEC 14496-12 §8.7.3.3 `CompactSampleSizeBox` (`stz2` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "stz2")]
+#[wire_transient(padding)]
 #[wire_transient(reserved)]
 #[wire_transient(sample_count)]
 pub struct CompactSampleSizeBox {
@@ -528,24 +518,17 @@ impl WireInspect for CompactSampleSizeBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut sample_sizes = Vec::with_capacity(sample_count);
-        if field_size == 4 {
-            for pair_idx in 0..byte_len {
-                let b = c.u8_indexed(f.sample_sizes, pair_idx as u32)?;
-                sample_sizes.push(u16::from(b >> 4));
-                if sample_sizes.len() < sample_count {
-                    sample_sizes.push(u16::from(b & 0xf));
-                }
-            }
+        let sample_sizes = if field_size == 4 {
+            c.packed_u4_table(f.sample_sizes, f.padding, sample_count as u32)?
         } else {
-            for idx in 0..sample_count {
-                sample_sizes.push(if field_size == 8 {
-                    u16::from(c.u8_indexed(f.sample_sizes, idx as u32)?)
+            c.table_entries(f.sample_sizes, sample_count, |ec, idx| {
+                Ok::<_, Mp4FormatError>(if field_size == 8 {
+                    u16::from(ec.u8_indexed(f.sample_sizes, idx)?)
                 } else {
-                    c.u16_be_indexed(f.sample_sizes, idx as u32)?
-                });
-            }
-        }
+                    ec.u16_be_indexed(f.sample_sizes, idx)?
+                })
+            })?
+        };
         Ok(Self {
             full_header,
             field_size,
@@ -632,15 +615,13 @@ impl WireInspectWith<bool> for ChunkOffsetBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut offsets = Vec::with_capacity(count);
-        for idx in 0..count {
-            let offset = if is_64bit {
-                c.u64_be_indexed(f.offsets, idx as u32)?
+        let offsets = c.table_entries(f.offsets, count, |ec, idx| {
+            Ok::<_, Mp4FormatError>(if is_64bit {
+                ec.u64_be_indexed(f.offsets, idx)?
             } else {
-                u64::from(c.u32_be_indexed(f.offsets, idx as u32)?)
-            };
-            offsets.push(offset);
-        }
+                u64::from(ec.u32_be_indexed(f.offsets, idx)?)
+            })
+        })?;
         Ok(Self {
             full_header,
             offsets,
@@ -715,19 +696,17 @@ impl WireInspect for SyncSampleBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut sample_numbers = Vec::with_capacity(count);
-        for idx in 0..count {
-            let num = c.scope_indexed(f.entry, idx as u32, |ec| {
-                ec.try_map_u32_be(f.sample_numbers, |raw| {
+        let sample_numbers = c.table_entries(f.entry, count, |ec, idx| {
+            ec.scope_indexed(f.entry, idx, |sc| {
+                sc.try_map_u32_be(f.sample_numbers, |raw| {
                     NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
                         box_type: FourCC::STSS,
                         field: "sample_number",
                         reason: "stss sample_number is 1-based and cannot be 0".to_owned(),
                     })
                 })
-            })?;
-            sample_numbers.push(num);
-        }
+            })
+        })?;
         Ok(Self {
             full_header,
             sample_numbers,

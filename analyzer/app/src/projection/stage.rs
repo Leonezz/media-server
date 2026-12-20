@@ -390,13 +390,23 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
                         value: session.summary.packet_count.to_string(),
                     },
                     SummaryRow {
-                        key: t!("stage_issues").into_owned(),
-                        value: t!(
-                            "stage_counts",
-                            errors = session.summary.error_count,
-                            warnings = session.summary.warning_count
-                        )
-                        .into_owned(),
+                        key: t!("stage_diagnostics").into_owned(),
+                        value: if session.summary.info_count > 0 {
+                            t!(
+                                "stage_counts_with_notes",
+                                errors = session.summary.error_count,
+                                warnings = session.summary.warning_count,
+                                notes = session.summary.info_count
+                            )
+                            .into_owned()
+                        } else {
+                            t!(
+                                "stage_counts",
+                                errors = session.summary.error_count,
+                                warnings = session.summary.warning_count
+                            )
+                            .into_owned()
+                        },
                     },
                 ],
             },

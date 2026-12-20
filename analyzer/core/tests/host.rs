@@ -255,6 +255,39 @@ fn empty_host_preserves_tracks_packets_samples_and_individual_bytes() {
 }
 
 #[test]
+fn syntax_reveal_checks_source_identity_even_without_a_reader() {
+    let create = || {
+        fixture(
+            TrackAnalyzers::default(),
+            CodecKind::known(MOVIE, "Example"),
+        )
+    };
+    let session = create();
+    let stack = session.resolve_lineage(EntityAnchor::SubUnit(SubUnitId(1)));
+    let mut view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+    let path = view.tree.node_path(view.tree.root().unwrap().id);
+    assert!(!view.can_expand(Expansion::Byte(0)));
+    assert!(!view.expand(&session, Expansion::Path(&path)).unwrap());
+    assert!(matches!(
+        view.expand(&session, Expansion::Path("missing")),
+        Err(ExpansionError::NoMatch)
+    ));
+    let other = create();
+    for request in [
+        Expansion::Byte(0),
+        Expansion::Path(&path),
+        Expansion::Restore(&path),
+        Expansion::Node(view.tree.root().unwrap().id),
+    ] {
+        assert!(matches!(
+            view.expand(&other, request),
+            Err(ExpansionError::SourceMismatch)
+        ));
+    }
+    assert!(!view.expansion_limited());
+}
+
+#[test]
 fn late_display_distinguishes_sample_action_source_picture_and_trigger() {
     let mut set = TrackAnalyzers::default();
     set.register_video(MOVIE, Synthetic::default()).unwrap();

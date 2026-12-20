@@ -32,6 +32,8 @@ pub enum TurnConfigError {
     PayloadBytes(usize),
     #[error("TURN --timeout must be positive")]
     ZeroTimeout,
+    #[error("TURN --timeout exceeds representable clock range")]
+    TimeoutTooLarge,
 }
 
 #[with_context]
@@ -323,7 +325,9 @@ impl ClientError {
                 TurnConfigError::PayloadBytes(bytes) => {
                     reason!("turn.payload_bytes", bytes = *bytes)
                 }
-                TurnConfigError::ZeroTimeout => reason!("turn.timeout_value"),
+                TurnConfigError::ZeroTimeout | TurnConfigError::TimeoutTooLarge => {
+                    reason!("turn.timeout_value")
+                }
             },
             Self::TurnLoss { queued, received } => {
                 reason!("turn.echo_loss", queued = *queued, received = *received)

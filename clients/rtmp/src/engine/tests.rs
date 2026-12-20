@@ -302,3 +302,23 @@ fn tcp_eof_is_not_a_clean_end_in_a_partial_rtmp_message() {
         Err(RtmpClientError::UnexpectedEof(_))
     ));
 }
+
+#[test]
+fn unrepresentable_timeouts_do_not_panic_poll_or_handle_timeout() {
+    let now = Instant::now();
+    let cfg = RtmpClientEngineConfig {
+        read_timeout: Duration::MAX,
+        write_timeout: Duration::MAX,
+        ..Default::default()
+    };
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/test").unwrap(),
+        RtmpClientMode::play(),
+        cfg,
+        now,
+    );
+    engine.out_buf.extend_from_slice(&[1, 2, 3]);
+    engine.pending_write_since = Some(now);
+    assert_eq!(engine.poll_timeout(), None);
+    assert_eq!(engine.handle_timeout(now), None);
+}

@@ -520,17 +520,22 @@ mod tests {
     fn problem_navigation_visits_siblings_and_packet_only_issues_in_both_directions() {
         use analyzer_core::{DiagnosticId, DiagnosticIssue, DiagnosticSeverity, PacketId};
 
-        let mut engine = make_demo_engine();
-        let tab = engine.active_tab_mut();
-        let frame = tab.selection.selected_frame.unwrap();
-        let video = tab.session.frame(frame).unwrap().track_id;
-        let session = std::sync::Arc::make_mut(&mut tab.session);
-        session.diagnostics = Default::default();
+        use analyzer_inputs::{ByteSource, SessionBuilder, SessionOrigin, ingest};
+
+        let source = ByteSource::from_bytes("issues.flv", demo::build_demo_flv_bytes());
+        let draft = ingest::flv::ingest_flv(&source).unwrap();
+        let video_frame = draft
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let (frame, video) = (video_frame.id, video_frame.track_id);
+        let mut diagnostics = analyzer_core::SnapshotVec::default();
         for (index, frame_id) in [Some(frame), Some(frame), None, None]
             .into_iter()
             .enumerate()
         {
-            session.diagnostics.push(DiagnosticIssue {
+            diagnostics.push(DiagnosticIssue {
                 id: DiagnosticId(index as u32),
                 code: format!("test-{index}"),
                 severity: DiagnosticSeverity::Warning,
@@ -539,8 +544,14 @@ mod tests {
                 frame_id,
                 packet_id: Some(PacketId(index as u32)),
                 timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
             });
         }
+        let session = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish_with_diagnostics(source, draft, diagnostics)
+            .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("issues.flv".into(), None, session)]);
 
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Issue(DiagnosticId(
             0,

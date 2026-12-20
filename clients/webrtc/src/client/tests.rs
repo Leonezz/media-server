@@ -527,13 +527,14 @@ async fn stop_interrupts_whip_codec_probing_before_any_media_arrives() {
     let (_tx, frames) = mpsc::channel(1);
     let (ctrl, controls) = mpsc::channel(1);
     ctrl.send(ClientControl::Stop).await.unwrap();
-    timeout(
+    let report = timeout(
         Duration::from_secs(1),
         WebRtcClient::default().push("http://127.0.0.1:9/whip", frames, Some(controls)),
     )
     .await
     .expect("stop did not interrupt the pending probe")
     .unwrap();
+    assert_eq!(report, WebRtcSessionReport::default());
 }
 
 #[tokio::test]
@@ -978,4 +979,40 @@ async fn whip_passive_dtls_stalled_after_stun_establishment_times_out_and_delete
         client.shared_tap().lock().unwrap().methods,
         ["POST", "DELETE"]
     );
+}
+
+#[test]
+fn top_level_session_futures_stay_bounded_for_debug_stacks() {
+    const MAX_BYTES: usize = 16 * 1024;
+    let client = WebRtcClient::default();
+    let (tx, rx) = mpsc::channel(1);
+    let mut sink = client_utils::sink::TokioMpscMediaSink::new(tx.clone());
+    let spec = WhipPublishSpec {
+        video_codec: Some(RtpVideoCodec::Vp8),
+        ..Default::default()
+    };
+
+    let pull = client.pull("http://127.0.0.1:9/whep", tx, None);
+    let pull_size = std::mem::size_of_val(&pull);
+    let pull_sink = client.pull_into_sink("http://127.0.0.1:9/whep", &mut sink, None);
+    let pull_sink_size = std::mem::size_of_val(&pull_sink);
+    let push_spec = client.push_with_spec("http://127.0.0.1:9/whip", spec, rx, None);
+    let push_spec_size = std::mem::size_of_val(&push_spec);
+
+    let (_, rx2) = mpsc::channel(1);
+    let push = client.push("http://127.0.0.1:9/whip", rx2, None);
+    let push_size = std::mem::size_of_val(&push);
+
+    let sizes = [
+        ("pull", pull_size),
+        ("pull_into_sink", pull_sink_size),
+        ("push", push_size),
+        ("push_with_spec", push_spec_size),
+    ];
+    for (name, size) in sizes {
+        assert!(
+            size <= MAX_BYTES,
+            "WebRtcClient::{name} future is {size} bytes (limit {MAX_BYTES})"
+        );
+    }
 }

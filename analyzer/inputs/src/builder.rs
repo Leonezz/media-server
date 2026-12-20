@@ -340,6 +340,18 @@ impl SessionBuilder {
     ) -> crate::AnalyzerResult<AnalysisSession> {
         self.finish_observed(source, draft, &mut ())
     }
+    /// Publish fixture diagnostics through the same indexes as a recording.
+    #[cfg(feature = "test-support")]
+    pub fn finish_with_diagnostics(
+        mut self,
+        source: ByteSource,
+        mut draft: IngestDraft,
+        diagnostics: SnapshotVec<DiagnosticIssue>,
+    ) -> crate::AnalyzerResult<AnalysisSession> {
+        let index = self.index_records(&source, &mut draft, None, &mut (), true)?;
+        Ok(self.publish(source, draft, index, diagnostics, None, false))
+    }
+
     pub fn finish_observed(
         mut self,
         source: ByteSource,
@@ -422,6 +434,13 @@ impl SessionBuilder {
             frame.is_corrupted = true;
             frame.is_error_propagated = false;
         }
+        index
+            .navigation
+            .set_diagnostic_groups(crate::doctor::group_diagnostics_for_records(
+                diagnostics.iter(),
+                &draft.frames,
+                &draft.packets,
+            ));
 
         let summary = index.navigation.summary(
             self.format,

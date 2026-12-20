@@ -24,6 +24,12 @@ pub enum PlaylistError {
     MissingEndList,
     #[error("reload delay exceeds the timer range")]
     ReloadOverflow,
+    #[error("segment or part duration exceeds the media clock range")]
+    MediaDurationOverflow,
+    #[error(
+        "companion playlist did not supply an initialization for discontinuity {discontinuity}"
+    )]
+    MissingRenditionInit { discontinuity: u64 },
     #[error("unexpected master playlist on audio rendition URI")]
     MasterOnAudio,
 }
@@ -38,6 +44,8 @@ impl PlaylistError {
             Self::DiscontinuityOverflow => "hls.discontinuity_overflow",
             Self::MissingDeltaBase => "hls.missing_delta_base",
             Self::MissingEndList => "hls.missing_end_list",
+            Self::MissingRenditionInit { .. } => "hls.missing_rendition_init",
+            Self::MediaDurationOverflow => "hls.media_duration_overflow",
             Self::ReloadOverflow => "hls.reload_overflow",
             Self::MasterOnAudio => "hls.master_on_audio",
         }

@@ -18,7 +18,7 @@ pub mod demo;
 pub use detect::detect_format;
 pub use ingest::detect;
 pub mod doctor;
-pub use doctor::{DoctorConfig, StreamDoctor};
+pub use doctor::{DoctorConfig, StreamDoctor, group_diagnostics};
 pub mod export;
 mod index;
 mod indexing;

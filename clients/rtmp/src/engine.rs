@@ -309,7 +309,7 @@ impl RtmpClientEngine {
 
         let write_deadline = if !self.out_buf.is_empty() && !self.config.write_timeout.is_zero() {
             self.pending_write_since
-                .map(|t0| t0 + self.config.write_timeout)
+                .and_then(|t0| t0.checked_add(self.config.write_timeout))
         } else {
             None
         };
@@ -318,7 +318,7 @@ impl RtmpClientEngine {
         let read_deadline = if !self.config.read_timeout.is_zero()
             && !matches!(self.phase, RtmpClientPhase::Publishing { .. })
         {
-            Some(self.last_rx_at + self.config.read_timeout)
+            self.last_rx_at.checked_add(self.config.read_timeout)
         } else {
             None
         };
@@ -338,14 +338,14 @@ impl RtmpClientEngine {
         if !self.out_buf.is_empty()
             && !self.config.write_timeout.is_zero()
             && let Some(since) = self.pending_write_since
-            && now >= since + self.config.write_timeout
+            && now.saturating_duration_since(since) >= self.config.write_timeout
         {
             self.phase = RtmpClientPhase::Closed;
             return Some(RtmpClientTimeout::WriteStall);
         }
         if !self.config.read_timeout.is_zero()
             && !matches!(self.phase, RtmpClientPhase::Publishing { .. })
-            && now >= self.last_rx_at + self.config.read_timeout
+            && now.saturating_duration_since(self.last_rx_at) >= self.config.read_timeout
         {
             self.phase = RtmpClientPhase::Closed;
             return Some(RtmpClientTimeout::ReadIdle);

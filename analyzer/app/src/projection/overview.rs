@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use analyzer_core::{
-    DiagnosticIssue, EntityAnchor, FrameId, FrameKind, MediaTrack, SessionOrigin, SessionSummary,
-    TrackCapabilityReason, TrackKind, WireDirection,
+    DiagnosticGroup, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind, MediaTrack,
+    SessionOrigin, SessionSummary, TrackCapabilityReason, TrackGopStats, TrackKind, WireDirection,
 };
 use rust_i18n::t;
 
@@ -47,6 +47,7 @@ pub struct OverviewTrack<'a> {
     pub records: usize,
     pub indexed_samples: usize,
     pub declared_samples: Option<u64>,
+    pub gop_stats: Option<TrackGopStats>,
     pub status: Option<String>,
     pub status_reason: Option<String>,
     pub open: AppCommand,
@@ -132,13 +133,40 @@ pub struct OverviewList {
     pub action: Option<EvidenceAction>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OverviewIssueGroup {
+    pub group: DiagnosticGroup,
+    pub track_label: Option<String>,
+    pub open_worst: AppCommand,
+    pub open_occurrences: AppCommand,
+}
+
+impl OverviewIssueGroup {
+    pub fn open_issue(&self, index: usize) -> Option<AppCommand> {
+        self.open_occurrence_in(index, AnalysisView::Bitstream)
+    }
+
+    pub fn open_occurrence_in(&self, index: usize, view: AnalysisView) -> Option<AppCommand> {
+        let id = self.group.issue_ids.get(index).copied()?;
+        Some(AppCommand::OpenInView {
+            view,
+            anchor: EntityAnchor::Issue(id),
+        })
+    }
+}
+
 pub struct OverviewProjection<'a> {
     pub source: OverviewSource,
     pub summary: &'a SessionSummary,
     pub clock: OverviewClock,
     pub tracks: Vec<OverviewTrack<'a>>,
     pub lists: Vec<OverviewList>,
-    pub issues: Vec<&'a DiagnosticIssue>,
+    pub issue_groups: Vec<OverviewIssueGroup>,
+    pub actionable_count: usize,
+    pub advisory_count: usize,
+    pub actionable_group_count: usize,
+    pub advisory_group_count: usize,
+    pub total_issue_count: usize,
     pub evidence: Option<FrameId>,
 }
 
@@ -153,9 +181,9 @@ impl SessionState {
             crate::StageDataKind::Video { frame_id, .. } => Some(frame_id),
             _ => None,
         };
-        // A source with issues has evidence in place of the thumbnail
-        // strip. Do not queue any of the hidden keyframes.
-        let show_strip = self.session.diagnostics.is_empty();
+        // A source with actionable errors or warnings replaces the thumbnail
+        // strip with evidence. Info-only observations keep the keyframes visible.
+        let show_strip = self.session.summary.actionable_count() == 0;
         let mut keyframes = if show_strip || selected.is_none() {
             self.overview_pictures()
         } else {
@@ -341,24 +369,73 @@ impl SessionState {
                     records: records.len(),
                     indexed_samples,
                     declared_samples,
+                    gop_stats: session.track_gop_stats(track.id),
                     status,
                     status_reason,
                     open,
                 }
             })
             .collect();
-        let issues: Vec<_> = session.diagnostics.iter().take(5).collect();
-        let evidence = issues
+        let issue_groups: Vec<OverviewIssueGroup> = session
+            .diagnostic_groups()
             .iter()
-            .filter(|d| matches!(d.code.as_str(), "CORRUPTED_FRAME" | "DTS_ROLLBACK"))
-            .find_map(|d| d.frame_id);
+            .cloned()
+            .map(|group| {
+                let track_label = group
+                    .track_id
+                    .and_then(|id| session.track(id).map(|t| t.label.clone()));
+                let open_occurrences = AppCommand::OpenProblemGroup {
+                    key: group.key(),
+                    issue: Some(group.worst_issue_id),
+                };
+                let open_worst = if group.count > 1 {
+                    open_occurrences.clone()
+                } else {
+                    match (group.code.as_str(), group.worst_frame_id) {
+                        ("DTS_ROLLBACK", Some(frame)) if session.has_decode_clock() => {
+                            AppCommand::TraceDecodeTime(frame)
+                        }
+                        ("CORRUPTED_FRAME", Some(frame)) => {
+                            AppCommand::TraceFrame { frame, http: false }
+                        }
+                        _ => AppCommand::OpenInView {
+                            view: AnalysisView::Bitstream,
+                            anchor: EntityAnchor::Issue(group.worst_issue_id),
+                        },
+                    }
+                };
+                OverviewIssueGroup {
+                    group,
+                    track_label,
+                    open_worst,
+                    open_occurrences,
+                }
+            })
+            .collect();
+        let actionable_group_count = issue_groups
+            .iter()
+            .filter(|item| item.group.severity != DiagnosticSeverity::Info)
+            .count();
+        let advisory_group_count = issue_groups.len() - actionable_group_count;
+        let evidence = issue_groups
+            .iter()
+            .filter(|item| matches!(item.group.code.as_str(), "CORRUPTED_FRAME" | "DTS_ROLLBACK"))
+            .find_map(|item| item.group.worst_frame_id);
+        let actionable_count = session.summary.actionable_count();
+        let advisory_count = session.summary.info_count;
+        let total_issue_count = session.diagnostics.len();
         OverviewProjection {
             source,
             summary: &session.summary,
             clock: self.overview_clock(),
             tracks,
             lists: self.overview_lists(),
-            issues,
+            issue_groups,
+            actionable_count,
+            advisory_count,
+            actionable_group_count,
+            advisory_group_count,
+            total_issue_count,
             evidence,
         }
     }
@@ -647,7 +724,7 @@ mod tests {
         let model = tab.overview();
         let frame = model.evidence.unwrap();
         assert_eq!(model.tracks.len(), 3);
-        assert_eq!(model.issues.len(), 2);
+        assert_eq!(model.issue_groups.len(), 2);
         let http = || AppCommand::TraceFrame { frame, http: true };
         assert!(
             tab.evidence_actions(frame)
@@ -1016,5 +1093,161 @@ mod tests {
                 anchor: EntityAnchor::TrackConfig(TrackId(1)),
             }
         );
+    }
+
+    #[test]
+    fn healthy_long_gop_keeps_keyframe_strip_and_exposes_track_gop_stats() {
+        use analyzer_inputs::{ByteSource, MediaFrame, ingest};
+
+        let demo =
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
+        let key = demo
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .clone();
+        let mut video_track = demo.track(key.track_id).unwrap().clone();
+        video_track.id = TrackId(0);
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![video_track],
+            ..Default::default()
+        };
+        let mut ts = 0i64;
+        for interval in [0i64, 4_033, 8_333] {
+            if interval > 0 {
+                let target = ts + interval;
+                let mut cur = ts + 250;
+                while cur < target {
+                    let idx = draft.frames.len();
+                    draft.frames.push(MediaFrame {
+                        id: FrameId(idx as u32),
+                        index: idx,
+                        track_id: TrackId(0),
+                        dts_ms: cur,
+                        pts_ms: cur,
+                        kind: FrameKind::VideoDelta,
+                        is_corrupted: false,
+                        sub_units: Vec::new(),
+                        packet_ids: Vec::new(),
+                        ..key.clone()
+                    });
+                    cur += 250;
+                }
+                ts = target;
+            }
+            let idx = draft.frames.len();
+            draft.frames.push(MediaFrame {
+                id: FrameId(idx as u32),
+                index: idx,
+                track_id: TrackId(0),
+                dts_ms: ts,
+                pts_ms: ts,
+                kind: FrameKind::VideoKey,
+                is_corrupted: false,
+                sub_units: Vec::new(),
+                packet_ids: Vec::new(),
+                ..key.clone()
+            });
+        }
+        let session = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(
+                ByteSource::from_bytes("healthy-gop.flv", Vec::new().into()),
+                draft,
+            )
+            .unwrap();
+        let state = tab(session);
+        let model = state.overview();
+        assert!(model.issue_groups.is_empty());
+        assert_eq!(model.total_issue_count, 0);
+        assert_eq!(
+            model.tracks[0].gop_stats,
+            Some(TrackGopStats {
+                keyframe_count: 3,
+                interval_count: 2,
+                min_interval_ms: Some(4_033),
+                max_interval_ms: Some(8_333),
+            })
+        );
+        assert!(!state.overview_images().keyframes.is_empty());
+    }
+
+    #[test]
+    fn mixed_warnings_prioritize_late_error_and_filter_group_navigation() {
+        use analyzer_inputs::{ByteSource, MediaFrame, ingest};
+
+        let demo =
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
+        let key = demo
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .clone();
+        let mut video_track = demo.track(key.track_id).unwrap().clone();
+        video_track.id = TrackId(0);
+        let mut draft = ingest::IngestDraft {
+            tracks: vec![video_track],
+            ..Default::default()
+        };
+        let mut push = |ts: i64, kind: FrameKind, is_corrupted: bool| {
+            let idx = draft.frames.len();
+            draft.frames.push(MediaFrame {
+                id: FrameId(idx as u32),
+                index: idx,
+                track_id: TrackId(0),
+                dts_ms: ts,
+                pts_ms: ts,
+                kind,
+                is_corrupted,
+                sub_units: Vec::new(),
+                packet_ids: Vec::new(),
+                ..key.clone()
+            });
+            FrameId(idx as u32)
+        };
+        push(0, FrameKind::VideoKey, false);
+        let mut ts = 0i64;
+        for _ in 0..20 {
+            ts += 250 + 500;
+            push(ts, FrameKind::VideoDelta, false);
+        }
+        let late_corrupted = push(ts + 250, FrameKind::VideoDelta, true);
+        let session = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .finish(
+                ByteSource::from_bytes("mixed.flv", Vec::new().into()),
+                draft,
+            )
+            .unwrap();
+        let (mut engine, _) = crate::WorkspaceEngine::new(vec![("mixed".into(), None, session)]);
+        let model = engine.active_tab().overview();
+        assert_eq!(model.issue_groups.len(), 2);
+        assert_eq!(model.issue_groups[0].group.code, "CORRUPTED_FRAME");
+        assert_eq!(model.issue_groups[1].group.code, "PTS_DISCONTINUITY");
+        assert_eq!(model.issue_groups[1].group.count, 20);
+        assert_eq!(model.evidence, Some(late_corrupted));
+
+        let pts_key = model.issue_groups[1].group.key();
+        let first_pts_id = model.issue_groups[1].group.issue_ids[0];
+        let second_pts_id = model.issue_groups[1].group.issue_ids[1];
+        engine.reduce(AppCommand::OpenProblemGroup {
+            key: pts_key.clone(),
+            issue: Some(first_pts_id),
+        });
+        assert_eq!(
+            engine.active_tab().problem_group_filter.as_ref(),
+            Some(&pts_key)
+        );
+        assert_eq!(engine.active_tab().problem_list().len(), 20);
+        engine.reduce(AppCommand::StepProblem { forward: true });
+        assert_eq!(
+            engine.active_tab().selection.selected_issue,
+            Some(second_pts_id)
+        );
+        engine.reduce(AppCommand::ClearProblemGroupFilter);
+        assert!(engine.active_tab().problem_group_filter.is_none());
+        assert_eq!(engine.active_tab().problem_list().len(), 21);
     }
 }

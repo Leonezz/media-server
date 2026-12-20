@@ -6,8 +6,10 @@ use std::fmt::Write;
 use tokio_util::bytes::Bytes;
 pub use transport::TransportPayload;
 use wire_codec::{
-    ByteCursor, InspectReport, StructSchema, SyntaxTree, WireCodecError, WireInspect, WireSchema,
+    ByteCursor, Coverage, InspectReport, NodeId, StructSchema, SyntaxTree, WireCodecError,
+    WireInspect, WireSchema,
 };
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 /// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageNode`].
 #[derive(Debug, Clone)]
@@ -24,6 +26,8 @@ pub struct InspectView {
     source: crate::SourceId,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
+    // Grafts only append nodes. A rejected node id is stable within this view.
+    blocked_ranges: std::collections::HashSet<NodeId>,
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -66,7 +70,7 @@ pub trait Inspector {
     fn packet_role(&self, _session: &AnalysisSession, p: &crate::PacketRecord) -> RecordRole {
         self.profile(p.inspect_target).role
     }
-    fn expansion(&self) -> Option<&'static dyn NodeExpansion> {
+    fn expansion(&self, _target: InspectTarget) -> Option<&'static dyn NodeExpansion> {
         None
     }
     fn inspect(
@@ -146,7 +150,11 @@ impl InspectView {
 
         let mut view = InspectView {
             source: session.source_id,
-            expansion: session.queries().inspector().and_then(Inspector::expansion),
+            blocked_ranges: Default::default(),
+            expansion: session
+                .queries()
+                .inspector()
+                .and_then(|i| i.expansion(target)),
             transport: session
                 .queries()
                 .inspector()
@@ -188,20 +196,115 @@ fn from_report<T, E: std::fmt::Display>(
     (buf.clone(), report.tree, err)
 }
 
+/// Whether the inspected record decoded without error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeState {
+    Ok,
+    Failed,
+}
+
+/// The one summary every view renders partial coverage from.
+///
+/// Wording that claims validation or rules out media corruption is only allowed when
+/// [`DecodeState::Ok`]; omitted ranges in a failed record only cover the prefix before the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageSummary {
+    pub coverage: Coverage,
+    pub decode: DecodeState,
+}
+
+impl CoverageSummary {
+    /// Summarize `tree`, treating any root failure or reported `error` as a failed decode.
+    /// Returns `None` when the tree shows everything it decoded.
+    pub fn new(tree: &SyntaxTree, error: Option<&str>) -> Option<Self> {
+        let coverage = tree.coverage();
+        coverage.is_partial().then_some(Self {
+            coverage,
+            decode: if coverage.root_ok && error.is_none() {
+                DecodeState::Ok
+            } else {
+                DecodeState::Failed
+            },
+        })
+    }
+
+    /// Single-line plain text used by the CLI and text reports.
+    pub fn line(&self) -> String {
+        let Coverage {
+            omitted_entries,
+            omitted_ranges,
+            budget_exhausted,
+            ..
+        } = self.coverage;
+        let omitted = (omitted_ranges > 0).then(|| {
+            format!("{omitted_entries} table entries omitted across {omitted_ranges} range(s)")
+        });
+        let budget = budget_exhausted.then_some("inspection output budget exhausted");
+        let facts = [omitted.as_deref(), budget]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let verdict = match (self.decode, budget_exhausted) {
+            (DecodeState::Ok, false) => "all entries decoded and validated; expand on demand",
+            (DecodeState::Ok, true) => "decode succeeded, not media corruption",
+            (DecodeState::Failed, _) if omitted_ranges > 0 => {
+                "omitted entries precede the parse error and were validated; see the parse error"
+            }
+            (DecodeState::Failed, _) => {
+                "trailing syntax nodes omitted; the record failed to parse, see the diagnostics"
+            }
+        };
+        format!("Coverage: partial ({facts}; {verdict})")
+    }
+}
+
+impl InspectView {
+    /// Coverage summary that accounts for both the tree and the reported parse error.
+    pub fn coverage_summary(&self) -> Option<CoverageSummary> {
+        CoverageSummary::new(&self.tree, self.error_message.as_deref())
+    }
+}
+
 /// Format a [`SyntaxTree`] into indented human-readable lines with byte/bit coordinates.
 pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
+    format_tree_text(tree, CoverageSummary::new(tree, None))
+}
+
+/// Format an [`InspectView`], including the coverage summary derived from its parse result.
+pub fn format_view_text(view: &InspectView) -> String {
+    format_tree_text(&view.tree, view.coverage_summary())
+}
+
+fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> String {
     let mut out = String::new();
+    let mut has_child = vec![false; tree.nodes.len()];
+    for node in &tree.nodes {
+        if let Some(pid) = node.parent
+            && let Some(slot) = has_child.get_mut(pid.index())
+        {
+            *slot = true;
+        }
+    }
     for nid in tree.preorder_ids() {
         let Some(node) = tree.get(nid) else {
             continue;
         };
         let indent = "  ".repeat(node.depth as usize);
         let span = node.span;
-        let meaning = node
-            .meaning
-            .as_ref()
-            .map(|m| format!(" ({m})"))
-            .unwrap_or_default();
+        // Validation is stated once in the coverage line, never per omitted row.
+        let meaning = if matches!(node.value, wire_codec::SyntaxValue::OmittedRange { .. }) {
+            if has_child[nid.index()] {
+                " (expanded)".to_owned()
+            } else {
+                " (omitted; expand to inspect)".to_owned()
+            }
+        } else {
+            node.meaning
+                .as_ref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default()
+        };
         let unit = node.unit().map(|u| format!(" {u}")).unwrap_or_default();
         let _ = writeln!(
             out,
@@ -217,14 +320,15 @@ pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
     if !tree.ebsp_escapes.is_empty() {
         let _ = writeln!(out, "EBSP 0x03 escapes at bytes: {:?}", tree.ebsp_escapes);
     }
-    if !tree.diagnostics.is_empty() {
-        for diag in &tree.diagnostics {
-            let _ = writeln!(
-                out,
-                "Diagnostic [@{}:{}]: {}",
-                diag.span.start.byte, diag.span.start.bit, diag.message
-            );
-        }
+    for diag in &tree.diagnostics {
+        let _ = writeln!(
+            out,
+            "Diagnostic [@{}:{}]: {}",
+            diag.span.start.byte, diag.span.start.bit, diag.message
+        );
+    }
+    if let Some(summary) = coverage {
+        let _ = writeln!(out, "{}", summary.line());
     }
     for att in &tree.attachments {
         let _ = writeln!(
@@ -238,29 +342,135 @@ pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
     out
 }
 
+/// A path request validates the selected fields. Restoring a saved selection
+/// may instead stop at an intermediate range without reading its children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expansion<'a> {
+    Node(NodeId),
+    Byte(usize),
+    Path(&'a str),
+    Restore(&'a str),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExpansionError {
+    #[error("inspection view belongs to another source")]
+    SourceMismatch,
+    #[error("path does not name a field in this view")]
+    NoMatch,
+    #[error("{source}")]
+    Rejected {
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+        reason: Option<Box<Reason>>,
+        blocked: Option<NodeId>,
+    },
+}
+
+impl ExpansionError {
+    /// Keep the reader's typed cause. Only a permanent limit on a particular
+    /// range disables automatic retries in the current view.
+    pub fn rejected(
+        cause: impl std::error::Error + Diagnostic + Send + Sync + 'static,
+        blocked: Option<NodeId>,
+    ) -> Self {
+        Self::Rejected {
+            reason: cause.diagnostic().map(Box::new),
+            source: Box::new(cause),
+            blocked,
+        }
+    }
+}
+
+impl Diagnostic for ExpansionError {
+    fn diagnostic(&self) -> Option<Reason> {
+        match self {
+            Self::SourceMismatch => Some(reason!("analyzer.inspect.source_mismatch")),
+            Self::NoMatch => Some(reason!("analyzer.inspect.no_match")),
+            Self::Rejected { reason, .. } => reason.as_deref().cloned(),
+        }
+    }
+}
+
 /// Resolve and expand lazily mounted syntax without inspecting unrelated samples.
 pub trait NodeExpansion: std::fmt::Debug + Send + Sync {
-    fn sample(&self, view: &InspectView, node: wire_codec::NodeId) -> Option<crate::FrameId>;
-    fn expandable(&self, view: &InspectView, node: wire_codec::NodeId) -> bool;
+    fn sample(&self, _view: &InspectView, _node: NodeId) -> Option<crate::FrameId> {
+        None
+    }
+    fn table_scope(&self, _view: &InspectView, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+    fn path_unambiguous(&self, _view: &InspectView, _path: &str) -> bool {
+        true
+    }
+    /// Test for pending work before copying a shared view for an automatic reveal.
+    fn can_expand(&self, view: &InspectView, request: Expansion<'_>) -> bool;
     fn expand(
         &self,
         view: &mut InspectView,
         session: &AnalysisSession,
-        node: wire_codec::NodeId,
-    ) -> bool;
+        request: Expansion<'_>,
+    ) -> Result<bool, ExpansionError>;
 }
+
 impl InspectView {
-    pub fn sample_at(&self, node: wire_codec::NodeId) -> Option<crate::FrameId> {
+    pub fn sample_at(&self, node: NodeId) -> Option<crate::FrameId> {
         self.expansion?.sample(self, node)
     }
-    pub fn expandable(&self, node: wire_codec::NodeId) -> bool {
-        self.expansion.is_some_and(|p| p.expandable(self, node))
+    pub fn table_scope(&self, node: NodeId) -> Option<NodeId> {
+        self.expansion?.table_scope(self, node)
     }
-    pub fn expand(&mut self, session: &AnalysisSession, node: wire_codec::NodeId) -> bool {
-        self.source == session.source_id
-            && self
-                .expansion
-                .is_some_and(|p| p.expand(self, session, node))
+    pub fn path_unambiguous(&self, path: &str) -> bool {
+        self.expansion
+            .is_none_or(|p| p.path_unambiguous(self, path))
+    }
+    pub fn byte_blocked(&self, offset: usize) -> bool {
+        self.blocked_ranges.iter().any(|&id| {
+            self.tree
+                .get(id)
+                .is_some_and(|n| n.span.byte_range().contains(&offset))
+        })
+    }
+    pub fn range_blocked(&self, node: NodeId) -> bool {
+        self.blocked_ranges.contains(&node)
+    }
+    pub fn expansion_limited(&self) -> bool {
+        !self.blocked_ranges.is_empty()
+    }
+    pub fn expandable(&self, node: NodeId) -> bool {
+        self.can_expand(Expansion::Node(node))
+    }
+    pub fn can_expand(&self, request: Expansion<'_>) -> bool {
+        self.expansion.is_some_and(|p| p.can_expand(self, request))
+    }
+
+    /// Resolve an explicit request even if no work is pending. A path which
+    /// already exists is valid, while an unknown path must still be rejected.
+    pub fn expand(
+        &mut self,
+        session: &AnalysisSession,
+        request: Expansion<'_>,
+    ) -> Result<bool, ExpansionError> {
+        if self.source != session.source_id {
+            return Err(ExpansionError::SourceMismatch);
+        }
+        let Some(provider) = self.expansion else {
+            if let Expansion::Path(path) | Expansion::Restore(path) = request
+                && self.tree.find_by_path(path).is_none()
+            {
+                return Err(ExpansionError::NoMatch);
+            }
+            return Ok(false);
+        };
+        let result = provider.expand(self, session, request);
+        if let Err(ExpansionError::Rejected {
+            blocked: Some(node),
+            ..
+        }) = &result
+        {
+            self.blocked_ranges.insert(*node);
+        }
+        result
     }
 }
 
@@ -358,5 +568,46 @@ impl AnalysisSession {
         self.queries()
             .inspector()
             .map_or(RecordRole::Data, |inspector| inspector.packet_role(self, p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_line_never_claims_validation_for_failed_records() {
+        let partial = |omitted_ranges, budget_exhausted| Coverage {
+            omitted_entries: if omitted_ranges > 0 { 100 } else { 0 },
+            omitted_ranges,
+            budget_exhausted,
+            root_ok: true,
+        };
+        for (ranges, budget) in [(1, false), (0, true), (2, true)] {
+            let failed = CoverageSummary {
+                coverage: partial(ranges, budget),
+                decode: DecodeState::Failed,
+            }
+            .line();
+            assert!(!failed.contains("not media corruption"), "{failed}");
+            assert!(!failed.contains("decode succeeded"), "{failed}");
+            assert!(!failed.contains("all entries decoded"), "{failed}");
+            let ok = CoverageSummary {
+                coverage: partial(ranges, budget),
+                decode: DecodeState::Ok,
+            }
+            .line();
+            assert!(ok.starts_with("Coverage: partial ("), "{ok}");
+        }
+
+        // A root failure or a reported error both count as a failed decode.
+        let tree = SyntaxTree {
+            output_budget_exhausted: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            CoverageSummary::new(&tree, Some("boom")).map(|s| s.decode),
+            Some(DecodeState::Failed)
+        );
     }
 }

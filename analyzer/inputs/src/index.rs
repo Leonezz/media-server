@@ -15,7 +15,7 @@ use imbl::HashMap;
 pub(crate) struct SessionIndex {
     pub(crate) navigation: Navigation,
     pub(crate) container_configs: ContainerConfigs,
-    format: InputFormat,
+    pub(crate) format: InputFormat,
     pub(crate) export: crate::export::ExportIndex,
     pub(crate) analyzers: crate::TrackAnalyzers,
 }
@@ -74,6 +74,7 @@ impl SessionIndex {
                 Ok(RecordPolicy {
                     recovered_key,
                     decode_us: format.has_dts().then_some(dts_us),
+                    clock_period: record.epoch,
                     presentation: format.has_pts(draft.frame_times.get(&frame.id)),
                     configuration,
                     fragmented: fragmented(format, frame),

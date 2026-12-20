@@ -38,18 +38,21 @@ pub use export::{
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{
-    InspectView, RecordRole, SyntaxProfile, UnitProfile, UnitRole, format_syntax_tree_text,
+    CoverageSummary, DecodeState, Expansion, ExpansionError, InspectView, RecordRole,
+    SyntaxProfile, UnitProfile, UnitRole, format_syntax_tree_text, format_view_text,
     inspect_lineage_node,
 };
 pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };
 pub use model::{
-    AnalysisSession, ClockDomain, CodecKind, DiagnosticId, DiagnosticIssue, DiagnosticSeverity,
-    FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
-    SessionSummary, SignalingEvent, SignalingEvidence, SignalingId, SubUnit, SubUnitId,
-    SubUnitKind, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId,
-    TrackKind, TransportEvent, TransportId, WireLayout, WireMediaMapping, WirePart, WireRecord,
+    AnalysisSession, ClockDomain, CodecKind, DiagnosticGroup, DiagnosticGroupKey, DiagnosticId,
+    DiagnosticIssue, DiagnosticOccurrence, DiagnosticSeverity, FrameId, FrameKind, InspectTarget,
+    MediaFrame, MediaTrack, PacketId, PacketRecord, SessionSummary, SignalingEvent,
+    SignalingEvidence, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackCapabilities,
+    TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackGopStats, TrackId, TrackKind,
+    TransportEvent, TransportId, WireLayout, WireMediaMapping, WirePart, WireRecord,
+    format_duration_range_ms,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,

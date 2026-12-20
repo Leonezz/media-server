@@ -224,7 +224,20 @@ impl CaptureFailure {
             | "rtsp.write_stall" => Issue::Timeout,
             "io.connection_refused" => Issue::Refused,
             "http.auth_challenge" | "rtsp.authentication" => Issue::Authentication,
-            "client.tls" => Issue::Tls,
+            "client.tls" | "client.system_roots_empty" | "moq.tls" | "moq.quic_config" => {
+                Issue::Tls
+            }
+            "moq.transport" | "moq.peer_transport" => reason
+                .fields()
+                .iter()
+                .find_map(|field| match *field {
+                    Field {
+                        key: "status",
+                        value: Value::Unsigned(0x0100..=0x01ff),
+                    } => Some(Issue::Tls),
+                    _ => None,
+                })
+                .unwrap_or(Issue::Other),
             "moq.dns" | "moq.no_addresses" => Issue::Resolve,
             "client.dial" => {
                 for error in typed_causes::<ClientUtilsError>(self) {
@@ -235,6 +248,7 @@ impl CaptureFailure {
                         } => return Issue::Resolve,
                         ClientUtilsError::ServerName(_)
                         | ClientUtilsError::TlsInit(_)
+                        | ClientUtilsError::EmptySystemRootStore { .. }
                         | ClientUtilsError::TlsHandshake(_) => return Issue::Tls,
                         _ => {}
                     }
@@ -247,5 +261,50 @@ impl CaptureFailure {
             }
             _ => Issue::Other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use moq_client::errors::MoqClientError;
+    use moq_proto::connection_driver::ConnectionClose;
+    use yams_diagnostics::{ResultExt, frame};
+
+    use super::*;
+
+    #[test]
+    fn empty_system_roots_and_quic_crypto_alerts_classify_as_tls_issues() {
+        let empty_roots = Err::<(), _>(MoqClientError::ClientUtils(
+            ClientUtilsError::EmptySystemRootStore {
+                load_errors: 1,
+                rejected: 0,
+            },
+        ))
+        .ctx(CaptureFailure::Moq, |e| {
+            frame!("capture.moq").with_reason(e.diagnostic())
+        })
+        .unwrap_err();
+        assert_eq!(empty_roots.issue(), CaptureIssue::Tls);
+
+        for close in [
+            ConnectionClose::Transport(0x012a),
+            ConnectionClose::PeerTransport(0x0130),
+        ] {
+            let crypto_err = Err::<(), _>(MoqClientError::ConnectionClosed(close))
+                .ctx(CaptureFailure::Moq, |e| {
+                    frame!("capture.moq").with_reason(e.diagnostic())
+                })
+                .unwrap_err();
+            assert_eq!(crypto_err.issue(), CaptureIssue::Tls);
+        }
+
+        let non_crypto = Err::<(), _>(MoqClientError::ConnectionClosed(
+            ConnectionClose::Transport(0x000a),
+        ))
+        .ctx(CaptureFailure::Moq, |e| {
+            frame!("capture.moq").with_reason(e.diagnostic())
+        })
+        .unwrap_err();
+        assert_eq!(non_crypto.issue(), CaptureIssue::Other);
     }
 }

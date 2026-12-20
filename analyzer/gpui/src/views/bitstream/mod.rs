@@ -65,7 +65,11 @@ pub struct BitstreamView {
     services: AppServices,
     hex_scroll_handle: UniformListScrollHandle,
     problem_scroll: crate::components::slots::RowScroll,
-    problem_target: Option<(analyzer_app::SessionId, Option<analyzer_core::DiagnosticId>)>,
+    problem_target: Option<(
+        analyzer_app::SessionId,
+        Option<analyzer_core::DiagnosticGroupKey>,
+        Option<analyzer_core::DiagnosticId>,
+    )>,
     tree_scroll: UniformListScrollHandle,
     text_scroll: ScrollHandle,
     path_scroll: ScrollHandle,
@@ -224,16 +228,43 @@ impl BitstreamView {
         let svc = self.services.clone();
         let mut bar = toolbar("bitstream-tools");
         if problems {
-            bar = bar
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(t!("bitstream_issue_count", count = count).into_owned()),
+            let visible_ids = tab.problem_list();
+            let visible_count = visible_ids.len();
+            let actionable = tab.session.summary.actionable_count();
+            let infos = tab.session.summary.info_count;
+            let heading = if let Some(group) = tab.active_problem_group() {
+                t!(
+                    "bitstream_group_filter",
+                    code = group.code.as_str(),
+                    count = visible_count
                 )
-                .when_some(tab.selection.selected_issue, |el, id| {
-                    el.child(format!("{} / {count}", id.0 + 1))
+                .into_owned()
+            } else if actionable == 0 && infos > 0 {
+                t!("bitstream_notes_count", count = visible_count).into_owned()
+            } else if actionable > 0 && infos > 0 {
+                t!("bitstream_diagnostics_count", count = visible_count).into_owned()
+            } else {
+                t!("bitstream_issue_count", count = visible_count).into_owned()
+            };
+            bar = bar
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(heading))
+                .when(tab.problem_group_filter.is_some(), |el| {
+                    let clear = self.services.clone();
+                    el.child(
+                        tool("problem-group-clear")
+                            .label(t!("bitstream_show_all_diagnostics", count = count).into_owned())
+                            .on_click(move |_, w, cx| {
+                                clear.dispatch(AppCommand::ClearProblemGroupFilter, Some(w), cx)
+                            }),
+                    )
                 })
-                .when(count > 0, |el| {
+                .when_some(
+                    tab.selection
+                        .selected_issue
+                        .and_then(|id| visible_ids.iter().position(|&item| item == id)),
+                    |el, pos| el.child(format!("{} / {visible_count}", pos + 1)),
+                )
+                .when(visible_count > 0, |el| {
                     el.children([false, true].map(|forward| {
                         let svc = self.services.clone();
                         let (icon, label) = if forward {
@@ -337,23 +368,23 @@ impl BitstreamView {
                     )
                 })
             })
-            .child(
+            .child({
+                let (icon, label) = if problems {
+                    (IconName::ArrowLeft, t!("bitstream_return").into_owned())
+                } else {
+                    diagnostics_button_content(
+                        tab.session.summary.actionable_count(),
+                        tab.session.summary.info_count,
+                    )
+                };
                 action("inspector-mode")
                     .outline()
-                    .icon(if problems {
-                        IconName::ArrowLeft
-                    } else {
-                        IconName::CircleAlert
-                    })
-                    .label(if problems {
-                        t!("bitstream_return").into()
-                    } else {
-                        t!("bitstream_issues", count = count).into_owned()
-                    })
+                    .icon(icon)
+                    .label(label)
                     .on_click(move |_, w, cx| {
                         svc.dispatch(AppCommand::SetInspectorTab(target), Some(w), cx)
-                    }),
-            )
+                    })
+            })
     }
 
     fn render_syntax_and_hex(
@@ -553,6 +584,35 @@ impl Render for BitstreamView {
     }
 }
 
+fn diagnostics_button_content(actionable: usize, infos: usize) -> (IconName, String) {
+    if actionable == 0 && infos > 0 {
+        (
+            IconName::Info,
+            t!("bitstream_notes_button", count = infos).into_owned(),
+        )
+    } else if actionable > 0 && infos > 0 {
+        (
+            IconName::CircleAlert,
+            t!(
+                "bitstream_diagnostics_button",
+                count = actionable,
+                notes = infos
+            )
+            .into_owned(),
+        )
+    } else if actionable > 0 {
+        (
+            IconName::CircleAlert,
+            t!("bitstream_issues", count = actionable).into_owned(),
+        )
+    } else {
+        (
+            IconName::ListChecks,
+            t!("bitstream_diagnostics_zero").into_owned(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +692,24 @@ mod tests {
         drop(previous);
         tab.id = SessionId(2);
         assert_eq!(reveal.update(&tab, row, None), Some(offset));
+    }
+
+    #[test]
+    fn diagnostics_button_distinguishes_info_notes_from_issues() {
+        let (icon, label) = diagnostics_button_content(0, 65);
+        assert!(matches!(icon, IconName::Info));
+        assert_eq!(label, "Notes 65");
+
+        let (icon, label) = diagnostics_button_content(2, 65);
+        assert!(matches!(icon, IconName::CircleAlert));
+        assert_eq!(label, "Issues 2 (+65)");
+
+        let (icon, label) = diagnostics_button_content(3, 0);
+        assert!(matches!(icon, IconName::CircleAlert));
+        assert_eq!(label, "Issues 3");
+
+        let (icon, label) = diagnostics_button_content(0, 0);
+        assert!(matches!(icon, IconName::ListChecks));
+        assert_eq!(label, "Diagnostics 0");
     }
 }
