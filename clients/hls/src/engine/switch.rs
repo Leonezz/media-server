@@ -2,12 +2,10 @@
 //! Only a complete, playable set of candidate tracks can replace them.
 use std::time::Duration;
 
-use hls_formats::types::PartialSegment;
-
 use super::{
     HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MediaPlaylist,
     SampleProgress, Step, Url,
-    playlist::{TrackPlan, compute_trailing_msn},
+    playlist::{TrackPlan, compute_trailing_msn, parts_at, prefix_duration},
     resolve_master_targets, strip_hls_query,
 };
 use crate::errors::HlsClientResult;
@@ -141,19 +139,27 @@ impl HlsPullEngine {
                 {
                     return None;
                 }
-                if let Some(target) = partial.or(self.primary.last_consumed_msn)
+                if self.primary.has_consumed_or_partial_media()
                     && let Some(audio) = &mut self.audio
-                    && !audio.is_segment_fully_consumed(target)
+                    && audio.playback.trails(&self.primary.playback)
                     && !audio.has_exhausted_endlist()
                 {
-                    if let Some(index) = self
+                    let Some(index) = self
                         .queue
                         .iter()
                         .position(|s| s.role() == Some(HlsTrackRole::Audio))
+                    else {
+                        return audio.take_reload().map(Step::Request);
+                    };
+                    // EXTINF rounding cannot justify draining the next epoch
+                    // before the new primary has even been selected.
+                    let next_epoch = self.queue[index].discontinuity_sequence();
+                    if next_epoch
+                        .zip(self.primary.active_discontinuity_sequence)
+                        .is_none_or(|(next, current)| next <= current)
                     {
                         return self.queue.remove(index);
                     }
-                    return audio.take_reload().map(Step::Request);
                 }
             }
         }
@@ -176,15 +182,10 @@ impl HlsPullEngine {
         {
             return;
         }
-        let behind = match (self.primary.last_consumed_msn, audio.last_consumed_msn) {
-            (Some(p), Some(a)) => a <= p,
-            (Some(_), None) => true,
-            _ => {
-                self.primary.has_consumed_or_partial_media()
-                    && !audio.has_consumed_or_partial_media()
-            }
-        };
-        if behind && let Some(action) = audio.take_reload() {
+        if self.primary.has_consumed_or_partial_media()
+            && !self.primary.playback.trails(&audio.playback)
+            && let Some(action) = audio.take_reload()
+        {
             self.enqueue_front(action);
         }
     }
@@ -251,8 +252,13 @@ impl HlsPullEngine {
                 {
                     track.merge_audio_progress(old_audio);
                 }
-                let plan =
-                    track.plan_playlist(self.mode, self.require_complete, fetched_url, media)?;
+                let plan = track.plan_playlist(
+                    self.mode,
+                    self.require_complete,
+                    pending.audio.is_some(),
+                    fetched_url,
+                    media,
+                )?;
                 if track.reloaded_for_skip
                     || (self.require_complete
                         && plan
@@ -324,8 +330,13 @@ impl HlsPullEngine {
                     source,
                     media,
                 );
-                let plan =
-                    track.plan_playlist(self.mode, self.require_complete, fetched_url, media)?;
+                let plan = track.plan_playlist(
+                    self.mode,
+                    self.require_complete,
+                    pending.audio.is_some(),
+                    fetched_url,
+                    media,
+                )?;
                 if track.reloaded_for_skip
                     || (self.require_complete
                         && plan
@@ -374,6 +385,7 @@ impl HlsPullEngine {
             track.next_expected_msn = source.next_expected_msn;
             track.last_consumed_part = source.last_consumed_part;
             track.next_expected_part = source.next_expected_part;
+            track.playback = source.playback;
             track.progress = source.progress;
             if role == HlsTrackRole::Audio
                 && let Some(progress) = &mut track.progress
@@ -441,10 +453,14 @@ impl HlsTrackState {
         let Some((msn, part)) = current_switch_cursor(source).filter(|(_, p)| *p > 0) else {
             return;
         };
-        let elapsed = source
+        let current = source
             .last_media
             .as_ref()
-            .filter(|(_, media)| same_discontinuity(media, candidate, msn))
+            .filter(|(_, media)| same_discontinuity(media, candidate, msn));
+        if current.is_none() {
+            self.playback.partial = None;
+        }
+        let elapsed = current
             .and_then(|(_, media)| parts_at(media, msn))
             .and_then(|parts| prefix_duration(parts, part as usize))
             .unwrap_or_default();
@@ -461,10 +477,18 @@ impl HlsTrackState {
                 else {
                     return false;
                 };
+                if next > elapsed {
+                    return false;
+                }
                 total = next;
-                total <= elapsed
+                true
             })
             .count() as u32;
+        if let Some(open) = &mut self.playback.partial
+            && open.msn == msn
+        {
+            open.cursor = total;
+        }
         self.last_consumed_part = count
             .checked_sub(1)
             .map(|p| (msn, p))
@@ -601,21 +625,4 @@ fn candidate_ended_before_cursor(track: &HlsTrackState, candidate: &MediaPlaylis
         let last_part = (last_seg.parts.len() - 1) as u32;
         (last_seg.sequence, last_part) < (msn, part)
     }
-}
-
-fn prefix_duration(parts: &[PartialSegment], count: usize) -> Option<Duration> {
-    parts
-        .get(..count)?
-        .iter()
-        .try_fold(Duration::ZERO, |sum, p| {
-            sum.checked_add(Duration::try_from_secs_f64(p.duration).ok()?)
-        })
-}
-
-fn parts_at(media: &MediaPlaylist, msn: u64) -> Option<&[PartialSegment]> {
-    if let Some(seg) = media.segments.iter().find(|seg| seg.sequence == msn) {
-        return Some(&seg.parts);
-    }
-    (!media.trailing_parts.is_empty() && compute_trailing_msn(media) == msn)
-        .then_some(&media.trailing_parts)
 }

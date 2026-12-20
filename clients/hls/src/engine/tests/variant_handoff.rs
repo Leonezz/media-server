@@ -384,12 +384,20 @@ fn live_switch_maps_progress_by_time_when_part_boundaries_change() {
     let long = "#EXT-X-PART:DURATION=1,URI=\"whole.part\",INDEPENDENT=YES\n";
     let short = "#EXT-X-PART:DURATION=0.5,URI=\"10.0\",INDEPENDENT=YES\n";
     let halves = format!("{short}#EXT-X-PART:DURATION=0.5,URI=\"10.1\",INDEPENDENT=YES\n");
-    for (before, after) in [(long, halves.as_str()), (short, long)] {
+    for (before, after) in [
+        (long, halves.as_str()),
+        (short, long),
+        (short, halves.as_str()),
+    ] {
         for target in ["high", "second"] {
             let mut p = Playback::start(false, before, None);
             p.consume(2); // init, part 0
             assert!(p.engine.set_preferred_layer(Some(target.into())));
             p.finish(|_, _| playlist(&format!("{after}{VOD}")));
+            assert_eq!(p.engine.primary.playback.elapsed, Duration::from_secs(3));
+            if let Some(audio) = &p.engine.audio {
+                assert_eq!(audio.playback.elapsed, Duration::from_secs(3));
+            }
             p.assert_contiguous(150);
         }
     }
@@ -761,6 +769,47 @@ fn rejected_probe_preserves_blocking_ll_hls_query_and_queued_primary_parts_do_no
     ));
 }
 
+fn rewrite_moov_elst(init: &[u8], media_time: i64) -> tokio_util::bytes::Bytes {
+    use mp4_formats::{
+        boxes::{EditBox, EditListBox, EditListEntry, MovieBox},
+        fourcc::FourCC,
+        header::{BoxHeader, FullBoxHeader, encode_box},
+    };
+    use tokio_util::bytes::Bytes;
+    use wire_codec::{ByteReader, WireDecode};
+
+    if media_time == 0 {
+        return Bytes::copy_from_slice(init);
+    }
+    let mut reader = ByteReader::from_slice(init);
+    let mut out = Vec::new();
+    while reader.has_remaining() {
+        let start = init.len() - reader.remaining();
+        let hdr = BoxHeader::decode(&mut reader).unwrap();
+        let body_len = hdr.payload_size.unwrap() as usize;
+        let body = reader.read_bytes(body_len).unwrap();
+        if hdr.box_type == FourCC::MOOV {
+            let mut movie = MovieBox::decode_exact(body).unwrap();
+            movie.tracks[0].edts = Some(EditBox {
+                elst: EditListBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    entries: vec![EditListEntry {
+                        segment_duration: 0,
+                        media_time,
+                        media_rate_integer: 1,
+                        media_rate_fraction: 0,
+                    }],
+                },
+            });
+            out.extend_from_slice(&encode_box(FourCC::MOOV, &movie).unwrap());
+        } else {
+            let end = init.len() - reader.remaining();
+            out.extend_from_slice(&init[start..end]);
+        }
+    }
+    Bytes::from(out)
+}
+
 #[test]
 fn hls_variant_switches_preserve_committed_preroll_and_progress_across_segment_boundaries() {
     use codec_common::{
@@ -798,43 +847,6 @@ fn hls_variant_switches_preserve_committed_preroll_and_progress_across_segment_b
     .unwrap();
     let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
     let pframe = NalUnit::decode_exact(Bytes::from_static(PFRAME)).unwrap();
-
-    use mp4_formats::{
-        boxes::{EditBox, EditListBox, EditListEntry, MovieBox},
-        fourcc::FourCC,
-        header::{BoxHeader, FullBoxHeader, encode_box},
-    };
-    use wire_codec::ByteReader;
-
-    let rewrite_moov_elst = |init: &[u8], media_time: i64| -> Bytes {
-        let mut reader = ByteReader::from_slice(init);
-        let mut out = Vec::new();
-        while reader.has_remaining() {
-            let start = init.len() - reader.remaining();
-            let hdr = BoxHeader::decode(&mut reader).unwrap();
-            let body_len = hdr.payload_size.unwrap() as usize;
-            let body = reader.read_bytes(body_len).unwrap();
-            if hdr.box_type == FourCC::MOOV {
-                let mut movie = MovieBox::decode_exact(body).unwrap();
-                movie.tracks[0].edts = Some(EditBox {
-                    elst: EditListBox {
-                        full_header: FullBoxHeader::new(0, 0),
-                        entries: vec![EditListEntry {
-                            segment_duration: 0,
-                            media_time,
-                            media_rate_integer: 1,
-                            media_rate_fraction: 0,
-                        }],
-                    },
-                });
-                out.extend_from_slice(&encode_box(FourCC::MOOV, &movie).unwrap());
-            } else {
-                let end = init.len() - reader.remaining();
-                out.extend_from_slice(&init[start..end]);
-            }
-        }
-        Bytes::from(out)
-    };
 
     let build_variant = |video_preroll_ms: u64| -> (Bytes, Vec<Bytes>) {
         let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
@@ -1053,13 +1065,8 @@ fn hls_discontinuity_variant_switch_and_lagging_muxed_to_split_keep_epoch_clocks
         sps::{Sps, chroma_format_idc::ChromaFormatIdc},
     };
     use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode};
-    use mp4_formats::{
-        boxes::{EditBox, EditListBox, EditListEntry, MovieBox},
-        fourcc::FourCC,
-        header::{BoxHeader, FullBoxHeader, encode_box},
-    };
     use tokio_util::bytes::Bytes;
-    use wire_codec::{ByteReader, WireDecode};
+    use wire_codec::WireDecode;
 
     const SPS: &[u8] = &[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
@@ -1078,39 +1085,6 @@ fn hls_discontinuity_variant_switch_and_lagging_muxed_to_split_keep_epoch_clocks
     .unwrap();
     let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
     let pframe = NalUnit::decode_exact(Bytes::from_static(PFRAME)).unwrap();
-
-    let rewrite_moov_elst = |init: &[u8], media_time: i64| -> Bytes {
-        if media_time == 0 {
-            return Bytes::copy_from_slice(init);
-        }
-        let mut reader = ByteReader::from_slice(init);
-        let mut out = Vec::new();
-        while reader.has_remaining() {
-            let start = init.len() - reader.remaining();
-            let hdr = BoxHeader::decode(&mut reader).unwrap();
-            let body_len = hdr.payload_size.unwrap() as usize;
-            let body = reader.read_bytes(body_len).unwrap();
-            if hdr.box_type == FourCC::MOOV {
-                let mut movie = MovieBox::decode_exact(body).unwrap();
-                movie.tracks[0].edts = Some(EditBox {
-                    elst: EditListBox {
-                        full_header: FullBoxHeader::new(0, 0),
-                        entries: vec![EditListEntry {
-                            segment_duration: 0,
-                            media_time,
-                            media_rate_integer: 1,
-                            media_rate_fraction: 0,
-                        }],
-                    },
-                });
-                out.extend_from_slice(&encode_box(FourCC::MOOV, &movie).unwrap());
-            } else {
-                let end = init.len() - reader.remaining();
-                out.extend_from_slice(&init[start..end]);
-            }
-        }
-        Bytes::from(out)
-    };
 
     let build_video_only = |video_preroll_ms: u64| -> (Bytes, Vec<Bytes>) {
         let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
@@ -1553,4 +1527,74 @@ layers/high/index.m3u8
     // (`200..350ms + 100ms committed shift = 300..450ms`) share the committed `100ms` presentation clock!
     assert_eq!(pts_ms(&live_out, false), vec![280, 330, 380, 430]);
     assert_eq!(pts_ms(&live_out, true), vec![300, 350, 400, 450]);
+}
+
+#[test]
+fn first_gap_before_playable_audio_still_reserves_its_preroll() {
+    for audio in [
+        "#EXT-X-GAP\n#EXTINF:1,\n10.m4s\n#EXTINF:1,\n11.m4s\n",
+        "#EXT-X-PART:DURATION=0.5,URI=\"10.0\",GAP=YES\n#EXT-X-PART:DURATION=0.5,URI=\"10.1\",INDEPENDENT=YES\n#EXTINF:1,\n10.m4s\n#EXT-X-ENDLIST\n",
+    ] {
+        let mut p = Playback::start(false, TEN, Some(audio));
+        p.audio.0 = rewrite_moov_elst(&p.audio.0, 960);
+        p.start_primary();
+        let first_video = p
+            .out
+            .iter()
+            .find(|item| matches!(item.frame, MediaFrame::Video { .. }))
+            .unwrap();
+        assert_eq!(first_video.frame.get_decode_timestamp_ns(), 20_000_000);
+    }
+}
+
+#[test]
+fn discontinuity_waits_for_the_other_live_snapshot_even_after_an_unchanged_reload() {
+    let boundary =
+        "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"new.mp4\"\n#EXTINF:1,\n11.m4s\n#EXT-X-ENDLIST\n";
+    let longer = "#EXTINF:1.005333,\n10.m4s\n";
+    for lagging in [Audio, Primary] {
+        let ahead = format!("{TEN}{boundary}");
+        let (v, a) = if lagging == Audio {
+            (ahead.as_str(), longer)
+        } else {
+            (longer, ahead.as_str())
+        };
+        let mut p = Playback::start(true, v, Some(a));
+        p.consume(4);
+        p.out.clear();
+        // Both tracks restart at tfdt=0. Only the new audio init has a 20ms trim.
+        p.audio.0 = rewrite_moov_elst(&p.audio.0, 960);
+        for chunks in [&mut p.video.1, &mut p.audio.1] {
+            chunks.swap(0, 2);
+            chunks.swap(1, 3);
+        }
+        let mut reloads = 0;
+        p.finish(|role, _| {
+            assert_eq!(role, lagging);
+            reloads += 1;
+            if reloads == 1 {
+                playlist(longer)
+            } else {
+                playlist(&format!("{longer}{boundary}"))
+            }
+        });
+        assert_eq!(reloads, 2);
+        for (video, start) in [(true, 20_000_000), (false, 0)] {
+            let timestamps: Vec<_> = p
+                .out
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        (&item.frame, video),
+                        (MediaFrame::Video { .. }, true) | (MediaFrame::Audio { .. }, false)
+                    )
+                })
+                .map(|item| item.frame.get_decode_timestamp_ns())
+                .collect();
+            assert_eq!(
+                timestamps,
+                (0..50).map(|n| start + n * 20_000_000).collect::<Vec<_>>()
+            );
+        }
+    }
 }
