@@ -93,13 +93,11 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                     ),
             )
             .child(note(
-                t!(
-                    "pixel_rgb",
-                    matrix = match frame.matrix {
-                        analyzer_playback::frame::YuvMatrix::Bt601 => "BT.601",
-                        analyzer_playback::frame::YuvMatrix::Bt709 => "BT.709",
-                    }
-                )
+                if frame.matrix.full_range() {
+                    t!("pixel_rgb_full", matrix = frame.matrix.label())
+                } else {
+                    t!("pixel_rgb", matrix = frame.matrix.label())
+                }
                 .into_owned(),
             ));
         content = content.child(probe);
@@ -129,7 +127,6 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
             if let Some(unit) = region
                 .unit
                 .and_then(|u| store.active_tab().session.sub_unit(u))
-                .filter(|u| u.frame_id == id)
             {
                 let svc = services.clone();
                 let anchor = EntityAnchor::SubUnit(unit.id);
@@ -137,7 +134,11 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                     Button::new("inspect-region-unit")
                         .xsmall()
                         .outline()
-                        .label(unit.label.clone())
+                        .label(if unit.frame_id == id {
+                            unit.label.clone()
+                        } else {
+                            format!("#{} · {}", unit.frame_id.0, unit.label)
+                        })
                         .on_click(move |_, w, cx| {
                             svc.dispatch(
                                 AppCommand::OpenInView {

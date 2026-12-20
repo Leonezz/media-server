@@ -495,6 +495,7 @@ impl FrameCtx<'_> {
                     for y2 in 0..h {
                         for x2 in 0..w {
                             let k = (idy + y2) * 2 + idx + x2;
+                            mi.sub_modes[k] = mi.y_mode;
                             for (j, &m) in mv.iter().enumerate().take(refs) {
                                 mi.mv[j][k] = m;
                             }

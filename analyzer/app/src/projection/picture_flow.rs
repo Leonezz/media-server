@@ -126,13 +126,17 @@ mod tests {
     use analyzer_core::{AnalysisEntity, FrameId};
 
     fn vp9() -> AnalysisSession {
+        with_first_record(&[0x84, 0, 0x80])
+    }
+
+    fn with_first_record(first: &[u8]) -> AnalysisSession {
         // The first inter frame is hidden and fills slot 2. The following
         // record carries only show_existing_frame for that slot.
         let mut ivf = b"DKIF\0\0\x20\0VP90\0\x01\x90\0".to_vec();
         for n in [24_000_u32, 1001, 2, 0] {
             ivf.extend_from_slice(&n.to_le_bytes())
         }
-        for (ts, data) in [(0_u64, &[0x84, 0, 0x80][..]), (1, &[0x8a][..])] {
+        for (ts, data) in [(0_u64, first), (1, &[0x8a][..])] {
             ivf.extend_from_slice(&(data.len() as u32).to_le_bytes());
             ivf.extend_from_slice(&ts.to_le_bytes());
             ivf.extend_from_slice(data);
@@ -162,5 +166,37 @@ mod tests {
         };
         assert!(engine.reduce(AppCommand::SelectAnalysis(stale)).is_empty());
         assert_eq!(engine.active_tab().selection.analysis, Some(display));
+    }
+
+    #[test]
+    fn selecting_another_action_of_the_same_record_invalidates_pending_pixels() {
+        use crate::{AppEffect, AppEvent, DecodeSummary};
+        use analyzer_core::{EntityAnchor, presentation::DecodeActionId};
+        let s = with_first_record(&[0x84, 0, 0x80, 0x8a, 0xc1, 3, 1, 0xc1]);
+        let panel = project_presentation(&s, FrameId(0)).unwrap();
+        let picture = panel.rows[0].picture.as_ref().unwrap().key;
+        let display = panel.rows[1].display.as_ref().unwrap().key;
+        let (mut engine, _) = WorkspaceEngine::new(vec![("sample".into(), None, s)]);
+        let select = |engine: &mut WorkspaceEngine, key, id| {
+            let effects = engine.reduce(AppCommand::SelectAnalysis(key));
+            assert!(effects.iter().any(|e|matches!(e,AppEffect::DecodeFrame{frame_id:FrameId(0),action:Some(a),..} if *a == DecodeActionId(id))));
+            engine.active_tab().decode_gen
+        };
+        let old = select(&mut engine, picture, 0);
+        let new = select(&mut engine, display, 1);
+        assert_ne!(old, new);
+        engine.apply_event(AppEvent::FrameDecoded(DecodeSummary {
+            session_id: engine.active_tab().id,
+            frame_id: FrameId(0),
+            decode_gen: old,
+            width: 1,
+            height: 1,
+            corrupted: false,
+            error: None,
+        }));
+        assert!(engine.active_tab().decode_summary.is_none());
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(FrameId(0)));
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(0))));
+        assert_eq!(engine.active_tab().decode_action, None);
     }
 }

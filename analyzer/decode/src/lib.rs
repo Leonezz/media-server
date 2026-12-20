@@ -13,8 +13,27 @@ mod hevc;
 mod opus;
 mod prediction;
 mod reconstruction;
+mod replay;
 mod video;
 mod vp8;
+mod vp9;
+
+/// Notices for decoder source distributed in-tree, kept with the binary
+/// even when an updater installs the executable without a resource folder.
+pub const DECODER_NOTICES: &str = concat!(
+    "vp8-decoder (instrumented)\n",
+    include_str!("../vendor/vp8-decoder/LICENSE-MIT"),
+    "\n",
+    include_str!("../vendor/vp8-decoder/NOTICE"),
+    "\nfabric_vp9 (instrumented)\n",
+    include_str!("../vendor/fabric-vp9/LICENSE-MIT"),
+    "\n",
+    include_str!("../vendor/fabric-vp9/LICENSE-VP9"),
+    "\n",
+    include_str!("../vendor/fabric-vp9/PATENTS-VP9"),
+    "\nrusty_h265 (instrumented)\n",
+    include_str!("../vendor/rusty_h265/LICENSE"),
+);
 
 pub use aac::AacDecoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
@@ -39,7 +58,7 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
-    use analyzer_inputs::codecs::{AAC_ID, AVC_ID, HEVC_ID, OPUS_ID, VP8_ID};
+    use analyzer_inputs::codecs::{AAC_ID, AVC_ID, HEVC_ID, OPUS_ID, VP8_ID, VP9_ID};
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
@@ -53,6 +72,10 @@ pub fn playback() -> analyzer_playback::Playback {
         VideoProvider {
             codec: VP8_ID,
             create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
+        },
+        VideoProvider {
+            codec: VP9_ID,
+            create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
         },
     ];
     static AUDIOS: &[AudioProvider] = &[
@@ -560,7 +583,7 @@ mod tests {
         else {
             panic!("unsupported video must have no pixels");
         };
-        assert!(missing_prereq.to_string().contains("VP9"));
+        assert_eq!(missing_prereq.stage(), "vp9.display");
         session.frames[id.0 as usize].codec =
             analyzer_core::CodecKind::Unknown("private-codec".into());
         let DecodeState::Undecodable { missing_prereq, .. } = decoder.decode_frame(&session, id)

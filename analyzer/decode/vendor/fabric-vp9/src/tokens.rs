@@ -9,7 +9,7 @@ use crate::tables;
 use crate::transform::{ADST_DCT, DCT_ADST};
 
 /// The scan order and neighbours of a transform size and type.
-fn scan(tx: u8, tx_type: u8) -> (&'static [u16], &'static [[u16; 2]]) {
+pub(crate) fn scan(tx: u8, tx_type: u8) -> (&'static [u16], &'static [[u16; 2]]) {
     match (tx, tx_type) {
         (0, ADST_DCT) => (&tables::ROW_SCAN_4X4, &tables::ROW_NEIGHBORS_4X4),
         (0, DCT_ADST) => (&tables::COL_SCAN_4X4, &tables::COL_NEIGHBORS_4X4),
@@ -156,7 +156,15 @@ impl FrameCtx<'_> {
                 }
             };
             let v = ((i64::from(val) * i64::from(dqv)) >> dq_shift) as i32;
-            coefs[pos] = if d.bit() { v.wrapping_neg() } else { v };
+            let negative = d.bit();
+            coefs[pos] = if negative { v.wrapping_neg() } else { v };
+            if let Some(samples) = self.inspection.as_mut().and_then(|i| i.samples.as_mut()) {
+                let side = 4usize << tx;
+                let stride = self.frame.planes[plane].stride;
+                let cell = &mut samples.planes[plane][(y + pos / side) * stride + x + pos % side];
+                cell.level = if negative { -(val as i32) } else { val as i32 };
+                cell.dequantized = coefs[pos];
+            }
             c += 1;
             if c < max_eob {
                 let nb = neighbors[c];

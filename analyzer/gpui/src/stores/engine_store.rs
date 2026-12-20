@@ -407,6 +407,7 @@ impl EngineStore {
         cache.channel = channel;
         if let StageDataKind::Video { frame_id, .. } = tab.stage_data {
             let key = DecodeKey {
+                action: tab.decode_action,
                 session_id: tab.id,
                 frame_id,
                 decode_gen: tab.decode_gen,
@@ -476,6 +477,7 @@ impl EngineStore {
         for effect in effects {
             match effect {
                 AppEffect::DecodeFrame {
+                    action,
                     session_id,
                     frame_id,
                     decode_gen,
@@ -490,6 +492,7 @@ impl EngineStore {
                         _ => continue,
                     };
                     let key = DecodeKey {
+                        action,
                         session_id,
                         frame_id,
                         decode_gen,
@@ -864,6 +867,7 @@ impl EngineStore {
 fn matches_target(tab: &SessionState, key: DecodeKey) -> bool {
     tab.id == key.session_id
         && tab.decode_gen == key.decode_gen
+        && tab.decode_action == key.action
         && match (&tab.stage_data, key.mode) {
             (StageDataKind::Video { frame_id, .. }, DecodeMode::Video(_))
             | (StageDataKind::Audio { frame_id, .. }, DecodeMode::Audio) => {
@@ -921,6 +925,7 @@ mod tests {
             .unwrap()
             .id;
         let key = DecodeKey {
+            action: None,
             session_id: store.engine.active_tab,
             frame_id,
             decode_gen: store.active_tab().decode_gen,
@@ -965,6 +970,7 @@ mod tests {
             .engine
             .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)));
         let key = DecodeKey {
+            action: None,
             session_id: store.engine.active_tab,
             frame_id,
             decode_gen: store.active_tab().decode_gen,
@@ -1067,6 +1073,7 @@ mod tests {
         let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(id));
         store.engine.reduce(select(audio));
         let key = DecodeKey {
+            action: None,
             session_id: store.engine.active_tab,
             frame_id: audio,
             decode_gen: store.active_tab().decode_gen,

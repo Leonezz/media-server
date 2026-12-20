@@ -55,6 +55,8 @@ pub enum ResidualSource {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransformKind {
+    /// A transform named by the provider, including separable combinations.
+    Named(&'static str),
     Avc4x4,
     Avc8x8,
     Dct,

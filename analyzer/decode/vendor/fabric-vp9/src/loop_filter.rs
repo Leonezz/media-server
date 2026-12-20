@@ -50,11 +50,15 @@ pub fn filter_frame(
     mi_cols: usize,
     lf: &LoopFilter,
     seg: &Segmentation,
-) {
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<(), crate::Vp9Error> {
     let lvl = levels(lf, seg);
     let color = frame.color;
     let bd = color.bit_depth;
     for row in (0..mi_rows).step_by(8) {
+        if cancel() {
+            return Err(crate::Vp9Error::Cancelled);
+        }
         for col in (0..mi_cols).step_by(8) {
             for (plane, p) in frame.planes.iter_mut().enumerate() {
                 let (sub_x, sub_y) = if plane > 0 {
@@ -80,6 +84,7 @@ pub fn filter_frame(
             }
         }
     }
+    Ok(())
 }
 
 struct Ctx<'a> {

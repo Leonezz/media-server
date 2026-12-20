@@ -345,6 +345,7 @@ pub fn iwht(t: &mut [i32], shift: u32) {
 
 /// Inverse transforms a 2^`n` x 2^`n` block of dequantized coefficients (row after row, `coefs`, which is left
 /// zeroed) and adds it to the samples at `dst` (`stride` apart), clipped to `bit_depth` bits.
+#[cfg(test)]
 pub fn reconstruct(
     coefs: &mut [i32],
     n: u32,
@@ -352,6 +353,17 @@ pub fn reconstruct(
     lossless: bool,
     dst: &mut [u16],
     stride: usize,
+    bit_depth: u8,
+) {
+    inverse_add(coefs, n, tx_type, lossless, (dst, stride, None), bit_depth);
+}
+
+pub fn inverse_add(
+    coefs: &mut [i32],
+    n: u32,
+    tx_type: u8,
+    lossless: bool,
+    (dst, stride, mut observed): (&mut [u16], usize, Option<&mut [crate::inspect::Cell]>),
     bit_depth: u8,
 ) {
     let n0 = 1usize << n;
@@ -393,6 +405,9 @@ pub fn reconstruct(
                 (i64::from(v) + (1 << (shift - 1))) >> shift
             };
             if let Some(p) = dst.get_mut(i * stride + j) {
+                if let Some(cells) = observed.as_mut() {
+                    cells[i * stride + j].residual = r as i32;
+                }
                 *p = (i64::from(*p) + r).clamp(0, max) as u16;
             }
         }

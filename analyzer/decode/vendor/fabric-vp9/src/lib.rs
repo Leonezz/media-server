@@ -24,6 +24,7 @@ mod block;
 mod bool_decoder;
 mod decode;
 mod header;
+pub mod inspect;
 mod inter;
 mod intra;
 mod loop_filter;
@@ -59,6 +60,7 @@ const MOST_FRAMES: usize = 8;
 pub enum Vp9Error {
     /// The frame ends before what it says it holds.
     Truncated,
+    Cancelled,
     /// The first frames given weren't a key frame (or intra-only frame), so there's nothing to build on.
     NoKeyFrame,
     /// Something this decoder doesn't do: what, in words.
@@ -70,6 +72,7 @@ pub enum Vp9Error {
 impl fmt::Display for Vp9Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Vp9Error::Cancelled => f.write_str("VP9 decoding was cancelled"),
             Vp9Error::Truncated => write!(f, "The VP9 video ends in the middle of a frame."),
             Vp9Error::NoKeyFrame => write!(
                 f,
@@ -137,8 +140,10 @@ impl Decoder {
                         "a packet holds more frames than a superframe can",
                     ));
                 }
-                let (picture, used) = self.decode_frame(data)?;
-                out.extend(picture);
+                let (unit, used) = self.decode_frame(data, inspect::Capture::Off, &mut || false)?;
+                if unit.shown() {
+                    out.push(Picture::from_frame(&unit.frame));
+                }
                 data = &data[used.min(data.len())..];
                 // Encoders may pad a frame with zero bytes
                 while data.first() == Some(&0) {
@@ -149,8 +154,32 @@ impl Decoder {
         Ok(out)
     }
 
-    /// Decodes one frame; gives the picture it shows, if any, and the bytes it took.
-    fn decode_frame(&mut self, data: &[u8]) -> Result<(Option<Picture>, usize), Vp9Error> {
+    /// Decode one indexed VP9 frame without parsing a second superframe
+    /// envelope. Drop this decoder after cancellation or an error.
+    pub fn decode_unit(
+        &mut self,
+        data: &[u8],
+        capture: inspect::Capture,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<inspect::Unit, Vp9Error> {
+        let (unit, used) = self.decode_frame(data, capture, cancel)?;
+        if data[used..].iter().any(|&v| v != 0) {
+            return Err(Vp9Error::Corrupt(
+                "unexpected bytes after a display trigger",
+            ));
+        }
+        Ok(unit)
+    }
+
+    fn decode_frame(
+        &mut self,
+        data: &[u8],
+        capture: inspect::Capture,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<(inspect::Unit, usize), Vp9Error> {
+        if cancel() {
+            return Err(Vp9Error::Cancelled);
+        }
         let sizes: RefSizes = std::array::from_fn(|i| {
             self.slots[i]
                 .as_ref()
@@ -163,7 +192,16 @@ impl Decoder {
                 .ok_or(Vp9Error::Corrupt(
                     "a frame shows a reference slot that's empty",
                 ))?;
-            return Ok((Some(Picture::from_frame(frame)), h.uncompressed_size));
+            let used = h.uncompressed_size;
+            return Ok((
+                inspect::Unit {
+                    header: h,
+                    frame: frame.clone(),
+                    used_slots: 0,
+                    inspection: None,
+                },
+                used,
+            ));
         }
         let intra = h.is_intra();
         let color = self.state.color;
@@ -186,6 +224,12 @@ impl Decoder {
             }
         }
         let (width, height) = (h.width as usize, h.height as usize);
+        // A very narrow image can still allocate many padded superblocks.
+        if width.next_multiple_of(64) * height.next_multiple_of(64) > 4096 * 2304 {
+            return Err(Vp9Error::Unsupported(
+                "picture exceeds the padded decode budget",
+            ));
+        }
         // How each reference's size compares, for those whose size this frame can use
         let scales: [Option<(i64, i64)>; 3] = std::array::from_fn(|i| {
             let f = refs[i].as_ref()?;
@@ -246,6 +290,8 @@ impl Decoder {
         let mut mi = vec![MiInfo::default(); mi_rows * mi_cols];
         let mut segment_ids = vec![0u8; mi_rows * mi_cols];
         let seg = self.state.segmentation.clone();
+        let mut inspection = inspect::Inspection::begin(&frame, &h, &self.state, &refs, capture);
+        let used_slots;
         {
             let parts = Parts {
                 frame: &mut frame,
@@ -265,7 +311,12 @@ impl Decoder {
             }
             ctx.prev_mvs = use_prev_mvs.then_some(&self.prev_mvs[..]);
             ctx.prev_segment_ids = &self.prev_segment_ids;
-            ctx.decode_tiles(&data[compressed_end..])?;
+            ctx.inspection = inspection.as_mut();
+            ctx.decode_tiles(&data[compressed_end..], cancel)?;
+            used_slots = ctx.used_slots;
+        }
+        if let Some(samples) = inspection.as_mut().and_then(|i| i.samples.as_mut()) {
+            samples.before = frame.clone();
         }
         if self.state.loop_filter.level != 0 {
             loop_filter::filter_frame(
@@ -275,7 +326,11 @@ impl Decoder {
                 mi_cols,
                 &self.state.loop_filter,
                 &seg,
-            );
+                cancel,
+            )?;
+        }
+        if cancel() {
+            return Err(Vp9Error::Cancelled);
         }
         // Backward adaptation, and the probabilities saved for later frames
         if !h.error_resilient && !h.frame_parallel {
@@ -312,7 +367,12 @@ impl Decoder {
             }
         }
         Ok((
-            h.show_frame.then(|| Picture::from_frame(&frame)),
+            inspect::Unit {
+                header: h,
+                frame,
+                used_slots,
+                inspection,
+            },
             data.len(),
         ))
     }

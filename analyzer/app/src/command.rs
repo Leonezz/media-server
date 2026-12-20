@@ -179,6 +179,7 @@ pub enum AppCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
     DecodeFrame {
+        action: Option<analyzer_core::presentation::DecodeActionId>,
         session_id: SessionId,
         frame_id: FrameId,
         decode_gen: DecodeGen,

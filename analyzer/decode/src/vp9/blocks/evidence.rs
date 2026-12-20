@@ -1,0 +1,107 @@
+//! All matrices are read in the transform's native raster coordinates. A
+//! hidden producer keeps its own prediction sources and effective quantizer.
+use analyzer_playback::{
+    dependencies::Point,
+    reconstruction::{
+        Component, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
+    },
+    regions::{EvidenceError, SampleEvidence, SampleStage},
+};
+use fabric_vp9::inspect::{self, Cell};
+
+use super::{Map, mode, transform};
+
+impl Map {
+    pub(super) fn trace(
+        &self,
+        point: Point,
+        component: Component,
+    ) -> Result<SampleEvidence, EvidenceError> {
+        let leaf = self.leaf(point).ok_or(EvidenceError::OutsidePicture)?;
+        let samples = self
+            .inspection
+            .samples
+            .as_ref()
+            .ok_or(EvidenceError::Budget)?;
+        let mi = &leaf.mode;
+        let plane = component as usize;
+        let tx = if plane == 0 {
+            mi.tx_size
+        } else {
+            mi.uv_tx_size(1, 1)
+        };
+        let (x, y) = component.point(point);
+        let rect = transform((x, y), tx);
+        let side = rect.width as usize;
+        let selected = (y - rect.y) as usize * side + (x - rect.x) as usize;
+        let p = &samples.before.planes[plane];
+        let offset = rect.y as usize * p.stride + rect.x as usize;
+        let indices = (0..side * side).map(|i| offset + i / side * p.stride + i % side);
+        let cells: Vec<Cell> = indices.clone().map(|i| samples.planes[plane][i]).collect();
+        let pre_filter: Vec<_> = indices.clone().map(|i| p.data[i]).collect();
+        let output: Vec<_> = indices.map(|i| self.frame.planes[plane].data[i]).collect();
+        let max = (1i64 << self.frame.color.bit_depth) - 1;
+        if !cells.iter().zip(&pre_filter).all(|(c, &v)| {
+            (i64::from(c.prediction) + i64::from(c.residual)).clamp(0, max) == i64::from(v)
+        }) {
+            return Err(EvidenceError::Unverified);
+        }
+        let source = if mi.skip {
+            ResidualSource::Skip
+        } else if cells.iter().all(|c| c.level == 0) {
+            ResidualSource::Uncoded
+        } else {
+            let lossless = self.header.lossless;
+            let kind = inspect::transform_type(plane, tx, lossless, mi.is_inter(), mode(mi, point));
+            let segment = mi.segment_id as usize;
+            let name = if lossless {
+                "WHT_WHT"
+            } else {
+                ["DCT_DCT", "ADST_DCT", "DCT_ADST", "ADST_ADST"][kind as usize]
+            };
+            let dq = self.inspection.dequant[segment][usize::from(plane != 0)];
+            for (i, c) in cells.iter().enumerate() {
+                let product = i64::from(c.level) * i64::from(dq[usize::from(i != 0)]);
+                if product / if tx == 3 { 2 } else { 1 } != i64::from(c.dequantized) {
+                    return Err(EvidenceError::Unverified);
+                }
+            }
+            ResidualSource::Coded(Box::new(Transform {
+                kind: TransformKind::Named(name),
+                qp: Some(i32::from(self.inspection.quantizers[segment])),
+                scan: match kind {
+                    1 => Scan::Horizontal,
+                    2 => Scan::Vertical,
+                    _ => Scan::Diagonal,
+                },
+                scan_to_raster: inspect::scan(tx, kind).to_vec(),
+                levels: cells.iter().map(|c| c.level).collect(),
+                dequantized: Some(cells.iter().map(|c| c.dequantized).collect()),
+                before_modification: None,
+            }))
+        };
+        let inputs = self.inputs(leaf, point, component, rect, &cells[selected])?;
+        let mut stages = Vec::new();
+        if self.inspection.filter.level > 0 {
+            stages.push(SampleStage {
+                name: "VP9 loop filter",
+                values: output,
+            });
+        } else if output != pre_filter {
+            return Err(EvidenceError::Unverified);
+        }
+        Ok(SampleEvidence {
+            selected,
+            inputs,
+            stages,
+            block: ReconstructionBlock {
+                rect,
+                source,
+                dc: None,
+                predictor: cells.iter().map(|c| c.prediction).collect(),
+                residual: cells.iter().map(|c| c.residual).collect(),
+                pre_filter,
+            },
+        })
+    }
+}

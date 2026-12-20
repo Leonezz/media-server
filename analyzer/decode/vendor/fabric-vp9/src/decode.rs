@@ -53,6 +53,22 @@ pub struct FrameCtx<'a> {
     pub coefs: Vec<i32>,
     pub token_cache: Vec<u8>,
     pub scratch: crate::inter::Scratch,
+    pub inspection: Option<&'a mut crate::inspect::Inspection>,
+    pub used_slots: u8,
+}
+
+pub(crate) fn q_index(hdr: &FrameHeader, seg: &Segmentation, s: u8) -> i32 {
+    if seg.active(s, SEG_LVL_ALT_Q) {
+        let data = i32::from(seg.data(s, SEG_LVL_ALT_Q));
+        if seg.abs_delta {
+            data
+        } else {
+            i32::from(hdr.base_q_idx) + data
+        }
+    } else {
+        i32::from(hdr.base_q_idx)
+    }
+    .clamp(0, 255)
 }
 
 /// Each segment's dequantization factors (section 8.6.1): luma then chroma, DC then AC.
@@ -60,17 +76,7 @@ pub fn dequant_factors(hdr: &FrameHeader, seg: &Segmentation, bit_depth: u8) -> 
     let bd_index = usize::from(bit_depth.saturating_sub(8) >> 1).min(2);
     let mut dequant = [[[0i32; 2]; 2]; 8];
     for (s, dq) in dequant.iter_mut().enumerate() {
-        let q = if seg.active(s as u8, SEG_LVL_ALT_Q) {
-            let data = i32::from(seg.data(s as u8, SEG_LVL_ALT_Q));
-            if seg.abs_delta {
-                data
-            } else {
-                i32::from(hdr.base_q_idx) + data
-            }
-        } else {
-            i32::from(hdr.base_q_idx)
-        }
-        .clamp(0, 255);
+        let q = q_index(hdr, seg, s as u8);
         let at = |delta: i8| (q + i32::from(delta)).clamp(0, 255) as usize;
         dq[0] = [
             tables::DC_Q[bd_index][at(hdr.delta_q_y_dc)],
@@ -160,11 +166,17 @@ impl<'a> FrameCtx<'a> {
             coefs: vec![0; 1024],
             token_cache: vec![0; 1024],
             scratch: crate::inter::Scratch::default(),
+            inspection: None,
+            used_slots: 0,
         }
     }
 
     /// Decodes every tile, `data` being what follows the compressed header.
-    pub fn decode_tiles(&mut self, data: &[u8]) -> Result<(), Vp9Error> {
+    pub fn decode_tiles(
+        &mut self,
+        data: &[u8],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Vp9Error> {
         let tile_cols = 1usize << self.hdr.tile_cols_log2;
         let tile_rows = 1usize << self.hdr.tile_rows_log2;
         let mut at = 0usize;
@@ -195,6 +207,9 @@ impl<'a> FrameCtx<'a> {
                     self.left_partition = [0; 8];
                     self.left_seg_pred = [0; 8];
                     for c in (self.mi_col_start..self.mi_col_end).step_by(8) {
+                        if cancel() {
+                            return Err(Vp9Error::Cancelled);
+                        }
                         self.decode_partition(&mut d, r, c, crate::block::BLOCK_64X64)?;
                         if d.past_end() {
                             return Err(Vp9Error::Corrupt("a tile ends before its blocks do"));
@@ -239,6 +254,9 @@ impl<'a> FrameCtx<'a> {
         } else {
             3
         };
+        if let Some(view) = &mut self.inspection {
+            view.partition(boffset, partition);
+        }
         self.counts.partition[ctx][usize::from(partition)] += 1;
         let subsize = tables::SUBSIZE[usize::from(partition)][usize::from(bsize)];
         if subsize == BLOCK_INVALID {
@@ -306,6 +324,9 @@ impl<'a> FrameCtx<'a> {
         } else {
             self.inter_frame_mode_info(d, &b)?
         };
+        if let Some(view) = &mut self.inspection {
+            view.block(&b, mi);
+        }
         let eob_total = self.residual(d, &b, &mi)?;
         if mi.is_inter() && size >= BLOCK_8X8 && eob_total == 0 {
             mi.skip = true;
@@ -414,12 +435,25 @@ impl<'a> FrameCtx<'a> {
                                 self.bit_depth,
                             );
                         }
+                        if let Some(samples) =
+                            self.inspection.as_mut().and_then(|v| v.samples.as_mut())
+                        {
+                            let p = &self.frame.planes[plane];
+                            for y in start_y..start_y + step * 4 {
+                                let at = y * p.stride + start_x;
+                                for i in at..at + step * 4 {
+                                    samples.planes[plane][i].prediction = p.data[i];
+                                }
+                            }
+                        }
                         if !mi.skip {
-                            let tx_type = if plane > 0 || tx == 3 || self.hdr.lossless || is_inter {
-                                transform::DCT_DCT
-                            } else {
-                                tables::MODE_TO_TX_TYPE[usize::from(mode)]
-                            };
+                            let tx_type = crate::inspect::transform_type(
+                                plane,
+                                tx,
+                                self.hdr.lossless,
+                                is_inter,
+                                mode,
+                            );
                             let eob = self.tokens(d, plane, (start_x, start_y), tx, tx_type, mi)?;
                             nonzero = eob > 0;
                             if nonzero {
@@ -428,13 +462,17 @@ impl<'a> FrameCtx<'a> {
                                 let stride = p.stride;
                                 let dst = &mut p.data[start_y * stride + start_x..];
                                 let n = u32::from(tx) + 2;
-                                transform::reconstruct(
+                                let observed = self
+                                    .inspection
+                                    .as_mut()
+                                    .and_then(|v| v.samples.as_mut())
+                                    .map(|s| &mut s.planes[plane][start_y * stride + start_x..]);
+                                transform::inverse_add(
                                     &mut self.coefs,
                                     n,
                                     tx_type,
                                     self.hdr.lossless,
-                                    dst,
-                                    stride,
+                                    (dst, stride, observed),
                                     self.bit_depth,
                                 );
                             }

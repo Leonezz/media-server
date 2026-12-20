@@ -43,6 +43,8 @@ pub struct RegionDetails {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictorInputs {
+    /// Native precision at the selected point before blending.
+    pub prediction: Option<u16>,
     pub picture: Option<PictureId>,
     pub motion: Option<Displacement>,
     pub reads: Vec<SampleRead>,

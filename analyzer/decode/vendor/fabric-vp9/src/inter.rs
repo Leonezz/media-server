@@ -210,6 +210,17 @@ impl FrameCtx<'_> {
                 step_x: (16 * xs) >> 14,
                 step_y: (16 * ys) >> 14,
             };
+            self.used_slots |= 1 << self.hdr.ref_frame_idx[reference];
+            if let Some(view) = &mut self.inspection {
+                view.prediction(crate::inspect::Prediction {
+                    plane: plane as u8,
+                    list: list as u8,
+                    x,
+                    y,
+                    mv,
+                    pos,
+                });
+            }
             block_prediction(
                 &r.frame.planes[plane],
                 pos,
@@ -221,6 +232,15 @@ impl FrameCtx<'_> {
             );
         }
         let p = &mut self.frame.planes[plane];
+        if let Some(samples) = self.inspection.as_mut().and_then(|i| i.samples.as_mut()) {
+            for r in 0..h {
+                for c in 0..w {
+                    let i = r * w + c;
+                    samples.planes[plane][(y + r) * p.stride + x + c].inter =
+                        [preds[0][i], if compound { preds[1][i] } else { 0 }];
+                }
+            }
+        }
         for r in 0..h {
             let at = (y + r) * p.stride + x;
             let Some(dst) = p.data.get_mut(at..at + w) else {

@@ -566,6 +566,20 @@ mod tests {
     }
 
     #[test]
+    fn vp9_picture_edges_distinguish_superframes_from_redisplay() {
+        let bytes = include_bytes!("../../decode/tests/vp9-refs.ivf");
+        let s = analyzer_inputs::Inputs::from_bytes("motion.ivf", bytes.as_slice().into(), None)
+            .unwrap();
+        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(4), None, || false);
+        assert_eq!(scan.frames.len(), 6);
+        assert!(scan.frames.iter().all(|r| r.status.is_verified()));
+        assert!(scan.picture_users(PictureId(0)).contains(&PictureId(1)));
+        assert!(scan.picture_users(PictureId(1)).contains(&PictureId(2)));
+        assert_eq!(scan.frames[4].status, ScanStatus::NoReferences);
+        assert!(!scan.users(FrameId(1)).contains(&FrameId(4)));
+    }
+
+    #[test]
     fn verified_picture_users_include_real_invisible_references() {
         let bytes = include_bytes!("../../decode/tests/vp8-altref.ivf");
         let s = analyzer_inputs::Inputs::from_bytes("motion.ivf", bytes.as_slice().into(), None)

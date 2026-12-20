@@ -889,16 +889,56 @@ mod tests {
 
     #[test]
     fn preview_is_limited_to_analyzer_video_decoders() {
-        for codec in [crate::codecs::AVC, crate::codecs::HEVC, crate::codecs::VP8] {
+        for codec in [
+            crate::codecs::AVC,
+            crate::codecs::HEVC,
+            crate::codecs::VP8,
+            crate::codecs::VP9,
+        ] {
             assert_eq!(preview_limit(&codec, None), None);
         }
-        for codec in [crate::codecs::VP9, crate::codecs::AV1] {
+        for codec in [
+            crate::codecs::AV1,
+            analyzer_core::CodecKind::Unknown("custom".into()),
+        ] {
             let reason = preview_limit(&codec, None).unwrap();
             assert_eq!(reason, TrackCapabilityReason::NoPreviewDecoder { codec });
             assert_eq!(
                 serde_json::to_value(reason).unwrap()["kind"],
                 "no_preview_decoder"
             );
+        }
+    }
+
+    #[test]
+    fn vp9_preview_uses_the_effective_profile_and_chroma() {
+        use codec_common::video::Vp9VideoConfig;
+        use codec_vp8::vpcc::{VpBitDepth::*, VpChromaSubsampling::*, VpProfile::*};
+        for (profile, depth, chroma, supported) in [
+            (Profile0, Bit8, Yuv420Vertical, true),
+            (Profile1, Bit8, Yuv444, false),
+            (Profile2, Bit10, Yuv420Colocated, true),
+            (Profile2, Bit12, Yuv420Vertical, true),
+            (Profile3, Bit10, Yuv422, false),
+        ] {
+            let mut vp9 = Vp9VideoConfig::default();
+            vp9.vpcc.profile = profile;
+            vp9.vpcc.bit_depth = depth;
+            vp9.vpcc.chroma_subsampling = chroma;
+            let config = Encoded::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(vp9.into()),
+                layer_id: None,
+            };
+            let reason = preview_limit(&crate::codecs::VP9, Some(&config));
+            if supported {
+                assert_eq!(reason, None)
+            } else {
+                assert_eq!(
+                    serde_json::to_value(reason.unwrap()).unwrap()["kind"],
+                    "unsupported_vp9_format"
+                );
+            }
         }
     }
 
