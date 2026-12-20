@@ -259,7 +259,7 @@ impl Decoder {
             return Err(Av1Error::NoKeyFrame);
         }
         if h.show_existing_frame {
-            let slot = self.refs[h.frame_to_show_map_idx].clone();
+            let mut slot = self.refs[h.frame_to_show_map_idx].clone();
             let Some(saved) = &slot.frame else {
                 return Err(Av1Error::Corrupt("it shows a frame that was never decoded"));
             };
@@ -272,6 +272,7 @@ impl Decoder {
             ));
             if h.frame_type == KEY_FRAME {
                 // The reference frame loading process, then every slot refreshed with it
+                slot.showable = false;
                 for r in self.refs.iter_mut() {
                     *r = slot.clone();
                 }
@@ -400,10 +401,13 @@ impl Decoder {
                 col_end: t.mi_col_starts[col + 1],
             };
             let mut cdf = f.cdfs.clone();
-            TileDecoder::new(
+            let mut tile = TileDecoder::new(
                 seq, &f.hdr, &mut f.st, &self.refs, tile_data, &mut cdf, bounds,
-            )
-            .decode_tile()?;
+            );
+            tile.decode_tile()?;
+            if !tile.sd.valid_end() {
+                return Err(Av1Error::Corrupt("invalid tile trailing bits"));
+            }
             if tile_num == t.context_update_tile_id {
                 f.saved_cdfs = Some(cdf);
             }
@@ -485,6 +489,7 @@ impl Decoder {
         });
         let slot = RefSlot {
             valid: true,
+            showable: h.showable_frame,
             frame_id: h.current_frame_id,
             upscaled_width: h.upscaled_width,
             frame_height: h.frame_height,
@@ -507,6 +512,8 @@ impl Decoder {
         for i in 0..NUM_REF_FRAMES {
             if (h.refresh_frame_flags >> i) & 1 == 1 {
                 self.refs[i] = slot.clone();
+            } else if !h.valid_slots[i] {
+                self.refs[i] = RefSlot::default();
             }
         }
         Ok(())

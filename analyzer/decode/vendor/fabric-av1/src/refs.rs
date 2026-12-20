@@ -23,6 +23,7 @@ pub struct SavedFrame {
 #[derive(Clone)]
 pub struct RefSlot {
     pub valid: bool,
+    pub showable: bool,
     pub frame_id: u32,
     pub upscaled_width: u32,
     pub frame_height: u32,
@@ -47,6 +48,7 @@ impl Default for RefSlot {
     fn default() -> RefSlot {
         RefSlot {
             valid: false,
+            showable: false,
             frame_id: 0,
             upscaled_width: 0,
             frame_height: 0,

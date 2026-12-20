@@ -77,6 +77,7 @@ pub struct FrameHeader {
     pub allow_screen_content_tools: bool,
     pub force_integer_mv: bool,
     pub current_frame_id: u32,
+    pub valid_slots: [bool; NUM_REF_FRAMES],
     pub frame_size_override_flag: bool,
     pub order_hint: u32,
     pub primary_ref_frame: u8,
@@ -231,7 +232,7 @@ fn parse_header(
 ) -> Result<FrameHeader, Av1Error> {
     let mut h = FrameHeader::default();
     let id_len = if seq.frame_id_numbers_present {
-        seq.additional_frame_id_length + seq.delta_frame_id_length + 1
+        seq.additional_frame_id_length + seq.delta_frame_id_length
     } else {
         0
     };
@@ -247,10 +248,15 @@ fn parse_header(
             if seq.decoder_model_info_present && !seq.equal_picture_interval {
                 r.f(seq.frame_presentation_time_length);
             }
-            if seq.frame_id_numbers_present {
-                r.f(id_len);
-            }
             let slot = &refs[h.frame_to_show_map_idx];
+            if seq.frame_id_numbers_present && r.f(id_len) != slot.frame_id {
+                return Err(Av1Error::Corrupt("display frame ID differs from its slot"));
+            }
+            if !slot.showable {
+                return Err(Av1Error::Corrupt(
+                    "the reference frame cannot be shown again",
+                ));
+            }
             if !slot.valid {
                 return Err(Av1Error::Corrupt("it shows a frame that was never decoded"));
             }
@@ -365,6 +371,7 @@ fn parse_header(
             }
         }
     }
+    h.valid_slots = ref_valid;
     if h.frame_is_intra {
         frame_size(r, seq, &mut h)?;
         render_size(r, &mut h);
@@ -386,7 +393,13 @@ fn parse_header(
                 h.ref_frame_idx[i] = r.f(3) as usize;
             }
             if seq.frame_id_numbers_present {
-                r.f(seq.delta_frame_id_length);
+                let delta = r.f(seq.delta_frame_id_length) + 1;
+                let expected = h.current_frame_id.wrapping_sub(delta) & ((1 << id_len) - 1);
+                if refs[h.ref_frame_idx[i]].frame_id != expected {
+                    return Err(Av1Error::Corrupt(
+                        "reference frame ID differs from its slot",
+                    ));
+                }
             }
         }
         for &idx in &h.ref_frame_idx {
@@ -1270,6 +1283,36 @@ mod tests {
             order_hint_bits,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn display_id_uses_the_signalled_width_and_must_match_the_slot() {
+        let mut s = seq(0);
+        s.frame_id_numbers_present = true;
+        s.additional_frame_id_length = 1;
+        s.delta_frame_id_length = 2;
+        let mut refs = std::array::from_fn(|_| RefSlot::default());
+        refs[2].valid = true;
+        refs[2].showable = true;
+        refs[2].frame_type = INTER_FRAME;
+        refs[2].frame_id = 5;
+        let ids = ObuIds {
+            temporal_id: 0,
+            spatial_id: 0,
+        };
+        // show_existing, slot 2, display_frame_id 5 and a trailing one.
+        let (_, used) = FrameHeader::parse(&[0b1010_1011], &s, &refs, &ids).unwrap();
+        assert_eq!(used, 7);
+        refs[2].showable = false;
+        assert!(matches!(
+            FrameHeader::parse(&[0b1010_1011], &s, &refs, &ids),
+            Err(Av1Error::Corrupt(_))
+        ));
+        refs[2].showable = true;
+        assert!(matches!(
+            FrameHeader::parse(&[0b1010_1001], &s, &refs, &ids),
+            Err(Av1Error::Corrupt(_))
+        ));
     }
 
     #[test]

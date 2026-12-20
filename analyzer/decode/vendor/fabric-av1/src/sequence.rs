@@ -161,6 +161,9 @@ impl SequenceHeader {
         if s.frame_id_numbers_present {
             s.delta_frame_id_length = r.f(4) + 2;
             s.additional_frame_id_length = r.f(3) + 1;
+            if s.additional_frame_id_length + s.delta_frame_id_length > 16 {
+                return Err(Av1Error::Corrupt("frame IDs exceed 16 bits"));
+            }
         }
         s.use_128x128_superblock = r.flag();
         s.enable_filter_intra = r.flag();

@@ -47,9 +47,25 @@ impl<'a> SymbolDecoder<'a> {
         v
     }
 
-    /// Whether the decoder has read well past its data, which only happens with damaged data.
+    /// Exit process for symbol decoder (§8.2.3). A read can use at most 14
+    /// padding bits. The unconsumed suffix must be a one followed by zeros.
     pub fn overrun(&self) -> bool {
-        self.max_bits < -1024
+        self.max_bits < -14
+    }
+
+    pub fn valid_end(&self) -> bool {
+        if self.overrun() {
+            return false;
+        }
+        let tail = (self.max_bits + 15).min(15) as usize;
+        let Some(at) = self.pos.checked_sub(tail) else {
+            return false;
+        };
+        let Some((&byte, rest)) = self.data.get(at / 8..).and_then(|d| d.split_first()) else {
+            return false;
+        };
+        let stop = 0x80u8 >> (at % 8);
+        byte & (stop | (stop - 1)) == stop && rest.iter().all(|&b| b == 0)
     }
 
     /// `read_symbol(cdf)`: a symbol from 0 to N - 1, where cdf holds N cumulative values (the last 32768) and a
@@ -152,6 +168,18 @@ impl<'a> SymbolDecoder<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_requires_a_stop_bit_and_only_zero_padding() {
+        for (data, valid) in [([0x80, 0], true), ([0, 0], false), ([0x80, 1], false)] {
+            assert_eq!(super::SymbolDecoder::new(&data, true).valid_end(), valid);
+        }
+        let mut d = super::SymbolDecoder::new(&[1], true);
+        d.max_bits = -14;
+        assert!(d.valid_end());
+        d.max_bits = -15;
+        assert!(!d.valid_end());
+    }
+
     use super::*;
 
     /// The encoder side of the same arithmetic coder (libaom's od_ec_encode_q15 and od_ec_enc_done, written from
