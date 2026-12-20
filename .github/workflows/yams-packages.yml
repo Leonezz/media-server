@@ -26,7 +26,7 @@ on:
         description: Ed25519 public key embedded in the desktop application, if configured
         value: ${{ jobs.prepare.outputs.public_key }}
       version:
-        description: Stable version shared by all packages
+        description: Release version shared by all packages
         value: ${{ jobs.prepare.outputs.version }}
 
 permissions:
@@ -58,6 +58,7 @@ jobs:
           python3 - <<'PY'
           import os, re, tomllib
           from pathlib import Path
+          from analyzer.gpui.packaging.package import valid_release_version
 
           path = Path("Cargo.toml")
           source = path.read_text()
@@ -65,8 +66,11 @@ jobs:
           package = manifest["workspace"]["package"]
           tag_push = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "tag"
           tag = os.environ["GITHUB_REF_NAME"] if tag_push else "v" + package["version"]
-          if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
-              raise SystemExit("Expected vMAJOR.MINOR.PATCH")
+          # Exercise the pre-release packaging path without signing secrets on PRs.
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              tag += "-alpha.1"
+          if not tag.startswith("v") or not valid_release_version(tag[1:]):
+              raise SystemExit("Expected vMAJOR.MINOR.PATCH with optional -alpha.N (1-255)")
           version = tag[1:]
           # Stamp only the disposable build manifest, including CARGO_PKG_VERSION.
           package["version"] = version
@@ -326,7 +330,11 @@ jobs:
           unzip -q "$zip" -d "$scratch"
           if [[ "$RUNNER_OS" == Linux ]]; then
             installer="${zip%.zip}.deb"
-            test "$(dpkg-deb -f "$installer" Version)" = "$YAMS_ANALYZER_VERSION"
+            deb_version=$(dpkg-deb -f "$installer" Version)
+            test "$deb_version" = "${YAMS_ANALYZER_VERSION/-alpha./~alpha.}"
+            if [[ "$YAMS_ANALYZER_VERSION" == *-alpha.* ]]; then
+              dpkg --compare-versions "$deb_version" lt "${YAMS_ANALYZER_VERSION%%-*}"
+            fi
             test "$(dpkg-deb -f "$installer" Architecture)" = amd64
             sudo apt-get install -y --no-install-recommends "./$installer"
             desktop-file-validate /usr/share/applications/cc.zhuwenq.yams-analyzer.desktop
@@ -338,6 +346,9 @@ jobs:
             exe="$scratch/home/.local/bin/yams-analyzer"
           else
             installer="${zip%.zip}.dmg"
+            plist="$scratch/YAMS Analyzer.app/Contents/Info.plist"
+            test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "${YAMS_ANALYZER_VERSION%%-*}"
+            test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "${YAMS_ANALYZER_VERSION/-alpha./a}"
             codesign --verify --strict "$scratch/YAMS Analyzer.app"
             if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_EVENT_NAME" == push ]]; then
               xcrun stapler validate "$scratch/YAMS Analyzer.app"

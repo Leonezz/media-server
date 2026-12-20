@@ -379,11 +379,13 @@ awk -v file="$file" '$2 == file' SHA256SUMS | shasum -a 256 -c - &&
   tar -xzf "$file"
 ```
 
-[发布工作流](../.github/workflows/yams-release.yml) 在推送稳定版本标签 `vMAJOR.MINOR.PATCH` 时构建所有产品，用同一份工作区版本和锁文件执行[原生平台打包与冒烟测试](../.github/workflows/yams-packages.yml)。通过后统一发布。手动运行和相关 PR 仅生成预览产物。正式 Pages 包直接链接同版本的 GitHub Release，预览包将下载文件放在 `downloads/`，命令行归档后缀使用 `.tgz`，避免静态服务器自动解压破坏校验。
+[发布工作流](../.github/workflows/yams-release.yml) 接受稳定标签 `vMAJOR.MINOR.PATCH` 和预发布标签 `vMAJOR.MINOR.PATCH-alpha.N`（N 为 1–255）。所有产品用同一份工作区版本和锁文件执行[原生平台打包与冒烟测试](../.github/workflows/yams-packages.yml)。Alpha 在 GitHub 标为 Pre-release，不占用 Latest，也不切换官网默认版本。手动运行和相关 PR 仅生成预览产物。标签构建的 Pages 包直接链接同版本的 GitHub Release。预览包将下载文件放在 `downloads/`，命令行归档后缀使用 `.tgz`，避免静态服务器自动解压破坏校验。
+
+以 `v0.1.0-alpha.1` 为例，程序和文件名保留完整版本。macOS 的短版本为 `0.1.0`，构建版本为 `0.1.0a1`。DEB 版本为 `0.1.0~alpha.1`，安装稳定版时可正常升级。Analyzer 稳定版仅提示新稳定版。Alpha 还可接收同一主、次、补丁版本的后续 Alpha，升级到稳定版后即回到稳定通道。
 
 Analyzer 有两条独立的签名链。应用内更新使用可选的 Actions secret `ANALYZER_UPDATE_PRIVATE_KEY`（专用 Ed25519 PEM 私钥）。构建流程将公钥编入桌面端，签署最终的 `SHA256SUMS`。更新器只下载匹配平台的 ZIP，验证签名、包名、版本和校验值。未配置时仅支持手动安装，配置无效会阻止发布。通过 DEB 安装到 `/usr/bin` 的程序由系统包管理器负责升级。
 
-macOS 正式版先给 App 做 Developer ID 签名、公证并附加票据，再用同一份 App 生成 ZIP 和 DMG。DMG 另做签名、公证和票据验证。正式标签需要在 GitHub Actions Secrets 配置以下凭据，缺失时停止发布。PR、手动预览及首次发布前的 Pages 构建不接收这些凭据，使用临时签名，macOS 可能阻止打开。请保留系统安全检查。
+macOS 稳定版和 Alpha 都先给 App 做 Developer ID 签名、公证并附加票据，再用同一份 App 生成 ZIP 和 DMG。DMG 另做签名、公证和票据验证。发布标签需要在 GitHub Actions Secrets 配置以下凭据，缺失时停止发布。PR、手动预览及首个稳定版前的 Pages 构建不接收这些凭据，使用临时签名，macOS 可能阻止打开。请保留系统安全检查。
 
 | 用途 | GitHub Actions Secrets |
 | --- | --- |

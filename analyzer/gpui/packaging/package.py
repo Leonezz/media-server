@@ -20,6 +20,15 @@ APP = "YAMS Analyzer"
 EXE = "yams-analyzer"
 
 
+def valid_release_version(version):
+    # Apple's 'a' development suffix is limited to builds 1 through 255.
+    match = re.fullmatch(
+        r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-alpha\.([1-9][0-9]{0,2}))?",
+        version,
+    )
+    return match is not None and (match[1] is None or int(match[1]) <= 255)
+
+
 def run(*args):
     subprocess.run(args, check=True)
 
@@ -97,8 +106,8 @@ def macos_app(stage, binary, version, identity, credentials, icons):
         "CFBundleDisplayName": APP,
         "CFBundlePackageType": "APPL",
         "CFBundleIconFile": "Analyzer.icns",
-        "CFBundleShortVersionString": version,
-        "CFBundleVersion": version,
+        "CFBundleShortVersionString": version.partition("-")[0],
+        "CFBundleVersion": version.replace("-alpha.", "a"),
         "LSApplicationCategoryType": "public.app-category.developer-tools",
         "LSMinimumSystemVersion": "12.0",
         "NSHighResolutionCapable": True,
@@ -185,8 +194,10 @@ def linux_deb(root, destination, version, arch):
     if not deps.startswith("shlibs:Depends="):
         raise ValueError("Could not determine Debian dependencies")
     # WGPU loads Vulkan or EGL at runtime, outside the ELF dependency table.
+    # dpkg sorts '~' before the empty suffix, so stable upgrades an alpha.
+    deb_version = version.replace("-alpha.", "~alpha.")
     (control / "control").write_text(
-        f"Package: {EXE}\nVersion: {version}\nArchitecture: {deb_arch}\n"
+        f"Package: {EXE}\nVersion: {deb_version}\nArchitecture: {deb_arch}\n"
         "Section: video\nPriority: optional\n"
         "Maintainer: YAMS <zhuwenqa@outlook.com>\n"
         "Homepage: https://yams.zhuwenq.cc/\n"
@@ -199,7 +210,7 @@ def linux_deb(root, destination, version, arch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Stable version compiled into the binary")
+    parser.add_argument("--version", required=True, help="Release version compiled into the binary")
     parser.add_argument("--binary", type=Path, default=Path("target/release") / EXE)
     parser.add_argument("--out", type=Path, default=Path("target/analyzer-dist"))
     parser.add_argument("--iconset", type=Path, help="Pre-rendered Analyzer.iconset directory")
@@ -209,8 +220,8 @@ def main():
     auth.add_argument("--notarize", action="store_true", help="Use NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER")
     auth.add_argument("--notary-profile", help="Notarize using saved notarytool Keychain credentials")
     args = parser.parse_args()
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", args.version):
-        parser.error("Expected a stable major.minor.patch version")
+    if not valid_release_version(args.version):
+        parser.error("Expected MAJOR.MINOR.PATCH with optional -alpha.N (1-255)")
     credentials = []
     if args.notarize or args.notary_profile:
         if platform.system() != "Darwin" or args.identity == "-":

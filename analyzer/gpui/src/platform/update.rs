@@ -277,7 +277,12 @@ fn version(text: &str) -> Result<Version> {
     let parsed = Version::parse(text).ctx(UpdateError::Metadata, |_| {
         frame!("update.version").with_reason(reason!("update.invalid_version"))
     })?;
-    if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+    let alpha = parsed
+        .pre
+        .as_str()
+        .strip_prefix("alpha.")
+        .is_some_and(|n| n.parse::<u8>().is_ok_and(|build| build > 0));
+    if !parsed.build.is_empty() || (!parsed.pre.is_empty() && !alpha) {
         return Err(ValidationError::UnstableVersion).diagnose(UpdateError::Metadata);
     }
     Ok(parsed)
@@ -287,12 +292,21 @@ fn newest(releases: Vec<Release>, current: &Version, trusted: bool) -> Option<Up
     releases
         .into_iter()
         .filter_map(|release| {
-            if release.draft || release.prerelease {
+            if release.draft {
                 return None;
             }
-            // Unrelated tags and preview versions are not release candidates.
             let candidate = version(release.tag_name.strip_prefix(TAG)?).ok()?;
-            if &candidate <= current {
+            let candidate_is_alpha = !candidate.pre.is_empty();
+            if &candidate <= current || release.prerelease != candidate_is_alpha {
+                return None;
+            }
+            // Only follow alphas of the installed series. Installing its stable
+            // release returns the user to stable updates exclusively.
+            if release.prerelease
+                && (current.pre.is_empty()
+                    || (current.major, current.minor, current.patch)
+                        != (candidate.major, candidate.minor, candidate.patch))
+            {
                 return None;
             }
             let has = |name: &str| release.assets.iter().any(|a| a.name == name);

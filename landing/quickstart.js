@@ -203,7 +203,8 @@ document.querySelector('#source-only').hidden = Boolean(packages);
 if (packages) {
   document.querySelector('#package-downloads').hidden = false;
   document.querySelector('#sums').href = new URL('SHA256SUMS', new URL(packages.base, siteRoot));
-  const channel = packages.preview ? (en ? 'Preview' : '预览版') : (en ? 'Release' : '正式版');
+  const channel = packages.preview ? (en ? 'Preview' : '预览版')
+    : packages.version.includes('-alpha.') ? 'Alpha' : (en ? 'Release' : '正式版');
   document.querySelector('#package-version').textContent = `${channel} · v${packages.version}`;
 }
 platform.addEventListener('change', updateQuickStart);
