@@ -21,7 +21,7 @@ use crate::{
         },
         validate_timeout,
     },
-    target::{Direction, detect_protocol},
+    target::{Direction, resolve_protocol},
 };
 
 fn is_url(s: &str) -> bool {
@@ -43,7 +43,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                 "discard" => Output::Stats("discard"),
                 url if is_url(url) => Output::Push(
                     url,
-                    detect_protocol(url, args.out_protocol, Direction::Push)?,
+                    resolve_protocol(url, args.out_protocol, Direction::Push)?,
                 ),
                 path => Output::Recording(FileOutput::plan(Path::new(path), args.out_format)?),
             })
@@ -70,7 +70,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     let source = if args.input == "synthetic" {
         spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
     } else if is_url(&args.input) {
-        let protocol = detect_protocol(&args.input, args.in_protocol, Direction::Pull)?;
+        let protocol = resolve_protocol(&args.input, args.in_protocol, Direction::Pull)?;
         let cfg = ProtocolPullConfig {
             url: args.input.clone(),
             protocol,

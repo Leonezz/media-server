@@ -54,6 +54,7 @@ fn build_test_app(
         client_ice_servers: Vec::new(),
         cmaf_packager: packager,
         httpfmp4_config,
+        httpflv_chunk_size: http_server::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     })
 }
 

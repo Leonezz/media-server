@@ -48,13 +48,23 @@ impl Protocol {
         }
     }
 
-    pub(super) fn on_status(self, status: StatusCode) {
+    pub(super) fn on_status(self, status: StatusCode, dash: Option<(&'static str, &'static str)>) {
         let name = match self {
             Self::Flv => "yams.httpflv.requests_total",
             Self::Fmp4 => "yams.httpfmp4.requests_total",
             Self::Hls => "yams.hls.requests_total",
-            Self::Dash => "yams.dash.requests_total",
             Self::CmafIngest => "yams.cmaf_ingest.requests_total",
+            Self::Dash => {
+                let (asset, stage) = dash.unwrap_or(("other", "pre_bind"));
+                observability::counter!(
+                    "yams.dash.requests_total",
+                    "asset" => asset,
+                    "stage" => stage,
+                    "status" => status.as_str().to_owned(),
+                )
+                .increment(1);
+                return;
+            }
         };
         observability::counter!(name, "status" => status.as_str().to_owned()).increment(1);
     }
@@ -197,6 +207,7 @@ impl WindowDelivery {
 }
 
 struct BoundWindow {
+    instance_id: String,
     stats: Arc<DeliveryStats>,
     _archive: Arc<WindowArchive>,
 }
@@ -210,16 +221,26 @@ pub(crate) struct WindowRequest {
 }
 
 impl WindowRequest {
-    pub(crate) fn bind(&self, delivery: &WindowDelivery, archive: Arc<WindowArchive>) {
+    pub(crate) fn bind(
+        &self,
+        delivery: &WindowDelivery,
+        instance_id: &str,
+        archive: Arc<WindowArchive>,
+    ) {
         if let Some(stats) = delivery.for_protocol(self.protocol) {
             self.binding.get_or_init(|| {
                 stats.requests.add(1);
                 BoundWindow {
+                    instance_id: instance_id.to_owned(),
                     stats,
                     _archive: archive,
                 }
             });
         }
+    }
+
+    pub(crate) fn instance_id(&self) -> Option<&str> {
+        self.binding.get().map(|w| w.instance_id.as_str())
     }
 }
 
@@ -227,6 +248,7 @@ pub(super) struct RequestScopes {
     pub(super) protocol: Protocol,
     listener: Option<Arc<DeliveryStats>>,
     window: Option<WindowRequest>,
+    dash_asset: Option<&'static str>,
 }
 
 impl RequestScopes {
@@ -245,7 +267,11 @@ impl RequestScopes {
 pub(super) struct PendingRequest(Option<RequestScopes>);
 
 impl PendingRequest {
-    pub(super) fn new(protocol: Protocol, listener: Option<Arc<DeliveryStats>>) -> Self {
+    pub(super) fn new(
+        protocol: Protocol,
+        listener: Option<Arc<DeliveryStats>>,
+        dash_asset: Option<&'static str>,
+    ) -> Self {
         if let Some(stats) = &listener {
             stats.requests.add(1);
         }
@@ -257,6 +283,7 @@ impl PendingRequest {
             protocol,
             listener,
             window,
+            dash_asset,
         }))
     }
 
@@ -266,7 +293,36 @@ impl PendingRequest {
 
     pub(super) fn on_status(mut self, status: StatusCode) -> Option<RequestScopes> {
         let scopes = self.0.take()?;
-        scopes.protocol.on_status(status);
+        if scopes.protocol == Protocol::Dash {
+            let asset = scopes.dash_asset.unwrap_or("other");
+            let instance_id = scopes.window.as_ref().and_then(WindowRequest::instance_id);
+            let stage = if instance_id.is_some() {
+                "bound"
+            } else {
+                "pre_bind"
+            };
+            scopes.protocol.on_status(status, Some((asset, stage)));
+            if let Some(instance_id) = instance_id {
+                tracing::debug!(
+                    operation = "dash.request",
+                    asset,
+                    stage,
+                    status = status.as_u16(),
+                    instance_id,
+                    "DASH request completed"
+                );
+            } else {
+                tracing::debug!(
+                    operation = "dash.request",
+                    asset,
+                    stage,
+                    status = status.as_u16(),
+                    "DASH request completed"
+                );
+            }
+        } else {
+            scopes.protocol.on_status(status, None);
+        }
         if !status.is_success() {
             for stats in scopes.iter() {
                 stats.request_errors.inc();

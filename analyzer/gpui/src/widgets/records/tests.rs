@@ -12,12 +12,12 @@ fn demo_tab() -> SessionState {
 fn only_explicit_markers_appear_on_the_original_frame_numbers() {
     let mut tab = demo_tab();
     tab.set_frame_range((5, 9));
-    assert_eq!(frame_marker(&tab, 5), Some("起点"));
+    assert_eq!(frame_marker(&tab, 5).as_deref(), Some("Start"));
     assert_eq!(frame_marker(&tab, tab.session.frames.len() - 1), None);
     tab.set_frame_range((5, 5));
-    assert_eq!(frame_marker(&tab, 5), Some("起止"));
+    assert_eq!(frame_marker(&tab, 5).as_deref(), Some("Range"));
     tab.set_frame_range((5, 9));
-    assert_eq!(frame_marker(&tab, 9), Some("终点"));
+    assert_eq!(frame_marker(&tab, 9).as_deref(), Some("End"));
     assert_eq!(frame_marker(&tab, 6), None);
     tab.clear_range();
     assert_eq!(frame_marker(&tab, 5), None);
@@ -38,7 +38,7 @@ fn frame_descriptions_explain_unknown_slices_and_only_report_source_clocks() {
         )
     };
     let text = describe(&tab.session, damaged);
-    assert!(text.contains("无法确定切片类型") && text.contains("帧损坏"));
+    assert!(text.contains("Unknown slice type") && text.contains("Damaged frame"));
     assert!(
         text.contains("DTS 90 ms · PTS 90 ms") && text.contains("24 B"),
         "{text}"
@@ -48,7 +48,7 @@ fn frame_descriptions_explain_unknown_slices_and_only_report_source_clocks() {
         AnalysisSession::from_bytes("translation.h265", sample.as_slice().into(), None).unwrap();
     let text = describe(&raw, raw.frames.last().unwrap());
     assert!(
-        text.contains("无媒体时间戳") && text.contains("POC 2"),
+        text.contains("No media timestamp") && text.contains("POC 2"),
         "{text}"
     );
     assert!(!text.contains("DTS") && !text.contains("PTS"));

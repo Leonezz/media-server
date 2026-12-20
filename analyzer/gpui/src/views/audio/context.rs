@@ -10,6 +10,7 @@ use gpui::{
     point, px, rgb, size,
 };
 use image::{Rgba, RgbaImage};
+use rust_i18n::t;
 
 use crate::{design::colors, stores::AppServices};
 
@@ -412,7 +413,7 @@ impl ChartLayout {
             ));
             probe_description(data, sample, point)
         } else {
-            "波形 · 声道共用显示增益      时频图 · 各声道频带峰值      斜线 · 无样本".to_owned()
+            t!("audio_legend").into_owned()
         };
         let txt = if axis.width < 420. {
             caption.split("      ").next().unwrap_or(&caption)
@@ -440,7 +441,7 @@ fn frequency_bin(fraction: f32, sample_rate: u32, bins: usize) -> usize {
 pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<usize>) -> String {
     let time = clock(data.start_us as f64 / 1e6 + sample as f64 / f64::from(data.pcm.sample_rate));
     let Some(frame) = data.frame_at(sample) else {
-        return format!("{time} · 此处无解码样本，无法测量");
+        return t!("audio_no_samples", frame = time).into_owned();
     };
     let count = usize::from(data.pcm.channels);
     let mut caption = format!("{time} · #{}", frame.0);
@@ -448,7 +449,7 @@ pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<
         let Some(hz) = data.frequency_hz(i) else {
             return caption;
         };
-        caption.push_str(&format!(" · {hz:.2} Hz · 列峰值"));
+        caption.push_str(&t!("audio_column", frequency = hz : {:.2}));
     } else {
         caption.push_str(" · PCM");
     }
@@ -783,7 +784,7 @@ impl RenderOnce for Charts {
             .min_h_0()
             .bg(colors::screen())
             .role(gpui::Role::Group)
-            .aria_label("多声道波形与时频图，横轴为媒体时间，颜色表示频带峰值。斜线区无样本。")
+            .aria_label(t!("audio_description"))
             .overflow_hidden()
             .cursor_crosshair()
             .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
@@ -1008,7 +1009,7 @@ mod tests {
                 && probe.contains("R -47.8 dBFS"),
             "{probe}"
         );
-        assert!(probe_description(&data, 2, Some(bin)).contains("无解码样本"));
+        assert!(probe_description(&data, 2, Some(bin)).contains("No decoded samples"));
         assert!(!probe_description(&data, 2, None).contains("PCM"));
     }
 

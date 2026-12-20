@@ -138,6 +138,9 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
 
     let mut file_bytes = Vec::new();
     file_bytes.extend_from_slice(&ftyp);
+    // Neither the initial read nor a rewind may assign this orphan to the
+    // following moov, even though all the track IDs happen to match.
+    file_bytes.extend_from_slice(&frag2);
     file_bytes.extend_from_slice(&moov);
     file_bytes.extend_from_slice(&frag1);
     file_bytes.extend_from_slice(&frag2);
@@ -632,7 +635,13 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
     file_bytes.extend_from_slice(&frag_moof);
     file_bytes.extend_from_slice(&frag_mdat);
 
-    let mut demux = Mp4Demuxer::open(Cursor::new(file_bytes), Mp4DemuxConfig::default()).unwrap();
+    let mut file = mp4_adapter::demux::Mp4File::scan(Cursor::new(file_bytes)).unwrap();
+    let inventory = file.inventory_tracks().unwrap();
+    assert_eq!(
+        inventory[0].tracks[0].sample_count, 2,
+        "one stbl and one trun sample"
+    );
+    let mut demux = file.demux(Mp4DemuxConfig::default()).unwrap();
     assert!(demux.file_info().is_fragmented);
     assert_eq!(demux.file_info().total_video_samples, 1);
 

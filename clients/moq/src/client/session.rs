@@ -44,10 +44,11 @@ pub(super) struct Session<'a, T: WireTap> {
 impl<T: WireTap> MoqClient<T> {
     pub(super) async fn bind_and_connect(
         &self,
-        target: MoqTargetUrl,
+        url: &str,
         mode: MoqSessionMode,
         setup_deadline: Instant,
     ) -> MoqClientResult<Session<'_, T>> {
+        let target = MoqTargetUrl::parse(url)?;
         let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
         let alpns = match resolved_underlay {
             MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],

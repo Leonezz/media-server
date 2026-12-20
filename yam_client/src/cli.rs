@@ -358,10 +358,10 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PushArgs {
-    /// Target ingest URL (`rtmp://`, `rtsp://`, `http(s)://.../cmaf/...`, `http(s)://.../whip/...`, `moqt://`, `https://.../moq`)
+    /// Target ingest URL (`rtmp(s)://`, `rtsp(s)://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
     pub target: String,
 
-    /// Override target protocol detection
+    /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
@@ -458,10 +458,10 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PullArgs {
-    /// Source playback URL (`http(s)://.../*.{flv,mp4,fmp4,m3u8,mpd}`, `rtmp://`, `rtsp://`, `http(s)://.../whep/...`, `moqt://`, `https://.../moq`)
+    /// Source playback URL (`rtmp(s)://`, `rtsp(s)://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
     pub source: String,
 
-    /// Override source protocol detection
+    /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
@@ -567,11 +567,11 @@ pub struct PipeArgs {
     #[arg(long, value_enum)]
     pub out_format: Option<FileOutputFormat>,
 
-    /// Override input URL protocol detection
+    /// Input URL protocol (required for `http://` and `https://` input URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub in_protocol: Option<ProtocolChoice>,
 
-    /// Override output URL protocol detection (applied to URL outputs)
+    /// Output URL protocol (required for `http://` and `https://` output URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub out_protocol: Option<ProtocolChoice>,
 

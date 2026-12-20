@@ -1,6 +1,7 @@
 //! Shared sample and coefficient grids for one immutable pixel replay.
 //! A canvas keeps the element count independent of the block size.
 
+use std::borrow::Cow;
 use std::{cell::Cell, rc::Rc};
 
 use crate::{components::segmented, design::colors, stores::AppServices};
@@ -10,6 +11,7 @@ use gpui::{
     App, BorderStyle, Bounds, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Pixels, Point, Styled, TextAlign, Window, canvas, div, fill, outline, point, px, rgb, size,
 };
+use rust_i18n::t;
 
 pub(super) fn select(services: &AppServices, selection: ReconstructionSelection, cx: &mut App) {
     services.engine.update(cx, |store, cx| {
@@ -24,7 +26,7 @@ pub(super) fn component_picker(
     let svc = services.clone();
     segmented(
         "reconstruction-component",
-        "颜色分量",
+        t!("matrix_component"),
         selection.component,
         &[
             ("Y", Component::Y),
@@ -196,7 +198,7 @@ impl Grid {
         ) else {
             return panel
                 .text_color(colors::warning())
-                .child("当前样本没有可用的矩阵数据");
+                .child(t!("matrix_empty"));
         };
         let bounds = Rc::new(Cell::new(None));
         let target = bounds.clone();
@@ -287,7 +289,7 @@ impl Grid {
     }
 }
 
-fn legend(color: Hsla, label: &'static str) -> impl IntoElement {
+fn legend(color: Hsla, label: Cow<'static, str>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -301,8 +303,8 @@ pub(super) fn sign_key() -> impl IntoElement {
     div()
         .flex()
         .gap_3()
-        .child(legend(signed.color(-1).0, "负值"))
-        .child(legend(signed.color(1).0, "正值"))
+        .child(legend(signed.color(-1).0, t!("matrix_negative")))
+        .child(legend(signed.color(1).0, t!("matrix_positive")))
 }
 
 #[cfg(test)]

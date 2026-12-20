@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::{AnalysisView, TimelineItemCategory, ViewTarget};
 use analyzer_core::{
-    EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId, TrackId, TransportId,
+    EntityAnchor, FrameId, InspectTarget, LiveProtocol, PacketId, SignalingId, TrackId, TransportId,
 };
 use wire_codec::{BitPos, NodeId};
 
@@ -29,6 +29,7 @@ pub enum AppCommand {
     ToggleLiveBar,
     StartLiveCapture {
         url: String,
+        protocol: Option<LiveProtocol>,
         strip_transport: bool,
     },
     SetStripTransport(bool),
@@ -100,6 +101,11 @@ pub enum AppCommand {
     StepProblem {
         forward: bool,
     },
+    OpenProblemGroup {
+        key: analyzer_core::DiagnosticGroupKey,
+        issue: Option<analyzer_core::DiagnosticId>,
+    },
+    ClearProblemGroupFilter,
     StepFilterMatch {
         forward: bool,
     },
@@ -189,6 +195,7 @@ pub enum AppEffect {
     StartLiveCapture {
         task_id: TaskId,
         url: String,
+        protocol: Option<LiveProtocol>,
         strip_transport: bool,
     },
     StopLiveCapture {
@@ -225,7 +232,7 @@ pub enum AppEvent {
     FilesOpened {
         task_id: TaskId,
         sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,
-        errors: Vec<String>,
+        errors: Vec<crate::messages::Notice>,
     },
     LiveSessionStarted {
         task_id: TaskId,
@@ -243,11 +250,11 @@ pub enum AppEvent {
     },
     LiveCaptureError {
         task_id: TaskId,
-        message: String,
+        message: crate::messages::Notice,
     },
     ExportFinished {
         task_id: TaskId,
-        message: String,
+        message: crate::messages::Notice,
         is_error: bool,
     },
 }

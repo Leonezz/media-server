@@ -12,7 +12,13 @@ use tokio::net::{TcpSocket, UdpSocket};
 use tokio_util::{bytes::Bytes, codec::Framed};
 
 use client_utils::tap::{NoopTap, TapDir, TapEvent, TapHandshakeEvent, WireTap};
-use stun_formats::message::{Message, MessageFramed};
+use stun_formats::{
+    attributes::rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
+    builder::Signing,
+    header::{MessageClass, TransactionId},
+    message::{Message, MessageFramed},
+    methods::StunMethod,
+};
 use stun_proto::tx_pool::{CompletedStunTx, StunTransactionPool, StunTxConfig, StunTxTimeoutEvent};
 use utils::net::protocol::Protocol;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
@@ -35,6 +41,48 @@ impl StunClient<NoopTap> {
             tx_config: StunTxConfig::default(),
             tap: Arc::new(Mutex::new(NoopTap)),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StunBindingResult {
+    pub mapped_addr: SocketAddr,
+    pub rtt: Option<Duration>,
+    pub response: Message,
+}
+
+/// Extract the reflexive transport address from a STUN Binding response.
+pub fn extract_mapped_address(response: &Message) -> StunClientResult<SocketAddr> {
+    match response.message_class() {
+        MessageClass::SuccessResponse => match response.get_attr::<XorMappedAddress>() {
+            Some(Ok(mapped)) => Ok(mapped.0),
+            Some(Err(error)) => {
+                if let Some(Ok(mapped)) = response.get_attr::<MappedAddress>() {
+                    return Ok(mapped.0);
+                }
+                Err(error).ctx(StunClientError::Message, |e| {
+                    frame!("stun.xor_mapped_address").with_reason(e.diagnostic())
+                })
+            }
+            None => response
+                .get_attr::<MappedAddress>()
+                .ok_or(StunClientError::MissingMappedAddress)?
+                .ctx(StunClientError::Message, |e| {
+                    frame!("stun.mapped_address").with_reason(e.diagnostic())
+                })
+                .map(|mapped| mapped.0),
+        },
+        MessageClass::ErrorResponse => {
+            let code = response
+                .get_attr::<ErrorCode>()
+                .transpose()
+                .ctx(StunClientError::Message, |e| {
+                    frame!("stun.error_code").with_reason(e.diagnostic())
+                })?
+                .map_or(0, |e| e.code);
+            Err(StunClientError::Rejected { code })
+        }
+        _ => Err(StunClientError::UnexpectedResponse),
     }
 }
 
@@ -72,6 +120,22 @@ impl<T: WireTap> StunClient<T> {
             Protocol::Udp => self.request_udp(server_addr, request).await,
             Protocol::Tcp => self.request_tcp(server_addr, request).await,
         }
+    }
+
+    /// Issue a RFC 8489 Binding request and extract the mapped reflexive address.
+    pub async fn binding_request(
+        &self,
+        server_addr: SocketAddr,
+    ) -> StunClientResult<StunBindingResult> {
+        let request = Message::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::fingerprint())?;
+        let completed = self.request(server_addr, request).await?;
+        let mapped_addr = extract_mapped_address(&completed.response)?;
+        Ok(StunBindingResult {
+            mapped_addr,
+            rtt: completed.rtt,
+            response: completed.response,
+        })
     }
 
     fn emit_handshake_tap(&self, now: Instant, event: TapHandshakeEvent) {
@@ -417,30 +481,97 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
-                .finish(Signing::fingerprint())
-                .unwrap();
             let err = StunClient::new(Protocol::Udp, occupied_udp.local_addr().unwrap())
                 .with_tx_config(cfg)
-                .request(peer, req)
+                .binding_request(peer)
                 .await
                 .unwrap_err();
             assert!(matches!(err, StunClientError::InvalidTimeout), "{err:?}");
         }
 
         for bad_reliable in [Duration::ZERO, Duration::MAX] {
-            let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
-                .finish(Signing::fingerprint())
-                .unwrap();
             let err = StunClient::new(Protocol::Tcp, occupied_tcp.local_addr().unwrap())
                 .with_tx_config(StunTxConfig {
                     reliable_timeout: bad_reliable,
                     ..Default::default()
                 })
-                .request(peer, req)
+                .binding_request(peer)
                 .await
                 .unwrap_err();
             assert!(matches!(err, StunClientError::InvalidTimeout), "{err:?}");
         }
+    }
+
+    #[test]
+    fn extract_mapped_address_handles_xor_legacy_errors_and_invalid_class() {
+        let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::default())
+            .unwrap();
+        let addr: SocketAddr = "203.0.113.7:4321".parse().unwrap();
+
+        let xor = Message::success_response(&req)
+            .attr(&XorMappedAddress(addr))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap();
+        assert_eq!(extract_mapped_address(&xor).unwrap(), addr);
+
+        let legacy = Message::success_response(&req)
+            .attr(&MappedAddress(addr))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap();
+        assert_eq!(extract_mapped_address(&legacy).unwrap(), addr);
+
+        let missing = Message::success_response(&req)
+            .finish(Signing::default())
+            .unwrap();
+        assert!(matches!(
+            extract_mapped_address(&missing),
+            Err(StunClientError::MissingMappedAddress)
+        ));
+
+        let rejected = Message::error_response(&req)
+            .attr(&ErrorCode::new(401))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap();
+        assert!(matches!(
+            extract_mapped_address(&rejected),
+            Err(StunClientError::Rejected { code: 401 })
+        ));
+
+        assert!(matches!(
+            extract_mapped_address(&req),
+            Err(StunClientError::UnexpectedResponse)
+        ));
+    }
+
+    #[tokio::test]
+    async fn binding_request_returns_mapped_address_over_udp() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let mapped: SocketAddr = "198.51.100.42:5555".parse().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let (n, peer) = server_sock.recv_from(&mut buf).await.unwrap();
+            let req = Message::decode(&buf[..n]).unwrap();
+            assert_eq!(req.message_method(), StunMethod::BINDING);
+            let resp = Message::success_response(&req)
+                .attr(&XorMappedAddress(mapped))
+                .unwrap()
+                .finish(Signing::fingerprint())
+                .unwrap()
+                .encode()
+                .unwrap();
+            server_sock.send_to(&resp, peer).await.unwrap();
+        });
+
+        let client = StunClient::new(Protocol::Udp, "127.0.0.1:0".parse().unwrap());
+        let res = client.binding_request(server_addr).await.unwrap();
+        assert_eq!(res.mapped_addr, mapped);
+        assert!(res.rtt.is_some());
+        server.await.unwrap();
     }
 }

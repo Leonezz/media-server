@@ -11,17 +11,14 @@ use std::{
 
 use dimpl::DtlsCertificate;
 use rtp_formats::{packet::RtpTrivialPacket, rtcp::compound_packet::RtcpCompoundPacket};
-use rtp_session::{
-    clock::ClockAnchor,
-    mux::{MuxedPacketOutput, RtpMuxedEngine},
-};
+use rtp_session::{clock::ClockAnchor, mux::RtpMuxedEngine};
 use stream_center::gop::MediaFrame;
 use webrtc_formats::sdp_extension::rfc8122::SetupRole;
 use webrtc_proto::peer::{
     CloseReason, ReceivedMedia, TransportEngine, TransportEvent, TransportInput,
 };
 use wire_codec::WireEncode;
-use yams_diagnostics::{ResultExt, frame, reason};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{
     dtls::DtlsSession,
@@ -154,6 +151,7 @@ impl WebRtcPeerEngine {
         }
 
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
+        mux_engine.set_rtcp_rsize(negotiated.rtcp_rsize);
 
         let mut events = VecDeque::new();
         tracks::register_local_tracks(
@@ -419,24 +417,25 @@ impl WebRtcPeerEngine {
             }
         };
 
-        let out = self.mux_engine.on_incoming_packet(&plaintext, now)?;
-
-        match out {
-            MuxedPacketOutput::Rtp(rtp_pkt) => {
-                if self.role == SessionRole::WhipPublish {
-                    self.handle_incoming_whip_rtp(now, rtp_pkt);
-                    self.refresh_obs_tracks(now);
+        if is_rtcp {
+            let (_, feedback_events) = match self.mux_engine.on_incoming_rtcp(&plaintext, now) {
+                Ok(out) => out,
+                Err(err) => {
+                    let code = err.diagnostic().map_or("rtcp.parse_error", |r| r.code());
+                    self.obs
+                        .on_rtcp_parse_err(self.negotiated.rtcp_rsize, code, &plaintext);
+                    return Err(err.into());
                 }
+            };
+            for ev in feedback_events {
+                self.handle_rtcp_feedback(now, ev)?;
             }
-            MuxedPacketOutput::Rtcp {
-                feedback_events, ..
-            } => {
-                for ev in feedback_events {
-                    self.handle_rtcp_feedback(now, ev)?;
-                }
-                self.refresh_obs_tracks(now);
-            }
-            MuxedPacketOutput::Incomplete => {}
+            self.refresh_obs_tracks(now);
+        } else if let Some(rtp_pkt) = self.mux_engine.on_incoming_rtp(&plaintext, now)?
+            && self.role == SessionRole::WhipPublish
+        {
+            self.handle_incoming_whip_rtp(now, rtp_pkt);
+            self.refresh_obs_tracks(now);
         }
         Ok(())
     }
@@ -466,13 +465,12 @@ impl WebRtcPeerEngine {
         &mut self,
         now: Instant,
         compound: &RtcpCompoundPacket,
-    ) -> WebRtcServerResult<()> {
+    ) -> WebRtcServerResult<bool> {
         if !self.transport.can_send_media() {
-            return Ok(());
+            return Ok(false);
         }
         let raw = compound.encode_to_bytes()?;
-        self.transport.send_rtcp(now, &raw)?;
-        Ok(())
+        Ok(self.transport.send_rtcp(now, &raw)?)
     }
 
     fn refresh_obs_tracks(&self, now: Instant) {

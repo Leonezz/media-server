@@ -910,7 +910,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         match self
             .ingest
-            .on_media_object(&track.name, group_id, object_id, &properties, payload)
+            .on_media_object_at(now, &track.name, group_id, object_id, &properties, payload)
             .ctx(wrap, |e| {
                 frame!(
                     "moq.receive",

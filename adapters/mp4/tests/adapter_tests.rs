@@ -441,6 +441,8 @@ mod descriptions;
 mod fragments;
 #[path = "adapter_tests/gaps.rs"]
 mod gaps;
+#[path = "adapter_tests/inventory.rs"]
+mod inventory;
 #[path = "adapter_tests/live.rs"]
 mod live;
 #[path = "adapter_tests/roundtrip.rs"]

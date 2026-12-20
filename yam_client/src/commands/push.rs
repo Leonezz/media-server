@@ -19,11 +19,11 @@ use crate::{
         },
         validate_timeout,
     },
-    target::{Direction, detect_protocol},
+    target::{Direction, resolve_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
-    let protocol = detect_protocol(&args.target, args.protocol, Direction::Push)?;
+    let protocol = resolve_protocol(&args.target, args.protocol, Direction::Push)?;
     validate_timeout("connect_timeout", global.connect_timeout)?;
     validate_timeout("idle_timeout", global.idle_timeout)?;
     if let Some(d) = args.duration {

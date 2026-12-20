@@ -90,7 +90,7 @@ fn reply<T>(
 }
 
 #[derive(Debug)]
-pub enum AllocationCommond {
+pub enum AllocationCommand {
     CreatePermission {
         peer_ips: Vec<IpAddr>,
         result_tx: oneshot::Sender<TurnSessionResult<()>>,
@@ -113,7 +113,7 @@ pub enum AllocationCommond {
     },
 }
 
-impl fmt::Display for AllocationCommond {
+impl fmt::Display for AllocationCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CreatePermission { peer_ips, .. } => {
@@ -210,7 +210,7 @@ impl Allocation {
 
     pub async fn run(
         mut self,
-        mut cmd_rx: mpsc::Receiver<AllocationCommond>,
+        mut cmd_rx: mpsc::Receiver<AllocationCommand>,
         event_tx: mpsc::Sender<AllocationEvent>,
     ) -> TurnSessionResult<()> {
         let relayed_address = self.engine.relayed_addr();
@@ -256,7 +256,7 @@ impl Allocation {
                     };
                     let now = Instant::now();
                     match command {
-                        AllocationCommond::CreatePermission { peer_ips, result_tx } => {
+                        AllocationCommand::CreatePermission { peer_ips, result_tx } => {
                             let res = self.engine.create_permissions(now, &peer_ips);
                             if res.is_ok() {
                                 let csv: String = peer_ips
@@ -272,7 +272,7 @@ impl Allocation {
                             }
                             reply(result_tx, res, "turn.create_permission");
                         }
-                        AllocationCommond::CreateChannelBinding {
+                        AllocationCommand::CreateChannelBinding {
                             channel_number,
                             peer_addr,
                             result_tx,
@@ -288,7 +288,7 @@ impl Allocation {
                             }
                             reply(result_tx, res, "turn.channel_bind");
                         }
-                        AllocationCommond::Send {
+                        AllocationCommand::Send {
                             peer_addr,
                             data,
                             require_no_fragment: _require_no_fragment,
@@ -299,13 +299,13 @@ impl Allocation {
                             }
                             self.relay_to_peer(peer_addr, &data, false, &mut send_failures).await;
                         }
-                        AllocationCommond::ChannelData(cd) => {
+                        AllocationCommand::ChannelData(cd) => {
                             let Some(peer_addr) = self.engine.resolve_outbound_channel(now, cd.channel_number) else {
                                 continue;
                             };
                             self.relay_to_peer(peer_addr, &cd.application_data, true, &mut send_failures).await;
                         }
-                        AllocationCommond::Refresh {
+                        AllocationCommand::Refresh {
                             lifetime,
                             address_family: _,
                             result_tx,

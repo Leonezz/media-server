@@ -1,10 +1,12 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use analyzer_core::{AnalysisSession, EntityAnchor};
+use rust_i18n::t;
 
 use crate::{
     TransportView, ViewTarget,
     command::{AppCommand, AppEffect, AppEvent},
+    messages::Notice,
     session_state::{PreparedSession, SessionState},
     types::{
         FilterPreset, OverlayState, ScrollRequest, ScrollTarget, SessionId, SyncLink, SyncMode,
@@ -43,7 +45,7 @@ pub struct WorkspaceEngine {
     pub live_bar_open: bool,
     pub editing_input: bool,
     pub overlay: OverlayState,
-    pub status_message: Option<(String, bool)>,
+    pub status_message: Option<(Notice, bool)>,
     pub filter_sync_rev: u64,
     pub scroll_seq: u64,
     next_session_id: u64,
@@ -176,7 +178,7 @@ impl WorkspaceEngine {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+    pub fn set_status(&mut self, msg: impl Into<Notice>, is_error: bool) {
         self.retry_paths.clear();
         self.status_message = Some((msg.into(), is_error));
     }
@@ -339,11 +341,15 @@ impl WorkspaceEngine {
             }
             AppCommand::StartLiveCapture {
                 url,
+                protocol,
                 strip_transport,
             } => {
                 let trimmed = url.trim().to_owned();
                 if trimmed.is_empty() {
-                    self.set_status("Enter a live stream URL first", true);
+                    self.set_status(
+                        Notice::new(|locale| t!("prompt_url", locale = locale)),
+                        true,
+                    );
                 } else {
                     let sid = self.alloc_session_id();
                     self.clear_status();
@@ -355,6 +361,7 @@ impl WorkspaceEngine {
                     effects.push(AppEffect::StartLiveCapture {
                         task_id,
                         url: trimmed,
+                        protocol,
                         strip_transport,
                     });
                 }
@@ -608,6 +615,36 @@ impl WorkspaceEngine {
             AppCommand::StepProblem { forward } => {
                 effects.extend(self.active_tab_mut().step_problem(forward));
                 self.scroll_to_selection(&mut effects);
+            }
+            AppCommand::OpenProblemGroup { key, issue } => {
+                let tab = self.active_tab_mut();
+                let target = {
+                    let group = tab
+                        .session
+                        .diagnostic_groups()
+                        .iter()
+                        .find(|group| group.key() == key);
+                    if group.is_some() {
+                        tab.problem_group_filter = Some(key);
+                        issue.or_else(|| group.map(|g| g.worst_issue_id))
+                    } else {
+                        tab.problem_group_filter = None;
+                        issue
+                    }
+                };
+                if let Some(id) = target {
+                    effects.extend(tab.open_in_view(
+                        crate::AnalysisView::Bitstream,
+                        analyzer_core::EntityAnchor::Issue(id),
+                    ));
+                    self.scroll_to_selection(&mut effects);
+                } else {
+                    effects.extend(tab.set_analysis_view(crate::AnalysisView::Bitstream));
+                    tab.inspector_tab = crate::InspectorTab::Problems;
+                }
+            }
+            AppCommand::ClearProblemGroupFilter => {
+                self.active_tab_mut().problem_group_filter = None;
             }
             AppCommand::StepFilterMatch { forward } => {
                 effects.extend(self.active_tab_mut().step_filter_match(forward));

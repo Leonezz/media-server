@@ -18,7 +18,7 @@ use yams_diagnostics::{
 };
 
 use crate::{
-    allocation::{Allocation, AllocationCommond, AllocationEvent, Delivery, try_datagram},
+    allocation::{Allocation, AllocationCommand, AllocationEvent, Delivery, try_datagram},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     obs::TurnAllocationObs,
@@ -32,7 +32,7 @@ pub struct Session {
     engine: TurnServerSessionEngine,
     message_tx: mpsc::Sender<Message>,
     message_rx: mpsc::Receiver<Message>,
-    allocations: HashMap<AddressFamily, mpsc::Sender<AllocationCommond>>,
+    allocations: HashMap<AddressFamily, mpsc::Sender<AllocationCommand>>,
     alloc_event_tx: mpsc::Sender<AllocationEvent>,
     alloc_event_rx: mpsc::Receiver<AllocationEvent>,
     workers: tokio::task::JoinSet<AddressFamily>,
@@ -46,10 +46,10 @@ pub struct Session {
 /// A failed reservation has no effect. If the reply is lost after enqueue,
 /// the request may have committed and must not be retried automatically.
 async fn allocation_call<T>(
-    sender: &mpsc::Sender<AllocationCommond>,
+    sender: &mpsc::Sender<AllocationCommand>,
     method: &'static str,
     family: AddressFamily,
-    command: impl FnOnce(oneshot::Sender<TurnSessionResult<T>>) -> AllocationCommond,
+    command: impl FnOnce(oneshot::Sender<TurnSessionResult<T>>) -> AllocationCommand,
 ) -> TurnSessionResult<T> {
     let permit = sender
         .reserve()
@@ -129,7 +129,7 @@ impl Session {
                                 continue;
                             }
                             for tx in self.allocations.values() {
-                                try_datagram(tx, AllocationCommond::ChannelData(data.clone()),
+                                try_datagram(tx, AllocationCommand::ChannelData(data.clone()),
                                     &mut self.to_allocation_dropped, "turn.to_allocation");
                             }
                         }
@@ -299,7 +299,7 @@ impl Session {
         {
             try_datagram(
                 tx,
-                AllocationCommond::Send {
+                AllocationCommand::Send {
                     peer_addr: plan.peer_addr,
                     data: plan.data,
                     require_no_fragment: plan.dont_fragment,
@@ -321,7 +321,7 @@ impl Session {
         for family in plan.target_families {
             if let Some(tx) = self.allocations.get(&family) {
                 granted = allocation_call(tx, "refresh", family, |result_tx| {
-                    AllocationCommond::Refresh {
+                    AllocationCommand::Refresh {
                         lifetime: plan.lifetime,
                         address_family: plan.address_family,
                         result_tx,
@@ -350,7 +350,7 @@ impl Session {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(plan.family));
         };
         allocation_call(tx, "channel_bind", plan.family, |result_tx| {
-            AllocationCommond::CreateChannelBinding {
+            AllocationCommand::CreateChannelBinding {
                 channel_number: plan.channel_number,
                 peer_addr: plan.peer_addr,
                 result_tx,
@@ -372,7 +372,7 @@ impl Session {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(plan.family));
         };
         allocation_call(tx, "create_permission", plan.family, |result_tx| {
-            AllocationCommond::CreatePermission {
+            AllocationCommand::CreatePermission {
                 peer_ips: plan.peer_ips,
                 result_tx,
             }

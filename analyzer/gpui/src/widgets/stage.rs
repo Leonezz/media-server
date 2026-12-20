@@ -8,6 +8,7 @@ use gpui_kit::component::{
     ElementExt as _,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
+use rust_i18n::t;
 
 use crate::{
     components::{action, icon_button, readout, tool},
@@ -104,27 +105,39 @@ impl MediaStage {
 }
 
 fn sync_picker(services: AppServices, selected: SyncMode) -> impl IntoElement {
-    const OPTIONS: [(SyncMode, &str, &str); 5] = [
-        (SyncMode::Pts, "PTS", "呈现时间 PTS"),
-        (SyncMode::Dts, "DTS", "解码时间 DTS"),
-        (SyncMode::FrameIndex, "编号", "记录编号"),
-        (SyncMode::ArrivalUs, "到达", "数据包到达时间"),
-        (SyncMode::Off, "独立定位", "各自选择位置"),
+    let options = [
+        (SyncMode::Pts, "PTS".into(), t!("compare_pts")),
+        (SyncMode::Dts, "DTS".into(), t!("compare_dts")),
+        (
+            SyncMode::FrameIndex,
+            t!("records_number"),
+            t!("stage_record_number"),
+        ),
+        (
+            SyncMode::ArrivalUs,
+            t!("timing_arrival"),
+            t!("compare_arrival"),
+        ),
+        (
+            SyncMode::Off,
+            t!("help_independent"),
+            t!("compare_independent"),
+        ),
     ];
-    let (_, label, _) = OPTIONS.iter().find(|(mode, ..)| *mode == selected).unwrap();
+    let (_, label, _) = options.iter().find(|(mode, ..)| *mode == selected).unwrap();
     action("comparison-sync")
         .label(if selected == SyncMode::Off {
             label.to_string()
         } else {
-            format!("{label} 对齐")
+            t!("compare_aligned", axis = label).into_owned()
         })
         .dropdown_caret(true)
         .outline()
-        .accessibility_label(format!("比较方式 · {label}"))
-        .tooltip("按 A 的时间或记录编号匹配 B，也可以分别选择位置")
+        .accessibility_label(t!("compare_mode", mode = label).into_owned())
+        .tooltip(t!("compare_help"))
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
             let engine = &services.engine.read(cx).engine;
-            for (mode, _, name) in OPTIONS {
+            for (mode, _, name) in options.iter().cloned() {
                 if !engine
                     .secondary_tab
                     .is_some_and(|id| engine.can_sync(id, mode))
@@ -166,10 +179,10 @@ fn comparison(
         .filter(|m| secondary.selection.anchor == m.anchor);
     let unmatched = mode != SyncMode::Off && matched.is_none();
     let status = match (mode, matched) {
-        (SyncMode::Off, _) => "交换 A/B 后可调整 B 的位置".to_owned(),
-        (_, None) => "当前记录没有匹配项".to_owned(),
+        (SyncMode::Off, _) => t!("compare_swap_hint").into_owned(),
+        (_, None) => t!("compare_no_match").into_owned(),
         (mode, Some(m)) => match mode {
-            SyncMode::FrameIndex => format!("B − A  {:+} 条记录", m.delta),
+            SyncMode::FrameIndex => t!("compare_delta", delta = m.delta : {:+}).into_owned(),
             SyncMode::ArrivalUs => format!("B − A  {:+} µs", m.delta),
             _ if m.delta % 1000 == 0 => format!("B − A  {:+} ms", m.delta / 1000),
             _ => format!("B − A  {:+} µs", m.delta),
@@ -215,15 +228,19 @@ fn comparison(
                 )
                 .child(
                     tool("swap-comparison")
-                        .label(if stacked { "交换" } else { "交换 A/B" })
-                        .accessibility_label("交换来源 A 和 B")
-                        .tooltip("交换 A/B，使用时间轴与检查器查看 B")
+                        .label(if stacked {
+                            t!("compare_swap")
+                        } else {
+                            t!("compare_swap_ab")
+                        })
+                        .accessibility_label(t!("compare_sources"))
+                        .tooltip(t!("compare_inspect"))
                         .on_click(move |_, window, cx| {
                             swap.dispatch(AppCommand::SwapComparison(id), Some(window), cx)
                         }),
                 )
                 .child(
-                    icon_button("close-comparison", IconName::X, "结束跨来源比较").on_click(
+                    icon_button("close-comparison", IconName::X, t!("top_end_compare")).on_click(
                         move |_, window, cx| {
                             close.dispatch(AppCommand::SetSecondaryTab(None), Some(window), cx)
                         },
@@ -303,8 +320,8 @@ impl MediaStage {
             Some(p) => p.render(&ctx, contributions, window, cx),
             None => {
                 let hint = match &stage {
-                    StageDataKind::Empty { hint } => *hint,
-                    _ => "当前记录没有可用的预览",
+                    StageDataKind::Empty { hint } => hint.clone(),
+                    _ => t!("compare_unavailable"),
                 };
                 div()
                     .size_full()

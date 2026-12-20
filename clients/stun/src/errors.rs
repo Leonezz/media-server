@@ -21,6 +21,12 @@ pub enum StunClientError {
     Timeout,
     #[error("STUN request timed out after {transmissions} transmissions")]
     Exhausted { transmissions: u32 },
+    #[error("STUN server rejected request with error code {code}")]
+    Rejected { code: u16 },
+    #[error("STUN response did not contain a mapped address")]
+    MissingMappedAddress,
+    #[error("unexpected STUN response message class")]
+    UnexpectedResponse,
     #[error("STUN connection closed before the response")]
     Closed,
 }
@@ -34,6 +40,9 @@ impl Diagnostic for StunClientError {
             Self::Exhausted { transmissions } => {
                 reason!("stun.exhausted", transmissions = *transmissions)
             }
+            Self::Rejected { code } => reason!("stun.rejected", code = *code),
+            Self::MissingMappedAddress => reason!("stun.missing_mapped_address"),
+            Self::UnexpectedResponse => reason!("stun.unexpected_response"),
             Self::Closed => reason!("stun.closed"),
         })
     }

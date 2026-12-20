@@ -371,7 +371,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
         let result = self
             .ingest
-            .on_media_object(
+            .on_media_object_at(
+                now,
                 &fetched.track_name,
                 fetched.group_id,
                 fetched.object_id,

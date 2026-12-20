@@ -1,6 +1,8 @@
 //! Side by side with either a fixed picture or a prediction source. Only the
 //! latter may use a motion vector to move the second probe.
 
+use std::borrow::Cow;
+
 use analyzer_app::{
     ReferenceGraph, ReferencePoint, ReferenceRegion, ReferenceSlot, StageDataKind, VideoComparison,
     project_reference_point,
@@ -12,6 +14,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, canvas, div, outline, px, rgb, size,
 };
 use gpui_kit::component::{Sizable as _, button::Button, tooltip::Tooltip};
+use rust_i18n::t;
 
 use crate::{design::colors, stores::AppServices};
 
@@ -71,20 +74,20 @@ fn projection(
     slot: ReferenceSlot,
     current: &DecodedVideoFrame,
     reference: &DecodedVideoFrame,
-) -> Result<(ReferencePoint, MotionVector), &'static str> {
-    let (x, y) = pixel.ok_or("在左图选择像素")?;
-    let map = current.blocks.as_ref().ok_or("缺少运动测量")?;
-    let cell = map.prediction_at(x, y).ok_or("缺少运动测量")?;
+) -> Result<(ReferencePoint, MotionVector), Cow<'static, str>> {
+    let (x, y) = pixel.ok_or(t!("pair_select"))?;
+    let map = current.blocks.as_ref().ok_or(t!("pair_no_motion"))?;
+    let cell = map.prediction_at(x, y).ok_or(t!("pair_no_motion"))?;
     if slot.slice != cell.slice_index {
-        return Err("不属于同一切片");
+        return Err(t!("pair_slice"));
     }
     if cell.motion.iter().all(Option::is_none)
         && !matches!(cell.mode, Prediction::Intra | Prediction::Pcm)
     {
-        return Err("缺少运动测量");
+        return Err(t!("pair_no_motion"));
     }
-    let mv = slot.motion(cell).ok_or("该像素未用此槽")?;
-    let target = reference.blocks.as_ref().ok_or("参考帧几何信息不可用")?;
+    let mv = slot.motion(cell).ok_or(t!("pair_unused"))?;
+    let target = reference.blocks.as_ref().ok_or(t!("pair_no_geometry"))?;
     project_reference_point(
         (x, y),
         mv,
@@ -92,7 +95,7 @@ fn projection(
         target.picture_geometry(),
     )
     .map(|p| (p, mv))
-    .ok_or("画面几何信息无效")
+    .ok_or(t!("pair_invalid"))
 }
 
 pub(super) fn render(
@@ -109,10 +112,9 @@ pub(super) fn render(
     let viewport = services.viewport.clone();
     let locked = viewport.read(cx).video.locked;
     let mut source = match locked {
-        Some((x, y)) => format!("当前 #{} · ({x}, {y})", frame_id.0),
-        None => format!("当前 #{} · 单击锁定像素", frame_id.0),
+        Some((x, y)) => t!("pair_current", x = x, y = y, frame = frame_id.0).into_owned(),
+        None => t!("pair_pin", frame = frame_id.0).into_owned(),
     };
-    let message;
     let available = match state {
         Some(DecodeState::Ready(frame)) => Ok(frame),
         Some(
@@ -121,41 +123,34 @@ pub(super) fn render(
                 missing_prereq: reason,
                 ..
             },
-        ) => {
-            message = reason.to_string();
-            Err(message.as_str())
-        }
-        None => Err("正在解码…"),
+        ) => Err(Cow::Owned(reason.to_string())),
+        None => Err(t!("pair_decoding")),
     };
     let svc = services.clone();
     let (title, projected, detail, follow) = match pair.comparison {
         VideoComparison::Pinned(pinned) => {
             let point = available.and_then(|frame| {
-                let (x, y) = locked.ok_or("在左图选择像素")?;
-                let target = frame.probe_pixel(x, y).ok_or("超出固定画面")?;
-                let sample = current.probe_pixel(x, y).ok_or("超出当前画面")?;
+                let (x, y) = locked.ok_or(t!("pair_select"))?;
+                let target = frame.probe_pixel(x, y).ok_or(t!("pair_outside_pin"))?;
+                let sample = current.probe_pixel(x, y).ok_or(t!("pair_outside_current"))?;
                 Ok((
                     ReferencePoint {
                         x_quarters: i64::from(x) * 4,
                         y_quarters: i64::from(y) * 4,
                         region: ReferenceRegion::Visible,
                     },
-                    format!(
-                        "Y {} · ΔY {:+} (当前 − 固定)",
-                        target.luma_y,
-                        i16::from(sample.luma_y) - i16::from(target.luma_y)
-                    ),
+                    t!("pair_delta", luma = target.luma_y, delta = i16::from(sample.luma_y) - i16::from(target.luma_y) : {:+}).into_owned(),
                 ))
             });
             let (marker, detail) = match point {
                 Ok((point, desc)) => (Some(point), desc),
-                Err(reason) => (None, reason.to_owned()),
+                Err(reason) => (None, reason.into_owned()),
             };
             let button = Button::new("swap-fixed")
                 .xsmall()
                 .outline()
-                .label("交换画面")
-                .tooltip("打开固定画面并固定原画面。后退可恢复这组对照。")
+                .label(t!("pair_swap"))
+                .tooltip(t!("pair_swap_hint"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         analyzer_app::AppCommand::SwapPinnedFrame {
@@ -166,7 +161,12 @@ pub(super) fn render(
                         cx,
                     )
                 });
-            (format!("固定 #{}", pinned.0), marker, detail, button)
+            (
+                t!("pair_pinned", frame = pinned.0).into_owned(),
+                marker,
+                detail,
+                button,
+            )
         }
         VideoComparison::Reference(slot) => {
             let result = available.and_then(|frame| projection(locked, slot, current, frame));
@@ -179,26 +179,26 @@ pub(super) fn render(
                     ));
                     let text = match p.region {
                         ReferenceRegion::Visible => format!("→ {p}"),
-                        ReferenceRegion::Cropped => format!("{p} · 裁剪区外"),
-                        ReferenceRegion::Extended => format!("{p} · 边界扩展"),
+                        ReferenceRegion::Cropped => t!("pair_crop", point = p).into_owned(),
+                        ReferenceRegion::Extended => t!("pair_edge", point = p).into_owned(),
                     };
                     (Some(p), text)
                 }
-                Err(reason) => (None, reason.to_owned()),
+                Err(reason) => (None, reason.into_owned()),
             };
             let sample = marker.and_then(|point| {
                 let frame = state?.frame()?;
                 point.nearest_sample(frame.width, frame.height)
             });
             let action = if sample.is_some() {
-                "追到来源像素"
+                t!("pair_source")
             } else {
-                "查看候选画面"
+                t!("pair_candidate")
             };
             let hint = if sample.is_some() {
-                "定位到参考帧中最近的可见样本，后退可恢复像素和参考槽。"
+                t!("pair_source_hint")
             } else {
-                "仅打开候选帧，没有已核实的可见来源样本。"
+                t!("pair_candidate_hint")
             };
             let follow = Button::new("follow-reference")
                 .xsmall()
@@ -214,7 +214,13 @@ pub(super) fn render(
                     svc.dispatch(command, Some(w), cx)
                 });
             (
-                format!("参考 #{} · L{}[{}]", pair.target.0, slot.list, slot.index),
+                t!(
+                    "pair_reference",
+                    frame = pair.target.0,
+                    list = slot.list,
+                    index = slot.index
+                )
+                .into_owned(),
                 marker,
                 detail,
                 follow,
@@ -331,9 +337,9 @@ pub(super) fn render(
                             .text_xs()
                             .text_color(gpui::white().opacity(0.72))
                             .child(if locked.is_some() {
-                                "单击左侧画面可移动取样点"
+                                t!("pair_move")
                             } else {
-                                "点击左图锁定取样点"
+                                t!("pair_pin_help")
                             }),
                     ),
             )

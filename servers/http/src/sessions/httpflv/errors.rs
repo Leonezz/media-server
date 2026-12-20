@@ -15,6 +15,9 @@ pub enum HttpFlvSessionError {
     Forbidden,
     #[error("no compatible tracks for this FLV mode")]
     NoCompatibleTracks,
+    #[context]
+    #[error("timed out waiting for stream center response")]
+    ControlTimeout,
     #[context(from = LookaheadLimit, diagnostic)]
     #[error("initial codec lookahead buffer exceeded budget")]
     LookaheadOverflow,

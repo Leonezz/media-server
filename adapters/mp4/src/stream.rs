@@ -6,7 +6,7 @@ use std::{
 use bytes::Bytes;
 use media_core::MediaFrame;
 use mp4_formats::{
-    boxes::{FileTypeBox, MovieBox, MovieFragmentBox},
+    boxes::{FileTypeBox, MovieBox},
     fourcc::FourCC,
     header::BoxHeader,
 };
@@ -130,11 +130,10 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     Mp4AdapterError::InvalidFragment("open-ended moof box in stream".into())
                 })?;
                 let bytes = read_box_payload(&mut self.reader, FourCC::MOOF, len)?;
-                crate::fragment::precheck_moof_sample_limit(
-                    &bytes,
+                let moof = crate::fragment::decode_moof(
+                    bytes,
                     crate::fragment::MAX_FILE_FRAGMENT_SAMPLES,
                 )?;
-                let moof = MovieFragmentBox::decode_exact(bytes)?;
                 let pending = self.tracks.prepare_fragment(&moof, box_start)?;
                 if !pending.has_payload() {
                     self.tracks = pending.finish_empty();

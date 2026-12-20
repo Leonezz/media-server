@@ -1164,3 +1164,173 @@ fn client_cancelled_or_absent_subscribe_evicts_unresolved_alias_subgroups_for_cl
     assert!(client.inbound_uni.is_empty());
     assert!(!client.has_unsettled_pull_streams());
 }
+
+#[test]
+fn retired_alias_discards_late_large_subgroup_and_reset_during_layer_switch() {
+    let (mut client, mut server) = pair();
+    let low_track = FullTrackName::new(track().namespace, "video_low");
+    let high_track = FullTrackName::new(track().namespace, "video_high");
+
+    let low_req = client
+        .send_server_subscribe(low_track.clone(), Default::default())
+        .unwrap();
+    let low_sid = open(&mut client, &mut server, low_req);
+    let low_alias = server.accept_subscribe(low_req, &low_track, Default::default());
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing low SUBSCRIBE_OK")
+    };
+    client.handle_bi_stream_data(low_sid, &bytes, fin);
+    let _ = client.poll();
+
+    // Switch layers: retire video_low and send pending SUBSCRIBE for video_high.
+    client.cancel_request(low_req);
+    let _ = client.poll();
+    let high_req = client
+        .send_server_subscribe(high_track, Default::default())
+        .unwrap();
+    let _high_sid = open(&mut client, &mut server, high_req);
+
+    // Late >256 KiB subgroup on retired video_low alias must be discarded immediately.
+    let late_uni = StreamId::new(Side::Server, Dir::Uni, 0);
+    let huge = encode_subgroup_wire(low_alias, MAX_UNRESOLVED_ALIAS_STREAM_BYTES + 4096);
+    client.handle_uni_stream_data(late_uni, &huge, false);
+    assert!(client.inbound_uni.is_empty());
+    let poll = client.poll();
+    assert!(
+        poll.actions.iter().any(|a| matches!(
+            a,
+            MoqtTransportAction::StopSending { stream_id, .. } if *stream_id == late_uni
+        )),
+        "{:?}",
+        poll.actions
+    );
+    assert!(
+        !poll
+            .actions
+            .iter()
+            .any(|a| matches!(a, MoqtTransportAction::CloseSession { .. }))
+    );
+
+    // Reset of a late subgroup stream on the retired alias must not emit InboundDataReset.
+    let reset_uni = StreamId::new(Side::Server, Dir::Uni, 1);
+    let hdr = encode_subgroup_wire(low_alias, 32);
+    client.handle_uni_stream_data(reset_uni, &hdr[..10], false);
+    client.handle_stream_reset(reset_uni, StreamResetErrorCode::Cancelled);
+    let reset_poll = client.poll();
+    assert!(
+        !reset_poll
+            .events
+            .iter()
+            .any(|ev| matches!(ev, MoqtSessionEvent::InboundDataReset { .. })),
+        "{:?}",
+        reset_poll.events
+    );
+}
+
+#[test]
+fn racing_subscribe_ok_after_cancel_retires_alias_and_evicts_subgroups() {
+    let (mut client, mut server) = pair();
+    let low_track = FullTrackName::new(track().namespace, "video_low");
+    let low_req = client
+        .send_server_subscribe(low_track.clone(), Default::default())
+        .unwrap();
+    let low_sid = open(&mut client, &mut server, low_req);
+
+    // Buffer an early subgroup before cancel/SUBSCRIBE_OK.
+    let early_uni = StreamId::new(Side::Server, Dir::Uni, 0);
+    let alias = server.accept_subscribe(low_req, &low_track, Default::default());
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing SUBSCRIBE_OK")
+    };
+    let wire = encode_subgroup_wire(alias, 64);
+    client.handle_uni_stream_data(early_uni, &wire, false);
+    assert_eq!(client.inbound_uni.len(), 1);
+
+    // Cancel before SUBSCRIBE_OK arrives.
+    client.cancel_request(low_req);
+    assert!(client.inbound_uni.is_empty());
+    let _ = client.poll();
+
+    // Racing SUBSCRIBE_OK arrives after cancel: retires alias, emits no ServerSubscribeAccepted.
+    client.handle_bi_stream_data(low_sid, &bytes, fin);
+    let poll = client.poll();
+    assert!(
+        !poll
+            .events
+            .iter()
+            .any(|ev| matches!(ev, MoqtSessionEvent::ServerSubscribeAccepted { .. }))
+    );
+    assert!(
+        client
+            .inbound_alias_to_track
+            .get(&alias)
+            .is_some_and(|binding| binding.track == low_track && binding.active().is_none())
+    );
+
+    // Late stream for retired alias is discarded even if another track is pending.
+    let other_track = FullTrackName::new(track().namespace, "video_high");
+    let other_req = client
+        .send_server_subscribe(other_track, Default::default())
+        .unwrap();
+    let _other_sid = open(&mut client, &mut server, other_req);
+    let late_uni = StreamId::new(Side::Server, Dir::Uni, 1);
+    client.handle_uni_stream_data(late_uni, &wire, true);
+    assert!(client.inbound_uni.is_empty());
+    let _ = client.poll();
+
+    // Reset on a fresh cancelled subscribe tombstone emits no RequestRejected.
+    let third_track = FullTrackName::new(track().namespace, "audio");
+    let third_req = client
+        .send_server_subscribe(third_track, Default::default())
+        .unwrap();
+    let third_sid = open(&mut client, &mut server, third_req);
+    client.cancel_request(third_req);
+    let _ = client.poll();
+    client.reset_local_stream(third_sid);
+    let reset_poll = client.poll();
+    assert!(
+        !reset_poll
+            .events
+            .iter()
+            .any(|ev| matches!(ev, MoqtSessionEvent::RequestRejected { .. }))
+    );
+}
+
+#[test]
+fn server_discards_late_subgroups_on_retired_alias_without_leaking_inbound_uni() {
+    let (mut client, mut server) = pair();
+    let media_track = track();
+    let req = server
+        .send_server_subscribe(media_track.clone(), Default::default())
+        .unwrap();
+    let sid = StreamId::new(Side::Server, Dir::Bi, req.0 / 2);
+    let MoqtTransportAction::OpenBiRequestStream {
+        request_id,
+        initial_bytes,
+    } = server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing server subscribe")
+    };
+    assert_eq!(request_id, req);
+    server.register_opened_bi_stream(req, sid);
+    client.handle_bi_stream_data(sid, &initial_bytes, false);
+    assert_eq!(client.poll().events.len(), 1);
+    let alias = client.accept_subscribe(req, &media_track, Default::default());
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = client.poll().actions.pop().unwrap()
+    else {
+        panic!("missing client SUBSCRIBE_OK")
+    };
+    server.handle_bi_stream_data(sid, &bytes, fin);
+    let _ = server.poll();
+
+    server.cancel_request(req);
+    let _ = server.poll();
+
+    let late_uni = StreamId::new(Side::Client, Dir::Uni, 0);
+    let wire = encode_subgroup_wire(alias, 64);
+    server.handle_uni_stream_data(late_uni, &wire, true);
+    assert!(server.inbound_uni.is_empty());
+    assert!(server.poll().actions.is_empty());
+}

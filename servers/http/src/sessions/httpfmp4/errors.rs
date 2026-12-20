@@ -15,6 +15,9 @@ pub enum HttpFmp4SessionError {
     Forbidden,
     #[error("no compatible tracks for HTTP-fMP4 playback")]
     NoCompatibleTracks,
+    #[context]
+    #[error("timed out waiting for stream center response")]
+    ControlTimeout,
     #[context(from = LookaheadLimit, diagnostic)]
     #[error("initial codec lookahead buffer exceeded budget")]
     LookaheadOverflow,
