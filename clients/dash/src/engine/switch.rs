@@ -144,9 +144,9 @@ impl DashPullEngine {
         }) {
             return Ok(false);
         }
-        // A newer command supersedes any speculative config and decoder.
-        self.reject_uncommitted_probe()?;
-        self.pending_layer = None;
+        // A newer command supersedes any speculative config and decoder,
+        // while preserving any already-accepted partial probe progress.
+        self.supersede_pending_layer()?;
         if self.preferred_layer == layer {
             return Ok(false);
         }
@@ -212,7 +212,7 @@ impl DashPullEngine {
         // Segment alignment says nothing about independent decoding. Even
         // an exactly aligned first sample may depend on the preceding GOP.
         let continuing_video = candidate.primary.awaiting_video_keyframe
-            && self.primary.schedule.consumed_media_end.is_some()
+            && self.primary.schedule.has_delivered_period_media()
             && self
                 .primary
                 .demux
@@ -270,20 +270,38 @@ impl DashPullEngine {
         Ok(())
     }
 
-    pub(super) fn commit_accepted_probe(&mut self, number: u64) {
-        if let Some(PendingLayer::Probing(probe)) = self.pending_layer.take_if(
+    fn adopt_accepted_probe(&mut self, completed_segment: Option<u64>) -> bool {
+        let Some(PendingLayer::Probing(mut probe)) = self.pending_layer.take_if(
             |pending| matches!(pending, PendingLayer::Probing(probe) if probe.access.is_accepted()),
-        ) {
-            self.preferred_layer = probe.layer;
-            self.chunks_received = self.chunks_received.saturating_add(probe.chunks_received);
-            self.primary.demux.adopt(probe.demux);
-            self.commit_period(probe.candidate);
+        ) else {
+            return false;
+        };
+        probe.candidate.primary.period_delivered = true;
+        self.preferred_layer = probe.layer;
+        self.chunks_received = self.chunks_received.saturating_add(probe.chunks_received);
+        self.primary.demux.adopt(probe.demux);
+        self.primary.response_progress = None;
+        self.commit_period(probe.candidate);
+        if let Some(number) = completed_segment {
             // The first media request already ran. Preserve its paired audio
             // and the relative order of all remaining operations.
             self.queue.retain(|action| !matches!(action,
                 DashAction::FetchSegment { role: DashTrackRole::Primary, number: n, .. } if *n == number
             ));
         }
+        true
+    }
+
+    fn supersede_pending_layer(&mut self) -> DashClientResult<()> {
+        self.reject_uncommitted_probe()?;
+        if !self.adopt_accepted_probe(None) {
+            self.pending_layer = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_accepted_probe(&mut self, number: u64) {
+        self.adopt_accepted_probe(Some(number));
     }
 
     pub(super) fn retry_layer_after_progress(&mut self) -> DashClientResult<()> {
@@ -310,8 +328,10 @@ impl DashPullEngine {
         if matches!(self.pending_layer, Some(PendingLayer::AwaitManifest(_)))
             && self.has_queued_media()
             && !self.has_pending_retry()
+            && !matches!(self.queue.front(), Some(DashAction::FetchManifest(_)))
         {
-            self.enqueue_switch_manifest_reload(url.clone());
+            self.queue
+                .push_front(DashAction::FetchManifest(url.clone()));
         }
         Ok(())
     }
@@ -397,6 +417,12 @@ impl DashPullEngine {
         mpd: &Mpd,
         now_ms: i64,
     ) -> DashClientResult<LayerUpdate> {
+        if matches!(self.pending_layer, Some(PendingLayer::Probing(_))) {
+            if !self.adopt_accepted_probe(None) {
+                let _ = self.reject_uncommitted_probe()?;
+            }
+            return Ok(LayerUpdate::Retain(None));
+        }
         let Some(PendingLayer::AwaitManifest(layer)) = &self.pending_layer else {
             return Ok(LayerUpdate::Retain(None));
         };
@@ -410,7 +436,7 @@ impl DashPullEngine {
             SwitchCandidate::NoContinuation => {
                 if mpd.mpd_type == MpdType::Dynamic {
                     self.pending_layer = Some(PendingLayer::AwaitManifest(layer));
-                } else if self.active_period_idx + 1 < mpd.periods.len() {
+                } else if refresh.index + 1 < mpd.periods.len() {
                     self.pending_layer = Some(PendingLayer::AfterPrimary(layer));
                 }
                 Ok(LayerUpdate::Retain(None))

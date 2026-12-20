@@ -126,10 +126,15 @@ struct TrackSchedule {
     representation: Option<String>,
     missing_attempts: HashMap<u64, u8>,
     initial_sync_done: bool,
+    period_delivered: bool,
     awaiting_video_keyframe: bool,
 }
 
 impl TrackSchedule {
+    pub(super) fn has_delivered_period_media(&self) -> bool {
+        self.period_delivered || self.progress.max_timestamp().is_some()
+    }
+
     /// First outstanding number and count, including requests not yet issued.
     fn outstanding(&self) -> Option<(u64, u64)> {
         self.outstanding_through(self.declared_through)
@@ -530,6 +535,7 @@ impl DashPullEngine {
             if let Some(progress) = track.response_progress.take() {
                 track.schedule.progress = progress;
             }
+            track.schedule.period_delivered = true;
             track.schedule.missing_attempts.remove(&number);
             track.schedule.mark_segment_consumed(number);
         }
@@ -586,9 +592,10 @@ impl DashPullEngine {
 
         self.segments_skipped += 1;
         if self.static_seen {
+            let prev_gen = self.period_generation;
             if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
                 self.schedule_mpd(&url, &mpd, now_ms)?;
-                if role == DashTrackRole::Primary {
+                if role == DashTrackRole::Primary || self.period_generation != prev_gen {
                     self.retry_layer_after_progress()?;
                 }
                 return Ok(());
@@ -606,7 +613,7 @@ impl DashPullEngine {
             self.queue
                 .push_front(DashAction::WaitThenReload { delay, url });
         }
-        if role == DashTrackRole::Primary {
+        if role == DashTrackRole::Primary || self.primary.schedule.period_complete {
             self.retry_layer_after_progress()?;
         }
         Ok(())

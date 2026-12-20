@@ -489,3 +489,132 @@ fn real_fmp4_multi_period_delivery_and_multi_eviction_keep_monotonic_clock() {
     ed.schedule_manifest_at(&url, dyn_mpd_2, 7_500).unwrap();
     assert_eq!(ed.primary.schedule.timestamp_shift_ns, 5_000_000_000);
 }
+
+#[test]
+fn superseding_an_accepted_probe_retains_stats_and_clipped_new_period_does_not_probe_stale_demux() {
+    let url = Url::parse("https://example.org/stream.mpd").unwrap();
+    let mpd = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT3S" minBufferTime="PT1S">
+      <Period id="p0" duration="PT3S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1"
+          initialization="$RepresentationID$.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+        <Representation id="ultra" bandwidth="400"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let (low_init, low_segs) = layer_fragments(0, &[0, 1000, 2000, 3000], &[]);
+    let (high_init, high_segs) = layer_fragments(0, &[0, 1000, 2000, 3000], &[]);
+    let now = Instant::now();
+    let mut tap = client_utils::tap::NoopTap;
+    let mut out = Vec::new();
+
+    // 1. Direct set_preferred_layer("ultra") after probe("high") is accepted (before EOF)
+    //    adopts probe's demux stats, chunk count, and progress watermark rather than dropping them.
+    let mut e = DashPullEngine::new(
+        DashPullMode::AutoLowLatency,
+        Some("low".into()),
+        Default::default(),
+    );
+    e.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, false)
+        .push(&low_init, now, &mut tap, &mut out)
+        .unwrap();
+    e.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, number, .. } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, false)
+        .push(&low_segs[0], now, &mut tap, &mut out)
+        .unwrap();
+    e.note_segment_fetched(role, number).unwrap();
+
+    assert!(e.set_preferred_layer(Some("high".into())).unwrap());
+    let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.track_input(role, true)
+        .push(&high_init, now, &mut tap, &mut out)
+        .unwrap();
+    e.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, .. } = e.next_action().unwrap() else {
+        panic!()
+    };
+    {
+        let mut input = e.track_input(role, true);
+        if let Some(c) = input.chunk_counter.as_deref_mut() {
+            *c = c.saturating_add(2);
+        }
+        input.push(&high_segs[1], now, &mut tap, &mut out).unwrap();
+    }
+    let boxes_with_accepted = e.boxes_received();
+    let frames_with_accepted = e.frames_emitted();
+    let bytes_with_accepted = e.bytes_received();
+    assert_eq!(e.chunks_received(), 2);
+
+    // Supersede mid-segment with "ultra": accepted "high" stats and progress must survive!
+    assert!(e.set_preferred_layer(Some("ultra".into())).unwrap());
+    assert_eq!(e.preferred_layer.as_deref(), Some("high"));
+    assert_eq!(e.chunks_received(), 2);
+    assert_eq!(e.boxes_received(), boxes_with_accepted);
+    assert_eq!(e.frames_emitted(), frames_with_accepted);
+    assert_eq!(e.bytes_received(), bytes_with_accepted);
+    assert!(
+        e.primary.schedule.progress.max_timestamp().unwrap() >= 1_000_000_000,
+        "accepted probe progress watermark must be retained on primary"
+    );
+
+    // 2. Entering dynamic Period 1 on a clipped window (`startNumber=1`, `available=[5]`) after
+    //    Period 0 decoded real video must commit "high" directly, NOT probe Period 0's stale demux.
+    let p0_dyn = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S" timeShiftBufferDepth="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1"
+          initialization="$RepresentationID$-p0.mp4" media="$RepresentationID$-p0-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let p1_clipped_dyn = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S" timeShiftBufferDepth="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p1" start="PT1S" duration="PT6S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1"
+          initialization="$RepresentationID$-p1.mp4" media="$RepresentationID$-p1-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut ec = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    ec.schedule_manifest_at(&url, p0_dyn, 1_500).unwrap();
+    let DashAction::FetchInit { role, url: init } = ec.next_action().unwrap() else {
+        panic!()
+    };
+    ec.track_input(role, false)
+        .push(&low_init, now, &mut tap, &mut out)
+        .unwrap();
+    ec.note_init_fetched(role, &init);
+    let DashAction::FetchSegment { role, number, .. } = ec.next_action().unwrap() else {
+        panic!()
+    };
+    ec.track_input(role, false)
+        .push(&low_segs[0], now, &mut tap, &mut out)
+        .unwrap();
+    ec.note_segment_fetched(role, number).unwrap();
+    assert!(ec.primary.demux.file_info().is_some());
+
+    ec.pending_layer = Some(switch::PendingLayer::AfterPrimary(Some("high".into())));
+    // At t=6.5s, p1 is clipped to segment 5 (consumed_media_end = Some(4s)), with 0 p1 segments delivered.
+    ec.schedule_manifest_at(&url, p1_clipped_dyn, 6_500)
+        .unwrap();
+    assert_eq!(ec.preferred_layer.as_deref(), Some("high"));
+    assert!(
+        ec.pending_layer.is_none(),
+        "fresh Period entry must commit directly instead of probing Period 0's stale demux"
+    );
+}

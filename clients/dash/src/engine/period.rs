@@ -456,7 +456,11 @@ impl DashPullEngine {
                 .and_then(|a| a.schedule.progress.max_timestamp()),
         );
         let period_had_media = self.period_presentation_anchor_ns.is_some()
-            || max_delivered.is_some()
+            || self.primary.schedule.has_delivered_period_media()
+            || self
+                .audio
+                .as_ref()
+                .is_some_and(|a| a.schedule.has_delivered_period_media())
             || self.primary.schedule.consumed_media_end.is_some()
             || self
                 .audio
@@ -464,20 +468,17 @@ impl DashPullEngine {
                 .is_some_and(|a| a.schedule.consumed_media_end.is_some());
         if period_had_media {
             let current_origin_ns = self.period_presentation_anchor_ns.unwrap_or_else(|| {
-                let active_track = std::iter::once(&self.primary)
-                    .chain(&self.audio)
-                    .map(|track| &track.schedule)
-                    .find(|s| {
-                        s.extent.is_some()
-                            && (s.consumed_media_end.is_some()
-                                || s.progress.max_timestamp().is_some())
-                    })
+                let tracks = || {
+                    std::iter::once(&self.primary)
+                        .chain(&self.audio)
+                        .map(|track| &track.schedule)
+                };
+                let active_track = tracks()
+                    .find(|s| s.extent.is_some() && s.has_delivered_period_media())
                     .or_else(|| {
-                        std::iter::once(&self.primary)
-                            .chain(&self.audio)
-                            .map(|track| &track.schedule)
-                            .find(|s| s.extent.is_some())
-                    });
+                        tracks().find(|s| s.extent.is_some() && s.consumed_media_end.is_some())
+                    })
+                    .or_else(|| tracks().find(|s| s.extent.is_some()));
                 active_track.map_or(0, |s| {
                     s.extent
                         .map_or(0, |e| e.self_origin().as_ns())

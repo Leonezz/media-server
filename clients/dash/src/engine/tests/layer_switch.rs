@@ -1039,3 +1039,171 @@ fn no_continuation_on_unexhausted_period_preserves_remaining_segments_before_swi
         assert_eq!(ed.preferred_layer.as_deref(), Some("high"));
     }
 }
+
+#[test]
+fn multi_period_incremental_audio_first_evicted_final_static_and_audio_skip_preserve_clock_and_switch()
+ {
+    let url = Url::parse("https://example.org/multi.mpd").unwrap();
+
+    // 1. Incremental Period 1 where external Audio publishes <SegmentTimeline> before Video:
+    //    Audio must inherit `period_presentation_anchor_ns` (+2s, NOT 0), and Video publishing
+    //    later (with PTO=5000ms) aligns to that same +2s anchor (-3s shift).
+    let p0_av = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT2S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" startNumber="1" media="v-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="low" bandwidth="100"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio">
+          <SegmentTemplate timescale="1000" startNumber="1" media="a-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="a" bandwidth="64"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT2S" duration="PT2S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" presentationTimeOffset="5000" startNumber="1" media="v-p1-$Number$.m4s"/>
+          <Representation id="low" bandwidth="100"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio">
+          <SegmentTemplate timescale="1000" startNumber="1" media="a-p1-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="2000"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="a" bandwidth="64"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut ea = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    ea.schedule_manifest_at(&url, p0_av, 2_500).unwrap();
+    take_segment(&mut ea, "/v-p0-1.m4s");
+    take_segment(&mut ea, "/a-p0-1.m4s");
+    take_segment(&mut ea, "/a-p1-1.m4s");
+    assert_eq!(
+        ea.audio.as_ref().unwrap().schedule.timestamp_shift_ns,
+        2_000_000_000
+    );
+    let p1_video_published = p0_av.replace(
+        r#"media="v-p1-$Number$.m4s"/>"#,
+        r#"media="v-p1-$Number$.m4s"><SegmentTimeline><S t="5000" d="2000"/></SegmentTimeline></SegmentTemplate>"#,
+    );
+    ea.schedule_manifest_at(&url, &p1_video_published, 3_500)
+        .unwrap();
+    assert_eq!(ea.primary.schedule.timestamp_shift_ns, -3_000_000_000);
+    take_segment(&mut ea, "/v-p1-1.m4s");
+
+    // 2. Dynamic -> Static final reload where predecessor `p_old` was evicted (`[p_old, p0]` at
+    //    `active_period_idx = 1` -> static `[p0, p1]` at `refresh.index = 0`) keeps `AfterPrimary`.
+    let dyn_old_and_p0 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p_old" start="PT0S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-old-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+      <Period id="p0" start="PT1S" duration="PT2S"><AdaptationSet contentType="video">
+        <Representation id="low" bandwidth="100">
+          <SegmentTemplate timescale="1000" startNumber="1" media="low-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+        <Representation id="high" bandwidth="200">
+          <SegmentTemplate timescale="1000" startNumber="1" media="high-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let final_static_p0_p1 = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT3S" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S" duration="PT2S"><AdaptationSet contentType="video">
+        <Representation id="low" bandwidth="100">
+          <SegmentTemplate timescale="1000" startNumber="1" media="low-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+        <Representation id="high" bandwidth="200">
+          <SegmentTemplate timescale="1000" startNumber="1" media="high-p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet></Period>
+      <Period id="p1" start="PT2S" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p1-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut ef = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    ef.schedule_manifest_at(&url, dyn_old_and_p0, 2_500)
+        .unwrap();
+    assert_eq!(ef.active_period_idx, 1);
+    take_segment(&mut ef, "/low-p0-1.m4s");
+    ef.apply_layer_control(Some("high".into())).unwrap();
+    assert_eq!(
+        ef.next_action().unwrap(),
+        DashAction::FetchManifest(url.clone())
+    );
+    ef.schedule_manifest_at(&url, final_static_p0_p1, 3_500)
+        .unwrap();
+    take_segment(&mut ef, "/low-p0-2.m4s");
+    take_segment(&mut ef, "/high-p1-1.m4s");
+    assert_eq!(ef.preferred_layer.as_deref(), Some("high"));
+
+    // 3. Static multi-Period with external Audio: skipping trailing missing Audio segment in
+    //    Period 0 advances into Period 1 and immediately retries `AfterPrimary("high")`.
+    let static_av = r#"<MPD type="static" profiles="vod" mediaPresentationDuration="PT2S" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S" duration="PT1S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p0-$Number$.m4s"/>
+          <Representation id="low" bandwidth="100"/>
+          <Representation id="high" bandwidth="200"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="a-p0-$Number$.m4s"/>
+          <Representation id="a" bandwidth="64"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT1S" duration="PT1S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="$RepresentationID$-p1-$Number$.m4s"/>
+          <Representation id="low" bandwidth="100"/>
+          <Representation id="high" bandwidth="200"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="a-p1-$Number$.m4s"/>
+          <Representation id="a" bandwidth="64"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut es = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    es.schedule_manifest_at(&url, static_av, 0).unwrap();
+    take_segment(&mut es, "/low-p0-1.m4s");
+    // Audio segment a-p0-1 is still queued; SelectLayer("high") defers as AfterPrimary("high").
+    assert!(!es.set_preferred_layer(Some("high".into())).unwrap());
+    let DashAction::FetchSegment { role, number, .. } = es.next_action().unwrap() else {
+        panic!()
+    };
+    assert_eq!(role, DashTrackRole::Audio);
+    es.schedule_missing_segment(DashTrackRole::Audio, number)
+        .unwrap();
+    es.schedule_missing_segment(DashTrackRole::Audio, number)
+        .unwrap();
+    take_segment(&mut es, "/high-p1-1.m4s");
+    take_segment(&mut es, "/a-p1-1.m4s");
+    assert_eq!(es.preferred_layer.as_deref(), Some("high"));
+}
