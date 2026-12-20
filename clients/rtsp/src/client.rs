@@ -121,12 +121,24 @@ impl<T: WireTap> RtspClient<T> {
         self.pull_target(target, sink, control_rx).await
     }
 
+    pub(super) fn validate_target(&self, target: &RtspTargetUrl) -> RtspClientResult<()> {
+        if target.url_credentials.is_some() && self.config.engine.auth.is_some() {
+            return Err(crate::errors::RtspClientError::InvalidUrl(
+                "conflicting credentials".into(),
+            ));
+        }
+        media_core::delivery::validate_duration(self.config.connect_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
+        Ok(())
+    }
+
     pub async fn pull_target<S: FrameSink>(
         self,
         target: RtspTargetUrl,
         sink: &mut S,
         control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
+        self.validate_target(&target)?;
         let delivery =
             client_utils::sink::DeliveryDriver::new(sink, self.config.session.delivery, true)?;
         self.run_session(target, delivery, control_rx).await
@@ -141,6 +153,7 @@ impl<T: WireTap> RtspClient<T> {
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
         let target = RtspTargetUrl::parse(raw_url)?;
+        self.validate_target(&target)?;
 
         let publication = self
             .config
@@ -162,8 +175,36 @@ impl<T: WireTap> RtspClient<T> {
         control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
         let target = RtspTargetUrl::parse(raw_url)?;
+        self.validate_target(&target)?;
 
         let publication = Publication::new(frames_rx, tracks);
         self.run_session(target, publication, control_rx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_level_session_futures_stay_bounded_for_debug_stacks() {
+        const MAX_BYTES: usize = 16 * 1024;
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sink = client_utils::sink::TokioMpscMediaSink::new(tx);
+
+        let pull = RtspClient::default().pull("rtsp://127.0.0.1:554/live/s", &mut sink, None);
+        let pull_size = std::mem::size_of_val(&pull);
+        drop(pull);
+
+        let push = RtspClient::default().push("rtsp://127.0.0.1:554/live/s", &mut rx, None);
+        let push_size = std::mem::size_of_val(&push);
+        drop(push);
+
+        for (name, size) in [("pull", pull_size), ("push", push_size)] {
+            assert!(
+                size <= MAX_BYTES,
+                "RtspClient::{name} future is {size} bytes (limit {MAX_BYTES})"
+            );
+        }
     }
 }

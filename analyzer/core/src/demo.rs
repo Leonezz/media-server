@@ -607,3 +607,231 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
             .with_origin(SessionOrigin::ReconstructedFlv),
     )
 }
+
+/// Three-track MP4 fixture and the byte offset of the last video composition
+/// offset within moov. Requires more entries than the inline page.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_three_track_large_ctts_mp4(ctts_count: usize) -> (Bytes, usize) {
+    build_three_track_mp4(ctts_count, 1)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Bytes, usize) {
+    use std::num::NonZeroU32;
+
+    use mp4_formats::mp4_box::Mp4Box;
+    use mp4_formats::{
+        boxes::{
+            AudioSampleEntryHeader, AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox,
+            CttsEntries, CttsEntryV1, FileTypeBox, HandlerBox, MediaBox, MediaDataBox,
+            MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox,
+            SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox,
+            StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
+            VisualSampleEntryHeader, VisualSampleExtensions,
+        },
+        descriptors::EsdsBox,
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box},
+    };
+    use wire_codec::WireInspect;
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 512,
+            compatible_brands: vec![FourCC::ISOM],
+        },
+    )
+    .unwrap();
+    let make_audio = |track_id: u32, samples: u32| TrackBox {
+        tkhd: TrackHeaderBox::default_audio(track_id, 2000),
+        tref: None,
+        edts: None,
+        mdia: MediaBox {
+            mdhd: MediaHeaderBox {
+                timescale: NonZeroU32::new(48_000).unwrap(),
+                duration: u64::from(samples) * 1024,
+                ..Default::default()
+            },
+            hdlr: HandlerBox::audio("SoundHandler"),
+            minf: MediaInformationBox {
+                media_header: None,
+                dinf: None,
+                stbl: SampleTableBox {
+                    stsd: SampleDescriptionBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        entries: vec![SampleEntry::Mp4a {
+                            audio: AudioSampleEntryHeader::new(2, 48_000),
+                            esds: EsdsBox::from_aac_audio_specific_config(
+                                track_id as u16,
+                                Bytes::from_static(&[0x11, 0x90]),
+                                128_000,
+                            ),
+                            btrt: None,
+                            chnl: None,
+                        }],
+                    },
+                    stts: TimeToSampleBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        entries: vec![SttsEntry {
+                            sample_count: samples,
+                            sample_delta: 1024,
+                        }],
+                    },
+                    ctts: None,
+                    stsc: SampleToChunkBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        entries: vec![StscEntry {
+                            first_chunk: NonZeroU32::new(1).unwrap(),
+                            samples_per_chunk: samples,
+                            sample_description_index: NonZeroU32::new(1).unwrap(),
+                        }],
+                    },
+                    stsz: SampleSizeBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        mode: SampleSizeMode::Uniform {
+                            sample_size: NonZeroU32::new(4).unwrap(),
+                            sample_count: samples,
+                        },
+                    },
+                    stco: ChunkOffsetBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        offsets: vec![0],
+                    },
+                    stss: None,
+                    sdtp: None,
+                    sbgp: Vec::new(),
+                    sgpd: Vec::new(),
+                },
+            },
+        },
+        udta: None,
+        meta: None,
+    };
+    let mut moov = MovieBox {
+        mvhd: MovieHeaderBox {
+            duration: 2000,
+            next_track_id: 4,
+            ..Default::default()
+        },
+        tracks: vec![
+            TrackBox {
+                tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
+                tref: None,
+                edts: None,
+                mdia: MediaBox {
+                    mdhd: MediaHeaderBox {
+                        timescale: NonZeroU32::new(30_000).unwrap(),
+                        duration: 60_000,
+                        ..Default::default()
+                    },
+                    hdlr: HandlerBox::video("VideoHandler"),
+                    minf: MediaInformationBox {
+                        media_header: None,
+                        dinf: None,
+                        stbl: SampleTableBox {
+                            stsd: SampleDescriptionBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![SampleEntry::Avc {
+                                    kind: AvcSampleEntryKind::Avc1,
+                                    visual: VisualSampleEntryHeader::new(1280, 720),
+                                    avcc: Bytes::from_static(&[1, 100, 0, 31, 0xff]),
+                                    pasp: None,
+                                    btrt: None,
+                                    visual_ext: VisualSampleExtensions::default(),
+                                }],
+                            },
+                            stts: TimeToSampleBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![SttsEntry {
+                                    sample_count: ctts_count as u32,
+                                    sample_delta: 1000,
+                                }],
+                            },
+                            ctts: Some(CompositionOffsetBox {
+                                full_header: FullBoxHeader::new(1, 0),
+                                entries: CttsEntries::V1(
+                                    (0..ctts_count)
+                                        .map(|i| CttsEntryV1 {
+                                            sample_count: 1,
+                                            sample_offset: if i == ctts_count - 1 {
+                                                -777
+                                            } else {
+                                                i as i32
+                                            },
+                                        })
+                                        .collect(),
+                                ),
+                            }),
+                            stsc: SampleToChunkBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![StscEntry {
+                                    first_chunk: NonZeroU32::new(1).unwrap(),
+                                    samples_per_chunk: ctts_count as u32,
+                                    sample_description_index: NonZeroU32::new(1).unwrap(),
+                                }],
+                            },
+                            stsz: SampleSizeBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                mode: SampleSizeMode::Uniform {
+                                    sample_size: NonZeroU32::new(4).unwrap(),
+                                    sample_count: ctts_count as u32,
+                                },
+                            },
+                            stco: ChunkOffsetBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                offsets: vec![0],
+                            },
+                            stss: None,
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
+                        },
+                    },
+                },
+                udta: None,
+                meta: None,
+            },
+            make_audio(2, audio_count),
+            make_audio(3, 1),
+        ],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    let moov_len = encode_box(FourCC::MOOV, &moov).unwrap().len();
+    let mdat_payload_offset = (ftyp.len() + moov_len + 8) as u64;
+    let audio_start = ctts_count * 4;
+    let last_track_start = audio_start + audio_count as usize * 4;
+    for (track, offset) in moov
+        .tracks
+        .iter_mut()
+        .zip([0, audio_start, last_track_start])
+    {
+        track.mdia.minf.stbl.stco.offsets = vec![mdat_payload_offset + offset as u64];
+    }
+    let moov_bytes = encode_box(FourCC::MOOV, &moov).unwrap();
+    assert_eq!(moov_bytes.len(), moov_len);
+    let probe = Mp4Box::inspect_bytes(moov_bytes.clone());
+    let last_offset_byte = probe
+        .tree
+        .find_by_path(&format!("ctts.entries[64..{ctts_count}]"))
+        .unwrap()
+        .span
+        .byte_range()
+        .end
+        - 2;
+    let mdat = encode_box(
+        FourCC::MDAT,
+        &MediaDataBox {
+            data: Bytes::from(vec![0u8; last_track_start + 4]),
+        },
+    )
+    .unwrap();
+    let mut out = Vec::with_capacity(ftyp.len() + moov_bytes.len() + mdat.len());
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&moov_bytes);
+    out.extend_from_slice(&mdat);
+    (Bytes::from(out), last_offset_byte)
+}

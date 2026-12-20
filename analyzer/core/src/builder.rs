@@ -400,6 +400,7 @@ impl SessionBuilder {
             frame.is_corrupted = true;
             frame.is_error_propagated = false;
         }
+        index.rebuild_groups(&diagnostics, &draft.frames, &draft.packets);
         let summary = index.summary(self.format, source.len(), &draft);
         AnalysisSession {
             stable_revisions: base

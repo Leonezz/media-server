@@ -2,6 +2,8 @@ mod framing;
 mod http;
 mod mp4;
 
+pub use mp4::Mp4ExpandError;
+
 use std::fmt::Write;
 
 use codec_aac::adts::AdtsFrame;
@@ -30,8 +32,9 @@ use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
 use rtp_formats::{
-    codec::h264::packet::RtpH264Packet, packet::RtpTrivialPacket,
-    rtcp::compound_packet::RtcpCompoundPacket,
+    codec::h264::packet::RtpH264Packet,
+    packet::RtpTrivialPacket,
+    rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
 };
 use rtsp_formats::{
     interleaved::RtspInterleavedPacket, request::RtspRequest, response::RtspResponse,
@@ -41,8 +44,8 @@ use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
 use turn_formats::channel_data::ChannelData as TurnChannelData;
 use wire_codec::{
-    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireDecode, WireInspect,
-    WireInspectWith, WireSchema,
+    Coverage, InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireDecode,
+    WireInspect, WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -67,6 +70,8 @@ pub struct InspectView {
     pub error_message: Option<String>,
     source: crate::SourceId,
     transport: Option<http::Payload>,
+    // Grafts only append. A rejected page cannot fit later in this view.
+    blocked_mp4_ranges: std::collections::HashSet<wire_codec::NodeId>,
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -206,9 +211,10 @@ fn inspect_target_bytes(
         InspectTarget::RtpH264Packet => {
             from_report(&slice, RtpH264Packet::inspect_bytes(slice.clone()))
         }
-        InspectTarget::RtcpCompound => {
-            from_report(&slice, RtcpCompoundPacket::inspect_bytes(slice.clone()))
-        }
+        InspectTarget::RtcpCompound => from_report(
+            &slice,
+            RtcpCompoundPacket::inspect_bytes_with(slice.clone(), RtcpValidationMode::ReducedSize),
+        ),
         InspectTarget::StunMessage => {
             from_report(&slice, StunMessage::inspect_bytes(slice.clone()))
         }
@@ -261,6 +267,7 @@ fn inspect_target_bytes(
     let mut view = InspectView {
         source: session.source_id,
         transport: http::Payload::new(target, &tree),
+        blocked_mp4_ranges: Default::default(),
         target,
         label: label.to_owned(),
         backing,
@@ -493,20 +500,115 @@ fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option
     }
 }
 
+/// Whether the inspected record decoded without error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeState {
+    Ok,
+    Failed,
+}
+
+/// The one summary every view renders partial coverage from.
+///
+/// Wording that claims validation or rules out media corruption is only allowed when
+/// [`DecodeState::Ok`]; omitted ranges in a failed record only cover the prefix before the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageSummary {
+    pub coverage: Coverage,
+    pub decode: DecodeState,
+}
+
+impl CoverageSummary {
+    /// Summarize `tree`, treating any root failure or reported `error` as a failed decode.
+    /// Returns `None` when the tree shows everything it decoded.
+    pub fn new(tree: &SyntaxTree, error: Option<&str>) -> Option<Self> {
+        let coverage = tree.coverage();
+        coverage.is_partial().then_some(Self {
+            coverage,
+            decode: if coverage.root_ok && error.is_none() {
+                DecodeState::Ok
+            } else {
+                DecodeState::Failed
+            },
+        })
+    }
+
+    /// Single-line plain text used by the CLI and text reports.
+    pub fn line(&self) -> String {
+        let Coverage {
+            omitted_entries,
+            omitted_ranges,
+            budget_exhausted,
+            ..
+        } = self.coverage;
+        let omitted = (omitted_ranges > 0).then(|| {
+            format!("{omitted_entries} table entries omitted across {omitted_ranges} range(s)")
+        });
+        let budget = budget_exhausted.then_some("inspection output budget exhausted");
+        let facts = [omitted.as_deref(), budget]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let verdict = match (self.decode, budget_exhausted) {
+            (DecodeState::Ok, false) => "all entries decoded and validated; expand on demand",
+            (DecodeState::Ok, true) => "decode succeeded, not media corruption",
+            (DecodeState::Failed, _) if omitted_ranges > 0 => {
+                "omitted entries precede the parse error and were validated; see the parse error"
+            }
+            (DecodeState::Failed, _) => {
+                "trailing syntax nodes omitted; the record failed to parse, see the diagnostics"
+            }
+        };
+        format!("Coverage: partial ({facts}; {verdict})")
+    }
+}
+
+impl InspectView {
+    /// Coverage summary that accounts for both the tree and the reported parse error.
+    pub fn coverage_summary(&self) -> Option<CoverageSummary> {
+        CoverageSummary::new(&self.tree, self.error_message.as_deref())
+    }
+}
+
 /// Format a [`SyntaxTree`] into indented human-readable lines with byte/bit coordinates.
 pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
+    format_tree_text(tree, CoverageSummary::new(tree, None))
+}
+
+/// Format an [`InspectView`], including the coverage summary derived from its parse result.
+pub fn format_view_text(view: &InspectView) -> String {
+    format_tree_text(&view.tree, view.coverage_summary())
+}
+
+fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> String {
     let mut out = String::new();
+    let mut has_child = vec![false; tree.nodes.len()];
+    for node in &tree.nodes {
+        if let Some(pid) = node.parent
+            && let Some(slot) = has_child.get_mut(pid.index())
+        {
+            *slot = true;
+        }
+    }
     for nid in tree.preorder_ids() {
         let Some(node) = tree.get(nid) else {
             continue;
         };
         let indent = "  ".repeat(node.depth as usize);
         let span = node.span;
-        let meaning = node
-            .meaning
-            .as_ref()
-            .map(|m| format!(" ({m})"))
-            .unwrap_or_default();
+        // Validation is stated once in the coverage line, never per omitted row.
+        let meaning = if matches!(node.value, wire_codec::SyntaxValue::OmittedRange { .. }) {
+            if has_child[nid.index()] {
+                " (expanded)".to_owned()
+            } else {
+                " (omitted; expand to inspect)".to_owned()
+            }
+        } else {
+            node.meaning
+                .as_ref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default()
+        };
         let unit = node.unit().map(|u| format!(" {u}")).unwrap_or_default();
         let _ = writeln!(
             out,
@@ -522,14 +624,15 @@ pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
     if !tree.ebsp_escapes.is_empty() {
         let _ = writeln!(out, "EBSP 0x03 escapes at bytes: {:?}", tree.ebsp_escapes);
     }
-    if !tree.diagnostics.is_empty() {
-        for diag in &tree.diagnostics {
-            let _ = writeln!(
-                out,
-                "Diagnostic [@{}:{}]: {}",
-                diag.span.start.byte, diag.span.start.bit, diag.message
-            );
-        }
+    for diag in &tree.diagnostics {
+        let _ = writeln!(
+            out,
+            "Diagnostic [@{}:{}]: {}",
+            diag.span.start.byte, diag.span.start.bit, diag.message
+        );
+    }
+    if let Some(summary) = coverage {
+        let _ = writeln!(out, "{}", summary.line());
     }
     for att in &tree.attachments {
         let _ = writeln!(
@@ -546,6 +649,42 @@ pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_line_never_claims_validation_for_failed_records() {
+        let partial = |omitted_ranges, budget_exhausted| Coverage {
+            omitted_entries: if omitted_ranges > 0 { 100 } else { 0 },
+            omitted_ranges,
+            budget_exhausted,
+            root_ok: true,
+        };
+        for (ranges, budget) in [(1, false), (0, true), (2, true)] {
+            let failed = CoverageSummary {
+                coverage: partial(ranges, budget),
+                decode: DecodeState::Failed,
+            }
+            .line();
+            assert!(!failed.contains("not media corruption"), "{failed}");
+            assert!(!failed.contains("decode succeeded"), "{failed}");
+            assert!(!failed.contains("all entries decoded"), "{failed}");
+            let ok = CoverageSummary {
+                coverage: partial(ranges, budget),
+                decode: DecodeState::Ok,
+            }
+            .line();
+            assert!(ok.starts_with("Coverage: partial ("), "{ok}");
+        }
+
+        // A root failure or a reported error both count as a failed decode.
+        let tree = SyntaxTree {
+            output_budget_exhausted: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            CoverageSummary::new(&tree, Some("boom")).map(|s| s.decode),
+            Some(DecodeState::Failed)
+        );
+    }
     use crate::{AnalysisSession, EntityAnchor, demo};
 
     #[test]
@@ -672,5 +811,76 @@ mod tests {
         assert_eq!(mpd_view.error_message, None);
         assert_eq!(mpd_view.payload_kind, PayloadKind::TextUtf8);
         assert!(mpd_view.tree.nodes.len() > 3);
+    }
+
+    #[test]
+    fn inspects_compound_and_reduced_size_rtcp_packets() {
+        use rtp_formats::rtcp::{
+            RtcpPacket, receiver_report::RtcpReceiverReport, sdes::RtcpSourceDescriptionPacket,
+        };
+        use wire_codec::WireEncode;
+
+        let rr =
+            RtcpPacket::ReceiverReport(RtcpReceiverReport::builder().ssrc(0x1234_5678).build());
+        let sdes = RtcpPacket::SourceDescription(
+            RtcpSourceDescriptionPacket::builder()
+                .cname(0x1234_5678, "peer".into())
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let compound = RtcpCompoundPacket::builder()
+            .packet(rr.clone())
+            .packet(sdes)
+            .build()
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let standalone_rr = RtcpCompoundPacket::builder()
+            .packet(rr)
+            .build_reduced()
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let mut twcc_plus_rr = vec![
+            0x8f, 205, 0x00, 0x05, // V=2, P=0, FMT=15, PT=205, len=5 (24B)
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00,
+            0x01, 0x07, 0x20, 0x01, 0x04, 0x00, // internal zero pad byte
+        ];
+        twcc_plus_rr.extend_from_slice(&standalone_rr);
+
+        for (label, bytes) in [
+            ("compound", compound),
+            ("standalone_rr", standalone_rr),
+            ("twcc_plus_rr", Bytes::from(twcc_plus_rr)),
+        ] {
+            let range = 0..bytes.len();
+            let session = AnalysisSession::from_assembled(
+                crate::ByteSource::from_bytes("rtcp_test.bin", bytes),
+                crate::InputFormat::Unknown,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let view = inspect_target_bytes(
+                &session,
+                InspectTarget::RtcpCompound,
+                label,
+                ByteBacking::StreamSlice {
+                    outer_range: range.clone(),
+                    layer_range: range,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(view.error_message, None, "failed to inspect {label}");
+            assert!(
+                view.tree.find_by_path("common_header[0]").is_some(),
+                "missing common_header[0] for {label}"
+            );
+        }
     }
 }

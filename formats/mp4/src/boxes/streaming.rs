@@ -192,14 +192,9 @@ impl WireInspect for SegmentIndexBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut references = Vec::with_capacity(count);
-        for idx in 0..count {
-            references.push(c.scope_indexed(
-                f.references,
-                idx as u32,
-                SegmentIndexReference::decode_wire,
-            )?);
-        }
+        let references = c.table_entries(f.references, count, |ec, idx| {
+            ec.scope_indexed(f.references, idx, SegmentIndexReference::decode_wire)
+        })?;
         Ok(Self {
             full_header,
             reference_id,
@@ -727,12 +722,11 @@ impl WireInspect for TrackFragmentRandomAccessBox {
                 actual: c.remaining() as u64,
             });
         }
-        let mut entries = Vec::with_capacity(count);
-        for idx in 0..count {
-            entries.push(c.scope_indexed(f.entries, idx as u32, |ec| {
-                TrackFragmentRandomAccessEntry::decode_wire_with(ec, ctx)
-            })?);
-        }
+        let entries = c.table_entries(f.entries, count, |ec, idx| {
+            ec.scope_indexed(f.entries, idx, |sc| {
+                TrackFragmentRandomAccessEntry::decode_wire_with(sc, ctx)
+            })
+        })?;
         Ok(Self {
             full_header,
             track_id,

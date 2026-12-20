@@ -10,20 +10,28 @@ use super::{
 
 // Diagnostic output is best effort. Hitting its budget must not change the
 // decoder result, its input position, or the stack of already open scopes.
-const MAX_NODES: usize = 32 * 1024;
-const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
-const MAX_DISPLAY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_NODES: usize = 32 * 1024;
+pub(crate) const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_DISPLAY_BYTES: usize = 1024 * 1024;
 const OMITTED: NodeId = NodeId(u32::MAX);
 
 #[derive(Debug, Default)]
-struct Usage {
-    nodes: usize,
-    diagnostics: usize,
-    display: usize,
+pub(super) struct Usage {
+    pub(super) nodes: usize,
+    pub(super) diagnostics: usize,
+    pub(super) display: usize,
 }
 
 impl Usage {
-    fn include_tree(&mut self, tree: &SyntaxTree) {
+    /// True when `self` plus `extra` stays within every output budget.
+    pub(super) fn fits(&self, extra: &Usage) -> bool {
+        extra.nodes <= MAX_NODES.saturating_sub(self.nodes)
+            && extra.diagnostics <= MAX_DIAGNOSTIC_BYTES.saturating_sub(self.diagnostics)
+            && extra.display <= MAX_DISPLAY_BYTES.saturating_sub(self.display)
+    }
+
+    pub(super) fn include_tree(&mut self, tree: &SyntaxTree) {
         self.nodes += tree.nodes.len();
         for node in &tree.nodes {
             self.display += display_bytes(&node.value, node.meaning.as_deref());
@@ -38,7 +46,7 @@ impl Usage {
     }
 }
 
-fn display_bytes(value: &SyntaxValue, meaning: Option<&str>) -> usize {
+pub(super) fn display_bytes(value: &SyntaxValue, meaning: Option<&str>) -> usize {
     let text = if let SyntaxValue::Text(s) = value {
         s.len()
     } else {
@@ -176,6 +184,11 @@ impl SyntaxTreeBuilder {
         meaning: Option<Cow<'static, str>>,
         status: NodeStatus,
     ) -> NodeId {
+        // MAX_DEPTH bounds every node, not only scopes.
+        if usize::from(self.current_depth()) >= MAX_DEPTH {
+            self.omitted = true;
+            return OMITTED;
+        }
         if !self.reserve(Usage {
             nodes: 1,
             display: display_bytes(&value, meaning.as_deref()),
@@ -263,6 +276,10 @@ impl SyntaxTreeBuilder {
         start: BitPos,
         bit_order: BitOrder,
     ) -> NodeId {
+        if self.omitted || self.scope_stack.len() >= MAX_DEPTH {
+            self.omitted = true;
+            return OMITTED;
+        }
         let id = self.push_node(
             desc,
             index,
@@ -359,9 +376,25 @@ impl SyntaxTreeBuilder {
         before_byte: u32,
         subtree: SyntaxTree,
     ) -> u32 {
+        if parent == OMITTED || subtree.nodes.is_empty() {
+            return 0;
+        }
+        let Some(parent_depth) = self.tree.get(parent).map(|n| usize::from(n.depth)) else {
+            return 0;
+        };
+        let sub_max_depth = subtree
+            .nodes
+            .iter()
+            .map(|n| usize::from(n.depth))
+            .max()
+            .unwrap_or(0);
+        if parent_depth.saturating_add(1).saturating_add(sub_max_depth) >= MAX_DEPTH {
+            self.omitted = true;
+            return 0;
+        }
         let mut usage = Usage::default();
         usage.include_tree(&subtree);
-        if parent != OMITTED && self.reserve(usage) {
+        if self.reserve(usage) {
             self.tree
                 .mount_subtree_counting_escapes_before(
                     parent,
@@ -417,11 +450,13 @@ impl SyntaxTreeBuilder {
 
         self.exit_scope(NodeId(0), end, effective_bits, err_status);
 
-        if self.omitted {
+        // A mounted subtree may already have reported its own exhaustion.
+        self.tree.output_budget_exhausted |= self.omitted;
+        if self.omitted && !self.tree.has_budget_diagnostic() {
             self.tree.diagnostics.push(SyntaxDiagnostic {
                 node_id: NodeId(0),
                 span: BitSpan::empty(end, BitOrder::Msb0),
-                message: "inspection output budget exhausted".into(),
+                message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
             });
         }
         InspectReport {
@@ -512,6 +547,172 @@ mod tests {
             assert!(report.tree.nodes.len() <= MAX_NODES);
             assert_eq!(report.tree.diagnostics.len(), 1);
             assert!(report.tree.diagnostics[0].message.contains("budget"));
+            assert!(report.tree.output_budget_exhausted);
+            assert!(report.tree.is_partial());
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Ok);
         }
+    }
+
+    #[test]
+    fn all_four_output_budgets_preserve_parse_result_and_root_ok_status() {
+        let root = ScopeSpec::from_static(&ROOT);
+        let pos = BitPos::from_byte(16);
+
+        // 1. MAX_DEPTH
+        {
+            let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            let mut scopes = Vec::new();
+            for _ in 0..MAX_DEPTH + 5 {
+                scopes.push(builder.enter_scope(&ROOT, None, pos, BitOrder::Msb0));
+            }
+            assert!(builder.output_omitted());
+            assert!(scopes.iter().rev().any(|&id| id == OMITTED));
+            for id in scopes.into_iter().rev() {
+                builder.exit_scope(id, pos, 0, None);
+            }
+            let report = builder.finish(pos, 128, Ok::<_, WireCodecError>(1));
+            assert_eq!(report.parsed.unwrap(), 1);
+            assert!(report.tree.output_budget_exhausted);
+            assert!(report.tree.is_partial());
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Ok);
+            assert!(
+                report
+                    .tree
+                    .nodes
+                    .iter()
+                    .all(|n| usize::from(n.depth) < MAX_DEPTH)
+            );
+        }
+
+        // 2. MAX_DISPLAY_BYTES
+        {
+            let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            builder.label_scope(|| Cow::Owned("a".repeat(MAX_DISPLAY_BYTES + 1)));
+            assert!(builder.output_omitted());
+            let report = builder.finish(pos, 128, Ok::<_, WireCodecError>(2));
+            assert_eq!(report.parsed.unwrap(), 2);
+            assert!(report.tree.output_budget_exhausted);
+            assert!(report.tree.is_partial());
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Ok);
+        }
+
+        // 3. MAX_NODES
+        {
+            let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            for _ in 0..MAX_NODES + 2 {
+                builder.push_node(
+                    &ROOT,
+                    None,
+                    BitSpan::empty(pos, BitOrder::Msb0),
+                    BitCoding::Group,
+                    SyntaxValue::Group,
+                    None,
+                    NodeStatus::Ok,
+                );
+            }
+            let report = builder.finish(pos, 128, Ok::<_, WireCodecError>(3));
+            assert_eq!(report.parsed.unwrap(), 3);
+            assert!(report.tree.output_budget_exhausted);
+            assert!(report.tree.is_partial());
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Ok);
+            assert!(report.tree.nodes.len() <= MAX_NODES);
+        }
+
+        // 4. MAX_DIAGNOSTIC_BYTES
+        {
+            let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            builder.push_diagnostic(
+                NodeId(0),
+                BitSpan::empty(pos, BitOrder::Msb0),
+                "x".repeat(MAX_DIAGNOSTIC_BYTES + 1),
+            );
+            let report = builder.finish(pos, 128, Ok::<_, WireCodecError>(4));
+            assert_eq!(report.parsed.unwrap(), 4);
+            assert!(report.tree.output_budget_exhausted);
+            assert!(report.tree.is_partial());
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn finish_keeps_budget_exhaustion_reported_by_a_mounted_subtree() {
+        let root = ScopeSpec::from_static(&ROOT);
+        let pos = BitPos::from_byte(4);
+        let mut child = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        child.label_scope(|| Cow::Owned("a".repeat(MAX_DISPLAY_BYTES + 1)));
+        let sub = child.finish(pos, 32, Ok::<_, WireCodecError>(())).tree;
+        assert!(sub.output_budget_exhausted);
+
+        let mut parent = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        parent.mount_at_node(NodeId(0), 0, 4, sub);
+        assert!(
+            !parent.output_omitted(),
+            "the parent itself stayed within budget"
+        );
+        let report = parent.finish(pos, 32, Ok::<_, WireCodecError>(()));
+        assert!(report.tree.output_budget_exhausted);
+        assert!(report.tree.is_partial());
+        let budget_diags = report
+            .tree
+            .diagnostics
+            .iter()
+            .filter(|d| d.message == super::super::BUDGET_EXHAUSTED_MESSAGE)
+            .count();
+        assert_eq!(budget_diags, 1);
+    }
+
+    fn leaf(builder: &mut SyntaxTreeBuilder, pos: BitPos) -> NodeId {
+        builder.push_node(
+            &ROOT,
+            None,
+            BitSpan::empty(pos, BitOrder::Msb0),
+            BitCoding::Flag,
+            SyntaxValue::Bool(true),
+            None,
+            NodeStatus::Ok,
+        )
+    }
+
+    #[test]
+    fn max_depth_bounds_leaves_in_the_deepest_scope_and_in_mounted_subtrees() {
+        let root = ScopeSpec::from_static(&ROOT);
+        let pos = BitPos::from_byte(1);
+
+        // A leaf inside the deepest allowed scope would sit at depth MAX_DEPTH.
+        let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        for _ in 0..MAX_DEPTH - 1 {
+            builder.enter_scope(&ROOT, None, pos, BitOrder::Msb0);
+        }
+        assert!(!builder.output_omitted());
+        assert_eq!(leaf(&mut builder, pos), OMITTED);
+        assert!(builder.output_omitted());
+        let report = builder.finish(pos, 8, Ok::<_, WireCodecError>(()));
+        assert!(report.tree.output_budget_exhausted);
+        assert!(
+            report
+                .tree
+                .nodes
+                .iter()
+                .all(|n| usize::from(n.depth) < MAX_DEPTH)
+        );
+
+        // A mounted subtree whose leaf would land at depth MAX_DEPTH is rejected as a whole.
+        let mut sub = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        leaf(&mut sub, pos);
+        let sub = sub.finish(pos, 8, Ok::<_, WireCodecError>(())).tree;
+        let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        for _ in 0..MAX_DEPTH - 2 {
+            builder.enter_scope(&ROOT, None, pos, BitOrder::Msb0);
+        }
+        builder.mount_at_current_scope(0, 0, sub);
+        assert!(builder.output_omitted());
+        let report = builder.finish(pos, 8, Ok::<_, WireCodecError>(()));
+        assert!(
+            report
+                .tree
+                .nodes
+                .iter()
+                .all(|n| usize::from(n.depth) < MAX_DEPTH)
+        );
     }
 }

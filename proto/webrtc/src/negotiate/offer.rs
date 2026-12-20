@@ -73,6 +73,7 @@ impl Offer {
             cname: format!("yams-cli-{ufrag}"),
             setup: SetupRole::Actpass,
             ice_lite: false,
+            rtcp_rsize: true,
         };
         let direction = match role {
             SessionRole::WhipPublish => MediaDirection::SendOnly,
@@ -89,6 +90,7 @@ impl Offer {
             remote_ice_lite: false,
             dtls_setup: SetupRole::Active,
             transport_cc: self.extensions.transport_wide_cc.is_some(),
+            rtcp_rsize: false,
             extmap: self.extensions,
             msid_semantic,
             video: self.video,
@@ -360,6 +362,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcProtoResult<Neg
         setup: SetupRole::Actpass,
         trickle: true,
         ice_lite: params.ice_mode == IceMode::Lite,
+        rtcp_rsize: true,
     };
     let offer = Offer {
         video,
@@ -375,6 +378,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcProtoResult<Neg
         remote_candidates: Vec::new(),
         dtls_setup: SetupRole::Passive,
         transport_cc: offer.extensions.transport_wide_cc.is_some(),
+        rtcp_rsize: false,
         extmap: offer.extensions,
         msid_semantic,
         video: offer.video,

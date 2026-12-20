@@ -864,6 +864,15 @@ impl SignalingEvent {
     }
 }
 
+/// Descriptive keyframe-interval statistics for one video track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackGopStats {
+    pub keyframe_count: usize,
+    pub interval_count: usize,
+    pub min_interval_ms: Option<i64>,
+    pub max_interval_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub format: InputFormat,
@@ -874,6 +883,20 @@ pub struct SessionSummary {
     pub packet_count: usize,
     pub error_count: usize,
     pub warning_count: usize,
+    #[serde(default)]
+    pub info_count: usize,
+}
+
+impl SessionSummary {
+    #[inline]
+    pub const fn actionable_count(&self) -> usize {
+        self.error_count + self.warning_count
+    }
+
+    #[inline]
+    pub const fn diagnostic_count(&self) -> usize {
+        self.error_count + self.warning_count + self.info_count
+    }
 }
 
 /// Complete analyzed stream session combining the immutable mmap [`ByteSource`] with indexed
@@ -975,6 +998,17 @@ impl AnalysisSession {
     pub fn with_origin(mut self, origin: SessionOrigin) -> Self {
         self.origin = origin;
         self
+    }
+
+    /// Replace diagnostics and rebuild all derived diagnostic indexes and cached groups.
+    pub fn set_diagnostics(&mut self, diagnostics: SnapshotVec<DiagnosticIssue>) {
+        self.index.replace_issues(diagnostics.iter());
+        self.index
+            .rebuild_groups(&diagnostics, &self.frames, &self.packets);
+        self.summary.error_count = self.index.error_count();
+        self.summary.warning_count = self.index.warning_count();
+        self.summary.info_count = self.index.info_count();
+        self.diagnostics = diagnostics;
     }
 
     #[inline]

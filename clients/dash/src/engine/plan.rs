@@ -70,13 +70,27 @@ impl DashPullEngine {
         now_unix_ms: i64,
         preferred_layer: Option<&str>,
     ) -> DashClientResult<PeriodRefresh> {
+        self.validate_mpd_at_refresh(
+            mpd,
+            now_unix_ms,
+            preferred_layer,
+            self.period_refresh(mpd, now_unix_ms),
+        )
+    }
+
+    pub(super) fn validate_mpd_at_refresh(
+        &self,
+        mpd: &Mpd,
+        now_unix_ms: i64,
+        preferred_layer: Option<&str>,
+        refresh: PeriodRefresh,
+    ) -> DashClientResult<PeriodRefresh> {
         if mpd.periods.is_empty() {
             return Err(DashClientError::EmptyManifest);
         }
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
         let mut join_period = None;
-        let refresh = self.period_refresh(mpd, now_unix_ms);
         let active = refresh.active_index();
         let base_offset = refresh.offset_secs;
         let published = PeriodClock::last_published(mpd, now_unix_ms, base_offset, preferred_layer);
@@ -244,23 +258,12 @@ impl DashPullEngine {
             remaining_budget: &mut remaining_budget,
         };
         let primary_plan = context.track(DashTrackRole::Primary, &mut primary, &primary_source)?;
-        // The first delivered track pins the Period clock across refreshes
-        // and representation changes, including independently packaged audio.
-        if let Some(active) = std::iter::once(&self.primary)
-            .chain(&self.audio)
-            .map(|track| &track.schedule)
-            .find(|track| track.consumed_media_end.is_some() && track.extent.is_some())
-        {
-            primary.align_output_to(active)?;
-        }
         let audio_plan = if let Some(ref source) = audio_source {
             let track = audio.get_or_insert_with(|| TrackSchedule {
                 initial_sync_done: continuing && context.join_anchor.is_none(),
                 ..Default::default()
             });
-            let plan = context.track(DashTrackRole::Audio, track, source)?;
-            track.align_output_to(&primary)?;
-            Some(plan)
+            Some(context.track(DashTrackRole::Audio, track, source)?)
         } else {
             if let Some(track) = audio.as_mut() {
                 let pending = track.outstanding();
@@ -275,6 +278,18 @@ impl DashPullEngine {
             }
             None
         };
+        // The first delivered track pins the Period clock across refreshes
+        // and representation changes, including independently packaged audio.
+        let active_clock = std::iter::once(&self.primary)
+            .chain(&self.audio)
+            .map(|track| &track.schedule)
+            .find(|track| track.extent.is_some() && track.has_delivered_period_media());
+        align_period_clocks(
+            active_clock,
+            self.period_presentation_anchor_ns,
+            &mut primary,
+            audio_plan.is_some().then_some(audio.as_mut()).flatten(),
+        )?;
         skipped = skipped
             .saturating_add(primary_plan.skipped)
             .saturating_add(audio_plan.as_ref().map_or(0, |plan| plan.skipped));
@@ -389,6 +404,38 @@ impl DashPullEngine {
                 .push_back(DashAction::FetchManifest(base_manifest.clone()));
         }
     }
+}
+
+fn align_period_clocks(
+    active: Option<&TrackSchedule>,
+    period_anchor_ns: Option<i128>,
+    primary: &mut TrackSchedule,
+    audio: Option<&mut TrackSchedule>,
+) -> DashClientResult<()> {
+    let shift_to =
+        |anchor_ns: i128, local: super::timeline::TrackExtent| {
+            anchor_ns.checked_sub(local.self_origin().as_ns()).ok_or(
+                DashClientError::InvalidManifest(ManifestError::TimeShiftOverflow),
+            )
+        };
+    if let Some(active) = active {
+        primary.align_output_to(active)?;
+        if let Some(audio) = audio {
+            audio.align_output_to(active)?;
+        }
+    } else if let Some(anchor_ns) = period_anchor_ns {
+        if let Some(local) = primary.extent {
+            primary.timestamp_shift_ns = shift_to(anchor_ns, local)?;
+        }
+        if let Some(audio) = audio
+            && let Some(local) = audio.extent
+        {
+            audio.timestamp_shift_ns = shift_to(anchor_ns, local)?;
+        }
+    } else if let Some(audio) = audio {
+        audio.align_output_to(primary)?;
+    }
+    Ok(())
 }
 
 fn reload_delay(seconds: f64) -> DashClientResult<Duration> {

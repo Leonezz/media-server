@@ -233,7 +233,7 @@ fn spawn_reader(
             kind: "mp4".into(),
             target: Some(input),
             frames_emitted: pacer.frames_emitted(),
-            bytes_received: summary.bytes_received,
+            bytes_received: Some(summary.bytes_received),
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: Some(info_to_detail(&summary.info)),
         })

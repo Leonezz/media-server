@@ -118,6 +118,8 @@ pub(super) fn issue(
         packet_id: Some(packet),
         frame_id,
         timestamp_ms: None,
+        measured_ms: None,
+        threshold_ms: None,
     });
 }
 

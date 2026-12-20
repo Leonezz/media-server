@@ -673,6 +673,9 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec()));
 
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+    let client_tls = client_utils::tls::ClientTlsConfig::with_roots(Arc::new(roots));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_tls_cfg = Arc::new(
         ServerConfig::builder_with_provider(provider)
@@ -754,11 +757,15 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
 
     let pub_url = rtmps_url.clone();
     let pub_tap_clone = pub_tap.clone();
+    let pub_tls = client_tls.clone();
     let pub_task = tokio::spawn(async move {
-        RtmpClient::new(RtmpClientConfig::default())
-            .with_tap(pub_tap_clone)
-            .push(&pub_url, &mut pub_rx, Some(&mut pub_ctrl_rx))
-            .await
+        RtmpClient::new(RtmpClientConfig {
+            tls: pub_tls,
+            ..RtmpClientConfig::default()
+        })
+        .with_tap(pub_tap_clone)
+        .push(&pub_url, &mut pub_rx, Some(&mut pub_ctrl_rx))
+        .await
     });
 
     let trailing =
@@ -768,9 +775,12 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
     let (play_ctrl_tx, mut play_ctrl_rx) = mpsc::channel(4);
     let play_url = rtmps_url.clone();
     let play_task = tokio::spawn(async move {
-        RtmpClient::default()
-            .pull(&play_url, &mut play_sink, Some(&mut play_ctrl_rx))
-            .await
+        RtmpClient::new(RtmpClientConfig {
+            tls: client_tls,
+            ..RtmpClientConfig::default()
+        })
+        .pull(&play_url, &mut play_sink, Some(&mut play_ctrl_rx))
+        .await
     });
 
     play_live_tail(&pub_tx, &mut play_rx, trailing, is_live_enhanced_keyframe).await;

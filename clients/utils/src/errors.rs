@@ -92,6 +92,10 @@ pub enum ClientUtilsError {
     #[context]
     #[error("TLS initialization failed")]
     TlsInit,
+    #[error(
+        "system TLS root certificate store is empty (load_errors={load_errors}, rejected={rejected})"
+    )]
+    EmptySystemRootStore { load_errors: usize, rejected: usize },
     #[context]
     #[error("TLS handshake failed")]
     TlsHandshake,
@@ -116,6 +120,8 @@ pub enum ClientUtilsError {
     DeliveryTimeout,
     #[error("media sink closed")]
     SinkClosed,
+    #[error("timeout must be positive and within representable clock range")]
+    InvalidTimeout,
     #[error("dial timed out during {0:?}")]
     DialTimeout(crate::dial::DialStage),
     #[error("dial failed during {stage:?}: {source}")]
@@ -141,6 +147,14 @@ impl ClientUtilsError {
             Self::TlsInit(_) | Self::TlsHandshake(_) | Self::ServerName(_) => {
                 reason!("client.tls")
             }
+            Self::EmptySystemRootStore {
+                load_errors,
+                rejected,
+            } => reason!(
+                "client.system_roots_empty",
+                load_errors = *load_errors,
+                rejected = *rejected
+            ),
             Self::HttpProtocol(err) => match err {
                 HttpProtocolError::AmbiguousLocation => reason!("http.ambiguous_location"),
                 HttpProtocolError::BodyLimit { limit } => {
@@ -184,6 +198,7 @@ impl ClientUtilsError {
             Self::Cancelled => reason!("client.cancelled"),
             Self::DeliveryTimeout => reason!("client.delivery_timeout"),
             Self::SinkClosed => reason!("client.sink_closed"),
+            Self::InvalidTimeout => reason!("client.invalid_timeout"),
             Self::DialTimeout(at) => reason!("client.dial_timeout", stage = stage(at)),
             Self::Dial { stage: at, .. } => reason!("client.dial", stage = stage(at)),
         }

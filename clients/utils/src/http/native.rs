@@ -611,7 +611,9 @@ impl HttpClientBackend for NativeHttp1Backend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Upload<T>> {
-        let deadline = tokio::time::Instant::now() + connect_timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(connect_timeout)
+            .ok_or(ClientUtilsError::InvalidTimeout)?;
         let mut conn = Self::connect(endpoint, tls_cfg, connect_timeout, tap).await?;
         conn.out_buf.clear();
         let raw_req_head = conn

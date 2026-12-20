@@ -12,7 +12,7 @@ use tokio::{
 use super::TestRtspEnv;
 
 #[allow(deprecated)]
-fn server_config() -> Arc<ServerConfig> {
+fn server_config() -> (Arc<ServerConfig>, client_utils::tls::ClientTlsConfig) {
     use p256::{
         ecdsa::{Signature, SigningKey as P256SigningKey, signature::Signer as _},
         pkcs8::EncodePrivateKey as _,
@@ -59,19 +59,25 @@ fn server_config() -> Arc<ServerConfig> {
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec()));
 
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+    let client_tls = client_utils::tls::ClientTlsConfig::with_roots(Arc::new(roots));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Arc::new(
-        ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
-            .unwrap(),
+    (
+        Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap(),
+        ),
+        client_tls,
     )
 }
 
-async fn start_tls_proxy(backend_addr: SocketAddr) -> u16 {
-    let config = server_config();
+async fn start_tls_proxy(backend_addr: SocketAddr) -> (u16, client_utils::tls::ClientTlsConfig) {
+    let (config, client_tls) = server_config();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -82,7 +88,7 @@ async fn start_tls_proxy(backend_addr: SocketAddr) -> u16 {
             });
         }
     });
-    port
+    (port, client_tls)
 }
 
 async fn flush_tls(tls: &mut ServerConnection, tcp: &mut TcpStream) -> std::io::Result<()> {
@@ -138,15 +144,19 @@ async fn forward_tls(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_rtsps_tls13_push_and_pull_e2e() {
     let env = TestRtspEnv::start().await;
-    let tls_port = start_tls_proxy(env.addr).await;
+    let (tls_port, client_tls) = start_tls_proxy(env.addr).await;
     let rtsps_url = format!("rtsps://localhost:{tls_port}/live/secure_av1");
     let pub_tap = MemoryTap::new();
+    let client_cfg = rtsp_client::client::RtspClientConfig {
+        tls: client_tls,
+        ..rtsp_client::client::RtspClientConfig::default()
+    };
     env.controlled_playback(
         &rtsps_url,
         "secure_av1",
         VideoCodecCommon::AV1,
-        RtspClient::default().with_tap(pub_tap.clone()),
-        RtspClient::default(),
+        RtspClient::new(client_cfg.clone()).with_tap(pub_tap.clone()),
+        RtspClient::new(client_cfg),
         async |_| {},
     )
     .await;

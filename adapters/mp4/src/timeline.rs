@@ -361,10 +361,14 @@ impl PresentationEdit {
     }
 }
 
-/// Shift all selected track timelines together by `-min_ts` whenever any DTS or PTS is negative,
-/// guaranteeing `>= 0` unsigned `MediaFrame` timestamps while preserving exact inter-track sync.
-pub fn normalize_timelines(tracks: &mut [&mut Vec<IndexedSample>]) -> i128 {
-    let mut min_ts: i128 = 0;
+/// Shift all selected track timelines together by `-min_ts` whenever any DTS, PTS, or
+/// caller-supplied preroll floor is negative, guaranteeing `>= 0` unsigned `MediaFrame`
+/// timestamps while preserving exact inter-track sync.
+pub(crate) fn normalize_timelines_with_floor(
+    tracks: &mut [&mut Vec<IndexedSample>],
+    floor_ns: i128,
+) -> i128 {
+    let mut min_ts: i128 = floor_ns.min(0);
     for track in tracks.iter() {
         for sample in track.iter() {
             min_ts = min_ts.min(sample.dts_ns).min(sample.pts_ns);
@@ -382,4 +386,10 @@ pub fn normalize_timelines(tracks: &mut [&mut Vec<IndexedSample>]) -> i128 {
     } else {
         0
     }
+}
+
+/// Shift all selected track timelines together by `-min_ts` whenever any DTS or PTS is negative,
+/// guaranteeing `>= 0` unsigned `MediaFrame` timestamps while preserving exact inter-track sync.
+pub fn normalize_timelines(tracks: &mut [&mut Vec<IndexedSample>]) -> i128 {
+    normalize_timelines_with_floor(tracks, 0)
 }

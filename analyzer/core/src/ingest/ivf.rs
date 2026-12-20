@@ -47,6 +47,8 @@ impl IvfRecords {
                 packet_id: None,
                 frame_id: None,
                 timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
             });
         }
     }

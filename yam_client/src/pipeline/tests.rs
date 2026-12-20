@@ -914,3 +914,329 @@ async fn limit_stop_during_source_setup_completes_cleanly_and_preserves_recordin
         .unwrap();
     assert_eq!(report.source.kind, "stopped");
 }
+
+#[test]
+fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
+    use crate::{
+        cli::{
+            GlobalOpts, IcePolicyChoice, MoqPublishModeChoice, MoqUnderlayChoice,
+            RtspTransportMode, WhepModeChoice,
+        },
+        pipeline::{
+            sinks::protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+            sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+        },
+        target::ProtocolKind,
+    };
+
+    for bad in [Duration::ZERO, Duration::MAX] {
+        for ordered in [false, true] {
+            let global = GlobalOpts {
+                idle_timeout: bad,
+                ..GlobalOpts::default()
+            };
+            let cfg = ProtocolPullConfig {
+                url: "rtmp://127.0.0.1:1935/live/demo".into(),
+                protocol: ProtocolKind::Rtmp,
+                global,
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+                ordered,
+            };
+            let err =
+                spawn_protocol_pull_source(cfg, ClientTap::default(), CancellationToken::new())
+                    .err()
+                    .expect("invalid idle_timeout must fail upfront");
+            assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+        }
+
+        let global = GlobalOpts {
+            connect_timeout: bad,
+            ..GlobalOpts::default()
+        };
+        let push_cfg = ProtocolPushConfig {
+            url: "rtsp://127.0.0.1:8554/live/demo".into(),
+            protocol: ProtocolKind::Rtsp,
+            global,
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            simulcast: Vec::new(),
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: MoqPublishModeChoice::Publish,
+            keyframe_tx: None,
+        };
+        let err =
+            spawn_protocol_push_sink(push_cfg, ClientTap::default(), CancellationToken::new())
+                .err()
+                .expect("invalid connect_timeout must fail upfront");
+        assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn command_entrypoints_and_pump_reject_invalid_durations_without_leaking_resources() {
+    use crate::{
+        cli::{
+            FlvOutputMode, GlobalOpts, IcePolicyChoice, MatrixArgs, MatrixEgress, MatrixIngest,
+            MoqPublishModeChoice, MoqUnderlayChoice, PaceMode, PipeArgs, PullArgs, PullAssertions,
+            PushArgs, PushSourceKind, RtspTransportMode, SyntheticArgs, WhepModeChoice,
+        },
+        commands::{matrix, pipe, pull, push},
+        pipeline::sinks::stats::spawn_stats_sink,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let tap_path = dir.path().join("tap.jsonl");
+    let rec_path = dir.path().join("out.flv");
+    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+
+    for bad in [Duration::ZERO, Duration::MAX] {
+        let global_with_tap = GlobalOpts {
+            tap_out: Some(tap_path.clone()),
+            ..GlobalOpts::default()
+        };
+
+        // 1. push::execute rejects bad connect_timeout, idle_timeout, and duration before staging tap or leaking stdin/synthetic workers
+        for (g, duration) in [
+            (
+                GlobalOpts {
+                    connect_timeout: bad,
+                    ..global_with_tap.clone()
+                },
+                None,
+            ),
+            (global_with_tap.clone(), Some(bad)),
+        ] {
+            let err = push::execute(
+                g,
+                PushArgs {
+                    target: "rtsp://127.0.0.1:8554/live/demo".into(),
+                    protocol: None,
+                    source: PushSourceKind::Flv,
+                    input: Some("-".into()),
+                    loop_input: false,
+                    pace: PaceMode::Asap,
+                    video_track: None,
+                    audio_track: None,
+                    duration,
+                    synthetic: SyntheticArgs::default(),
+                    rtsp_transport: RtspTransportMode::Tcp,
+                    ice_policy: IcePolicyChoice::UdpAndTcp,
+                    ice_servers: Vec::new(),
+                    ice_restart_after: None,
+                    ice_restart_rebind: false,
+                    moq_underlay: MoqUnderlayChoice::Auto,
+                    moq_publish_mode: MoqPublishModeChoice::Publish,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+
+        // 2. pipe::execute rejects bad timeouts and duration before staging outputs or spawning recording/source tasks
+        for (g, duration) in [
+            (
+                GlobalOpts {
+                    idle_timeout: bad,
+                    ..global_with_tap.clone()
+                },
+                None,
+            ),
+            (global_with_tap.clone(), Some(bad)),
+        ] {
+            let err = pipe::execute(
+                g,
+                PipeArgs {
+                    input: "-".into(),
+                    outputs: vec![
+                        rec_path.to_string_lossy().into_owned(),
+                        "rtsp://127.0.0.1:8554/live/demo".into(),
+                    ],
+                    in_format: None,
+                    out_format: None,
+                    in_protocol: None,
+                    out_protocol: None,
+                    loop_input: false,
+                    pace: PaceMode::Asap,
+                    video_track: None,
+                    audio_track: None,
+                    flv_mode: FlvOutputMode::Enhanced,
+                    duration,
+                    max_frames: None,
+                    synthetic: SyntheticArgs::default(),
+                    rtsp_transport: RtspTransportMode::Tcp,
+                    whep_mode: WhepModeChoice::ClientOffer,
+                    ice_policy: IcePolicyChoice::UdpAndTcp,
+                    ice_servers: Vec::new(),
+                    moq_underlay: MoqUnderlayChoice::Auto,
+                    moq_publish_mode: MoqPublishModeChoice::Publish,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+
+        // 3. pull::execute rejects bad overall timeout and duration upfront
+        for (duration, timeout) in [(Some(bad), None), (None, Some(bad))] {
+            let err = pull::execute(
+                global_with_tap.clone(),
+                PullArgs {
+                    source: "rtmp://127.0.0.1:1935/live/demo".into(),
+                    protocol: None,
+                    output: Some(rec_path.clone()),
+                    out_format: None,
+                    flv_mode: FlvOutputMode::Enhanced,
+                    discard: false,
+                    duration,
+                    max_frames: None,
+                    timeout,
+                    rtsp_transport: RtspTransportMode::Tcp,
+                    whep_mode: WhepModeChoice::ClientOffer,
+                    ice_policy: IcePolicyChoice::UdpAndTcp,
+                    ice_servers: Vec::new(),
+                    layer: None,
+                    switch_layer_after: Vec::new(),
+                    auto_layer_after: None,
+                    request_keyframe_after: None,
+                    ice_restart_after: None,
+                    ice_restart_rebind: false,
+                    moq_underlay: MoqUnderlayChoice::Auto,
+                    moq_fetch: None,
+                    assertions: PullAssertions::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+
+        // 4. matrix::execute rejects bad connect_timeout, idle_timeout, and case_duration before contacting --http
+        for (g, case_duration) in [
+            (
+                GlobalOpts {
+                    connect_timeout: bad,
+                    ..GlobalOpts::default()
+                },
+                Duration::from_secs(1),
+            ),
+            (
+                GlobalOpts {
+                    idle_timeout: bad,
+                    ..GlobalOpts::default()
+                },
+                Duration::from_secs(1),
+            ),
+            (GlobalOpts::default(), bad),
+            (GlobalOpts::default(), Duration::from_secs(1_000_000_000)),
+            (GlobalOpts::default(), Duration::from_secs(9_223_372_035)),
+        ] {
+            let err = matrix::execute(
+                g,
+                MatrixArgs {
+                    http: format!("http://{probe_addr}"),
+                    rtmp_port: None,
+                    rtsp_port: None,
+                    moq_port: None,
+                    ingest: vec![MatrixIngest::Rtmp],
+                    egress: vec![
+                        MatrixEgress::Httpflv,
+                        MatrixEgress::Rtsp,
+                        MatrixEgress::Hls,
+                        MatrixEgress::Dash,
+                        MatrixEgress::Whep,
+                        MatrixEgress::MoqQuic,
+                        MatrixEgress::MoqWt,
+                        MatrixEgress::Rtmp,
+                        MatrixEgress::Httpfmp4,
+                    ],
+                    include_advanced: false,
+                    stream_prefix: "test".into(),
+                    case_duration,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+        }
+
+        // 5. Direct run_fanout_pump aborts and reaps workers cleanly on bad duration
+        let cancel = CancellationToken::new();
+        let (_src_tx, src_rx) = mpsc::channel(4);
+        let stop = cancel.child_token();
+        let stop_wait = stop.clone();
+        let source = MediaSourceHandle {
+            stop,
+            rx: src_rx,
+            keyframe_tx: None,
+            task: tokio::spawn(async move {
+                stop_wait.cancelled().await;
+                Err(client_utils::errors::ClientUtilsError::Cancelled.into())
+            }),
+        };
+        let err = run_fanout_pump(
+            source,
+            vec![spawn_stats_sink("stats")],
+            Some(bad),
+            None,
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+        assert!(cancel.is_cancelled());
+    }
+
+    // Confirm matrix::execute never even opened a TCP connection to probe_listener.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), probe_listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn source_report_bytes_received_distinguishes_unavailable_from_measured_zero() {
+    let synthetic = SourceReport {
+        kind: "synthetic".into(),
+        bytes_received: None,
+        ..Default::default()
+    };
+    let empty_measured = SourceReport {
+        kind: "whep".into(),
+        bytes_received: Some(0),
+        ..Default::default()
+    };
+    let measured = SourceReport {
+        kind: "moq-fetch".into(),
+        bytes_received: Some(128),
+        ..Default::default()
+    };
+    assert!(serde_json::to_value(&synthetic).unwrap()["bytes_received"].is_null());
+    assert_eq!(
+        serde_json::to_value(&empty_measured).unwrap()["bytes_received"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        serde_json::to_value(&measured).unwrap()["bytes_received"],
+        serde_json::json!(128)
+    );
+}

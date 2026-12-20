@@ -34,8 +34,12 @@ async function unusedPorts(count) {
 
 const temp = await mkdtemp(join(tmpdir(), 'studio-browser-'));
 const children = [];
-function start(bin, args) {
-  const proc = spawn(bin, args, { cwd: temp, stdio: ['ignore', 'ignore', 'pipe'] });
+function start(bin, args, env) {
+  const proc = spawn(bin, args, {
+    cwd: temp,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: env ? { ...process.env, ...env } : process.env,
+  });
   proc.stderr.setEncoding('utf8');
   proc.stderr.on('data', text => { proc.log = ((proc.log ?? '') + text).slice(-1200); });
   children.push(proc);
@@ -47,6 +51,11 @@ const errors = [];
 const servedInstances = new Set();
 // Frequent MPD refreshes must not evict the last actual segment transfers.
 const transfers = { manifests: [], media: [] };
+const dashStatuses = [];
+const hasDashRefreshAndRollover = () =>
+  ['manifest', 'segment'].every(asset =>
+    dashStatuses.filter(s => s.asset === asset && s.status === 200).length >= 2,
+  );
 function observeMedia(page, base) {
   const pending = new WeakMap();
   page.on('request', request => {
@@ -69,6 +78,9 @@ function observeMedia(page, base) {
     if (!sample) return;
     sample.status = response.status();
     sample.state = 'headers';
+    if (sample.protocol === 'dash') {
+      dashStatuses.push({ asset: sample.asset, status: sample.status });
+    }
     // Keep the instance for the ownership assertion only, never in the report.
     const instance = /\/instances\/([^/]+)\//.exec(new URL(response.url()).pathname)?.[1];
     if (instance && sample.status === 200) servedInstances.add(`${sample.protocol}/${instance}`);
@@ -92,7 +104,7 @@ try {
     '-c', resolve('../config/config.example.ini'), '--log-level', 'warn', '--log-dir', temp,
     '--local-browser-origins', `${studio},${pagesOrigin}`,
     '--otlp-enable', 'false', ...kinds.flatMap((kind, index) => [`--${kind}-port`, String(ports[index])]),
-  ]);
+  ], { YAM_HTTP_CMAF_IDLE_TIMEOUT_MS: '6000' });
   const info = await sleepUntil(() => {
     assert.equal(server.exitCode, null, server.log);
     return api('server-info').catch(() => null);
@@ -166,10 +178,13 @@ try {
     return snapshot.length === names.length && snapshot.every(v => v.frames > 5 && v.time > 0) && snapshot;
   }, 'browser frames', 30000);
   const next = await sleepUntil(async () => {
+    assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'steady live playback must not emit DASH HTTP errors');
     const players = await playback();
-    return players.length === names.length && players.every((v, i) =>
-      v.frames > first[i].frames + 10 && v.time > first[i].time + 0.5) && players;
-  }, 'continuous decode in all four views');
+    return players.length === names.length &&
+      players.every((v, i) => v.frames >= first[i].frames + 35 && v.time >= first[i].time + 1.4) &&
+      hasDashRefreshAndRollover() &&
+      players;
+  }, 'continuous decode across DASH refresh in all four views', 30000);
   for (const player of next) assert.deepEqual([player.width, player.height], [320, 180]);
   console.log('Decoded views', next.map(({ width, height, frames }) => [width, height, frames]));
   const sessions = await api('sessions');
@@ -189,6 +204,15 @@ try {
     assert.ok(window.delivery[key].body_bytes > 0);
     assert.ok(servedInstances.has(`${key}/${window.instance_id}`), `${key} served the active window`);
   }
+  const firstInstanceId = window.instance_id;
+  assert.ok(dashStatuses.some(s => s.asset === 'init' && s.status === 200), 'expected DASH 200 for init');
+  for (const asset of ['manifest', 'segment']) {
+    assert.ok(
+      dashStatuses.filter(s => s.asset === asset && s.status === 200).length >= 2,
+      `expected at least two DASH 200 responses for ${asset}`,
+    );
+  }
+  assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'steady live playback must not emit DASH HTTP errors');
   const assets = await page.evaluate(() => window.mediaRequests);
   for (const key of ['hls', 'dash']) {
     const children = assets.filter(r => r.path.startsWith(`/${key}/`));
@@ -203,12 +227,21 @@ try {
   for (const _ of names) await stop.first().click();
   await sleepUntil(async () => (await api('streams'))[0].snapshot.topology.subscribers.every(
     s => s.protocol === 'cmaf_packager'), 'direct subscription cleanup');
+  await sleepUntil(async () => !(await api('sessions')).some(
+    n => n.meta.kind === 'cmaf_packager_session' && n.lifecycle.state === 'active',
+  ), 'CMAF window idle expiry', 20000);
+  for (const staleFile of ['init.mp4', 'seg_0.m4s']) {
+    const staleRes = await fetch(`${base}/dash/v1/live/browser/instances/${firstInstanceId}/${staleFile}`);
+    assert.equal(staleRes.status, 404, `retired DASH instance_id ${staleFile} must return HTTP 404`);
+    await staleRes.body?.cancel();
+  }
   await page.goto(`${studio}/compare?app=live&stream=browser&protocol=httpfmp4`);
   const slotA = page.getByLabel('槽位 A 协议');
   const slotB = page.getByLabel('槽位 B 协议');
   assert.equal(await slotA.inputValue(), 'httpfmp4');
   await slotB.selectOption('dash');
   transfers.manifests.length = transfers.media.length = 0;
+  dashStatuses.length = 0;
   await page.getByRole('button', { name: '同步重连' }).click();
   await sleepUntil(async () => {
     const values = await playback();
@@ -219,13 +252,57 @@ try {
   const second = (await playback())[1];
   await slotA.selectOption('hls');
   await sleepUntil(async () => {
+    assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'comparison DASH playback must not emit HTTP errors');
     const views = await playback();
-    return views.length === 1 && views[0].time > second.time && views[0].frames > second.frames &&
+    return views.length === 1 &&
+      views[0].time >= second.time + 1.4 &&
+      views[0].frames >= second.frames + 35 &&
+      hasDashRefreshAndRollover() &&
       !(await api('sessions')).some(n => n.meta.kind === 'httpfmp4_session');
-  }, 'other slot keeps decoding after releasing the replaced player');
+  }, 'other slot keeps decoding across DASH refresh after releasing the replaced player', 30000);
+  const recreatedWindows = (await api('sessions')).filter(
+    n => n.meta.kind === 'cmaf_packager_session' && n.lifecycle.state === 'active',
+  );
+  assert.equal(recreatedWindows.length, 1);
+  const recreatedId = recreatedWindows[0].snapshot.instance_id;
+  assert.notEqual(recreatedId, firstInstanceId, 'reopening after idle expiry must create a new CMAF window instance');
+  assert.ok(servedInstances.has(`dash/${recreatedId}`), 'DASH must serve the recreated window instance');
+  const staleLiveRes = await fetch(`${base}/dash/v1/live/browser/instances/${firstInstanceId}/seg_0.m4s`);
+  assert.equal(staleLiveRes.status, 404, 'stale DASH instance_id must still return HTTP 404 after recreation');
+  await staleLiveRes.body?.cancel();
+  assert.ok(dashStatuses.some(s => s.asset === 'init' && s.status === 200), 'expected comparison DASH 200 for init');
+  for (const asset of ['manifest', 'segment']) {
+    assert.ok(
+      dashStatuses.filter(s => s.asset === asset && s.status === 200).length >= 2,
+      `expected at least two comparison DASH 200 responses for ${asset}`,
+    );
+  }
+  assert.deepEqual(dashStatuses.filter(s => s.status >= 400), [], 'comparison DASH playback must not emit HTTP errors');
+  const metricsText = await (await fetch(`${base}/metrics`)).text();
+  const dashMetricLines = metricsText.split('\n').filter(line => line.startsWith('yams_dash_requests_total{'));
+  for (const [asset, stage, status] of [
+    ['manifest', 'pre_bind', '200'],
+    ['init', 'bound', '200'],
+    ['segment', 'bound', '200'],
+    ['segment', 'pre_bind', '404'],
+  ]) {
+    assert.ok(
+      dashMetricLines.some(line =>
+        line.includes(`asset="${asset}"`) &&
+        line.includes(`stage="${stage}"`) &&
+        line.includes(`status="${status}"`),
+      ),
+      `expected yams_dash_requests_total series (${asset}, ${stage}, ${status})`,
+    );
+  }
+  for (const line of dashMetricLines) {
+    assert.ok(!line.includes('browser'), 'DASH metric labels must stay bounded without stream names');
+    assert.ok(!line.includes(firstInstanceId), 'DASH metric labels must not include instance IDs');
+    assert.ok(!line.includes(recreatedId), 'DASH metric labels must not include recreated instance IDs');
+  }
   await page.getByRole('button', { name: '停止', exact: true }).click();
   await sleepUntil(async () => !(await playback()).length, 'all slots stopped');
-  console.log('Independent comparison slots and cleanup passed');
+  console.log('Independent comparison slots, window recreation and cleanup passed');
 
   await page.goto(`${studio}/compare?app=live&stream=browser&protocol=httpfmp4&tracks=audio`);
   await page.getByRole('button', { name: '连接', exact: true }).first().click();
@@ -291,7 +368,12 @@ try {
       }));
     }).catch(() => 'Video state unavailable');
     // Node's default object formatting collapses nested time ranges to [Array].
-    console.error('Playback failure', JSON.stringify({ pageErrors: errors.length, transfers, videos }));
+    console.error('Playback failure', JSON.stringify({
+      pageErrors: errors.length,
+      dashErrors: dashStatuses.filter(s => s.status >= 400),
+      transfers,
+      videos,
+    }));
     if (process.env.STUDIO_SCREENSHOT) {
       await page.screenshot({ path: process.env.STUDIO_SCREENSHOT }).catch(() => {});
     }

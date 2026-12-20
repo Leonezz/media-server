@@ -5,7 +5,8 @@ impl BitstreamView {
     pub(super) fn render_problems_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.services.engine.read(cx).active_tab();
         let session = tab.session.clone();
-        if session.diagnostics.is_empty() {
+        let problem_ids = tab.problem_list();
+        if problem_ids.is_empty() {
             return div()
                 .flex_1()
                 .flex()
@@ -17,27 +18,23 @@ impl BitstreamView {
                 .into_any_element();
         }
         let selected = tab.selection.selected_issue;
-        let target = (tab.id, selected);
+        let selected_row = selected.and_then(|id| problem_ids.iter().position(|&item| item == id));
+        let target = (tab.id, tab.problem_group_filter.clone(), selected);
         let row_height = (crate::design::metrics().row * 2.2).ceil();
-        let scroll = self
-            .problem_scroll
-            .layout(row_height, selected.map(|id| id.0 as usize));
-        if self.problem_target != Some(target) {
-            scroll.scroll_to_item(
-                selected.map_or(0, |id| id.0 as usize),
-                ScrollStrategy::Nearest,
-            );
+        let scroll = self.problem_scroll.layout(row_height, selected_row);
+        if self.problem_target != Some(target.clone()) {
+            scroll.scroll_to_item(selected_row.unwrap_or(0), ScrollStrategy::Nearest);
             self.problem_target = Some(target);
         }
 
         let services = self.services.clone();
         gpui::uniform_list(
             ("problems", tab.id.0),
-            session.diagnostics.len(),
+            problem_ids.len(),
             move |range, _, _| {
                 range
                     .map(|idx| {
-                        let issue = &session.diagnostics[idx];
+                        let issue = &session.diagnostics[problem_ids[idx].0 as usize];
                         let id = issue.id;
                         let selected = selected == Some(id);
                         let severity = issue.severity;

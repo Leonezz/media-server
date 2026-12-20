@@ -131,11 +131,7 @@ impl<T: WireTap> RtspClient<T> {
             self.config.engine.base_local_ssrc = rand::rng().random();
         }
         async move {
-            if target.url_credentials.is_some() && self.config.engine.auth.is_some() {
-                return Err(RtspClientError::InvalidUrl(
-                    "conflicting credentials".into(),
-                ));
-            }
+            self.validate_target(&target)?;
             let mut forced_tcp = false;
             loop {
                 let mut session = self
@@ -143,20 +139,29 @@ impl<T: WireTap> RtspClient<T> {
                     .session
                     .setup(
                         &mut controls,
-                        Session::connect(&target, &self.config, media.tracks(), &mut self.tap),
+                        Box::pin(Session::connect(
+                            &target,
+                            &self.config,
+                            media.tracks(),
+                            &mut self.tap,
+                        )),
                     )
                     .await?;
-                let exit = session
-                    .drive(&self.config, &mut self.tap, &mut media, &mut controls)
-                    .await;
+                let exit =
+                    Box::pin(session.drive(&self.config, &mut self.tap, &mut media, &mut controls))
+                        .await;
                 let exit = match exit {
                     Ok(exit) => exit,
                     Err(error) => {
                         if session.can_teardown_on_error(&error) {
-                            let mut scratch = [0; 8192];
-                            session
-                                .teardown(&self.config, &mut scratch, &mut self.tap, &mut controls)
-                                .await;
+                            let mut scratch = vec![0; 8192];
+                            Box::pin(session.teardown(
+                                &self.config,
+                                &mut scratch,
+                                &mut self.tap,
+                                &mut controls,
+                            ))
+                            .await;
                         }
                         return Err(error);
                     }
@@ -262,7 +267,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             && self.engine.rtp_packets_received() == 0
         {
             self.play_started
-                .map(|t| t + config.udp_media_fallback_timeout)
+                .and_then(|t| t.checked_add(config.udp_media_fallback_timeout))
         } else {
             None
         }
