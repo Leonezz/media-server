@@ -3,7 +3,7 @@
 //! the phase, including at the shared top-left sample.
 
 use super::{
-    Neighbors, round2,
+    Neighbors, PredictionDetail, Read, round2,
     tables::{DERIVATIVE, INTRA_EDGE_KERNEL},
 };
 
@@ -82,94 +82,131 @@ impl Direction {
 }
 
 struct Edge {
-    // Two entries before index 0 allow the corner at -1 or -2.
-    values: [i32; 260],
+    top: bool,
     up: u32,
+    strength: usize,
+    end: i32,
+    span: i32,
+    corner_filter: bool,
 }
 
 impl Edge {
-    fn new(n: &Neighbors, angle: i32, top: bool, corner: i32) -> Self {
-        let (base, extra, available, length, axis, src) = if top {
+    fn new(n: &Neighbors<'_>, angle: i32, top: bool) -> Self {
+        let (w, h) = (n.r.w, n.r.h);
+        let (base, extra, available, length, axis) = if top {
             (
-                n.w,
-                if angle < 90 { n.h } else { 0 },
+                w,
+                if angle < 90 { h } else { 0 },
                 n.edges.above,
                 n.extent[0],
                 90,
-                &n.above,
             )
         } else {
             (
-                n.h,
-                if angle > 180 { n.w } else { 0 },
+                h,
+                if angle > 180 { w } else { 0 },
                 n.edges.left,
                 n.extent[1],
                 180,
-                &n.left,
             )
         };
-        let mut line = [0i32; 129];
-        let span = base + extra;
-        line[0] = corner;
-        line[1..=span].copy_from_slice(&src[..span]);
         let strength = if n.edges.enabled && available && !matches!(angle, 90 | 180) {
-            edge_filter_strength(n.w, n.h, n.edges.filter_type, angle - axis)
+            edge_filter_strength(w, h, n.edges.filter_type, angle - axis)
         } else {
             0
         };
-        if strength > 0 {
-            let end = base.min(length) + extra;
-            let raw = line;
-            for (i, v) in line[1..=end].iter_mut().enumerate() {
-                let sum = INTRA_EDGE_KERNEL[strength - 1]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &k)| k * raw[(i + j).saturating_sub(1).min(end)])
-                    .sum();
-                *v = round2(sum, 4);
-            }
-        }
         let up =
-            u32::from(n.edges.enabled && use_upsample(n.w, n.h, n.edges.filter_type, angle - axis));
-        let mut values = [0; 260];
-        if up == 0 {
-            values[1..span + 2].copy_from_slice(&line[..=span]);
-        } else {
-            values[0] = corner;
-            for i in 0..span {
-                let value = 9 * (line[i] + line[i + 1])
-                    - line[i.saturating_sub(1)]
-                    - line[(i + 2).min(span)];
-                values[2 * i + 1] = round2(value, 4).clamp(0, n.max);
-                values[2 * i + 2] = line[i + 1];
-            }
+            u32::from(n.edges.enabled && use_upsample(w, h, n.edges.filter_type, angle - axis));
+        Self {
+            top,
+            up,
+            strength,
+            end: (base.min(length) + extra) as i32,
+            span: (base + extra) as i32,
+            corner_filter: n.edges.enabled && (91..180).contains(&angle) && w + h >= 24,
         }
-        Self { values, up }
     }
 
-    fn interpolate(&self, base: i32, phase: i32) -> i32 {
-        let first = (base + 2) as usize;
-        round2(
-            self.values[first] * (32 - phase) + self.values[first + 1] * phase,
-            5,
-        )
+    // A single projected position may need both a filtered corner and
+    // half-sample interpolation. Observe only nonzero taps along that path.
+    fn tap(&self, n: &Neighbors<'_>, k: i32, emit: &mut impl FnMut(Read)) -> i32 {
+        let mut edge = |index| {
+            if index == -1 && self.corner_filter {
+                let left = n.edge(false, 0, emit);
+                let corner = n.edge(true, -1, emit);
+                let top = n.edge(true, 0, emit);
+                round2(5 * (left + top) + 6 * corner, 4)
+            } else {
+                n.edge(self.top, index, emit)
+            }
+        };
+        let mut filtered = |index: i32| {
+            if self.strength == 0 || index < 0 || index >= self.end {
+                return edge(index);
+            }
+            let mut sum = 0;
+            for (i, &weight) in INTRA_EDGE_KERNEL[self.strength - 1].iter().enumerate() {
+                if weight != 0 {
+                    sum += weight * edge((index + i as i32 - 2).clamp(-1, self.end - 1));
+                }
+            }
+            round2(sum, 4)
+        };
+        if self.up == 0 || k & 1 == 0 {
+            return filtered(k >> self.up);
+        }
+        let mut sum = 0;
+        for (i, weight) in [-1, 9, 9, -1].into_iter().enumerate() {
+            sum += weight * filtered(((k >> 1) - 1 + i as i32).clamp(-1, self.span - 1));
+        }
+        round2(sum, 4).clamp(0, n.max)
+    }
+
+    fn prepare(&self, n: &Neighbors<'_>) -> [i32; 260] {
+        // Two entries before index zero accommodate the upsampled corner.
+        let mut values = [0; 260];
+        for k in -(1 << self.up)..=((self.span - 1) << self.up) {
+            values[(k + 2) as usize] = self.tap(n, k, &mut |_| {});
+        }
+        values
     }
 }
 
-pub(super) fn predict(n: &Neighbors, angle: i32, out: &mut [i32]) {
-    let corner = if n.edges.enabled && (91..180).contains(&angle) && n.w + n.h >= 24 {
-        round2(5 * (n.left[0] + n.above[0]) + 6 * n.corner, 4)
+fn interpolate(base: i32, phase: i32, mut at: impl FnMut(i32) -> i32) -> i32 {
+    let first = at(base);
+    if phase == 0 {
+        first
     } else {
-        n.corner
-    };
-    let above = Edge::new(n, angle, true, corner);
-    let left = Edge::new(n, angle, false, corner);
-    let direction = Direction::new(angle, above.up, left.up, n.w, n.h);
-    for (i, v) in out.iter_mut().enumerate() {
-        let (top, base, phase) = direction.project((i / n.w) as i32, (i % n.w) as i32);
-        let src = if top { &above } else { &left };
-        *v = src.interpolate(base, phase);
+        round2(first * (32 - phase) + at(base + 1) * phase, 5)
     }
+}
+
+pub(super) fn predict(n: &Neighbors<'_>, angle: i32, out: &mut [i32]) {
+    let above = Edge::new(n, angle, true);
+    let left = Edge::new(n, angle, false);
+    let d = Direction::new(angle, above.up, left.up, n.r.w, n.r.h);
+    let (a, l) = (above.prepare(n), left.prepare(n));
+    for (i, v) in out.iter_mut().enumerate() {
+        let (top, base, phase) = d.project((i / n.r.w) as i32, (i % n.r.w) as i32);
+        let src = if top { &a } else { &l };
+        *v = interpolate(base, phase, |k| src[(k + 2) as usize]);
+    }
+}
+
+pub(super) fn inspect(
+    n: &Neighbors<'_>,
+    angle: i32,
+    x: usize,
+    y: usize,
+    emit: &mut impl FnMut(Read),
+) -> (i32, PredictionDetail) {
+    let above = Edge::new(n, angle, true);
+    let left = Edge::new(n, angle, false);
+    let d = Direction::new(angle, above.up, left.up, n.r.w, n.r.h);
+    let (top, base, phase) = d.project(y as i32, x as i32);
+    let edge = if top { above } else { left };
+    let value = interpolate(base, phase, |k| edge.tap(n, k, emit));
+    (value, PredictionDetail::Directional { angle, top, phase })
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ mod tables;
 mod warp;
 
 use super::{
-    Frame, Plane,
+    Frame, Plane, Read, Tap,
     frame::Area,
     intra::{self, round2},
     reconstruct::{Context, Neighbors},
@@ -15,7 +15,7 @@ use super::{
         COMPOUND_AVERAGE, COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_WEDGE, Leaf, Mv, TileError,
     },
 };
-pub use warp::Warp;
+use warp::Warp;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Prediction {
@@ -183,7 +183,7 @@ impl Prediction {
         self.position(x, y).map(|v| v >> 10)
     }
 
-    pub fn kernel(&self, x: usize, y: usize) -> Kernel {
+    fn kernel(&self, x: usize, y: usize) -> Kernel {
         if let Some(warp) = self.warp {
             return warp.kernel(
                 [self.area.x, self.area.y],
@@ -202,17 +202,36 @@ impl Prediction {
 
     #[inline]
     fn sample(&self, src: &Plane, x: usize, y: usize) -> i32 {
+        self.sample_with(src, x, y, |_| {})
+    }
+
+    #[inline]
+    pub(super) fn sample_with(
+        &self,
+        src: &Plane,
+        x: usize,
+        y: usize,
+        mut emit: impl FnMut(Read),
+    ) -> i32 {
         let [r0, r1, post] = self.shifts;
         let [mx, my] = self.last;
+        let mut tap = |u: i64, v: i64, h: i32, w: i32| {
+            let at = (u.clamp(0, mx) as usize, v.clamp(0, my) as usize);
+            let value = src.at(at.0, at.1);
+            emit(Read::sample(
+                at,
+                (u as i32, v as i32),
+                Tap::Fir([h as i16, w as i16]),
+                value,
+            ));
+            i32::from(value)
+        };
         // At integer phase a regular filter is a single tap of 128 in
         // each direction. Compound prediction retains the fractional bits.
         if self.warp.is_none() {
             let [u, v] = self.position(x, y);
             if ((u | v) >> 6) & 15 == 0 {
-                return i32::from(src.at(
-                    (u >> 10).clamp(0, mx) as usize,
-                    (v >> 10).clamp(0, my) as usize,
-                )) << post;
+                return tap(u >> 10, v >> 10, 128, 128) << post;
             }
         }
         let k = self.kernel(x, y);
@@ -222,18 +241,31 @@ impl Prediction {
             if vertical == 0 {
                 continue;
             }
-            let y = (cy + j as i64 - 3).clamp(0, my) as usize;
+            let y = cy + j as i64 - 3;
             let mut line = 0;
-            for (i, &tap) in k.horizontal[j].iter().enumerate() {
-                if tap != 0 {
-                    let x = (cx + i as i64 - 3).clamp(0, mx) as usize;
-                    line += tap * i32::from(src.at(x, y));
+            for (i, &horizontal) in k.horizontal[j].iter().enumerate() {
+                if horizontal != 0 {
+                    line += horizontal * tap(cx + i as i64 - 3, y, horizontal, vertical);
                 }
             }
             sum += vertical * round2(line, r0);
         }
         round2(sum, r1)
     }
+}
+
+pub(super) fn compound_bits(kind: u8) -> Option<u32> {
+    match kind {
+        COMPOUND_AVERAGE => Some(1),
+        COMPOUND_DISTANCE => Some(4),
+        COMPOUND_DIFFWTD | COMPOUND_WEDGE => Some(6),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(super) fn blend(a: i32, b: i32, weight: i32, bits: u32, post: u32) -> i32 {
+    round2(weight * a + ((1 << bits) - weight) * b, post + bits)
 }
 
 fn record(ctx: &mut Context<'_>, prediction: Prediction) {
@@ -330,8 +362,9 @@ fn region(
     weights: &mut [u8],
 ) -> Result<(), TileError> {
     let first = Prediction::new(ctx, b, area, 0, None)?;
-    let other = if b.compound.is_some() {
-        Some(Prediction::new(ctx, b, area, 1, None)?)
+    let other = if let Some(kind) = b.compound {
+        let bits = compound_bits(kind).ok_or(TileError::Invalid("unknown compound type"))?;
+        Some((Prediction::new(ctx, b, area, 1, None)?, bits))
     } else {
         None
     };
@@ -339,18 +372,18 @@ fn region(
     let bits = ctx.result.frame.bit_depth;
     let max = (1 << bits) - 1;
     record(ctx, first);
-    if let Some(second) = other {
+    if let Some((second, _)) = other {
         record(ctx, second);
     }
-    let dist = if b.compound == Some(COMPOUND_DISTANCE) {
-        mask::distance(ctx, b)
-    } else {
-        0
+    let constant_weight = match b.compound {
+        Some(COMPOUND_DISTANCE) => Some(mask::distance(ctx, b)),
+        Some(COMPOUND_AVERAGE) => Some(1),
+        _ => None,
     };
     let mut intra = Vec::new();
     if let Some(mode) = b.interintra {
         intra.resize(area.w * area.h, 0);
-        intra::inter_intra(&ctx.result.frame, ctx.header, b, area, mode, &mut intra);
+        intra::inter_intra(&ctx.result.frame, b, area, mode, &mut intra);
     }
     let frame = &mut ctx.result.frame;
     let stride = frame.planes[area.plane].stride;
@@ -360,35 +393,20 @@ fn region(
             let a = first.sample(source(frame, ctx.references, &first), u, v);
             let mut second = 0;
             let mut weight = 0;
-            let sample = if let Some(p) = other {
+            let sample = if let Some((p, denominator)) = other {
                 second = p.sample(source(frame, ctx.references, &p), u, v);
-                let denominator = match b.compound {
-                    Some(COMPOUND_AVERAGE) => {
-                        weight = 1;
-                        1
+                weight = constant_weight.unwrap_or_else(|| {
+                    if area.plane == 0 && b.compound == Some(COMPOUND_DIFFWTD) {
+                        weights[y * area.w + x] = mask::difference(
+                            a,
+                            second,
+                            u32::from(bits - 8) + post,
+                            b.mask_type != 0,
+                        ) as u8;
                     }
-                    Some(COMPOUND_DISTANCE) => {
-                        weight = dist;
-                        4
-                    }
-                    Some(COMPOUND_WEDGE | COMPOUND_DIFFWTD) => {
-                        if area.plane == 0 && b.compound == Some(COMPOUND_DIFFWTD) {
-                            weights[y * area.w + x] = mask::difference(
-                                a,
-                                second,
-                                u32::from(bits - 8) + post,
-                                b.mask_type != 0,
-                            ) as u8;
-                        }
-                        weight = mask::at(weights, area, x, y);
-                        6
-                    }
-                    _ => return Err(TileError::Invalid("unknown compound type")),
-                };
-                round2(
-                    weight * a + ((1 << denominator) - weight) * second,
-                    post + denominator,
-                )
+                    mask::at(weights, area, x, y)
+                });
+                blend(a, second, weight, denominator, post)
             } else if let Some(mode) = b.interintra {
                 second = intra[y * area.w + x];
                 weight = if b.wedge_index.is_some() {
@@ -396,10 +414,7 @@ fn region(
                 } else {
                     mask::intra(area, mode, x, y)
                 };
-                round2(
-                    (64 - weight) * round2(a, post).clamp(0, max) + weight * second,
-                    6,
-                )
+                blend(second, round2(a, post).clamp(0, max), weight, 6, 0)
             } else {
                 round2(a, post)
             };
@@ -488,11 +503,7 @@ fn overlap(
                             .overlap_weight(x, y)
                             .ok_or(TileError::Invalid("overlap mask extent"))?;
                         let prev = i32::from(dst.at(x, y));
-                        dst.set(
-                            x,
-                            y,
-                            round2(prev * weight + value * (64 - weight), 6) as u16,
-                        );
+                        dst.set(x, y, blend(prev, value, weight, 6, 0) as u16);
                     }
                 }
                 remaining -= 1;

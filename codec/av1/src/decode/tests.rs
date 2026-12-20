@@ -60,6 +60,64 @@ fn red(unit: &Unit) {
 }
 
 #[test]
+fn prediction_uses_the_retained_sources_and_rejects_inconsistent_observations() {
+    use super::{PredictionError, Tap};
+    let mut decoder = decoder(SEQ);
+    let mut key = read(&mut decoder, KEY)
+        .unwrap()
+        .unwrap()
+        .inspection
+        .unwrap();
+    let key_reads = key.prediction(0, 0, 0).unwrap();
+    assert_eq!(key_reads.len(), 1);
+    assert_eq!(key_reads[0].reads.len(), 1);
+    let fallback = key_reads[0].reads[0];
+    assert_eq!(
+        (fallback.tap, fallback.at, fallback.value),
+        (Tap::Center, None, 128)
+    );
+    assert!(matches!(
+        key.prediction(1, 8, 0),
+        Err(PredictionError::OutsidePicture)
+    ));
+    assert!(matches!(
+        key.prediction(3, 0, 0),
+        Err(PredictionError::OutsidePicture)
+    ));
+    key.samples.as_mut().unwrap().reconstruction.cells[0][0].prediction ^= 1;
+    assert!(matches!(
+        key.prediction(0, 0, 0),
+        Err(PredictionError::Mismatch)
+    ));
+    let mut inter = read(&mut decoder, INTER)
+        .unwrap()
+        .unwrap()
+        .inspection
+        .unwrap();
+    for (plane, value) in [81, 90, 240].into_iter().enumerate() {
+        let inputs = inter.prediction(plane, 3, 4).unwrap();
+        let source = inputs[0].source.as_ref().unwrap();
+        assert!(source.slot.is_some());
+        assert_eq!(inputs[0].prediction, Some(value));
+        let tap = inputs[0].reads[0];
+        assert_eq!(
+            (tap.at, tap.value, tap.tap),
+            (Some((3, 4)), value, Tap::Fir([128, 128]))
+        );
+    }
+    inter.samples.as_mut().unwrap().references.fill(None);
+    assert!(matches!(
+        inter.prediction(0, 3, 4),
+        Err(PredictionError::MissingReference)
+    ));
+    inter.samples = None;
+    assert!(matches!(
+        inter.prediction(0, 3, 4),
+        Err(PredictionError::Unavailable)
+    ));
+}
+
+#[test]
 fn split_buffers_and_inspection_commit_the_same_reference_chain() {
     let mut plain = decoder(SEQ);
     let mut trace = decoder(SEQ);

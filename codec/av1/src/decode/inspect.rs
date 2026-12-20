@@ -26,17 +26,17 @@ pub struct Cell {
     pub residual: i32,
     pub prediction: u16,
     /// Filter outputs before rounding to the native sample depth.
-    pub inter: [i32; 2],
-    pub weight: u8,
-    pub palette_index: u8,
-    pub palette_value: u16,
+    pub(super) inter: [i32; 2],
+    pub(super) weight: u8,
+    pub(super) palette_index: u8,
+    pub(super) palette_value: u16,
 }
 
 #[derive(Debug)]
 pub struct Samples {
     pub before: Frame,
     pub stages: Stages,
-    pub references: [Option<Arc<Frame>>; 8],
+    pub(super) references: [Option<Arc<Frame>>; 8],
     pub reconstruction: Recording,
 }
 
@@ -113,7 +113,7 @@ impl Recording {
         true
     }
 
-    pub fn predictions(&self, block: usize) -> Option<&[Prediction]> {
+    pub(super) fn predictions(&self, block: usize) -> Option<&[Prediction]> {
         self.predictions.get(self.blocks.get(block)?.clone())
     }
 }

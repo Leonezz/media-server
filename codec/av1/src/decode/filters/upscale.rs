@@ -1,7 +1,11 @@
 //! Q14 horizontal sampling and phases from AV1 §7.16. Inspection uses
 //! the same kernel as reconstruction, including the last padded column.
 
-use super::{Frame, FrameHeader, TileError, check_cancelled, clip, tables::UPSCALE_FILTER};
+use super::{
+    super::{Plane, PredictionError, Read, Samples, Tap},
+    Frame, FrameHeader, TileError, check_cancelled, clip,
+    tables::UPSCALE_FILTER,
+};
 
 const SCALE: i64 = 1 << 14;
 
@@ -60,6 +64,71 @@ impl Upscale {
         let phase = ((pos >> 8) & 63) as usize;
         (pos >> 14, phase, UPSCALE_FILTER[phase])
     }
+
+    fn sample(
+        self,
+        src: &Plane,
+        depth: u8,
+        x: u32,
+        y: usize,
+        mut emit: impl FnMut(usize, Read),
+    ) -> u16 {
+        let (base, _, taps) = self.kernel(x);
+        let mut sum = 0;
+        for (k, &weight) in taps.iter().enumerate() {
+            let want = base + k as i64 - 3;
+            let col = want.clamp(0, self.last) as usize;
+            let value = src.at(col, y);
+            emit(
+                k,
+                Read::sample(
+                    (col, y),
+                    (want as i32, y as i32),
+                    Tap::Fir([weight as i16, 1]),
+                    value,
+                ),
+            );
+            sum += i32::from(value) * weight;
+        }
+        clip((sum + 64) >> 7, depth)
+    }
+
+    /// Verify the horizontal filter against the preserved post-resampling
+    /// surface, before restoration and display-only film grain.
+    pub fn reads(
+        self,
+        samples: &Samples,
+        plane: usize,
+        x: u32,
+        y: u32,
+    ) -> Result<[Read; 8], PredictionError> {
+        use PredictionError::*;
+        let stages = &samples.stages;
+        let before = stages
+            .enhanced
+            .as_deref()
+            .or(stages.deblocked.as_deref())
+            .unwrap_or(&samples.before);
+        let src = before.planes.get(plane).ok_or(OutsidePicture)?;
+        let dst = &stages.upscaled.as_deref().ok_or(Unavailable)?.planes[plane];
+        let y = y as usize;
+        if x as usize >= dst.width || y >= dst.height {
+            return Err(OutsidePicture);
+        }
+        if self.width != src.width as i64
+            || self.output != dst.width as i64
+            || self.last as usize >= src.stride
+            || y >= src.height
+        {
+            return Err(Mismatch);
+        }
+        let mut reads = [Read::fallback(Tap::Kernel, 0); 8];
+        let value = self.sample(src, before.bit_depth, x, y, |k, read| reads[k] = read);
+        if value != dst.at(x as usize, y) {
+            return Err(Mismatch);
+        }
+        Ok(reads)
+    }
 }
 
 pub(super) fn run(
@@ -73,16 +142,11 @@ pub(super) fn run(
         for y in 0..out.height {
             check_cancelled(cancelled)?;
             for x in 0..out.width {
-                let (base, _, taps) = scale.kernel(x as u32);
-                let sum: i32 = taps
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &weight)| {
-                        let col = (base + k as i64 - 3).clamp(0, scale.last) as usize;
-                        i32::from(input.at(col, y)) * weight
-                    })
-                    .sum();
-                out.set(x, y, clip((sum + 64) >> 7, src.bit_depth));
+                out.set(
+                    x,
+                    y,
+                    scale.sample(input, src.bit_depth, x as u32, y, |_, _| {}),
+                );
             }
         }
     }

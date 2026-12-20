@@ -144,7 +144,7 @@ impl Context<'_> {
         let depth = picture.bit_depth;
         let capture = &mut self.result.recording;
         if !b.inter {
-            intra::predict(picture, self.header, b, tx, predictor, capture.as_mut())?;
+            intra::predict(picture, b, tx, predictor, capture.as_mut())?;
         }
         let surface = &mut picture.planes[plane];
         if b.inter && levels.is_empty() && capture.is_none() {

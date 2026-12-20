@@ -6,33 +6,31 @@ mod directional;
 mod tables;
 
 use super::{
-    Frame,
+    Contributor, Frame, Plane, PredictionDetail, PredictionError, Read, Tap,
     frame::Area,
     inspect::Recording,
+    probe::Probe,
     tiles::{Edges, Leaf, TileError, Transform},
 };
-use crate::headers::FrameHeader;
+use tables::{INTRA_FILTER_TAPS, MODE_TO_ANGLE};
 
-pub use directional::{Direction, edge_filter_strength, use_upsample};
-pub use tables::{INTRA_EDGE_KERNEL, INTRA_FILTER_TAPS, MODE_TO_ANGLE};
+const DC_PRED: u8 = 0;
+const V_PRED: u8 = 1;
+const H_PRED: u8 = 2;
+const D67_PRED: u8 = 8;
+const SMOOTH_PRED: u8 = 9;
+const SMOOTH_V_PRED: u8 = 10;
+const SMOOTH_H_PRED: u8 = 11;
+const UV_CFL_PRED: u8 = 13;
+const II_DC_PRED: u8 = 0;
+const II_V_PRED: u8 = 1;
+const II_H_PRED: u8 = 2;
 
-pub const DC_PRED: u8 = 0;
-pub const V_PRED: u8 = 1;
-pub const H_PRED: u8 = 2;
-pub const D67_PRED: u8 = 8;
-pub const SMOOTH_PRED: u8 = 9;
-pub const SMOOTH_V_PRED: u8 = 10;
-pub const SMOOTH_H_PRED: u8 = 11;
-pub const UV_CFL_PRED: u8 = 13;
-pub const II_DC_PRED: u8 = 0;
-pub const II_V_PRED: u8 = 1;
-pub const II_H_PRED: u8 = 2;
-
-pub fn round2(v: i32, bits: u32) -> i32 {
+pub(super) fn round2(v: i32, bits: u32) -> i32 {
     (v + ((1 << bits) >> 1)) >> bits
 }
 
-pub fn round2_signed(v: i32, bits: u32) -> i32 {
+fn round2_signed(v: i32, bits: u32) -> i32 {
     if v < 0 {
         -round2(-v, bits)
     } else {
@@ -40,7 +38,7 @@ pub fn round2_signed(v: i32, bits: u32) -> i32 {
     }
 }
 
-pub fn sm_weights(log2: u32) -> &'static [i32] {
+fn sm_weights(log2: u32) -> &'static [i32] {
     match log2 {
         2 => &tables::SM4,
         3 => &tables::SM8,
@@ -51,158 +49,239 @@ pub fn sm_weights(log2: u32) -> &'static [i32] {
     }
 }
 
-struct Neighbors {
-    w: usize,
-    h: usize,
+struct Neighbors<'a> {
+    plane: &'a Plane,
+    r: Area,
     max: i32,
     extent: [usize; 2],
     edges: Edges,
-    above: [i32; 128],
-    left: [i32; 128],
-    corner: i32,
 }
 
-impl Neighbors {
-    fn new(frame: &Frame, header: &FrameHeader, r: Area, edges: Edges) -> Self {
-        let Area { plane, x, y, w, h } = r;
-        let p = &frame.planes[plane];
-        let sub = usize::from(plane > 0);
+impl<'a> Neighbors<'a> {
+    fn new(frame: &'a Frame, r: Area, edges: Edges) -> Self {
+        let sub = usize::from(r.plane > 0);
+        // A coding edge ends at the padded mi boundary, not the visible
+        // width or the implementation's wider surface allocation.
         let extent = [
-            ((header.mi_cols * 4) >> sub).saturating_sub(x),
-            ((header.mi_rows * 4) >> sub).saturating_sub(y),
+            (frame.width.next_multiple_of(8) >> sub).saturating_sub(r.x),
+            (frame.height.next_multiple_of(8) >> sub).saturating_sub(r.y),
         ];
-        let middle = 1 << (frame.bit_depth - 1);
-        let mut above = [middle - 1; 128];
-        let mut left = [middle + 1; 128];
-        let have_above = edges.above && y > 0;
-        let have_left = edges.left && x > 0;
-        if have_above {
-            let end = (w << usize::from(edges.top_right))
-                .min(extent[0])
-                .saturating_sub(1);
-            for (i, val) in above[..w + h].iter_mut().enumerate() {
-                *val = i32::from(p.at(x + i.min(end), y - 1));
-            }
-        }
-        if have_left {
-            let end = (h << usize::from(edges.bottom_left))
-                .min(extent[1])
-                .saturating_sub(1);
-            for (i, val) in left[..w + h].iter_mut().enumerate() {
-                *val = i32::from(p.at(x - 1, y + i.min(end)));
-            }
-        }
-        let corner = match (have_left, have_above) {
-            (true, true) => i32::from(p.at(x - 1, y - 1)),
-            (true, false) => {
-                above.fill(left[0]);
-                left[0]
-            }
-            (false, true) => {
-                left.fill(above[0]);
-                above[0]
-            }
-            (false, false) => middle,
-        };
         Self {
-            w,
-            h,
-            max: 2 * middle - 1,
+            plane: &frame.planes[r.plane],
+            r,
+            max: (1 << frame.bit_depth) - 1,
             extent,
             edges,
-            above,
-            left,
-            corner,
         }
     }
 
-    fn dc(&self) -> i32 {
-        let w = if self.edges.above { self.w } else { 0 };
-        let h = if self.edges.left { self.h } else { 0 };
+    // Index -1 denotes the shared corner. The requested coordinate survives
+    // clamping, including a fallback to the opposite edge at a tile boundary.
+    fn edge(&self, top: bool, k: i32, emit: &mut impl FnMut(Read)) -> i32 {
+        let Area { x, y, w, h, .. } = self.r;
+        let e = self.edges;
+        let above = e.above && y > 0;
+        let left = e.left && x > 0;
+        let want = if top {
+            (x as i32 + k, y as i32 - 1)
+        } else {
+            (x as i32 - 1, y as i32 + k)
+        };
+        let (tap, at) = if k < 0 && above && left {
+            (Tap::Corner, (x - 1, y - 1))
+        } else if above && (top || !left) {
+            let end = (w << usize::from(e.top_right))
+                .min(self.extent[0])
+                .saturating_sub(1);
+            (
+                Tap::Top,
+                (
+                    x + if top { (k.max(0) as usize).min(end) } else { 0 },
+                    y - 1,
+                ),
+            )
+        } else if left {
+            let end = (h << usize::from(e.bottom_left))
+                .min(self.extent[1])
+                .saturating_sub(1);
+            (
+                Tap::Left,
+                (
+                    x - 1,
+                    y + if top { 0 } else { (k.max(0) as usize).min(end) },
+                ),
+            )
+        } else {
+            let middle = (self.max + 1) >> 1;
+            let (role, value) = if k < 0 {
+                (Tap::Corner, middle)
+            } else if top {
+                (Tap::Top, middle - 1)
+            } else {
+                (Tap::Left, middle + 1)
+            };
+            emit(Read::fallback(role, value));
+            return value;
+        };
+        let value = self.plane.at(at.0, at.1);
+        emit(Read::sample(at, want, tap, value));
+        i32::from(value)
+    }
+
+    fn dc(&self, emit: &mut impl FnMut(Read)) -> i32 {
+        let w = if self.edges.above { self.r.w } else { 0 };
+        let h = if self.edges.left { self.r.h } else { 0 };
         let count = (w + h) as i32;
         if count == 0 {
-            return (self.max + 1) >> 1;
+            let middle = (self.max + 1) >> 1;
+            emit(Read::fallback(Tap::Center, middle));
+            return middle;
         }
-        let sum: i32 = self.above[..w].iter().chain(&self.left[..h]).sum();
+        let mut sum = 0;
+        for i in 0..w {
+            sum += self.edge(true, i as i32, emit);
+        }
+        for i in 0..h {
+            sum += self.edge(false, i as i32, emit);
+        }
         (sum + count / 2) / count
+    }
+
+    fn spatial(&self, mode: u8, x: usize, y: usize, emit: &mut impl FnMut(Read)) -> i32 {
+        let Area { w, h, .. } = self.r;
+        if (SMOOTH_PRED..=SMOOTH_H_PRED).contains(&mode) {
+            let mut sum = 0;
+            if mode != SMOOTH_H_PRED {
+                let weight = sm_weights(h.ilog2())[y];
+                sum += weight * self.edge(true, x as i32, emit)
+                    + (256 - weight) * self.edge(false, h as i32 - 1, emit);
+            }
+            if mode != SMOOTH_V_PRED {
+                let weight = sm_weights(w.ilog2())[x];
+                sum += weight * self.edge(false, y as i32, emit)
+                    + (256 - weight) * self.edge(true, w as i32 - 1, emit);
+            }
+            return round2(sum, if mode == SMOOTH_PRED { 9 } else { 8 });
+        }
+        let left = self.edge(false, y as i32, emit);
+        let top = self.edge(true, x as i32, emit);
+        let corner = self.edge(true, -1, emit);
+        let estimate = left + top - corner;
+        [left, top, corner]
+            .into_iter()
+            .min_by_key(|&v| (estimate - v).abs())
+            .unwrap()
     }
 
     fn predict(&self, mode: u8, delta: i8, out: &mut [i32]) {
         match mode {
-            DC_PRED | UV_CFL_PRED => out.fill(self.dc()),
-            V_PRED..=D67_PRED => {
-                let angle = MODE_TO_ANGLE[mode as usize] + 3 * i32::from(delta);
-                directional::predict(self, angle, out);
-            }
-            SMOOTH_PRED..=SMOOTH_H_PRED => {
-                let vertical = sm_weights(self.h.ilog2());
-                let horizontal = sm_weights(self.w.ilog2());
-                for (i, v) in out.iter_mut().enumerate() {
-                    let (x, y) = (i % self.w, i / self.w);
-                    let a =
-                        vertical[y] * self.above[x] + (256 - vertical[y]) * self.left[self.h - 1];
-                    let b = horizontal[x] * self.left[y]
-                        + (256 - horizontal[x]) * self.above[self.w - 1];
-                    *v = match mode {
-                        SMOOTH_V_PRED => round2(a, 8),
-                        SMOOTH_H_PRED => round2(b, 8),
-                        _ => round2(a + b, 9),
-                    };
-                }
-            }
+            DC_PRED | UV_CFL_PRED => out.fill(self.dc(&mut |_| {})),
+            V_PRED..=D67_PRED => directional::predict(self, angle(mode, delta), out),
             _ => {
                 for (i, v) in out.iter_mut().enumerate() {
-                    let l = self.left[i / self.w];
-                    let t = self.above[i % self.w];
-                    let estimate = l + t - self.corner;
-                    *v = [l, t, self.corner]
-                        .into_iter()
-                        .min_by_key(|&s| (estimate - s).abs())
-                        .unwrap();
+                    *v = self.spatial(mode, i % self.r.w, i / self.r.w, &mut |_| {});
                 }
             }
         }
     }
 
+    // The seven filter inputs are shared within a 4×2 patch. Interior
+    // samples come from earlier predictions, before adding any residual.
+    fn filter_inputs(
+        &self,
+        x: usize,
+        y: usize,
+        prior: impl Fn(usize, usize) -> i32,
+        weights: &[i32; 7],
+        emit: &mut impl FnMut(Read),
+    ) -> [i32; 7] {
+        let (col, row) = ((x & !3) as i32, (y & !1) as i32);
+        std::array::from_fn(|k| {
+            if weights[k] == 0 {
+                return 0;
+            }
+            let (a, b) = if k < 5 {
+                (col + k as i32 - 1, row - 1)
+            } else {
+                (col - 1, row + k as i32 - 5)
+            };
+            if b < 0 {
+                self.edge(true, a, emit)
+            } else if a < 0 {
+                self.edge(false, b, emit)
+            } else {
+                let (u, v) = (a as usize, b as usize);
+                let value = prior(u, v);
+                let at = (self.r.x + u, self.r.y + v);
+                emit(Read::sample(
+                    at,
+                    (at.0 as i32, at.1 as i32),
+                    Tap::Kernel,
+                    value as u16,
+                ));
+                value
+            }
+        })
+    }
+
+    fn filtered(&self, weights: &[i32; 7], values: [i32; 7]) -> i32 {
+        let sum = weights.iter().zip(values).map(|(&w, v)| w * v).sum();
+        round2_signed(sum, 4).clamp(0, self.max)
+    }
+
     fn recursive(&self, mode: u8, out: &mut [i32]) {
-        for y in (0..self.h).step_by(2) {
-            for x in (0..self.w).step_by(4) {
-                // Five values on the row above and two to the left of
-                // this 4×2 patch. Interior taps use earlier predictions.
-                let mut values = [0; 7];
-                values[0] = match (x, y) {
-                    (0, 0) => self.corner,
-                    (_, 0) => self.above[x - 1],
-                    (0, _) => self.left[y - 1],
-                    _ => out[(y - 1) * self.w + x - 1],
-                };
-                for j in 0..4 {
-                    values[1 + j] = if y == 0 {
-                        self.above[x + j]
-                    } else {
-                        out[(y - 1) * self.w + x + j]
-                    };
-                }
-                for i in 0..2 {
-                    values[5 + i] = if x == 0 {
-                        self.left[y + i]
-                    } else {
-                        out[(y + i) * self.w + x - 1]
-                    };
-                }
+        for y in (0..self.r.h).step_by(2) {
+            for x in (0..self.r.w).step_by(4) {
+                let values =
+                    self.filter_inputs(x, y, |u, v| out[v * self.r.w + u], &[1; 7], &mut |_| {});
                 for (k, weights) in INTRA_FILTER_TAPS[mode as usize].iter().enumerate() {
-                    let sum = weights.iter().zip(values).map(|(&w, v)| w * v).sum();
-                    out[(y + k / 4) * self.w + x + k % 4] =
-                        round2_signed(sum, 4).clamp(0, self.max);
+                    out[(y + k / 4) * self.r.w + x + k % 4] = self.filtered(weights, values);
                 }
             }
         }
     }
 }
 
+fn angle(mode: u8, delta: i8) -> i32 {
+    MODE_TO_ANGLE[mode as usize] + 3 * i32::from(delta)
+}
+
+// Return the Q3 transform mean and expose each 2x2 input at the time it
+// is read. Reconstruction stores the sums, inspection keeps the selected
+// one and its sources, without materializing another predictor surface.
+fn luma(
+    frame: &Frame,
+    r: Area,
+    edges: Edges,
+    mut sample: impl FnMut(usize, i32),
+    mut emit: impl FnMut(usize, Read),
+) -> i32 {
+    let [mx, my] = edges.max_luma.map(|v| v.saturating_sub(2) as usize);
+    let mut total = 0;
+    for i in 0..r.w * r.h {
+        let (x, y) = (2 * (r.x + i % r.w), 2 * (r.y + i / r.w));
+        let mut sum = 0;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let at = (x.min(mx) + dx, y.min(my) + dy);
+                let value = frame.planes[0].at(at.0, at.1);
+                let want = ((x + dx) as i32, (y + dy) as i32);
+                emit(i, Read::sample(at, want, Tap::Kernel, value));
+                sum += 2 * i32::from(value);
+            }
+        }
+        sample(i, sum);
+        total += sum;
+    }
+    round2(total, r.w.ilog2() + r.h.ilog2())
+}
+
+fn cfl_delta(alpha: i32, sample: i32, mean: i32) -> i32 {
+    round2_signed(alpha * (sample - mean), 6)
+}
+
 pub(super) fn predict(
     frame: &Frame,
-    header: &FrameHeader,
     b: &Leaf,
     tx: &Transform,
     out: &mut [i32],
@@ -234,28 +313,15 @@ pub(super) fn predict(
         }
         return Ok(());
     }
-    let neighbors = Neighbors::new(frame, header, r, tx.edges);
+    let neighbors = Neighbors::new(frame, r, tx.edges);
     if let Some(mode) = b.filter_intra.filter(|_| plane == 0) {
         neighbors.recursive(mode, out);
     } else if plane > 0 && b.modes[sub] == UV_CFL_PRED {
-        let luma = &frame.planes[0];
-        let [mx, my] = tx.edges.max_luma.map(|v| v.saturating_sub(2) as usize);
-        let mut total = 0;
-        for (i, v) in out.iter_mut().enumerate() {
-            let x = (2 * (r.x + i % r.w)).min(mx);
-            let y = (2 * (r.y + i / r.w)).min(my);
-            *v = 2
-                * (i32::from(luma.at(x, y))
-                    + i32::from(luma.at(x + 1, y))
-                    + i32::from(luma.at(x, y + 1))
-                    + i32::from(luma.at(x + 1, y + 1)));
-            total += *v;
-        }
-        let average = round2(total, r.w.ilog2() + r.h.ilog2());
+        let average = luma(frame, r, tx.edges, |i, sum| out[i] = sum, |_, _| {});
         let alpha = i32::from(b.cfl[plane - 1]);
-        let dc = neighbors.dc();
+        let dc = neighbors.dc(&mut |_| {});
         for v in out {
-            *v = (dc + round2_signed(alpha * (*v - average), 6)).clamp(0, neighbors.max);
+            *v = (dc + cfl_delta(alpha, *v, average)).clamp(0, neighbors.max);
         }
     } else {
         neighbors.predict(b.modes[sub], b.angles[sub], out);
@@ -263,30 +329,119 @@ pub(super) fn predict(
     Ok(())
 }
 
-pub(super) fn inter_intra(
-    frame: &Frame,
-    header: &FrameHeader,
-    b: &Leaf,
-    region: Area,
-    kind: u8,
-    out: &mut [i32],
-) {
-    let [left, above] = b.available[usize::from(region.plane != 0)];
-    let neighbors = Neighbors::new(
-        frame,
-        header,
-        region,
-        Edges {
-            left,
-            above,
-            ..Default::default()
-        },
-    );
+fn inter_mode(b: &Leaf, plane: usize, kind: u8) -> (u8, Edges) {
+    let [left, above] = b.available[usize::from(plane != 0)];
+    let edges = Edges {
+        left,
+        above,
+        ..Default::default()
+    };
     let mode = match kind {
         II_DC_PRED => DC_PRED,
         II_V_PRED => V_PRED,
         II_H_PRED => H_PRED,
         _ => SMOOTH_PRED,
     };
-    neighbors.predict(mode, 0, out);
+    (mode, edges)
+}
+
+pub(super) fn inter_intra(frame: &Frame, b: &Leaf, region: Area, kind: u8, out: &mut [i32]) {
+    let (mode, edges) = inter_mode(b, region.plane, kind);
+    Neighbors::new(frame, region, edges).predict(mode, 0, out);
+}
+
+pub(super) fn inspect(p: &Probe<'_>, expected: i32) -> Result<Vec<Contributor>, PredictionError> {
+    let (b, plane) = (p.block, p.plane);
+    let sub = usize::from(plane != 0);
+    let (r, mode, edges, delta) = if let Some(kind) = b.interintra {
+        let (mode, edges) = inter_mode(b, plane, kind);
+        (Area::block(b, plane), mode, edges, 0)
+    } else {
+        (
+            Area::transform(p.tx),
+            b.modes[sub],
+            p.tx.edges,
+            b.angles[sub],
+        )
+    };
+    let frame = &p.samples.before;
+    let n = Neighbors::new(frame, r, edges);
+    let (x, y) = (p.x - r.x, p.y - r.y);
+    let mut input = Contributor::new(plane);
+    let mut emit = |read| {
+        if !input.reads.contains(&read) {
+            input.reads.push(read);
+        }
+    };
+    let mut extra = None;
+    let value = if !b.inter && b.palette[sub] != 0 {
+        let index = p.cell.palette_index;
+        if index >= b.palette[sub] {
+            return Err(PredictionError::Mismatch);
+        }
+        let value = p.cell.palette_value;
+        input.detail = PredictionDetail::Palette { index, value };
+        i32::from(value)
+    } else if plane == 0
+        && let Some(idx) = b.filter_intra
+    {
+        let weights = &INTRA_FILTER_TAPS[idx as usize][y % 2 * 4 + x % 4];
+        input.detail = PredictionDetail::FilterIntra(*weights);
+        let prior = |u, v| {
+            let index: usize = (r.y + v) * n.plane.stride + r.x + u;
+            i32::from(p.samples.reconstruction.cells[plane][index].prediction)
+        };
+        let values = n.filter_inputs(x, y, prior, weights, &mut emit);
+        n.filtered(weights, values)
+    } else if plane > 0 && mode == UV_CFL_PRED {
+        let dc = n.dc(&mut emit);
+        input.detail = PredictionDetail::ChromaDc(dc);
+        let mut src = Contributor::new(0);
+        src.reads.reserve_exact(4 * r.w * r.h);
+        let selected_index = y * r.w + x;
+        let mut selected = 0;
+        let mean = luma(
+            frame,
+            r,
+            edges,
+            |i, sum| {
+                if i == selected_index {
+                    selected = sum;
+                }
+            },
+            |i, mut read| {
+                if i == selected_index {
+                    read.tap = Tap::Center;
+                }
+                src.reads.push(read);
+            },
+        );
+        let alpha = i32::from(b.cfl[plane - 1]);
+        let delta = cfl_delta(alpha, selected, mean);
+        src.reads.rotate_left(4 * selected_index);
+        src.detail = PredictionDetail::Luma {
+            alpha,
+            selected,
+            mean,
+            delta,
+        };
+        extra = Some(src);
+        (dc + delta).clamp(0, n.max)
+    } else {
+        match mode {
+            DC_PRED => n.dc(&mut emit),
+            V_PRED..=D67_PRED => {
+                let (value, detail) = directional::inspect(&n, angle(mode, delta), x, y, &mut emit);
+                input.detail = detail;
+                value
+            }
+            _ => n.spatial(mode, x, y, &mut emit),
+        }
+    };
+    if value != expected {
+        return Err(PredictionError::Mismatch);
+    }
+    let mut result = vec![input];
+    result.extend(extra);
+    Ok(result)
 }

@@ -1,5 +1,5 @@
 use analyzer_playback::{
-    dependencies::{Point, ReadRole, SampleRead},
+    dependencies::Point,
     model::BlockRect,
     reconstruction::{
         Component, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
@@ -11,7 +11,7 @@ use codec_av1::decode::{
     tiles::{self, Leaf},
 };
 
-use super::{Map, mode, transform};
+use super::{Map, mode, predict, transform};
 
 const TX_NAMES: [&str; 16] = [
     "DCT_DCT",
@@ -87,38 +87,12 @@ fn upscale(
     scale: Upscale,
     stage: usize,
 ) -> Result<Resampling, EvidenceError> {
-    let before = samples
-        .stages
-        .enhanced
-        .as_deref()
-        .or(samples.stages.deblocked.as_deref())
-        .unwrap_or(&samples.before);
-    let p = &before.planes[plane];
-    let (base, _, taps) = scale.kernel(point.0);
-    let mut reads = Vec::with_capacity(8);
-    let mut sum = 0i32;
-    for (j, &t) in taps.iter().enumerate() {
-        let want = base + j as i64 - 3;
-        let x = want.clamp(0, scale.last);
-        let value = p.at(x as usize, point.1 as usize);
-        reads.push(SampleRead {
-            at: (x as u32, point.1),
-            value,
-            extended_from: (x != want).then_some((want as i32, point.1 as i32)),
-            role: ReadRole::Fir([t as i16, 1]),
-        });
-        sum += i32::from(value) * t;
-    }
-    let after = samples
-        .stages
-        .upscaled
-        .as_ref()
-        .ok_or(EvidenceError::Unverified)?;
-    if ((sum + 64) >> 7).clamp(0, (1 << before.bit_depth) - 1) as u16
-        != after.planes[plane].at(point.0 as usize, point.1 as usize)
-    {
-        return Err(EvidenceError::Unverified);
-    }
+    let reads = scale
+        .reads(samples, plane, point.0, point.1)
+        .map_err(predict::error)?
+        .into_iter()
+        .map(|read| predict::sample(read).ok_or(EvidenceError::Unverified))
+        .collect::<Result<_, _>>()?;
     let x = scale.edge(rect.x);
     let visible = BlockRect {
         x,
@@ -169,7 +143,7 @@ impl Map {
         let output = component.point(point);
         let scale = self.scale(plane);
         let (x, y) = (scale.map_or(output.0, |k| k.coded(output.0)), output.1);
-        let (block, b, tx) = self
+        let (_, b, tx) = self
             .inspection
             .at(plane, x as usize, y as usize)
             .ok_or(EvidenceError::Unverified)?;
@@ -265,17 +239,7 @@ impl Map {
                 values,
             });
         }
-        let probe = super::predict::Probe {
-            map: self,
-            s,
-            plane,
-            point: (x, y),
-            block,
-            leaf: b,
-            tx,
-            cell: &cells[selected],
-        };
-        let (inputs, input_error) = match probe.inputs() {
+        let (inputs, input_error) = match self.inputs(plane, (x, y)) {
             Ok(v) => (v, None),
             Err(e) => (Vec::new(), Some(e)),
         };

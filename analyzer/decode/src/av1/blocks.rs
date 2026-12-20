@@ -16,7 +16,6 @@ use codec_av1::decode::{
 
 use super::Map;
 mod evidence;
-mod intra;
 mod predict;
 
 const MODES: [&str; 26] = [
