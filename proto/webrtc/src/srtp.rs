@@ -535,7 +535,7 @@ impl SrtpContext {
                 available: rtcp.len(),
             });
         }
-        let ssrc = ByteReader::from_slice(&rtcp[4..8]).read_u32_be().unwrap();
+        let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
         let index = self.srtcp_index & 0x7FFF_FFFF;
         self.srtcp_index = self.srtcp_index.wrapping_add(1) & 0x7FFF_FFFF;
         let e_and_index = (SRTCP_E_FLAG | index).to_be_bytes();
@@ -580,7 +580,7 @@ impl SrtpContext {
                 available: srtcp.len(),
             });
         }
-        let ssrc = ByteReader::from_slice(&srtcp[4..8]).read_u32_be().unwrap();
+        let ssrc = u32::from_be_bytes([srtcp[4], srtcp[5], srtcp[6], srtcp[7]]);
 
         match self.profile {
             SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => {
@@ -593,9 +593,12 @@ impl SrtpContext {
                 }
                 let idx_start = srtcp.len() - 4;
                 let e_and_index_bytes = &srtcp[idx_start..];
-                let e_and_index = ByteReader::from_slice(e_and_index_bytes)
-                    .read_u32_be()
-                    .unwrap();
+                let e_and_index = u32::from_be_bytes([
+                    e_and_index_bytes[0],
+                    e_and_index_bytes[1],
+                    e_and_index_bytes[2],
+                    e_and_index_bytes[3],
+                ]);
                 let encrypted = (e_and_index & SRTCP_E_FLAG) != 0;
                 let index = e_and_index & 0x7FFF_FFFF;
 
@@ -641,9 +644,12 @@ impl SrtpContext {
                 }
                 let tag_start = srtcp.len() - SHA1_80_TAG_LEN;
                 let idx_start = tag_start - 4;
-                let e_and_index = ByteReader::from_slice(&srtcp[idx_start..tag_start])
-                    .read_u32_be()
-                    .unwrap();
+                let e_and_index = u32::from_be_bytes([
+                    srtcp[idx_start],
+                    srtcp[idx_start + 1],
+                    srtcp[idx_start + 2],
+                    srtcp[idx_start + 3],
+                ]);
                 let encrypted = (e_and_index & SRTCP_E_FLAG) != 0;
                 let index = e_and_index & 0x7FFF_FFFF;
 
@@ -681,19 +687,16 @@ impl SrtpContext {
 }
 
 fn parse_rtp_header_meta(rtp: &[u8]) -> SrtpResult<(usize, u16, u32)> {
-    let mut reader = ByteReader::from_slice(rtp);
-    if reader.remaining() < 12 {
+    let [b0, _b1, s0, s1, _t0, _t1, _t2, _t3, id0, id1, id2, id3, ..] = *rtp else {
         return Err(SrtpError::Truncated {
             part: "rtp",
             needed: 12,
             available: rtp.len(),
         });
-    }
-    let b0 = reader.read_u8().unwrap();
-    let _b1 = reader.read_u8().unwrap();
-    let seq = reader.read_u16_be().unwrap();
-    let _ts = reader.read_u32_be().unwrap();
-    let ssrc = reader.read_u32_be().unwrap();
+    };
+    let seq = u16::from_be_bytes([s0, s1]);
+    let ssrc = u32::from_be_bytes([id0, id1, id2, id3]);
+    let mut reader = ByteReader::from_slice(&rtp[12..]);
     let cc = (b0 & 0x0F) as usize;
     let has_ext = (b0 & 0x10) != 0;
     reader.advance(cc * 4).ctx(SrtpError::Header, |e| {

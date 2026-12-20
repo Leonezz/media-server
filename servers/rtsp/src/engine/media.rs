@@ -21,7 +21,7 @@ use super::{RtspEngineEvent, RtspEngineMode, RtspServerEngine, RtspSetupPlan, eg
 use crate::{
     SERVER_AGENT,
     errors::{Deadline, RtspServerError, RtspServerResult},
-    obs::RtspTrackObs,
+    obs::{RtspTrackObs, RtspUdpDropReason},
 };
 
 // A receipt spans every packet in the sample, including earlier turns.
@@ -42,12 +42,61 @@ enum TrackCodecPipeline {
     Play(RtpEgressTrackEngine),
 }
 
+#[derive(Debug, Default)]
+struct UdpReasonFailures {
+    queue_expired: yams_diagnostics::FailureCount,
+    send_timeout: yams_diagnostics::FailureCount,
+    short: yams_diagnostics::FailureCount,
+    failed: yams_diagnostics::FailureCount,
+}
+
+impl UdpReasonFailures {
+    fn record(&mut self, reason: RtspUdpDropReason) -> Option<u64> {
+        match reason {
+            RtspUdpDropReason::QueueExpired => self.queue_expired.record(),
+            RtspUdpDropReason::SendTimeout => self.send_timeout.record(),
+            RtspUdpDropReason::Short => self.short.record(),
+            RtspUdpDropReason::Failed => self.failed.record(),
+        }
+    }
+
+    #[cfg(test)]
+    fn total(&self) -> u64 {
+        self.queue_expired.total()
+            + self.send_timeout.total()
+            + self.short.total()
+            + self.failed.total()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TrackUdpDropSamplers {
+    rtp: UdpReasonFailures,
+    rtcp: UdpReasonFailures,
+}
+
+impl TrackUdpDropSamplers {
+    pub(super) fn record(&mut self, is_rtcp: bool, reason: RtspUdpDropReason) -> Option<u64> {
+        if is_rtcp {
+            self.rtcp.record(reason)
+        } else {
+            self.rtp.record(reason)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn total(&self) -> u64 {
+        self.rtp.total() + self.rtcp.total()
+    }
+}
+
 pub(super) struct RtspTrackState {
     control_uri: String,
-    media_type: SDPMediaType,
+    pub(super) media_type: SDPMediaType,
     pub(super) interleaved: Option<(u8, u8)>,
     pub(super) rtp_engine: RtpTrackEngine,
     drops: rtp_session::errors::PacketDrops,
+    pub(super) udp_drop_samplers: TrackUdpDropSamplers,
     pub(super) report_pending: bool,
     pli_pending: bool,
     pipeline: TrackCodecPipeline,
@@ -130,6 +179,7 @@ impl RtspTrackState {
             },
             rtp_engine,
             drops: Default::default(),
+            udp_drop_samplers: Default::default(),
             report_pending: false,
             pli_pending: false,
             pipeline,

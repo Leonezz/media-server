@@ -14,6 +14,7 @@ use gpui_kit::component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
+use rust_i18n::t;
 
 use crate::{design::colors, stores::AppServices};
 
@@ -43,9 +44,9 @@ impl ReferenceLane {
         let decoded: Vec<_> = frames.iter().map(|f| f.id).collect();
         let order = project_reference_order(&tab.session, &decoded);
         let (basis, message) = match &order {
-            Some((PresentationBasis::Pts, _)) => ("PTS", "按媒体时间戳排列呈现顺序"),
-            Some((PresentationBasis::Poc, _)) => ("POC", "每个 GOP 内按 POC 估算呈现顺序"),
-            None => ("未知", "时钟或 POC 缺失或不唯一，无法还原呈现顺序"),
+            Some((PresentationBasis::Pts, _)) => ("PTS".into(), t!("scan_pts")),
+            Some((PresentationBasis::Poc, _)) => ("POC".into(), t!("scan_poc")),
+            None => (t!("video_unknown"), t!("scan_missing")),
         };
         let reveal = (tab.id, scan.anchor, selected, frames.len());
         if self.revealed != Some(reveal) {
@@ -54,20 +55,21 @@ impl ReferenceLane {
             }
             self.revealed = Some(reveal);
         }
-        let mut scope = format!(
-            "GOP 扫描  ·  #{}–#{}  ·  {} 帧",
-            first.0,
-            last.0,
-            frames.len()
-        );
+        let mut scope = t!(
+            "scan_range",
+            first = first.0,
+            last = last.0,
+            count = frames.len()
+        )
+        .into_owned();
         if scan.truncated {
-            scope.push_str("  ·  已截断");
+            scope.push_str(&t!("scan_truncated"));
         }
         if scan.cancelled {
-            scope.push_str("  ·  已取消");
+            scope.push_str(&t!("scan_cancelled"));
         }
         if !decoded.contains(&selected) {
-            scope.push_str(&format!("  ·  #{} 在扫描范围外", selected.0));
+            scope.push_str(&t!("scan_outside", frame = selected.0));
         }
         let card =
             |frame: &ScanFrame, row| picture(services, &tab.session, scan, frame, selected, row);
@@ -124,8 +126,8 @@ impl ReferenceLane {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(label("解码", "帧号"))
-                                .child(label("呈现", basis)),
+                                .child(label(t!("scan_decode"), t!("scan_number")))
+                                .child(label(t!("scan_present"), basis)),
                         )
                         .child(
                             div()
@@ -185,26 +187,29 @@ fn picture(
         .map(|e| (id, selected, e))
         .or_else(|| scan.edge(selected, id).map(|e| (selected, id, e)));
     let (label, color): (String, Hsla) = if current {
-        ("所选".into(), colors::text_primary())
+        (t!("scan_selected").into(), colors::text_primary())
     } else if let Some((user, target, edge)) = link {
-        tip.push_str(&format!("\n#{} 列出 #{}", user.0, target.0));
+        tip.push_str(&t!("scan_lists", frame = user.0, source = target.0));
         match edge.coverage {
             Some(area) => {
-                tip.push_str(&format!(
-                    " · {} / {} 个可见亮度样本使用了该画面",
-                    area.used, area.total
-                ));
+                tip.push_str(&t!("scan_usage", samples = area.used, total = area.total));
                 if area.used == 0 {
-                    ("已测未用 · 0%".into(), colors::text_secondary())
+                    (t!("ref_unused_zero").into(), colors::text_secondary())
                 } else if user == id {
-                    (format!("使用 #{}", selected.0), colors::config())
+                    (
+                        t!("scan_uses", frame = selected.0).into_owned(),
+                        colors::config(),
+                    )
                 } else {
-                    (format!("被 #{} 使用", selected.0), colors::audio())
+                    (
+                        t!("scan_used_by", frame = selected.0).into_owned(),
+                        colors::audio(),
+                    )
                 }
             }
             None => {
-                tip.push_str(" · 使用情况待核实");
-                ("候选".into(), colors::warning())
+                tip.push_str(&t!("scan_unverified"));
+                (t!("scan_candidate").into(), colors::warning())
             }
         }
     } else {

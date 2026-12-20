@@ -1,7 +1,7 @@
 import type { MediaFailure } from './media-error.ts';
-import { mediaUrl, type PlayProto, type PlayRequest } from './media-request';
-import { startWhepPlay, type WhepPlayerHandle } from './whep-client';
-import { startMoqPlay } from './moq-play-client';
+import { mediaUrl, type PlayProto, type PlayRequest } from './media-request.ts';
+import { startWhepPlay, type WhepPlayerHandle } from './whep-client.ts';
+import { startMoqPlay } from './moq-play-client.ts';
 
 export interface PlayerContext {
   video: HTMLVideoElement;

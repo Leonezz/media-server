@@ -12,11 +12,11 @@ use crate::{
         },
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
     },
-    target::{Direction, detect_protocol},
+    target::{Direction, resolve_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<PipelineReport> {
-    let protocol = detect_protocol(&args.source, args.protocol, Direction::Pull)?;
+    let protocol = resolve_protocol(&args.source, args.protocol, Direction::Pull)?;
     let file = args
         .output
         .as_deref()

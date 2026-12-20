@@ -374,7 +374,12 @@ async fn cancelled_authorization_cannot_publish_even_if_the_decision_is_ready() 
         } else {
             pending.tasks.join_next().await.unwrap()
         };
-        pending.complete(&mut session.bindings, &mut session.engine, result);
+        pending.complete(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            result,
+        );
         assert!(!session.engine.peer_request_active(RequestId(0)));
         assert!(session.bindings.ingest().is_none());
         assert!(
@@ -407,7 +412,12 @@ async fn fin_while_center_result_is_waiting_releases_the_unclaimed_publication()
         );
     }
     let decision = pending.next().await;
-    pending.complete(&mut session.bindings, &mut session.engine, decision);
+    pending.complete(
+        &mut session.bindings,
+        &mut session.engine,
+        Instant::now(),
+        decision,
+    );
     assert_eq!(pending.tasks.len(), 1);
     let ready = pending.next().await;
     let stream = StreamIdentifier::new("live".into(), "cancel".into()).unwrap();
@@ -421,7 +431,12 @@ async fn fin_while_center_result_is_waiting_releases_the_unclaimed_publication()
             event,
         );
     }
-    pending.complete(&mut session.bindings, &mut session.engine, ready);
+    pending.complete(
+        &mut session.bindings,
+        &mut session.engine,
+        Instant::now(),
+        ready,
+    );
     assert!(session.bindings.ingest().is_none());
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while session.center.describe(&stream).await.is_ok() {
@@ -470,15 +485,30 @@ async fn pipelined_delete_frees_shared_cache_before_a_faster_registration() {
     let mut decisions = [pending.next().await.unwrap(), pending.next().await.unwrap()];
     decisions.sort_by_key(|(id, ..)| id.0);
     let [delete, register] = decisions;
-    pending.complete(&mut session.bindings, &mut session.engine, Ok(register));
+    pending.complete(
+        &mut session.bindings,
+        &mut session.engine,
+        Instant::now(),
+        Ok(register),
+    );
     assert!(pending.tasks.is_empty());
     assert!(session.engine.poll().actions.is_empty());
-    pending.complete(&mut session.bindings, &mut session.engine, Ok(delete));
+    pending.complete(
+        &mut session.bindings,
+        &mut session.engine,
+        Instant::now(),
+        Ok(delete),
+    );
     while !pending.is_idle() {
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), pending.next())
             .await
             .unwrap();
-        pending.complete(&mut session.bindings, &mut session.engine, result);
+        pending.complete(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            result,
+        );
     }
     assert!(
         !session
@@ -554,7 +584,12 @@ async fn pipelined_alias_and_join_wait_for_their_parent() {
     assert_eq!(pending.tasks.len(), 1);
     while !pending.is_idle() {
         let result = pending.next().await;
-        pending.complete(&mut session.bindings, &mut session.engine, result);
+        pending.complete(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            result,
+        );
     }
     let mut replies = Vec::new();
     for action in session.engine.poll().actions {
@@ -594,7 +629,12 @@ async fn fin_during_bind_does_not_install_registered_alias() {
         );
     }
     let result = pending.next().await;
-    pending.complete(&mut session.bindings, &mut session.engine, result);
+    pending.complete(
+        &mut session.bindings,
+        &mut session.engine,
+        Instant::now(),
+        result,
+    );
     let ready = pending.next().await;
     session.engine.handle_bi_stream_data(sid, &[], true);
     for event in session.engine.poll().events {
@@ -605,7 +645,12 @@ async fn fin_during_bind_does_not_install_registered_alias() {
             event,
         );
     }
-    pending.complete(&mut session.bindings, &mut session.engine, ready);
+    pending.complete(
+        &mut session.bindings,
+        &mut session.engine,
+        Instant::now(),
+        ready,
+    );
     rejected(
         &mut session,
         authenticated(announce(2, "a"), AuthToken::UseAlias { alias: 3 }),

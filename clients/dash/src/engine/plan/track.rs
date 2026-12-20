@@ -94,6 +94,7 @@ impl PeriodPlan<'_> {
         };
         if role == DashTrackRole::Primary && has_video && rep_changed {
             track.awaiting_video_keyframe = true;
+            track.progress.begin_video_switch();
         }
         track.representation = Some(rep.id.clone());
         for seg in &available {

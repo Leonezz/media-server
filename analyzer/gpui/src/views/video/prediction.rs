@@ -11,6 +11,7 @@ use gpui::{
     prelude::FluentBuilder, px, size,
 };
 use gpui_kit::component::{Disableable as _, Sizable as _, button::Button};
+use rust_i18n::t;
 
 use crate::{
     components::slots::{StageShell, StageSlotContribution},
@@ -80,8 +81,8 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
     let svc = services.clone();
     let button = match link {
         DecisionLink::Pair(slot, target) => Button::new(("pair-prediction", slot.list))
-            .label(format!("对照 #{}", target.0))
-            .tooltip("对照此像素在参考帧的采样位置")
+            .label(t!("prediction_compare", frame = target.0).into_owned())
+            .tooltip(t!("prediction_compare_hint"))
             .on_click(move |_, _, cx| {
                 svc.engine.update(cx, |store, cx| {
                     store.close_prediction(cx);
@@ -89,8 +90,8 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
                 });
             }),
         DecisionLink::Collocated(target) => Button::new(("prediction-source", index))
-            .label(format!("打开 #{}", target.0))
-            .tooltip("打开提供同位块运动信息的画面")
+            .label(t!("prediction_open", frame = target.0).into_owned())
+            .tooltip(t!("prediction_open_hint"))
             .on_click(move |_, window, cx| {
                 svc.engine
                     .update(cx, |store, cx| store.close_prediction(cx));
@@ -146,7 +147,11 @@ fn group(services: &AppServices, group: DecisionGroup) -> impl IntoElement {
                 )
                 .child(div().flex_1().min_w_0().child(row.value))
                 .when(row.selected, |el| {
-                    el.child(div().text_color(colors::config()).child("当前选择"))
+                    el.child(
+                        div()
+                            .text_color(colors::config())
+                            .child(t!("prediction_selection")),
+                    )
                 })
                 .when_some(row.link, |el, link| {
                     el.child(link_button(services, link, index))
@@ -163,9 +168,16 @@ fn detail(
     let (x, y) = trace.visible;
     let (u, v) = trace.coded;
     let probe = if trace.visible == trace.coded {
-        format!("像素 ({x}, {y})")
+        t!("filter_view_pixel", x = x, y = y).into_owned()
     } else {
-        format!("像素 ({x}, {y}) · 编码坐标 ({u}, {v})")
+        t!(
+            "prediction_coordinates",
+            x = x,
+            y = y,
+            coded_x = u,
+            coded_y = v
+        )
+        .into_owned()
     };
     let summary = div()
         .flex_1()
@@ -225,7 +237,7 @@ fn detail(
                     el.child(
                         div()
                             .text_color(colors::text_secondary())
-                            .child("运动矢量单位为四分之一像素 · 位置使用编码像素坐标"),
+                            .child(t!("prediction_hint")),
                     )
                 })
                 .child(
@@ -248,7 +260,10 @@ fn detail(
 }
 
 fn slice_label(root: FrameId, target: FrameId, index: Option<usize>) -> String {
-    let label = index.map_or_else(|| "切片".to_string(), |i| format!("切片 {}", i + 1));
+    let label = index.map_or_else(
+        || t!("prediction_slice").into_owned(),
+        |i| t!("video_slice", slice = i + 1).into_owned(),
+    );
     if root == target {
         label
     } else {
@@ -272,15 +287,14 @@ pub(super) fn render(
             .into_any_element()
     };
     let body = match &view.result {
-        None => message(format!(
-            "正在重放像素 ({}, {})…",
-            view.point.0, view.point.1
-        )),
+        None => {
+            message(t!("prediction_replaying", x = view.point.0, y = view.point.1).into_owned())
+        }
         Some(Err(error)) => message(error.to_string()),
         Some(Ok(trace)) => match view.page {
             TracePage::Prediction => match project_prediction(&store.active_tab().session, trace) {
                 Some(report) => detail(services, store, trace, report),
-                None => message("当前切片已不可用".into()),
+                None => message(t!("prediction_missing").into()),
             },
             TracePage::Reconstruction => {
                 super::reconstruction::render(services, trace, view.selection)
@@ -293,7 +307,7 @@ pub(super) fn render(
     let mut shell = StageShell::new(body).header_left(
         Button::new("exit-prediction")
             .icon(IconName::ChevronLeft)
-            .label("返回画面")
+            .label(t!("prediction_back"))
             .xsmall()
             .outline()
             .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.close_prediction(cx))),
@@ -302,13 +316,13 @@ pub(super) fn render(
         let engine = services.engine.clone();
         shell = shell.header_left(crate::components::segmented(
             "trace-page",
-            "取样证据",
+            t!("prediction_evidence"),
             view.page,
             &[
-                ("预测", TracePage::Prediction),
-                ("重建与残差", TracePage::Reconstruction),
-                ("环路滤波", TracePage::Filters),
-                ("样本依赖", TracePage::Dependencies),
+                (t!("video_prediction"), TracePage::Prediction),
+                (t!("prediction_residual"), TracePage::Reconstruction),
+                (t!("prediction_filters"), TracePage::Filters),
+                (t!("prediction_dependencies"), TracePage::Dependencies),
             ],
             move |page, _, cx| {
                 engine.update(cx, |store, cx| {
@@ -342,7 +356,7 @@ pub(super) fn render(
             Button::new("prediction-slice")
                 .label(slice_label(trace.frame, frame, index))
                 .disabled(!valid)
-                .tooltip("检查该样本所属的切片")
+                .tooltip(t!("prediction_inspect"))
                 .xsmall()
                 .outline()
                 .on_click(move |_, window, cx| {
@@ -368,8 +382,8 @@ mod tests {
 
     #[test]
     fn upstream_slices_identify_their_picture_without_guessing_the_index() {
-        assert_eq!(slice_label(FrameId(5), FrameId(5), Some(0)), "切片 1");
-        assert_eq!(slice_label(FrameId(5), FrameId(3), Some(1)), "#3 · 切片 2");
-        assert_eq!(slice_label(FrameId(5), FrameId(3), None), "#3 · 切片");
+        assert_eq!(slice_label(FrameId(5), FrameId(5), Some(0)), "Slice 1");
+        assert_eq!(slice_label(FrameId(5), FrameId(3), Some(1)), "#3 · Slice 2");
+        assert_eq!(slice_label(FrameId(5), FrameId(3), None), "#3 · Slice");
     }
 }

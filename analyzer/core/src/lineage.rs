@@ -168,6 +168,14 @@ pub struct LineageSlot {
 }
 
 impl LineageSlot {
+    fn single(node: LineageNode) -> Self {
+        Self {
+            role: node.role,
+            active_idx: 0,
+            siblings: vec![node],
+        }
+    }
+
     #[inline]
     pub fn active_node(&self) -> Option<&LineageNode> {
         self.siblings.get(self.active_idx)
@@ -299,19 +307,7 @@ impl AnalysisSession {
                     )
                 }
             }
-            EntityAnchor::TrackConfig(tid) => {
-                if let Some(cfg) = self
-                    .track_configs(tid)
-                    .first()
-                    .or_else(|| self.track_frames(tid).first())
-                {
-                    let mut stack = self.resolve_frame_lineage(*cfg);
-                    stack.select_preferred_role(LayerRole::CodecConfig);
-                    stack
-                } else {
-                    self.resolve_container_header_lineage()
-                }
-            }
+            EntityAnchor::TrackConfig(tid) => self.resolve_track_config_lineage(tid),
             EntityAnchor::Frame(fid) => self.resolve_frame_lineage(fid),
             EntityAnchor::SubUnit(su_id) => {
                 let Some(sub) = self.sub_unit(su_id) else {
@@ -525,6 +521,83 @@ impl AnalysisSession {
                 }
             }
         }
+    }
+
+    fn resolve_track_config_lineage(&self, tid: TrackId) -> LineageStack {
+        let mut stack = self
+            .track_configs(tid)
+            .first()
+            .or_else(|| self.track_frames(tid).first())
+            .map(|&id| self.resolve_frame_lineage(id))
+            .unwrap_or_default();
+        stack.select_preferred_role(LayerRole::CodecConfig);
+
+        let Some((track, pkt)) = self
+            .track(tid)
+            .and_then(|track| Some((track, self.packet(track.init_packet?)?)))
+        else {
+            return if stack.slots.is_empty() {
+                self.resolve_container_header_lineage()
+            } else {
+                stack
+            };
+        };
+        // A config frame may already reference the moov packet. Keep that
+        // association and never follow moov.frame_id into a different track.
+        let has_moov = stack
+            .slots
+            .first()
+            .and_then(LineageSlot::active_node)
+            .is_some_and(|node| node.packet_id == Some(pkt.id));
+        let outer = pkt.byte_range.clone();
+        let mut boxes = Vec::new();
+        if !has_moov {
+            boxes.push(LineageSlot::single(make_packet_node(
+                pkt,
+                outer.clone(),
+                None,
+            )));
+        }
+        if let Some(info) = &track.container_info {
+            // Each nested box needs a separate layer, so --layer can address it
+            // even when the moov inspection tree hit its node budget.
+            for (name, role, range) in [
+                ("trak", LayerRole::Container, &info.trak_byte_range),
+                ("stsd", LayerRole::CodecConfig, &info.stsd_byte_range),
+            ] {
+                let Some(range) = range
+                    .as_ref()
+                    .filter(|r| outer.start <= r.start && r.start < r.end && r.end <= outer.end)
+                else {
+                    continue;
+                };
+                boxes.push(LineageSlot::single(LineageNode {
+                    label: format!("{} · {name} ({}B)", track.label, range.len()),
+                    badge: name.to_ascii_uppercase(),
+                    role,
+                    byte_range: range.clone(),
+                    backing: ByteBacking::StreamSlice {
+                        outer_range: outer.clone(),
+                        layer_range: range.clone(),
+                    },
+                    target: InspectTarget::IsobmffBox,
+                    payload_kind: PayloadKind::Binary,
+                    frame_id: None,
+                    packet_id: Some(pkt.id),
+                    sub_unit_id: None,
+                }));
+            }
+        }
+        // Keep the selected codec or frame layer when present. An unindexed
+        // track starts on the most specific available box.
+        if stack.slots.is_empty() {
+            stack.active_slot = boxes.len().saturating_sub(1);
+        } else {
+            stack.active_slot += boxes.len();
+        }
+        let at = usize::from(has_moov);
+        stack.slots.splice(at..at, boxes);
+        stack
     }
 
     fn resolve_container_header_lineage(&self) -> LineageStack {

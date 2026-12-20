@@ -1,5 +1,6 @@
 //! One preview/commit path for the toolbar, shortcuts, and command palette.
 //! The dialog never mutates a tab until a destination has been confirmed.
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use analyzer_app::{AppCommand, Location, SessionId, SessionState, TimeMatch};
@@ -13,6 +14,7 @@ use gpui_kit::component::{
     command::{CommandGroup, CommandItem},
     input::{Input, InputEvent, InputState, MoveDown, MoveUp},
 };
+use rust_i18n::t;
 
 use crate::{
     components::{primary, readout, segmented, tool},
@@ -31,26 +33,21 @@ enum Kind {
 impl Kind {
     fn hint(self, tab: &SessionState) -> String {
         match self {
-            Self::Record if tab.session.frames.is_empty() => "此来源没有媒体记录。".into(),
-            Self::Record => format!(
-                "记录编号 · #0 – #{} · 可省略 #",
-                tab.session.frames.len() - 1
-            ),
-            Self::Time => {
-                "呈现时间 · 纯整数按毫秒计算。也可输入 5.083s、01:24 或 00:01:24.500。".into()
-            }
+            Self::Record if tab.session.frames.is_empty() => t!("locate_empty").into(),
+            Self::Record => t!(
+                "locate_number_help",
+                max_record = tab.session.frames.len() - 1
+            )
+            .into_owned(),
+            Self::Time => t!("locate_time_help").into(),
             Self::Byte => {
                 let bytes = tab.navigation_bytes();
                 if bytes.source.is_empty() {
-                    return "当前位置没有已采集的字节".into();
+                    return t!("locate_no_bytes").into();
                 }
-                format!(
-                    "{} · 0x0 – 0x{:X} · 输入十进制偏移或带 0x 的十六进制数",
-                    bytes.domain.label(),
-                    bytes.source.len() - 1
-                )
+                t!("locate_offset_help", domain = bytes.domain.label(), end = bytes.source.len() - 1 : {:X}).into_owned()
             }
-            Self::Field => "当前语法树中的字段名或路径，层级之间用点分隔。".into(),
+            Self::Field => t!("locate_field_help").into(),
         }
     }
 }
@@ -140,49 +137,56 @@ struct Destination {
     waiting: bool,
 }
 
-fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>, &'static str> {
+fn preview(
+    tab: &SessionState,
+    kind: Kind,
+    raw: &str,
+) -> Result<Vec<Destination>, Cow<'static, str>> {
     let input = raw.trim();
     if input.is_empty() {
         return Ok(vec![]);
     }
     let describe = |id: FrameId| {
-        let f = tab.session.frame(id).ok_or("该记录不可用")?;
+        let f = tab.session.frame(id).ok_or(t!("locate_missing_record"))?;
         let time = tab
             .session
             .frame_time(id)
             .map(|time| format!(" · PTS {}", analyzer_app::format_micros(time.micros())))
             .unwrap_or_default();
         let visibility = if tab.frame_visible(id) {
-            ""
+            "".into()
         } else {
-            " · 当前筛选已隐藏此记录"
+            t!("locate_hidden")
         };
-        Ok::<_, &'static str>(format!(
-            "#{} · {} · 轨道 {}{time}{visibility}",
-            f.index,
-            analyzer_app::frame_badge(&tab.session, f),
-            f.track_id.0
-        ))
+        Ok::<_, Cow<'static, str>>(
+            t!(
+                "locate_record",
+                clock = time,
+                size = visibility,
+                record = f.index,
+                kind = analyzer_app::frame_badge(&tab.session, f),
+                track = f.track_id.0
+            )
+            .into_owned(),
+        )
     };
     let (location, label) = match kind {
         Kind::Record => {
             let number = input.strip_prefix('#').unwrap_or(input).trim_start();
             let index = decimal(number)
                 .and_then(|v| usize::try_from(v).ok())
-                .ok_or("请填写有效的整数编号")?;
+                .ok_or(t!("locate_number_invalid"))?;
             let id = tab
                 .session
                 .frames
                 .get(index)
-                .ok_or("编号超出了已索引范围")?
+                .ok_or(t!("locate_out_of_range"))?
                 .id;
             (Location::Record(id), describe(id)?)
         }
         Kind::Time => {
-            let time = parse_time(input).ok_or("请输入时间，如 132 ms、5.083s 或 01:24")?;
-            let target = tab
-                .time_target(time)
-                .ok_or("这条轨道没有媒体时间，请使用记录编号。")?;
+            let time = parse_time(input).ok_or(t!("locate_time_invalid"))?;
+            let target = tab.time_target(time).ok_or(t!("locate_no_time"))?;
             let location = Location::Time(target);
             let desc = match tab.resolve_time(target) {
                 TimeMatch::Nearest(id) => {
@@ -191,23 +195,20 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
                         .frame(id)
                         .is_some_and(|f| f.kind == analyzer_core::FrameKind::Audio)
                     {
-                        "覆盖该时刻的音频帧"
+                        t!("locate_audio")
                     } else {
-                        "最接近的画面"
+                        t!("locate_video")
                     };
                     format!("{hint} · {}", describe(id)?)
                 }
-                TimeMatch::Gap => format!("{} 处没有音频样本 · 查看前后帧", clock(target.pts_ms)),
-                TimeMatch::NoClock => return Err("没有可用的呈现时间"),
-                TimeMatch::Outside => return Err("超出当前轨道已索引的时间范围"),
+                TimeMatch::Gap => t!("locate_gap", time = clock(target.pts_ms)).into_owned(),
+                TimeMatch::NoClock => return Err(t!("locate_no_pts")),
+                TimeMatch::Outside => return Err(t!("locate_outside")),
                 TimeMatch::Indexing => {
                     return Ok(vec![Destination {
                         location,
-                        label: format!(
-                            "索引到 {} 时提醒 · 轨道 {} · 保留当前选择",
-                            clock(time),
-                            target.track.0
-                        ),
+                        label: t!("locate_notify", time = clock(time), track = target.track.0)
+                            .into_owned(),
                         waiting: true,
                     }]);
                 }
@@ -223,29 +224,26 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
             } else {
                 decimal(input).and_then(|n| usize::try_from(n).ok())
             }
-            .ok_or("请输入十进制偏移或以 0x 开头的十六进制偏移")?;
-            let location = tab.byte_location(offset).ok_or("此地址没有已索引的字节")?;
+            .ok_or(t!("locate_offset_invalid"))?;
+            let location = tab.byte_location(offset).ok_or(t!("locate_unindexed"))?;
             let bytes = tab.navigation_bytes();
             let value = bytes
                 .source
                 .slice(offset..offset + 1)
-                .map_err(|_| "该字节不可用")?[0];
+                .map_err(|_| t!("locate_missing_byte"))?[0];
             (
                 location,
-                format!(
-                    "{} · 0x{offset:X} · 距起点 {offset} B · 值 0x{value:02X}",
-                    bytes.domain.label()
-                ),
+                t!("locate_byte_value", offset = offset : {:X}, bytes = offset, value = value : {:02X}, domain = bytes.domain.label()).into_owned(),
             )
         }
         Kind::Field => {
-            let view = tab.inspect_view.as_ref().ok_or("请先选择有语法树的记录")?;
+            let view = tab.inspect_view.as_ref().ok_or(t!("locate_no_tree"))?;
             let pattern = input.to_lowercase();
             let root = view.tree.root().map(|node| node.name()).unwrap_or("");
             let root_prefix = format!("{}.", root.to_lowercase());
             let pattern = pattern.strip_prefix(&root_prefix).unwrap_or(&pattern);
             if pattern.is_empty() {
-                return Err("请在点号后填写字段名");
+                return Err(t!("locate_field_missing"));
             }
             let suffix = format!(".{pattern}");
             let dotted = pattern.contains('.');
@@ -292,7 +290,7 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
                 }
             }
             if choices.is_empty() {
-                return Err("当前语法树中没有匹配项。包内字段需先展开对应的包。");
+                return Err(t!("locate_no_match"));
             }
             return Ok(choices.into_iter().map(|(_, choice)| choice).collect());
         }
@@ -341,10 +339,10 @@ impl QuickMatches {
 
     pub fn group(&self) -> CommandGroup {
         let (title, icon) = match self.kind {
-            Kind::Field => ("当前语法树", IconName::Binary),
-            Kind::Byte => ("字节偏移", IconName::Binary),
-            Kind::Time => ("呈现时间", IconName::Clock),
-            Kind::Record => ("媒体记录", IconName::List),
+            Kind::Field => (t!("locate_tree"), IconName::Binary),
+            Kind::Byte => (t!("locate_offset"), IconName::Binary),
+            Kind::Time => (t!("locate_presentation"), IconName::Clock),
+            Kind::Record => (t!("locate_media"), IconName::List),
         };
         let mut group = CommandGroup::new().label(title);
         for row in &self.rows {
@@ -417,7 +415,7 @@ pub(super) fn open(services: AppServices, byte: bool, window: &mut Window, cx: &
                 .clone()
                 .update(cx, |i, cx| i.focus(w, cx));
         }
-        d.title("定位")
+        d.title(t!("locate_go"))
             .centered()
             .w(px(560.) * crate::design::current().text_size.factor())
             .on_ok(|_, _, _| false)
@@ -435,16 +433,16 @@ struct Form {
 }
 
 impl Form {
-    fn destinations(&self, cx: &App) -> Result<Vec<Destination>, &'static str> {
+    fn destinations(&self, cx: &App) -> Result<Vec<Destination>, Cow<'static, str>> {
         let tab = self
             .services
             .engine
             .read(cx)
             .engine
             .try_active_tab()
-            .ok_or("来源已关闭。")?;
+            .ok_or(t!("locate_closed"))?;
         if self.session != tab.id {
-            return Err("来源已切换，请重新打开定位。");
+            return Err(t!("locate_changed"));
         }
         preview(tab, self.kind, &self.input.read(cx).value())
     }
@@ -474,13 +472,13 @@ impl Render for Form {
         let form = cx.entity().downgrade();
         let kind = segmented(
             "goto-kind",
-            "定位",
+            t!("locate_go"),
             self.kind,
             &[
-                ("记录", Kind::Record),
-                ("时间", Kind::Time),
-                ("字节", Kind::Byte),
-                ("字段", Kind::Field),
+                (t!("stage_record"), Kind::Record),
+                (t!("locate_time"), Kind::Time),
+                (t!("locate_bytes"), Kind::Byte),
+                (t!("locate_field"), Kind::Field),
             ],
             move |kind, w, cx| {
                 let _ = form.update(cx, |this, cx| {
@@ -500,15 +498,15 @@ impl Render for Form {
         let active = self.active;
         let first = choices.as_ref().ok().and_then(|list| list.get(active));
         let label = if first.is_some_and(|item| item.waiting) {
-            "索引完成时提醒"
+            t!("locate_on_index")
         } else {
-            "定位"
+            t!("locate_go")
         };
         let results = match choices.as_ref() {
             Err(error) => div().child(
-                readout("goto-warning", *error)
+                readout("goto-warning", error.clone())
                     .text_color(colors::warning())
-                    .child(*error),
+                    .child(error.clone()),
             ),
             Ok(choices) if choices.len() > 1 => {
                 div()
@@ -519,7 +517,9 @@ impl Render for Form {
                         crate::components::toggle(tool(("goto-result", index)), index == active)
                             .w_full()
                             .tooltip(choice.label.clone())
-                            .accessibility_label(format!("定位到 {}", choice.label))
+                            .accessibility_label(
+                                t!("locate_target", target = choice.label).into_owned(),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -564,7 +564,7 @@ impl Render for Form {
             )
             .child(
                 Input::new(&self.input)
-                    .aria_label("定位目标")
+                    .aria_label(t!("locate_destination"))
                     .cleanable(true),
             )
             .child(results.min_h(px(22.)).text_xs())
@@ -579,14 +579,14 @@ impl Render for Form {
                             .text_xs()
                             .text_color(colors::text_secondary())
                             .child(if count > 1 {
-                                "↑ ↓ 选择 · Enter 确认 · Esc 取消"
+                                t!("locate_choose")
                             } else {
-                                "Enter 确认 · Esc 取消"
+                                t!("locate_confirm")
                             }),
                     )
                     .child(
                         tool("goto-cancel")
-                            .label("取消")
+                            .label(t!("export_cancel"))
                             .on_click(|_, w, cx| w.close_dialog(cx)),
                     )
                     .child(

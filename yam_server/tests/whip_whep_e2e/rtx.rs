@@ -31,6 +31,8 @@ pub(super) async fn recover_loss() {
             RtcpPacket,
             compound_packet::RtcpCompoundPacket,
             feedback::{NackEntry, RtcpFeedbackPacket, RtcpNackPacket},
+            receiver_report::RtcpReceiverReport,
+            sdes::RtcpSourceDescriptionPacket,
         },
     };
     use tokio_util::bytes::Bytes;
@@ -336,8 +338,18 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
         .and_then(|b| decode_transport_wide_cc(&b))
         .expect("primary WHEP packet carries TWCC extension");
 
-    // Send SRTCP NACK from WHEP subscriber requesting `target_seq` on `srv_video_ssrc`!
+    // Send SRTCP compound NACK (RFC 3550: RR + SDES CNAME + NACK) since offer omits a=rtcp-rsize.
     let whep_nack = RtcpCompoundPacket::builder()
+        .packet(RtcpPacket::ReceiverReport(
+            RtcpReceiverReport::builder().ssrc(0x7777_8888).build(),
+        ))
+        .packet(RtcpPacket::SourceDescription(
+            RtcpSourceDescriptionPacket::builder()
+                .cname(0x7777_8888, "rtx-whep".into())
+                .unwrap()
+                .build()
+                .unwrap(),
+        ))
         .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
             RtcpNackPacket::new(
                 0x7777_8888,
@@ -345,7 +357,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
                 NackEntry::from_sequence_numbers(&[target_seq]),
             ),
         )))
-        .build_reduced()
+        .build()
         .unwrap();
     let raw_whep_nack = whep_nack.encode_to_bytes().unwrap();
     whep_sock
@@ -409,6 +421,8 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     })
     .await;
     assert_eq!(whip_snap["snapshot"]["signaling"]["video_rtx_pt"], 103);
+    assert_eq!(whip_snap["snapshot"]["signaling"]["rtcp_rsize"], false);
+    assert_eq!(whip_snap["snapshot"]["srtp"]["rtcp_parse_fail"], 0);
     let whip_track = &whip_snap["snapshot"]["media"]["tracks"][0];
     assert!(whip_track["nack_tx_count"].as_u64().unwrap() >= 1);
     assert_eq!(whip_track["rtx_payload_type"], 103);
@@ -421,6 +435,8 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     })
     .await;
     assert_eq!(whep_snap["snapshot"]["signaling"]["video_rtx_pt"], 103);
+    assert_eq!(whep_snap["snapshot"]["signaling"]["rtcp_rsize"], false);
+    assert_eq!(whep_snap["snapshot"]["srtp"]["rtcp_parse_fail"], 0);
     assert_eq!(
         whep_snap["snapshot"]["signaling"]["video_rtx_ssrc"],
         srv_rtx_ssrc

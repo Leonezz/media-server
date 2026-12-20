@@ -38,6 +38,8 @@ pub struct SimulcastLayerSnapshot {
 pub struct WebRtcSignalingSnapshot {
     pub dtls_setup: String,
     pub transport_cc: bool,
+    #[serde(default)]
+    pub rtcp_rsize: bool,
     pub extmap: WebRtcExtMapSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msid_semantic: Option<String>,
@@ -116,6 +118,8 @@ pub struct SrtpSnapshot {
     pub rtp_auth_fail: u64,
     pub rtcp_ok: u64,
     pub rtcp_auth_fail: u64,
+    #[serde(default)]
+    pub rtcp_parse_fail: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

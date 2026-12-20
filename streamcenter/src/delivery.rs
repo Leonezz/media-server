@@ -291,6 +291,13 @@ struct Shared {
     state: Mutex<State>,
     waker: AtomicWaker,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubscriberRetention {
+    Keep,
+    Disconnected,
+    Evicted(DeliveryError),
+}
+
 #[derive(Debug)]
 pub(crate) struct MediaSender {
     shared: Arc<Shared>,
@@ -417,23 +424,27 @@ impl MediaSender {
         }
         result
     }
-    pub fn expire(&self, now: Instant) -> bool {
+    pub fn expire(&self, now: Instant) -> SubscriberRetention {
         let mut state = self.shared.state.lock().unwrap();
         if state.closed || state.receiver_gone {
-            return false;
+            return SubscriberRetention::Disconnected;
         }
         if state.backlog.deadline().is_none_or(|d| d > now) {
-            return true;
+            return SubscriberRetention::Keep;
         }
         let was_waiting = state.backlog.waiting();
         let result = match &mut state.backlog {
             Backlog::Live(q) => q.expire(now),
             Backlog::Ordered(_) => Err(DeliveryError::Overloaded),
         };
-        let keep = state.apply(result, was_waiting).is_ok();
+        let retention = match state.apply(result, was_waiting) {
+            Ok(_) => SubscriberRetention::Keep,
+            Err(StreamCenterError::Delivery(err)) => SubscriberRetention::Evicted(err),
+            Err(_) => SubscriberRetention::Disconnected,
+        };
         drop(state);
         self.shared.waker.wake();
-        keep
+        retention
     }
     pub fn failed(&self) {
         self.shared
@@ -535,5 +546,44 @@ impl MediaReceiver {
 impl Drop for MediaReceiver {
     fn drop(&mut self) {
         self.0.state.lock().unwrap().receiver_gone = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn dropped_receiver_reports_disconnected_instead_of_eviction() {
+        let now = Instant::now();
+        let pools = MediaPools::new(1024 * 1024);
+        let budget = MediaBudget::new(pools.delivery);
+        let policy = DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(2, 1024 * 1024, Duration::from_millis(50)).unwrap(),
+            stall_timeout: Duration::from_millis(50),
+        };
+        let (sender, receiver) =
+            channel(policy, false, false, ReplayCursor::default(), &budget, now).unwrap();
+        drop(receiver);
+        let frame = MediaFrame::Audio {
+            frame_info: codec_common::audio::AudioFrameInfo::new(
+                codec_common::audio::AudioCodecCommon::OPUS,
+                codec_common::FrameType::CodedFrames,
+                codec_common::audio::SampleRate::Hz48000,
+                codec_common::audio::SampleFormat::S16,
+                codec_common::audio::ChannelLayout::Stereo,
+                0,
+            ),
+            payload: tokio_util::bytes::Bytes::from_static(b"audio"),
+        };
+        assert!(matches!(
+            sender.offer(1, &[&frame], now),
+            Err(StreamCenterError::Closed)
+        ));
+        assert_eq!(
+            sender.expire(now + Duration::from_secs(10)),
+            SubscriberRetention::Disconnected
+        );
     }
 }

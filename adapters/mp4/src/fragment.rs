@@ -1,5 +1,6 @@
 use std::num::NonZeroU32;
 
+use bytes::Bytes;
 use mp4_formats::{fourcc::FourCC, header::BoxHeader};
 use wire_codec::{ByteReader, WireDecode};
 
@@ -236,13 +237,18 @@ pub fn resolve_moof_samples(
 // A seekable recording can have longer fragments than a low-latency live session.
 pub(crate) const MAX_FILE_FRAGMENT_SAMPLES: usize = 1_000_000;
 
+pub(crate) fn decode_moof(
+    payload: Bytes,
+    max_samples: usize,
+) -> Mp4AdapterResult<MovieFragmentBox> {
+    precheck_moof_sample_limit(&payload, max_samples)?;
+    Ok(MovieFragmentBox::decode_exact(payload)?)
+}
+
 /// Pre-scan raw `moof` child boxes (`traf` -> `trun`) before `MovieFragmentBox::decode_exact` so
 /// zero-field `trun` boxes with huge `sample_count` cannot amplify allocations before checking
 /// `max_samples_per_fragment`.
-pub(crate) fn precheck_moof_sample_limit(
-    moof_payload: &[u8],
-    max_samples: usize,
-) -> Mp4AdapterResult<()> {
+fn precheck_moof_sample_limit(moof_payload: &[u8], max_samples: usize) -> Mp4AdapterResult<()> {
     let mut reader = ByteReader::from_slice(moof_payload);
     let mut total_samples = 0usize;
     while reader.has_remaining() {

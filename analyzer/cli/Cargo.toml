@@ -19,3 +19,6 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 analyzer-core.workspace = true
 analyzer-live.workspace = true
 observability = { workspace = true, features = ["host-logging"] }
+
+[dev-dependencies]
+serde_json.workspace = true

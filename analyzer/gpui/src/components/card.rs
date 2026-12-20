@@ -11,7 +11,8 @@ pub fn readout(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
 }
 
 /// A non-modal explanation that stays with the current selection.
-pub fn guide_note(title: &'static str, body: String) -> Stateful<Div> {
+pub fn guide_note(title: impl Into<SharedString>, body: String) -> Stateful<Div> {
+    let title = title.into();
     readout("context-note", format!("{title} · {body}"))
         .w_full()
         .flex_none()

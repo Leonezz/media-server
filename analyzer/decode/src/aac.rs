@@ -119,7 +119,7 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioI
 fn open_decoder(config: &[u8]) -> Result<Decoder, AudioIssue> {
     let object_type = AudioObjectType::decode_bits(&mut MsbBitReader::new(config))
         .diagnose(AudioIssue::ObjectType)?;
-    if object_type != AudioObjectType::AACLC {
+    if !analyzer_core::model::supports_aac_preview_profile(object_type) {
         return Err(AudioIssue::Unsupported("Only AAC-LC is supported"));
     }
     let mut params = AudioCodecParameters::new();
@@ -236,6 +236,24 @@ mod tests {
 
     fn decode(session: &AnalysisSession, frame: FrameId) -> DecodedAudioChunk {
         AacDecoder::default().decode_audio(session, frame).unwrap()
+    }
+
+    #[test]
+    fn inventory_agrees_with_the_aac_preview_backend() {
+        for (bytes, supported) in [
+            (&[0x11, 0x88][..], true),             // mono
+            (&[0x11, 0x90, 0x56, 0xe5, 0], true),  // stereo
+            (&[0x11, 0xb0, 0x56, 0xe5, 0], false), // 5.1
+            (&[0x11, 0x94], false),                // 960 samples
+            (&[0x2b, 0x11, 0x88, 0], false),       // explicit HE-AAC
+        ] {
+            let asc = AudioSpecificConfig::parse(bytes).unwrap();
+            assert_eq!(
+                analyzer_core::model::aac_preview_limit(&asc).is_none(),
+                supported
+            );
+            assert_eq!(open_decoder(bytes).is_ok(), supported);
+        }
     }
 
     #[test]

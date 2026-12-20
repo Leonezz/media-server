@@ -1,11 +1,14 @@
 //! Dependency labels stay independent of the decoder and of the GUI. Show
 //! observations in execution order and only link verified, expanded samples.
 
+use std::borrow::Cow;
+
 use analyzer_core::{
     dependencies::{DependencyGraph, InputIndex, InputKind, Link, ReadRole, Stage},
     prediction::Weighting,
     reconstruction::Component,
 };
+use rust_i18n::t;
 
 pub struct DependencyReport {
     pub title: String,
@@ -32,53 +35,53 @@ pub struct DependencyRow {
     pub extended: bool,
 }
 
-fn stage(stage: Stage) -> &'static str {
+fn stage(stage: Stage) -> Cow<'static, str> {
     match stage {
-        Stage::Output => "输出",
-        Stage::Deblocked => "去块后",
-        Stage::PreFilter => "滤波前",
-        Stage::BeforeEdge(_) => "边界处理前",
+        Stage::Output => t!("dep_output"),
+        Stage::Deblocked => t!("dep_deblocked"),
+        Stage::PreFilter => t!("dep_unfiltered"),
+        Stage::BeforeEdge(_) => t!("dep_before_edge"),
     }
 }
 
-fn stop(link: Link) -> &'static str {
+fn stop(link: Link) -> Cow<'static, str> {
     match link {
-        Link::Node(_) => "展开",
-        Link::Local => "当前位置",
-        Link::LoadedOnly => "未参与计算",
-        Link::Deferred => "未展开",
-        Link::OutsideCrop => "编码填充区",
-        Link::DepthLimit => "已到深度上限",
-        Link::ProbeLimit => "达到采样上限",
-        Link::ByteLimit => "达到字节上限",
-        Link::ReplayLimit => "达到重放上限",
-        Link::Damaged => "数据损坏",
-        Link::MissingIndex => "缺少图像索引",
-        Link::DecodeFailed => "解码失败",
-        Link::PredictionFailed => "预测失败",
-        Link::NoReconstruction => "无重建数据",
-        Link::NoFilters => "无滤波数据",
-        Link::Unverified => "尚未验证",
-        Link::MissingReference => "缺少参考帧",
-        Link::InputMismatch => "输入不匹配",
+        Link::Node(_) => t!("dep_expand"),
+        Link::Local => t!("dep_location"),
+        Link::LoadedOnly => t!("dep_unused"),
+        Link::Deferred => t!("dep_collapsed"),
+        Link::OutsideCrop => t!("dep_padding"),
+        Link::DepthLimit => t!("dep_depth_limit"),
+        Link::ProbeLimit => t!("dep_sample_limit"),
+        Link::ByteLimit => t!("dep_byte_limit"),
+        Link::ReplayLimit => t!("dep_replay_limit"),
+        Link::Damaged => t!("dep_corrupt"),
+        Link::MissingIndex => t!("dep_no_index"),
+        Link::DecodeFailed => t!("dep_decode_failed"),
+        Link::PredictionFailed => t!("dep_prediction_failed"),
+        Link::NoReconstruction => t!("dep_no_reconstruction"),
+        Link::NoFilters => t!("dep_no_filters"),
+        Link::Unverified => t!("dep_unverified"),
+        Link::MissingReference => t!("dep_missing_ref"),
+        Link::InputMismatch => t!("dep_mismatch"),
     }
 }
 
 fn role(role: ReadRole) -> String {
     match role {
         ReadRole::Fir([x, y]) => format!("H {x} · V {y}"),
-        ReadRole::AvcFull => "整像素".into(),
-        ReadRole::AvcHorizontal(k) => format!("水平 {k}"),
-        ReadRole::AvcVertical(k) => format!("垂直 {k}"),
-        ReadRole::AvcDiagonal([x, y]) => format!("对角 {x} × {y}"),
-        ReadRole::AvcSharedRow([x, y]) => format!("水平与对角 {x} × {y}"),
-        ReadRole::LoadedOnly => "仅读取".into(),
-        ReadRole::Top => "上方".into(),
-        ReadRole::Left => "左侧".into(),
-        ReadRole::Corner => "左上".into(),
-        ReadRole::Center => "中心".into(),
-        ReadRole::SaoNeighbor => "边缘相邻点".into(),
-        ReadRole::Kernel => "滤波输入".into(),
+        ReadRole::AvcFull => t!("dep_integer").into(),
+        ReadRole::AvcHorizontal(k) => t!("dep_horizontal", taps = k).into_owned(),
+        ReadRole::AvcVertical(k) => t!("dep_vertical", taps = k).into_owned(),
+        ReadRole::AvcDiagonal([x, y]) => t!("dep_diagonal", width = x, height = y).into_owned(),
+        ReadRole::AvcSharedRow([x, y]) => t!("dep_combined", width = x, height = y).into_owned(),
+        ReadRole::LoadedOnly => t!("dep_read_only").into(),
+        ReadRole::Top => t!("dep_above").into(),
+        ReadRole::Left => t!("dep_left").into(),
+        ReadRole::Corner => t!("dep_upper_left").into(),
+        ReadRole::Center => t!("dep_center").into(),
+        ReadRole::SaoNeighbor => t!("dep_edge_neighbor").into(),
+        ReadRole::Kernel => t!("dep_input").into(),
     }
 }
 
@@ -89,12 +92,11 @@ fn weight(weighting: Option<Weighting>, list: usize, component: Component) -> St
                 return String::new();
             };
             let w = weights[component as usize];
-            format!(
-                " · 权重 {} · 分母对数 log₂ {} · 偏移 {:+}",
-                w.weight, w.log2_denom, w.offset
-            )
+            t!("dep_weight", weight = w.weight, denominator = w.log2_denom, offset = w.offset : {:+}).into_owned()
         }
-        Some(Weighting::Implicit(weights)) => format!(" · 隐式权重 {} / 64", weights[list]),
+        Some(Weighting::Implicit(weights)) => {
+            t!("dep_implicit", weight = weights[list]).into_owned()
+        }
         _ => String::new(),
     }
 }
@@ -121,9 +123,9 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
                 .filter(|e| e.link != Link::LoadedOnly)
                 .count();
             let phase = if fx == 0 && fy == 0 {
-                "整像素".to_string()
+                t!("dep_integer").into_owned()
             } else {
-                format!("相位 ({fx}, {fy})/{denominator}")
+                t!("dep_phase", x = fx, y = fy, scale = denominator).into_owned()
             };
             let value = if fractional_bits == 0 {
                 interpolated.to_string()
@@ -138,7 +140,16 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
 
             (
                 format!("L{list}[{slot}] → #{}", frame.0),
-                format!("{phase} · {taps} 个抽头 · MV ({dx}, {dy})/4 · 插值 {value}{weight}"),
+                t!(
+                    "dep_interpolation",
+                    stage = phase,
+                    taps = taps,
+                    dx = dx,
+                    dy = dy,
+                    value = value,
+                    weight = weight
+                )
+                .into_owned(),
             )
         }
         InputKind::Intra {
@@ -147,11 +158,17 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
             default_value,
         } => {
             let desc = match default_value {
-                Some(value) => format!("无相邻点 · 默认值 {value}"),
-                None => format!("块周围取 {count} 个相邻点 · 滤波前"),
+                Some(value) => t!("dep_fallback", value = value).into_owned(),
+                None => t!("dep_neighbors", count = count).into_owned(),
             };
             (
-                format!("帧内 {}×{} · 模式 {mode}", block.width, block.height),
+                t!(
+                    "dep_intra",
+                    mode = mode,
+                    width = block.width,
+                    height = block.height
+                )
+                .into_owned(),
                 desc,
             )
         }
@@ -163,13 +180,10 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
             after,
             ..
         } => {
-            let axis = if vertical { "垂直" } else { "水平" };
+            let axis = if vertical { t!("dep_v") } else { t!("dep_h") };
             (
-                format!("{axis}去块滤波 · bS {strength}"),
-                format!(
-                    "边界 ({x}, {y}) · {count} 个输入 · {before} → {after} ({:+})",
-                    i32::from(after) - i32::from(before)
-                ),
+                t!("dep_deblock", direction = axis, strength = strength).into_owned(),
+                t!("dep_edge", x = x, y = y, inputs = count, before = before, after = after, delta = i32::from(after) - i32::from(before) : {:+}).into_owned(),
             )
         }
         InputKind::Sao {
@@ -179,10 +193,11 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
             after,
         } => (
             edge_class.map_or_else(
-                || "SAO · 带状偏移".into(),
-                |n| format!("SAO · 边缘分类 {n}"),
+                || t!("dep_band").into(),
+                |n| t!("dep_edge_class", class = n).into_owned(),
             ),
-            format!("去块后输入 · 偏移 {offset:+} · {before} → {after}"),
+            t!("dep_sao_input", offset = offset : {:+}, before = before, after = after)
+                .into_owned(),
         ),
     };
     let rows = op
@@ -197,9 +212,11 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
                 None => format!("({x}, {y})"),
             };
             let (status, target) = match edge.link {
-                Link::Node(i) => (format!("采样 {}", i + 1), Some(i)),
-                Link::DepthLimit if graph.limits.depth == 0 => ("仅直接输入".to_owned(), None),
-                other => (stop(other).to_owned(), None),
+                Link::Node(i) => (t!("dep_sample", value = i + 1).into_owned(), Some(i)),
+                Link::DepthLimit if graph.limits.depth == 0 => {
+                    (t!("dep_direct_only").into_owned(), None)
+                }
+                other => (stop(other).into_owned(), None),
             };
             let can_follow = current.issue.is_none() && edge.link.can_follow(current.depth);
             DependencyRow {
@@ -233,10 +250,10 @@ pub fn project_dependencies(graph: &DependencyGraph, selected: usize) -> Option<
         .map(|(i, node)| {
             let (x, y) = node.address.at;
             let source = match (i, node.depth) {
-                (0, _) => "锁定点".into(),
-                (_, 0) => "区域".into(),
-                (_, 1) => "1 层".into(),
-                (_, n) => format!("{n} 层"),
+                (0, _) => t!("dep_pinned").into(),
+                (_, 0) => t!("dep_region").into(),
+                (_, 1) => t!("dep_one_layer").into(),
+                (_, n) => t!("dep_layers", count = n).into_owned(),
             };
             (
                 format!("{}. #{}  ({x}, {y})", i + 1, node.address.frame.0),
@@ -245,12 +262,12 @@ pub fn project_dependencies(graph: &DependencyGraph, selected: usize) -> Option<
         })
         .collect();
     let (x, y) = current.address.at;
-    let title = format!(
-        "#{} · POC {} · 编码坐标 {:?} ({x}, {y}) · {}-bit",
-        current.address.frame.0, current.poc, graph.component, current.bit_depth
-    );
+    let title = t!("dep_sample_info", x = x, y = y, frame = current.address.frame.0, poc = current.poc, plane = graph.component : {:?}, depth = current.bit_depth).into_owned();
     let equation = match (current.predictor, current.residual) {
-        (Some(p), Some(r)) => format!("预测 {p} · 残差 {r:+} → {}", current.pre_filter),
+        (Some(p), Some(r)) => {
+            t!("dep_prediction", prediction = p, residual = r : {:+}, result = current.pre_filter)
+                .into_owned()
+        }
         _ => format!("PCM {}", current.pre_filter),
     };
     let path = if current.address.stage == Stage::PreFilter {
@@ -276,16 +293,21 @@ pub fn project_dependencies(graph: &DependencyGraph, selected: usize) -> Option<
             .roots
             .iter()
             .find(|root| root.link.incomplete())
-            .map_or("不完整", |root| stop(root.link));
-        notices.push(format!(
-            "{reason} · 已检查区域内 {roots}/{} 个采样点",
-            graph.roots.len()
-        ));
+            .map_or(t!("dep_partial"), |root| stop(root.link));
+        notices.push(
+            t!(
+                "dep_checked",
+                reason = reason,
+                checked = roots,
+                total = graph.roots.len()
+            )
+            .into_owned(),
+        );
     }
     // Depth is the user's requested boundary. Report unexpected stops and
     // budget limits separately, without hiding a later verification failure.
     let mut limit = None;
-    let mut failure = graph.nodes.iter().find_map(|n| n.issue);
+    let mut failure = graph.nodes.iter().find_map(|n| n.issue).map(Cow::Borrowed);
     for link in graph.roots.iter().map(|r| r.link).chain(
         graph
             .nodes
@@ -306,20 +328,20 @@ pub fn project_dependencies(graph: &DependencyGraph, selected: usize) -> Option<
         }
     }
     for reason in [failure, limit].into_iter().flatten() {
-        if !notices.iter().any(|s| s.starts_with(reason)) {
+        if !notices.iter().any(|s| s.starts_with(reason.as_ref())) {
             notices.push(reason.into());
         }
     }
     let count = graph.nodes.len();
     let scope = match graph.nodes.iter().map(|n| n.depth).max().unwrap_or(0) {
-        0 => "直接输入".into(),
-        1 => "1 层".into(),
-        n => format!("{n} 层"),
+        0 => t!("dep_direct").into(),
+        1 => t!("dep_one_layer").into(),
+        n => t!("dep_layers", count = n).into_owned(),
     };
     let summary = if graph.focused {
-        format!("选中路径 · {scope}")
+        t!("dep_selected_path", path = scope).into_owned()
     } else {
-        format!("{count} 个采样点 · {scope}")
+        t!("dep_count", count = count, details = scope).into_owned()
     };
     let groups = (0..current.operations.len())
         .map(|i| group(graph, selected, i))

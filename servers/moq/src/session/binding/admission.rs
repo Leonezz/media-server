@@ -289,9 +289,10 @@ impl Admissions {
         &mut self,
         bindings: &mut SessionBindings,
         moqt: &mut MoqtSessionEngine,
+        now: Instant,
         result: Result<Completed, tokio::task::JoinError>,
     ) {
-        self.finish(bindings, moqt, result);
+        self.finish(bindings, moqt, now, result);
         self.start_ready(bindings, moqt);
     }
 
@@ -299,6 +300,7 @@ impl Admissions {
         &mut self,
         bindings: &mut SessionBindings,
         moqt: &mut MoqtSessionEngine,
+        now: Instant,
         result: Result<Completed, tokio::task::JoinError>,
     ) {
         let (id, work, result, prepared) = match result {
@@ -356,7 +358,7 @@ impl Admissions {
         }
         if let Err(error) = prepared
             .unwrap_or(Ok(Prepared::Existing))
-            .and_then(|resource| bindings.commit(moqt, work, grant, resource))
+            .and_then(|resource| bindings.commit(moqt, now, work, grant, resource))
         {
             bindings.reject(moqt, id, error);
         }

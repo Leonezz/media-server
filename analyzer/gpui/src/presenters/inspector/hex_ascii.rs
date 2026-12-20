@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use analyzer_app::{AppCommand, ByteProjection};
@@ -9,6 +10,7 @@ use gpui::{
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, button::Button, popover::Popover, tooltip::Tooltip,
 };
+use rust_i18n::t;
 use wire_codec::{BitOrder, BitPos, BitSpan, SyntaxNode};
 
 use crate::{
@@ -59,10 +61,10 @@ impl InspectorPresenter for HexAsciiPresenter {
             .unwrap_or_default();
         let summary = match &highlight_bytes {
             Some(_) if slices.is_empty() => {
-                format!("在 {} 中没有对应的字节", projection.domain.label())
+                t!("hex_unmapped", domain = projection.domain.label()).into_owned()
             }
             Some(field) => projection.describe_field(field.clone()),
-            None if ctx.selected_node.is_some() => "派生值 · 无存储字节".to_string(),
+            None if ctx.selected_node.is_some() => t!("hex_derived").into_owned(),
             None => format!("{total_bytes} B"),
         };
         let m = crate::design::metrics();
@@ -104,8 +106,8 @@ impl InspectorPresenter for HexAsciiPresenter {
                         .trigger(
                             Button::new("show-bits")
                                 .xsmall()
-                                .label("位展开")
-                                .tooltip("查看该字段的每一位"),
+                                .label(t!("hex_bits"))
+                                .tooltip(t!("hex_bits_hint")),
                         )
                         .content(move |_, window, cx| {
                             let tab = services.engine.read(cx).active_tab();
@@ -134,20 +136,24 @@ impl InspectorPresenter for HexAsciiPresenter {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(legend_chip("流", colors::bg_panel(), colors::text_muted()))
                         .child(legend_chip(
-                            "当前结构",
+                            t!("hex_stream"),
+                            colors::bg_panel(),
+                            colors::text_muted(),
+                        ))
+                        .child(legend_chip(
+                            t!("hex_structure"),
                             colors::bg_surface(),
                             colors::text_secondary(),
                         ))
                         .child(legend_chip(
-                            "所选字段",
+                            t!("hex_field"),
                             colors::field_dim(),
                             colors::text_primary(),
                         ))
                         .when(!view.tree.ebsp_escapes.is_empty(), |el| {
                             el.child(legend_chip(
-                                "0x03 EBSP",
+                                "0x03 EBSP".into(),
                                 colors::escape_dim(),
                                 colors::escape(),
                             ))
@@ -304,7 +310,7 @@ fn fragment_bar(
                 div()
                     .flex_none()
                     .text_color(colors::text_secondary())
-                    .child(format!("分为 {} 段", ranges.len())),
+                    .child(t!("hex_segments", count = ranges.len()).into_owned()),
             )
         });
     if ranges.len() > FRAGMENTS_PER_PAGE {
@@ -314,9 +320,9 @@ fn fragment_bar(
         let button = |forward: bool| {
             let page = page.clone();
             let (icon, name, off) = if forward {
-                (IconName::ChevronRight, "下组分段", end == ranges.len())
+                (IconName::ChevronRight, t!("hex_next"), end == ranges.len())
             } else {
-                (IconName::ChevronLeft, "上组分段", first == 0)
+                (IconName::ChevronLeft, t!("hex_previous"), first == 0)
             };
             crate::components::icon_button(("more-segments", usize::from(forward)), icon, name)
                 .disabled(off)
@@ -346,8 +352,8 @@ fn fragment_bar(
                 crate::components::tool(("fragment-gap", i))
                     .flex_none()
                     .when(compact, |b| b.px(px(3.)))
-                    .label(format!("间隔 {} B", range.start - gap))
-                    .tooltip(format!("检查两段之间的字节 · 从 0x{gap:X} 开始"))
+                    .label(t!("hex_gap", bytes = range.start - gap).into_owned())
+                    .tooltip(t!("hex_inspect_gap", offset = gap : {:X}).into_owned())
                     .on_click(move |_, w, cx| {
                         svc.dispatch(AppCommand::SelectDisplayByte(gap), Some(w), cx)
                     }),
@@ -365,11 +371,7 @@ fn fragment_bar(
                     b.bg(colors::field()).text_color(colors::bg_panel())
                 })
                 .label(format!("0x{offset:X} · {} B", range.len()))
-                .tooltip(format!(
-                    "定位第 {} 段 · 0x{offset:X}–0x{:X}",
-                    i + 1,
-                    range.end - 1
-                ))
+                .tooltip(t!("hex_segment", start = offset : {:X}, segment = i + 1, end = range.end - 1 : {:X}).into_owned())
                 .on_click(move |_, w, cx| {
                     svc.dispatch(AppCommand::SelectDisplayByte(offset), Some(w), cx)
                 }),
@@ -398,7 +400,7 @@ fn column_ruler(count: usize, ascii: bool) -> gpui::Div {
         .border_color(colors::rule())
         .text_size(crate::design::metrics().small)
         .text_color(colors::text_muted())
-        .child(div().w(px(72.) * scale).flex_none().child("偏移"))
+        .child(div().w(px(72.) * scale).flex_none().child(t!("hex_offset")))
         .child(
             div()
                 .flex_none()
@@ -422,7 +424,7 @@ fn column_ruler(count: usize, ascii: bool) -> gpui::Div {
         })
 }
 
-fn legend_chip(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoElement {
+fn legend_chip(label: Cow<'static, str>, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoElement {
     div()
         .px_1()
         .rounded_sm()
@@ -508,12 +510,12 @@ fn render_hex_row(
 
     // Expose a row at a time rather than sixteen additional tab stops. The
     // active byte is announced separately and keyboard navigation stays local.
-    let mut label = format!("偏移 0x{start:X}");
+    let mut label = t!("hex_at", offset = start : {:X}).into_owned();
     for (column, byte) in bytes.iter().enumerate() {
         use std::fmt::Write as _;
         let _ = write!(label, " {byte:02X}");
         if cursor.is_some_and(|i| projection.to_local(start + column) == Some(i)) {
-            label.push_str(" 已选");
+            label.push_str(&t!("hex_selected"));
         }
     }
     div()
@@ -579,8 +581,8 @@ fn render_bit_magnifier(
     let span = node.span;
     let bytes = magnifier_bytes(span, view.raw_bytes.len());
     let order = match span.bit_order {
-        BitOrder::Msb0 => "高位在前",
-        BitOrder::Lsb0 => "低位在前",
+        BitOrder::Msb0 => t!("hex_msb"),
+        BitOrder::Lsb0 => t!("hex_lsb"),
     };
     div()
         .w_full()
@@ -655,11 +657,11 @@ fn render_bit_magnifier(
                             let selected = !escape && span.contains_bit(pos);
                             let svc = services.clone();
                             let state = if escape {
-                                " · 防竞争字节"
+                                t!("hex_escape")
                             } else if selected {
-                                " · 字段内"
+                                t!("hex_within")
                             } else {
-                                ""
+                                "".into()
                             };
                             let scale = crate::design::current().text_size.factor();
                             gpui::base::Button::new(("wire-bit", offset * 8 + bit as usize))

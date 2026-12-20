@@ -4,7 +4,6 @@ mod files;
 mod prediction;
 mod scan;
 
-use analyzer_app::{VideoComparison, messages::TEXT};
 use comparison::FramePair;
 pub(crate) use comparison::ReferenceWindow;
 pub(crate) use prediction::{PredictionView, TracePage};
@@ -13,7 +12,7 @@ use std::{cell::OnceCell, collections::HashMap, path::PathBuf, sync::Arc, time::
 
 use analyzer_app::{
     AppCommand, AppEffect, AppEvent, ReferenceSlot, ReferenceUsage, ScrollRequest, SessionId,
-    SessionState, StageDataKind, TaskId, WorkspaceEngine,
+    SessionState, StageDataKind, TaskId, VideoComparison, WorkspaceEngine, messages::Notice,
 };
 use analyzer_core::{FrameId, SourceId};
 use analyzer_decode::{
@@ -32,6 +31,7 @@ use analyzer_runtime::{
 use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use gpui_kit::component::WindowExt as _;
 use image::{Frame as ImageFrame, RgbaImage};
+use rust_i18n::t;
 use smallvec::SmallVec;
 use yams_diagnostics::{Diagnostic, log_failure, reason};
 
@@ -68,6 +68,69 @@ struct SessionCache {
     frame: Option<DisplayFrame>,
     audio: Option<AnalyzedAudio>,
     retry: Option<export::SaveRequest>,
+}
+
+pub(crate) fn capture_reason(language: &str, issue: &analyzer_live::CaptureIssue) -> String {
+    use analyzer_live::CaptureIssue;
+    match issue {
+        CaptureIssue::MissingInit => t!("capture_init", locale = language),
+        CaptureIssue::MissingFragment => t!("capture_fragment", locale = language),
+        CaptureIssue::HttpStatus(code) => {
+            t!("capture_status", locale = language, status = code)
+        }
+        CaptureIssue::Timeout => t!("capture_timeout", locale = language),
+        CaptureIssue::Refused => t!("capture_refused", locale = language),
+        CaptureIssue::Authentication => t!("capture_auth", locale = language),
+        CaptureIssue::Tls => t!("capture_tls", locale = language),
+        CaptureIssue::Resolve => t!("capture_host", locale = language),
+        CaptureIssue::Limit { .. } => t!("capture_limit", locale = language),
+        CaptureIssue::Other => t!("capture_failed", locale = language),
+    }
+    .into_owned()
+}
+
+fn start_failure(error: &LiveCaptureError) -> Notice {
+    match error {
+        LiveCaptureError::Session(failure) => {
+            Notice::new(|language| capture_reason(language, &failure.issue()))
+        }
+        LiveCaptureError::InvalidUrl(_)
+        | LiveCaptureError::MissingHost
+        | LiveCaptureError::UnsupportedScheme => {
+            Notice::new(|locale| t!("live_invalid", locale = locale))
+        }
+        LiveCaptureError::Runtime(_) => {
+            Notice::new(|locale| t!("capture_runtime", locale = locale))
+        }
+        LiveCaptureError::StripTransportUnsupported => {
+            Notice::new(|locale| t!("capture_strip_unsupported", locale = locale))
+        }
+        LiveCaptureError::ControlFull(_) => {
+            Notice::new(|locale| t!("capture_queue_full", locale = locale))
+        }
+        LiveCaptureError::ControlClosed(_) => {
+            Notice::new(|locale| t!("capture_queue_closed", locale = locale))
+        }
+        LiveCaptureError::InitialSnapshot => {
+            Notice::new(|locale| t!("capture_snapshot", locale = locale))
+        }
+        LiveCaptureError::StopTimeout => {
+            Notice::new(|locale| t!("capture_stop_timeout", locale = locale))
+        }
+        LiveCaptureError::ProtocolRequired => {
+            Notice::new(|locale| t!("capture_protocol_required", locale = locale))
+        }
+        LiveCaptureError::ProtocolSchemeMismatch { protocol } => {
+            let label = protocol.label();
+            Notice::new(move |locale| {
+                t!(
+                    "capture_protocol_mismatch",
+                    locale = locale,
+                    protocol = label
+                )
+            })
+        }
+    }
 }
 
 pub(crate) fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
@@ -366,11 +429,16 @@ impl EngineStore {
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
             match handle.request_keyframe() {
-                Ok(()) => self.engine.set_status(TEXT.keyframe_queued, false),
+                Ok(()) => self.engine.set_status(
+                    Notice::new(|locale| t!("keyframe_queued", locale = locale)),
+                    false,
+                ),
                 Err(error) => {
                     let message = match error {
-                        LiveCaptureError::ControlFull(_) => TEXT.keyframe_full,
-                        _ => TEXT.keyframe_stopped,
+                        LiveCaptureError::ControlFull(_) => {
+                            Notice::new(|locale| t!("keyframe_full", locale = locale))
+                        }
+                        _ => Notice::new(|locale| t!("keyframe_stopped", locale = locale)),
                     };
                     self.engine.set_status(message, true);
                 }
@@ -435,7 +503,7 @@ impl EngineStore {
                         files: true,
                         directories: false,
                         multiple: true,
-                        prompt: Some("Open Media Stream or Capture".into()),
+                        prompt: Some(t!("open_file_prompt").into()),
                     });
                     cx.spawn(async move |this, cx| {
                         let result = rx.await;
@@ -453,7 +521,10 @@ impl EngineStore {
                                         reason!("dialog.open"),
                                         "Could not show the file chooser"
                                     );
-                                    store.engine.set_status(TEXT.open_failed, true);
+                                    store.engine.set_status(
+                                        Notice::new(|locale| t!("open_failed", locale = locale)),
+                                        true,
+                                    );
                                 }
                                 Err(_) => {
                                     tracing::warn!(
@@ -461,7 +532,10 @@ impl EngineStore {
                                         code = "dialog.closed",
                                         "File chooser closed without a result"
                                     );
-                                    store.engine.set_status(TEXT.open_closed, true);
+                                    store.engine.set_status(
+                                        Notice::new(|locale| t!("open_closed", locale = locale)),
+                                        true,
+                                    );
                                 }
                             }
                             cx.notify();
@@ -483,8 +557,9 @@ impl EngineStore {
                 AppEffect::StartLiveCapture {
                     task_id,
                     url,
+                    protocol,
                     strip_transport,
-                } => self.start_live_capture(task_id, url, strip_transport, cx),
+                } => self.start_live_capture(task_id, url, protocol, strip_transport, cx),
                 AppEffect::StopLiveCapture { session_id } => {
                     if let Some(handle) = self.live_handles.get(&session_id) {
                         handle.stop();
@@ -598,16 +673,17 @@ impl EngineStore {
         &mut self,
         task_id: TaskId,
         url: String,
+        protocol: Option<LiveProtocol>,
         strip_transport: bool,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        analyzer_runtime::start_capture_with_options(url, strip_transport)
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    analyzer_runtime::start_capture_with_options(url, protocol, strip_transport)
+                })
+                .await;
             let _ = this.update(cx, |store, cx| {
                 match result {
                     Ok((handle, session)) => {
@@ -638,7 +714,7 @@ impl EngineStore {
                         );
                         store.engine.apply_event(AppEvent::LiveCaptureError {
                             task_id,
-                            message: error.to_string(),
+                            message: start_failure(&error),
                         });
                     }
                 }

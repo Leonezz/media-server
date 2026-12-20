@@ -1,5 +1,7 @@
 extern crate gpui_kit as gpui;
 
+rust_i18n::i18n!("../app/resources", fallback = "en");
+
 mod actions;
 #[cfg(feature = "diagnostics")]
 mod diagnostics;
@@ -68,6 +70,7 @@ fn main() -> ExitCode {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            platform::language::LanguageSettings::init(cx);
             #[cfg(feature = "diagnostics")]
             profiler.install(cx);
             PresenterRegistry::install_defaults(cx);

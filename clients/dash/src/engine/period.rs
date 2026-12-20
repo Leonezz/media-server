@@ -513,9 +513,11 @@ impl DashPullEngine {
         self.join_anchor = None;
         let gap = had_media && extra_gap;
         self.primary.response_progress = None;
+        self.primary.demux.reset_timeline();
         self.primary.schedule.reset_for_new_period(true);
         if let Some(track) = &mut self.audio {
             track.response_progress = None;
+            track.demux.reset_timeline();
             track.schedule.reset_for_new_period(audio.is_some() || gap);
         }
         Ok(())

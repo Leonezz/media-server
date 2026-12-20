@@ -1,6 +1,9 @@
-use analyzer_core::{EntityAnchor, LayerRole};
-use serde::{Deserialize, Serialize};
 use std::ops::Range;
+
+use analyzer_core::{EntityAnchor, LayerRole};
+use rust_i18n::t;
+use serde::{Deserialize, Serialize};
+
 mod bytes;
 pub use bytes::{ByteDomain, ByteProjection};
 mod dependencies;
@@ -13,8 +16,8 @@ pub use interleave::{InterleaveWindow, InterleavedRecord, TimingField, Transport
 pub use layers::{SyntaxLayer, SyntaxLayers, SyntaxScope, TimingMode};
 mod overview;
 pub use overview::{
-    EvidenceAction, OverviewClock, OverviewImages, OverviewList, OverviewProjection,
-    OverviewSource, OverviewTrack,
+    EvidenceAction, OverviewClock, OverviewImages, OverviewIssueGroup, OverviewList,
+    OverviewProjection, OverviewSource, OverviewTrack, format_track_capability_reason,
 };
 mod prediction;
 mod presentation;
@@ -72,24 +75,24 @@ pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAct
         wire_codec::SyntaxValue::UInt(v) => {
             if name_lc.contains("sps") && name_lc.contains("id") {
                 actions.push(SemanticAction {
-                    label: format!("Filter SPS id {v}"),
+                    label: t!("syntax_filter_id", kind = "SPS", id = v).into_owned(),
                     target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
                 });
             } else if name_lc.contains("pps") && name_lc.contains("id") {
                 actions.push(SemanticAction {
-                    label: format!("Filter PPS id {v}"),
+                    label: t!("syntax_filter_id", kind = "PPS", id = v).into_owned(),
                     target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
                 });
             } else {
                 actions.push(SemanticAction {
-                    label: format!("Filter {} == {v}", node.name()),
+                    label: t!("syntax_filter_value", field = node.name(), value = v).into_owned(),
                     target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
                 });
             }
         }
         wire_codec::SyntaxValue::Bool(v) => {
             actions.push(SemanticAction {
-                label: format!("Filter {} == {v}", node.name()),
+                label: t!("syntax_filter_value", field = node.name(), value = v).into_owned(),
                 target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
             });
         }
@@ -97,7 +100,7 @@ pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAct
             let s = *start as usize;
             let e = s + *len as usize;
             actions.push(SemanticAction {
-                label: format!("Highlight bytes {s}..{e}"),
+                label: t!("syntax_highlight_bytes", start = s, end = e).into_owned(),
                 target: ViewTarget::InspectByteRange(s..e),
             });
         }

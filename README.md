@@ -103,10 +103,10 @@ Server 可通过 5 种协议接收推流，通过 8 种协议分发直播。Anal
 ./yam_client --format json pipe -i synthetic -o stats --max-frames 60
 ```
 
-看到 `frames_forwarded` 为 `60`，说明这些帧已通过管线。要检查已有视频流，把播放地址放进 `STREAM_URL`。以下命令要求 10 秒内收到视频帧，且首个媒体帧在 3 秒内到达。
+看到 `frames_forwarded` 为 `60`，说明这些帧已通过管线。要检查已有视频流，把播放地址放进 `STREAM_URL`。以下命令要求 10 秒内收到视频帧，且首个媒体帧在 3 秒内到达。对于 `http://` / `https://` 地址，需要显式传 `--protocol`（如 `--protocol httpflv`、`--protocol hls`、`--protocol whep`、`--protocol moq-wt`）。
 
 ```bash
-./yam_client --format json pull "$STREAM_URL" --duration 10s --min-video-frames 1 --max-ttff-ms 3000
+./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000
 ```
 
 ## 怎样找到出错的帧？

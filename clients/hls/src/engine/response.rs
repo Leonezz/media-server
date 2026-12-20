@@ -11,13 +11,6 @@ use crate::errors::{HlsClientError, HlsClientResult};
 impl HlsPullEngine {
     pub fn note_init_fetched(&mut self, role: HlsTrackRole, init: HlsInit) {
         if let Some(track) = self.track_mut(role) {
-            if track
-                .committed_init
-                .as_ref()
-                .is_some_and(|prev| prev.discontinuity_sequence != init.discontinuity_sequence)
-            {
-                track.require_random_access();
-            }
             track.note_discontinuity_sequence(init.discontinuity_sequence);
             if !track.may_have_video() {
                 track.awaiting_independent_part = false;
@@ -27,12 +20,35 @@ impl HlsPullEngine {
             track.committed_init = Some(init);
             track.committed_init_msn = map_msn;
         }
-        if let Some(audio) = &mut self.audio
-            && let (Some(video_init), Some(audio_init)) =
-                (&self.primary.committed_init, &audio.committed_init)
-            && video_init.discontinuity_sequence == audio_init.discontinuity_sequence
-        {
-            self.primary.demux.pair_timelines(&mut audio.demux);
+        if let Some(audio) = &mut self.audio {
+            let video_epoch = self
+                .primary
+                .committed_init
+                .as_ref()
+                .map(|init| init.discontinuity_sequence)
+                .or_else(|| {
+                    self.primary
+                        .demux
+                        .has_committed_timeline()
+                        .then_some(self.primary.active_discontinuity_sequence)
+                        .flatten()
+                });
+            let audio_epoch = audio
+                .committed_init
+                .as_ref()
+                .map(|init| init.discontinuity_sequence)
+                .or_else(|| {
+                    audio
+                        .demux
+                        .has_committed_timeline()
+                        .then_some(audio.active_discontinuity_sequence)
+                        .flatten()
+                });
+            if let (Some(v_disc), Some(a_disc)) = (video_epoch, audio_epoch)
+                && v_disc == a_disc
+            {
+                self.primary.demux.pair_timelines(&mut audio.demux);
+            }
         }
     }
 
@@ -196,7 +212,11 @@ impl HlsPullEngine {
                 let progress = track.response_progress.insert(
                     track
                         .progress
-                        .filter(|p| p.msn >= msn && p.discontinuity == disc_seq)
+                        .filter(|p| p.discontinuity == disc_seq)
+                        .map(|p| SampleProgress {
+                            msn: p.msn.max(msn),
+                            ..p
+                        })
                         .unwrap_or(SampleProgress {
                             msn,
                             discontinuity: disc_seq,

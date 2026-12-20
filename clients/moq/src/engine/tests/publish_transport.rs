@@ -582,3 +582,198 @@ async fn multi_track_pending_accept_preserves_per_track_object_order() {
         "PendingAccept replay must preserve strict chronological order within the audio track"
     );
 }
+
+#[tokio::test]
+async fn catalog_coalesces_at_pending_limit_and_skips_catalog_group_ended() {
+    use moq_formats::msf::MsfCatalogDocument;
+
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
+    link.complete_setup(RequestId(256));
+    link.push_config(); // Queues Catalog #0 in PendingAccept (1 event).
+    link.client.push_frame(link.now, &keyframe(0, 64)).unwrap();
+
+    let inter = |timestamp_ms: u64| MediaFrame::Video {
+        frame_info: codec_common::video::VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::CodedFrames,
+            codec_common::MediaFrameTimestamp::with_timestamp_ms(timestamp_ms),
+        ),
+        payload: codec_common::video::VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(&[0x31, 0x00, 0x00, 0xAA, 0xBB]),
+        },
+    };
+    // Fill to MAX_PENDING_ACCEPT_EVENTS (1 Catalog + 1 keyframe + 1022 interframes = 1024).
+    for i in 1..=(MAX_PENDING_ACCEPT_EVENTS - 2) {
+        link.client
+            .push_frame(link.now, &inter(i as u64 * 33))
+            .unwrap();
+    }
+    assert!(matches!(
+        link.client
+            .push_frame(link.now, &inter(MAX_PENDING_ACCEPT_EVENTS as u64 * 33)),
+        Err(MoqClientError::PublishFailed(PublishFailure::QueueFull))
+    ));
+
+    // AudioConfig emits GroupEnded(Catalog, 0) + Object(Catalog, 1); coalescing must succeed.
+    link.client
+        .push_frame(
+            link.now,
+            &MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz48000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Stereo,
+                },
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            },
+        )
+        .unwrap();
+
+    link.accept_publish(); // Accepts "catalog".
+    let mut catalogs = Vec::new();
+    while let Some(id) = link.peer.streams().accept(Dir::Uni) {
+        let (UniStreamHeader::Subgroup(header), bytes) =
+            UniStreamHeader::decode_prefix(link.received(id)).unwrap()
+        else {
+            panic!("expected subgroup stream");
+        };
+        let obj = SubgroupObjectRecord::decode_with_exact(bytes, header.has_properties).unwrap();
+        let MsfCatalogDocument::Snapshot(snap) =
+            MsfCatalogDocument::from_json_slice(&obj.payload).unwrap()
+        else {
+            panic!("expected MSF catalog snapshot");
+        };
+        catalogs.push((header.group_id, snap));
+    }
+    assert_eq!(catalogs.len(), 1);
+    assert_eq!(catalogs[0].0, GroupId(1));
+    let names: Vec<&str> = catalogs[0]
+        .1
+        .tracks
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(names, ["video", "audio"]);
+}
+
+#[tokio::test]
+async fn publish_tracks_waits_for_catalog_accept_and_sends_catalog_before_media() {
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
+    link.complete_setup(RequestId(256));
+    link.push_config();
+    link.client
+        .push_frame(
+            link.now,
+            &MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz48000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Stereo,
+                },
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            },
+        )
+        .unwrap();
+    link.client.push_frame(link.now, &keyframe(0, 128)).unwrap();
+    let audio = |ts_ns: u64, marker: u8| MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::CodedFrames,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            ts_ns,
+        ),
+        payload: Bytes::from(vec![0x84, marker]),
+    };
+    link.client.push_frame(link.now, &audio(0, 1)).unwrap();
+
+    link.exchange();
+    let mut reqs = std::collections::HashMap::new();
+    while let Some(bi) = link.peer.streams().accept(Dir::Bi) {
+        let RequestStreamMessage::Publish(req) =
+            RequestStreamMessage::decode_exact(link.received(bi)).unwrap()
+        else {
+            panic!("expected PUBLISH");
+        };
+        reqs.insert(req.track.name.clone(), (bi, req));
+    }
+    let (cat_bi, cat_req) = reqs.remove("catalog").unwrap();
+    let (video_bi, video_req) = reqs.remove("video").unwrap();
+    let (audio_bi, audio_req) = reqs.remove("audio").unwrap();
+
+    // Accept "audio" while withholding "catalog" and push Audio(1).
+    link.write(
+        audio_bi,
+        RequestStreamMessage::PublishOk(PublishOkMessage {
+            request_id: audio_req.request_id,
+            forward: true,
+            subscriber_priority: SubscriberPriority(16),
+            group_order: GroupOrder::Ascending,
+            filter: SubscriptionFilter::LatestObject,
+            parameters: Vec::new(),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    assert!(link.send_to_client());
+    link.client
+        .push_frame(link.now, &audio(20_000_000, 2))
+        .unwrap();
+    link.exchange();
+    assert!(
+        link.peer.streams().accept(Dir::Uni).is_none(),
+        "media must not transmit before catalog PUBLISH_OK"
+    );
+
+    // Now accept "catalog" (and "video" so drain can FIN all open subgroups) and verify
+    // "catalog" transmits first, followed by ordered audio objects.
+    for (bi, req_id, prio) in [
+        (cat_bi, cat_req.request_id, 0),
+        (video_bi, video_req.request_id, 32),
+    ] {
+        link.write(
+            bi,
+            RequestStreamMessage::PublishOk(PublishOkMessage {
+                request_id: req_id,
+                forward: true,
+                subscriber_priority: SubscriberPriority(prio),
+                group_order: GroupOrder::Ascending,
+                filter: SubscriptionFilter::LatestObject,
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+    }
+    link.client.begin_graceful_push_drain(link.now);
+    link.exchange();
+
+    let mut uni_streams = Vec::new();
+    while let Some(id) = link.peer.streams().accept(Dir::Uni) {
+        let (UniStreamHeader::Subgroup(header), mut rest) =
+            UniStreamHeader::decode_prefix(link.received(id)).unwrap()
+        else {
+            panic!("expected subgroup stream");
+        };
+        let mut markers = Vec::new();
+        while !rest.is_empty() {
+            let (obj, tail) =
+                SubgroupObjectRecord::decode_with_prefix(rest, header.has_properties).unwrap();
+            if header.track_alias == audio_req.track_alias {
+                markers.push(obj.payload[1]);
+            }
+            rest = tail;
+        }
+        uni_streams.push((header.track_alias, header.group_id, markers));
+    }
+    assert_eq!(uni_streams[0].0, cat_req.track_alias);
+    assert_eq!(uni_streams[0].1, GroupId(1));
+    let audio_stream = uni_streams
+        .iter()
+        .find(|(alias, ..)| *alias == audio_req.track_alias)
+        .expect("missing audio subgroup stream");
+    assert_eq!(audio_stream.2, vec![1, 2]);
+}
