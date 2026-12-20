@@ -7,6 +7,7 @@ use std::{
 
 use moq_adapter::{
     egress::MoqStandardTrackKind,
+    errors::MoqAdapterError,
     ingest::{DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine},
 };
 use moq_formats::{
@@ -21,7 +22,7 @@ use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
 use stream_center::events::{Publication, PublicationId};
 use tokio_util::bytes::Bytes;
-use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure, typed_causes};
 
 use crate::obs::MoqTrackSnapshot;
 
@@ -237,6 +238,9 @@ impl Ingest {
         properties: &[LocProperty],
         payload: Bytes,
     ) {
+        if moqt.is_closed() {
+            return;
+        }
         let stat = self.track_stats.entry(track.name.clone()).or_default();
         stat.alias = alias.0;
         if stat.last_group != Some(group_id) {
@@ -263,6 +267,25 @@ impl Ingest {
         }
         let frames = match result {
             Ok(frames) => frames,
+            Err(error)
+                if is_catalog
+                    && typed_causes::<MoqAdapterError>(&error)
+                        .any(|cause| matches!(cause, MoqAdapterError::UnsupportedAudioCodec)) =>
+            {
+                // Catalog application is atomic. Continuing under the previous
+                // catalog would mislabel subsequent objects after a codec change.
+                log_failure!(
+                    DEBUG,
+                    "moq.ingest_catalog",
+                    &error,
+                    error.reason(),
+                    "MoQ publication declared an unsupported audio codec",
+                    publication_id = tracing::field::display(self.publication.id()),
+                    group_id = group_id.0
+                );
+                moqt.close_session(super::UNSUPPORTED_AUDIO);
+                return;
+            }
             Err(error) => {
                 if let Some(count) = self
                     .track_stats

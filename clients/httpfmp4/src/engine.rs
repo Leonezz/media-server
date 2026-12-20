@@ -46,8 +46,17 @@ pub struct HttpFmp4DemuxEngine {
 
 impl HttpFmp4DemuxEngine {
     pub fn new(config: Fmp4StreamDemuxConfig) -> Self {
+        Self::from_demux(Fmp4StreamDemuxEngine::new(config))
+    }
+
+    /// Validate every initialization segment against the CMAF profile used by HLS and DASH.
+    pub fn new_cmaf(config: Fmp4StreamDemuxConfig) -> Self {
+        Self::from_demux(Fmp4StreamDemuxEngine::new_cmaf(config))
+    }
+
+    fn from_demux(demux: Fmp4StreamDemuxEngine) -> Self {
         Self {
-            demux: Fmp4StreamDemuxEngine::new(config),
+            demux,
             sequencer: TapSequencer::new(),
             stream_unit: None,
             init_unit: None,
@@ -351,6 +360,113 @@ mod tests {
         fn on_event(&mut self, _now: Instant, event: TapEvent) {
             self.0.push(event);
         }
+    }
+
+    #[test]
+    fn mp3_requires_an_actual_sample_and_its_lineage_includes_the_declaration() {
+        use crate::segmented::SegmentPurpose;
+        use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo};
+        use media_core::sample::SamplePayload;
+        use mp4_adapter::errors::Mp4AdapterError;
+
+        let mut silence = vec![0; 480];
+        silence[..4].copy_from_slice(&[0xff, 0xfb, 0xa4, 0x00]);
+        let payload = Bytes::from(silence);
+        let codec = AudioCodecCommon::MP3;
+        let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+        let format = config.audio_format().unwrap();
+        let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_audio: true,
+            expect_video: false,
+            ..Default::default()
+        })
+        .unwrap();
+        mux.push_frame(&MediaFrame::audio_config(0, config.clone()).unwrap())
+            .unwrap();
+        mux.push_frame(&MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                codec,
+                FrameType::KeyFrame,
+                format.sample_rate,
+                format.sample_format,
+                format.channels,
+                0,
+            ),
+            payload: payload.clone(),
+        })
+        .unwrap();
+        let chunks = mux.flush_traced().unwrap();
+        let [init, fragment] = chunks.as_slice() else {
+            panic!("expected init and fragment")
+        };
+        let mut out = Vec::new();
+        let mut tap = CollectTap::default();
+        let now = Instant::now();
+        let mut strict = SegmentPurpose::CmafPlayback.demux(Default::default());
+        let err = strict
+            .push_bytes(&init.bytes, now, &mut tap, &mut out)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::errors::HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        assert!(out.is_empty() && strict.file_info().is_none());
+
+        let mut engine = SegmentPurpose::RecordingInspection.demux(Default::default());
+        let mut tap = CollectTap::default();
+        engine
+            .push_bytes(&init.bytes, now, &mut tap, &mut out)
+            .unwrap();
+        assert!(!out.iter().any(|frame| frame.frame.is_audio()));
+        let moov = tap
+            .0
+            .iter()
+            .find_map(|event| match event {
+                TapEvent::TransportUnit {
+                    id,
+                    kind:
+                        TapTransportKind::IsobmffBox {
+                            box_type: [b'm', b'o', b'o', b'v'],
+                            ..
+                        },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        out.clear();
+        for part in fragment.bytes.chunks(7) {
+            engine.push_bytes(part, now, &mut tap, &mut out).unwrap();
+        }
+        engine.finish_eof().unwrap();
+        let mut audio = out.iter().filter(|frame| frame.frame.is_audio());
+        assert!(
+            matches!(&audio.next().unwrap().frame, MediaFrame::AudioConfig { config: c, .. } if c.same_decoder_config(&config))
+        );
+        assert!(
+            matches!(&audio.next().unwrap().frame, MediaFrame::Audio { payload: p, .. } if p == &payload)
+        );
+        assert!(audio.next().is_none());
+        let sources: Vec<_> = tap
+            .0
+            .iter()
+            .filter_map(|event| match event {
+                TapEvent::Qos(TapQosEvent::FrameLineage {
+                    source: Some(origin),
+                    ..
+                }) => {
+                    assert_eq!(origin.init, moov);
+                    Some(origin.sample.payload)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(sources.as_slice(), [SamplePayload::InBand, SamplePayload::Data { clock, .. }] if clock.duration == 1152)
+        );
+        let info = engine.file_info().unwrap();
+        assert_eq!(info.audio_codec, Some(codec));
+        assert_eq!((info.sample_rate, info.channels), (Some(48_000), Some(2)));
     }
 
     #[test]

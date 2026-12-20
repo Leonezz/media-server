@@ -101,6 +101,151 @@ fn vp8_frame(ts_ns: u64, is_key: bool) -> MediaFrame {
 }
 
 #[tokio::test(start_paused = true)]
+async fn mp3_is_delivered_over_continuous_fmp4_and_never_dropped_from_a_cmaf_request() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = CmafPackagerManager::default();
+    let app = build_test_app(&handle, packager.clone(), Default::default());
+
+    // MPEG-1 Layer III, 160 kb/s, 48 kHz stereo, zero side information and main data.
+    let mut silence = vec![0; 480];
+    silence[..4].copy_from_slice(&[0xff, 0xfb, 0xa4, 0x00]);
+    let payload = Bytes::from(silence);
+    let config = AudioConfig::from_inband_frame(AudioCodecCommon::MP3, payload.clone()).unwrap();
+    for with_video in [false, true] {
+        let sid = StreamIdentifier::new("live".into(), "mp3".into()).unwrap();
+        let mut publisher = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+            .await
+            .unwrap();
+        publisher.ignore_control();
+        if with_video {
+            publisher.send(vp8_config_frame()).await.unwrap();
+        }
+        publisher
+            .send(MediaFrame::audio_config(0, config.clone()).unwrap())
+            .await
+            .unwrap();
+        if with_video {
+            publisher.send(vp8_frame(0, true)).await.unwrap();
+        }
+        for i in 0..3 {
+            publisher
+                .send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::MP3,
+                        FrameType::KeyFrame,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        i * 24_000_000,
+                    ),
+                    payload: payload.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        for path in [
+            "/hls/v1/live/mp3/master.m3u8",
+            "/hls/v1/live/mp3/index.m3u8",
+            "/dash/v1/live/mp3/manifest.mpd",
+        ] {
+            let response = app.clone().oneshot(get_req(path)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_ACCEPTABLE,
+                "{path}, video={with_video}"
+            );
+        }
+        if with_video {
+            let video = app
+                .clone()
+                .oneshot(get_req("/hls/v1/live/mp3/master.m3u8?tracks=video"))
+                .await
+                .unwrap();
+            assert_eq!(video.status(), StatusCode::OK);
+        }
+        let stream = app
+            .clone()
+            .oneshot(get_req("/fmp4/v1/live/mp3.mp4"))
+            .await
+            .unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        publisher.close().await.unwrap();
+        let bytes = to_bytes(stream.into_body(), 512 * 1024).await.unwrap();
+        let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        demux.push_bytes(&bytes, &mut frames).unwrap();
+        demux.finish_eof().unwrap();
+        let mut audio = frames.iter().filter(|f| f.is_audio());
+        assert!(
+            matches!(audio.next(), Some(MediaFrame::AudioConfig { config: c, .. }) if c.same_decoder_config(&config))
+        );
+        for i in 0..3 {
+            let Some(MediaFrame::Audio {
+                frame_info,
+                payload: sample,
+            }) = audio.next()
+            else {
+                panic!("missing MP3 sample {i}");
+            };
+            assert_eq!(frame_info.timestamp_nano, i * 24_000_000);
+            assert_eq!(sample, &payload);
+        }
+        assert!(audio.next().is_none());
+
+        // Posting the very same init must fail before the server claims a publication.
+        let ingest = Request::builder()
+            .method(Method::POST)
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+            .uri("/cmaf/v1/live/mp3")
+            .body(Body::from(bytes))
+            .unwrap();
+        let rejected = app.clone().oneshot(ingest).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(handle.describe(&sid).await.is_err());
+    }
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_mp3_after_the_companion_probe_fails_the_pending_cmaf_playlist() {
+    use codec_common::audio::{Mp3Config, MpegVersion};
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = CmafPackagerManager::default();
+    let app = build_test_app(&handle, packager.clone(), Default::default());
+    let sid = StreamIdentifier::new("live".into(), "late_mp3".into()).unwrap();
+    let mut publisher = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    publisher.ignore_control();
+    publisher.send(vp8_config_frame()).await.unwrap();
+    publisher.send(vp8_frame(0, true)).await.unwrap();
+    let playlist = tokio::spawn(app.oneshot(get_req("/hls/v1/live/late_mp3/index.m3u8")));
+    // Video has selected a track table, but no part is ready yet.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let mp3 = AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg1, 48_000, 2).unwrap());
+    publisher
+        .send(MediaFrame::audio_config(0, mp3).unwrap())
+        .await
+        .unwrap();
+    publisher.send(vp8_frame(500_000_000, false)).await.unwrap();
+    assert_eq!(
+        playlist.await.unwrap().unwrap().status(),
+        StatusCode::NOT_ACCEPTABLE
+    );
+    publisher.close().await.unwrap();
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn slow_unannounced_rtmp_publisher_past_200ms_succeeds_for_cmaf_and_httpfmp4() {
     check_late_first_track(Duration::from_secs(3)).await;
 }
@@ -369,14 +514,14 @@ async fn unannounced_empty_close_returns_404_init_timeout_returns_503_and_incomp
     unsup_pub
         .send(MediaFrame::Audio {
             frame_info: AudioFrameInfo::new(
-                AudioCodecCommon::MP3,
+                AudioCodecCommon::FLAC,
                 FrameType::KeyFrame,
                 SampleRate::Hz44100,
                 SampleFormat::S16,
                 ChannelLayout::Stereo,
                 0,
             ),
-            payload: Bytes::from_static(&[0xFF, 0xFB, 0x90, 0x64]),
+            payload: Bytes::from_static(b"fLaC"),
         })
         .await
         .unwrap();

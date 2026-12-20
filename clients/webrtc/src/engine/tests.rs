@@ -476,6 +476,56 @@ fn lineage_shares_inband_config_and_consumes_repaired_frame_once() {
 }
 
 #[test]
+fn video_only_whip_rejects_late_unsupported_audio_before_transport_is_ready() {
+    use crate::errors::WebRtcClientError;
+    use codec_common::audio::AudioCodecCommon;
+    use media_core::StreamMetadata;
+    use webrtc_proto::errors::WebRtcProtoError;
+
+    let now = Instant::now();
+    let cert = WebRtcCertificate::generate().unwrap();
+    let ice = IceAgent::new(now, IceAgentConfig::default());
+    let offer = build_whip_client_offer(WhipClientOfferParams {
+        local_ufrag: ice.local_ufrag(),
+        local_pwd: ice.local_pwd(),
+        cert_fingerprint: &cert.sha256_fingerprint,
+        local_candidates: &[],
+        stream_id: "stream",
+        video_codec: Some(RtpVideoCodec::Vp8),
+        video_fmtp: None,
+        enable_video_rtx: false,
+        simulcast_layers: &[],
+        audio_codec: None,
+        enable_trickle: false,
+    })
+    .unwrap();
+    let mut engine = WebRtcClientEngine::new(
+        now,
+        ClockAnchor::new(now, UNIX_EPOCH),
+        ice,
+        cert,
+        offer,
+        1200,
+        MemoryTap::new(),
+    )
+    .unwrap();
+    for codec in [AudioCodecCommon::MP3, AudioCodecCommon::AC3] {
+        let frame = MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(StreamMetadata {
+                audio_codec: Some(codec),
+                ..Default::default()
+            }),
+        };
+        assert!(matches!(
+            engine.push_media_frame(now, frame),
+            Err(WebRtcClientError::Proto(WebRtcProtoError::UnsupportedWhipAudio(c))) if c == codec
+        ));
+        assert!(!engine.has_pending_media());
+    }
+}
+
+#[test]
 fn whip_track_setup_registers_only_negotiated_repair_streams() {
     let now = Instant::now();
     let layers = [

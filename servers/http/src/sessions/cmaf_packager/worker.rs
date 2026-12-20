@@ -14,7 +14,7 @@ use stream_center::{
 use stream_types::{EndpointInfo, PlaybackOptions};
 
 use crate::sessions::lookahead::{
-    InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
+    Fmp4Profile, InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
 };
 
 use super::{
@@ -111,6 +111,7 @@ pub(super) async fn run_packager_loop(
     } = match resolve_fmp4_tracks(
         &mut subscription,
         &options,
+        Fmp4Profile::Cmaf,
         init_deadline.min(idle_deadline),
         stop.cancelled(),
     )
@@ -168,6 +169,9 @@ pub(super) async fn run_packager_loop(
 
     guard.obs.on_connected(has_video, has_audio);
 
+    // Once the companion wait expires, the video-only muxer ignores all
+    // audio. Still reject a late profile conflict if the viewer requested it.
+    let check_late_audio = !has_audio && options.tracks().audio();
     let mut last_keyframe_req = tokio::time::Instant::now();
 
     for frame in pending {
@@ -206,6 +210,11 @@ pub(super) async fn run_packager_loop(
             }
             msg = subscription.recv() => {
                 match msg {
+                    Ok(Some(frame)) if check_late_audio && Fmp4Profile::Cmaf.rejects_audio_frame(&frame) => {
+                        handle.set_failed(TerminalReason::NoCompatibleTracks);
+                        guard.exit = PackagerExit::Failed("no_compatible_tracks");
+                        break;
+                    }
                     Ok(Some(frame)) => {
                         match segmenter.push_frame(&frame) {
                             Ok(events) => {

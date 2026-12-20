@@ -850,3 +850,104 @@ async fn stop_interrupts_a_blocked_rtmp_sink() {
         .unwrap()
         .unwrap();
 }
+
+#[path = "support/inband.rs"]
+mod inband;
+
+#[tokio::test]
+async fn inband_audio_push_play_emits_only_coded_messages_and_preserves_first_sample() {
+    use inband::Track;
+    let env = TestRtmpEnv::start().await;
+    for (name, track, enhanced) in [
+        ("mp3_legacy", Track::Mp3, false),
+        ("mp3_fourcc", Track::Mp3, true),
+        ("ac3_surround", Track::Ac3, true),
+    ] {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let mut cfg = RtmpClientConfig::default();
+            cfg.engine.enable_enhanced_rtmp = enhanced;
+            let publish_url = format!("rtmp://{}/live/{name}", env.addr);
+            let play_url = format!("{publish_url}?tracks=audio");
+            let (tx, mut rx) = mpsc::channel(8);
+            let tx_tap = MemoryTap::new();
+            let publish = RtmpClient::new(cfg.clone()).with_tap(tx_tap.clone());
+            let publisher =
+                tokio::spawn(async move { publish.push(&publish_url, &mut rx, None).await });
+            let live = prime_publication(&tx, track.frames(), 2).await;
+            let (mut sink, mut received) = frame_channel(8);
+            let tap = MemoryTap::new();
+            let play = RtmpClient::new(cfg).with_tap(tap.clone());
+            let source = play_url.clone();
+            let player = tokio::spawn(async move { play.pull_into_sink(&source, &mut sink).await });
+
+            // Do not publish the second sample until we can hear the first.
+            track.expect_first(&mut received).await;
+            if matches!(track, Track::Ac3) {
+                let mut legacy = RtmpClientConfig::default();
+                legacy.engine.enable_enhanced_rtmp = false;
+                let (mut sink, mut rejected_rx) = frame_channel(4);
+                let rejected = RtmpClient::new(legacy)
+                    .pull_into_sink(&play_url, &mut sink)
+                    .await;
+                drop(sink);
+                assert!(rejected_rx.next().await.is_none());
+                assert!(
+                    matches!(
+                        rejected,
+                        Err(RtmpClientError::CommandRejected {
+                            stage: "play" | "playing",
+                            code: "NetStream.Play.Failed",
+                        })
+                    ),
+                    "legacy RTMP playback must receive a protocol rejection: {rejected:?}"
+                );
+            }
+            send_batch(&tx, live).await;
+            track.expect_sample(&mut received, 1).await;
+            drop(tx);
+            assert_eq!(publisher.await.unwrap().unwrap().frames_published, 2);
+            assert_eq!(player.await.unwrap().unwrap().frames_received, 3);
+            assert!(received.next().await.is_none());
+            inband::assert_delivery(&tx_tap, track, enhanced, TapDir::Tx);
+            inband::assert_delivery(&tap, track, enhanced, TapDir::Rx);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("RTMP audio stalled on {name}"));
+    }
+}
+
+#[tokio::test]
+async fn inband_audio_legacy_rtmp_rejects_ac3_before_writing_media() {
+    use flv_adapter::errors::FlvAdapterError;
+
+    let env = TestRtmpEnv::start().await;
+    let mut cfg = RtmpClientConfig::default();
+    cfg.engine.enable_enhanced_rtmp = false;
+    let tap = MemoryTap::new();
+    let publish = RtmpClient::new(cfg).with_tap(tap.clone());
+    let url = format!("rtmp://{}/live/ac3_legacy", env.addr);
+    let (tx, mut rx) = mpsc::channel(4);
+    for frame in inband::Track::Ac3.frames() {
+        tx.send(frame).await.unwrap();
+    }
+    drop(tx);
+    let error = tokio::time::timeout(Duration::from_secs(3), publish.push(&url, &mut rx, None))
+        .await
+        .expect("legacy AC-3 publish stalled")
+        .unwrap_err();
+    assert!(matches!(error, RtmpClientError::FlvAdapter(_)));
+    assert!(matches!(
+        yams_diagnostics::find_source::<FlvAdapterError>(&error),
+        Some(FlvAdapterError::UnsupportedAudioCodec(
+            AudioCodecCommon::AC3
+        ))
+    ));
+    assert!(!tap.snapshot().iter().any(|(_, event)| matches!(
+        event,
+        TapEvent::TransportUnit {
+            direction: TapDir::Tx,
+            kind: TapTransportKind::RtmpChunk { msg_type_id: 8, .. },
+            ..
+        } | TapEvent::Qos(TapQosEvent::FrameLineage { .. })
+    )));
+}

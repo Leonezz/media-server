@@ -173,10 +173,13 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         };
         let require_complete = matches!(session.delivery, DeliveryPolicy::Ordered { .. });
 
-        let mut engine =
-            HlsPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux)
-                .with_require_complete(require_complete)
-                .with_static_manifest_required(source.requires_static_manifest());
+        let mut engine = HlsPullEngine::for_source(
+            mode,
+            self.config.preferred_layer.clone(),
+            self.config.demux,
+            source.purpose(),
+        )
+        .with_require_complete(require_complete);
 
         let config = SegmentedConfig {
             session,

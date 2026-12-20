@@ -1,7 +1,9 @@
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_aac::mpeg4_configuration::audio_specific_config::{
+    AudioSpecificConfig, audio_object_type::AudioObjectType,
+};
 use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
 use codec_common::{
-    audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleRate},
+    audio::{AudioCodecCommon, AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleRate},
     video::{
         Av1VideoConfig, H264VideoConfig, InbandAvcParameterSets, VideoConfig, Vp8VideoConfig,
         Vp9VideoConfig,
@@ -225,16 +227,25 @@ pub fn build_video_msf_track(
     }
 }
 
+/// A signaling snapshot may announce the codec before its configuration arrives.
+pub fn supports_audio_codec(codec: AudioCodecCommon) -> bool {
+    matches!(codec, AudioCodecCommon::AAC | AudioCodecCommon::OPUS)
+}
+
 /// Build an [`MsfTrack`] descriptor for an [`AudioConfig`].
 pub fn build_audio_msf_track(
     cfg: &AudioConfig,
     bitrate: Option<u64>,
 ) -> MoqAdapterResult<(MsfTrack, Option<Bytes>)> {
     match cfg {
+        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => Err(MoqAdapterError::UnsupportedAudioCodec),
         AudioConfig::AAC(asc) => {
             let fmt = cfg.audio_format()?;
-            let raw = asc.to_bytes()?;
             let aot: u8 = u8::from(asc.audio_object_type);
+            if !asc.audio_object_type.is_aac_core() {
+                return Err(MoqAdapterError::UnsupportedAudioCodec);
+            }
+            let raw = asc.to_bytes()?;
             let track = MsfTrack {
                 namespace: None,
                 name: FullTrackName::AUDIO_TRACK_NAME.to_owned(),
@@ -415,13 +426,35 @@ pub fn decode_audio_config_from_track(
                 })
             }
         }
-        WebCodecsCodec::Mp4a { .. } => {
+        WebCodecsCodec::Mp4a {
+            object_type_indication: 0x40,
+            audio_object_type,
+        } => {
+            if audio_object_type.is_some_and(|aot| {
+                !matches!(aot, 5 | 29)
+                    && !AudioObjectType::try_from(aot).is_ok_and(AudioObjectType::is_aac_core)
+            }) {
+                return Err(MoqAdapterError::UnsupportedAudioCodec);
+            }
             let raw = track
                 .decoded_init_data()?
                 .ok_or(MoqAdapterError::UnsupportedCodec("missing_asc"))?;
-            AudioConfig::from(AudioSpecificConfig::parse(&raw)?)
+            let asc = AudioSpecificConfig::parse(&raw)?;
+            let actual = u8::from(asc.audio_object_type);
+            let matches_asc = |aot| {
+                aot == actual
+                    || (aot == 5 && asc.sbr_present_flag == 1)
+                    || (aot == 29 && asc.ps_present_flag == 1)
+            };
+            if !asc.audio_object_type.is_aac_core() {
+                return Err(MoqAdapterError::UnsupportedAudioCodec);
+            }
+            if !audio_object_type.is_none_or(matches_asc) {
+                return Err(MoqAdapterError::UnsupportedCodec("audio_object_type"));
+            }
+            AudioConfig::from(asc)
         }
-        _ => return Err(MoqAdapterError::UnsupportedCodec("audio_codec")),
+        _ => return Err(MoqAdapterError::UnsupportedAudioCodec),
     };
     let format = config.audio_format()?;
     Ok(Some((format, config)))

@@ -339,7 +339,9 @@ impl DashPullEngine {
         self.primary.schedule = primary;
         if let Some(schedule) = audio {
             self.audio
-                .get_or_insert_with(|| DashTrackState::new(self.demux_config.clone()))
+                .get_or_insert_with(|| {
+                    DashTrackState::new(self.purpose.demux(self.demux_config.clone()))
+                })
                 .schedule = schedule;
         }
         self.join_anchor = join_anchor;

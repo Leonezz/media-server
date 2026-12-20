@@ -26,7 +26,7 @@ use super::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader;
 /// 9 = reserved
 /// 10 = AAC
 /// 11 = Speex
-/// 14 = MP4 8 kHz
+/// 14 = MP3 8 kHz
 /// 15 = Device-specific sound
 /// Formats 7, 8, 14, and 15 are reserved
 #[repr(u8)]
@@ -205,9 +205,10 @@ impl From<SoundType> for ChannelLayout {
 
 impl From<ChannelLayout> for SoundType {
     fn from(value: ChannelLayout) -> Self {
-        match value {
-            ChannelLayout::Mono => Self::Mono,
-            ChannelLayout::Stereo | ChannelLayout::Channels(_) => Self::Stereo,
+        if value.count() == 1 {
+            Self::Mono
+        } else {
+            Self::Stereo
         }
     }
 }

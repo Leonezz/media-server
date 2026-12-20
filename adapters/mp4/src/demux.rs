@@ -23,7 +23,7 @@ use crate::{
 
 mod tracks;
 use tracks::IndexedTracks;
-pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace};
+pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};
 pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};
 
 const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
@@ -332,6 +332,15 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             ftyp.map(|f| f.major_brand.to_string()),
             moov.has_mvex() || has_fragments,
             file_len,
+            |id, sample| {
+                // One MP3 or AC-3 access unit fits comfortably in this bound.
+                if sample.size > 4096 {
+                    return Err(Mp4AdapterError::InvalidSampleTable(
+                        "oversize self-describing audio sample".into(),
+                    ));
+                }
+                read_sample_bytes(&mut reader, &boxes, file_len, id, sample).map(|(raw, _)| raw)
+            },
         )?;
         tracks.bind_records(&moov, &payload, header_size);
         let startup_frames = locate_initialization(startup_frames, &tracks, init_box);
@@ -491,49 +500,14 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
     }
 
     fn read_sample(&mut self, fs: FragmentSample) -> Mp4AdapterResult<Option<Mp4DemuxFrame>> {
-        let end = fs
-            .sample
-            .file_offset
-            .checked_add(u64::from(fs.sample.size))
-            .ok_or_else(|| Mp4AdapterError::InvalidFragment("sample offset overflow".into()))?;
-        if end > self.file_len {
-            let track_id = self.tracks.track_id(fs.kind);
-            return Err(Mp4AdapterError::SampleOutOfBounds {
-                track_id,
-                sample_index: 0,
-                offset: fs.sample.file_offset,
-                size: fs.sample.size,
-                file_len: self.file_len,
-            });
-        }
-
-        let media_box = self
-            .boxes
-            .partition_point(|b| b.end <= fs.sample.file_offset);
-        let loc = self
-            .boxes
-            .get(media_box)
-            .filter(|b| {
-                b.box_type == FourCC::MDAT
-                    && b.payload_start <= fs.sample.file_offset
-                    && end <= b.end
-            })
-            .ok_or_else(|| {
-                Mp4AdapterError::InvalidSampleTable(format!(
-                    "sample range [{}, {end}) outside mdat payload",
-                    fs.sample.file_offset
-                ))
-            })?;
-        if u64::from(fs.sample.size) > MAX_IN_MEMORY_BOX_BYTES {
-            return Err(Mp4AdapterError::InvalidSampleTable(
-                "sample exceeds memory budget".into(),
-            ));
-        }
-        self.reader.seek(SeekFrom::Start(fs.sample.file_offset))?;
-        let mut buf = BytesMut::zeroed(fs.sample.size as usize);
-        self.reader.read_exact(&mut buf)?;
-        let raw = buf.freeze();
-
+        let (raw, media_box) = read_sample_bytes(
+            &mut self.reader,
+            &self.boxes,
+            self.file_len,
+            self.tracks.track_id(fs.kind),
+            fs.sample,
+        )?;
+        let loc = self.boxes[media_box];
         let (config, frame) = self.tracks.decode_sample(fs, raw)?;
         if self.current_fragment.is_some() {
             self.tracks.record_sample(&mut self.file_info, fs);
@@ -553,6 +527,50 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         }
         Ok(Some(frame))
     }
+}
+
+fn read_sample_bytes(
+    reader: &mut (impl Read + Seek),
+    boxes: &[Mp4BoxLocation],
+    file_len: u64,
+    track_id: u32,
+    sample: IndexedSample,
+) -> Mp4AdapterResult<(Bytes, usize)> {
+    let end = sample
+        .file_offset
+        .checked_add(u64::from(sample.size))
+        .ok_or_else(|| Mp4AdapterError::InvalidFragment("sample offset overflow".into()))?;
+    if end > file_len {
+        return Err(Mp4AdapterError::SampleOutOfBounds {
+            track_id,
+            sample_index: 0,
+            offset: sample.file_offset,
+            size: sample.size,
+            file_len,
+        });
+    }
+
+    let media_box = boxes.partition_point(|b| b.end <= sample.file_offset);
+    boxes
+        .get(media_box)
+        .filter(|b| {
+            b.box_type == FourCC::MDAT && b.payload_start <= sample.file_offset && end <= b.end
+        })
+        .ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable(format!(
+                "sample range [{}, {end}) outside mdat payload",
+                sample.file_offset
+            ))
+        })?;
+    if u64::from(sample.size) > MAX_IN_MEMORY_BOX_BYTES {
+        return Err(Mp4AdapterError::InvalidSampleTable(
+            "sample exceeds memory budget".into(),
+        ));
+    }
+    reader.seek(SeekFrom::Start(sample.file_offset))?;
+    let mut buf = BytesMut::zeroed(sample.size as usize);
+    reader.read_exact(&mut buf)?;
+    Ok((buf.freeze(), media_box))
 }
 
 pub(crate) fn read_box_payload<R: Read>(

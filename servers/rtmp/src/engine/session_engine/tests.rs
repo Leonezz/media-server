@@ -291,6 +291,36 @@ fn publish_rejects_distinct_tracks_in_one_tag_or_across_tags() {
 }
 
 #[test]
+fn unnegotiated_ac3_is_a_playback_rejection_without_a_media_chunk() {
+    use codec_common::audio::{AudioCodecCommon, AudioConfig};
+    use flv_adapter::errors::FlvAdapterError;
+
+    let now = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    engine.accept_play(now).unwrap();
+    let pending = engine.pending_outbound_len();
+    let input = include_bytes!("../../../../../codec/ac3/tests/surround.ac3");
+    let config =
+        AudioConfig::from_inband_frame(AudioCodecCommon::AC3, Bytes::from_static(input)).unwrap();
+    let frame = MediaFrame::audio_config(0, config).unwrap();
+    let error = engine.push_egress_frame(now, &frame).unwrap_err();
+    assert!(matches!(
+        error,
+        RtmpServerError::UnsupportedPlaybackAudio(_)
+    ));
+    assert!(matches!(
+        yams_diagnostics::find_source::<FlvAdapterError>(&error),
+        Some(FlvAdapterError::UnsupportedAudioCodec(
+            AudioCodecCommon::AC3
+        ))
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "flv.unsupported_audio_codec");
+    assert_eq!(report.frames()[0].operation(), "rtmp.mux");
+    assert_eq!(engine.pending_outbound_len(), pending);
+}
+
+#[test]
 fn egress_rejects_invalid_flv_timestamp_before_queueing_bytes() {
     let now = Instant::now();
     let mut engine = RtmpSessionEngine::new(test_config(), now);

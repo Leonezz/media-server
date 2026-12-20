@@ -763,6 +763,40 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
 }
 
 #[tokio::test]
+async fn whep_rejects_requested_mpeg_or_ac3_audio_before_subscribing() {
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let (bus, _server) = start_server(tx.clone()).await;
+        for codec in [AudioCodecCommon::MP3, AudioCodecCommon::AC3] {
+            let publisher =
+                publish_declared(&tx, Some(VideoCodecCommon::VP8), Some(codec), true).await;
+            for offer in [None, Some(client_offer(true, true))] {
+                assert!(matches!(
+                    open_play(&bus, request(offer.clone())).await,
+                    Err(WebRtcSignalingError::InvalidDescription(_))
+                ));
+                wait_for_subscribers(&tx, 0).await;
+                let response = open_play(&bus, play_request(offer, Some("tracks=video")))
+                    .await
+                    .unwrap();
+                assert!(response.sdp.contains("m=video 9 "));
+                assert!(!response.sdp.contains("m=audio 9 "));
+                assert!(
+                    bus.delete(delete(&response.session_id))
+                        .await
+                        .unwrap()
+                        .deleted
+                );
+                wait_for_subscribers(&tx, 0).await;
+            }
+            publisher.close().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();

@@ -32,6 +32,23 @@ impl TryFrom<u8> for AudioChannelOrder {
     }
 }
 
+impl AudioChannelOrder {
+    pub(super) fn checked_count(self, count: usize) -> Result<u8, FLVError> {
+        let max = match self {
+            Self::Native => AUDIO_CHANNEL_INDEXES.len(),
+            Self::Unspecified | Self::Custom => u8::MAX as usize,
+        };
+        if !(1..=max).contains(&count) {
+            return Err(FLVError::InvalidChannelCount {
+                order: self.into(),
+                count,
+                max,
+            });
+        }
+        Ok(count as u8)
+    }
+}
+
 pub mod audio_channel_mask {
     // Mask used to indicate which channels are present in the stream.
     // masks for commonly used speaker configurations
@@ -67,7 +84,7 @@ pub mod audio_channel_mask {
 
 /// Channel mappings enums
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum AudioChannel {
     // commonly used speaker configurations
     // see - <https://en.wikipedia.org/wiki/Surround_sound#Standard_speaker_channels>
@@ -158,37 +175,26 @@ impl TryFrom<u8> for AudioChannel {
     }
 }
 
-pub fn read_channels_from_mask(mask: u32) -> Vec<AudioChannel> {
-    let mut result = Vec::new();
-    for (i, audio_channel_idx) in AUDIO_CHANNEL_INDEXES.iter().enumerate() {
-        let m = 1 << i;
-        if (mask & m) == m {
-            result.push(*audio_channel_idx);
-        }
-    }
-    result
-}
-
-pub fn make_channel_mask(channel: AudioChannel) -> u32 {
-    if channel == AudioChannel::Unused || channel == AudioChannel::Unknown {
-        return 0;
-    }
-    let index: u8 = channel.into();
-    1 << index
-}
-
+/// Collect the known speaker positions in a decoded mapping. Custom slots
+/// marked Unused or Unknown have no corresponding speaker bit.
 pub fn make_channel_masks(channels: &[AudioChannel]) -> u32 {
-    let mut mask = 0;
-    for c in channels {
-        mask |= make_channel_mask(*c);
-    }
-    mask
+    channels.iter().fold(0, |mask, &channel| match channel {
+        AudioChannel::Unknown | AudioChannel::Unused => mask,
+        _ => mask | (1 << channel as u8),
+    })
 }
 
-#[derive(Debug, WireSchema)]
+/// Enhanced RTMP v2 ExAudioTagBody. Unspecified carries only a count.
+/// Native order is ascending AudioChannel ID. Custom preserves the supplied
+/// order including explicit Unused and Unknown channel slots.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "audio_multichannel_config")]
 #[wire_transient(channel_count)]
-#[wire_transient(channel_mask, hex)]
+#[wire_scope(channel_mask)]
+#[wire_transient(reserved, hex)]
+#[wire_scope(speaker)]
+#[wire_transient(present)]
+#[wire_scope(channel)]
 pub struct AudioMultichannelConfig {
     pub channel_order: AudioChannelOrder,
     pub channel_mapping: Vec<AudioChannel>,

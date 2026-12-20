@@ -14,7 +14,7 @@ use hls_formats::{
 };
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
-    segmented::{LayerFailures, MediaProgress},
+    segmented::{LayerFailures, MediaProgress, SegmentPurpose},
 };
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
@@ -383,10 +383,10 @@ struct HlsTrackState {
 }
 
 impl HlsTrackState {
-    fn new(role: HlsTrackRole, demux_config: Fmp4StreamDemuxConfig) -> Self {
+    fn new(role: HlsTrackRole, demux: HttpFmp4DemuxEngine) -> Self {
         Self {
             role,
-            demux: HttpFmp4DemuxEngine::new(demux_config),
+            demux,
             media_url: None,
             last_media: None,
             committed_init: None,
@@ -630,7 +630,7 @@ pub struct HlsPullEngine {
     mode: HlsPullMode,
     preferred_layer: Option<String>,
     require_complete: bool,
-    static_manifest_required: bool,
+    purpose: SegmentPurpose,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
 
@@ -656,12 +656,26 @@ impl HlsPullEngine {
         preferred_layer: Option<String>,
         demux_config: Fmp4StreamDemuxConfig,
     ) -> Self {
+        Self::for_source(
+            mode,
+            preferred_layer,
+            demux_config,
+            SegmentPurpose::CmafPlayback,
+        )
+    }
+
+    pub(crate) fn for_source(
+        mode: HlsPullMode,
+        preferred_layer: Option<String>,
+        demux_config: Fmp4StreamDemuxConfig,
+        purpose: SegmentPurpose,
+    ) -> Self {
         Self {
             mode,
             preferred_layer,
             require_complete: false,
-            static_manifest_required: false,
-            primary: HlsTrackState::new(HlsTrackRole::Primary, demux_config.clone()),
+            purpose,
+            primary: HlsTrackState::new(HlsTrackRole::Primary, purpose.demux(demux_config.clone())),
             demux_config,
             sequencer: TapSequencer::new(),
             master_url: None,
@@ -682,11 +696,6 @@ impl HlsPullEngine {
     /// Require complete ordered delivery without segment or partial-segment gaps (`DeliveryPolicy::Ordered`).
     pub fn with_require_complete(mut self, require_complete: bool) -> Self {
         self.require_complete = require_complete;
-        self
-    }
-
-    pub(crate) fn with_static_manifest_required(mut self, required: bool) -> Self {
-        self.static_manifest_required = required;
         self
     }
 
@@ -849,8 +858,10 @@ impl HlsPullEngine {
                     url: primary_url,
                 });
                 if let Some(a_url) = audio_url {
-                    let mut a_track =
-                        HlsTrackState::new(HlsTrackRole::Audio, self.demux_config.clone());
+                    let mut a_track = HlsTrackState::new(
+                        HlsTrackRole::Audio,
+                        self.purpose.demux(self.demux_config.clone()),
+                    );
                     a_track.media_url = Some(a_url.clone());
                     self.audio = Some(a_track);
                     self.enqueue_back(HlsAction::FetchPlaylist {
@@ -863,7 +874,7 @@ impl HlsPullEngine {
                 Ok(())
             }
             HlsPlaylist::Media(media) => {
-                if self.static_manifest_required && !media.end_list {
+                if self.purpose.requires_static_manifest() && !media.end_list {
                     return Err(HlsClientError::InvalidPlaylist(
                         PlaylistError::MissingEndList,
                     ));

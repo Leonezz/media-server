@@ -52,6 +52,22 @@ pub enum RtpError {
     MissingTimestamp { codec: &'static str },
     #[error("packetizer expected {expected} media")]
     WrongPacketizer { expected: &'static str },
+    #[error("invalid {codec} RTP clock rate {clock_rate} Hz")]
+    InvalidAudioClock {
+        codec: &'static str,
+        clock_rate: u64,
+    },
+    #[error("RFC 2250 supports MPEG-1 and MPEG-2, received MPEG-2.5")]
+    UnsupportedMpaVersion,
+    #[error("{codec} audio format does not match the frame")]
+    AudioFormatMismatch { codec: &'static str },
+    #[error("invalid MPA parameter {parameter}: {source}")]
+    MpaFmtp {
+        parameter: u32,
+        source: wire_codec::TextFieldError,
+    },
+    #[error("unsupported MPA parameter {parameter}")]
+    UnsupportedMpaParameter { parameter: u32 },
     #[error("interleaved NAL unit has no decoding order number")]
     MissingDecodeOrderNumber,
     #[error("missing associated payload type in RTX parameters")]
@@ -112,6 +128,10 @@ pub enum RtpError {
     InvalidVersion(u8),
     #[error("invalid RTP payload type {0}, expected 0..=127")]
     InvalidPayloadType(u8),
+    #[error("expected negotiated RTP payload type {expected}, received {received}")]
+    UnexpectedPayloadType { expected: u8, received: u8 },
+    #[error("RTP audio drain exceeds {limit} frames")]
+    AudioFrameLimit { limit: usize },
     #[error("too many CSRCs for an RTP header, exceeds 15")]
     TooManyCSRC,
     #[error("too many report blocks in a report packet, exceeds 31")]
@@ -139,6 +159,10 @@ pub enum RtpError {
     #[context]
     #[error("Opus RTP sequence failed")]
     OpusSequenceFailed,
+    #[cfg(feature = "codecs")]
+    #[context]
+    #[error("invalid in-band RTP audio frame")]
+    InbandAudioFrame,
     #[cfg(feature = "codecs")]
     #[context]
     #[error("invalid Opus SDP parameters")]
@@ -203,10 +227,9 @@ pub enum RtpError {
     UnsupportedAudioCodec(AudioCodecCommon),
 }
 
-#[cfg(feature = "codecs")]
 impl RtpError {
     #[track_caller]
-    pub(crate) fn payload_field(
+    pub fn payload_field(
         field: &'static str,
         value: impl Into<usize>,
         min: usize,
@@ -229,6 +252,20 @@ impl Diagnostic for RtpError {
             Self::Wire(ref e) => return e.diagnostic(),
             Self::MissingTimestamp { codec } => reason!("rtp.missing_timestamp", codec),
             Self::WrongPacketizer { expected } => reason!("rtp.wrong_packetizer", expected),
+            Self::InvalidAudioClock { codec, clock_rate } => {
+                reason!("rtp.audio_clock", codec, clock_rate)
+            }
+            Self::UnsupportedMpaVersion => reason!("rtp.mpa_version", version = "2.5"),
+            Self::AudioFormatMismatch { codec } => reason!("rtp.audio_format_mismatch", codec),
+            Self::MpaFmtp {
+                parameter,
+                ref source,
+            } => source
+                .diagnostic_or("rtp.mpa_fmtp")
+                .field("parameter", parameter),
+            Self::UnsupportedMpaParameter { parameter } => {
+                reason!("rtp.unsupported_mpa_parameter", parameter)
+            }
             Self::MissingDecodeOrderNumber => reason!("rtp.missing_don"),
             Self::RtxMissingApt { origin } => reason!("rtx.missing_apt").with_origin(origin),
             Self::RtxFmtp {
@@ -283,6 +320,10 @@ impl Diagnostic for RtpError {
             Self::BadPaddingSize(bytes) => reason!("rtp.padding", bytes),
             Self::InvalidVersion(version) => reason!("rtp.invalid_version", version),
             Self::InvalidPayloadType(pt) => reason!("rtp.invalid_payload_type", pt),
+            Self::UnexpectedPayloadType { expected, received } => {
+                reason!("rtp.unexpected_payload_type", expected, received)
+            }
+            Self::AudioFrameLimit { limit } => reason!("rtp.audio_frame_limit", limit),
             Self::TooManyCSRC => reason!("rtp.csrc_count"),
             Self::TooManyReportBlocks => reason!("rtcp.report_count"),
             Self::MTUTooSmall(mtu) => reason!("rtp.mtu", mtu),
@@ -317,6 +358,8 @@ impl Diagnostic for RtpError {
             Self::OpusPacketizationFailed(ref e) => e.diagnostic_or("rtp.opus_packetize"),
             #[cfg(feature = "codecs")]
             Self::OpusSequenceFailed(ref e) => e.diagnostic_or("rtp.opus_sequence"),
+            #[cfg(feature = "codecs")]
+            Self::InbandAudioFrame(ref e) => e.diagnostic_or("rtp.inband_audio"),
             #[cfg(feature = "codecs")]
             Self::OpusFmtpError(ref e) => e.diagnostic_or("rtp.opus_fmtp"),
             #[cfg(feature = "codecs")]

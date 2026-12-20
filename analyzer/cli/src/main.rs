@@ -1270,7 +1270,7 @@ mod tests {
             body.extend_from_slice(payload);
             mp4_box(fourcc, &body)
         }
-        // Minimal audio-only MP4 with unsupported ac-3 sample entry.
+        // Minimal audio-only MP4 with unsupported ec-3 sample entry.
         let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0isom");
         let mut mvhd = vec![0u8; 96];
         mvhd[8..12].copy_from_slice(&1000u32.to_be_bytes());
@@ -1291,15 +1291,15 @@ mod tests {
         mdhd[16..18].copy_from_slice(&0x55c4u16.to_be_bytes()); // "und"
         let mut hdlr = vec![0u8; 20];
         hdlr[4..8].copy_from_slice(b"soun");
-        hdlr.extend_from_slice(b"AC-3\0");
-        let mut ac3_body = vec![0u8; 28];
-        ac3_body[6..8].copy_from_slice(&1u16.to_be_bytes());
-        ac3_body[16..18].copy_from_slice(&6u16.to_be_bytes()); // placeholder channels
-        ac3_body[18..20].copy_from_slice(&16u16.to_be_bytes());
-        ac3_body[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
-        ac3_body.extend_from_slice(&mp4_box(b"dac3", &[0x08, 0x38, 0x00]));
+        hdlr.extend_from_slice(b"E-AC-3\0");
+        let mut eac3_body = vec![0u8; 28];
+        eac3_body[6..8].copy_from_slice(&1u16.to_be_bytes());
+        eac3_body[16..18].copy_from_slice(&6u16.to_be_bytes()); // placeholder channels
+        eac3_body[18..20].copy_from_slice(&16u16.to_be_bytes());
+        eac3_body[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
+        eac3_body.extend_from_slice(&mp4_box(b"dec3", &[0x0c, 0x00, 0x20, 0x0f, 0x00]));
         let mut stsd = 1u32.to_be_bytes().to_vec();
-        stsd.extend_from_slice(&mp4_box(b"ac-3", &ac3_body));
+        stsd.extend_from_slice(&mp4_box(b"ec-3", &eac3_body));
         let stbl = mp4_box(
             b"stbl",
             &[
@@ -1324,11 +1324,11 @@ mod tests {
         let trak = mp4_box(b"trak", &[full_box(b"tkhd", 0, 3, &tkhd), mdia].concat());
         let moov = mp4_box(b"moov", &[full_box(b"mvhd", 0, 0, &mvhd), trak].concat());
         let session =
-            analyzer_inputs::Inputs::from_bytes("ac3.mp4", [ftyp, moov].concat().into(), None)
+            analyzer_inputs::Inputs::from_bytes("eac3.mp4", [ftyp, moov].concat().into(), None)
                 .unwrap();
 
         let cli =
-            Cli::try_parse_from(["yams-probe", "inspect", "ac3.mp4", "--track", "0"]).unwrap();
+            Cli::try_parse_from(["yams-probe", "inspect", "eac3.mp4", "--track", "0"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Inspect { track: Some(0), .. }
@@ -1337,7 +1337,7 @@ mod tests {
             Cli::try_parse_from([
                 "yams-probe",
                 "inspect",
-                "ac3.mp4",
+                "eac3.mp4",
                 "--track",
                 "0",
                 "--frame",
@@ -1348,20 +1348,20 @@ mod tests {
 
         let text = render_doctor_report(&session, ReportFormat::Text, false).unwrap();
         assert!(
-            text.contains("--track 0  AC-3 · Track 3 · moov #1")
+            text.contains("--track 0  E-AC-3 · Track 3 · moov #1")
                 && text.contains("handler=soun")
-                && text.contains("entry=ac-3"),
+                && text.contains("entry=ec-3"),
             "{text}"
         );
         let md = render_doctor_report(&session, ReportFormat::Markdown, false).unwrap();
         assert!(
-            md.contains("`--track 0` AC-3 · Track 3 · moov #1") && md.contains("entry=ac-3"),
+            md.contains("`--track 0` E-AC-3 · Track 3 · moov #1") && md.contains("entry=ec-3"),
             "{md}"
         );
         let json = render_doctor_report(&session, ReportFormat::Json, false).unwrap();
         assert!(
             json.contains("\"source_track_id\": 3")
-                && json.contains("\"sample_entry_fourcc\": \"ac-3\""),
+                && json.contains("\"sample_entry_fourcc\": \"ec-3\""),
             "{json}"
         );
 
@@ -1374,7 +1374,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(inspected.contains("ac-3"), "{inspected}");
+        assert!(inspected.contains("ec-3"), "{inspected}");
     }
 
     #[test]

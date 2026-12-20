@@ -47,6 +47,26 @@ pub enum AudioObjectType {
     SMRMain = 41,
 }
 
+impl AudioObjectType {
+    /// Whether the core object in a parsed ASC is AAC. Explicit SBR and PS
+    /// signal extensions and are resolved to their underlying object by ASC.
+    pub const fn is_aac_core(self) -> bool {
+        matches!(
+            self,
+            Self::AACMain
+                | Self::AACLC
+                | Self::AACSSR
+                | Self::AACLTP
+                | Self::AACScalable
+                | Self::ERAACLC
+                | Self::ERAACLTP
+                | Self::ERAACScalable
+                | Self::ERAACLD
+                | Self::ERAACELD
+        )
+    }
+}
+
 impl From<AudioObjectType> for u8 {
     fn from(value: AudioObjectType) -> Self {
         match value {

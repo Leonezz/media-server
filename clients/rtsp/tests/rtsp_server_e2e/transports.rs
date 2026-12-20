@@ -338,3 +338,180 @@ async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a
     assert!(complete.rtp_packets_sent > 32);
     assert_eq!(complete.frames_published, 4);
 }
+
+fn mp3_silence() -> tokio_util::bytes::Bytes {
+    // First 48 kHz mono silence frame from FFmpeg/libmp3lame at 32 kb/s.
+    let mut mp3 = vec![0x55; 96];
+    mp3[..29].copy_from_slice(&[
+        0xff, 0xfb, 0x14, 0xc4, 0, 3, 0xc0, 0, 1, 0xa4, 0, 0, 0, 0x20, 0, 0, 0x34, 0x80, 0, 0, 4,
+        0x4c, 0x41, 0x4d, 0x45, 0x34, 0x2e, 0x31, 0x55,
+    ]);
+    mp3.into()
+}
+
+#[tokio::test]
+async fn fragmented_mp4_audio_hint_keeps_announce_open_for_delayed_mp3() {
+    use codec_common::{
+        FrameType,
+        audio::{AudioConfig, AudioFrameInfo},
+    };
+    use media_core::MediaFrame;
+
+    let env = TestRtspEnv::start().await;
+    let url = format!("rtsp://{}/live/mixed_hint", env.addr);
+    let (tx, task) = start_publisher(&url, RtspClient::default(), None);
+    let mut initial = build_h264_aac_fua_sequence();
+    let MediaFrame::Metadata { metadata, .. } = &mut initial[0] else {
+        panic!("expected stream metadata")
+    };
+    metadata.audio_codec = None;
+    metadata.audio_sample_rate = Some(48_000);
+    for i in [0, 1, 3] {
+        tx.send(initial[i].clone()).await.unwrap();
+    }
+    // The first audio sample is in a later fragment, past the ordinary
+    // companion discovery timer. No Layer III declaration was available yet.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let payload = mp3_silence();
+    let codec = AudioCodecCommon::MP3;
+    let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+    let format = config.audio_format().unwrap();
+    tx.send(MediaFrame::audio_config(45_000_000, config).unwrap())
+        .await
+        .unwrap();
+    tx.send(MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            codec,
+            FrameType::CodedFrames,
+            format.sample_rate,
+            format.sample_format,
+            format.channels,
+            45_000_000,
+        ),
+        payload,
+    })
+    .await
+    .unwrap();
+    env.wait_for("mixed_hint", both_tracks).await;
+    drop(tx);
+    assert_eq!(finish(task).await.negotiated_transports.len(), 2);
+}
+
+#[tokio::test]
+async fn record_rejects_an_unannounced_audio_configuration_or_sample() {
+    let env = TestRtspEnv::start().await;
+    for (i, configuration) in [(2, true), (4, false)] {
+        let name = format!("late_audio_{i}");
+        let url = format!("rtsp://{}/live/{name}", env.addr);
+        let frames = build_h264_aac_fua_sequence();
+        let (tx, task) = start_publisher(&url, RtspClient::default(), None);
+        tx.send(frames[1].clone()).await.unwrap();
+        tx.send(frames[3].clone()).await.unwrap();
+        env.wait_for(&name, |stream| stream.video_config.is_some())
+            .await;
+        tx.send(frames[i].clone()).await.unwrap();
+        drop(tx);
+        let result = tokio::time::timeout(Duration::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result, Err(RtspClientError::UnannouncedTrack { codec, configuration: got })
+                if codec == AudioCodecCommon::AAC.get_codec_name() && got == configuration
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inband_audio_tracks_survive_record_and_play_without_a_synthetic_sequence_header() {
+    use codec_common::{
+        FrameType,
+        audio::{AudioConfig, AudioFrameInfo},
+    };
+    use media_core::MediaFrame;
+    use tokio_util::bytes::Bytes;
+
+    let ac3 = Bytes::from_static(include_bytes!("../../../../codec/ac3/tests/surround.ac3"));
+    let env = TestRtspEnv::start().await;
+    for (name, codec, payload, interval, transport) in [
+        (
+            "mpa",
+            AudioCodecCommon::MP3,
+            mp3_silence(),
+            24_000_000,
+            RtspTransportPreference::TcpInterleaved,
+        ),
+        (
+            "ac3",
+            AudioCodecCommon::AC3,
+            ac3,
+            32_000_000,
+            RtspTransportPreference::UdpUnicast,
+        ),
+    ] {
+        let url = format!("rtsp://{}/live/{name}", env.addr);
+        let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+        let format = config.audio_format().unwrap();
+        let client = RtspClientConfig {
+            engine: RtspClientEngineConfig {
+                transport,
+                rtp_mtu: 72, // Force fragmentation on RECORD.
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sample = |i| MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                codec,
+                FrameType::CodedFrames,
+                format.sample_rate,
+                format.sample_format,
+                format.channels,
+                interval * i,
+            ),
+            payload: payload.clone(),
+        };
+        let (frames, publisher) = start_publisher(&url, RtspClient::new(client.clone()), None);
+        frames.send(sample(0)).await.unwrap();
+        env.wait_for(name, |stream| {
+            stream.audio_config.is_some() && stream.video_config.is_none()
+        })
+        .await;
+        let (mut received, player) = start_player(&url, RtspClient::new(client), None);
+        env.wait_for(name, subscribed).await;
+        for i in 1..=4 {
+            frames.send(sample(i)).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let first = received.next().await.unwrap().frame;
+            let MediaFrame::AudioConfig {
+                config: actual,
+                audio_format,
+                ..
+            } = first
+            else {
+                panic!("{name} did not deliver its configuration first");
+            };
+            assert!(config.same_stream_config(&actual));
+            assert_eq!(format, audio_format);
+            for i in 0..=1 {
+                let MediaFrame::Audio {
+                    frame_info,
+                    payload: actual,
+                } = received.next().await.unwrap().frame
+                else {
+                    panic!("{name} emitted a duplicate configuration");
+                };
+                assert_eq!(frame_info.codec_id, codec);
+                assert_eq!(frame_info.format, format);
+                assert_eq!(frame_info.timestamp_nano, i * interval);
+                assert_eq!(actual, payload);
+            }
+        })
+        .await
+        .expect("audio-only playback timed out");
+        drop(frames);
+        assert!(finish(publisher).await.frames_published >= 3);
+        assert!(finish(player).await.frames_received >= 3);
+    }
+}

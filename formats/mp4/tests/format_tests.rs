@@ -835,6 +835,146 @@ fn inspect_box_header_and_ftyp_syntax_trees() {
 }
 
 #[test]
+fn ac3_sample_entry_preserves_exact_decoder_range_and_rejects_bad_records() {
+    use wire_codec::{BitHit, BitPos};
+    // An independent stsd with one AC3SampleEntry and one 11-byte dac3 box.
+    let bytes = Bytes::from_static(&[
+        0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 47, b'a', b'c', b'-', b'3', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 0, 0, 0, 11, b'd', b'a', b'c',
+        b'3', 0x10, 0x3d, 0xa0,
+    ]);
+    let stsd = SampleDescriptionBox::decode_exact(bytes.clone()).unwrap();
+    assert_eq!(stsd.entries[0].format(), FourCC::AC_3);
+    assert_eq!(
+        stsd.entries[0].decoder_record().unwrap(),
+        &bytes.slice(52..55)
+    );
+    assert_eq!(stsd.encode_to_bytes().unwrap(), bytes);
+    let report = SampleDescriptionBox::inspect_bytes(bytes.clone());
+    assert_eq!(report.parsed.unwrap(), stsd);
+    let path = "entries[0].box_payload.child_box[0].box_payload.codec_config";
+    let node = report.tree.find_by_path(path).unwrap();
+    assert_eq!(node.value, SyntaxValue::BytesRange { start: 52, len: 3 });
+    assert_eq!(node.span.byte_range(), 52..55);
+    assert_eq!(
+        report.tree.node_at_bit(BitPos::new(54, 7)),
+        BitHit::Node(node.id)
+    );
+    for parent in &report.tree.nodes {
+        let mut next = parent.span.start;
+        let mut has_children = false;
+        for child in report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(parent.id) && n.span.wire_bits() != 0)
+        {
+            has_children = true;
+            assert_eq!(child.span.start, next);
+            assert!(child.span.end <= parent.span.end);
+            next = child.span.end;
+        }
+        if has_children {
+            assert_eq!(parent.span.end, next);
+        }
+    }
+    for end in 0..bytes.len() {
+        let input = bytes.slice(..end);
+        let mut plain = ByteReader::from_bytes(input.clone());
+        let error = SampleDescriptionBox::decode(&mut plain).unwrap_err();
+        let (inspected, tail) = SampleDescriptionBox::inspect_prefix(input);
+        assert_eq!(plain.remaining(), tail.len());
+        assert_eq!(
+            std::mem::discriminant(&error),
+            std::mem::discriminant(&inspected.parsed.unwrap_err())
+        );
+    }
+    let mut short = bytes.slice(..54).to_vec();
+    short[11] -= 1;
+    short[47] -= 1;
+    let report = SampleDescriptionBox::inspect_bytes(Bytes::from(short));
+    assert!(matches!(report.parsed, Err(Mp4FormatError::Wire(_))));
+    let short_node = report.tree.find_by_path(path).unwrap();
+    assert_eq!(short_node.status, NodeStatus::Truncated);
+    assert_eq!(short_node.span.byte_range(), 52..54);
+    assert!(
+        report
+            .tree
+            .diagnostics
+            .iter()
+            .any(|d| d.node_id == short_node.id && d.span == short_node.span)
+    );
+    let mut missing = bytes.slice(..44).to_vec();
+    missing[11] = 36;
+    assert!(matches!(
+        SampleDescriptionBox::decode_exact(Bytes::from(missing)),
+        Err(Mp4FormatError::MissingRequiredBox {
+            parent: FourCC::AC_3,
+            child: FourCC::DAC3
+        })
+    ));
+    let mut duplicate = bytes.to_vec();
+    duplicate.extend_from_slice(&bytes[44..]);
+    duplicate[11] += 11;
+    assert!(matches!(
+        SampleDescriptionBox::decode_exact(Bytes::from(duplicate)),
+        Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::AC_3,
+            ..
+        })
+    ));
+    let mut invalid = stsd;
+    let SampleEntry::Ac3 { dac3, .. } = &mut invalid.entries[0] else {
+        unreachable!()
+    };
+    *dac3 = Bytes::from_static(&[0, 0, 0, 0]);
+    let mut buf = bytes::BytesMut::from(&b"unchanged"[..]);
+    assert!(matches!(
+        invalid.encode(&mut ByteWriter::new(&mut buf)),
+        Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::DAC3,
+            ..
+        })
+    ));
+    assert_eq!(&buf[..], b"unchanged");
+}
+
+#[test]
+fn mpeg_audio_esds_has_no_implicit_layer_or_specific_info() {
+    use wire_codec::{BitHit, BitPos};
+    for (oti, object_type, label) in [
+        (0x6b, ObjectTypeIndication::Mpeg1Audio, "Mpeg1Audio"),
+        (0x69, ObjectTypeIndication::Mpeg2Audio, "Mpeg2Audio"),
+    ] {
+        let data = Bytes::from(vec![
+            0, 0, 0, 0, 3, 21, 0, 0, 0, 4, 13, oti, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 1, 2,
+        ]);
+        let esds = EsdsBox::from_mpeg_audio(object_type, 0).unwrap();
+        assert_eq!(esds.encode_to_bytes().unwrap(), data);
+        assert_eq!(EsdsBox::decode_exact(data.clone()).unwrap(), esds);
+        let report = EsdsBox::inspect_bytes(data);
+        assert_eq!(report.parsed.unwrap(), esds);
+        let field = report
+            .tree
+            .find_by_path("es_descriptor.sub_descriptor[0].decoder_config.object_type_indication")
+            .unwrap();
+        assert_eq!(field.span.byte_range(), 11..12);
+        assert_eq!(field.meaning.as_deref(), Some(label));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::from_byte(11)),
+            BitHit::Node(field.id)
+        );
+        assert!(
+            esds.es_descriptor
+                .decoder_config
+                .unwrap()
+                .decoder_specific_info
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn inspect_esds_descriptors_and_labels() {
     let asc = Bytes::from_static(&[0x11, 0x90]);
     let esds = EsdsBox::from_aac_audio_specific_config(2, asc.clone(), 128_000);

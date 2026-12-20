@@ -20,6 +20,155 @@ use crate::{
 
 use super::{build_cmaf_vp8_aac_wire, request};
 
+#[tokio::test(start_paused = true)]
+async fn ac3_ingest_and_shared_manifests_keep_the_six_channel_layout_and_sample_clock() {
+    use std::time::Duration;
+
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
+    };
+    use dash_formats::mpd::Mpd;
+    use hls_formats::playlist::MasterPlaylist;
+    use mp4_adapter::live::{
+        Fmp4StreamDemuxEngine, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode,
+    };
+    use stream_center::gop::MediaFrame;
+
+    let sample = Bytes::from_static(include_bytes!(
+        "../../../../../codec/ac3/tests/surround.ac3"
+    ));
+    let codec = AudioCodecCommon::AC3;
+    let config = AudioConfig::from_inband_frame(codec, sample.clone()).unwrap();
+    let format = config.audio_format().unwrap();
+    let mut mux = Fmp4StreamMuxEngine::new_cmaf(Fmp4StreamMuxConfig {
+        expect_audio: true,
+        expect_video: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        ..Default::default()
+    })
+    .unwrap();
+    mux.push_frame(&MediaFrame::audio_config(0, config.clone()).unwrap())
+        .unwrap();
+    for i in 0..12 {
+        let frame = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                codec,
+                FrameType::KeyFrame,
+                format.sample_rate,
+                format.sample_format,
+                format.channels,
+                i * 32_000_000,
+            ),
+            payload: sample.clone(),
+        };
+        assert!(mux.push_frame(&frame).unwrap().is_none());
+    }
+    let wire = mux.flush().unwrap().unwrap();
+
+    let (handle, center_task) = super::spawn_center();
+    let packager = CmafPackagerManager::default();
+    let app = super::cmaf_app(&handle, &packager);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    let body = Body::from_stream(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let ingest = tokio::spawn(app.clone().oneshot(request(
+        Method::POST,
+        "/cmaf/v1/live/ac3",
+        body,
+    )));
+    tx.send(Ok(wire)).await.unwrap();
+    let sid = StreamIdentifier::new("live".into(), "ac3".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handle.describe(&sid).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    async fn get(app: &axum::Router, uri: &str) -> Bytes {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, uri, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+    }
+    let hls = get(&app, "/hls/v1/live/ac3/master.m3u8").await;
+    let master = MasterPlaylist::parse(std::str::from_utf8(&hls).unwrap()).unwrap();
+    let [variant] = master.variants.as_slice() else {
+        panic!("expected one variant")
+    };
+    let [audio] = master.media.as_slice() else {
+        panic!("expected one rendition")
+    };
+    assert_eq!(variant.codecs.as_deref(), Some("ac-3"));
+    assert_eq!(variant.audio.as_ref(), Some(&audio.group_id));
+    assert_eq!(audio.channels.as_deref(), Some("6"));
+    assert!(audio.uri.is_none());
+    let xml = get(&app, "/dash/v1/live/ac3/manifest.mpd").await;
+    let mpd = Mpd::parse(std::str::from_utf8(&xml).unwrap()).unwrap();
+    let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
+    assert_eq!(rep.codecs.as_deref(), Some("ac-3"));
+    assert_eq!(rep.audio_sampling_rate, Some(48_000));
+    let channels = &rep.audio_channel_configurations[0];
+    assert_eq!(
+        channels.scheme_id_uri,
+        "tag:dolby.com,2014:dash:audio_channel_configuration:2011"
+    );
+    assert_eq!(channels.value.as_deref(), Some("F801"));
+    let base = rep.base_url.as_deref().unwrap();
+    assert_eq!(variant.uri, format!("{base}index.m3u8"));
+    let direct = app
+        .clone()
+        .oneshot(request(Method::GET, "/fmp4/v1/live/ac3.mp4", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::OK);
+    drop(tx);
+    assert_eq!(ingest.await.unwrap().unwrap().status(), StatusCode::OK);
+    let direct = to_bytes(direct.into_body(), 1024 * 1024).await.unwrap();
+    let init = get(&app, &format!("/hls/v1/live/ac3/{base}init.mp4")).await;
+    let seg = get(&app, &format!("/dash/v1/live/ac3/{base}seg_0.m4s")).await;
+    for (mut demux, bytes) in [
+        (
+            Fmp4StreamDemuxEngine::new(Default::default()),
+            direct.to_vec(),
+        ),
+        (
+            Fmp4StreamDemuxEngine::new_cmaf(Default::default()),
+            [init, seg].concat(),
+        ),
+    ] {
+        let mut frames = Vec::new();
+        demux.push_bytes(&bytes, &mut frames).unwrap();
+        demux.finish_eof().unwrap();
+        let mut audio = frames.iter().filter(|f| f.is_audio());
+        assert!(
+            matches!(audio.next(), Some(MediaFrame::AudioConfig { config: c, audio_format, .. })
+            if c.same_decoder_config(&config) && *audio_format == format)
+        );
+        for i in 0..12 {
+            let Some(MediaFrame::Audio {
+                frame_info,
+                payload,
+            }) = audio.next()
+            else {
+                panic!("missing AC-3 sample {i}");
+            };
+            assert_eq!(frame_info.timestamp_nano, i * 32_000_000);
+            assert_eq!(frame_info.format, format);
+            assert_eq!(payload, &sample);
+        }
+        assert!(audio.next().is_none());
+    }
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
 #[tokio::test]
 async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
     let mut center = StreamCenter::new();

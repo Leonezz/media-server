@@ -9,27 +9,30 @@ use std::time::Instant;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use flv_formats::{
-    header::FLVHeader,
-    tag::{
-        audio_tag_header::SoundFormat,
-        enhanced::{
-            ex_audio::ex_audio_header::AudioFourCC, ex_video::ex_video_header::VideoFourCC,
-        },
-    },
-};
+use flv_adapter::FlvMuxOptions;
+use flv_formats::{header::FLVHeader, tag::enhanced::ex_video::ex_video_header::VideoFourCC};
 use server_utils::params::FlvMode;
 use stream_center::gop::MediaFrame;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 
-use super::{errors::HttpFlvSessionResult, obs::HttpFlvSessionObs};
+use super::{
+    errors::{HttpFlvSessionError, HttpFlvSessionResult},
+    obs::HttpFlvSessionObs,
+};
 
 // Use the same codec conversions as the FLV adapter for the header, metadata,
 // and every subsequent packet. The adapter writes only AVC as legacy video.
+fn mux_options(mode: FlvMode) -> FlvMuxOptions {
+    match mode {
+        FlvMode::Standard => FlvMuxOptions::STANDARD,
+        FlvMode::Enhanced => FlvMuxOptions::enhanced(false),
+        FlvMode::EnhancedModex => FlvMuxOptions::enhanced(true),
+    }
+}
+
 pub(super) fn supports_audio(mode: FlvMode, codec: AudioCodecCommon) -> bool {
-    TryInto::<SoundFormat>::try_into(codec).is_ok()
-        || (mode != FlvMode::Standard && TryInto::<AudioFourCC>::try_into(codec).is_ok())
+    mux_options(mode).supports_audio(codec)
 }
 
 pub(super) fn supports_video(mode: FlvMode, codec: VideoCodecCommon) -> bool {
@@ -62,7 +65,7 @@ pub struct FlvStreamMuxEngine {
     buf: BytesMut,
     flv_mux: flv_adapter::FlvMuxState,
     has_video_sequence_header: bool,
-    has_audio_sequence_header: bool,
+    audio_configured: bool,
     first_video_frame_flushed: bool,
     first_audio_frame_flushed: bool,
     pending_ingested_at: Option<Instant>,
@@ -89,7 +92,7 @@ impl FlvStreamMuxEngine {
             buf,
             flv_mux: flv_adapter::FlvMuxState::default(),
             has_video_sequence_header: !config.has_video,
-            has_audio_sequence_header: !config.has_audio,
+            audio_configured: !config.has_audio,
             first_video_frame_flushed: false,
             first_audio_frame_flushed: false,
             pending_ingested_at: None,
@@ -123,10 +126,15 @@ impl FlvStreamMuxEngine {
                 return Ok(None);
             }
             MediaFrame::Video { frame_info, .. } if !video(frame_info.codec_id) => return Ok(None),
-            MediaFrame::AudioConfig { config, .. } if !audio(config.as_ref().into()) => {
+            MediaFrame::AudioConfig { .. } | MediaFrame::Audio { .. } if !self.config.has_audio => {
                 return Ok(None);
             }
-            MediaFrame::Audio { frame_info, .. } if !audio(frame_info.codec_id) => return Ok(None),
+            MediaFrame::AudioConfig { config, .. } if !audio(config.as_ref().into()) => {
+                return Err(HttpFlvSessionError::NoCompatibleTracks);
+            }
+            MediaFrame::Audio { frame_info, .. } if !audio(frame_info.codec_id) => {
+                return Err(HttpFlvSessionError::NoCompatibleTracks);
+            }
             MediaFrame::Metadata { metadata, .. } => {
                 if !self.config.has_video || metadata.video_codec.is_some_and(|codec| !video(codec))
                 {
@@ -148,22 +156,21 @@ impl FlvStreamMuxEngine {
             _ => {}
         }
 
-        if !self.has_audio_sequence_header {
-            self.has_audio_sequence_header = frame.is_audio() && frame.is_sequence_header();
-        }
-        if !self.has_video_sequence_header {
-            self.has_video_sequence_header = frame.is_video() && frame.is_sequence_header();
-        }
-
-        if !self.has_audio_sequence_header
+        if !self.audio_configured
             && !self.has_video_sequence_header
             && !frame.is_metadata()
+            && !frame.is_sequence_header()
         {
             return Ok(None);
         }
 
-        self.write_flv_tag(&frame)?;
-        obs.on_tag_written(&frame, now);
+        let written = self.write_flv_tag(&frame)?;
+        self.audio_configured |= matches!(frame, MediaFrame::AudioConfig { .. });
+        self.has_video_sequence_header |= matches!(frame, MediaFrame::VideoConfig { .. });
+        if !written {
+            return Ok(None);
+        }
+        obs.on_tag_written(&frame, now, self.config.mode != FlvMode::Standard);
         if let Some(t0) = frame.ingested_at() {
             self.pending_ingested_at = Some(t0);
         }
@@ -193,36 +200,36 @@ impl FlvStreamMuxEngine {
         Some(chunk)
     }
 
-    fn write_flv_tag(&mut self, frame: &MediaFrame) -> HttpFlvSessionResult<()> {
-        let tag = self
-            .flv_mux
-            .mux(frame, self.config.mode == FlvMode::EnhancedModex)
-            .ctx(
-                super::errors::HttpFlvSessionError::FlvAdapterError,
-                |error| {
-                    frame!(
-                        "http.flv_mux",
-                        dts_ns = frame.get_decode_timestamp_ns(),
-                        payload_bytes = frame.payload_bytes_len()
-                    )
-                    .with_reason(error.diagnostic())
-                },
-            )?;
-        let mut writer = ByteWriter::new(&mut self.buf);
-        let tag_start = writer.len();
-        tag.encode(&mut writer)
-            .ctx(super::errors::HttpFlvSessionError::FlvError, |error| {
+    fn write_flv_tag(&mut self, frame: &MediaFrame) -> HttpFlvSessionResult<bool> {
+        let tag = self.flv_mux.mux(frame, mux_options(self.config.mode)).ctx(
+            super::errors::HttpFlvSessionError::FlvAdapterError,
+            |error| {
                 frame!(
-                    "http.flv_tag",
-                    tag_type = u8::from(tag.tag_header.tag_type),
-                    timestamp_ms = tag.tag_header.timestamp,
-                    buffered_bytes = tag_start
+                    "http.flv_mux",
+                    dts_ns = frame.get_decode_timestamp_ns(),
+                    payload_bytes = frame.payload_bytes_len()
                 )
                 .with_reason(error.diagnostic())
-            })?;
-        let prev_tag_size = (writer.len() - tag_start) as u32;
-        writer.write_u32_be(prev_tag_size);
-        Ok(())
+            },
+        )?;
+        let Some(tag) = tag else { return Ok(false) };
+        let mut writer = ByteWriter::new(&mut self.buf);
+        let tag_start = writer.len();
+        writer.transaction(|writer| {
+            tag.encode(writer)
+                .ctx(super::errors::HttpFlvSessionError::FlvError, |error| {
+                    frame!(
+                        "http.flv_tag",
+                        tag_type = u8::from(tag.tag_header.tag_type),
+                        timestamp_ms = tag.tag_header.timestamp,
+                        buffered_bytes = tag_start
+                    )
+                    .with_reason(error.diagnostic())
+                })?;
+            let prev_tag_size = (writer.len() - tag_start) as u32;
+            writer.write_u32_be(prev_tag_size);
+            Ok(true)
+        })
     }
 }
 
@@ -352,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_flv_drops_enhanced_video_and_audio_after_decoder_changes() {
+    fn standard_flv_filters_enhanced_video_and_rejects_unsupported_audio() {
         let t0 = Instant::now();
         let mut obs = HttpFlvSessionObs::default();
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
@@ -396,15 +403,23 @@ mod tests {
             payload: Bytes::from_static(&[0xF8, 0x01, 0x02]),
         };
 
-        assert!(engine.push_frame(opus_cfg, &mut obs, t0).unwrap().is_none());
-        assert!(engine.push_frame(opus_pkt, &mut obs, t0).unwrap().is_none());
+        for frame in [opus_cfg, opus_pkt] {
+            assert!(matches!(
+                engine.push_frame(frame, &mut obs, t0),
+                Err(HttpFlvSessionError::NoCompatibleTracks)
+            ));
+        }
         // Still only the 13-byte FLV header (no Enhanced Audio Opus tags written!)
         assert_eq!(engine.pending_len(), 13);
     }
 
     fn observed_video() -> (FlvStreamMuxEngine, HttpFlvSessionObs) {
+        mux_with_observer(&ObservabilityHub::with_defaults())
+    }
+
+    fn mux_with_observer(hub: &ObservabilityHub) -> (FlvStreamMuxEngine, HttpFlvSessionObs) {
         let obs = HttpFlvSessionObs::register(
-            &ObservabilityHub::with_defaults(),
+            hub,
             "video",
             None,
             &stream_types::StreamIdentifier::new("live".into(), "test".into()).unwrap(),
@@ -412,6 +427,72 @@ mod tests {
         );
         let engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
         (engine, obs)
+    }
+
+    #[test]
+    fn inband_config_emits_no_tag_and_first_sample_flush_is_independent_of_observation() {
+        let now = Instant::now();
+        let mut mp3 = vec![0; 480];
+        mp3[..4].copy_from_slice(&[0xff, 0xfb, 0xa4, 0x44]);
+        let ac3 = include_bytes!("../../../../../codec/ac3/tests/surround.ac3");
+        for (codec, header, payload) in [
+            (AudioCodecCommon::MP3, b"\x91.mp3", Bytes::from(mp3)),
+            (AudioCodecCommon::AC3, b"\x91ac-3", Bytes::from_static(ac3)),
+        ] {
+            let (mut engine, mut obs) = mux_with_observer(&ObservabilityHub::with_defaults());
+            let (mut silent, mut noop) = mux_with_observer(&ObservabilityHub::noop());
+            let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+            let format = config.audio_format().unwrap();
+            let config = MediaFrame::audio_config(0, config).unwrap();
+            assert!(
+                engine
+                    .push_frame(config.clone(), &mut obs, now)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(silent.push_frame(config, &mut noop, now).unwrap().is_none());
+            assert_eq!(engine.pending_len(), 13);
+            assert_eq!(obs.inspect_at(now).audio_tags, 0);
+            let frame = MediaFrame::Audio {
+                frame_info: codec_common::audio::AudioFrameInfo::new(
+                    codec,
+                    FrameType::CodedFrames,
+                    format.sample_rate,
+                    format.sample_format,
+                    format.channels,
+                    0,
+                ),
+                payload: payload.clone(),
+            };
+            let chunk = engine
+                .push_frame(frame.clone(), &mut obs, now)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                silent
+                    .push_frame(frame.clone(), &mut noop, now)
+                    .unwrap()
+                    .unwrap(),
+                chunk
+            );
+            assert_eq!(&chunk[24..29], header);
+            assert_eq!(&chunk[29..chunk.len() - 4], payload.as_ref());
+            let snapshot = obs.inspect_at(now);
+            assert_eq!(snapshot.audio_tags, 1);
+            assert!(!snapshot.audio_sh_sent);
+            assert!(snapshot.enhanced_flv);
+            assert_eq!(
+                snapshot.audio_codec.as_deref(),
+                Some(codec.get_codec_name())
+            );
+
+            let previous =
+                MediaFrame::audio_config(0, AudioConfig::Opus(OpusConfig::default())).unwrap();
+            obs.on_tag_written(&previous, now, true);
+            assert!(obs.inspect_at(now).audio_sh_sent);
+            obs.on_tag_written(&frame, now, true);
+            assert!(!obs.inspect_at(now).audio_sh_sent);
+        }
     }
 
     #[test]

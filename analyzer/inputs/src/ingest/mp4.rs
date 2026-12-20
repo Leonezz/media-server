@@ -236,6 +236,7 @@ pub fn audio_codec(c: AudioCodecCommon) -> CodecKind {
     match c {
         AudioCodecCommon::AAC => crate::codecs::AAC,
         AudioCodecCommon::OPUS => crate::codecs::OPUS,
+        AudioCodecCommon::AC3 => CodecKind::Unknown("AC-3".to_owned()),
         other => CodecKind::Unknown(other.get_codec_name().to_owned()),
     }
 }
@@ -371,10 +372,7 @@ fn classify(frame: &Encoded) -> (TrackKind, CodecKind, FrameKind) {
         ),
         Encoded::AudioConfig { config, .. } => (
             TrackKind::Audio,
-            match **config {
-                AudioConfig::AAC(_) => crate::codecs::AAC,
-                AudioConfig::Opus(_) => crate::codecs::OPUS,
-            },
+            audio_codec(AudioCodecCommon::from(config.as_ref())),
             FrameKind::Config,
         ),
         Encoded::Video { frame_info, .. } => (
@@ -429,7 +427,7 @@ fn locate(
             span_in(draft.packets.get(id.0 as usize).ok_or_else(missing)?, span)?
         }
         SamplePayload::InBand => {
-            // This config is derived from one or more parameter NALs in the samples.
+            // This config is derived from media samples (e.g. parameter NALs or an MP3 header).
             // Do not point Hex at bytes of a synthetic decoder record.
             let id = packets.last().ok_or_else(missing)?;
             let start = draft
@@ -611,6 +609,16 @@ impl Mp4Indexer {
             } => {
                 track.sample_rate = Some(audio_format.sample_rate.as_hz());
                 track.channels = Some(u16::from(audio_format.channels.count()));
+                // An MPEG Audio OTI alone does not identify the layer. Only the
+                // adapter's validated sample can refine the track's identity.
+                // Keep the stsd label unchanged for unverified or damaged units.
+                if !state.seen_audio
+                    && matches!(config.as_ref(), AudioConfig::Mp3(_))
+                    && draft.container_configs.mp4.descriptions[&state.id].len() == 1
+                {
+                    track.codec = codec.clone();
+                    track.label = inventory::track_label(codec.short_name(), source.track_id, init);
+                }
                 if let AudioConfig::Opus(opus) = config.as_ref() {
                     state.pre_skip = opus.pre_skip;
                 }

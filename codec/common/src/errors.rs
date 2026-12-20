@@ -52,6 +52,14 @@ pub enum CodecCommonError {
     HevcCodec,
     #[error("opus codec error: {0}")]
     OpusCodec(#[from] codec_opus::errors::OpusCodecError),
+    #[context(from = codec_mp3::Mp3Error, diagnostic)]
+    #[error("invalid Layer III audio frame")]
+    Mp3Frame,
+    #[context(from = codec_ac3::Ac3Error, diagnostic)]
+    #[error("invalid AC-3 sync frame")]
+    Ac3Frame,
+    #[error("{0:?} has no supported in-band audio configuration")]
+    UnsupportedInbandAudio(crate::audio::AudioCodecCommon),
     #[context(from = codec_vp8::errors::Vp8CodecError, diagnostic)]
     #[error("VP8 sample failed")]
     Vp8Codec,
@@ -61,9 +69,6 @@ pub enum CodecCommonError {
     #[context(from = codec_av1::errors::Av1CodecError, diagnostic)]
     #[error("AV1 codec operation failed")]
     Av1Codec,
-    #[context]
-    #[error("audio configuration encode failed")]
-    WriteAudioConfigFailed,
     #[error("invalid sampling frequency index: {0}")]
     InvalidSamplingFrequencyIndex(u8),
     #[error("AAC channel configuration {configuration} does not establish a channel count")]
@@ -111,8 +116,9 @@ impl Diagnostic for CodecCommonError {
             Self::InvalidSamplingFrequencyIndex(index) => {
                 reason!("codec.invalid_sampling_frequency", index = *index)
             }
-            Self::WriteAudioConfigFailed(e) => e.diagnostic_or("codec.encode_audio_config"),
             Self::ParseH264NaluFailed(e)
+            | Self::Mp3Frame(e)
+            | Self::Ac3Frame(e)
             | Self::EncodeH264ParameterSet(e)
             | Self::HevcCodec(e)
             | Self::Vp8Codec(e)
@@ -122,6 +128,12 @@ impl Diagnostic for CodecCommonError {
             Self::Io(e) => return e.diagnostic(),
             Self::Wire(e) => return e.diagnostic(),
             Self::OpusCodec(e) => return e.diagnostic(),
+            Self::UnsupportedInbandAudio(codec) => {
+                reason!(
+                    "codec.unsupported_inband_audio",
+                    codec = codec.get_codec_name()
+                )
+            }
         })
     }
 }

@@ -51,6 +51,7 @@ pub(crate) struct TrackBuffer {
 }
 
 pub(crate) struct FragmentMux {
+    pub(super) kind: InitKind,
     pub(super) selection: TrackSelection,
     pub(super) payload_limit: usize,
     pub(crate) video_cfg: Option<MuxVideoConfig>,
@@ -129,8 +130,9 @@ struct TrackFragment {
 }
 
 impl FragmentMux {
-    pub(crate) fn new(selection: TrackSelection, payload_limit: usize) -> Self {
+    pub(crate) fn new(selection: TrackSelection, payload_limit: usize, kind: InitKind) -> Self {
         Self {
+            kind,
             selection,
             payload_limit,
             video_cfg: None,
@@ -337,8 +339,8 @@ impl FragmentMux {
         Ok((edit, local_dts - common_dts))
     }
 
-    pub(crate) fn prepare_init(&self, kind: InitKind) -> Mp4AdapterResult<PreparedInit> {
-        let brands: &[FourCC] = match kind {
+    pub(crate) fn prepare_init(&self) -> Mp4AdapterResult<PreparedInit> {
+        let brands: &[FourCC] = match self.kind {
             InitKind::Fmp4 => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
             InitKind::Cmaf => &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41],
         };

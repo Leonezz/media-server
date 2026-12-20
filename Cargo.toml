@@ -175,6 +175,8 @@ yams-diagnostics = { path = "diagnostics", default-features = false }
 yams-diagnostics-macros = { path = "diagnostics/macros" }
 
 codec-aac = { path = "codec/aac" }
+codec-ac3 = { path = "codec/ac3" }
+codec-mp3 = { path = "codec/mp3" }
 codec-common = { path = "codec/common" }
 codec-h264 = { path = "codec/h264" }
 codec-h26x = { path = "codec/h26x" }

@@ -31,7 +31,9 @@ use stream_types::EndpointInfo;
 use crate::sessions::{
     BoundedControl, STREAM_CENTER_CONTROL_TIMEOUT,
     cmaf_packager::MAX_CMAF_INIT_TIMEOUT,
-    lookahead::{InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks},
+    lookahead::{
+        Fmp4Profile, InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
+    },
 };
 
 use super::{
@@ -212,6 +214,7 @@ impl HttpFmp4Session {
         } = match resolve_fmp4_tracks(
             &mut subscription,
             &options,
+            Fmp4Profile::Continuous,
             tokio::time::Instant::now() + self.config.init_timeout(),
             &mut expiry,
         )

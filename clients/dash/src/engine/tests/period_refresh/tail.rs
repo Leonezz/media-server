@@ -2,6 +2,42 @@ use super::*;
 
 const RATE: &str = r#"audioSamplingRate="48000""#;
 
+#[test]
+fn ac3_tail_rounding_is_strictly_less_than_one_sync_frame() {
+    // 1536 samples at 48 kHz span 32 ticks in this millisecond timeline.
+    for remaining in [31, 32] {
+        let first = 1024 - remaining;
+        let periods = format!(
+            r#"<Period id="p0" start="PT0S" duration="PT1.024S">
+                <AdaptationSet audioSamplingRate="48000">
+                    <SegmentTemplate timescale="1000" media="old-$Number$.m4s">
+                        <SegmentTimeline><S t="0" d="{first}"/></SegmentTimeline>
+                    </SegmentTemplate>
+                    <Representation id="a" bandwidth="320000" codecs="ac-3"/>
+                </AdaptationSet>
+            </Period>
+            <Period id="p1" start="PT1.024S">
+                <AdaptationSet>
+                    <AudioChannelConfiguration schemeIdUri="tag:dolby.com,2014:dash:audio_channel_configuration:2011" value="F801"/>
+                    <SegmentTemplate timescale="1000" media="new-$Number$.m4s">
+                        <SegmentTimeline><S t="0" d="1024"/></SegmentTimeline>
+                    </SegmentTemplate>
+                    <Representation id="a" bandwidth="320000" codecs="ac-3"/>
+                </AdaptationSet>
+            </Period>"#
+        );
+        let mut e = engine(true);
+        refresh(&mut e, 1000, AST, &periods).unwrap();
+        take_segment(&mut e, "/old-1.m4s");
+        refresh(&mut e, 1100, AST, &periods).unwrap();
+        if remaining == 32 {
+            expect_reload(&mut e);
+        } else {
+            take_segment(&mut e, "/new-1.m4s");
+        }
+    }
+}
+
 fn late_aac_tail(remaining: u64, aset_rate: &str, rep_rate: &str, published: bool) {
     let successor = if published {
         r#"><SegmentTimeline><S t="0" d="49152"/></SegmentTimeline>"#

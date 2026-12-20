@@ -368,7 +368,7 @@ impl HlsPullEngine {
         source: &HlsTrackState,
         media: &MediaPlaylist,
     ) -> HlsTrackState {
-        let mut track = HlsTrackState::new(role, self.demux_config.clone());
+        let mut track = HlsTrackState::new(role, self.purpose.demux(self.demux_config.clone()));
         track.media_url = Some(url);
         track.active_discontinuity_sequence = source.active_discontinuity_sequence.or_else(|| {
             source

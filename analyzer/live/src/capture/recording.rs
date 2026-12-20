@@ -17,7 +17,7 @@ use client_utils::{
 use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
 use httpfmp4_client::segmented::{
-    ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentSource,
+    ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentPurpose, SegmentSource,
 };
 use tokio_util::bytes::Bytes;
 use url::Url;
@@ -130,8 +130,8 @@ impl RecordingFiles {
 impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
     type Body = FileBody;
 
-    fn requires_static_manifest(&self) -> bool {
-        true
+    fn purpose(&self) -> SegmentPurpose {
+        SegmentPurpose::RecordingInspection
     }
 
     async fn fetch(

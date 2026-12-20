@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::audio::{
     AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
@@ -5,8 +7,15 @@ use codec_common::audio::{
 };
 use codec_opus::{head::OpusHead, toc::OpusToc};
 use flv_formats::tag::{
-    audio_tag_header::AudioTagHeader, audio_tag_header_info::AudioTagHeaderWithoutMultiTrack,
-    enhanced::ex_audio::ex_audio_header::AudioPacketType,
+    audio_tag_header::AudioTagHeader,
+    audio_tag_header_info::AudioTagHeaderWithoutMultiTrack,
+    enhanced::ex_audio::{
+        ex_audio_body::{
+            AudioChannelOrder, AudioMultichannelConfig, audio_channel_mask as mask,
+            make_channel_masks,
+        },
+        ex_audio_header::AudioPacketType,
+    },
 };
 use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
@@ -45,13 +54,59 @@ impl FlvDemuxState {
         if self.audio_track.is_some_and(|id| id != track_id) {
             return Err(FlvAdapterError::MultipleTracks("audio"));
         }
-        if info.packet_type == AudioPacketType::MultichannelConfig
-            || (info.packet_type == AudioPacketType::SequenceEnd && payload.is_empty())
+        let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano);
+        // FFmpeg announces a self-describing enhanced stream with an empty
+        // SequenceStart. It contains no decoder configuration or media.
+        if info.is_enhanced_rtmp
+            && info.is_sequence_header()
+            && payload.is_empty()
+            && matches!(info.codec_id, AudioCodecCommon::MP3 | AudioCodecCommon::AC3)
         {
+            self.audio_track = Some(track_id);
+            self.inband_audio = None;
+            self.channel_declaration = None;
+            self.audio_format = None;
             return Ok(SmallVec::new());
         }
+        if info.packet_type == AudioPacketType::SequenceEnd && payload.is_empty() {
+            self.inband_audio = None;
+            self.channel_declaration = None;
+            self.audio_format = None;
+            return Ok(SmallVec::new());
+        }
+        if info.packet_type == AudioPacketType::MultichannelConfig {
+            if matches!(info.codec_id, AudioCodecCommon::AC3 | AudioCodecCommon::MP3) {
+                let parsed = AudioMultichannelConfig::decode_exact(payload)?;
+                self.channel_declaration = Some(ChannelDeclaration {
+                    codec: info.codec_id,
+                    count: parsed.channel_mapping.len(),
+                    mask: (parsed.channel_order != AudioChannelOrder::Unspecified)
+                        .then(|| make_channel_masks(&parsed.channel_mapping)),
+                });
+                self.audio_track = Some(track_id);
+            }
+            return Ok(SmallVec::new());
+        }
+        if matches!(
+            info.codec_id,
+            AudioCodecCommon::AC3 | AudioCodecCommon::MP3 | AudioCodecCommon::MP38KHZ
+        ) {
+            if info.packet_type != AudioPacketType::CodedFrames {
+                return Err(FlvAdapterError::UnsupportedAudioConfig(info.codec_id));
+            }
+            let frames = self.decode_inband_audio(info.codec_id, timestamp_nano, payload)?;
+            self.audio_track = Some(track_id);
+            self.enhanced_audio_seen |= info.is_enhanced_rtmp;
+            return Ok(frames);
+        }
+        if !matches!(
+            info.codec_id,
+            AudioCodecCommon::AAC | AudioCodecCommon::OPUS
+        ) && info.is_enhanced_rtmp
+        {
+            return Err(FlvAdapterError::UnsupportedAudioCodec(info.codec_id));
+        }
 
-        let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano);
         let frame = if info.is_sequence_header() {
             let (audio_format, config) = decode_config(info.codec_id, payload).ctx(
                 FlvAdapterError::DecodeAudioConfig,
@@ -86,7 +141,94 @@ impl FlvDemuxState {
             }
         };
         self.audio_track = Some(track_id);
+        self.enhanced_audio_seen |= info.is_enhanced_rtmp;
+        self.inband_audio = None;
+        self.channel_declaration = None;
         Ok(smallvec![frame])
+    }
+
+    /// Commit only after validating the entire tag. In particular, a truncated
+    /// second frame must not consume the first configuration of a new epoch.
+    fn decode_inband_audio(
+        &mut self,
+        declared: AudioCodecCommon,
+        timestamp_nano: u64,
+        mut payload: Bytes,
+    ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
+        const MAX_FRAMES_PER_TAG: usize = 256;
+        let codec = if declared == AudioCodecCommon::MP38KHZ {
+            AudioCodecCommon::MP3
+        } else {
+            declared
+        };
+        let mut out = SmallVec::new();
+        let mut candidate: Option<AudioConfig> = None;
+        let mut elapsed_samples = 0_u64;
+        for index in 0..MAX_FRAMES_PER_TAG {
+            let (config, rest) = AudioConfig::from_inband_prefix(codec, payload.clone()).ctx(
+                FlvAdapterError::DecodeAudioConfig,
+                |err| {
+                    frame!(
+                        "flv.decode_audio_frame",
+                        index,
+                        timestamp_nano,
+                        codec = codec.get_codec_name(),
+                        remaining_bytes = payload.len()
+                    )
+                    .with_reason(err.diagnostic())
+                },
+            )?;
+            let format = config.audio_format()?;
+            let rate = u64::from(format.sample_rate.as_hz());
+            if (declared == AudioCodecCommon::MP38KHZ && rate != 8_000)
+                || candidate
+                    .as_ref()
+                    .is_some_and(|prev| !prev.same_stream_config(&config))
+                || self
+                    .channel_declaration
+                    .is_some_and(|c| !c.matches(&config, format))
+            {
+                return Err(FlvAdapterError::AudioConfigMismatch(declared));
+            }
+            if index == 0
+                && self
+                    .inband_audio
+                    .as_ref()
+                    .is_none_or(|prev| !prev.same_stream_config(&config))
+            {
+                out.push(MediaFrame::audio_config(timestamp_nano, config.clone())?);
+            }
+            // A tag holds at most 256 frames of 1536 samples at >= 8 kHz.
+            let offset = elapsed_samples * 1_000_000_000 / rate;
+            elapsed_samples += u64::from(
+                config
+                    .fixed_frame_samples()
+                    .ok_or(FlvAdapterError::UnsupportedAudioCodec(codec))?,
+            );
+            let mut info = AudioFrameInfo::new(
+                codec,
+                codec_common::FrameType::CodedFrames,
+                format.sample_rate,
+                format.sample_format,
+                format.channels,
+                timestamp_nano + offset,
+            );
+            info.duration_nano = NonZeroU64::new(elapsed_samples * 1_000_000_000 / rate - offset);
+            out.push(MediaFrame::Audio {
+                frame_info: info,
+                payload: payload.slice(..payload.len() - rest.len()),
+            });
+            if rest.is_empty() {
+                self.audio_format = Some((codec, format));
+                self.inband_audio = Some(config);
+                return Ok(out);
+            }
+            candidate = Some(config);
+            payload = rest;
+        }
+        Err(FlvAdapterError::AudioFrameLimit {
+            limit: MAX_FRAMES_PER_TAG,
+        })
     }
 
     fn frame_format(&self, info: &AudioTagHeaderWithoutMultiTrack, payload: &[u8]) -> AudioFormat {
@@ -120,6 +262,9 @@ fn decode_config(
     let (audio_format, audio_config) = match codec_id {
         AudioCodecCommon::AAC => {
             let asc = AudioSpecificConfig::parse(&body)?;
+            if !asc.audio_object_type.is_aac_core() {
+                return Err(FlvAdapterError::UnsupportedAudioConfig(codec_id));
+            }
             let fmt = AudioFormat::try_from(&asc)?;
             (fmt, AudioConfig::from(asc))
         }
@@ -132,4 +277,53 @@ fn decode_config(
         other => return Err(FlvAdapterError::UnsupportedAudioConfig(other)),
     };
     Ok((audio_format, audio_config))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChannelDeclaration {
+    codec: AudioCodecCommon,
+    count: usize,
+    mask: Option<u32>,
+}
+
+impl ChannelDeclaration {
+    fn matches(self, config: &AudioConfig, format: AudioFormat) -> bool {
+        if self.codec != AudioCodecCommon::from(config)
+            || self.count != usize::from(format.channels.count())
+        {
+            return false;
+        }
+        let Some(mask) = self.mask else { return true };
+        let stereo = mask::FRONT_LEFT | mask::FRONT_RIGHT;
+        let center = mask::FRONT_CENTER;
+        let sides = mask::SIDE_LEFT | mask::SIDE_RIGHT;
+        let expected = match config {
+            AudioConfig::Mp3(mp3) => {
+                if mp3.channels() == 1 {
+                    center
+                } else {
+                    stereo
+                }
+            }
+            AudioConfig::Ac3(ac3) => {
+                let main = match ac3.acmod() {
+                    0 | 2 => stereo,
+                    1 => center,
+                    3 => stereo | center,
+                    4 => stereo | mask::BACK_CENTER,
+                    5 => stereo | center | mask::BACK_CENTER,
+                    6 => stereo | sides,
+                    7 => stereo | center | sides,
+                    _ => return false,
+                };
+                main | if ac3.lfeon() { mask::LOW_FREQUENCY1 } else { 0 }
+            }
+            _ => return false,
+        };
+        // FFmpeg labels the same AC-3 surround pair as either back (5.1)
+        // or side (5.1(side)). Both carry Ls/Rs in a 3/2 sync frame.
+        mask == expected
+            || (expected & sides == sides
+                && mask == ((expected & !sides) | mask::BACK_LEFT | mask::BACK_RIGHT))
+    }
 }

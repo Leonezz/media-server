@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn audio_channels_remain_quoted_and_traceable_on_muxed_renditions() {
+    use wire_codec::BitHit;
+
+    let input = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"主音轨\",CHANNELS=\"6\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS=\"ac-3\",AUDIO=\"a\"\nmain.m3u8\n";
+    for value in ["6", "16/JOC"] {
+        let text = input.replace("\"6\"", &format!("\"{value}\""));
+        let master = MasterPlaylist::parse(&text).unwrap();
+        assert_eq!(master.media[0].channels.as_deref(), Some(value));
+        assert!(master.media[0].uri.is_none());
+        for wire in [text, master.try_to_m3u8().unwrap()] {
+            let report = HlsPlaylist::inspect_text(&wire);
+            assert_eq!(report.parsed.unwrap(), HlsPlaylist::Master(master.clone()));
+            let node = report
+                .tree
+                .find_by_path("media_rendition[0].channels")
+                .unwrap();
+            assert_eq!(&wire[node.span.byte_range()], format!("\"{value}\""));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+    }
+    for token in ["6", "\"0\"", "\"bad/JOC\"", "\"\""] {
+        let bad = input.replace("\"6\"", token);
+        let report = HlsPlaylist::inspect_text(&bad);
+        let node = report
+            .tree
+            .find_by_path("media_rendition[0].channels")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(&bad[node.span.byte_range()], token);
+        for error in [
+            report.parsed.unwrap_err(),
+            parse_playlist(&bad).unwrap_err(),
+        ] {
+            let offset = match error {
+                HlsFormatError::InvalidAttribute { byte_offset, .. } if token == "6" => byte_offset,
+                HlsFormatError::InvalidNumber {
+                    context: "CHANNELS",
+                    byte_offset,
+                    ..
+                } if token != "6" => byte_offset,
+                other => panic!("unexpected CHANNELS error: {other:?}"),
+            };
+            assert_eq!(offset, Some(node.span.byte_range().start));
+        }
+    }
+}
+
+#[test]
 fn text_inspect_master_and_ll_hls_media_playlists_record_exact_spans() {
     let master_m3u8 = "\
 #EXTM3U

@@ -11,6 +11,73 @@ use dash_formats::{
 use wire_codec::{ByteWriter, NodeStatus, TextInspect, WireDecode, WireEncode};
 
 #[test]
+fn audio_channel_descriptors_preserve_hierarchy_order_and_source_positions() {
+    use wire_codec::BitHit;
+
+    let xml = r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet>
+      <AudioChannelConfiguration schemeIdUri="urn:mpeg:mpegB:cicp:ChannelConfiguration" value="6"/>
+      <Representation id="ac3" bandwidth="320000" codecs="ac-3">
+        <AudioChannelConfiguration schemeIdUri="tag:dolby.com,2014:dash:audio_channel_configuration:2011" value="F801"/>
+        <AudioChannelConfiguration schemeIdUri="urn:test" value="x&amp;y" id="二"/>
+      </Representation>
+    </AdaptationSet></Period></MPD>"#;
+    let parsed = parse_mpd(xml).unwrap();
+    let set = &parsed.periods[0].adaptation_sets[0];
+    assert_eq!(
+        set.audio_channel_configurations[0].value.as_deref(),
+        Some("6")
+    );
+    let channels = &set.representations[0].audio_channel_configurations;
+    assert_eq!(channels[0].value.as_deref(), Some("F801"));
+    assert_eq!(channels[1].value.as_deref(), Some("x&y"));
+    assert_eq!(channels[1].id.as_deref(), Some("二"));
+    for wire in [xml.to_owned(), parsed.try_to_xml().unwrap()] {
+        let report = Mpd::inspect_text(&wire);
+        assert_eq!(report.parsed.unwrap(), parsed);
+        for (field, token) in [
+            ("audio_channel_configurations[0].value", "6"),
+            (
+                "representations[0].audio_channel_configurations[0].value",
+                "F801",
+            ),
+            (
+                "representations[0].audio_channel_configurations[1].scheme_id_uri",
+                "urn:test",
+            ),
+            (
+                "representations[0].audio_channel_configurations[1].value",
+                "x&amp;y",
+            ),
+        ] {
+            let path = format!("period[0].adaptation_sets[0].{field}");
+            let node = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(&wire[node.span.byte_range()], token);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+    }
+    let bad = xml.replace("urn:test", "  ");
+    let report = Mpd::inspect_text(&bad);
+    for err in [report.parsed.unwrap_err(), parse_mpd(&bad).unwrap_err()] {
+        assert!(matches!(
+            err,
+            DashFormatError::InvalidAttribute {
+                name: "AudioChannelConfiguration@schemeIdUri",
+                byte_offset: Some(_),
+                ..
+            }
+        ));
+    }
+    let node = report.tree.find_by_path(
+        "period[0].adaptation_sets[0].representations[0].audio_channel_configurations[1].scheme_id_uri",
+    ).unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(&bad[node.span.byte_range()], "  ");
+}
+
+#[test]
 fn adaptation_set_rates_roundtrip_with_typed_inspection_and_validation() {
     let xml = r#"<MPD profiles="p" type="dynamic" minBufferTime="PT1S">
       <Period><AdaptationSet frameRate="30000/1001" audioSamplingRate="48000">
@@ -65,6 +132,7 @@ fn static_vod_mpd_roundtrip() {
                 codecs: Some("avc1.64001f".to_owned()),
                 frame_rate: None,
                 audio_sampling_rate: None,
+                audio_channel_configurations: Vec::new(),
                 segment_alignment: Some(true),
                 start_with_sap: Some(1),
                 lang: Some("und".to_owned()),
@@ -92,6 +160,7 @@ fn static_vod_mpd_roundtrip() {
                         height: Some(720),
                         frame_rate: Some("30/1".to_owned()),
                         audio_sampling_rate: None,
+                        audio_channel_configurations: Vec::new(),
                         base_url: None,
                         segment_template: None,
                     },
@@ -104,6 +173,7 @@ fn static_vod_mpd_roundtrip() {
                         height: None,
                         frame_rate: None,
                         audio_sampling_rate: Some(48_000),
+                        audio_channel_configurations: Vec::new(),
                         base_url: None,
                         segment_template: None,
                     },
@@ -156,6 +226,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                 codecs: None,
                 frame_rate: None,
                 audio_sampling_rate: None,
+                audio_channel_configurations: Vec::new(),
                 segment_alignment: Some(true),
                 start_with_sap: Some(1),
                 lang: None,
@@ -171,6 +242,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                         height: Some(720),
                         frame_rate: None,
                         audio_sampling_rate: None,
+                        audio_channel_configurations: Vec::new(),
                         base_url: Some("layers/high/".to_owned()),
                         segment_template: Some(SegmentTemplate {
                             timescale: 1000,
@@ -206,6 +278,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                         height: Some(360),
                         frame_rate: None,
                         audio_sampling_rate: None,
+                        audio_channel_configurations: Vec::new(),
                         base_url: Some("layers/low/".to_owned()),
                         segment_template: Some(SegmentTemplate {
                             timescale: 1000,

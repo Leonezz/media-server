@@ -149,7 +149,7 @@ impl GopQueue {
             } => self
                 .audio_config
                 .as_ref()
-                .is_none_or(|(old, fmt)| fmt != audio_format || !old.same_decoder_config(config)),
+                .is_none_or(|(old, fmt)| fmt != audio_format || !old.same_stream_config(config)),
             _ => false,
         }
     }

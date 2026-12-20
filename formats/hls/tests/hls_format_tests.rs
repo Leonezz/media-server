@@ -27,6 +27,7 @@ fn master_playlist_roundtrip_with_quoted_codecs_and_audio_rendition() {
             language: Some("und".to_owned()),
             default: true,
             autoselect: true,
+            channels: Some("2".to_owned()),
             uri: Some("audio/index.m3u8".to_owned()),
         }],
         variants: vec![
@@ -303,6 +304,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             language: Some("en\"".to_owned()),
             default: false,
             autoselect: false,
+            channels: None,
             uri: Some("audio\".m3u8\n#EXT".to_owned()),
         }],
         variants: vec![VariantStream {

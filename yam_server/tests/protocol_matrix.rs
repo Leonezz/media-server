@@ -15,7 +15,7 @@ use codec_common::{
 };
 use futures::{StreamExt, future::join_all};
 use http_server::server::HttpServer;
-use httpflv_client::client::HttpFlvClient;
+use httpflv_client::{client::HttpFlvClient, errors::HttpFlvClientError};
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_formats::{codec_id::WebCodecsCodec, msf::MsfCatalogDocument};
 use moq_server::{config::MoqServerConfig, server::MoqServer};
@@ -162,8 +162,24 @@ impl Player {
                     } else {
                         ""
                     };
-                    let url =
+                    let mut url =
                         format!("http://127.0.0.1:{http}/live_stream/v1/live/matrix.flv{query}");
+                    if matches!(self, Self::StandardFlv) && audio == AudioCodecCommon::OPUS {
+                        let (mut rejected, mut rx) = frame_channel(1);
+                        let result = Box::pin(HttpFlvClient::<DefaultHttpBackend>::default().pull(
+                            &url.parse().unwrap(),
+                            &mut rejected,
+                            None,
+                        ))
+                        .await;
+                        assert!(matches!(
+                            result,
+                            Err(HttpFlvClientError::UnexpectedHttpStatus { status: 406 })
+                        ));
+                        drop(rejected);
+                        assert!(rx.next().await.is_none());
+                        url.push_str("&tracks=video");
+                    }
                     let report = Box::pin(HttpFlvClient::<DefaultHttpBackend>::default().pull(
                         &url.parse().unwrap(),
                         &mut sink,
@@ -427,6 +443,6 @@ async fn h264_aac_keeps_video_when_whep_rejects_audio() {
 }
 
 #[tokio::test]
-async fn h264_opus_keeps_video_when_standard_flv_filters_audio() {
+async fn h264_opus_standard_flv_rejects_both_tracks_but_serves_explicit_video() {
     verify_publication(OpusConfig::default().into()).await;
 }

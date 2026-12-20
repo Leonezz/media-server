@@ -84,6 +84,10 @@ pub(crate) fn validate_master_playlist(master: &MasterPlaylist) -> HlsFormatResu
         if let Some(ref lang) = media.language {
             check_quoted_attr("LANGUAGE", lang)?;
         }
+        if let Some(ref channels) = media.channels {
+            check_quoted_attr("CHANNELS", channels)?;
+            crate::parser::validate_channels(channels)?;
+        }
         if let Some(ref uri) = media.uri {
             check_non_empty_quoted_attr("URI", uri)?;
         }
@@ -264,6 +268,10 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
         }
         if media.autoselect {
             out.write_str(",AUTOSELECT=YES")?;
+        }
+        if let Some(ref channels) = media.channels {
+            out.write_str(",CHANNELS=")?;
+            write_sanitized_quoted(out, channels, false, true)?;
         }
         if let Some(ref uri) = media.uri {
             out.write_str(",URI=")?;

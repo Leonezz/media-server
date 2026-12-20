@@ -1,6 +1,6 @@
 //! RTP payload matching and codec preferences used by both offerers and answerers.
 
-use codec_common::video::VideoCodecCommon;
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use iana_formats::media_types::SUBTYPE_RTX;
 use rtp_formats::{
     codec::rtx::RtxFmtp,
@@ -19,6 +19,38 @@ pub(super) const VIDEO_CODECS: [RtpVideoCodec; 5] = [
     RtpVideoCodec::Vp8,
 ];
 pub(super) const OPUS_FMTP: &str = "minptime=10;useinbandfec=1";
+
+/// WHIP offers and the publisher share a single audio profile. Other RTP
+/// codecs can be used by RTSP without being valid WHIP publication inputs.
+pub fn whip_audio_codec(codec: AudioCodecCommon) -> WebRtcProtoResult<RtpAudioCodec> {
+    match codec {
+        AudioCodecCommon::OPUS => Ok(RtpAudioCodec::Opus),
+        _ => Err(WebRtcProtoError::UnsupportedWhipAudio(codec)),
+    }
+}
+
+/// Called after considering all the alternatives on an active WHIP m-line.
+pub(super) fn unsupported_whip_audio(
+    media: &SDPMediaDescription,
+    payloads: &[RtpPayload<'_>],
+) -> Option<AudioCodecCommon> {
+    for payload in payloads {
+        if let Ok(codec) = payload.map.encoding_name.parse::<RtpAudioCodec>()
+            && codec != RtpAudioCodec::Opus
+        {
+            return Some(codec.into());
+        }
+    }
+    // Static PT 14 can be present without an rtpmap.
+    let mpa = RtpAudioCodec::Mpa.default_payload_type();
+    (media
+        .media_line
+        .format
+        .iter()
+        .any(|pt| pt.parse::<u8>() == Ok(mpa))
+        && !payloads.iter().any(|p| p.map.payload_type == mpa))
+    .then_some(AudioCodecCommon::MP3)
+}
 
 pub(super) fn default_video_fmtp(codec: RtpVideoCodec) -> Option<String> {
     match codec {

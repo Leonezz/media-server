@@ -1009,9 +1009,10 @@ fn egress_endpoint(
             WhepModeChoice::ClientOffer,
             AudioCodecExpect::Opus,
         ),
+        // The synthetic stream uses Opus. Standard FLV can carry only its video track.
         MatrixEgress::HttpflvStd => (
             ProtocolKind::HttpFlv,
-            format!("{http_base}/live_stream/v1/live/{stream}.flv?flv=standard"),
+            format!("{http_base}/live_stream/v1/live/{stream}.flv?flv=standard&tracks=video"),
             WhepModeChoice::ClientOffer,
             AudioCodecExpect::None,
         ),

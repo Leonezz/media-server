@@ -60,15 +60,17 @@ pub enum ObjectTypeIndication {
     Mpeg2AudioAacMain,
     Mpeg2AudioAacLc,
     Mpeg2AudioAacSsr,
-    Mp3,
-    Mp3Mpeg1,
+    /// ISO/IEC 13818-3. The audio frame header identifies the layer.
+    Mpeg2Audio,
+    /// ISO/IEC 11172-3. The audio frame header identifies the layer.
+    Mpeg1Audio,
     #[inspect(none)]
     Other(u8),
 }
 
 impl ObjectTypeIndication {
     #[inline]
-    pub const fn is_aac(self) -> bool {
+    pub const fn may_contain_aac(self) -> bool {
         matches!(
             self,
             Self::Mpeg4Audio
@@ -88,8 +90,8 @@ impl From<u8> for ObjectTypeIndication {
             0x66 => Self::Mpeg2AudioAacMain,
             0x67 => Self::Mpeg2AudioAacLc,
             0x68 => Self::Mpeg2AudioAacSsr,
-            0x69 => Self::Mp3,
-            0x6B => Self::Mp3Mpeg1,
+            0x69 => Self::Mpeg2Audio,
+            0x6B => Self::Mpeg1Audio,
             other => Self::Other(other),
         }
     }
@@ -104,8 +106,8 @@ impl From<ObjectTypeIndication> for u8 {
             ObjectTypeIndication::Mpeg2AudioAacMain => 0x66,
             ObjectTypeIndication::Mpeg2AudioAacLc => 0x67,
             ObjectTypeIndication::Mpeg2AudioAacSsr => 0x68,
-            ObjectTypeIndication::Mp3 => 0x69,
-            ObjectTypeIndication::Mp3Mpeg1 => 0x6B,
+            ObjectTypeIndication::Mpeg2Audio => 0x69,
+            ObjectTypeIndication::Mpeg1Audio => 0x6B,
             ObjectTypeIndication::Other(v) => v,
         }
     }
@@ -510,6 +512,35 @@ pub struct EsdsBox {
 impl EsdsBox {
     /// Construct a standard version-0 `esds` box wrapping `AudioSpecificConfig` bytes for AAC.
     pub fn from_aac_audio_specific_config(es_id: u16, asc: Bytes, avg_bitrate: u32) -> Self {
+        Self::audio(
+            es_id,
+            ObjectTypeIndication::Mpeg4Audio,
+            Some(asc),
+            avg_bitrate,
+        )
+    }
+
+    /// MPEG-1/2 Audio carries its configuration in-band. ES_ID in an MP4 entry is zero.
+    pub fn from_mpeg_audio(oti: ObjectTypeIndication, avg_bitrate: u32) -> Mp4FormatResult<Self> {
+        if !matches!(
+            oti,
+            ObjectTypeIndication::Mpeg1Audio | ObjectTypeIndication::Mpeg2Audio
+        ) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::ESDS,
+                field: "object_type_indication",
+                reason: format!("expected MPEG-1/2 Audio, got {oti:?}"),
+            });
+        }
+        Ok(Self::audio(0, oti, None, avg_bitrate))
+    }
+
+    fn audio(
+        es_id: u16,
+        object_type_indication: ObjectTypeIndication,
+        decoder_specific_info: Option<Bytes>,
+        avg_bitrate: u32,
+    ) -> Self {
         Self {
             full_header: FullBoxHeader::new(0, 0),
             es_descriptor: EsDescriptor {
@@ -522,13 +553,13 @@ impl EsdsBox {
                 url: None,
                 ocr_es_id: None,
                 decoder_config: Some(DecoderConfigDescriptor {
-                    object_type_indication: ObjectTypeIndication::Mpeg4Audio,
+                    object_type_indication,
                     stream_type: StreamType::AudioStream,
                     up_stream: false,
                     buffer_size_db: 0,
                     max_bitrate: avg_bitrate,
                     avg_bitrate,
-                    decoder_specific_info: Some(asc),
+                    decoder_specific_info,
                 }),
                 sl_config_predefined: Some(2),
             },

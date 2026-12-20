@@ -126,7 +126,8 @@ impl RtmpSession {
                     return Ok(());
                 };
                 for frame in frames {
-                    self.obs.on_ingress_frame(&frame);
+                    self.obs
+                        .on_ingress_frame(&frame, self.engine.enhanced_audio_seen());
                     match publication.try_send(frame) {
                         Ok(()) => {}
                         Err(PublishError::Full(frame)) => {

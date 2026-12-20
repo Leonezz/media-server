@@ -148,6 +148,11 @@ pub(crate) fn preview_limit(
     };
     match config.as_ref() {
         AudioConfig::AAC(asc) => crate::model::aac_preview_limit(asc),
+        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => {
+            Some(TrackCapabilityReason::NoPreviewDecoder {
+                codec: codec.clone(),
+            })
+        }
         AudioConfig::Opus(opus) => {
             let family = opus.channel_mapping.as_ref().map_or(0, |m| m.family());
             (!crate::model::supports_opus_preview(family)).then(|| opus_mapping(family))

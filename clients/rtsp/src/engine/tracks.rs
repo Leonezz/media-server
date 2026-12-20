@@ -300,7 +300,10 @@ impl RtspClientEngine {
                 && ((is_video && matches!(t.descriptor.media_type, SDPMediaType::Video))
                     || (is_audio && matches!(t.descriptor.media_type, SDPMediaType::Audio)))
         }) else {
-            return Ok(());
+            return Err(RtspClientError::UnannouncedTrack {
+                codec: frame.get_codec_name(),
+                configuration: frame.is_sequence_header(),
+            });
         };
 
         let is_keyframe = frame.is_video_key_frame();
@@ -702,11 +705,10 @@ impl RtspClientEngine {
     ) {
         for item in out.frames {
             let frame = item.frame;
-            let maybe_rtp_ts = item.rtp_timestamp;
             let frame_seq = self.tap_seq.next_frame_seq();
             let is_keyframe = frame.is_video_key_frame();
             if T::ENABLED {
-                let (units, missing_fragments) = match maybe_rtp_ts {
+                let (units, missing_fragments) = match item.packet_timestamp {
                     Some(rtp_ts) => self.tracks[track_index].lineage.resolve(rtp_ts),
                     None => (SmallVec::new(), 0),
                 };

@@ -2,6 +2,7 @@ use std::{fmt::Write as _, num::NonZeroU32};
 
 use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
+use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFormat},
@@ -9,15 +10,16 @@ use codec_common::{
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_hevc::hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize};
+use codec_mp3::MpegVersion;
 use codec_opus::{dops::OpusSpecificBox, head::OpusHead};
 use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use media_core::StreamMetadata;
 use mp4_formats::{
     boxes::{
-        AudioSampleEntryHeader, AvcSampleEntryKind, HevcSampleEntryKind, SampleEntry,
+        AudioSampleEntryHeader, AvcSampleEntryKind, HandlerType, HevcSampleEntryKind, SampleEntry,
         VisualSampleEntryHeader, VisualSampleExtensions,
     },
-    descriptors::EsdsBox,
+    descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
 };
 use wire_codec::{WireDecode, WireEncode};
 
@@ -41,6 +43,26 @@ pub enum DecodedTrackConfig {
         format: AudioFormat,
         bitrate_bps: Option<u32>,
     },
+    /// The object type identifies MPEG-1/2 Audio. Only a sample establishes
+    /// the layer and channel count (the outer channel count can be a placeholder).
+    MpegAudio {
+        version: MpegVersion,
+        sample_rate_hz: u32,
+        bitrate_bps: Option<u32>,
+    },
+}
+
+impl DecodedTrackConfig {
+    pub(crate) fn matches_handler(&self, handler: HandlerType) -> bool {
+        matches!(
+            (handler, self),
+            (HandlerType::Video, Self::Video { .. })
+                | (
+                    HandlerType::Audio,
+                    Self::Audio { .. } | Self::MpegAudio { .. }
+                )
+        )
+    }
 }
 
 /// VP8 cannot bundle an invisible picture with its display frame in a
@@ -172,17 +194,39 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
             })
         }
-        SampleEntry::Mp4a { esds, btrt, .. } => {
+        SampleEntry::Mp4a {
+            audio, esds, btrt, ..
+        } => {
             let dc = esds.es_descriptor.decoder_config.as_ref().ok_or_else(|| {
                 Mp4AdapterError::UnsupportedCodec(
                     "mp4a esds missing DecoderConfigDescriptor".to_owned(),
                 )
             })?;
-            if !dc.object_type_indication.is_aac() {
-                return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                    "unsupported mp4a objectTypeIndication {:#04x}",
-                    u8::from(dc.object_type_indication)
-                )));
+            if dc.stream_type != StreamType::AudioStream {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "non-audio streamType in mp4a".into(),
+                ));
+            }
+            let bitrate_bps = btrt
+                .map(|b| b.avg_bitrate)
+                .filter(|&br| br > 0)
+                .or_else(|| (dc.avg_bitrate > 0).then_some(dc.avg_bitrate));
+            let version = match dc.object_type_indication {
+                ObjectTypeIndication::Mpeg1Audio => Some(MpegVersion::Mpeg1),
+                ObjectTypeIndication::Mpeg2Audio => Some(MpegVersion::Mpeg2),
+                _ => None,
+            };
+            if let Some(version) = version {
+                return Ok(DecodedTrackConfig::MpegAudio {
+                    version,
+                    sample_rate_hz: audio.sample_rate_hz,
+                    bitrate_bps,
+                });
+            }
+            if !dc.object_type_indication.may_contain_aac() {
+                return Err(Mp4AdapterError::UnsupportedEsdsObjectType {
+                    oti: dc.object_type_indication.into(),
+                });
             }
             let dsi = dc.decoder_specific_info.clone().ok_or_else(|| {
                 Mp4AdapterError::UnsupportedCodec(
@@ -190,17 +234,36 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 )
             })?;
             let asc = AudioSpecificConfig::decode_exact(dsi)?;
+            if !asc.audio_object_type.is_aac_core() {
+                return Err(Mp4AdapterError::UnsupportedAudioObjectType {
+                    aot: asc.audio_object_type.into(),
+                });
+            }
             let config = AudioConfig::from(asc);
             let format = config.audio_format()?;
-            let bitrate_bps = btrt
-                .map(|b| b.avg_bitrate)
-                .filter(|&br| br > 0)
-                .or_else(|| (dc.avg_bitrate > 0).then_some(dc.avg_bitrate));
             Ok(DecodedTrackConfig::Audio {
                 codec: AudioCodecCommon::AAC,
                 config,
                 format,
                 bitrate_bps,
+            })
+        }
+        SampleEntry::Ac3 {
+            audio, dac3, btrt, ..
+        } => {
+            let declared = Ac3Config::decode_exact(dac3.clone())?;
+            if declared.sample_rate() != audio.sample_rate_hz {
+                return Err(Mp4AdapterError::AudioRateMismatch {
+                    declared: audio.sample_rate_hz,
+                    actual: declared.sample_rate(),
+                });
+            }
+            let config = AudioConfig::Ac3(declared);
+            Ok(DecodedTrackConfig::Audio {
+                codec: AudioCodecCommon::AC3,
+                format: config.audio_format()?,
+                config,
+                bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
             })
         }
         SampleEntry::Opus { dops, btrt, .. } => {
@@ -258,6 +321,16 @@ pub fn build_stream_metadata(
         meta.audio_sample_size = Some(format.sample_format.bit_depth());
         meta.audio_channels = Some(format.channels.count());
         meta.audio_data_rate = bitrate_bps.map(|bps| f64::from(bps) / 1000.0);
+    } else if let Some(DecodedTrackConfig::MpegAudio {
+        sample_rate_hz,
+        bitrate_bps,
+        ..
+    }) = audio
+    {
+        // In a streaming moov the sound track is known before its first sample.
+        // Preserve that evidence without guessing the MPEG layer or speaker count.
+        meta.audio_sample_rate = Some(*sample_rate_hz);
+        meta.audio_data_rate = bitrate_bps.map(|bps| f64::from(bps) / 1000.0);
     }
     meta
 }
@@ -278,7 +351,16 @@ pub const fn supports_video_codec(codec: VideoCodecCommon) -> bool {
 /// Returns whether `codec` is supported for ISO BMFF/fMP4 audio sample-entry encoding.
 #[inline]
 pub const fn supports_audio_codec(codec: AudioCodecCommon) -> bool {
-    matches!(codec, AudioCodecCommon::AAC | AudioCodecCommon::OPUS)
+    matches!(codec, AudioCodecCommon::MP3) || supports_cmaf_audio_codec(codec)
+}
+
+/// Audio profiles enabled on the CMAF delivery paths. Plain fMP4 has a
+/// broader set of valid sample entries.
+pub const fn supports_cmaf_audio_codec(codec: AudioCodecCommon) -> bool {
+    matches!(
+        codec,
+        AudioCodecCommon::AAC | AudioCodecCommon::OPUS | AudioCodecCommon::AC3
+    )
 }
 
 /// Encode a `VideoConfig` into a strongly-typed MP4 `stsd` [`SampleEntry`] plus its resolved
@@ -430,6 +512,8 @@ pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> (u32, bool) {
             (samples_per_frame, false)
         }
         AudioConfig::Opus(_) => (960, true),
+        AudioConfig::Mp3(mp3) => (mp3.samples_per_frame(), false),
+        AudioConfig::Ac3(ac3) => (ac3.samples_per_frame(), false),
     }
 }
 
@@ -446,6 +530,11 @@ pub fn encode_audio_sample_entry(
 
     match config {
         AudioConfig::AAC(asc) => {
+            if !asc.audio_object_type.is_aac_core() {
+                return Err(Mp4AdapterError::UnsupportedAudioObjectType {
+                    aot: asc.audio_object_type.into(),
+                });
+            }
             let timescale = NonZeroU32::new(sample_rate_hz).ok_or_else(|| {
                 Mp4AdapterError::UnsupportedCodec("AAC sample rate must be non-zero".into())
             })?;
@@ -476,6 +565,36 @@ pub fn encode_audio_sample_entry(
                 NonZeroU32::new(48_000).expect("Opus media clock"),
             ))
         }
+        AudioConfig::Mp3(mp3) => {
+            let oti = match mp3.version() {
+                MpegVersion::Mpeg1 => ObjectTypeIndication::Mpeg1Audio,
+                MpegVersion::Mpeg2 => ObjectTypeIndication::Mpeg2Audio,
+                MpegVersion::Mpeg25 => {
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "MPEG-2.5 has no supported MP4 object type".into(),
+                    ));
+                }
+            };
+            Ok((
+                SampleEntry::Mp4a {
+                    audio,
+                    esds: EsdsBox::from_mpeg_audio(oti, 0)?,
+                    btrt: None,
+                    chnl: None,
+                },
+                NonZeroU32::new(sample_rate_hz).expect("checked MPEG Audio sample rate"),
+            ))
+        }
+        AudioConfig::Ac3(ac3) => Ok((
+            SampleEntry::Ac3 {
+                // ETSI TS 102 366 F.3.1. The actual layout is encoded in dac3.
+                audio: AudioSampleEntryHeader::new(2, sample_rate_hz),
+                dac3: ac3.encode_to_bytes()?,
+                btrt: None,
+                chnl: None,
+            },
+            NonZeroU32::new(sample_rate_hz).expect("checked AC-3 sample rate"),
+        )),
     }
 }
 
@@ -569,6 +688,7 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             }
         }
         SampleEntry::Opus { .. } => Some("Opus".to_owned()),
+        SampleEntry::Ac3 { .. } => Some("ac-3".to_owned()),
         _ => None,
     }
 }

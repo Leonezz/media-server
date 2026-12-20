@@ -232,7 +232,7 @@ impl DashPullEngine {
                 layer,
                 candidate,
                 fallback,
-                demux: HttpFmp4DemuxEngine::new(self.demux_config.clone()),
+                demux: self.purpose.demux(self.demux_config.clone()),
                 access: AccessPointProbe::default(),
                 chunks_received: 0,
             })));

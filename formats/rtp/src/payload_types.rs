@@ -3,9 +3,10 @@ use std::{fmt, str::FromStr};
 #[cfg(feature = "media-types")]
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use iana_formats::media_types::{
-    AUDIO_MPEG4_GENERIC, AUDIO_OPUS, MediaTypeInfo, MediaTypeStatic, SUBTYPE_AV1, SUBTYPE_H264,
-    SUBTYPE_H265, SUBTYPE_MPEG4_GENERIC, SUBTYPE_OPUS, SUBTYPE_RTX, SUBTYPE_VP8, SUBTYPE_VP9,
-    VIDEO_AV1, VIDEO_H264, VIDEO_H265, VIDEO_VP8, VIDEO_VP9,
+    AUDIO_AC3, AUDIO_MPA, AUDIO_MPEG4_GENERIC, AUDIO_OPUS, MediaTypeInfo, MediaTypeStatic,
+    SUBTYPE_AC3, SUBTYPE_AV1, SUBTYPE_H264, SUBTYPE_H265, SUBTYPE_MPA, SUBTYPE_MPEG4_GENERIC,
+    SUBTYPE_OPUS, SUBTYPE_RTX, SUBTYPE_VP8, SUBTYPE_VP9, VIDEO_AV1, VIDEO_H264, VIDEO_H265,
+    VIDEO_VP8, VIDEO_VP9,
 };
 
 use crate::{errors::RtpError, rtcp::payload_types::RtcpPayloadType};
@@ -24,6 +25,8 @@ pub const RTP_ENCODING_VP9: &str = SUBTYPE_VP9;
 pub const RTP_ENCODING_AV1: &str = SUBTYPE_AV1;
 /// RFC 7587 Opus IANA RTP media subtype (`"opus"`).
 pub const RTP_ENCODING_OPUS: &str = SUBTYPE_OPUS;
+pub const RTP_ENCODING_MPA: &str = SUBTYPE_MPA;
+pub const RTP_ENCODING_AC3: &str = SUBTYPE_AC3;
 /// RFC 3640 MPEG-4 Elementary Streams IANA RTP media subtype (`"mpeg4-generic"`).
 pub const RTP_ENCODING_MPEG4_GENERIC: &str = SUBTYPE_MPEG4_GENERIC;
 /// Non-IANA short AAC encoding alias (`"aac"`).
@@ -157,6 +160,9 @@ impl TryFrom<VideoCodecCommon> for RtpVideoCodec {
 pub enum RtpAudioCodec {
     Mpeg4Generic,
     Opus,
+    /// RFC 2250. This workspace supports Layer III only.
+    Mpa,
+    Ac3,
 }
 
 impl RtpAudioCodec {
@@ -164,6 +170,8 @@ impl RtpAudioCodec {
         match self {
             Self::Mpeg4Generic => &AUDIO_MPEG4_GENERIC::INFO,
             Self::Opus => &AUDIO_OPUS::INFO,
+            Self::Mpa => &AUDIO_MPA::INFO,
+            Self::Ac3 => &AUDIO_AC3::INFO,
         }
     }
 
@@ -175,12 +183,15 @@ impl RtpAudioCodec {
         match self {
             Self::Mpeg4Generic => rtp_payload_type::MGEP4_AUDIO,
             Self::Opus => rtp_payload_type::OPUS_AUDIO,
+            Self::Mpa => rtp_payload_type::MPA_AUDIO,
+            Self::Ac3 => rtp_payload_type::AC3_AUDIO,
         }
     }
 
     pub const fn default_clock_rate(self) -> u32 {
         match self.iana_media_type().rtp_clock_rate {
             Some(hz) => hz,
+            None if matches!(self, Self::Ac3) => 48_000,
             None => 1_000,
         }
     }
@@ -202,6 +213,10 @@ impl RtpAudioCodec {
             Some(Self::Mpeg4Generic)
         } else if s.eq_ignore_ascii_case(SUBTYPE_OPUS) {
             Some(Self::Opus)
+        } else if s.eq_ignore_ascii_case(SUBTYPE_MPA) {
+            Some(Self::Mpa)
+        } else if s.eq_ignore_ascii_case(SUBTYPE_AC3) {
+            Some(Self::Ac3)
         } else {
             None
         }
@@ -228,6 +243,8 @@ impl From<RtpAudioCodec> for AudioCodecCommon {
         match codec {
             RtpAudioCodec::Mpeg4Generic => Self::AAC,
             RtpAudioCodec::Opus => Self::OPUS,
+            RtpAudioCodec::Mpa => Self::MP3,
+            RtpAudioCodec::Ac3 => Self::AC3,
         }
     }
 }
@@ -240,6 +257,8 @@ impl TryFrom<AudioCodecCommon> for RtpAudioCodec {
         match codec {
             AudioCodecCommon::AAC => Ok(Self::Mpeg4Generic),
             AudioCodecCommon::OPUS => Ok(Self::Opus),
+            AudioCodecCommon::MP3 => Ok(Self::Mpa),
+            AudioCodecCommon::AC3 => Ok(Self::Ac3),
             other => Err(RtpError::UnsupportedAudioCodec(other)),
         }
     }
@@ -327,6 +346,8 @@ pub mod rtp_payload_type {
     pub const HEVC_VIDEO: u8 = 104;
     pub const AV1_VIDEO: u8 = 106;
     pub const OPUS_AUDIO: u8 = 111;
+    pub const MPA_AUDIO: u8 = 14;
+    pub const AC3_AUDIO: u8 = 112;
 
     pub fn get_rtp_payload_type(encoding_name: &str) -> Option<u8> {
         encoding_name
@@ -450,7 +471,12 @@ mod tests {
             );
         }
 
-        for ac in [RtpAudioCodec::Mpeg4Generic, RtpAudioCodec::Opus] {
+        for ac in [
+            RtpAudioCodec::Mpeg4Generic,
+            RtpAudioCodec::Opus,
+            RtpAudioCodec::Mpa,
+            RtpAudioCodec::Ac3,
+        ] {
             #[cfg(feature = "media-types")]
             {
                 let common = AudioCodecCommon::from(ac);

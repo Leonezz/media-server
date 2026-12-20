@@ -1,5 +1,6 @@
 use std::io;
 
+use codec_common::audio::AudioCodecCommon;
 use sdp_formats::attributes::media_direction::MediaDirection;
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, SourceLocation, reason, with_context};
@@ -51,6 +52,9 @@ pub enum WebRtcProtoError {
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
 
+    #[error("unsupported WHIP audio codec: {0:?}")]
+    UnsupportedWhipAudio(AudioCodecCommon),
+
     #[error("ice error: {0}")]
     Ice(String),
 }
@@ -81,6 +85,12 @@ impl Diagnostic for WebRtcProtoError {
             Self::DtlsClosed(reason) => Reason::new(reason.as_str()),
             Self::Srtp(error) => error.diagnostic_or("webrtc.srtp"),
             Self::Negotiation(_) => reason!("webrtc.negotiation"),
+            Self::UnsupportedWhipAudio(codec) => {
+                reason!(
+                    "webrtc.unsupported_whip_audio",
+                    codec = codec.get_codec_name()
+                )
+            }
             Self::Ice(_) => reason!("webrtc.ice"),
         })
     }

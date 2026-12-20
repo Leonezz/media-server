@@ -30,8 +30,8 @@ pub struct RtspClientConfig {
     /// When `engine.transport == UdpWithTcpFallback`, maximum wait after `PLAY` with zero inbound
     /// UDP RTP packets before reconnecting over TCP Interleaved.
     pub udp_media_fallback_timeout: Duration,
-    /// Maximum initial probe window used by [`RtspClient::push`] when auto-discovering audio/video
-    /// tracks from incoming [`MediaFrame`]s before sending `ANNOUNCE`.
+    /// After discovering one track, wait this long for evidence of a second.
+    /// Known tracks must provide configuration within the five-second probe budget.
     pub publish_probe_timeout: Duration,
     pub tls: ClientTlsConfig,
     pub engine: RtspClientEngineConfig,
