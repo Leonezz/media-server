@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build a native Analyzer ZIP. Supply an iconset or install rsvg-convert."""
+"""Build an Analyzer installer and its matching ZIP for in-app updates."""
 
 import argparse
+import json
 import os
 import platform
 import plistlib
@@ -23,8 +24,8 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
-def output(*args):
-    return subprocess.check_output(args, text=True).strip()
+def output(*args, cwd=None):
+    return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
 def archive(root, destination):
@@ -56,7 +57,25 @@ def render_iconset(icons):
             run("rsvg-convert", "-w", str(size * factor), "-o", file, ICON)
 
 
-def macos_app(stage, binary, version, identity, notarize, icons):
+def render_background(folder):
+    # dmgbuild combines these into one multi-resolution Finder background.
+    for suffix, width in (("", 640), ("@2x", 1280)):
+        run("rsvg-convert", "-w", str(width), "-o", folder / f"installer{suffix}.png",
+            HERE / "installer.svg")
+    return folder / "installer.png"
+
+
+def notarize(upload, target, credentials):
+    result = json.loads(output("xcrun", "notarytool", "submit", upload, "--wait",
+                               "--output-format", "json", *credentials))
+    if result["status"] != "Accepted":
+        raise ValueError(f"Apple notarization {result['id']}: {result['status']}")
+    print(f"Apple accepted {target.name} ({result['id']})", flush=True)
+    run("xcrun", "stapler", "staple", target)
+    run("xcrun", "stapler", "validate", target)
+
+
+def macos_app(stage, binary, version, identity, credentials, icons):
     root = stage / f"{APP}.app"
     contents = root / "Contents"
     resources = contents / "Resources"
@@ -88,17 +107,50 @@ def macos_app(stage, binary, version, identity, notarize, icons):
     options = ["--timestamp", "--options", "runtime"] if identity != "-" else []
     run("codesign", "--force", "--sign", identity, *options, root)
     run("codesign", "--verify", "--strict", "-R=identifier " + f'"{APP_ID}"', root)
-    if notarize:
-        if identity == "-":
-            raise ValueError("Notarization requires Developer ID signing")
+    if credentials:
         upload = stage / "notarize.zip"
         archive(root, upload)
-        run("xcrun", "notarytool", "submit", upload, "--wait", "--key",
-            os.environ["NOTARY_KEY"], "--key-id", os.environ["NOTARY_KEY_ID"],
-            "--issuer", os.environ["NOTARY_ISSUER"])
-        run("xcrun", "stapler", "staple", root)
-        run("xcrun", "stapler", "validate", root)
+        notarize(upload, root, credentials)
     return root
+
+
+def macos_dmg(root, destination, background, identity, credentials):
+    import dmgbuild
+
+    # The Applications link and Finder metadata belong only to the disk image.
+    dmgbuild.build_dmg(str(destination), APP, settings={
+        "format": "UDZO",
+        "files": [str(root)],
+        "symlinks": {"Applications": "/Applications"},
+        "icon": str(root / "Contents/Resources/Analyzer.icns"),
+        "background": str(background),
+        "window_rect": ((160, 120), (640, 360)),
+        "icon_locations": {root.name: (156, 174), "Applications": (484, 174)},
+        "icon_size": 112,
+        "text_size": 14,
+    })
+    if identity != "-":
+        run("codesign", "--sign", identity, "--timestamp", "--identifier", APP_ID + ".dmg", destination)
+        run("codesign", "--verify", "--strict", destination)
+    if credentials:
+        notarize(destination, destination, credentials)
+        run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", destination)
+    run("hdiutil", "verify", "-quiet", destination)
+    mount = root.parent / "mounted"
+    mount.mkdir()
+    run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-noautoopen",
+        "-mountpoint", mount, destination)
+    try:
+        app = mount / root.name
+        if os.readlink(mount / "Applications") != "/Applications":
+            raise ValueError("Incorrect Applications link")
+        run("diff", "-qr", root, app)
+        run("codesign", "--verify", "--strict", app)
+        if credentials:
+            run("xcrun", "stapler", "validate", app)
+            run("spctl", "--assess", "--type", "execute", app)
+    finally:
+        run("hdiutil", "detach", "-quiet", mount)
 
 
 def linux_app(stage, binary, icons):
@@ -113,37 +165,89 @@ def linux_app(stage, binary, icons):
     return root
 
 
+def linux_deb(root, destination, version, arch):
+    stage = root.parent
+    source = stage / "debian"
+    package = source / EXE
+    run(root / "install.sh", "--stage-deb", package)
+    binary = package / "usr/bin" / EXE
+    deb_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
+    if output("dpkg", "--print-architecture") != deb_arch:
+        raise ValueError("Build the Debian package on a matching native runner")
+    # Let dpkg derive versioned dependencies from the actual ELF and host
+    # packages, including distro-specific names such as libasound2t64.
+    size = sum((p.stat().st_size + 1023) // 1024 if p.is_file() else 1
+               for p in package.rglob("*"))
+    control = package / "DEBIAN"
+    control.mkdir()
+    (source / "control").write_text(f"Source: {EXE}\n\nPackage: {EXE}\nArchitecture: any\n")
+    deps = output("dpkg-shlibdeps", "-O", binary.relative_to(stage), cwd=stage)
+    if not deps.startswith("shlibs:Depends="):
+        raise ValueError("Could not determine Debian dependencies")
+    # WGPU loads Vulkan or EGL at runtime, outside the ELF dependency table.
+    (control / "control").write_text(
+        f"Package: {EXE}\nVersion: {version}\nArchitecture: {deb_arch}\n"
+        "Section: video\nPriority: optional\n"
+        "Maintainer: YAMS <zhuwenqa@outlook.com>\n"
+        "Homepage: https://yams.zhuwenq.cc/\n"
+        f"Installed-Size: {size}\nDepends: {deps.removeprefix('shlibs:Depends=')}, libvulkan1 | libegl1\n"
+        "Description: YAMS Analyzer desktop media inspector\n"
+        " Inspect media streams, packet syntax, video frames and audio on X11.\n"
+    )
+    run("dpkg-deb", "--root-owner-group", "--build", package, destination)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True, help="Stable version compiled into the binary")
     parser.add_argument("--binary", type=Path, default=Path("target/release") / EXE)
     parser.add_argument("--out", type=Path, default=Path("target/analyzer-dist"))
     parser.add_argument("--iconset", type=Path, help="Pre-rendered Analyzer.iconset directory")
+    parser.add_argument("--background", type=Path, help="Pre-rendered installer.png with @2x sibling")
     parser.add_argument("--identity", default="-", help="macOS Developer ID or '-' for ad hoc")
-    parser.add_argument("--notarize", action="store_true")
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument("--notarize", action="store_true", help="Use NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER")
+    auth.add_argument("--notary-profile", help="Notarize using saved notarytool Keychain credentials")
     args = parser.parse_args()
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", args.version):
         parser.error("Expected a stable major.minor.patch version")
+    credentials = []
+    if args.notarize or args.notary_profile:
+        if platform.system() != "Darwin" or args.identity == "-":
+            parser.error("Notarization requires Developer ID signing on macOS")
+        if args.notary_profile:
+            credentials = ["--keychain-profile", args.notary_profile]
+            if os.environ.get("NOTARY_KEYCHAIN"):
+                credentials.extend(["--keychain", os.environ["NOTARY_KEYCHAIN"]])
+        else:
+            credentials = ["--key", os.environ["NOTARY_KEY"], "--key-id",
+                           os.environ["NOTARY_KEY_ID"], "--issuer", os.environ["NOTARY_ISSUER"]]
     binary = args.binary.resolve(strict=True)
     if output(binary, "--version") != f"{APP} {args.version}":
         parser.error("Rebuild with YAMS_ANALYZER_VERSION matching --version")
     system = {"Darwin": "macos", "Linux": "linux"}[platform.system()]
     arch = {"arm64": "aarch64", "x86_64": "x86_64", "aarch64": "aarch64"}[platform.machine()]
     args.out.mkdir(parents=True, exist_ok=True)
-    path = args.out / f"{EXE}-v{args.version}-{system}-{arch}.zip"
+    name = f"{EXE}-v{args.version}-{system}-{arch}"
     with tempfile.TemporaryDirectory(dir=args.out) as scratch:
-        stage = Path(scratch)
+        stage = Path(scratch).resolve()
         icons = args.iconset
         if icons is None:
             icons = stage / "Analyzer.iconset"
             render_iconset(icons)
         if system == "macos":
-            root = macos_app(stage, binary, args.version, args.identity, args.notarize, icons)
+            root = macos_app(stage, binary, args.version, args.identity, credentials, icons)
+            installer = stage / f"{name}.dmg"
+            background = args.background or render_background(stage)
+            macos_dmg(root, installer, background, args.identity, credentials)
         else:
             root = linux_app(stage, binary, icons)
-        archive(root, stage / path.name)
-        (stage / path.name).replace(path)
-    print(path)
+            installer = stage / f"{name}.deb"
+            linux_deb(root, installer, args.version, arch)
+        update = stage / f"{name}.zip"
+        archive(root, update)
+        for artifact in (installer, update):
+            print(artifact.replace(args.out / artifact.name))
 
 
 if __name__ == "__main__":

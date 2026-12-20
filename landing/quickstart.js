@@ -38,6 +38,7 @@ studioDialog.addEventListener('close', () => {
 const packages = JSON.parse(document.querySelector('#packages').textContent);
 const platform = document.querySelector('#platform');
 const download = document.querySelector('#download');
+const portable = document.querySelector('#portable-download');
 const runPackage = document.querySelector('#run-package');
 const agentText = document.querySelector('#agent-text');
 const agentPreview = document.querySelector('#agent-preview');
@@ -61,7 +62,7 @@ const products = {
   },
   'yams-analyzer': {
     name: 'YAMS Analyzer',
-    hint: en ? 'Open YAMS Analyzer and choose 打开示例 to explore the built-in HTTP-FLV sample.'
+    hint: en ? 'Choose Open example in YAMS Analyzer to explore the built-in HTTP-FLV sample.'
       : '打开 YAMS Analyzer，点击「打开示例」，查看内置的 HTTP-FLV 样本。',
   },
   yam_server: {
@@ -82,15 +83,24 @@ function sourceCommand(id) {
   return `git clone ${tag}https://github.com/Leonezz/media-server.git &&\ncd media-server &&\n${run}`;
 }
 
-function archiveCommand(id, pkg) {
-  const mac = platform.value.startsWith('macos-');
-  const checker = mac ? 'shasum -a 256' : 'sha256sum';
-  const commands = [
+function packageUrl(pkg) {
+  const url = new URL(pkg.file, new URL(packages.base, siteRoot));
+  if (packages.preview) url.searchParams.set('v', pkg.sha256.slice(0, 12));
+  return url.href;
+}
+
+function verifyCommand(pkg) {
+  const checker = platform.value.startsWith('macos-') ? 'shasum -a 256' : 'sha256sum';
+  return [
     `file=${pkg.file}`,
     `hash=${pkg.sha256}`,
     `echo "$hash  $file" | ${checker} -c -`,
-    'work=$(mktemp -d)',
-  ];
+  ].join(' &&\n');
+}
+
+function archiveCommand(id, pkg) {
+  const mac = platform.value.startsWith('macos-');
+  const commands = [verifyCommand(pkg), 'work=$(mktemp -d)'];
   if (id === 'yams-analyzer') {
     commands.push('unzip -q "$file" -d "$work"', mac
       ? 'open "$work/YAMS Analyzer.app"' : '"$work/yams-analyzer/yams-analyzer"');
@@ -111,13 +121,22 @@ function updateQuickStart() {
   const { name, hint } = products[id];
   const pkg = packages?.entries[id][platform.value];
   const desktop = id === 'yams-analyzer';
+  const installer = Boolean(pkg?.portable);
+  const mac = platform.value.startsWith('macos-');
   const source = sourceCommand(id);
   document.querySelector('#download-name').textContent = name;
   document.querySelector('#desktop-build').hidden = !desktop;
   document.querySelector('#studio-start').hidden = id !== 'yam_server';
-  document.querySelector('#binary-start').hidden = !pkg;
+  document.querySelector('#binary-start').hidden = !pkg || installer;
+  document.querySelector('#installer-start').hidden = !installer;
+  document.querySelector('#portable-option').hidden = !installer;
+  document.querySelector('#mac-install').hidden = !mac;
+  document.querySelector('#deb-install').hidden = mac;
+  document.querySelector('#mac-preview').hidden = !mac || !packages?.preview;
+  document.querySelector('#installer-check').textContent = installer ? verifyCommand(pkg) : '';
   document.querySelector('#run-step').hidden = false;
-  document.querySelector('#run-title').textContent = pkg ? (en ? 'Verify and run' : '校验并运行')
+  document.querySelector('#run-title').textContent = installer ? (en ? 'Install and open' : '安装并启动')
+    : pkg ? (en ? 'Verify and run' : '校验并运行')
     : (en ? 'Build and run' : '构建并运行');
   document.querySelector('#run-hint').textContent = hint;
   sourceStart.querySelector('code').textContent = source;
@@ -126,26 +145,36 @@ function updateQuickStart() {
   document.querySelector('#no-desktop').hidden = !missing;
   document.querySelector('.agent-actions').hidden = missing;
   download.hidden = !pkg;
+  const format = installer ? (mac ? ' DMG' : ' DEB') : '';
+  download.querySelector('span').textContent = (en ? 'Download' : '下载') + format;
   download.removeAttribute('href');
+  download.removeAttribute('download');
+  portable.removeAttribute('href');
+  portable.removeAttribute('download');
   runPackage.textContent = '';
   agentText.textContent = '';
   if (missing) return;
 
   const instructions = [];
   if (pkg) {
-    const base = new URL(packages.base, siteRoot);
-    const url = new URL(pkg.file, base);
-    if (packages.preview) url.searchParams.set('v', pkg.sha256.slice(0, 12));
-    download.href = url.href;
+    download.href = packageUrl(pkg);
     download.download = pkg.file;
-    runPackage.textContent = archiveCommand(id, pkg);
+    const trial = pkg.portable ?? pkg;
+    const url = packageUrl(trial);
+    if (installer) {
+      portable.href = url;
+      portable.download = trial.file;
+    }
+    const command = archiveCommand(id, trial);
+    if (!installer) runPackage.textContent = command;
     instructions.push(en
-      ? `Help me try ${name}. Check uname -s and uname -m. For ${platform.selectedOptions[0].textContent}, download ${url} into a new temporary directory, then run these commands. Stop on any SHA-256 mismatch.\n${runPackage.textContent}`
-      : `请帮我试用 ${name}。用 uname -s 和 uname -m 确认系统和处理器。如果是 ${platform.selectedOptions[0].textContent}，请在新的临时目录下载 ${url} ，然后执行以下命令。SHA-256 校验不符就停止。\n${runPackage.textContent}`);
-    const sums = new URL('SHA256SUMS', base);
+      ? `Help me try ${name}. Check uname -s and uname -m. For ${platform.selectedOptions[0].textContent}, download ${url} into a new temporary directory, then run these commands. Stop on any SHA-256 mismatch.\n${command}`
+      : `请帮我试用 ${name}。用 uname -s 和 uname -m 确认系统和处理器。如果是 ${platform.selectedOptions[0].textContent}，请在新的临时目录下载 ${url} ，然后执行以下命令。SHA-256 校验不符就停止。\n${command}`);
+    const sums = new URL('SHA256SUMS', new URL(packages.base, siteRoot));
+    const type = desktop ? ' ZIP' : '';
     instructions.push(en
-      ? `On a different platform, use only a matching ${id} archive listed in ${sums}. Verify that checksum first and adjust the extraction and run commands. Stop if there is no match.`
-      : `如果系统或架构不同，只能在 ${sums} 中选择匹配的 ${id} 包，从同目录下载，先校验再按平台调整解压和运行命令。没有匹配包就停止。`);
+      ? `On a different platform, use only a matching ${id}${type} archive listed in ${sums}. Verify that checksum first and adjust the extraction and run commands. Stop if there is no match.`
+      : `如果系统或架构不同，只能在 ${sums} 中选择匹配的 ${id}${type} 包，从同目录下载，先校验再按平台调整解压和运行命令。没有匹配包就停止。`);
   } else {
     instructions.push(en
       ? `Help me try ${name}. Verify Git, Rust nightly and platform dependencies first. Run in a new temporary directory:\n${source}`

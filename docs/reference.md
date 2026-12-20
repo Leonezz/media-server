@@ -361,15 +361,17 @@ media-server/
 | 产品 | [GitHub Releases](https://github.com/Leonezz/media-server/releases) 中的文件 | 使用方法 |
 | --- | --- | --- |
 | Client | `yam_client-vX.Y.Z-<平台>.tar.gz` | `./yam_client --help` |
-| Analyzer 桌面版 | `yams-analyzer-vX.Y.Z-<平台>.zip` | macOS 12 及以上将 YAMS Analyzer.app 移入「应用程序」。Linux x86_64 在解压出的 `yams-analyzer` 目录运行 `./install.sh`，安装到当前用户，需要 X11 环境 |
+| Analyzer · macOS 12+ | `yams-analyzer-vX.Y.Z-macos-<架构>.dmg` | 打开磁盘映像，把 YAMS Analyzer 拖入「应用程序」，从那里启动后推出磁盘映像 |
+| Analyzer · Linux x86_64 | `yams-analyzer-vX.Y.Z-linux-x86_64.deb` | 在兼容的 Ubuntu 或 Debian 系统使用软件安装器打开，或运行 `sudo apt install ./文件名.deb`。从 X11 桌面的应用菜单启动，升级时安装新版 DEB |
+| Analyzer · 便携版 | `yams-analyzer-vX.Y.Z-<平台>.zip` | 供免安装试用、Agent 和应用内更新使用。解压后运行 `YAMS Analyzer.app` 或 `yams-analyzer/yams-analyzer`。Linux 也可以在解压目录运行 `./install.sh`，安装到当前用户的 `~/.local/bin` |
 | Analyzer 命令行版 | `yams-probe-vX.Y.Z-<平台>.tar.gz` | `./yams-probe doctor --demo` |
 | Server | `yam_server-vX.Y.Z-<平台>.tar.gz` | `./yam_server -c config/config.example.ini`，示例配置只监听本机 |
 | Pages | `yams-pages-vX.Y.Z.tar.gz` | 解压到静态站点根目录。`index.html` 为中文官网，`en/` 为英文官网，`studio/` 为在线控制台。通过 HTTP 或 HTTPS 提供访问，保留目录结构 |
-| 校验清单 | `SHA256SUMS` | 同一版本的全部压缩包各有一条 SHA-256。配置更新密钥时另附 `SHA256SUMS.sig` |
+| 校验清单 | `SHA256SUMS` | 同一版本的每个安装包和归档各有一条 SHA-256。配置更新密钥时另附 `SHA256SUMS.sig` |
 
 命令行产品提供 `macos-aarch64`、`macos-x86_64`、`linux-aarch64` 和 `linux-x86_64` 四个平台的独立包。桌面版不含 Linux ARM64，可使用 `yams-probe`。用 `uname -s` 和 `uname -m` 查看系统和架构。Apple Silicon 对应 `macos-aarch64`。Linux 的预编译包在 Ubuntu 24.04 上构建，较旧的系统可从源码编译。
 
-从 Release 手动下载时，将压缩包和同版本 `SHA256SUMS` 放在同一个目录。下面以 macOS 的 Client 为例，把 `file` 改为实际文件名。Linux 使用 `sha256sum -c -`。只有校验成功后才解压，桌面 ZIP 使用 `unzip`。
+从 Release 手动下载时，将安装包或归档和同版本 `SHA256SUMS` 放在同一个目录。下面以 macOS 的 Client 为例，把 `file` 改为实际文件名。Linux 使用 `sha256sum -c -`。校验成功后再按上表安装，只有命令行归档使用下面的 `tar` 命令。
 
 ```bash
 file=yam_client-v0.1.0-macos-aarch64.tar.gz
@@ -379,7 +381,17 @@ awk -v file="$file" '$2 == file' SHA256SUMS | shasum -a 256 -c - &&
 
 [发布工作流](../.github/workflows/yams-release.yml) 在推送稳定版本标签 `vMAJOR.MINOR.PATCH` 时构建所有产品，用同一份工作区版本和锁文件执行[原生平台打包与冒烟测试](../.github/workflows/yams-packages.yml)。通过后统一发布。手动运行和相关 PR 仅生成预览产物。正式 Pages 包直接链接同版本的 GitHub Release，预览包将下载文件放在 `downloads/`，命令行归档后缀使用 `.tgz`，避免静态服务器自动解压破坏校验。
 
-Analyzer 有两条独立的签名链。配置 Actions secret `ANALYZER_UPDATE_PRIVATE_KEY`（专用 Ed25519 PEM 私钥）时，构建流程将公钥编入桌面端，并签署最终的 `SHA256SUMS`。应用内更新会验证签名、包名、版本和校验值。未配置时仅支持手动安装，配置无效会阻止发布。macOS 的 Developer ID 签名和公证使用打包工作流列出的证书和公证凭据，缺少整组凭据时使用临时签名，系统可能阻止打开。不要为此关闭系统安全检查。
+Analyzer 有两条独立的签名链。应用内更新使用可选的 Actions secret `ANALYZER_UPDATE_PRIVATE_KEY`（专用 Ed25519 PEM 私钥）。构建流程将公钥编入桌面端，签署最终的 `SHA256SUMS`。更新器只下载匹配平台的 ZIP，验证签名、包名、版本和校验值。未配置时仅支持手动安装，配置无效会阻止发布。通过 DEB 安装到 `/usr/bin` 的程序由系统包管理器负责升级。
+
+macOS 正式版先给 App 做 Developer ID 签名、公证并附加票据，再用同一份 App 生成 ZIP 和 DMG。DMG 另做签名、公证和票据验证。正式标签需要在 GitHub Actions Secrets 配置以下凭据，缺失时停止发布。PR、手动预览及首次发布前的 Pages 构建不接收这些凭据，使用临时签名，macOS 可能阻止打开。请保留系统安全检查。
+
+| 用途 | GitHub Actions Secrets |
+| --- | --- |
+| 应用及 DMG 签名 | `ANALYZER_MAC_CERTIFICATE_BASE64` 为包含 Developer ID Application 证书和私钥的 PKCS#12 文件的 Base64 内容。`ANALYZER_MAC_CERTIFICATE_PASSWORD` 为导出密码 |
+| 公证方式一 | `ANALYZER_NOTARY_KEY_BASE64` 为 App Store Connect 团队 API 密钥 `.p8` 的 Base64 内容，另填 `ANALYZER_NOTARY_KEY_ID` 和 `ANALYZER_NOTARY_ISSUER` |
+| 公证方式二 | 不配置方式一时，使用 `ANALYZER_NOTARY_APPLE_ID`、`ANALYZER_NOTARY_TEAM_ID` 和 `ANALYZER_NOTARY_APP_PASSWORD`（Apple 账户的 App 专用密码） |
+
+本地打包使用 `python3 analyzer/gpui/packaging/package.py --version X.Y.Z`，版本须与 `target/release/yams-analyzer --version` 一致。两端均需 `rsvg-convert`。Linux 另需 `dpkg-dev`。macOS 需 Xcode，在 Python 3.12 虚拟环境运行 `python3 -m pip install --require-hashes -r analyzer/gpui/packaging/requirements-macos.txt`。需要公证时追加 `--identity <签名身份的 SHA-1> --notary-profile <本机钥匙串配置名>`。使用 `security find-identity -v -p codesigning` 查看签名身份，使用 `xcrun notarytool store-credentials <配置名>` 交互式保存凭据。产物位于 `target/analyzer-dist/`。
 
 ### 从源码试用 Client 和 Analyzer
 

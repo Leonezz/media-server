@@ -1,27 +1,65 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 1024 1024">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="128" height="128" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="tile" x1=".12" y1="0" x2=".88" y2="1">
-      <stop stop-color="#167d82"/>
-      <stop offset=".5" stop-color="#083e50"/>
-      <stop offset="1" stop-color="#092137"/>
+    <linearGradient id="tile" x1=".2" y1="0" x2=".7" y2="1">
+      <stop stop-color="#0c3875"/>
+      <stop offset=".55" stop-color="#071952"/>
+      <stop offset="1" stop-color="#070d38"/>
     </linearGradient>
-    <linearGradient id="rim" x1=".25" y1="0" x2=".75" y2="1">
-      <stop stop-color="#a1fff5" stop-opacity=".52"/>
-      <stop offset=".6" stop-color="#67eddf" stop-opacity=".09"/>
-      <stop offset="1" stop-color="#59b0de" stop-opacity=".42"/>
+    <linearGradient id="rim" x1="0" y1="0" x2=".24" y2="1">
+      <stop stop-color="#91c6ff" stop-opacity=".82"/>
+      <stop offset=".36" stop-color="#4a71bf" stop-opacity=".23"/>
+      <stop offset="1" stop-color="#233064" stop-opacity=".6"/>
     </linearGradient>
-    <linearGradient id="signal" x1="0" y1="0" x2=".95" y2=".5">
-      <stop stop-color="#f3fffd"/>
-      <stop offset=".55" stop-color="#94ffea"/>
-      <stop offset="1" stop-color="#23e5c3"/>
+    <linearGradient id="rear" x1="0" y1="0" x2=".47" y2=".85">
+      <stop stop-color="#64dafe"/>
+      <stop offset=".26" stop-color="#1863ae"/>
+      <stop offset=".65" stop-color="#0e438f"/>
+      <stop offset="1" stop-color="#85beff"/>
     </linearGradient>
-    <path id="shape" d="M512 98 C713 98 791 98 858 166 S926 311 926 512 926 791 858 858 713 926 512 926 233 926 166 858 98 713 98 512 98 233 166 166 311 98 512 98Z"/>
-    <path id="bars" d="M227 482v60 M338 381v262 M449 288v448 M560 351v322 M671 414v196 M782 478v68"/>
+    <linearGradient id="middle" x1="0" y1="0" x2=".58" y2="1">
+      <stop stop-color="#89f8ff"/>
+      <stop offset=".46" stop-color="#137db5"/>
+      <stop offset=".7" stop-color="#175da9"/>
+      <stop offset="1" stop-color="#62d6ff"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1=".23" x2=".91" y2=".68">
+      <stop stop-color="#81efff"/>
+      <stop offset=".3" stop-color="#18b6d8"/>
+      <stop offset=".64" stop-color="#06babb"/>
+      <stop offset="1" stop-color="#00f0c7"/>
+    </linearGradient>
+    <radialGradient id="depth" cx=".47" cy=".48" r=".55">
+      <stop stop-color="#01365f" stop-opacity=".8"/>
+      <stop offset=".7" stop-color="#035e96" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#0977be" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2=".95" y2=".38">
+      <stop stop-color="#f1ffff"/>
+      <stop offset=".34" stop-color="#a2f6ff" stop-opacity=".23"/>
+      <stop offset=".88" stop-color="#5ffffb" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#acfff1"/>
+    </linearGradient>
+    <linearGradient id="facet" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#daffff" stop-opacity=".38"/>
+      <stop offset=".25" stop-color="#49d7ff" stop-opacity="0"/>
+      <stop offset=".7" stop-color="#164799" stop-opacity="0"/>
+      <stop offset="1" stop-color="#b5deff" stop-opacity=".66"/>
+    </linearGradient>
+    <path id="squircle" d="M512 98C713 98 791 98 858 166S926 311 926 512 926 791 858 858 713 926 512 926 233 926 166 858 98 713 98 512 98 233 166 166 311 98 512 98Z"/>
+    <path id="frame" d="M340 280C340 227 382 204 425 230L786 457C833 486 833 538 786 567L425 794C382 820 340 797 340 744Z"/>
+    <path id="wave" d="M272 506H327C344 506 351 488 361 488S375 505 385 499C396 492 394 450 411 450C430 450 424 500 439 500S450 428 468 428C489 428 480 499 497 499S507 365 531 365C557 365 546 500 565 500S575 436 593 436C612 436 610 500 628 500C641 500 642 470 657 470C672 470 671 501 688 501C699 501 702 486 713 486C725 486 725 506 747 506H816V518H746C725 518 725 533 714 533S699 519 688 519C674 519 675 545 659 545C642 545 646 521 627 521C610 521 613 569 595 569C575 569 581 521 564 521C548 521 554 611 533 611C511 611 519 523 500 523C482 523 494 644 470 644C448 644 456 522 438 522C421 522 429 579 410 579C392 579 398 521 382 521C371 521 370 540 357 540C345 540 343 518 322 518H272Z"/>
   </defs>
-  <use href="#shape" transform="translate(0 16)" fill="#061e32" opacity=".18"/>
-  <use href="#shape" fill="url(#tile)" stroke="url(#rim)" stroke-width="8"/>
-  <g fill="none" stroke-linecap="round" stroke-width="74">
-    <use href="#bars" transform="translate(0 13)" stroke="#031729" opacity=".35"/>
-    <use href="#bars" stroke="url(#signal)"/>
+  <use xlink:href="#squircle" transform="translate(0 12)" fill="#010823" opacity=".2"/>
+  <use xlink:href="#squircle" fill="url(#tile)" stroke="url(#rim)" stroke-width="7"/>
+  <g stroke="#a3efff" stroke-width="5" stroke-opacity=".55">
+    <use xlink:href="#frame" transform="translate(-25 127) scale(.75)" fill="url(#rear)"/>
+    <use xlink:href="#frame" transform="translate(-20 72) scale(.86)" fill="url(#middle)"/>
   </g>
+  <use xlink:href="#frame" transform="translate(0 12)" fill="#00112e" opacity=".38"/>
+  <use xlink:href="#frame" fill="url(#glass)"/>
+  <use xlink:href="#frame" fill="url(#depth)"/>
+  <use xlink:href="#frame" fill="url(#facet)" stroke="url(#edge)" stroke-width="7"/>
+  <path d="M342 280L667 470M342 744L667 554" stroke="url(#edge)" stroke-width="2" opacity=".36"/>
+  <use xlink:href="#wave" fill="#f6ffef"/>
 </svg>

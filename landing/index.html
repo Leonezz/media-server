@@ -352,7 +352,7 @@
           </details>
         </div>
         <a class="text-link" href="https://github.com/Leonezz/media-server/blob/master/docs/reference.md"><span data-en="Full usage and protocol reference">使用指南与协议参考</span><svg aria-hidden="true"><use href="#external"/></svg></a>
-        <noscript><p data-en="Download a matching archive and SHA256SUMS from GitHub Releases. Follow the full guide to verify and run it.">请从 GitHub Releases 下载对应压缩包和 SHA256SUMS，按完整指南校验和运行。</p></noscript>
+        <noscript><p data-en="Download the package for your platform and SHA256SUMS from GitHub Releases. Follow the full guide to verify and run it.">请从 GitHub Releases 下载对应安装包和 SHA256SUMS，按完整指南校验和运行。</p></noscript>
       </div>
       <div class="terminal">
         <div class="step">
@@ -370,6 +370,7 @@
             </div>
             <p class="step-help" id="no-desktop" hidden><span data-en="No desktop build for Linux ARM64. Use the command-line Analyzer instead.">Linux ARM64 暂无桌面包，可使用命令行版。</span> <a href="#download-probe">yams-probe →</a></p>
             <p class="step-help"><span id="package-version"></span> · <a id="sums" download>SHA256SUMS</a></p>
+            <p class="step-help" id="portable-option" hidden><a id="portable-download" download data-en="Portable ZIP">便携版 ZIP</a> · <span data-en="Try it without installing. Agent instructions use this download.">免安装试用，复制给 Agent 时使用此包。</span></p>
             <p class="step-help" data-en="Check your CPU with uname -m. For arm64 or aarch64 choose Apple Silicon or ARM64. For x86_64 choose Intel or x86_64.">运行 uname -m 查看架构。arm64 或 aarch64 选 Apple Silicon 或 ARM64，x86_64 选 Intel 或 x86_64。</p>
           </div>
           <p class="step-help" id="source-only" hidden data-en="This preview has no binaries. Build from source with Git and Rust nightly.">当前预览未附带二进制包。请准备 Git 和 Rust nightly，从源码运行。</p>
@@ -377,6 +378,15 @@
         </div>
         <div class="step" id="run-step" hidden>
           <h3><span>02</span><span id="run-title" data-en="Verify and run">校验并运行</span></h3>
+          <div id="installer-start" hidden>
+            <p class="step-help" id="mac-install" data-en="Open the DMG, drag YAMS Analyzer to Applications, then launch it from Applications. Requires macOS 12 or later.">打开 DMG，将 YAMS Analyzer 拖入「应用程序」，再从「应用程序」启动。需要 macOS 12 或更高版本。</p>
+            <p class="step-help" id="deb-install" data-en="On Ubuntu or Debian with X11, open the DEB in your software installer. Launch YAMS Analyzer from the app menu. For other distributions, try the ZIP.">Ubuntu 或 Debian 的 X11 桌面可用软件安装器打开 DEB，安装后在应用菜单启动 YAMS Analyzer。其他发行版可试用 ZIP。</p>
+            <p class="step-help" id="mac-preview" data-en="This preview uses an ad hoc signature. macOS may block it. For a notarized app, use a signed release.">此预览版使用临时签名，macOS 可能阻止打开。需要公证版本时请使用已签名的正式版。</p>
+            <details id="verify-installer">
+              <summary data-en="Verify the installer in the download directory">在下载目录校验安装包</summary>
+              <div class="command"><pre><code id="installer-check"></code></pre></div>
+            </details>
+          </div>
           <div id="binary-start" hidden>
             <p class="step-help" data-en="Open a terminal in the download directory. These commands verify SHA-256 before extracting to a new temporary directory.">在下载目录打开终端。以下命令先校验 SHA-256，通过后才会解压到新的临时目录。</p>
             <div class="command"><pre><code id="run-package"></code></pre></div>

@@ -262,6 +262,10 @@ fn public_key() -> Result<[u8; 32]> {
 
 /// Local and preview builds never contact GitHub until explicitly requested.
 pub fn automatic() -> bool {
+    #[cfg(target_os = "linux")]
+    if !std::env::current_exe().is_ok_and(|exe| install::user_managed(&exe)) {
+        return false;
+    }
     option_env!("YAMS_ANALYZER_VERSION").is_some() && public_key().is_ok()
 }
 

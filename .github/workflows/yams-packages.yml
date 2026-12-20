@@ -15,6 +15,12 @@ on:
         required: false
       ANALYZER_NOTARY_ISSUER:
         required: false
+      ANALYZER_NOTARY_APPLE_ID:
+        required: false
+      ANALYZER_NOTARY_TEAM_ID:
+        required: false
+      ANALYZER_NOTARY_APP_PASSWORD:
+        required: false
     outputs:
       public_key:
         description: Ed25519 public key embedded in the desktop application, if configured
@@ -25,6 +31,12 @@ on:
 
 permissions:
   contents: read
+
+# Use the minimal nightly installed by the action. Otherwise rustup also
+# installs rust-toolchain.toml's lint components during the first cargo call,
+# which can conflict with cargo-fmt on hosted macOS images.
+env:
+  RUSTUP_TOOLCHAIN: nightly
 
 defaults:
   run:
@@ -86,15 +98,16 @@ jobs:
           toolchain: nightly
       - name: Resolve the same dependencies for all platforms
         run: cargo generate-lockfile
-      - name: Render Analyzer icons once for all desktop targets
+      - name: Render Analyzer icons and Retina installer artwork
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends librsvg2-bin
+          sudo apt-get install -y --no-install-recommends librsvg2-bin fonts-noto-cjk
           python3 - <<'PY'
           from pathlib import Path
-          from analyzer.gpui.packaging.package import render_iconset
+          from analyzer.gpui.packaging.package import render_background, render_iconset
 
           render_iconset(Path("Analyzer.iconset"))
+          render_background(Path("."))
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -103,6 +116,7 @@ jobs:
             Cargo.toml
             Cargo.lock
             Analyzer.iconset/
+            installer*.png
           if-no-files-found: error
 
   cli:
@@ -238,7 +252,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config cmake \
             libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev \
-            libxcb1-dev libx11-dev desktop-file-utils
+            libxcb1-dev libx11-dev desktop-file-utils dpkg-dev
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.12"
+      - name: Install headless disk image builder
+        if: runner.os == 'macOS'
+        run: python3 -m pip install --require-hashes -r analyzer/gpui/packaging/requirements-macos.txt
       - name: Build and test the desktop app
         run: |
           flags=(--locked --release -p analyzer-gpui --bin yams-analyzer)
@@ -247,7 +268,9 @@ jobs:
           cargo test "${flags[@]}" --lib
       - name: Package Linux or preview macOS
         if: runner.os == 'Linux' || github.event_name != 'push' || github.ref_type != 'tag'
-        run: python3 analyzer/gpui/packaging/package.py --version "$YAMS_ANALYZER_VERSION" --iconset Analyzer.iconset
+        run: |
+          python3 analyzer/gpui/packaging/package.py --version "$YAMS_ANALYZER_VERSION" \
+            --iconset Analyzer.iconset --background installer.png
       - name: Package macOS release
         if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
         env:
@@ -256,45 +279,70 @@ jobs:
           NOTARY_KEY_BASE64: ${{ secrets.ANALYZER_NOTARY_KEY_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.ANALYZER_NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.ANALYZER_NOTARY_ISSUER }}
+          NOTARY_APPLE_ID: ${{ secrets.ANALYZER_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.ANALYZER_NOTARY_TEAM_ID }}
+          NOTARY_APP_PASSWORD: ${{ secrets.ANALYZER_NOTARY_APP_PASSWORD }}
         run: |
-          args=(--version "$YAMS_ANALYZER_VERSION" --iconset Analyzer.iconset)
-          if [[ -n "$CERTIFICATE$CERT_PASSWORD$NOTARY_KEY_BASE64$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
-            : "${CERTIFICATE:?Missing Developer ID PKCS12}" "${NOTARY_KEY_BASE64:?Missing App Store Connect P8}"
+          set -euo pipefail
+          : "${CERTIFICATE:?Missing Developer ID Application PKCS12}"
+          umask 077
+          keychain="$RUNNER_TEMP/analyzer.keychain-db"
+          cert="$RUNNER_TEMP/analyzer.p12"
+          export NOTARY_KEY="$RUNNER_TEMP/analyzer-notary.p8"
+          trap 'security delete-keychain "$keychain" || true; rm -f "$cert" "$NOTARY_KEY"' EXIT
+          password=$(openssl rand -hex 32)
+          printf '%s' "$CERTIFICATE" | base64 -D > "$cert"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$cert" -P "$CERT_PASSWORD" -T /usr/bin/codesign -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
+          args=(--version "$YAMS_ANALYZER_VERSION" --iconset Analyzer.iconset --background installer.png
+            --identity "${identity:?No Developer ID Application identity}")
+          if [[ -n "$NOTARY_KEY_BASE64$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
+            : "${NOTARY_KEY_BASE64:?Missing App Store Connect P8}"
             : "${NOTARY_KEY_ID:?Missing key ID}" "${NOTARY_ISSUER:?Missing issuer ID}"
-            umask 077
-            keychain="$RUNNER_TEMP/analyzer.keychain-db"
-            cert="$RUNNER_TEMP/analyzer.p12"
-            export NOTARY_KEY="$RUNNER_TEMP/AuthKey_$NOTARY_KEY_ID.p8"
-            trap 'security delete-keychain "$keychain" || true; rm -f "$cert" "$NOTARY_KEY"' EXIT
-            password=$(openssl rand -hex 32)
-            printf '%s' "$CERTIFICATE" | base64 -D > "$cert"
             printf '%s' "$NOTARY_KEY_BASE64" | base64 -D > "$NOTARY_KEY"
-            security create-keychain -p "$password" "$keychain"
-            security unlock-keychain -p "$password" "$keychain"
-            security import "$cert" -P "$CERT_PASSWORD" -T /usr/bin/codesign -k "$keychain"
-            security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
-            security list-keychains -d user -s "$keychain"
-            identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
-            args+=(--identity "${identity:?No Developer ID Application identity}" --notarize)
-            unset CERTIFICATE CERT_PASSWORD NOTARY_KEY_BASE64
-            umask 022
+            args+=(--notarize)
           else
-            echo "::warning::No Developer ID configured. The macOS app is ad hoc signed and not notarized."
+            : "${NOTARY_APPLE_ID:?Missing Apple ID}" "${NOTARY_TEAM_ID:?Missing team ID}"
+            : "${NOTARY_APP_PASSWORD:?Missing app-specific password}"
+            xcrun notarytool store-credentials YAMS-Notary --keychain "$keychain" \
+              --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_APP_PASSWORD"
+            export NOTARY_KEYCHAIN="$keychain"
+            args+=(--notary-profile YAMS-Notary)
           fi
+          unset CERTIFICATE CERT_PASSWORD NOTARY_KEY_BASE64 NOTARY_APPLE_ID NOTARY_TEAM_ID NOTARY_APP_PASSWORD
+          umask 022
           python3 analyzer/gpui/packaging/package.py "${args[@]}"
-      - name: Verify installed archive
+      - name: Verify the installer and exercise the ZIP updater
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
           zip="target/analyzer-dist/yams-analyzer-v$YAMS_ANALYZER_VERSION-$PLATFORM.zip"
           scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
           unzip -q "$zip" -d "$scratch"
           if [[ "$RUNNER_OS" == Linux ]]; then
+            installer="${zip%.zip}.deb"
+            test "$(dpkg-deb -f "$installer" Version)" = "$YAMS_ANALYZER_VERSION"
+            test "$(dpkg-deb -f "$installer" Architecture)" = amd64
+            sudo apt-get install -y --no-install-recommends "./$installer"
+            desktop-file-validate /usr/share/applications/cc.zhuwenq.yams-analyzer.desktop
+            test -s /usr/share/icons/hicolor/256x256/apps/cc.zhuwenq.yams-analyzer.png
+            test "$(/usr/bin/yams-analyzer --version)" = "YAMS Analyzer $YAMS_ANALYZER_VERSION"
+            cmp /usr/bin/yams-analyzer "$scratch/yams-analyzer/yams-analyzer"
             HOME="$scratch/home" XDG_DATA_HOME="$scratch/home/.local/share" "$scratch/yams-analyzer/install.sh"
             desktop-file-validate "$scratch/home/.local/share/applications/cc.zhuwenq.yams-analyzer.desktop"
             exe="$scratch/home/.local/bin/yams-analyzer"
           else
+            installer="${zip%.zip}.dmg"
             codesign --verify --strict "$scratch/YAMS Analyzer.app"
+            if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_EVENT_NAME" == push ]]; then
+              xcrun stapler validate "$scratch/YAMS Analyzer.app"
+              spctl --assess --type execute "$scratch/YAMS Analyzer.app"
+            fi
             exe="$scratch/YAMS Analyzer.app/Contents/MacOS/yams-analyzer"
           fi
           test "$("$exe" --version)" = "YAMS Analyzer $YAMS_ANALYZER_VERSION"
@@ -303,12 +351,10 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then flags+=(--features linux-desktop); fi
           cargo test "${flags[@]}" release_archive_roundtrip -- --ignored
           cd target/analyzer-dist
-          shasum -a 256 *.zip > "SHA256SUMS-desktop-$PLATFORM"
+          shasum -a 256 "${installer##*/}" "${zip##*/}" > "SHA256SUMS-desktop-$PLATFORM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yams-packages-desktop-${{ matrix.platform }}
-          path: |
-            target/analyzer-dist/*.zip
-            target/analyzer-dist/SHA256SUMS-desktop-*
+          path: target/analyzer-dist/
           compression-level: 0
           if-no-files-found: error

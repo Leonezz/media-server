@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#d9f5ed"/>
+      <stop offset=".52" stop-color="#f4fbfa"/>
+      <stop offset="1" stop-color="#dcf0fa"/>
+    </linearGradient>
+    <linearGradient id="ink">
+      <stop stop-color="#18ad93"/>
+      <stop offset="1" stop-color="#066786"/>
+    </linearGradient>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r=".85" fill="#21928d" opacity=".16"/>
+    </pattern>
+    <path id="wave" d="M0 0h30l6-6 6 12 7-22 6 34 7-47 8 56 7-47 6 34 6-24 6 16 7-8 5 2h22"/>
+  </defs>
+  <rect width="640" height="360" fill="url(#paper)"/>
+  <rect width="640" height="360" fill="url(#grid)"/>
+  <g stroke="url(#ink)" fill="none" stroke-linejoin="round" stroke-width="1.7" opacity=".58">
+    <use href="#wave" transform="translate(-8 54)"/>
+    <use href="#wave" transform="translate(648 54) scale(-1 1)"/>
+  </g>
+  <g text-anchor="middle" font-family="Helvetica Neue,Arial,sans-serif">
+    <text x="320" y="53" fill="#0b3545" font-size="30" font-weight="700" letter-spacing="-1">YAMS Analyzer</text>
+    <text x="320" y="84" fill="#245b66" font-size="15" font-weight="500">Drag to Applications   ·   拖至「应用程序」</text>
+  </g>
+  <!-- The app and Applications are real Finder items at (156, 174) and (484, 174). -->
+  <g fill="none" stroke="url(#ink)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M278 174h83m-18-18 18 18-18 18"/>
+  </g>
+</svg>
