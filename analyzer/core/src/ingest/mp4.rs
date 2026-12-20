@@ -131,6 +131,8 @@ impl Mp4Records {
                 packet_id: Some(packet),
                 frame_id: None,
                 timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
             });
         }
     }

@@ -253,8 +253,23 @@ impl FieldRegistry {
                         key: "frame.has_issue",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Bool,
-                        description: "True when corrupted or flagged by Stream Doctor",
+                        description: "True when corrupted or flagged with an actionable error or warning by Stream Doctor",
                         example: "frame.has_issue == true",
+                        enum_values: &["true", "false"],
+                    },
+                    eval: |frame, session| {
+                        Some(FieldValue::Bool(
+                            frame.is_corrupted || session.has_actionable_frame_issue(frame.id),
+                        ))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
+                        key: "frame.has_diagnostic",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Bool,
+                        description: "True when corrupted or associated with any Stream Doctor diagnostic (including info notes)",
+                        example: "frame.has_diagnostic == true",
                         enum_values: &["true", "false"],
                     },
                     eval: |frame, session| {
