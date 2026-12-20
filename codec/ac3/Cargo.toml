@@ -1,0 +1,13 @@
+[package]
+name = "codec-ac3"
+description = "AC-3 sync frames and ISO BMFF dac3 records (ETSI TS 102 366)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true }

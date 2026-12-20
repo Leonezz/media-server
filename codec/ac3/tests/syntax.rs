@@ -1,0 +1,400 @@
+use std::collections::VecDeque;
+
+use bytes::Bytes;
+use codec_ac3::{Ac3Config, Ac3Error, Ac3Frame};
+use wire_codec::{
+    BitHit, BitPos, BitWrite, ByteReader, MsbBitWriter, NodeStatus, SyntaxTree, SyntaxValue,
+    WireCodecError, WireDecode, WireEncode, WireFrame, WireInspect,
+};
+use yams_diagnostics::Diagnostic;
+
+// First 128 bytes of ffmpeg -f lavfi -i anullsrc=cl=mono:r=48000 -c:a ac3 -b:a 32k -f ac3 -
+const MONO: &[u8; 128] = &[
+    0x0b, 0x77, 0x96, 0xb9, 0x00, 0x40, 0x2f, 0x84, 0x29, 0x03, 0xfe, 0x75, 0x7c, 0xf9, 0xf3, 0xe7,
+    0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x8c,
+    0xbf, 0xba, 0x90, 0x00, 0x00, 0x36, 0xb5, 0xad, 0x6b, 0x5a, 0xd6, 0xb5, 0xad, 0x6b, 0x5a, 0x94,
+    0x00, 0x00, 0x00, 0xda, 0xd6, 0xb5, 0xad, 0x6b, 0x5a, 0xd6, 0xb5, 0xad, 0x6a, 0x50, 0x00, 0x00,
+    0x03, 0x6b, 0x5a, 0xd6, 0xb5, 0xad, 0x6b, 0x5a, 0xd6, 0xb5, 0xa9, 0x40, 0x00, 0x00, 0x0d, 0xad,
+    0x6b, 0x5a, 0xd6, 0xb5, 0xad, 0x6b, 0x5a, 0xd6, 0xa5, 0x00, 0x00, 0x00, 0x36, 0xb5, 0xad, 0x6b,
+    0x5a, 0xd6, 0xb5, 0xad, 0x6b, 0x5a, 0x94, 0x00, 0x00, 0x00, 0xda, 0xd6, 0xb5, 0xad, 0x6b, 0x5a,
+    0xd6, 0xb5, 0xad, 0x6a, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb2, 0xb0,
+];
+
+fn coverage(tree: &SyntaxTree, bytes: usize) {
+    assert!(tree.diagnostics.is_empty(), "{tree}");
+    assert_eq!(tree.root().unwrap().span.wire_bits(), bytes as u64 * 8);
+    for parent in &tree.nodes {
+        let mut current = parent.span.start;
+        let mut has_children = false;
+        for child in tree.nodes.iter().filter(|n| n.parent == Some(parent.id)) {
+            has_children = true;
+            assert_eq!(child.span.start, current, "{child:?}");
+            assert!(child.span.end <= parent.span.end, "{child:?}");
+            current = child.span.end;
+        }
+        if has_children {
+            assert_eq!(current, parent.span.end, "{parent:?}");
+        }
+    }
+}
+
+fn field(tree: &SyntaxTree, path: &str, start: usize, bits: u64, value: SyntaxValue) {
+    let node = tree
+        .find_by_path(path)
+        .unwrap_or_else(|| panic!("{path}: {tree}"));
+    assert_eq!(node.span.start, BitPos::from_total_bits(0, start), "{path}");
+    assert_eq!(node.span.wire_bits(), bits, "{path}");
+    assert_eq!(node.value, value, "{path}");
+    assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+}
+
+fn truncated<T>(bytes: &'static [u8])
+where
+    T: WireDecode<Error = Ac3Error> + WireInspect<Error = Ac3Error> + std::fmt::Debug,
+{
+    for n in 0..bytes.len() {
+        let input = Bytes::from_static(&bytes[..n]);
+        let mut reader = ByteReader::from_bytes(input.clone());
+        let plain = T::decode(&mut reader).unwrap_err();
+        let (inspect, tail) = T::inspect_prefix(input.clone());
+        let inspected = inspect.parsed.unwrap_err();
+        assert_eq!(reader.into_inner(), tail, "at {n}");
+        for err in [
+            plain,
+            inspected,
+            T::decode_exact(input.clone()).unwrap_err(),
+            T::inspect_bytes(input).parsed.unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Ac3Error::Wire(WireCodecError::UnexpectedEof { .. })),
+                "{err:?} at {n}"
+            );
+        }
+        let diagnostic = &inspect.tree.diagnostics[0];
+        let node = inspect.tree.get(diagnostic.node_id).unwrap();
+        assert_eq!(
+            node.status,
+            NodeStatus::Truncated,
+            "at {n}: {}",
+            inspect.tree
+        );
+        assert_eq!(node.span, diagnostic.span);
+        assert_eq!(
+            node.span.end,
+            BitPos::from_byte(n),
+            "at {n}: {}",
+            inspect.tree
+        );
+    }
+}
+
+#[test]
+fn dac3_exact_bits_derived_layout_and_rejections() {
+    // 48 kHz, bsid 8, bsmod 0, 3/2 + LFE, 320 kb/s.
+    let raw = Bytes::from_static(&[0x10, 0x3d, 0xa0]);
+    let report = Ac3Config::inspect_bytes(raw.clone());
+    let cfg = report.parsed.unwrap();
+    assert_eq!(cfg, Ac3Config::try_new(0, 8, 0, 7, true, 13).unwrap());
+    assert_eq!(cfg.encode_to_bytes().unwrap(), raw);
+    assert_eq!(Ac3Config::decode_exact(raw.clone()).unwrap(), cfg);
+    assert_eq!(
+        (cfg.sample_rate(), cfg.channels(), cfg.bit_rate()),
+        (48_000, 6, 320_000)
+    );
+    coverage(&report.tree, 3);
+    for (name, start, bits, value) in [
+        ("fscod", 0, 2, 0),
+        ("bsid", 2, 5, 8),
+        ("bsmod", 7, 3, 0),
+        ("acmod", 10, 3, 7),
+        ("bit_rate_code", 14, 5, 13),
+        ("reserved", 19, 5, 0),
+    ] {
+        field(&report.tree, name, start, bits, SyntaxValue::UInt(value));
+    }
+    field(&report.tree, "lfeon", 13, 1, SyntaxValue::Bool(true));
+    truncated::<Ac3Config>(&[0x10, 0x3d, 0xa0]);
+    let tail = Bytes::from_static(&[0x10, 0x3d, 0xa0, 0xff]);
+    assert_eq!(
+        Ac3Config::decode_prefix(tail.clone()).unwrap(),
+        (cfg, tail.slice(3..))
+    );
+    assert_eq!(Ac3Config::inspect_prefix(tail.clone()).1, tail.slice(3..));
+    assert!(matches!(
+        Ac3Config::decode_exact(tail),
+        Err(Ac3Error::Wire(WireCodecError::TrailingBytes(1)))
+    ));
+    for (raw, path) in [
+        ([0xd0, 0x3d, 0xa0], "fscod"),
+        ([0x20, 0x3d, 0xa0], "bsid"),
+        ([0x10, 0x3e, 0x60], "bit_rate_code"),
+        ([0x10, 0x3d, 0xa1], "reserved"),
+    ] {
+        let report = Ac3Config::inspect_slice(&raw);
+        let plain = Ac3Config::decode_exact(&raw[..]).unwrap_err();
+        assert_eq!(plain.diagnostic(), report.parsed.unwrap_err().diagnostic());
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span, report.tree.diagnostics[0].span);
+    }
+}
+
+#[test]
+fn configuration_identity_excludes_bitrate_and_service_but_preserves_layout() {
+    for (acmod, count) in [2, 1, 2, 3, 3, 4, 4, 5].into_iter().enumerate() {
+        let cfg = Ac3Config::try_new(1, 8, 0, acmod as u8, false, 12).unwrap();
+        assert_eq!(cfg.channels(), count);
+        let other = Ac3Config::try_new(1, 8, 7, acmod as u8, false, 17).unwrap();
+        assert!(cfg.same_decoder_config(&other));
+        assert_ne!(cfg, other);
+        let lfe = Ac3Config::try_new(1, 8, 0, acmod as u8, true, 12).unwrap();
+        assert_eq!(lfe.channels(), count + 1);
+        assert!(!cfg.same_decoder_config(&lfe));
+    }
+    let dual = Ac3Config::try_new(0, 8, 0, 0, false, 12).unwrap();
+    let stereo = Ac3Config::try_new(0, 8, 0, 2, false, 12).unwrap();
+    assert!(!dual.same_decoder_config(&stereo));
+    for (field, error) in [
+        (
+            "acmod",
+            Ac3Config::try_new(0, 8, 0, 8, false, 0).unwrap_err(),
+        ),
+        (
+            "bsmod",
+            Ac3Config::try_new(0, 8, 8, 0, false, 0).unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(error, Ac3Error::InvalidField { field: f, value: 8, max: 7 } if f == field)
+        );
+    }
+}
+
+#[test]
+fn ffmpeg_mono_frame_crc_boundaries_and_split_input() {
+    let raw = Bytes::from_static(MONO);
+    let report = Ac3Frame::inspect_bytes(raw.clone());
+    let frame = report.parsed.unwrap();
+    frame.validate_crc().unwrap();
+    assert_eq!(
+        frame.config(),
+        Ac3Config::try_new(0, 8, 0, 1, false, 0).unwrap()
+    );
+    assert_eq!(
+        (frame.frame_size(), frame.config().samples_per_frame()),
+        (128, 1536)
+    );
+    assert_eq!(frame.bsi().primary.dialnorm, 31);
+    assert!(frame.bsi().secondary.is_none());
+    coverage(&report.tree, 128);
+    for (name, start, bits, value) in [
+        ("syncword", 0, 16, 0x0b77),
+        ("crc1", 16, 16, 0x96b9),
+        ("fscod", 32, 2, 0),
+        ("frmsizecod", 34, 6, 0),
+        ("bsid", 40, 5, 8),
+        ("bsmod", 45, 3, 0),
+        ("acmod", 48, 3, 1),
+        ("program[0].dialnorm", 52, 5, 31),
+        ("crc2", 1008, 16, 0xb2b0),
+    ] {
+        field(&report.tree, name, start, bits, SyntaxValue::UInt(value));
+    }
+    assert_eq!(
+        &raw[report.tree.find_by_path("crc1").unwrap().span.byte_range()],
+        [0x96, 0xb9]
+    );
+    assert!(report.tree.find_by_path("dsurmod").is_none());
+    assert_eq!(Ac3Frame::decode_exact(raw.clone()).unwrap(), frame);
+    for n in 0..=raw.len() {
+        let mut split = VecDeque::with_capacity(raw.len());
+        split.resize(raw.len() - n, 0);
+        split.extend(&raw[..n]);
+        split.drain(..raw.len() - n);
+        split.extend(&raw[n..]);
+        assert_eq!(Ac3Frame::decode_exact(split).unwrap(), frame);
+        assert_eq!(
+            Ac3Frame::peek_frame_len(&raw[..n]).unwrap(),
+            (n >= 6).then_some(128)
+        );
+    }
+    truncated::<Ac3Frame>(MONO);
+    let pair = Bytes::from([&raw[..], &raw].concat());
+    assert_eq!(
+        Ac3Frame::decode_prefix(pair.clone()).unwrap(),
+        (frame, raw.clone())
+    );
+    let (inspected, tail) = Ac3Frame::inspect_prefix(pair.clone());
+    assert_eq!(inspected.parsed.unwrap(), frame);
+    assert_eq!(tail, raw);
+    for error in [
+        Ac3Frame::decode_exact(pair.clone()).unwrap_err(),
+        Ac3Frame::inspect_bytes(pair).parsed.unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            Ac3Error::Wire(WireCodecError::TrailingBytes(128))
+        ));
+    }
+    for (i, part) in [(2, 1), (79, 1), (80, 2), (127, 2)] {
+        let mut corrupt = *MONO;
+        corrupt[i] ^= 4;
+        let report = Ac3Frame::inspect_slice(&corrupt);
+        let error = report.parsed.unwrap().validate_crc().unwrap_err();
+        assert!(matches!(error, Ac3Error::Crc { part: p, .. } if p == part));
+        assert_eq!(error.diagnostic().unwrap().code(), "ac3.crc");
+        assert_eq!(
+            report.tree.find_by_path("crc2_valid").unwrap().value,
+            SyntaxValue::Bool(false)
+        );
+    }
+}
+
+#[test]
+fn invalid_fields_report_their_own_bits_including_eac3() {
+    // FFmpeg E-AC-3 5.1(side), 48 kHz, 192 kb/s. E-AC-3's fifth byte
+    // would be an invalid AC-3 frame size. Diagnose the codec first.
+    let enhanced = [0x0b, 0x77, 0x01, 0x7f, 0x3f, 0x87];
+    for error in [
+        Ac3Frame::peek_frame_len(&enhanced).unwrap_err(),
+        Ac3Frame::decode_exact(&enhanced[..]).unwrap_err(),
+        Ac3Frame::inspect_slice(&enhanced).parsed.unwrap_err(),
+    ] {
+        assert!(matches!(error, Ac3Error::UnsupportedBsid(16)));
+    }
+    for (index, value, path) in [
+        (0, 0, "syncword"),
+        (4, 0xc0, "fscod"),
+        (4, 38, "frmsizecod"),
+        (5, 0x80, "bsid"),
+    ] {
+        let mut data = *MONO;
+        data[index] = value;
+        let plain = Ac3Frame::decode_exact(&data[..]).unwrap_err();
+        let report = Ac3Frame::inspect_slice(&data);
+        let err = report.parsed.unwrap_err();
+        assert_eq!(err.diagnostic(), plain.diagnostic());
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span, report.tree.diagnostics[0].span);
+        if path == "bsid" {
+            assert!(matches!(err, Ac3Error::UnsupportedBsid(16)));
+        }
+    }
+    let mut data = *MONO;
+    data[124..126].copy_from_slice(&[0xff, 0xfe]);
+    let report = Ac3Frame::inspect_slice(&data);
+    assert!(matches!(
+        report.parsed,
+        Err(Ac3Error::InvalidAuxLength { bits: 16383, .. })
+    ));
+    assert_eq!(
+        report.tree.find_by_path("auxdatal").unwrap().status,
+        NodeStatus::Invalid
+    );
+}
+
+#[test]
+fn dual_mono_optional_fields_and_alternate_bitstream_cover_all_bits() {
+    for bsid in [6, 8] {
+        let mut b = MsbBitWriter::new();
+        b.write_bits(4, 0).unwrap(); // dual mono, no LFE
+        for dial in [9, 23] {
+            b.write_bits(5, dial).unwrap();
+            b.write_bit(true);
+            b.write_bits(8, 0x9a).unwrap();
+            b.write_bit(true);
+            b.write_bits(8, 1).unwrap();
+            b.write_bit(true);
+            b.write_bits(5, 12).unwrap();
+            b.write_bits(2, 1).unwrap();
+        }
+        b.write_bits(2, 0).unwrap();
+        for _ in 0..2 {
+            b.write_bit(true);
+            b.write_bits(14, 7).unwrap();
+        }
+        b.write_bit(true);
+        b.write_bits(6, 63).unwrap();
+        b.write_bytes(&[0xf1; 64]).unwrap();
+        let mut data = *MONO;
+        data[5] = bsid << 3;
+        let bits = b.into_bytes();
+        data[6..6 + bits.len()].copy_from_slice(&bits);
+        let report = Ac3Frame::inspect_slice(&data);
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame.bsi().secondary.unwrap().dialnorm, 23);
+        assert_eq!(frame.bsi().primary.compr, Some(0x9a));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("program[1].mixlevel")
+                .unwrap()
+                .value,
+            SyntaxValue::UInt(12)
+        );
+        assert_eq!(
+            report.tree.find_by_path("addbsi[63].octet").unwrap().value,
+            SyntaxValue::UInt(0xf1)
+        );
+        assert_eq!(report.tree.find_by_path("timecod2").is_some(), bsid == 8);
+        assert_eq!(report.tree.find_by_path("encinfo").is_some(), bsid == 6);
+        coverage(&report.tree, data.len());
+    }
+}
+
+#[test]
+fn all_frame_size_codes_include_both_44100_word_counts() {
+    let short_words = [
+        69, 87, 104, 121, 139, 174, 208, 243, 278, 348, 417, 487, 557, 696, 835, 975, 1114, 1253,
+        1393,
+    ];
+    let kbps = [
+        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+    ];
+    for code in 0..38 {
+        let idx = code / 2;
+        for (fs, bytes) in [
+            (0, kbps[idx] * 4),
+            (1, 2 * (short_words[idx] + code % 2)),
+            (2, kbps[idx] * 6),
+        ] {
+            let mut data = vec![0; bytes];
+            data[..6].copy_from_slice(&[0x0b, 0x77, 0, 0, fs << 6 | code as u8, 0x40]);
+            assert_eq!(Ac3Frame::peek_frame_len(&data).unwrap(), Some(bytes));
+            assert_eq!(
+                Ac3Frame::decode_exact(&data[..]).unwrap().frame_size(),
+                bytes
+            );
+        }
+    }
+}
+
+// First frame from ffmpeg -f lavfi -i 'anullsrc=cl=5.1(side):r=48000' -c:a ac3 -b:a 96k -f ac3 -
+#[test]
+fn surround_and_stereo_have_distinct_conditional_bsi_fields() {
+    let data = include_bytes!("surround.ac3");
+    let report = Ac3Frame::inspect_slice(data);
+    let frame = report.parsed.unwrap();
+    frame.validate_crc().unwrap();
+    assert_eq!(
+        frame.config(),
+        Ac3Config::try_new(0, 8, 0, 7, true, 6).unwrap()
+    );
+    assert_eq!(frame.config().channels(), 6);
+    coverage(&report.tree, data.len());
+    field(&report.tree, "cmixlev", 51, 2, SyntaxValue::UInt(1));
+    field(&report.tree, "surmixlev", 53, 2, SyntaxValue::UInt(1));
+    field(&report.tree, "lfeon", 55, 1, SyntaxValue::Bool(true));
+    assert!(report.tree.find_by_path("dsurmod").is_none());
+
+    let mut stereo = *MONO;
+    stereo[6] = 0x53;
+    let report = Ac3Frame::inspect_slice(&stereo);
+    let frame = report.parsed.unwrap();
+    assert_eq!(frame.bsi().dsurmod, Some(2));
+    field(&report.tree, "dsurmod", 51, 2, SyntaxValue::UInt(2));
+    assert!(report.tree.find_by_path("cmixlev").is_none());
+    assert!(report.tree.find_by_path("surmixlev").is_none());
+    coverage(&report.tree, stereo.len());
+}
