@@ -1,0 +1,233 @@
+//! Reconstructed pictures and optional observations. The coded grid uses
+//! 8×8 mode-info cells. Transforms and inter prediction can write into
+//! the padded bottom/right of a superblock, outside the display rectangle.
+use std::sync::Arc;
+
+use crate::header::Vp9ColorConfig;
+
+use super::control::{Dequant, Header};
+
+#[derive(Clone)]
+pub struct FramePlane {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub data: Vec<u16>,
+}
+
+impl FramePlane {
+    pub fn visible(&self) -> impl Iterator<Item = &[u16]> {
+        self.data
+            .chunks_exact(self.stride)
+            .take(self.height)
+            .map(|r| &r[..self.width])
+    }
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub color: Vp9ColorConfig,
+    pub planes: [FramePlane; 3],
+}
+
+impl Frame {
+    pub(super) fn new(h: &Header) -> Self {
+        let planes = std::array::from_fn(|p| {
+            let divisor = if p == 0 { 1 } else { 2 };
+            let width = h.width.div_ceil(divisor);
+            let height = h.height.div_ceil(divisor);
+            let stride = h.width.next_multiple_of(64) / divisor;
+            let lines = h.height.next_multiple_of(64) / divisor;
+            FramePlane {
+                width,
+                height,
+                stride,
+                data: vec![0; stride * lines],
+            }
+        });
+        Self {
+            width: h.width,
+            height: h.height,
+            color: h.color,
+            planes,
+        }
+    }
+
+    pub(super) fn can_predict(&self, width: usize, height: usize) -> bool {
+        self.width <= 2 * width
+            && self.height <= 2 * height
+            && width <= 16 * self.width
+            && height <= 16 * self.height
+    }
+}
+
+pub const BLOCK_8X8: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mv {
+    pub row: i32,
+    pub col: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MiInfo {
+    /// VP9 block size enum. Three entries per octave (square, tall, wide).
+    pub size: u8,
+    pub tx_size: u8,
+    pub segment_id: u8,
+    pub skip: bool,
+    pub y_mode: u8,
+    pub sub_modes: [u8; 4],
+    pub uv_mode: u8,
+    /// 0 for INTRA or an unused list, 1..=3 for LAST/GOLDEN/ALTREF.
+    pub ref_frame: [u8; 2],
+    pub interp_filter: u8,
+    /// Signed eighth-pel displacement by reference list and 4×4 subblock.
+    pub mv: [[Mv; 4]; 2],
+    pub(super) segment_predicted: bool,
+}
+
+impl MiInfo {
+    pub fn is_inter(&self) -> bool {
+        self.ref_frame[0] != 0
+    }
+
+    pub fn uv_tx_size(&self) -> u8 {
+        self.tx_size.min((self.size / 3).saturating_sub(1))
+    }
+
+    pub(super) fn dimensions(&self) -> (usize, usize) {
+        let square = self.size / 3;
+        let width = 4 << (square + u8::from(self.size % 3 == 2));
+        let height = 4 << (square + u8::from(self.size % 3 == 1));
+        (width, height)
+    }
+
+    pub(super) fn mi_size(&self) -> (usize, usize) {
+        let (w, h) = self.dimensions();
+        (w.div_ceil(8), h.div_ceil(8))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Block {
+    pub x: usize,
+    pub y: usize,
+    pub mode: MiInfo,
+    /// Partition type from 64×64 down to the leaf. 255 ends a short path.
+    pub path: [u8; 4],
+    pub(super) have_left: bool,
+}
+
+impl Block {
+    pub fn size(&self) -> (usize, usize) {
+        self.mode.dimensions()
+    }
+
+    pub fn mode_at(&self, x: usize, y: usize) -> u8 {
+        self.mode.sub_modes[((y & 4) >> 1) | ((x & 4) >> 2)]
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Capture {
+    #[default]
+    Off,
+    Map,
+    Samples,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Cell {
+    pub level: i32,
+    pub dequantized: i32,
+    pub residual: i32,
+    pub prediction: u16,
+    pub inter: [u16; 2],
+}
+
+pub struct Samples {
+    pub before: Frame,
+    pub planes: [Vec<Cell>; 3],
+    pub(super) references: [Option<Arc<Frame>>; 3],
+}
+
+pub struct Inspection {
+    pub blocks: Vec<Block>,
+    pub ref_frame_idx: [u8; 3],
+    pub segmented: bool,
+    pub quantizers: [u8; 8],
+    pub dequant: Dequant,
+    pub filter_level: u8,
+    pub lossless: bool,
+    pub samples: Option<Samples>,
+    width: usize,
+    height: usize,
+    owners: Vec<u32>,
+}
+
+impl Inspection {
+    pub fn block(&self, x: usize, y: usize) -> Option<(usize, &Block)> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let index = self.owners[(y / 8) * self.width.div_ceil(8) + x / 8] as usize;
+        Some((index, &self.blocks[index]))
+    }
+}
+
+pub(super) struct Recording {
+    map: Option<Inspection>,
+    pub cells: Option<[Vec<Cell>; 3]>,
+}
+
+impl Recording {
+    pub fn new(h: &Header, frame: &Frame, capture: Capture) -> Self {
+        let count = h.width.div_ceil(8) * h.height.div_ceil(8);
+        let map = (capture != Capture::Off).then(|| Inspection {
+            blocks: Vec::new(),
+            ref_frame_idx: h.ref_frame_idx,
+            segmented: h.segmentation.enabled,
+            quantizers: h.quantizers,
+            dequant: h.dequant,
+            filter_level: h.filter.level,
+            lossless: h.lossless,
+            samples: None,
+            width: h.width,
+            height: h.height,
+            owners: vec![0; count],
+        });
+        // Bound the optional coefficient, predictor, residual and prefilter
+        // planes independently of the decoded picture and its block map.
+        let pixels = frame.planes[0].data.len();
+        let cells = (capture == Capture::Samples && pixels <= 4096 * 2304)
+            .then(|| std::array::from_fn(|p| vec![Cell::default(); frame.planes[p].data.len()]));
+        Self { map, cells }
+    }
+
+    pub fn record(&mut self, block: Block) {
+        let Some(map) = &mut self.map else { return };
+        let cols = map.width.div_ceil(8);
+        let rows = map.height.div_ceil(8);
+        let (w, h) = block.mode.mi_size();
+        let (x, y) = (block.x / 8, block.y / 8);
+        let index = map.blocks.len() as u32;
+        map.blocks.push(block);
+        for row in y..(y + h).min(rows) {
+            let first = row * cols + x;
+            map.owners[first..first + w.min(cols - x)].fill(index);
+        }
+    }
+
+    pub fn finish(self, frame: &Frame, references: [Option<Arc<Frame>>; 3]) -> Option<Inspection> {
+        let mut map = self.map?;
+        map.samples = self.cells.map(|planes| Samples {
+            before: frame.clone(),
+            planes,
+            references,
+        });
+        Some(map)
+    }
+}

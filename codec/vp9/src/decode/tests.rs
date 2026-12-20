@@ -1,0 +1,255 @@
+use std::collections::VecDeque;
+
+use tokio_util::bytes::Bytes;
+use wire_codec::{BitCoding, BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireInspect};
+
+use super::*;
+
+// libvpx-vp9 lossless, two constant red 16×16 pictures and a grey
+// 512×128 keyframe with two tile columns and two rows. IVF stripped.
+const KEY: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0, 0x00, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x00, 0x00,
+    0x00, 0x20, 0x00, 0x00, 0x10, 0xbf, 0xff, 0xff, 0xc8, 0xd7, 0x80, 0x31, 0xff, 0xff, 0xff, 0xec,
+    0xfc, 0x87, 0x0f, 0xff, 0xff, 0xff, 0x6c, 0x8c, 0x00, 0x00,
+];
+const INTER: &[u8] = &[
+    0x86, 0x00, 0x40, 0x92, 0x9c, 0x00, 0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x42, 0x40,
+];
+const TILES: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x00, 0x1f, 0xf0, 0x07, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x00, 0x18,
+    0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x78, 0xb9, 0xdf, 0xa0, 0x01, 0x58, 0x9c, 0xcf,
+    0xbf, 0xa4, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x78, 0xb9, 0xdf, 0xa0, 0x01, 0x58, 0x9c, 0xcf, 0xbf,
+    0xa4, 0x00, 0x00, 0x00, 0x00, 0x03, 0x12, 0x07, 0x40, 0x12, 0x07, 0x40,
+];
+
+fn request<'a, 'b>(
+    decoder: &'a mut Decoder<u32>,
+    origin: u32,
+    cancelled: &'b mut dyn FnMut() -> bool,
+) -> FrameRequest<'a, 'b, u32> {
+    FrameRequest {
+        decoder,
+        origin,
+        capture: Capture::Samples,
+        cancelled,
+    }
+}
+
+fn check_coverage(tree: &SyntaxTree, len: usize) {
+    assert!(tree.diagnostics.is_empty());
+    assert_eq!(tree.nodes[0].span.byte_range(), 0..len);
+    let mut ends = vec![None; tree.nodes.len()];
+    for node in &tree.nodes[1..] {
+        let parent = node.parent.unwrap().index();
+        let cursor = ends[parent].get_or_insert(tree.nodes[parent].span.start);
+        assert_eq!(*cursor, node.span.start, "{}", tree.node_path(node.id));
+        *cursor = node.span.end;
+    }
+    for (node, end) in tree.nodes.iter().zip(ends) {
+        if let Some(end) = end {
+            assert_eq!(node.span.end, end, "{}", tree.node_path(node.id));
+        }
+    }
+}
+
+#[test]
+fn segmented_decode_and_trace_share_pixels_references_and_fields() {
+    let mut normal = Decoder::new();
+    let mut traced = Decoder::new();
+    for (id, input) in [(0, KEY), (1, INTER)] {
+        let mut segments = VecDeque::with_capacity(input.len());
+        segments.push_front(input[0]);
+        segments.extend(&input[1..]);
+        assert!(!segments.as_slices().1.is_empty());
+        let mut cancelled = || false;
+        let mut req = request(&mut normal, id, &mut cancelled);
+        req.capture = Capture::Off;
+        let plain = Decoded::decode_with_exact(segments, req).unwrap();
+        let report = Decoded::inspect_slice_with(input, request(&mut traced, id, &mut || false));
+        let frame = report.parsed.unwrap();
+        assert_eq!(plain.header, frame.header);
+        assert_eq!(frame.header, Vp9FrameHeader::inspect(input).unwrap());
+        assert!(plain.inspection.is_none());
+        assert!(frame.inspection.unwrap().samples.is_some());
+        assert_eq!(frame.used_slots, id as u8);
+        assert_eq!(frame.before, [id.checked_sub(1); 8]);
+        assert_eq!(frame.after, plain.after);
+        assert_eq!(frame.after[0], Some(id));
+        assert_eq!(frame.after[1..], [Some(0); 7]);
+        for (plane, value) in [81, 90, 240].into_iter().enumerate() {
+            let decoded = &frame.frame.planes[plane];
+            assert!(decoded.visible().flatten().all(|&v| v == value));
+            assert_eq!(decoded.data, plain.frame.planes[plane].data);
+        }
+        let t = report.tree;
+        check_coverage(&t, input.len());
+        let basic = Vp9Frame::inspect_slice(input);
+        assert_eq!(basic.parsed.unwrap().header, frame.header);
+        check_coverage(&basic.tree, input.len());
+        for path in ["header_bits.frame_marker", "coded_frame"] {
+            let shallow = basic.tree.find_by_path(path).unwrap();
+            let deep = t.find_by_path(path).unwrap();
+            assert_eq!(shallow.span, deep.span);
+            assert_eq!(basic.tree.node_path(shallow.id), t.node_path(deep.id));
+        }
+        if id == 0 {
+            let size = t
+                .find_by_path("uncompressed_header.header_size_in_bytes")
+                .unwrap();
+            assert_eq!(
+                (size.span.start, size.span.end),
+                (BitPos::new(15, 4), BitPos::new(17, 4))
+            );
+            assert_eq!(size.value, SyntaxValue::UInt(2));
+            assert_eq!(
+                t.find_by_path("compressed_header")
+                    .unwrap()
+                    .span
+                    .byte_range(),
+                18..20
+            );
+            assert_eq!(t.find_by_path("tile[0]").unwrap().span.byte_range(), 20..42);
+            let token = t
+                .find_by_path("block[0].transform[0].coefficient[0].token")
+                .unwrap();
+            assert_eq!(token.coding, BitCoding::Arithmetic);
+            assert_eq!(token.value, SyntaxValue::UInt(10));
+            assert_eq!(
+                (token.span.start, token.span.end),
+                (BitPos::new(20, 5), BitPos::new(23, 7))
+            );
+            assert_eq!(t.node_at_bit(BitPos::new(21, 2)), BitHit::Node(token.id));
+            assert_eq!(
+                t.find_by_path("block[0].transform[0].coefficient[0].sign_bit")
+                    .unwrap()
+                    .value,
+                SyntaxValue::Bool(true)
+            );
+        } else {
+            let mode = t.find_by_path("block[0].inter_mode").unwrap();
+            assert_eq!(mode.value, SyntaxValue::UInt(0));
+            assert_eq!(
+                (mode.span.start, mode.span.end),
+                (BitPos::new(12, 4), BitPos::new(12, 5))
+            );
+            assert_eq!(
+                t.find_by_path("reference[0].ref_frame_idx").unwrap().value,
+                SyntaxValue::UInt(0)
+            );
+        }
+    }
+}
+
+#[test]
+fn four_tiles_use_big_endian_sizes_and_reset_the_boolean_interval() {
+    let mut decoder = Decoder::new();
+    let report = Decoded::inspect_slice_with(TILES, request(&mut decoder, 1, &mut || false));
+    let decoded = report.parsed.unwrap();
+    for (plane, expected) in decoded.frame.planes.iter().zip([126, 128, 128]) {
+        assert!(plane.visible().flatten().all(|&v| v == expected));
+    }
+    let t = report.tree;
+    check_coverage(&t, TILES.len());
+    for (i, range) in [24..35, 39..50, 54..57, 57..60].into_iter().enumerate() {
+        let tile = t.find_by_path(&format!("tile[{i}]")).unwrap();
+        assert_eq!(tile.span.byte_range(), range);
+        let path = format!("tile[{i}].symbols.superblock[{}]", 4 * i);
+        assert_eq!(t.find_by_path(&path).unwrap().span.start, tile.span.start);
+        let size = t.find_by_path(&format!("tile_size[{i}]"));
+        if i == 3 {
+            assert!(size.is_none());
+        } else {
+            let size = size.unwrap();
+            assert_eq!(size.span.byte_range(), range.start - 4..range.start);
+            assert_eq!(size.value, SyntaxValue::UInt(range.len() as u64));
+        }
+    }
+}
+
+#[test]
+fn every_prefix_has_the_same_error_and_committed_cursor() {
+    for n in 0..=KEY.len() {
+        let mut normal = Decoder::new();
+        let mut traced = Decoder::new();
+        let mut reader = ByteReader::new(&KEY[..n]);
+        let a = Decoded::decode_with(&mut reader, request(&mut normal, 0, &mut || false));
+        let (b, suffix) = Decoded::inspect_prefix_with(
+            Bytes::from_static(&KEY[..n]),
+            request(&mut traced, 0, &mut || false),
+        );
+        assert_eq!(reader.into_inner(), suffix.as_ref(), "length {n}");
+        assert_eq!(
+            a.as_ref().err().map(std::mem::discriminant),
+            b.parsed.as_ref().err().map(std::mem::discriminant),
+            "length {n}"
+        );
+        assert_eq!(a.is_ok(), n == KEY.len(), "length {n}");
+        assert_eq!(normal.origins, traced.origins);
+        if n < KEY.len() {
+            assert_eq!(normal.origins, [None; 8]);
+        }
+        if n == 19 {
+            let field = b.tree.find_by_path("compressed_header").unwrap();
+            assert_eq!(field.span.byte_range(), 18..19);
+            assert_eq!(field.status, NodeStatus::Truncated);
+            assert_eq!(b.tree.diagnostics[0].span, field.span);
+        }
+        if (20..KEY.len()).contains(&n) {
+            assert!(matches!(b.parsed, Err(DecodeError::Truncated)));
+            assert_eq!(b.tree.nodes[0].status, NodeStatus::Truncated, "length {n}");
+            assert_eq!(b.tree.diagnostics[0].span.end, BitPos::new(n as u32, 0));
+        }
+    }
+}
+
+#[test]
+fn failed_or_cancelled_frames_never_replace_the_redisplay_source() {
+    let mut d = Decoder::new();
+    let show = &[0x8f][..];
+    assert!(matches!(
+        Decoded::decode_with_exact(show, request(&mut d, 0, &mut || false)),
+        Err(DecodeError::MissingReference(7))
+    ));
+    let key = Decoded::decode_with_exact(KEY, request(&mut d, 1, &mut || false)).unwrap();
+    for (offset, mask, field) in [
+        (17, 1, "zero_bit"),
+        (18, 128, "compressed_header.symbols.marker"),
+        (20, 128, "tile[0].symbols.marker"),
+    ] {
+        let mut bad = KEY.to_vec();
+        bad[offset] |= mask;
+        let report = Decoded::inspect_slice_with(&bad, request(&mut d, 2, &mut || false));
+        assert!(matches!(
+            report.parsed,
+            Err(DecodeError::Marker | DecodeError::Padding)
+        ));
+        let t = report.tree;
+        let node = &t.nodes[t.diagnostics[0].node_id.index()];
+        assert!(
+            t.node_path(node.id).contains(field),
+            "{}",
+            t.node_path(node.id)
+        );
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(t.diagnostics[0].span, node.span);
+        assert_eq!(node.span.byte_range(), offset..offset + 1);
+    }
+    let mut checks = 0;
+    let cancelled = Decoded::decode_with_exact(
+        KEY,
+        request(&mut d, 3, &mut || {
+            checks += 1;
+            checks == 3
+        }),
+    );
+    assert!(matches!(cancelled, Err(DecodeError::Cancelled)));
+    let repeated = Decoded::decode_with_exact(show, request(&mut d, 4, &mut || false)).unwrap();
+    assert!(Arc::ptr_eq(&key.frame, &repeated.frame));
+    assert_eq!(repeated.before, [Some(1); 8]);
+    assert_eq!(repeated.after, repeated.before);
+    assert!(repeated.inspection.is_none());
+    assert_eq!(d.origin(7), Some(&1));
+    let next = Decoded::decode_with_exact(INTER, request(&mut d, 5, &mut || false)).unwrap();
+    assert_eq!(next.after[0], Some(5));
+    assert_eq!(next.after[1..], [Some(1); 7]);
+}

@@ -4,6 +4,8 @@
 //! - **WebM / ISO-BMFF / WebCodecs**: `vpcC` bridge & `vp09.PP.LL.DD...` codec string parameters ([`config::Vp09CodecStringParams`])
 
 pub mod config;
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod errors;
 pub mod header;
 pub mod superframe;

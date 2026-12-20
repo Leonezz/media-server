@@ -377,6 +377,30 @@ impl Vp9FrameHeader {
         matches!(self.kind, Vp9FrameHeaderKind::KeyFrame { .. })
     }
 
+    pub const fn shown(&self) -> bool {
+        match self.kind {
+            Vp9FrameHeaderKind::ShowExistingFrame { .. } => true,
+            Vp9FrameHeaderKind::KeyFrame { show_frame, .. }
+            | Vp9FrameHeaderKind::InterFrame { show_frame, .. } => show_frame,
+            Vp9FrameHeaderKind::IntraOnly { .. } => false,
+        }
+    }
+
+    pub const fn refresh_frame_flags(&self) -> u8 {
+        match self.kind {
+            Vp9FrameHeaderKind::ShowExistingFrame { .. } => 0,
+            Vp9FrameHeaderKind::KeyFrame { .. } => 255,
+            Vp9FrameHeaderKind::IntraOnly {
+                refresh_frame_flags,
+                ..
+            }
+            | Vp9FrameHeaderKind::InterFrame {
+                refresh_frame_flags,
+                ..
+            } => refresh_frame_flags,
+        }
+    }
+
     #[inline]
     pub const fn intra_info(&self) -> Option<&Vp9IntraFrameInfo> {
         match &self.kind {
@@ -812,12 +836,22 @@ fn write_color_config(
     Ok(())
 }
 
-fn read_frame_and_render_size_cursor<C: BitCursor>(
+pub(crate) fn read_frame_and_render_size_cursor<C: BitCursor>(
     b: &mut C,
 ) -> Vp9CodecResult<(NonZeroU32, NonZeroU32, NonZeroU32, NonZeroU32)> {
     let f = &Vp9FrameHeader::F;
     let w = NonZeroU32::new(u32::from(b.u16_bits(f.frame_width_minus_1, 16)?) + 1).unwrap();
     let h = NonZeroU32::new(u32::from(b.u16_bits(f.frame_height_minus_1, 16)?) + 1).unwrap();
+    let (rw, rh) = read_render_size(b, w, h)?;
+    Ok((w, h, rw, rh))
+}
+
+pub(crate) fn read_render_size<C: BitCursor>(
+    b: &mut C,
+    w: NonZeroU32,
+    h: NonZeroU32,
+) -> Vp9CodecResult<(NonZeroU32, NonZeroU32)> {
+    let f = &Vp9FrameHeader::F;
     let (rw, rh) = if b.bit(f.render_and_frame_size_different)? {
         let rw = NonZeroU32::new(u32::from(b.u16_bits(f.render_width_minus_1, 16)?) + 1).unwrap();
         let rh = NonZeroU32::new(u32::from(b.u16_bits(f.render_height_minus_1, 16)?) + 1).unwrap();
@@ -825,7 +859,7 @@ fn read_frame_and_render_size_cursor<C: BitCursor>(
     } else {
         (w, h)
     };
-    Ok((w, h, rw, rh))
+    Ok((rw, rh))
 }
 
 fn write_frame_and_render_size(

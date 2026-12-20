@@ -1,6 +1,6 @@
 [package]
 name = "codec-vp9"
-description = "Normative VP9 bitstream uncompressed header & Annex B superframe parser/packer, vpcC bridge, and WebCodecs codec strings"
+description = "VP9 syntax, optional native decoder, Annex B superframes, vpcC bridge and WebCodecs codec strings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,10 @@ authors.workspace = true
 
 [lib]
 crate-type = ["lib"]
+
+[features]
+default = []
+decode = []
 
 [dependencies]
 yams-diagnostics = { workspace = true }
